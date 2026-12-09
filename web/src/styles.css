@@ -31116,11 +31116,21 @@ html.native-ios-mac .global-task-mode-entry-btn {
   gap: 8px;
 }
 
+.global-task-overview-slot {
+  flex: 0 0 50px;
+  height: 50px;
+  margin: 8px 10px 0;
+  min-width: 0;
+  max-width: calc(100% - 20px);
+  box-sizing: border-box;
+}
+
 .global-task-overview-banner {
+  height: 100%;
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  padding: 8px 11px;
+  padding: 6px 11px;
   border-radius: 10px;
   border: 1px solid rgba(34, 211, 238, 0.34);
   background: linear-gradient(135deg, rgba(14, 116, 144, 0.2), rgba(15, 23, 42, 0.78));

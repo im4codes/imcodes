@@ -572,6 +572,43 @@ interface NormalizedTaskEntry {
   item: LiveActivityItem;
 }
 
+export interface NormalizedLiveActivityTaskState {
+  state: 'running' | 'waiting';
+  stage: LiveActivityStage;
+  isAbnormal: boolean;
+  priority: 1 | 2 | 3 | 4;
+}
+
+/**
+ * Normalize a TaskPair status + attention flags into the wire `LiveActivityItem`
+ * `state` (`running` | `waiting`) and `stage` enum shared with native Swift parsers.
+ */
+export function normalizeLiveActivityTaskState(
+  task: Pick<LiveActivityActiveTaskLike, 'status' | 'flags' | 'needsAttention'>,
+): NormalizedLiveActivityTaskState {
+  const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
+  const flags = Array.isArray(task.flags) ? task.flags : [];
+  const hasBlocker = status === 'blocked'
+    || status === 'needs_input'
+    || Boolean(task.needsAttention)
+    || isGlobalTaskAttentionNeeded(status, flags);
+
+  // Check blocker/attention BEFORE rework so a blocked rework pair escalates to priority 1 waiting.
+  if (hasBlocker) {
+    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_BLOCKED, isAbnormal: true, priority: 1 };
+  }
+  if (status === 'rework') {
+    return { state: 'running', stage: LIVE_ACTIVITY_STAGE_REWORK, isAbnormal: true, priority: 2 };
+  }
+  if (status === 'in_audit' || status === 'awaiting_audit') {
+    return { state: 'running', stage: LIVE_ACTIVITY_STAGE_AUDITING, isAbnormal: false, priority: 3 };
+  }
+  if (status === 'paused') {
+    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: false, priority: 4 };
+  }
+  return { state: 'running', stage: LIVE_ACTIVITY_STAGE_WORKING, isAbnormal: false, priority: 4 };
+}
+
 function normalizeActiveTaskEntry(
   task: LiveActivityActiveTaskLike,
   selectedServerId: string,
@@ -592,41 +629,7 @@ function normalizeActiveTaskEntry(
     || '';
   if (!rawLabel) return null;
 
-  const flags = Array.isArray(task.flags) ? task.flags : [];
-  const hasBlocker = status === 'blocked'
-    || status === 'needs_input'
-    || Boolean(task.needsAttention)
-    || isGlobalTaskAttentionNeeded(status, flags);
-
-  let stage: LiveActivityStage;
-  let state: 'running' | 'waiting';
-  let isAbnormal = false;
-  let priority: 1 | 2 | 3 | 4;
-
-  // Check blocker/attention BEFORE rework so a blocked rework pair escalates to priority 1 waiting.
-  if (hasBlocker) {
-    stage = LIVE_ACTIVITY_STAGE_BLOCKED;
-    state = 'waiting';
-    isAbnormal = true;
-    priority = 1;
-  } else if (status === 'rework') {
-    stage = LIVE_ACTIVITY_STAGE_REWORK;
-    state = 'running';
-    isAbnormal = true;
-    priority = 2;
-  } else if (status === 'in_audit' || status === 'awaiting_audit') {
-    stage = LIVE_ACTIVITY_STAGE_AUDITING;
-    state = 'running';
-    priority = 3;
-  } else if (status === 'paused') {
-    stage = LIVE_ACTIVITY_STAGE_WAITING;
-    state = 'waiting';
-    priority = 4;
-  } else {
-    stage = LIVE_ACTIVITY_STAGE_WORKING;
-    state = 'running';
-    priority = 4;
-  }
+  const { stage, state, isAbnormal, priority } = normalizeLiveActivityTaskState(task);
 
   const agentType = resolveTaskAgentType(
     task,

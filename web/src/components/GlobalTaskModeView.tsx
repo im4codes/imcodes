@@ -17,6 +17,9 @@ import {
   type GlobalTaskWindowStats,
 } from '@shared/global-task-mode.js';
 import {
+  normalizeLiveActivityTaskState,
+} from '@shared/live-activity.js';
+import {
   MAX_NATIVE_PRO_ACTIVE_ITEMS,
   TASK_SUMMARY_CACHE_MAX,
   buildLiveOverviewFingerprint,
@@ -640,9 +643,11 @@ export function GlobalTaskModeView({
   const settledSummaryKeysRef = useRef<Set<string>>(new Set());
   const boardBodyRef = useRef<HTMLDivElement>(null);
   const [summaryViewportState, setSummaryViewportState] = useState<{
+    signature: string;
     mode: 'unmeasured' | 'fallback' | 'viewport';
     visibleKeys: ReadonlySet<string>;
   }>({
+    signature: '',
     mode: 'unmeasured',
     visibleKeys: new Set<string>(),
   });
@@ -1243,9 +1248,11 @@ export function GlobalTaskModeView({
     const bodyEl = boardBodyRef.current;
     if (!bodyEl || displayedTasks.length === 0) {
       setSummaryViewportState((prev) => (
-        prev.mode === 'fallback' && prev.visibleKeys.size === 0
+        prev.signature === displayedTaskKeysSignature
+        && prev.mode === 'unmeasured'
+        && prev.visibleKeys.size === 0
           ? prev
-          : { mode: 'fallback', visibleKeys: new Set<string>() }
+          : { signature: displayedTaskKeysSignature, mode: 'unmeasured', visibleKeys: new Set<string>() }
       ));
       return;
     }
@@ -1258,9 +1265,11 @@ export function GlobalTaskModeView({
 
     if (!hasLayout) {
       setSummaryViewportState((prev) => (
-        prev.mode === 'fallback' && prev.visibleKeys.size === 0
+        prev.signature === displayedTaskKeysSignature
+        && prev.mode === 'fallback'
+        && prev.visibleKeys.size === 0
           ? prev
-          : { mode: 'fallback', visibleKeys: new Set<string>() }
+          : { signature: displayedTaskKeysSignature, mode: 'fallback', visibleKeys: new Set<string>() }
       ));
       return;
     }
@@ -1292,9 +1301,11 @@ export function GlobalTaskModeView({
       a.size === b.size && Array.from(a).every((k) => b.has(k))
     );
 
+    let disposed = false;
     let observerDelivered = false;
     const observer = new IntersectionObserver(
       (entries) => {
+        if (disposed) return;
         observerDelivered = true;
         for (const entry of entries) {
           const k = (entry.target as HTMLElement).getAttribute?.('data-task-summary-key');
@@ -1303,9 +1314,11 @@ export function GlobalTaskModeView({
         }
         const nextKeys = buildCappedVisibleSet();
         setSummaryViewportState((prev) => (
-          prev.mode === 'viewport' && setsEqual(prev.visibleKeys, nextKeys)
+          prev.signature === displayedTaskKeysSignature
+          && prev.mode === 'viewport'
+          && setsEqual(prev.visibleKeys, nextKeys)
             ? prev
-            : { mode: 'viewport', visibleKeys: nextKeys }
+            : { signature: displayedTaskKeysSignature, mode: 'viewport', visibleKeys: nextKeys }
         ));
       },
       { root: bodyEl, threshold: 0.01, rootMargin: '0px' },
@@ -1315,29 +1328,36 @@ export function GlobalTaskModeView({
       observer.observe(el);
     }
 
-    if (!observerDelivered) {
+    if (!observerDelivered && !disposed) {
       const initialKeys = buildCappedVisibleSet();
       setSummaryViewportState((prev) => (
-        prev.mode === 'viewport' && setsEqual(prev.visibleKeys, initialKeys)
+        prev.signature === displayedTaskKeysSignature
+        && prev.mode === 'viewport'
+        && setsEqual(prev.visibleKeys, initialKeys)
           ? prev
-          : { mode: 'viewport', visibleKeys: initialKeys }
+          : { signature: displayedTaskKeysSignature, mode: 'viewport', visibleKeys: initialKeys }
       ));
     }
 
     return () => {
+      disposed = true;
       observer.disconnect();
     };
-  }, [displayedTaskKeysSignature]);
+  }, [displayedTaskKeysSignature, displayedTasks.length]);
+
+  const summaryViewportMeasured = displayedTasks.length > 0
+    && summaryViewportState.signature === displayedTaskKeysSignature
+    && summaryViewportState.mode !== 'unmeasured';
 
   const firstScreenSummaryTasks = useMemo<GlobalTaskSummaryRow[]>(() => {
-    if (summaryViewportState.mode === 'unmeasured') return [];
+    if (!summaryViewportMeasured) return [];
     if (summaryViewportState.mode === 'fallback') {
       return displayedTasks.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
     }
     return displayedTasks
       .filter((task) => summaryViewportState.visibleKeys.has(taskKey(task.serverId, task.taskId)))
       .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
-  }, [displayedTasks, summaryViewportState]);
+  }, [displayedTasks, summaryViewportMeasured, summaryViewportState]);
 
   const firstScreenActiveTasks = useMemo(
     () => firstScreenSummaryTasks.filter((task) => !task.isTerminal).slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS),
@@ -1347,6 +1367,7 @@ export function GlobalTaskModeView({
   const liveOverviewItems = useMemo<NativeProLiveOverviewItemInput[]>(() => {
     if (!proUnlocked || firstScreenActiveTasks.length === 0) return [];
     return firstScreenActiveTasks.map((task) => {
+      const normalized = normalizeLiveActivityTaskState(task);
       const latestBrain = task.brainSession && !mutedSet.has(task.serverId)
         ? state.latestBrainTexts[brainKey(task.serverId, task.brainSession)]?.text
         : undefined;
@@ -1358,10 +1379,10 @@ export function GlobalTaskModeView({
         serverName: task.serverName,
         sessionName: task.brainSession,
         label: task.title || task.brainLabel || task.projectName || task.taskId,
-        state: task.status,
-        stage: task.status,
+        state: normalized.state,
+        stage: normalized.stage,
         round: task.round,
-        isAbnormal: task.needsAttention || task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'rework',
+        isAbnormal: normalized.isAbnormal,
         detail: task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '',
         rawText,
       };
@@ -1375,6 +1396,7 @@ export function GlobalTaskModeView({
 
   // Schedule live overview BEFORE per-card summaries so the banner is always prioritized.
   useEffect(() => {
+    if (displayedTasks.length > 0 && !summaryViewportMeasured) return;
     if (!proUnlocked || !isNativeProLiveOverviewSupported() || liveOverviewItems.length === 0 || !liveOverviewKey) {
       setLiveOverview(null);
       return;
@@ -1393,7 +1415,7 @@ export function GlobalTaskModeView({
     return () => {
       cancelled = true;
     };
-  }, [liveOverviewItems, liveOverviewKey, locale, proUnlocked]);
+  }, [displayedTasks.length, liveOverviewItems, liveOverviewKey, locale, proUnlocked, summaryViewportMeasured]);
 
   const summaryRequests = useMemo(
     () => collectDisplayedTaskSummaryRequests(firstScreenSummaryTasks, locale, state.latestBrainTexts, mutedSet),
@@ -1401,7 +1423,7 @@ export function GlobalTaskModeView({
   );
 
   useEffect(() => {
-    if (summaryViewportState.mode === 'unmeasured') return;
+    if (displayedTasks.length > 0 && !summaryViewportMeasured) return;
     const activeKeys = new Set(summaryRequests.map((item) => item.key));
     activeSummaryKeysRef.current = activeKeys;
     for (const k of settledSummaryKeysRef.current) {
@@ -1417,13 +1439,17 @@ export function GlobalTaskModeView({
       return;
     }
 
+    const abortController = new AbortController();
     let cancelled = false;
     for (const { key, args } of summaryRequests) {
       if (synced[key] !== undefined || settledSummaryKeysRef.current.has(key)) {
         settledSummaryKeysRef.current.add(key);
         continue;
       }
-      void summarizeTaskSummaryViaNativePro(args).then((res) => {
+      void summarizeTaskSummaryViaNativePro(args, {
+        signal: abortController.signal,
+        shouldStart: () => !cancelled && proUnlockedRef.current && activeSummaryKeysRef.current.has(key),
+      }).then((res) => {
         if (cancelled || !proUnlockedRef.current) return;
         if (activeSummaryKeysRef.current.has(key) && res.summarized && res.summary) {
           settledSummaryKeysRef.current.add(key);
@@ -1434,8 +1460,9 @@ export function GlobalTaskModeView({
     }
     return () => {
       cancelled = true;
+      abortController.abort();
     };
-  }, [proUnlocked, summaryRequests, summaryViewportState.mode]);
+  }, [displayedTasks.length, proUnlocked, summaryRequests, summaryViewportMeasured]);
 
   const tasksByServer = useMemo(() => {
     const byServer = new Map<string, Map<string, GlobalTaskSummaryRow>>();
@@ -2731,23 +2758,29 @@ export function GlobalTaskModeView({
         </div>
       </header>
 
+      {/* Stable Fixed-Height Pro Overview Slot (outside observed scrollable body so banner height never shifts card visibility) */}
+      {proUnlocked && isNativeProLiveOverviewSupported() && activeTasks.length > 0 && (
+        <div class="global-task-overview-slot" data-testid="task-mode-live-overview-slot">
+          {liveOverview && liveOverview.key === liveOverviewKey && liveOverview.summary && (
+            <section
+              class="global-task-overview-banner"
+              data-testid="task-mode-live-overview"
+              aria-label={t('taskMode.live_overview', 'Live overview')}
+              title={liveOverview.summary}
+            >
+              <span class="global-task-overview-banner-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                  <path d="M12 2l2.1 5.9L20 10l-5.9 2.1L12 18l-2.1-5.9L4 10l5.9-2.1L12 2zm7 12l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z" />
+                </svg>
+              </span>
+              <span class="global-task-overview-banner-text">{liveOverview.summary}</span>
+            </section>
+          )}
+        </div>
+      )}
+
       {/* Scrollable Body */}
       <div class="global-task-mode-body" ref={boardBodyRef}>
-        {proUnlocked && activeTasks.length > 0 && liveOverview && liveOverview.key === liveOverviewKey && liveOverview.summary && (
-          <section
-            class="global-task-overview-banner"
-            data-testid="task-mode-live-overview"
-            aria-label={t('taskMode.live_overview', 'Live overview')}
-            title={liveOverview.summary}
-          >
-            <span class="global-task-overview-banner-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
-                <path d="M12 2l2.1 5.9L20 10l-5.9 2.1L12 18l-2.1-5.9L4 10l5.9-2.1L12 2zm7 12l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z" />
-              </svg>
-            </span>
-            <span class="global-task-overview-banner-text">{liveOverview.summary}</span>
-          </section>
-        )}
 
         {/* Quick Dispatch Brain Bar */}
         <section class="global-task-quickbar" data-testid="task-mode-quickbar">

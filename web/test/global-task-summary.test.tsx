@@ -1001,4 +1001,219 @@ describe('GlobalTaskModeView smart summaries', () => {
     // liveOverview runs before card summaries and succeeds even while per-task summaries are pending
     expect(callOrder[0]).toBe('liveOverview');
   });
+
+  it('never fires off-screen cards across async empty-to-loaded snapshot, cancels stale queued cards on fast scroll without cooldown, keeps banner outside body, and normalizes active task wire states', async () => {
+    const { VALID_LIVE_ACTIVITY_STAGES } = await import('../../shared/live-activity.js');
+    const pendingByTask = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const summarizeTaskSummary = vi.fn(async ({ taskId }: { taskId: string }) => {
+      if (taskId.startsWith('tsk_scroll_')) {
+        return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+          pendingByTask.set(taskId, resolve);
+        });
+      }
+      return { summary: `AI:${taskId}`, summarized: true };
+    });
+
+    // Strict wire-contract mock matching native ProLiveActivityItem.parseArray (`running` | `waiting` + valid stage enum)
+    const receivedOverviewItems: Array<Array<{ taskId?: string; state: string; stage?: string; isAbnormal?: boolean }>> = [];
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ taskId?: string; state: string; stage?: string; isAbnormal?: boolean }> }) => {
+      const parsed = items.filter((item) => (
+        (item.state === 'running' || item.state === 'waiting')
+        && (!item.stage || VALID_LIVE_ACTIVITY_STAGES.has(item.stage as never))
+      ));
+      receivedOverviewItems.push(parsed);
+      if (parsed.length === 0) {
+        return { summary: '', summarized: false };
+      }
+      return { summary: `Wire valid (${parsed.length} items)`, summarized: true };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    type Obs = { callback: IntersectionObserverCallback; disconnected: boolean };
+    const observers: Obs[] = [];
+    class MockIO implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '0px';
+      readonly thresholds = [0.01];
+      private readonly rec: Obs;
+      constructor(cb: IntersectionObserverCallback) {
+        this.rec = { callback: cb, disconnected: false };
+        observers.push(this.rec);
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn(() => {
+        this.rec.disconnected = true;
+      });
+      takeRecords = vi.fn(() => []);
+    }
+    vi.stubGlobal('IntersectionObserver', MockIO);
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('global-task-mode-body')) {
+        return { top: 0, bottom: 320, height: 320, left: 0, right: 360, width: 360, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      const key = this.getAttribute('data-task-summary-key');
+      if (key) {
+        const m = /(\d+)$/.exec(key);
+        const idx = m ? Number(m[1]) : 0;
+        const top = idx * 110;
+        return { top, bottom: top + 96, height: 96, left: 0, right: 360, width: 360, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      }
+      return { top: 0, bottom: 0, height: 0, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+
+    try {
+      const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+      // 1. Start completely empty -> mounts in unmeasured state, zero calls
+      globalTaskModeStore.setState({
+        loading: false,
+        connected: true,
+        connecting: false,
+        servers: [{ id: 'srv-1', name: 'M3', online: true }],
+        brains: [],
+        tasks: [],
+      });
+
+      const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+
+      // 2. Async snapshot arrives with 8 active tasks covering all TaskPair states (only 0..2 intersect 320px viewport)
+      const statuses = ['working', 'rework', 'in_audit', 'awaiting_audit', 'blocked', 'needs_input', 'paused', 'working'];
+      const asyncTasks = statuses.map((status, idx) => ({
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: `deck_brain_${idx}`,
+        brainLabel: `B${idx}`,
+        taskId: `tsk_scroll_${idx}`,
+        title: `Async task ${idx}`,
+        status,
+        flags: status === 'blocked' ? ['blocked'] : status === 'needs_input' ? ['needs_input'] : [],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: `Live ${idx}`,
+        createdAt: 100 + idx,
+        updatedAt: 900 - idx,
+        isTerminal: false,
+        needsAttention: status === 'blocked' || status === 'needs_input',
+      }));
+
+      await act(async () => {
+        globalTaskModeStore.setState({ tasks: asyncTasks });
+      });
+
+      // Only first 3 cards (0..2) intersect [0, 320] — cards 3..7 must NOT trigger native calls!
+      // Concurrency=2 holds tsk_scroll_0 and tsk_scroll_1 in active native slots while tsk_scroll_2 waits in queue.
+      await waitFor(() => {
+        expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Wire valid (3 items)');
+      });
+      expect(summarizeTaskSummary.mock.calls.map(([a]) => (a as { taskId: string }).taskId)).toEqual([
+        'tsk_scroll_0',
+        'tsk_scroll_1',
+      ]);
+
+      const { taskKey } = await import('../src/global-task-mode-store.js');
+      // Overview slot MUST be mounted OUTSIDE .global-task-mode-body so banner height never shifts card geometry!
+      const bodyEl = document.querySelector('.global-task-mode-body')!;
+      const slotEl = screen.getByTestId('task-mode-live-overview-slot');
+      expect(bodyEl.contains(slotEl)).toBe(false);
+      expect(receivedOverviewItems[0]).toEqual([
+        { taskId: 'tsk_scroll_0', state: 'running', stage: 'working', isAbnormal: false, serverId: 'srv-1', serverName: 'M3', sessionName: 'deck_brain_0', key: taskKey('srv-1', 'tsk_scroll_0'), label: 'Async task 0', round: 1, detail: 'Live 0', rawText: 'Live 0' },
+        { taskId: 'tsk_scroll_1', state: 'running', stage: 'rework', isAbnormal: true, serverId: 'srv-1', serverName: 'M3', sessionName: 'deck_brain_1', key: taskKey('srv-1', 'tsk_scroll_1'), label: 'Async task 1', round: 1, detail: 'Live 1', rawText: 'Live 1' },
+        { taskId: 'tsk_scroll_2', state: 'running', stage: 'auditing', isAbnormal: false, serverId: 'srv-1', serverName: 'M3', sessionName: 'deck_brain_2', key: taskKey('srv-1', 'tsk_scroll_2'), label: 'Async task 2', round: 1, detail: 'Live 2', rawText: 'Live 2' },
+      ]);
+
+      // 3. Fast scroll BEFORE slots 0 & 1 settle: move viewport to 3..7 (leaving 0..2 off-screen, cancelling queued tsk_scroll_2!)
+      const activeObserver = observers[observers.length - 1]!;
+      const cardEl = (idx: number) => document.querySelector(`[data-testid="task-mode-card-tsk_scroll_${idx}"]`)!;
+      await act(async () => {
+        activeObserver.callback(
+          [
+            { target: cardEl(0), isIntersecting: false } as unknown as IntersectionObserverEntry,
+            { target: cardEl(1), isIntersecting: false } as unknown as IntersectionObserverEntry,
+            { target: cardEl(2), isIntersecting: false } as unknown as IntersectionObserverEntry,
+            { target: cardEl(3), isIntersecting: true } as unknown as IntersectionObserverEntry,
+            { target: cardEl(4), isIntersecting: true } as unknown as IntersectionObserverEntry,
+            { target: cardEl(5), isIntersecting: true } as unknown as IntersectionObserverEntry,
+            { target: cardEl(6), isIntersecting: true } as unknown as IntersectionObserverEntry,
+            { target: cardEl(7), isIntersecting: true } as unknown as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+      });
+
+      // Verify remaining active statuses [3..7] normalize cleanly to strict LiveActivityItem wire states too!
+      await waitFor(() => {
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Wire valid (5 items)');
+      });
+      const secondOverview = receivedOverviewItems[receivedOverviewItems.length - 1]!;
+      expect(secondOverview.map((i) => ({ id: i.taskId, state: i.state, stage: i.stage }))).toEqual([
+        { id: 'tsk_scroll_3', state: 'running', stage: 'auditing' },
+        { id: 'tsk_scroll_4', state: 'waiting', stage: 'blocked' },
+        { id: 'tsk_scroll_5', state: 'waiting', stage: 'blocked' },
+        { id: 'tsk_scroll_6', state: 'waiting', stage: 'waiting' },
+        { id: 'tsk_scroll_7', state: 'running', stage: 'working' },
+      ]);
+
+      // Release slots 0 & 1: tsk_scroll_2 MUST NOT invoke summarizeTaskSummary because its queued request was cancelled!
+      pendingByTask.get('tsk_scroll_0')!({ summary: 'AI 0', summarized: true });
+      pendingByTask.get('tsk_scroll_1')!({ summary: 'AI 1', summarized: true });
+      await waitFor(() => {
+        expect(pendingByTask.has('tsk_scroll_3')).toBe(true);
+        expect(pendingByTask.has('tsk_scroll_4')).toBe(true);
+      });
+      expect(summarizeTaskSummary.mock.calls.some(([a]) => (a as { taskId: string }).taskId === 'tsk_scroll_2')).toBe(false);
+
+      // Finish 3..7
+      pendingByTask.get('tsk_scroll_3')!({ summary: 'AI 3', summarized: true });
+      pendingByTask.get('tsk_scroll_4')!({ summary: 'AI 4', summarized: true });
+      await waitFor(() => expect(pendingByTask.has('tsk_scroll_5')).toBe(true));
+      pendingByTask.get('tsk_scroll_5')!({ summary: 'AI 5', summarized: true });
+      await waitFor(() => expect(pendingByTask.has('tsk_scroll_6')).toBe(true));
+      pendingByTask.get('tsk_scroll_6')!({ summary: 'AI 6', summarized: true });
+      await waitFor(() => expect(pendingByTask.has('tsk_scroll_7')).toBe(true));
+      pendingByTask.get('tsk_scroll_7')!({ summary: 'AI 7', summarized: true });
+      expect(summarizeTaskSummary.mock.calls.some(([a]) => (a as { taskId: string }).taskId === 'tsk_scroll_2')).toBe(false);
+
+      // 4. Scroll tsk_scroll_2 BACK into view -> no cooldown blocked it, so it summarizes immediately!
+      await act(async () => {
+        activeObserver.callback(
+          [
+            { target: cardEl(2), isIntersecting: true } as unknown as IntersectionObserverEntry,
+            { target: cardEl(7), isIntersecting: false } as unknown as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+      });
+      await waitFor(() => expect(pendingByTask.has('tsk_scroll_2')).toBe(true));
+      pendingByTask.get('tsk_scroll_2')!({ summary: 'AI 2 recovered', summarized: true });
+      await waitFor(() => {
+        expect(
+          document.querySelector('[data-testid="task-mode-card-tsk_scroll_2"] .global-task-live-summary')?.textContent,
+        ).toBe('AI 2 recovered');
+      });
+
+      // Switching away cleanly disconnects observers without stale writes
+      view.unmount();
+      expect(observers.every((o) => o.disconnected)).toBe(true);
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });

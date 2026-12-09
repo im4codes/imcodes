@@ -2427,6 +2427,35 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(await new1).toEqual({ summary: 'AI:New 1', summarized: true });
     expect(await new2).toEqual({ summary: 'AI:New 2', summarized: true });
     expect(await new3).toEqual({ summary: 'AI:New 3', summarized: true });
+
+    // Cancelling a queued request via AbortSignal removes it from waitQueue before invoking native and avoids failure cooldown
+    const blockers = [
+      summarizeTaskSummaryViaNativePro({ taskId: 'tsk_blk_1', title: 'B1', rawText: 'Blocker 1' }),
+      summarizeTaskSummaryViaNativePro({ taskId: 'tsk_blk_2', title: 'B2', rawText: 'Blocker 2' }),
+    ];
+    const ac = new AbortController();
+    const abortedQueued = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_aborted_q', title: 'AQ', rawText: 'Aborted queued text' },
+      { signal: ac.signal },
+    );
+    ac.abort();
+    expect(await abortedQueued).toEqual({ summary: 'Aborted queued text', summarized: false });
+
+    // Re-requesting the same fingerprint right after abort still succeeds (no 30s cooldown written)
+    const retriedAfterAbort = summarizeTaskSummaryViaNativePro({
+      taskId: 'tsk_aborted_q',
+      title: 'AQ',
+      rawText: 'Aborted queued text',
+    });
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(10); // 8 earlier + 2 blockers only
+    pendingResolvers[8]!({ summary: 'AI:Blocker 1', summarized: true });
+    pendingResolvers[9]!({ summary: 'AI:Blocker 2', summarized: true });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(11);
+    pendingResolvers[10]!({ summary: 'AI:Aborted retry OK', summarized: true });
+    expect(await blockers[0]).toEqual({ summary: 'AI:Blocker 1', summarized: true });
+    expect(await blockers[1]).toEqual({ summary: 'AI:Blocker 2', summarized: true });
+    expect(await retriedAfterAbort).toEqual({ summary: 'AI:Aborted retry OK', summarized: true });
   });
 
   it('keeps same-fingerprint single-flight active past 8s timeout and 30s cooldown until native call settles', async () => {

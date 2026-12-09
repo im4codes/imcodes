@@ -420,9 +420,26 @@ export interface NativeProTaskSummaryResult {
   summarized: boolean;
 }
 
+export interface NativeProTaskSummaryCallOptions {
+  signal?: AbortSignal;
+  shouldStart?: () => boolean;
+}
+
 interface TaskSummaryWaiter {
   onGranted: () => void;
   onCancel: () => void;
+  isCancelled: () => boolean;
+}
+
+interface InFlightSummarySubscriber {
+  isWanted: () => boolean;
+}
+
+interface InFlightSummaryEntry {
+  promise: Promise<NativeProTaskSummaryResult>;
+  subscribers: Set<InFlightSummarySubscriber>;
+  hasActiveSubscriber: () => boolean;
+  cancelQueuedWaiter?: () => void;
 }
 
 interface TaskSummaryScope {
@@ -430,7 +447,7 @@ interface TaskSummaryScope {
   disposed: boolean;
   cache: Map<string, string>;
   cooldown: Map<string, number>;
-  inFlight: Map<string, Promise<NativeProTaskSummaryResult>>;
+  inFlight: Map<string, InFlightSummaryEntry>;
   nativeInFlight: Set<string>;
   activeCount: number;
   waitQueue: TaskSummaryWaiter[];
@@ -442,7 +459,7 @@ function createTaskSummaryScope(plugin: NativeProPluginContract | null = null): 
     disposed: false,
     cache: new Map<string, string>(),
     cooldown: new Map<string, number>(),
-    inFlight: new Map<string, Promise<NativeProTaskSummaryResult>>(),
+    inFlight: new Map<string, InFlightSummaryEntry>(),
     nativeInFlight: new Set<string>(),
     activeCount: 0,
     waitQueue: [],
@@ -522,23 +539,40 @@ function releaseTaskSummarySlot(scope: TaskSummaryScope): void {
   while (scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT && scope.waitQueue.length > 0) {
     const next = scope.waitQueue.shift();
     if (!next) break;
+    if (next.isCancelled()) {
+      next.onCancel();
+      continue;
+    }
     scope.activeCount += 1;
     next.onGranted();
   }
 }
 
-function acquireTaskSummarySlot(scope: TaskSummaryScope, timeoutMs: number): Promise<boolean> {
-  if (!scope.disposed && scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT) {
+type SlotAcquireOutcome = 'acquired' | 'cancelled' | 'rejected';
+
+function acquireTaskSummarySlot(
+  scope: TaskSummaryScope,
+  timeoutMs: number,
+  options?: {
+    isCancelled?: () => boolean;
+    setCancelHook?: (fn: (() => void) | undefined) => void;
+  },
+): Promise<SlotAcquireOutcome> {
+  if (scope.disposed || options?.isCancelled?.()) {
+    return Promise.resolve('cancelled');
+  }
+  if (scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT) {
     scope.activeCount += 1;
-    return Promise.resolve(true);
+    return Promise.resolve('acquired');
   }
-  if (scope.disposed || scope.waitQueue.length >= TASK_SUMMARY_WAIT_QUEUE_MAX || timeoutMs <= 0) {
-    return Promise.resolve(false);
+  if (scope.waitQueue.length >= TASK_SUMMARY_WAIT_QUEUE_MAX || timeoutMs <= 0) {
+    return Promise.resolve('rejected');
   }
-  return new Promise<boolean>((resolve) => {
+  return new Promise<SlotAcquireOutcome>((resolve) => {
     let settled = false;
     let waitTimer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = () => {
+      options?.setCancelHook?.(undefined);
       if (waitTimer !== null) {
         clearTimeout(waitTimer);
         waitTimer = null;
@@ -547,6 +581,7 @@ function acquireTaskSummarySlot(scope: TaskSummaryScope, timeoutMs: number): Pro
       if (idx >= 0) scope.waitQueue.splice(idx, 1);
     };
     const waiter: TaskSummaryWaiter = {
+      isCancelled: () => scope.disposed || Boolean(options?.isCancelled?.()),
       onGranted: () => {
         if (settled) {
           releaseTaskSummarySlot(scope);
@@ -554,20 +589,23 @@ function acquireTaskSummarySlot(scope: TaskSummaryScope, timeoutMs: number): Pro
         }
         settled = true;
         cleanup();
-        resolve(true);
+        resolve('acquired');
       },
       onCancel: () => {
         if (settled) return;
         settled = true;
         cleanup();
-        resolve(false);
+        resolve('cancelled');
       },
     };
+    options?.setCancelHook?.(() => {
+      waiter.onCancel();
+    });
     waitTimer = setTimeout(() => {
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(false);
+      resolve('rejected');
     }, timeoutMs);
     scope.waitQueue.push(waiter);
   });
@@ -594,6 +632,7 @@ async function runCachedNativeProSummary(
   key: string,
   fallbackText: string,
   invokeNative: () => Promise<{ summary?: string; summarized?: boolean } | null | undefined>,
+  options?: NativeProTaskSummaryCallOptions,
 ): Promise<NativeProTaskSummaryResult> {
   const cached = scope.cache.get(key);
   if (cached !== undefined) {
@@ -601,9 +640,32 @@ async function runCachedNativeProSummary(
     return { summary: cached, summarized: true };
   }
 
+  const isCallerWanted = (): boolean => (
+    !options?.signal?.aborted && (options?.shouldStart ? options.shouldStart() : true)
+  );
+  if (!isCallerWanted()) {
+    return { summary: fallbackText, summarized: false };
+  }
+
+  const subscriber: InFlightSummarySubscriber = { isWanted: isCallerWanted };
   const existing = scope.inFlight.get(key);
   if (existing) {
-    return existing;
+    existing.subscribers.add(subscriber);
+    const onAbort = () => {
+      if (!existing.hasActiveSubscriber()) {
+        existing.cancelQueuedWaiter?.();
+        if (!scope.nativeInFlight.has(key) && scope.inFlight.get(key) === existing) {
+          scope.inFlight.delete(key);
+        }
+      }
+    };
+    options?.signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await existing.promise;
+    } finally {
+      options?.signal?.removeEventListener('abort', onAbort);
+      existing.subscribers.delete(subscriber);
+    }
   }
 
   // Keep same-fingerprint single-flight aligned with real native execution lifetime, even after JS timeout/cooldown.
@@ -620,13 +682,40 @@ async function runCachedNativeProSummary(
   }
 
   const deadline = Date.now() + TASK_SUMMARY_TIMEOUT_MS;
+  const entry: InFlightSummaryEntry = {
+    promise: Promise.resolve({ summary: fallbackText, summarized: false }),
+    subscribers: new Set([subscriber]),
+    hasActiveSubscriber: () => Array.from(entry.subscribers).some((s) => s.isWanted()),
+  };
+  const onAbort = () => {
+    if (!entry.hasActiveSubscriber()) {
+      entry.cancelQueuedWaiter?.();
+      if (!scope.nativeInFlight.has(key) && scope.inFlight.get(key) === entry) {
+        scope.inFlight.delete(key);
+      }
+    }
+  };
+  options?.signal?.addEventListener('abort', onAbort, { once: true });
+
   const promise = (async (): Promise<NativeProTaskSummaryResult> => {
-    const acquired = !scope.disposed && scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT
-      ? ((scope.activeCount += 1), true)
-      : await acquireTaskSummarySlot(scope, deadline - Date.now());
-    if (!acquired || scope.disposed) {
-      if (acquired) releaseTaskSummarySlot(scope);
-      if (!scope.disposed) {
+    let slotOutcome: SlotAcquireOutcome;
+    if (scope.disposed || !entry.hasActiveSubscriber()) {
+      slotOutcome = 'cancelled';
+    } else if (scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT) {
+      scope.activeCount += 1;
+      slotOutcome = 'acquired';
+    } else {
+      slotOutcome = await acquireTaskSummarySlot(scope, deadline - Date.now(), {
+        isCancelled: () => !entry.hasActiveSubscriber(),
+        setCancelHook: (fn) => {
+          entry.cancelQueuedWaiter = fn;
+        },
+      });
+    }
+    if (slotOutcome !== 'acquired' || scope.disposed || !entry.hasActiveSubscriber()) {
+      if (slotOutcome === 'acquired') releaseTaskSummarySlot(scope);
+      // Stale/aborted queued items never invoke native and never write cooldown so re-entering viewport stays immediate.
+      if (slotOutcome === 'rejected' && !scope.disposed) {
         setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
       return { summary: fallbackText, summarized: false };
@@ -678,11 +767,14 @@ async function runCachedNativeProSummary(
     }
   })();
 
-  scope.inFlight.set(key, promise);
+  entry.promise = promise;
+  scope.inFlight.set(key, entry);
   try {
     return await promise;
   } finally {
-    if (scope.inFlight.get(key) === promise) {
+    options?.signal?.removeEventListener('abort', onAbort);
+    entry.subscribers.delete(subscriber);
+    if (scope.inFlight.get(key) === entry) {
       scope.inFlight.delete(key);
     }
   }
@@ -691,10 +783,11 @@ async function runCachedNativeProSummary(
 /**
  * Summarize a Task Mode card snippet through the optional native Pro on-device
  * AI bridge with content-addressed LRU caching, single-flight deduplication,
- * bounded concurrency and wait queue, and fail-open fallback to the cleaned text.
+ * bounded concurrency and cancellable wait queue, and fail-open fallback to the cleaned text.
  */
 export async function summarizeTaskSummaryViaNativePro(
   args: NativeProTaskSummaryArgs,
+  options?: NativeProTaskSummaryCallOptions,
 ): Promise<NativeProTaskSummaryResult> {
   const cleanedFallback = cleanGlobalTaskCardSummary(args.rawText);
   if (!cleanedFallback) return { summary: '', summarized: false };
@@ -712,7 +805,7 @@ export async function summarizeTaskSummaryViaNativePro(
     ...(args.status ? { status: args.status } : {}),
     ...(typeof args.round === 'number' ? { round: args.round } : {}),
     ...(args.locale ? { locale: args.locale } : {}),
-  }));
+  }), options);
 }
 
 export function buildLiveOverviewFingerprint(
