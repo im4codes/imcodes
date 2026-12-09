@@ -2377,8 +2377,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         const micBtn = document.querySelector('.btn-voice-embedded') as HTMLButtonElement | null;
         const primesBeforeMic = (window as any).__voiceCalls.prime;
         if (micBtn) {
-          micBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 6, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1 }));
-          micBtn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, pointerId: 6, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0 }));
+          const micRect = micBtn.getBoundingClientRect();
+          const mx = micRect.left + micRect.width / 2;
+          const my = micRect.top + micRect.height / 2;
+          micBtn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: mx, clientY: my, pointerId: 6, pointerType: 'touch', isPrimary: true, button: 0, buttons: 1 }));
+          micBtn.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true, clientX: mx, clientY: my, pointerId: 6, pointerType: 'touch', isPrimary: true, button: 0, buttons: 0 }));
           micBtn.click();
           await new Promise((r) => setTimeout(r, 20));
         }
