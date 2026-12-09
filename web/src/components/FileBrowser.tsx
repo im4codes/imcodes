@@ -31,6 +31,7 @@ import {
 import { FileBrowserListHeader, FileBrowserListToolbar } from './FileBrowserListChrome.js';
 import { useNodeGroupsNav } from './node-groups-nav.js';
 import { FileTypeIcon } from './FileTypeIcon.js';
+import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 import {
   areFsPathsEqual,
   buildChildFsPath,
@@ -814,6 +815,7 @@ export function FileBrowser({
   // path so rapidly switching between previews never shows a stale "Copied!"
   // badge on a file that wasn't the one the user copied.
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [breadcrumbExpanded, setBreadcrumbExpanded] = useState(false);
 
   // Editor state (logic lives in FileEditor component)
   const [isEditing, setIsEditing] = useState(() => {
@@ -3847,7 +3849,7 @@ export function FileBrowser({
     </div>
   ) : null;
 
-  const footer = hideFooter ? null : (
+  const footer = hideFooter || layout === 'panel' ? null : (
     <div class="fb-footer">
       {isMulti && selectedPaths.size > 0 && (
         <span class="fb-count">{t('file_browser.selected_count', { count: selectedPaths.size })}</span>
@@ -3856,13 +3858,6 @@ export function FileBrowser({
       {layout === 'modal' && (
         <button class="btn btn-secondary" onClick={onClose}>{t('common.cancel')}</button>
       )}
-      <button
-        class="btn btn-secondary fb-footer-copy-path"
-        title={currentLabel}
-        onClick={copyCurrentPath}
-      >
-        {copiedPath === currentLabel ? t('fileBrowser.copied') : t('fileBrowser.copyPath')}
-      </button>
       <button
         class="btn btn-primary"
         disabled={mode !== 'dir-only' && selectedPaths.size === 0}
@@ -4028,6 +4023,28 @@ export function FileBrowser({
     // Relative or unknown — single segment
     return [{ label, path: label }];
   }, [currentLabel]);
+
+  useEffect(() => {
+    setBreadcrumbExpanded(false);
+  }, [currentLabel]);
+
+  const breadcrumbDisplayItems = useMemo(() => {
+    const count = breadcrumbSegments.length;
+    if (breadcrumbExpanded || count <= 3) {
+      return breadcrumbSegments.map((seg, idx) => ({
+        kind: 'segment' as const,
+        seg,
+        isLast: idx === count - 1,
+      }));
+    }
+    const hiddenLabels = breadcrumbSegments.slice(1, -2).map((seg) => seg.label).join(' / ');
+    return [
+      { kind: 'segment' as const, seg: breadcrumbSegments[0], isLast: false },
+      { kind: 'ellipsis' as const, tooltip: hiddenLabels },
+      { kind: 'segment' as const, seg: breadcrumbSegments[count - 2], isLast: false },
+      { kind: 'segment' as const, seg: breadcrumbSegments[count - 1], isLast: true },
+    ];
+  }, [breadcrumbSegments, breadcrumbExpanded]);
 
   // Sentinels, not paths: the daemon resolves each to wherever it really lives
   // on the remote machine (a relocated Downloads, a localized XDG directory).
@@ -4211,16 +4228,30 @@ export function FileBrowser({
       </div>
       <div class="fb-breadcrumb-row" title={currentLabel}>
         <div class="fb-breadcrumb-segments">
-          {breadcrumbSegments.map((seg, i) => {
-            const isLast = i === breadcrumbSegments.length - 1;
+          {breadcrumbDisplayItems.map((item, i) => {
+            if (item.kind === 'ellipsis') {
+              return (
+                <>
+                  {i > 0 && <span class="fb-breadcrumb-sep">›</span>}
+                  <button
+                    type="button"
+                    class="fb-breadcrumb-ellipsis"
+                    data-testid="fb-breadcrumb-ellipsis"
+                    title={item.tooltip}
+                    aria-label={item.tooltip}
+                    onClick={() => setBreadcrumbExpanded(true)}
+                  >…</button>
+                </>
+              );
+            }
             return (
               <>
                 {i > 0 && <span class="fb-breadcrumb-sep">›</span>}
                 <span
-                  class={`fb-breadcrumb-seg${isLast ? ' active' : ''}`}
-                  title={seg.path}
-                  onClick={isLast ? undefined : () => navigateTo(seg.path)}
-                >{shortenPathSegment(seg.label, isLast ? 26 : 16)}</span>
+                  class={`fb-breadcrumb-seg${item.isLast ? ' active' : ''}`}
+                  title={item.seg.path}
+                  onClick={item.isLast ? undefined : () => navigateTo(item.seg.path)}
+                >{shortenPathSegment(item.seg.label, item.isLast ? 18 : 12)}</span>
               </>
             );
           })}
@@ -4228,20 +4259,28 @@ export function FileBrowser({
         <div class="fb-breadcrumb-actions">
           <button
             type="button"
-            class="fb-breadcrumb-action"
+            class={`fb-breadcrumb-action${copiedPath === currentLabel ? ' is-copied' : ''}`}
+            data-testid="fb-breadcrumb-copy-btn"
             title={currentLabel}
             aria-label={copiedPath === currentLabel ? t('fileBrowser.copied') : t('fileBrowser.copyPath')}
             onClick={copyCurrentPath}
-          >{copiedPath === currentLabel ? '✓' : '⧉'}</button>
+          >{copiedPath === currentLabel ? <CopiedIcon size={13} /> : <CopyIcon size={13} />}</button>
           {!hideBreadcrumbConfirm && (
             <button
               type="button"
               class="fb-breadcrumb-action is-primary"
+              data-testid="fb-breadcrumb-confirm-btn"
+              title={confirmLabel}
               aria-label={confirmLabel}
               disabled={(mode === 'dir-only' && isAtDrives)
                 || (mode !== 'dir-only' && selectedPaths.size === 0)}
               onClick={handleConfirm}
-            >✓</button>
+            >
+              <QuoteIcon size={13} />
+              {isMulti && selectedPaths.size > 0 && (
+                <span class="fb-breadcrumb-action-count" data-testid="fb-breadcrumb-confirm-count">{selectedPaths.size}</span>
+              )}
+            </button>
           )}
         </div>
       </div>

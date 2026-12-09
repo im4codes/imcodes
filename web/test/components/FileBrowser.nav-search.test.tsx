@@ -258,7 +258,7 @@ describe('FileBrowser nav quick search', () => {
     fireEvent.click(checkboxes[1]);
     expect(view.getByText('util.ts')).toBeTruthy();
 
-    fireEvent.click(view.container.querySelector('.fb-footer .btn-primary')!);
+    fireEvent.click(view.container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]')!);
     expect(onConfirm).toHaveBeenCalledWith(['/proj/src/deep/app.ts', '/proj/src/deep/util.ts']);
   });
 

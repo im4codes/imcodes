@@ -42,6 +42,7 @@ import {
 } from '../util/haptics.js';
 import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
 import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
+import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -6610,15 +6611,15 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     };
     switch (kind) {
       case 'copied':
-        return <svg {...props}><polyline points="20 6 9 17 4 12" /></svg>;
+        return <CopiedIcon class="chat-sel-btn-icon" />;
       case 'copy':
-        return <svg {...props}><rect x="9" y="9" width="13" height="13" rx="2" /><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" /></svg>;
+        return <CopyIcon class="chat-sel-btn-icon" />;
       case 'speak':
         return <svg {...props}><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" /><path d="M15.54 8.46a5 5 0 0 1 0 7.07" /></svg>;
       case 'stop':
         return <svg {...props}><rect x="6" y="6" width="12" height="12" rx="2" /></svg>;
       case 'quote':
-        return <svg {...props}><path d="M9 17H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4v8" /><path d="M21 17h-4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4v8" /></svg>;
+        return <QuoteIcon class="chat-sel-btn-icon" />;
       case 'quoteAll':
         return <svg {...props}><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>;
       case 'pin':

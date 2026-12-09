@@ -1696,7 +1696,7 @@ describe('FileBrowser', () => {
   it('multi-select: onConfirm receives all checked paths', async () => {
     const onConfirm = vi.fn();
     const { ws, respond } = makeWsFactory();
-    const { getByText } = render(
+    const { getByText, container } = render(
       <FileBrowser ws={ws} mode="file-multi" layout="panel" initialPath="/home/user" onConfirm={onConfirm} />,
     );
 
@@ -1713,7 +1713,10 @@ describe('FileBrowser', () => {
     fireEvent.click(getCheckbox('a.ts'));
     fireEvent.click(getCheckbox('b.ts'));
 
-    fireEvent.click(getByText('Insert 2'));
+    const confirmBtn = container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]') as HTMLButtonElement;
+    expect(confirmBtn.getAttribute('aria-label')).toBe('Insert 2');
+    expect(container.querySelector('[data-testid="fb-breadcrumb-confirm-count"]')?.textContent).toBe('2');
+    fireEvent.click(confirmBtn);
     expect(onConfirm).toHaveBeenCalledWith(
       expect.arrayContaining(['/home/user/a.ts', '/home/user/b.ts']),
     );
@@ -1751,40 +1754,75 @@ describe('FileBrowser', () => {
     expect(factory.fsListDir).toHaveBeenLastCalledWith(longSegmentPath, true, false);
   });
 
-  it('copies the current directory path from the footer next to Select', async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    const currentPath = '/home/user/some-extremely-long-folder-name-that-would-dominate-mobile/project';
-    Object.defineProperty(navigator, 'clipboard', {
-      configurable: true,
-      value: { writeText },
-    });
+  it('omits the bottom footer in panel mode and copies path via icon button beside Quote', async () => {
+    vi.useFakeTimers();
+    try {
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      const currentPath = '/home/user/some-extremely-long-folder-name-that-would-dominate-mobile/project';
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText },
+      });
+      const { ws, respond } = makeWsFactory();
+      const { container } = render(
+        <FileBrowser ws={ws} mode="file-multi" layout="panel" initialPath={currentPath} onConfirm={vi.fn()} />,
+      );
+
+      await act(async () => {
+        respond([{ name: 'proposal.md', isDir: false }], currentPath);
+      });
+
+      expect(container.querySelector('.fb-footer')).toBeNull();
+      expect(container.querySelector('.fb-current-path-strip')).toBeNull();
+
+      const copyButton = container.querySelector('[data-testid="fb-breadcrumb-copy-btn"]') as HTMLButtonElement;
+      const confirmButton = container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]') as HTMLButtonElement;
+      expect(copyButton).toBeTruthy();
+      expect(confirmButton).toBeTruthy();
+      expect(copyButton.nextElementSibling).toBe(confirmButton);
+      expect(copyButton.querySelector('svg')).toBeTruthy();
+      expect(confirmButton.querySelector('svg')).toBeTruthy();
+      expect(copyButton.textContent).toBe('');
+      expect(copyButton.getAttribute('aria-label')).toBe('Copy path');
+      expect(copyButton.classList.contains('is-copied')).toBe(false);
+
+      await act(async () => {
+        fireEvent.click(copyButton);
+        await Promise.resolve();
+      });
+
+      expect(writeText).toHaveBeenCalledWith(currentPath);
+      expect(copyButton.getAttribute('aria-label')).toBe('Copied!');
+      expect(copyButton.classList.contains('is-copied')).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(1500);
+      });
+      expect(copyButton.getAttribute('aria-label')).toBe('Copy path');
+      expect(copyButton.classList.contains('is-copied')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps modal footer with Cancel and primary confirm button without footer copy-path button', async () => {
     const { ws, respond } = makeWsFactory();
-    const { getByText, container } = render(
-      <FileBrowser ws={ws} mode="file-multi" layout="panel" initialPath={currentPath} onConfirm={vi.fn()} />,
+    const { container, getByText } = render(
+      <FileBrowser ws={ws} mode="dir-only" layout="modal" initialPath="/home/user" onConfirm={vi.fn()} onClose={vi.fn()} />,
     );
 
     await act(async () => {
-      respond([{ name: 'proposal.md', isDir: false }], currentPath);
+      respond([], '/home/user');
     });
 
     const footer = container.querySelector('.fb-footer') as HTMLElement;
-    const copyButton = getByText('Copy path') as HTMLButtonElement;
-    const selectButton = getByText('Select') as HTMLButtonElement;
-
-    expect(container.querySelector('.fb-current-path-strip')).toBeNull();
-    expect(copyButton.parentElement).toBe(footer);
-    expect(copyButton.nextElementSibling).toBe(selectButton);
-
-    await act(async () => {
-      fireEvent.click(copyButton);
-      await Promise.resolve();
-    });
-
-    expect(writeText).toHaveBeenCalledWith(currentPath);
-    await waitFor(() => expect(getByText('Copied!')).toBeDefined());
+    expect(footer).toBeTruthy();
+    expect(footer.querySelector('.fb-footer-copy-path')).toBeNull();
+    expect(getByText('Cancel')).toBeTruthy();
+    expect(getByText('Select')).toBeTruthy();
   });
 
-  it('keeps desktop copy-path and select actions visible beside the current path', async () => {
+  it('keeps copy-path and quote icon actions visible beside the current path', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     const onConfirm = vi.fn();
     const currentPath = '/home/user/projects';
@@ -1805,6 +1843,10 @@ describe('FileBrowser', () => {
     const [copyButton, selectButton] = Array.from(actions.querySelectorAll<HTMLButtonElement>('button'));
     expect(copyButton?.getAttribute('aria-label')).toBe('Copy path');
     expect(selectButton?.getAttribute('aria-label')).toBe('Select');
+    expect(copyButton?.querySelector('svg')).toBeTruthy();
+    expect(selectButton?.querySelector('svg')).toBeTruthy();
+    expect(copyButton?.textContent).toBe('');
+    expect(selectButton?.textContent).toBe('');
 
     await act(async () => {
       copyButton?.click();
@@ -1818,7 +1860,7 @@ describe('FileBrowser', () => {
 
   it('deselects a path when clicked again in multi-select', async () => {
     const { ws, respond } = makeWsFactory();
-    const { getByText } = render(
+    const { getByText, container } = render(
       <FileBrowser ws={ws} mode="file-multi" layout="panel" initialPath="/home/user" onConfirm={vi.fn()} />,
     );
 
@@ -1829,10 +1871,109 @@ describe('FileBrowser', () => {
     // In file-multi mode, selection is via checkbox only (not row click)
     const checkbox = getByText('a.ts').closest('.fb-node')!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     fireEvent.click(checkbox);  // select (Insert 1)
+    expect(container.querySelector('[data-testid="fb-breadcrumb-confirm-count"]')?.textContent).toBe('1');
     fireEvent.click(checkbox);  // deselect → back to Select
 
-    // When nothing is selected, button reverts to 'Select' label
-    expect(getByText('Select')).toBeDefined();
+    const confirmBtn = container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]') as HTMLButtonElement;
+    expect(confirmBtn.getAttribute('aria-label')).toBe('Select');
+    expect(confirmBtn.disabled).toBe(true);
+    expect(container.querySelector('[data-testid="fb-breadcrumb-confirm-count"]')).toBeNull();
+  });
+
+  it('middle-collapses deep breadcrumb paths (>3 segments), expands on click, and leaves <=3 segment paths uncollapsed', async () => {
+    const deepPath = '/home/user/workspace/packages/core/src';
+    const { ws, respond } = makeWsFactory();
+    const { container } = render(
+      <FileBrowser ws={ws} mode="dir-only" layout="panel" initialPath={deepPath} onConfirm={vi.fn()} />,
+    );
+
+    await act(async () => {
+      respond([], deepPath);
+    });
+
+    const segTexts = () => Array.from(container.querySelectorAll('.fb-breadcrumb-seg')).map((el) => el.textContent);
+    expect(segTexts()).toEqual(['/', 'core', 'src']);
+    const ellipsis = container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]') as HTMLButtonElement;
+    expect(ellipsis).toBeTruthy();
+    expect(ellipsis.textContent).toBe('…');
+    expect(ellipsis.getAttribute('title')).toBe('home / user / workspace / packages');
+
+    // Expand intermediate segments via ellipsis click
+    fireEvent.click(ellipsis);
+    expect(container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeNull();
+    expect(segTexts()).toEqual(['/', 'home', 'user', 'workspace', 'packages', 'core', 'src']);
+
+    // Navigating to another deep path resets expansion back to collapsed state
+    const firstSeg = container.querySelector('.fb-breadcrumb-seg[title="/"]') as HTMLElement;
+    await act(async () => {
+      fireEvent.click(firstSeg);
+    });
+    await act(async () => {
+      respond([], '/a/b/c/d');
+    });
+    expect(container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeTruthy();
+    expect(segTexts()).toEqual(['/', 'c', 'd']);
+
+    // <= 3 segments never render ellipsis
+    await act(async () => {
+      fireEvent.click(container.querySelector('.fb-breadcrumb-seg[title="/"]') as HTMLElement);
+    });
+    await act(async () => {
+      respond([], '/a/b');
+    });
+    expect(container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeNull();
+    expect(segTexts()).toEqual(['/', 'a', 'b']);
+  });
+
+  it('middle-collapses Windows and CJK deep breadcrumb paths while keeping actions intact', async () => {
+    const winPath = 'C:\\Users\\alice\\Documents\\workspace\\project';
+    const winHarness = makeWsFactory();
+    const winView = render(
+      <FileBrowser ws={winHarness.ws} mode="dir-only" layout="panel" initialPath={winPath} onConfirm={vi.fn()} />,
+    );
+    await act(async () => {
+      winHarness.respond([], winPath);
+    });
+    expect(winView.container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeTruthy();
+    expect(Array.from(winView.container.querySelectorAll('.fb-breadcrumb-seg')).map((el) => el.textContent)).toEqual([
+      'C:\\', 'workspace', 'project',
+    ]);
+    expect(winView.container.querySelector('[data-testid="fb-breadcrumb-copy-btn"]')).toBeTruthy();
+    expect(winView.container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]')).toBeTruthy();
+
+    const cjkPath = '/用户目录/研发工作区/非常长的中文项目目录名称需要缩短显示/子目录/文档';
+    const cjkHarness = makeWsFactory();
+    const cjkView = render(
+      <FileBrowser ws={cjkHarness.ws} mode="dir-only" layout="panel" initialPath={cjkPath} onConfirm={vi.fn()} />,
+    );
+    await act(async () => {
+      cjkHarness.respond([], cjkPath);
+    });
+    expect(cjkView.container.querySelector('[data-testid="fb-breadcrumb-ellipsis"]')).toBeTruthy();
+    const cjkSegs = Array.from(cjkView.container.querySelectorAll('.fb-breadcrumb-seg')).map((el) => el.textContent);
+    expect(cjkSegs).toEqual(['/', '子目录', '文档']);
+  });
+
+  it('keeps Copy button when hideBreadcrumbConfirm hides Quote button, and verifies unified icon/CSS contracts', async () => {
+    const { ws, respond } = makeWsFactory();
+    const { container } = render(
+      <FileBrowser ws={ws} mode="file-single" layout="panel" initialPath="/home/user" hideBreadcrumbConfirm onConfirm={vi.fn()} />,
+    );
+    await act(async () => {
+      respond([], '/home/user');
+    });
+
+    expect(container.querySelector('[data-testid="fb-breadcrumb-copy-btn"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]')).toBeNull();
+
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const fbSrc = readFileSync(resolve(__dirname, '../../src/components/FileBrowser.tsx'), 'utf8');
+    const chatSrc = readFileSync(resolve(__dirname, '../../src/components/ChatView.tsx'), 'utf8');
+    const cssSrc = readFileSync(resolve(__dirname, '../../src/styles.css'), 'utf8');
+    expect(fbSrc).toContain("from './ActionIcons.js'");
+    expect(chatSrc).toContain("from './ActionIcons.js'");
+    expect(cssSrc).not.toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.fb-breadcrumb-actions\s*\{\s*display:\s*none/);
   });
 
   it('shows already-inserted badge for paths in alreadyInserted', async () => {
