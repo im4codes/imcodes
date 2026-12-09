@@ -6760,7 +6760,7 @@ html.native-ios-mac .chat-dl-btn {
 .controlled-nodes-control-toggle[aria-expanded="true"] {
   background: var(--nd-pill-selected);
   border-color: rgba(255, 255, 255, 0.34);
-  color: #ffffff;
+  color: #f8fafc;
 }
 .controlled-nodes-control-toggle[aria-expanded="true"]::after {
   transform: rotate(-135deg) translateY(-1px);
@@ -26852,7 +26852,7 @@ button.quick-agent-delegation-preset.active {
     padding: 0 6px;
     font-size: 13px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    border-bottom: 1px dashed rgba(255, 255, 255, 0.34);
+    border-bottom: 1px dashed rgba(148, 163, 184, 0.85);
     background: rgba(255, 255, 255, 0.06);
     text-overflow: ellipsis;
     box-sizing: border-box;

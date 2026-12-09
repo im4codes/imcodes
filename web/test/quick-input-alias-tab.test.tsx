@@ -354,8 +354,8 @@ describe('QuickInputPanel — 别名 tab', () => {
     expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*min-width:\s*0/);
     expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*min-height:\s*32px/);
     expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*border-radius:\s*8px/);
-    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*border:\s*1px solid rgba\(125,211,252,0\.18\)/);
-    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*background:\s*rgba\(15,23,42,0\.72\)/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*border:\s*1px solid rgba\(255,255,255,0\.14\)/);
+    expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s*\{[^}]*background:\s*rgba\(255,255,255,0\.05\)/);
 
     // Single-line ellipsis truncation on .qp-pill-text
     expect(cssContent).toMatch(/\.qp-pill\.qp-alias-item\s+\.qp-pill-text\s*\{[^}]*white-space:\s*nowrap/);
