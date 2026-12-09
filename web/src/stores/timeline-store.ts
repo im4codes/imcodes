@@ -31,8 +31,13 @@ interface TimelineStoreEntry {
 }
 
 const stores = new Map<string, TimelineStoreEntry>();
+let onStoreIdleCallback: ((cacheKey: string) => void) | null = null;
 
-function createStore(): TimelineStoreEntry {
+export function setOnTimelineStoreIdle(cb: ((cacheKey: string) => void) | null): void {
+  onStoreIdleCallback = cb;
+}
+
+function createStore(cacheKey: string): TimelineStoreEntry {
   let snapshot: TimelineStoreSnapshot = { events: [], epoch: 0, seq: 0 };
   const listeners = new Set<() => void>();
   const publish = (next: TimelineStoreSnapshot): void => {
@@ -53,11 +58,27 @@ function createStore(): TimelineStoreEntry {
     publish({ events: bounded, epoch, seq });
     return true;
   };
-  return {
+  const entry: TimelineStoreEntry = {
     hasListeners: () => listeners.size > 0,
     store: {
       getSnapshot: () => snapshot,
-      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+      subscribe: (listener) => {
+        const current = stores.get(cacheKey);
+        if (current && current !== entry) {
+          return current.store.subscribe(listener);
+        }
+        if (!current) {
+          stores.set(cacheKey, entry);
+        }
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+          if (listeners.size === 0) {
+            evictOverflowIdleStores();
+            onStoreIdleCallback?.(cacheKey);
+          }
+        };
+      },
       ingest: (event, maxEvents = 300) => merge([event], maxEvents),
       merge,
       replace: (events, epoch = 0, seq = 0, maxEvents = 300) => {
@@ -78,6 +99,7 @@ function createStore(): TimelineStoreEntry {
       reset: () => publish({ events: markTimelineHistoryReset([]), epoch: 0, seq: 0 }),
     },
   };
+  return entry;
 }
 
 function touchStoreEntry(cacheKey: string, entry: TimelineStoreEntry): void {
@@ -85,22 +107,21 @@ function touchStoreEntry(cacheKey: string, entry: TimelineStoreEntry): void {
   stores.set(cacheKey, entry);
 }
 
-function evictOverflowIdleStores(): void {
+function evictOverflowIdleStores(protectedKey?: string): void {
   if (stores.size <= MAX_TIMELINE_STORES) return;
   for (const [key, entry] of stores) {
     if (stores.size <= MAX_TIMELINE_STORES) break;
-    if (!entry.hasListeners()) {
-      stores.delete(key);
-    }
+    if (key === protectedKey || entry.hasListeners()) continue;
+    stores.delete(key);
   }
 }
 
 export function getTimelineStore(cacheKey: string): TimelineStore {
   let entry = stores.get(cacheKey);
   if (!entry) {
-    entry = createStore();
+    entry = createStore(cacheKey);
     stores.set(cacheKey, entry);
-    evictOverflowIdleStores();
+    evictOverflowIdleStores(cacheKey);
   } else {
     touchStoreEntry(cacheKey, entry);
   }

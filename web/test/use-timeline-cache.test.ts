@@ -33,7 +33,12 @@ import {
   pruneIdleTimelineCaches,
   useTimeline,
 } from '../src/hooks/useTimeline.js';
-import { getTimelineStore, getTimelineStoreKeys, peekTimelineStore } from '../src/stores/timeline-store.js';
+import {
+  getTimelineStore,
+  getTimelineStoreKeys,
+  hasTimelineStoreSubscribers,
+  peekTimelineStore,
+} from '../src/stores/timeline-store.js';
 
 function makeEvents(sessionId: string, count: number): TimelineEvent[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -5102,6 +5107,112 @@ describe('useTimeline window-isolated cache bounds', () => {
       } else {
         document.documentElement.setAttribute('data-native-platform', prevPlatform);
       }
+    }
+  });
+
+  it('keeps the 25th active subscriber bound to canonical store across memory-warning and converges idle excess on unsubscribe', () => {
+    const unsubs: Array<() => void> = [];
+    try {
+      for (let i = 0; i < 24; i += 1) {
+        const key = `srv:deck_active_full_${i}`;
+        unsubs.push(getTimelineStore(key).subscribe(() => {}));
+        __setTimelineCacheForTests(key, makeEvents(`deck_active_full_${i}`, 1));
+      }
+
+      const key25 = 'srv:deck_active_full_24';
+      const listener25 = vi.fn();
+      const unsub25 = getTimelineStore(key25).subscribe(listener25);
+      unsubs.push(unsub25);
+
+      expect(getTimelineStoreKeys()).toContain(key25);
+      expect(getTimelineStoreKeys()).toHaveLength(25);
+      expect(hasTimelineStoreSubscribers(key25)).toBe(true);
+
+      __setTimelineCacheForTests(key25, makeEvents('deck_active_full_24', 2));
+      expect(listener25).toHaveBeenCalled();
+      expect(__getTimelineCacheForTests(key25)).toHaveLength(2);
+
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(__getTimelineCacheForTests(key25)).toHaveLength(2);
+      expect(getTimelineStoreKeys()).toContain(key25);
+
+      // Unsubscribing the 25th entry converges both stores and eventsCache back down to 24.
+      unsub25();
+      unsubs.pop();
+      expect(getTimelineStoreKeys()).toHaveLength(24);
+      expect(getTimelineStoreKeys()).not.toContain(key25);
+      expect(__getTimelineCacheKeysForTests()).toHaveLength(24);
+      expect(__getTimelineCacheForTests(key25)).toBeUndefined();
+    } finally {
+      for (const unsub of unsubs) unsub();
+    }
+  });
+
+  it('drains and persists frame-coalesced durable events before imcodes:memory-warning or LRU eviction drops idle cache', () => {
+    const putSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    __clearPersistedTimelineSnapshotsForTests();
+    try {
+      // 1. memory-warning before next animation frame flushes queued durable tool.call
+      ingestTimelineEventForCache({
+        eventId: 'tool-mw-1',
+        sessionId: 'deck_idle_mw_tool',
+        ts: 1000,
+        epoch: 1,
+        seq: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.call',
+        payload: { tool: 'bash' },
+      }, 'srv');
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+
+      const mwPersistedIds = putSpy.mock.calls.flatMap((args) => (args[0] as TimelineEvent[]).map((e) => e.eventId));
+      expect(mwPersistedIds).toContain('tool-mw-1');
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv:deck_idle_mw_tool')).toContain('tool-mw-1');
+      expect(__getTimelineCacheForTests('srv:deck_idle_mw_tool')).toBeUndefined();
+
+      // 2. LRU eviction before next animation frame flushes queued durable tool.result
+      putSpy.mockClear();
+      __setTimelineCacheForTests('srv:deck_lru_tool_victim', makeEvents('deck_lru_tool_victim', 1));
+      ingestTimelineEventForCache({
+        eventId: 'tool-lru-1',
+        sessionId: 'deck_lru_tool_victim',
+        ts: 2000,
+        epoch: 1,
+        seq: 2,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.result',
+        payload: { output: 'ok' },
+      }, 'srv');
+      for (let i = 0; i < 24; i += 1) {
+        __setTimelineCacheForTests(`srv:deck_lru_filler_${i}`, makeEvents(`deck_lru_filler_${i}`, 1));
+      }
+
+      const lruPersistedIds = putSpy.mock.calls.flatMap((args) => (args[0] as TimelineEvent[]).map((e) => e.eventId));
+      expect(lruPersistedIds).toContain('tool-lru-1');
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv:deck_lru_tool_victim')).toContain('tool-lru-1');
+      expect(__getTimelineCacheForTests('srv:deck_lru_tool_victim')).toBeUndefined();
+
+      // 3. Incognito idle session queued events still never persist on memory-warning eviction
+      putSpy.mockClear();
+      ingestTimelineEventForCache({
+        eventId: 'tool-incog-1',
+        sessionId: 'deck_incog_mw_tool',
+        ts: 3000,
+        epoch: 1,
+        seq: 1,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'tool.call',
+        payload: { tool: 'secret', incognito: true },
+      }, 'srv');
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      const incogPersistedIds = putSpy.mock.calls.flatMap((args) => (args[0] as TimelineEvent[]).map((e) => e.eventId));
+      expect(incogPersistedIds).not.toContain('tool-incog-1');
+      expect(localStorage.getItem('rcc_timeline_snapshot:srv:deck_incog_mw_tool')).toBeNull();
+    } finally {
+      __clearPersistedTimelineSnapshotsForTests();
     }
   });
 });

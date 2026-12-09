@@ -115,6 +115,7 @@ import {
   getTimelineStore,
   hasTimelineStoreSubscribers,
   pruneIdleTimelineStores,
+  setOnTimelineStoreIdle,
   __resetTimelineStoresForTests,
 } from '../stores/timeline-store.js';
 import {
@@ -1015,7 +1016,7 @@ function normalizeForEcho(text: string): string {
     .replace(/\s+/g, ' ');
 }
 
-function evictCacheKeyResources(cacheKey: string): void {
+function clearEvictedCacheKeyState(cacheKey: string): void {
   eventsCache.delete(cacheKey);
   pendingTimelineCacheIngests.delete(cacheKey);
   discardPendingTimelineSnapshotPersist(cacheKey);
@@ -1026,14 +1027,48 @@ function evictCacheKeyResources(cacheKey: string): void {
   evictTimelineStoreIfIdle(cacheKey);
 }
 
+function flushAndEvictCacheKeyResources(cacheKey: string): void {
+  const bucket = pendingTimelineCacheIngests.get(cacheKey);
+  if (bucket) {
+    pendingTimelineCacheIngests.delete(cacheKey);
+    if (pendingTimelineCacheIngests.size === 0 && pendingTimelineCacheIngestCancel) {
+      const cancel = pendingTimelineCacheIngestCancel;
+      pendingTimelineCacheIngestCancel = null;
+      cancel();
+    }
+    const incoming = [...bucket.values()].filter((event) => !shouldDropIncomingTimelineEvent(cacheKey, event));
+    if (incoming.length > 0) {
+      const cached = eventsCache.get(cacheKey);
+      const existing = cached !== undefined
+        ? cached
+        : (isCacheKeyIncognito(cacheKey) ? [] : loadPersistedTimelineSnapshotWithFallback(cacheKey));
+      const merged = mergeTimelineEventsForWindow(existing, incoming, retainedTimelineMergeLimit(existing));
+      if (merged !== existing && !isCacheKeyIncognito(cacheKey)) {
+        const tail = getPersistableTimelineTail(merged);
+        if (tail.length > 0 && !areTimelineSnapshotTailsSame(lastWrittenTimelineSnapshotTails.get(cacheKey), tail)) {
+          pendingTimelineSnapshotTails.set(cacheKey, tail);
+        }
+      }
+      persistTimelineEvents(cacheKey, incoming);
+      signalWriteBatcher.flush();
+    }
+  }
+  flushTimelineSnapshotPersist(cacheKey);
+  clearEvictedCacheKeyState(cacheKey);
+}
+
 function enforceEventsCacheLimit(protectedKey?: string): void {
   if (eventsCache.size <= MAX_CACHED_SESSIONS) return;
   for (const key of eventsCache.keys()) {
     if (eventsCache.size <= MAX_CACHED_SESSIONS) break;
     if (key === protectedKey || hasTimelineStoreSubscribers(key)) continue;
-    evictCacheKeyResources(key);
+    flushAndEvictCacheKeyResources(key);
   }
 }
+
+setOnTimelineStoreIdle(() => {
+  enforceEventsCacheLimit();
+});
 
 function setEventsCacheEntry(cacheKey: string, events: TimelineEvent[]): void {
   eventsCache.delete(cacheKey);
@@ -1054,7 +1089,7 @@ export function pruneIdleTimelineCaches(activeKeys?: ReadonlySet<string>): strin
   const evicted: string[] = [];
   for (const key of candidateKeys) {
     if (activeKeys?.has(key) || hasTimelineStoreSubscribers(key)) continue;
-    evictCacheKeyResources(key);
+    flushAndEvictCacheKeyResources(key);
     evicted.push(key);
   }
   pruneIdleTimelineStores(activeKeys);
@@ -1581,7 +1616,7 @@ function loadPersistedTimelineSnapshotWithFallback(
 function promoteBareCacheEntryToScoped(cacheKey: string, rawSessionId: string, events: TimelineEvent[]): TimelineEvent[] {
   discardPendingTimelineSnapshotPersist(rawSessionId);
   setEventsCacheEntry(cacheKey, events);
-  evictCacheKeyResources(rawSessionId);
+  clearEvictedCacheKeyState(rawSessionId);
   scheduleTimelineSnapshotPersist(cacheKey, events);
   return events;
 }
