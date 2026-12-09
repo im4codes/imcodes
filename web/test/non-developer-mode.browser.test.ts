@@ -743,8 +743,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const here = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
-    const buildCardsHtml = (nonDev: boolean) => `<!doctype html>
-      <html>
+    const buildCardsHtml = (nonDev: boolean, androidNarrow = false) => `<!doctype html>
+      <html ${androidNarrow ? 'data-native-platform="android"' : ''}>
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -758,7 +758,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                   <button type="button" class="subsession-close-all-strip">×</button>
                   <div class="subsession-bar">
                     <button type="button" class="subsession-card has-seq mobile open focused subcard-running-pulse">
-                      <sup class="subsession-card-seq">1</sup>
+                      <sup class="subsession-card-seq">10</sup>
                       <span class="subsession-card-icon">cc</span>
                       <span class="subsession-card-label">ArchitectureReview</span>
                       <sub class="subsession-card-team">T</sub>
@@ -767,9 +767,10 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                       <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:65%"></span></span>
                     </button>
                     <button type="button" class="subsession-card has-seq mobile">
-                      <sup class="subsession-card-seq">2</sup>
+                      <sup class="subsession-card-seq">20</sup>
                       <span class="subsession-card-icon">cx</span>
                       <span class="subsession-card-label">CodexExecutor</span>
+                      <sub class="subsession-card-team">T</sub>
                       <span class="subsession-card-model">gpt-5.3-codex</span>
                       <span class="subsession-card-badge">…</span>
                       <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:40%"></span></span>
@@ -781,6 +782,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                       <sub class="subsession-card-team">T</sub>
                       <span class="subsession-card-model">gemini-2.5-pro</span>
                       <span class="subsession-card-badge">⚠️</span>
+                      <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:85%"></span></span>
                     </button>
                     <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">4</sup><span class="subsession-card-icon">cc</span><span class="subsession-card-label">SubFour</span><span class="subsession-card-model">haiku-4-5</span></button>
                     <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">5</sup><span class="subsession-card-icon">cx</span><span class="subsession-card-label">SubFive</span><span class="subsession-card-model">o4-mini</span></button>
@@ -797,13 +799,19 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
-      for (const viewport of [{ width: 375, height: 812 }, { width: 1280, height: 800 }]) {
+      for (const cfg of [
+        { width: 375, height: 812, androidNarrow: false },
+        { width: 390, height: 844, androidNarrow: false },
+        { width: 375, height: 812, androidNarrow: true },
+        { width: 1280, height: 800, androidNarrow: false },
+      ]) {
+        const viewport = { width: cfg.width, height: cfg.height };
         const page = await browser.newPage({
           ...(viewport.width <= 430 ? devices['iPhone 13 mini'] : {}),
           viewport,
         });
         try {
-          await page.setContent(buildCardsHtml(true));
+          await page.setContent(buildCardsHtml(true, cfg.androidNarrow));
           const report = await page.evaluate(() => {
             const vw = window.innerWidth;
             const bar = document.querySelector('.subsession-bar') as HTMLElement;
@@ -840,8 +848,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                 for (let j = i + 1; j < parts.length; j += 1) {
                   const a = parts[i]!.rect;
                   const b = parts[j]!.rect;
-                  if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
-                    && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+                  if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.1
+                    && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.1) {
                     childOverlaps.push(`${parts[i]!.sel}<->${parts[j]!.sel}`);
                   }
                 }
@@ -877,30 +885,31 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             };
           });
 
-          expect(report.docOverflow).toBe(false);
-          expect(report.barRadius).toBe('14px');
-          if (viewport.width <= 430) {
-            expect(report.barScrollable).toBe(true);
+          const tag = `vp=${viewport.width} android=${cfg.androidNarrow}`;
+          expect(report.docOverflow, tag).toBe(false);
+          expect(report.barRadius, tag).toBe('14px');
+          if (viewport.width <= 430 && !cfg.androidNarrow) {
+            expect(report.barScrollable, tag).toBe(true);
           }
-          expect(report.cardReports.length).toBe(8);
+          expect(report.cardReports.length, tag).toBe(8);
           for (const c of report.cardReports) {
-            expect(c.flexDirection, `vp=${viewport.width} card=${c.idx}`).toBe('column');
-            expect(c.width, `vp=${viewport.width} card=${c.idx} compact width`).toBeLessThanOrEqual(68);
-            expect(c.borderTopWidth, `vp=${viewport.width} card=${c.idx}`).toBe('0px');
-            expect(c.transform, `vp=${viewport.width} card=${c.idx}`).toBe('none');
-            expect(c.labelTop!, `vp=${viewport.width} card=${c.idx}`).toBeGreaterThanOrEqual(c.iconBottom! - 2);
-            expect(c.modelTop!, `vp=${viewport.width} card=${c.idx}`).toBeGreaterThanOrEqual(c.labelBottom! - 2);
-            expect(c.labelWidth!, `vp=${viewport.width} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
-            expect(c.modelWidth!, `vp=${viewport.width} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
-            expect(c.labelEllipsis).toBe('ellipsis');
-            expect(c.modelEllipsis).toBe('ellipsis');
-            expect(c.clippedTop, `vp=${viewport.width} card=${c.idx} clippedTop`).toBe(false);
-            expect(c.clippedBottom, `vp=${viewport.width} card=${c.idx} clippedBottom`).toBe(false);
-            expect(c.childOverlaps, `vp=${viewport.width} card=${c.idx} overlaps`).toEqual([]);
+            expect(c.flexDirection, `${tag} card=${c.idx}`).toBe('column');
+            expect(c.width, `${tag} card=${c.idx} compact width`).toBeLessThanOrEqual(cfg.androidNarrow ? 48 : 68);
+            expect(c.borderTopWidth, `${tag} card=${c.idx}`).toBe('0px');
+            expect(c.transform, `${tag} card=${c.idx}`).toBe('none');
+            expect(c.labelTop!, `${tag} card=${c.idx}`).toBeGreaterThanOrEqual(c.iconBottom! - 2);
+            expect(c.modelTop!, `${tag} card=${c.idx}`).toBeGreaterThanOrEqual(c.labelBottom! - 2);
+            expect(c.labelWidth!, `${tag} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
+            expect(c.modelWidth!, `${tag} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
+            expect(c.labelEllipsis, `${tag} card=${c.idx}`).toBe('ellipsis');
+            expect(c.modelEllipsis, `${tag} card=${c.idx}`).toBe('ellipsis');
+            expect(c.clippedTop, `${tag} card=${c.idx} clippedTop`).toBe(false);
+            expect(c.clippedBottom, `${tag} card=${c.idx} clippedBottom`).toBe(false);
+            expect(c.childOverlaps, `${tag} card=${c.idx} overlaps`).toEqual([]);
           }
 
           // Developer Mode baseline remains untouched when data-non-developer-mode is absent
-          if (viewport.width === 375) {
+          if (viewport.width === 375 && !cfg.androidNarrow) {
             await page.setContent(buildCardsHtml(false));
             const devOpenCard = await page.evaluate(() => {
               const card = document.querySelector('.subsession-card.open') as HTMLElement;

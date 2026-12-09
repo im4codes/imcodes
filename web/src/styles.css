@@ -34304,8 +34304,8 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
   align-items: center;
   justify-content: center;
   gap: 2px;
-  min-height: 50px;
-  padding: 6px 4px 11px;
+  min-height: 54px;
+  padding: 6px 4px 16px;
   border: 0;
   border-top: 0;
   border-radius: 10px;
@@ -34409,20 +34409,12 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
 }
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-ctx {
-  left: 8px;
-  right: 8px;
-  bottom: 2px;
+  left: 6px;
+  right: 6px;
+  bottom: 11px;
   height: 2px;
   background: rgba(255, 255, 255, 0.08);
   box-shadow: none;
-}
-
-.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail).has-seq .subsession-card-ctx {
-  left: 16px;
-}
-
-.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail):has(.subsession-card-team) .subsession-card-ctx {
-  right: 16px;
 }
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-ctx-fill {
