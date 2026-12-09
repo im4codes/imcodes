@@ -9841,26 +9841,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (press.pointerType === 'touch') {
       lastEmbeddedTouchPointerTsRef.current = Date.now();
     }
-    cancelEmbeddedVoiceTimer();
     const prevStatus = press.status;
-    press.status = 'idle';
-    press.pointerId = null;
+    clearEmbeddedVoicePress({ keepSuppression: true });
     if (prevStatus === 'cancelled' || prevStatus === 'long_pressed') {
       armEmbeddedVoiceClickSuppression();
       return;
     }
-    if (prevStatus !== 'active' || inputDisabledRef.current) return;
+    if (prevStatus !== 'active' || inputDisabledRef.current) {
+      clearEmbeddedVoiceClickSuppression();
+      return;
+    }
     if (isClientPointOutsideButton(e.currentTarget, e.clientX, e.clientY)) {
       armEmbeddedVoiceClickSuppression();
       return;
     }
     armEmbeddedVoiceClickSuppression();
     handleVoiceButtonActivate();
-  }, [armEmbeddedVoiceClickSuppression, cancelEmbeddedVoiceTimer, handleVoiceButtonActivate, isClientPointOutsideButton]);
+  }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress, handleVoiceButtonActivate, isClientPointOutsideButton]);
 
   const handleEmbeddedVoicePointerCancel = useCallback((e: JSX.TargetedPointerEvent<HTMLButtonElement>) => {
     const press = embeddedVoicePressRef.current;
     if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    }
     const hadGesture = press.status !== 'idle';
     clearEmbeddedVoicePress({ keepSuppression: hadGesture });
     if (hadGesture) {
@@ -9879,6 +9883,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         // Ignore synthetic events.
       }
     }
+    if (press.pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    }
     clearEmbeddedVoicePress({ keepSuppression: true });
     armEmbeddedVoiceClickSuppression();
   }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress]);
@@ -9887,6 +9894,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const press = embeddedVoicePressRef.current;
     if (press.status !== 'active') return;
     if (press.pointerId !== null && e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    if (press.pointerType === 'touch') {
+      lastEmbeddedTouchPointerTsRef.current = Date.now();
+    }
     clearEmbeddedVoicePress({ keepSuppression: true });
     armEmbeddedVoiceClickSuppression();
   }, [armEmbeddedVoiceClickSuppression, clearEmbeddedVoicePress]);

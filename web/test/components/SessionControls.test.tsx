@@ -15207,6 +15207,22 @@ afterEach(() => {
         fireEvent.contextMenu(getEmbeddedMic(), { button: 2 });
         expect(saveUserPrefMock).toHaveBeenLastCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true);
 
+        // Touch long-press + pointerup WITHOUT trailing click -> guard still suppresses immediate touch contextmenu,
+        // AND once >1200ms elapses a real mouse button=2 + contextmenu toggles cleanly (no stale pointerType='touch' leak!)
+        const saveBeforeNoClickHold = saveUserPrefMock.mock.calls.length;
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 141, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        await vi.advanceTimersByTimeAsync(460);
+        expect(saveUserPrefMock).toHaveBeenCalledTimes(saveBeforeNoClickHold + 1);
+        expect(saveUserPrefMock).toHaveBeenLastCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, false);
+        dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 141, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
+        fireEvent.contextMenu(getEmbeddedMic(), { button: 2 });
+        expect(saveUserPrefMock).toHaveBeenCalledTimes(saveBeforeNoClickHold + 1);
+        await vi.advanceTimersByTimeAsync(1300);
+        dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 142, button: 2, pointerType: 'mouse', clientX: 20, clientY: 20 });
+        fireEvent.contextMenu(getEmbeddedMic(), { button: 2 });
+        expect(saveUserPrefMock).toHaveBeenCalledTimes(saveBeforeNoClickHold + 2);
+        expect(saveUserPrefMock).toHaveBeenLastCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true);
+
         // Short tap restarts inline dictation, then long-press turns auto-dictate OFF AND stops active dictation cleanly
         dispatchMicPointer(getEmbeddedMic(), 'pointerdown', { pointerId: 15, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
         dispatchMicPointer(getEmbeddedMic(), 'pointerup', { pointerId: 15, button: 0, pointerType: 'touch', clientX: 20, clientY: 20 });
