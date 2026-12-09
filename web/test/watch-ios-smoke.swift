@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 
 @main
@@ -394,6 +395,93 @@ struct WatchIOSSmoke {
         let accountResetContext = try decoder.decode(WatchApplicationContext.self, from: accountResetPayload)
         assertCondition(accountResetContext.isAccountResetContext, "signed-out empty context must match isAccountResetContext")
         assertCondition(!aiContext.isAccountResetContext, "active context with tasks/sessions must NOT match isAccountResetContext")
+
+        // Causal account cache isolation: delayed disk wipe blocks immediate same-serverId hydration,
+        // consecutive resets never skip prior wipes, and same-account offline cache stays intact.
+        let coord = WatchDiskCacheCoordinator()
+        let scopeA = WatchDiskCacheCoordinator.scopeFingerprint(for: "key-user-a")!
+        let scopeB = WatchDiskCacheCoordinator.scopeFingerprint(for: "key-user-b")!
+        let scopeC = WatchDiskCacheCoordinator.scopeFingerprint(for: "key-user-c")!
+        assertCondition(scopeA != scopeB && scopeB != scopeC, "distinct credentials must map to distinct scope fingerprints")
+
+        let tempCacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("watch-cache-causal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempCacheDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempCacheDir) }
+        let cachedSrv1Url = tempCacheDir.appendingPathComponent("imcodes.watch.cachedSessions.srv-1.json", isDirectory: false)
+
+        // 1) User A caches AI-enriched session rows for srv-1 and normal same-account offline read succeeds
+        coord.setActiveScopeKey(scopeA)
+        let epochA = coord.epoch
+        let userARows = [
+            WatchSessionRow(
+                serverId: "srv-1",
+                sessionName: "deck_a_main",
+                title: "User A Private",
+                state: .working,
+                agentBadge: "cc",
+                isSubSession: false,
+                previewText: "AI: User A secret summary",
+                isAiSummary: true,
+                previewUpdatedAt: 10000
+            )
+        ]
+        let writeDone = DispatchSemaphore(value: 0)
+        coord.enqueueWrite(epoch: epochA, scopeKey: scopeA) {
+            if let data = coord.encodeScopedPayload(userARows, scopeKey: scopeA) {
+                try? data.write(to: cachedSrv1Url, options: .atomic)
+            }
+            writeDone.signal()
+        }
+        _ = writeDone.wait(timeout: .now() + 2)
+        let offlineDiskData = try Data(contentsOf: cachedSrv1Url)
+        let offlineUserARead = coord.decodeScopedPayload([WatchSessionRow].self, from: offlineDiskData, epoch: epochA, expectedScopeKey: scopeA)
+        assertCondition(offlineUserARead?.count == 1 && offlineUserARead?[0].previewText == "AI: User A secret summary", "same-account offline cache hydration must keep User A AI rows intact")
+
+        // 2) Switch to User B (same serverId "srv-1") while the serial cache queue is still blocked (delayed disk wipe)
+        let releaseDelayedQueue = DispatchSemaphore(value: 0)
+        let blockEntered = DispatchSemaphore(value: 0)
+        coord.enqueueBarrierBlockForTesting {
+            blockEntered.signal()
+            _ = releaseDelayedQueue.wait(timeout: .now() + 2)
+        }
+        _ = blockEntered.wait(timeout: .now() + 2)
+
+        final class WipeCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func inc() {
+                lock.lock()
+                count += 1
+                lock.unlock()
+            }
+        }
+        let wipeCounter = WipeCounter()
+        let epochB = coord.beginAccountReset(nextScopeKey: scopeB) {
+            wipeCounter.inc()
+            try? FileManager.default.removeItem(at: cachedSrv1Url)
+        }
+        assertCondition(coord.hasPendingResetBarrier, "reset barrier must stay closed until async wipe completes")
+        assertCondition(FileManager.default.fileExists(atPath: cachedSrv1Url.path), "precondition: stale User A file still exists on disk during delayed wipe")
+
+        // Immediate hydration attempt for srv-1 under User B while User A's file still sits on disk
+        let immediateReadB = coord.decodeScopedPayload([WatchSessionRow].self, from: offlineDiskData, epoch: epochB, expectedScopeKey: scopeB)
+        assertCondition(immediateReadB == nil, "delayed disk wipe must block immediate User B hydration of User A cache for same serverId")
+
+        // Consecutive reset to User C while Wipe #1 is still queued must not cancel/skip Wipe #1
+        let epochC = coord.beginAccountReset(nextScopeKey: scopeC) {
+            wipeCounter.inc()
+            try? FileManager.default.removeItem(at: cachedSrv1Url)
+        }
+        releaseDelayedQueue.signal()
+        coord.waitForIdleForTesting()
+        assertCondition(wipeCounter.count == 2, "consecutive resets must execute every queued wipe unconditionally")
+        assertCondition(!coord.hasPendingResetBarrier, "barrier clears once all queued wipes complete")
+        assertCondition(!FileManager.default.fileExists(atPath: cachedSrv1Url.path), "stale User A cache file must be removed after wipe drains")
+
+        // Even if stale scopeA data somehow sits on disk after barrier clears, scopeB/C ownership check rejects it
+        let crossScopeReject = coord.decodeScopedPayload([WatchSessionRow].self, from: offlineDiskData, epoch: epochC, expectedScopeKey: scopeC)
+        assertCondition(crossScopeReject == nil, "cross-credential disk payload must always be rejected even when barrier is clear")
 
         print("watch-ios-smoke ok")
     }

@@ -1,3 +1,4 @@
+import Dispatch
 import Foundation
 
 enum SnapshotStatus: String, Codable, CaseIterable {
@@ -954,4 +955,141 @@ struct WatchHistoryViewState: Equatable {
     var isLoadingOlder = false
     var loadedOnce = false
     var errorMessage: String?
+}
+
+struct WatchScopedCachePayload<Payload: Codable>: Codable {
+    let scopeKey: String
+    let payload: Payload
+}
+
+/// Serializes disk cache writes and reset wipes across account transitions so
+/// stale pre-reset cache rows can never hydrate after an account switch or sign-out.
+final class WatchDiskCacheCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private let cacheQueue = DispatchQueue(label: "imcodes.watch.cacheQueue", qos: .utility)
+    private var currentEpoch: UInt64 = 0
+    private var queuedResetSeq: UInt64 = 0
+    private var completedResetSeq: UInt64 = 0
+    private var activeScopeKey: String? = nil
+
+    static func scopeFingerprint(for credential: String?) -> String? {
+        guard let trimmed = credential?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x9e3779b97f4a7c15
+        for byte in trimmed.utf8 {
+            h1 ^= UInt64(byte)
+            h1 &*= 0x100000001b3
+            h2 ^= UInt64(byte) &+ 0x517cc1b727220a95
+            h2 = (h2 << 13) | (h2 >> 51)
+            h2 &*= 0xbf58476d1ce4e5b9
+        }
+        return String(format: "%016llx%016llx", h1, h2)
+    }
+
+    var epoch: UInt64 {
+        lock.lock()
+        let val = currentEpoch
+        lock.unlock()
+        return val
+    }
+
+    var scopeKey: String? {
+        lock.lock()
+        let val = activeScopeKey
+        lock.unlock()
+        return val
+    }
+
+    var hasPendingResetBarrier: Bool {
+        lock.lock()
+        let pending = completedResetSeq < queuedResetSeq
+        lock.unlock()
+        return pending
+    }
+
+    func setActiveScopeKey(_ scopeKey: String?) {
+        lock.lock()
+        activeScopeKey = scopeKey
+        lock.unlock()
+    }
+
+    @discardableResult
+    func beginAccountReset(nextScopeKey: String? = nil, wipe: @Sendable @escaping () -> Void) -> UInt64 {
+        lock.lock()
+        currentEpoch &+= 1
+        let resetEpoch = currentEpoch
+        queuedResetSeq &+= 1
+        let resetSeq = queuedResetSeq
+        activeScopeKey = nextScopeKey
+        lock.unlock()
+
+        // Unconditional reset wipe on the serial cache queue: never gate reset wipes on
+        // currentEpoch so consecutive resets always drain older scope files before reopening reads.
+        cacheQueue.async { [weak self] in
+            wipe()
+            guard let self else { return }
+            self.lock.lock()
+            if resetSeq > self.completedResetSeq {
+                self.completedResetSeq = resetSeq
+            }
+            self.lock.unlock()
+        }
+        return resetEpoch
+    }
+
+    func canReadCache(epoch expectedEpoch: UInt64, expectedScopeKey: String?) -> Bool {
+        lock.lock()
+        let ok = currentEpoch == expectedEpoch
+            && completedResetSeq >= queuedResetSeq
+            && activeScopeKey != nil
+            && activeScopeKey == expectedScopeKey
+        lock.unlock()
+        return ok
+    }
+
+    func canCommitWrite(epoch expectedEpoch: UInt64, scopeKey: String?) -> Bool {
+        lock.lock()
+        let ok = currentEpoch == expectedEpoch
+            && activeScopeKey != nil
+            && activeScopeKey == scopeKey
+        lock.unlock()
+        return ok
+    }
+
+    func enqueueWrite(epoch expectedEpoch: UInt64, scopeKey: String?, write: @Sendable @escaping () -> Void) {
+        cacheQueue.async { [weak self] in
+            guard let self, self.canCommitWrite(epoch: expectedEpoch, scopeKey: scopeKey) else { return }
+            write()
+        }
+    }
+
+    func encodeScopedPayload<Payload: Codable>(_ payload: Payload, scopeKey: String) -> Data? {
+        try? JSONEncoder().encode(WatchScopedCachePayload(scopeKey: scopeKey, payload: payload))
+    }
+
+    func decodeScopedPayload<Payload: Codable>(
+        _ type: Payload.Type,
+        from data: Data,
+        epoch expectedEpoch: UInt64,
+        expectedScopeKey: String?
+    ) -> Payload? {
+        guard canReadCache(epoch: expectedEpoch, expectedScopeKey: expectedScopeKey),
+              let expectedScopeKey,
+              let envelope = try? JSONDecoder().decode(WatchScopedCachePayload<Payload>.self, from: data),
+              envelope.scopeKey == expectedScopeKey else {
+            return nil
+        }
+        return envelope.payload
+    }
+
+    func enqueueBarrierBlockForTesting(_ block: @Sendable @escaping () -> Void) {
+        cacheQueue.async(execute: block)
+    }
+
+    func waitForIdleForTesting() {
+        cacheQueue.sync {}
+    }
 }
