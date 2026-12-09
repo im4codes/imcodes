@@ -44,6 +44,15 @@ describe('composer search filters', () => {
     expect(filterMachines(machines, '^^(8435862698)-(临平移动机房 (win')).toEqual([machines[3]]);
     // Legacy machine without nodeId matches by refName
     expect(filterMachines(machines, '^^(LEGACY-ONLY-REF)-(Legacy Node)')).toEqual([machines[4]]);
+    // Empty identity falls back to NFC/case-insensitive name matching (balanced parens & partials supported)
+    expect(filterMachines(machines, '^^()-(Windows Box)')).toEqual([machines[0]]);
+    expect(filterMachines(machines, '^^()-(wInDoWs bOx)')).toEqual([machines[0]]);
+    expect(filterMachines(machines, '^^()-(临平移动机房 (win))')).toEqual([machines[3]]);
+    expect(filterMachines(machines, '^^()-(Legacy')).toEqual([machines[4]]);
+    // Empty name under empty identity must not match anything
+    expect(filterMachines(machines, '^^()-()')).toEqual([]);
+    expect(filterMachines(machines, '^^()-(   )')).toEqual([]);
+    expect(filterMachines(machines, '^^()')).toEqual([]);
     // Unmatched ID must return [] even if label text matches another machine
     expect(filterMachines(machines, '^^(9999999999)-(NONEXISTENT)')).toEqual([]);
     expect(filterMachines(machines, '^^(9999999999)-(Windows Box)')).toEqual([]);

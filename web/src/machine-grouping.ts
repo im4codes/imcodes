@@ -163,6 +163,23 @@ export function formatOtherGroupBadge(
     : t('controlled_nodes.other_group_badge');
 }
 
+function extractEmptyIdReferenceName(afterCloseParen: string): string | null {
+  if (!afterCloseParen.startsWith('-(')) return null;
+  let depth = 1;
+  for (let i = 2; i < afterCloseParen.length; i += 1) {
+    const ch = afterCloseParen[i]!;
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return i === afterCloseParen.length - 1 ? afterCloseParen.slice(2, i).trim() : null;
+      }
+    }
+  }
+  return afterCloseParen.slice(2).trim();
+}
+
 /**
  * Match a controlled machine against a search query, supporting NFC substring
  * matching across core and caller-provided fields as well as copied
@@ -191,11 +208,14 @@ export function matchesMachineQuery(
   const parsedTag = parseMachineReferenceTag(trimmed);
   if (parsedTag) {
     const idNeedle = parsedTag.targetId.toLocaleLowerCase();
-    if (matchesIdentityExact(idNeedle)) return true;
-    return false;
+    if (idNeedle) return matchesIdentityExact(idNeedle);
+    const nameNeedle = (parsedTag.name ?? '').trim().toLocaleLowerCase();
+    if (!nameNeedle) return false;
+    return displayName.includes(nameNeedle) || remark.includes(nameNeedle) || refName.includes(nameNeedle);
   }
 
-  // Partial `^^(` prefix while typing/pasting (e.g. `^^(`, `^^(8163`, `^^(8163270574)-`, `^^(id)-(partial`).
+  // Partial `^^(` prefix while typing/pasting (e.g. `^^(`, `^^(8163`, `^^(8163270574)-`,
+  // `^^(id)-(partial`) or empty-identity fallback `^^()-(<name>)`.
   if (trimmed.startsWith('^^(')) {
     const rest = trimmed.slice(3);
     const closeIdx = rest.indexOf(')');
@@ -207,7 +227,13 @@ export function matchesMachineQuery(
     }
     const rawId = rest.slice(0, closeIdx).toLocaleLowerCase();
     const after = rest.slice(closeIdx + 1);
-    if (rawId && (after === '' || after === '-' || after.startsWith('-('))) {
+    if (!rawId) {
+      const fallbackName = extractEmptyIdReferenceName(after);
+      const nameNeedle = (fallbackName ?? '').toLocaleLowerCase();
+      if (!nameNeedle) return false;
+      return displayName.includes(nameNeedle) || remark.includes(nameNeedle) || refName.includes(nameNeedle);
+    }
+    if (after === '' || after === '-' || after.startsWith('-(')) {
       return matchesIdentityExact(rawId);
     }
   }

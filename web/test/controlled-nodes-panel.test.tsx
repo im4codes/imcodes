@@ -4855,6 +4855,17 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
     expect(container.textContent).toContain('8163270574');
 
+    // Empty-ID fallback matches by name cleanly, while empty name or unknown non-empty ID returns 0 rows.
+    fireEvent.input(search, { target: { value: '^^()-(临平移动机房 (win))' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('临平移动机房 (win)');
+
+    fireEvent.input(search, { target: { value: '^^()-()' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
+
+    fireEvent.input(search, { target: { value: '^^(9999999999)-(临平移动机房 (win))' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
+
     // Non-matching ^^(id)-(name) returns 0 rows cleanly.
     fireEvent.input(search, { target: { value: '^^(9999999999)-(NONEXISTENT)' } });
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
