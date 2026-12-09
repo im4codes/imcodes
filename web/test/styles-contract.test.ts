@@ -2979,4 +2979,10 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.task-pair-decision article\s*\{[^}]*border-top:\s*1px solid #334155/);
     expect(globalGlassSection).toContain(':is(.layout .task-pair-status-panel, .layout .supervision-task-console) .task-pair-decision button');
   });
+
+  it('orders merged UsageFooter quota on the far right of the wide desktop stats row', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)\s*\{[\s\S]*?\.session-usage-meta\s*>\s*\.session-usage-codex-row\s*\{[^}]*order:\s*2/);
+    expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)\s*\{[\s\S]*?\.session-usage-meta\s*>\s*\.session-usage-stats\s*\{[^}]*order:\s*1/);
+  });
 });

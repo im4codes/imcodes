@@ -11916,9 +11916,9 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .session-usage-codex-quota { display: flex; flex-direction: row; align-items: baseline; justify-content: flex-end; flex-wrap: wrap; gap: 1px 5px; margin-bottom: 2px; min-width: 0; max-width: 100%; }
 @media (min-width: 641px) {
   .session-usage-meta { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 3px 12px; }
-  .session-usage-meta > .session-usage-codex-row { flex: 0 0 auto; max-width: 100%; margin-bottom: 0; align-items: center; }
+  .session-usage-meta > .session-usage-codex-row { order: 2; flex: 0 0 auto; max-width: 100%; margin-bottom: 0; align-items: center; }
   .session-usage-meta > .session-usage-codex-row .session-usage-codex-quota { margin-bottom: 0; }
-  .session-usage-meta > .session-usage-stats { flex: 1 0 auto; max-width: 100%; }
+  .session-usage-meta > .session-usage-stats { order: 1; flex: 1 0 auto; max-width: 100%; }
 }
 .session-usage-codex-line { color: #64748b; font-size: 9px; line-height: 1.2; text-align: right; }
 .session-usage-codex-line-compact { min-width: 0; max-width: 100%; white-space: normal; overflow-wrap: normal; word-break: normal; }

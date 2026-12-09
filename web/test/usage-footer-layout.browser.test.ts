@@ -28,7 +28,7 @@ function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chro
 }
 
 describe('UsageFooter responsive quota + stats row layout in real Chromium', () => {
-  it('merges quota to the left on wide desktop (>=641px), wraps cleanly to 2 rows when narrow or on mobile (<=640px), and supports Non-Dev Mode + quota-less renders', { timeout: 45000 }, async () => {
+  it('merges quota to the far right on wide desktop (>=641px), wraps cleanly to 2 rows when narrow or on mobile (<=640px), and supports Non-Dev Mode + quota-less renders', { timeout: 45000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -210,7 +210,7 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
         };
       });
 
-      // 1. Wide desktop (1280px): quota sits on the left of the SAME single row as stats.
+      // 1. Wide desktop (1280px): quota sits at the far right of the SAME single row after stats.
       await page.evaluate(async (quotaMeta) => {
         window.__setNonDev(null);
         await window.__mountFooter({ quotaMeta });
@@ -218,12 +218,12 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
       const wide = await measure();
       expect(wide.codexRect).not.toBeNull();
       expect(Math.abs(wide.codexRect!.top - wide.statsRect.top)).toBeLessThan(8);
-      expect(wide.codexRect!.left).toBeLessThanOrEqual(wide.contentLeft + 4);
-      expect(wide.codexRect!.right).toBeLessThan(wide.rightRect.left);
-      expect(Math.abs(wide.rightRect.right - wide.contentRight)).toBeLessThanOrEqual(4);
+      expect(wide.rightRect.right).toBeLessThanOrEqual(wide.codexRect!.left);
+      expect(Math.abs(wide.codexRect!.right - wide.contentRight)).toBeLessThanOrEqual(4);
       expect(wide.footerScrollW).toBeLessThanOrEqual(wide.footerClientW + 1);
+      expect(wide.metaScrollW).toBeLessThanOrEqual(wide.metaClientW + 1);
 
-      // 2. Wide desktop in Non-Developer Mode with reset credits + grouped quota: still merged cleanly without overlap.
+      // 2. Wide desktop in Non-Developer Mode with reset credits + grouped quota: still merged cleanly with quota at far right.
       await page.evaluate(async (quotaMeta) => {
         window.__setNonDev('1');
         await window.__mountFooter({ quotaMeta, sessionState: 'running', statusText: 'Working...' });
@@ -231,15 +231,16 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
       const wideNonDev = await measure();
       expect(wideNonDev.codexRect).not.toBeNull();
       expect(Math.abs(wideNonDev.codexRect!.top - wideNonDev.statsRect.top)).toBeLessThan(8);
-      expect(wideNonDev.codexRect!.left).toBeLessThanOrEqual(wideNonDev.contentLeft + 4);
-      expect(wideNonDev.codexRect!.right).toBeLessThan(wideNonDev.rightRect.left);
+      expect(wideNonDev.rightRect.right).toBeLessThanOrEqual(wideNonDev.codexRect!.left);
+      expect(Math.abs(wideNonDev.codexRect!.right - wideNonDev.contentRight)).toBeLessThanOrEqual(4);
       if (wideNonDev.liveRect) {
-        expect(wideNonDev.codexRect!.right).toBeLessThanOrEqual(wideNonDev.liveRect.left + 1);
+        expect(wideNonDev.liveRect.right).toBeLessThanOrEqual(wideNonDev.rightRect.left + 1);
       }
       expect(wideNonDev.footerScrollW).toBeLessThanOrEqual(wideNonDev.footerClientW + 1);
+      expect(wideNonDev.metaScrollW).toBeLessThanOrEqual(wideNonDev.metaClientW + 1);
 
       // 3. Narrow desktop (460px) & .subcard (350px) with long grouped quota + live status:
-      // stats wraps cleanly below codex-row with right-aligned quota and zero horizontal overflow.
+      // codex-row wraps cleanly onto row 2 right-aligned below stats with zero horizontal overflow.
       for (const widthPx of [460, 350]) {
         await page.evaluate(async ({ quotaMeta, containerWidthPx }) => {
           window.__setNonDev(null);
@@ -253,7 +254,7 @@ describe('UsageFooter responsive quota + stats row layout in real Chromium', () 
         }, { quotaMeta: longGroupedQuota, containerWidthPx: widthPx });
         const narrow = await measure();
         expect(narrow.codexRect, `width=${widthPx}`).not.toBeNull();
-        expect(narrow.codexRect!.bottom, `width=${widthPx} data=${JSON.stringify(narrow)}`).toBeLessThanOrEqual(narrow.statsRect.top + 1);
+        expect(narrow.statsRect.bottom, `width=${widthPx} data=${JSON.stringify(narrow)}`).toBeLessThanOrEqual(narrow.codexRect!.top + 1);
         expect(Math.abs(narrow.codexRect!.right - narrow.contentRight), `width=${widthPx}`).toBeLessThanOrEqual(8);
         expect(narrow.footerScrollW, `width=${widthPx} data=${JSON.stringify(narrow)}`).toBeLessThanOrEqual(narrow.footerClientW + 1);
       }
