@@ -958,4 +958,34 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     await waitFor(() => expect(approveUserMock).toHaveBeenCalledWith('u-disabled'));
     expect(screen.getAllByText('admin.approve')).toHaveLength(1);
   });
+
+  it('exposes optional useSyncedProTheme extension contract while keeping public noop disabled', async () => {
+    const { enterprisePlugin: noopPlugin } = await import('../src/enterprise/noop.js');
+    expect(noopPlugin).toEqual({ enabled: false });
+    expect(noopPlugin.useSyncedProTheme).toBeUndefined();
+
+    type ContractPlugin = import('../src/enterprise/contract.js').EnterpriseWebPlugin;
+    type SyncParams = import('../src/enterprise/contract.js').EnterpriseProThemeSyncParams;
+
+    const useSyncedProTheme = vi.fn((params: SyncParams) => Boolean(params.userId) && !params.hasNativeProPlugin);
+    const plugin: ContractPlugin = {
+      enabled: true,
+      useSyncedProTheme,
+    };
+
+    expect(plugin.useSyncedProTheme?.({
+      userId: 'user-1',
+      baseUrl: 'https://im.codes',
+      nativeProUnlocked: false,
+      nativeProVerified: false,
+      hasNativeProPlugin: false,
+    })).toBe(true);
+    expect(useSyncedProTheme).toHaveBeenCalledWith({
+      userId: 'user-1',
+      baseUrl: 'https://im.codes',
+      nativeProUnlocked: false,
+      nativeProVerified: false,
+      hasNativeProPlugin: false,
+    });
+  });
 });

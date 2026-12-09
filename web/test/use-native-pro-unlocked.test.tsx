@@ -1,12 +1,17 @@
 /** @vitest-environment jsdom */
 import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useNativeProUnlocked } from '../src/hooks/useNativeProUnlocked.js';
+import { useNativeProEntitlement, useNativeProUnlocked } from '../src/hooks/useNativeProUnlocked.js';
 import { PRO_ENTITLEMENT_CHANGED_EVENT } from '../src/pro-extension.js';
 
 function Harness({ explicit }: { explicit?: boolean }) {
   const unlocked = useNativeProUnlocked(explicit);
   return <div data-testid="pro-flag">{String(unlocked)}</div>;
+}
+
+function EntitlementHarness() {
+  const { unlocked, verified } = useNativeProEntitlement();
+  return <div data-testid="entitlement">{`${unlocked}:${verified}`}</div>;
 }
 
 describe('useNativeProUnlocked', () => {
@@ -78,5 +83,35 @@ describe('useNativeProUnlocked', () => {
       await Promise.resolve();
     });
     expect(screen.getByTestId('pro-flag').textContent).toBe('false');
+  });
+
+  it('useNativeProEntitlement exposes { unlocked, verified } and fails closed without native plugin or verification', async () => {
+    render(<EntitlementHarness />);
+    expect(screen.getByTestId('entitlement').textContent).toBe('false:false');
+    cleanup();
+
+    let status = { unlocked: true, verified: false, isTrialEligible: false };
+    const getProStatus = vi.fn(async () => status);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { getProStatus } },
+    });
+
+    render(<EntitlementHarness />);
+    await waitFor(() => expect(getProStatus).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId('entitlement').textContent).toBe('true:false');
+
+    status = { unlocked: true, verified: true, isTrialEligible: false };
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: {} }));
+    });
+    await waitFor(() => expect(screen.getByTestId('entitlement').textContent).toBe('true:true'));
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: false, active: false } }),
+      );
+    });
+    expect(screen.getByTestId('entitlement').textContent).toBe('false:true');
   });
 });

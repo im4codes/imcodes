@@ -604,7 +604,7 @@ import {
   updateNativeProLiveActivity,
 } from './pro-extension.js';
 import { useNativeProTrialOnboarding } from './pro-trial-onboarding.js';
-import { useNativeProUnlocked } from './hooks/useNativeProUnlocked.js';
+import { useNativeProEntitlement } from './hooks/useNativeProUnlocked.js';
 import { ShareTargetModal } from './components/ShareTargetModal.js';
 import { isIdleSessionStateTimelineEvent, noteLiveIdleSignal, isRunningTimelineEvent } from './timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
@@ -15478,7 +15478,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       subUsages.get(session.sessionName)?.model,
     ),
   })), [detectedModels, subSessions, subUsages]));
-  const nativeProUnlocked = useNativeProUnlocked();
+  const { unlocked: nativeProUnlocked, verified: nativeProVerified } = useNativeProEntitlement();
+  const enterpriseSyncedProTheme = enterprisePlugin.enabled && enterprisePlugin.useSyncedProTheme
+    ? enterprisePlugin.useSyncedProTheme({
+        userId: auth?.userId,
+        baseUrl: auth?.baseUrl,
+        nativeProUnlocked,
+        nativeProVerified,
+        hasNativeProPlugin: hasNativeProPlugin(),
+      })
+    : false;
+  const proThemeUnlocked = nativeProUnlocked || enterpriseSyncedProTheme;
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const root = document.documentElement;
+    root.classList.toggle('pro-unlocked', proThemeUnlocked);
+    return () => {
+      root.classList.remove('pro-unlocked');
+    };
+  }, [proThemeUnlocked]);
   const handleOpenWorkspacePro = useCallback(() => {
     if (nativeProUnlocked) void openNativeProSettings();
     else void openNativeProPaywall('session_tree');

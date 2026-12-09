@@ -25,6 +25,14 @@ export interface EnterpriseConsoleProps {
   onOpenControlledNodes?: (options?: OpenControlledNodesOptions) => void;
 }
 
+export interface EnterpriseProThemeSyncParams {
+  userId: string | null | undefined;
+  baseUrl?: string | null;
+  nativeProUnlocked: boolean;
+  nativeProVerified: boolean;
+  hasNativeProPlugin: boolean;
+}
+
 export interface EnterpriseWebPlugin {
   readonly enabled: boolean;
   readonly panelLabel?: string;
@@ -35,6 +43,7 @@ export interface EnterpriseWebPlugin {
     account: SavedAccountInfo | CompanionAccountInfo,
     trans: (key: string, options?: { defaultValue?: string }) => string,
   ) => string | null;
+  useSyncedProTheme?: (params: EnterpriseProThemeSyncParams) => boolean;
   EnterpriseConsole?: ComponentType<EnterpriseConsoleProps>;
 }
 

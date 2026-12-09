@@ -3010,4 +3010,17 @@ describe('styles.css regression contracts', () => {
     expect(textRule).not.toContain('-webkit-line-clamp');
     expect(textRule).not.toMatch(/overflow:\s*hidden/);
   });
+
+  it('scopes Obsidian-Gold borders, task progress bars, and muted gold scrollbars strictly under html.pro-unlocked', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(css).toMatch(/html\.pro-unlocked\s*\{[^}]*--pro-gold-border:/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.global-task-progress-impl-bar\s*\{[^}]*background:/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.global-task-progress-audit-bar\s*\{[^}]*background:/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.global-task-progress-impl-label\s*\{[^}]*color:/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.global-task-progress-audit-label\s*\{[^}]*color:/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.discussion-progress-fill,\s*html\.pro-unlocked\s+\.discussions-progress-fill\s*\{[^}]*background:/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subsession-card:not\(\.subsession-card-rail\)\s+\.subsession-card-ctx-fill\s*\{[^}]*background:/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.chat-view::-webkit-scrollbar-thumb/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subcard:not\(\.subcard-open\):not\(\.subcard-focused\):not\(:hover\)/);
+  });
 });

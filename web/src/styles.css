@@ -33978,6 +33978,112 @@ html[data-native-platform="ios"] .cc-preset-manager-overlay,
   backdrop-filter: none !important;
 }
 
+/* ── Pro Obsidian-Gold Theme (shared surfaces, progress bars & scrollbars) ── */
+html.pro-unlocked {
+  --pro-gold-border: rgba(232, 184, 78, 0.22);
+  --pro-gold-border-soft: rgba(232, 184, 78, 0.14);
+  --pro-gold-border-strong: rgba(245, 196, 81, 0.40);
+  --pro-gold-ring: rgba(245, 196, 81, 0.14);
+  --pro-gold-scroll: rgba(218, 172, 76, 0.28);
+  --pro-gold-scroll-hover: rgba(232, 188, 92, 0.46);
+}
+
+html.pro-unlocked .global-task-mode-topbar,
+html.pro-unlocked .discussions-list,
+html.pro-unlocked .discussions-list-tabs,
+html.pro-unlocked .discussions-detail-header {
+  border-color: var(--pro-gold-border-soft);
+}
+
+html.pro-unlocked .global-task-card:not(.is-attention):not(.is-audit),
+html.pro-unlocked .global-task-overview-banner,
+html.pro-unlocked .global-task-mode-filter-pill,
+html.pro-unlocked .global-task-server-filter-btn,
+html.pro-unlocked .global-task-server-filter-menu,
+html.pro-unlocked .discussion-card:not(.running):not(.verdict):not(.done):not(.failed),
+html.pro-unlocked .discussions-round,
+html.pro-unlocked .discussions-list-tab,
+html.pro-unlocked .dialog,
+html.pro-unlocked .fb-modal,
+html.pro-unlocked .cc-preset-manager-dialog,
+html.pro-unlocked .controlled-nodes-panel,
+html.pro-unlocked .controlled-nodes-card,
+html.pro-unlocked .mobile-server-menu,
+html.pro-unlocked .qp-panel {
+  border-color: var(--pro-gold-border);
+}
+
+html.pro-unlocked .global-task-mode-filter-pill.is-active,
+html.pro-unlocked .discussions-list-tab.active:not(:first-child) {
+  border-color: var(--pro-gold-border-strong);
+  box-shadow: inset 0 1px 0 rgba(254, 243, 199, 0.10), 0 0 0 1px var(--pro-gold-ring);
+}
+
+html.pro-unlocked .global-task-progress-track,
+html.pro-unlocked .discussion-progress-bar,
+html.pro-unlocked .discussions-progress-bar {
+  background: rgba(68, 52, 20, 0.42);
+}
+
+html.pro-unlocked .global-task-progress-impl-bar {
+  background: linear-gradient(90deg, #b8832a, #e6b85c);
+}
+
+html.pro-unlocked .global-task-progress-audit-bar {
+  background: linear-gradient(90deg, #d4a13e, #f7d983);
+}
+
+html.pro-unlocked .global-task-progress-impl-label {
+  color: #e6be6a;
+}
+
+html.pro-unlocked .global-task-progress-audit-label {
+  color: #f6dc95;
+}
+
+html.pro-unlocked .discussion-progress-fill,
+html.pro-unlocked .discussions-progress-fill {
+  background: linear-gradient(90deg, #b8832a, #eab955);
+}
+
+html.pro-unlocked .subsession-card-ctx-fill {
+  background: linear-gradient(90deg, rgba(212, 162, 62, 0.78), rgba(246, 212, 126, 0.90));
+}
+
+html.pro-unlocked .global-task-mode-body,
+html.pro-unlocked .global-task-filter-scroll,
+html.pro-unlocked .controlled-nodes-panel,
+html.pro-unlocked .qp-list,
+html.pro-unlocked .mobile-server-menu,
+html.pro-unlocked .mobile-server-menu-body,
+html.pro-unlocked .discussions-list,
+html.pro-unlocked .discussions-rounds,
+html.pro-unlocked .discussion-conclusion,
+html.pro-unlocked .cc-preset-manager-body,
+html.pro-unlocked .settings-page-root {
+  scrollbar-color: var(--pro-gold-scroll) transparent;
+}
+
+html.pro-unlocked .controlled-nodes-panel::-webkit-scrollbar-thumb,
+html.pro-unlocked .mobile-server-menu-body::-webkit-scrollbar-thumb,
+html.pro-unlocked .cc-preset-manager-body::-webkit-scrollbar-thumb,
+html.pro-unlocked .qp-list::-webkit-scrollbar-thumb,
+html.pro-unlocked .global-task-mode-body::-webkit-scrollbar-thumb,
+html.pro-unlocked .discussions-list::-webkit-scrollbar-thumb,
+html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb {
+  background: var(--pro-gold-scroll);
+}
+
+html.pro-unlocked .controlled-nodes-panel::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .mobile-server-menu-body::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .cc-preset-manager-body::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .qp-list::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .global-task-mode-body::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .discussions-list::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
+  background: var(--pro-gold-scroll-hover);
+}
+
 /* ── Global Apple Liquid Glass Shell ────────────────────────────────────────── */
 /* Applies the Apple Liquid Glass outer shell chrome globally across Developer Mode
    and Non-Developer Mode while keeping ChatView timeline items/cards untouched. */
@@ -35979,4 +36085,98 @@ html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-ctx::a
 .layout .composer-upload-menu-item:focus-visible {
   background: rgba(255, 255, 255, 0.10);
   border-color: rgba(255, 255, 255, 0.22);
+}
+
+/* ── Pro Obsidian-Gold Shell Overrides (html.pro-unlocked) ───────────────── */
+html.pro-unlocked .layout {
+  --nd-glass-edge: inset 0 0 0 0.7px rgba(232, 184, 78, 0.24), inset 0 1px 0 rgba(254, 243, 199, 0.08);
+}
+
+html.pro-unlocked .layout .server-icon-bar,
+html.pro-unlocked .layout .sidebar,
+html.pro-unlocked .layout .sidebar-panel,
+html.pro-unlocked .layout .subsession-vertical-rail-host,
+html.pro-unlocked .layout .team-discussion-rail-host,
+html.pro-unlocked .layout .sidebar-header,
+html.pro-unlocked .layout .sidebar-panel-header,
+html.pro-unlocked .layout .sidebar-stats,
+html.pro-unlocked .layout .sidebar-footer,
+html.pro-unlocked .layout .sidebar-pinned-panel,
+html.pro-unlocked .layout .sidebar-pinned-header,
+html.pro-unlocked .layout .desktop-view-toggle,
+html.pro-unlocked .layout .tab-bar,
+html.pro-unlocked .layout .session-usage-footer,
+html.pro-unlocked .layout .controls-wrapper,
+html.pro-unlocked .layout .mobile-server-bar {
+  border-color: var(--pro-gold-border-soft);
+}
+
+html.pro-unlocked .layout .server-icon,
+html.pro-unlocked .layout .sidebar-toggle,
+html.pro-unlocked .layout .session-tree-add-btn,
+html.pro-unlocked .layout .sidebar-resize-grip,
+html.pro-unlocked .layout .controlled-nodes-shortcut-main,
+html.pro-unlocked .layout .controlled-nodes-quick-trigger,
+html.pro-unlocked .layout .desktop-fb-float,
+html.pro-unlocked .layout .supervision-task-console,
+html.pro-unlocked .layout .task-pair-status-panel,
+html.pro-unlocked .layout .shared-context-floating-panel,
+html.pro-unlocked .layout .floating-panel-titlebar,
+html.pro-unlocked .layout .composer-upload-menu,
+html.pro-unlocked .layout .subcard:not(.subcard-open):not(.subcard-focused):not(:hover),
+html.pro-unlocked .layout .subsession-window:not(.subsession-window-active):not(:focus-within) {
+  border-color: var(--pro-gold-border);
+}
+
+html.pro-unlocked .layout .subcard-header,
+html.pro-unlocked .layout .subsession-header,
+html.pro-unlocked .layout .subcard-input-area {
+  border-color: var(--pro-gold-border-soft);
+}
+
+html.pro-unlocked .layout .server-icon-active,
+html.pro-unlocked .layout .server-icon-active:hover,
+html.pro-unlocked .layout .tab.active,
+html.pro-unlocked .layout .session-tree-node--active {
+  border-color: var(--pro-gold-border-strong);
+  box-shadow: inset 0 1px 0 rgba(254, 243, 199, 0.14), 0 0 0 1px var(--pro-gold-ring);
+}
+
+html.pro-unlocked .layout .server-item.active {
+  border-left-color: rgba(245, 196, 81, 0.72);
+}
+
+html.pro-unlocked .layout .subsession-card:not(.subsession-card-rail) .subsession-card-ctx-fill {
+  background: linear-gradient(90deg, rgba(212, 162, 62, 0.78), rgba(246, 212, 126, 0.90));
+  box-shadow: none;
+}
+
+html.pro-unlocked .layout .chat-view,
+html.pro-unlocked .layout .sidebar,
+html.pro-unlocked .layout .sidebar-content,
+html.pro-unlocked .layout .session-tree.is-resizable .session-tree-scroll,
+html.pro-unlocked .layout .subsession-vertical-rail-scroll,
+html.pro-unlocked .layout .subcard-preview,
+html.pro-unlocked .layout .supervision-task-console-body {
+  scrollbar-color: var(--pro-gold-scroll) transparent;
+}
+
+html.pro-unlocked .layout .chat-view::-webkit-scrollbar-thumb,
+html.pro-unlocked .layout .sidebar::-webkit-scrollbar-thumb,
+html.pro-unlocked .layout .sidebar-content::-webkit-scrollbar-thumb,
+html.pro-unlocked .layout .session-tree.is-resizable .session-tree-scroll::-webkit-scrollbar-thumb,
+html.pro-unlocked .layout .subsession-vertical-rail-scroll::-webkit-scrollbar-thumb,
+html.pro-unlocked .layout .subcard-preview::-webkit-scrollbar-thumb,
+html.pro-unlocked .layout .supervision-task-console-body::-webkit-scrollbar-thumb {
+  background: var(--pro-gold-scroll);
+}
+
+html.pro-unlocked .layout .chat-view::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .layout .sidebar::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .layout .sidebar-content::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .layout .session-tree.is-resizable .session-tree-scroll::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .layout .subsession-vertical-rail-scroll::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .layout .subcard-preview::-webkit-scrollbar-thumb:hover,
+html.pro-unlocked .layout .supervision-task-console-body::-webkit-scrollbar-thumb:hover {
+  background: var(--pro-gold-scroll-hover);
 }
