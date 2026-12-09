@@ -697,6 +697,7 @@ import { CloudDocsWindowBlockedNotice } from './components/CloudDocsWindowBlocke
 import { openCloudDocsWindow, subscribeCloudDocQuotes } from './cloud-docs-window.js';
 import {
   APP_UPDATE_REQUIRED_EVENT,
+  OTA_UPDATE_READY_EVENT,
   fetchCurrentAppBuildInfo,
   getLoadedWebBuildId,
   isAppBuildMismatch,
@@ -705,6 +706,7 @@ import {
   resolvePcAppWebBundleUpdateCheck,
   type AppUpdateReason,
   type AppUpdateRequiredDetail,
+  type OtaUpdateReadyDetail,
 } from './app-update.js';
 
 async function clearStoredAuthForServer(
@@ -946,6 +948,8 @@ type AppUpdateNotice = {
   loadedBuildId: string;
   featureLabel?: string;
   dismissed?: boolean;
+  otaReady?: boolean;
+  otaVersion?: number;
 };
 
 const DAEMON_ONLINE_WS_RECOVERY_INITIAL_MS = 5_000;
@@ -3163,9 +3167,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       StatusBar.setStyle({ style: Style.Dark });
       StatusBar.setBackgroundColor({ color: '#080b10' });
     }).catch(() => {});
-    // Start OTA update manager (checks for web bundle updates)
-    import('./update-manager.js').then(({ initUpdateManager }) => {
-      initUpdateManager();
+    // Start OTA update manager (checks for web bundle updates in background)
+    import('./update-manager.js').then(async ({ initUpdateManager, getPendingOtaUpdateReady }) => {
+      await initUpdateManager();
+      const ready = getPendingOtaUpdateReady();
+      if (ready && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent<OtaUpdateReadyDetail>(OTA_UPDATE_READY_EVENT, { detail: ready }));
+      }
     }).catch(() => {});
     (async () => {
       try {
@@ -4519,9 +4527,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       loadedBuildId: detail.loadedBuildId ?? prev?.loadedBuildId ?? loadedWebBuildId,
       featureLabel: detail.featureLabel ?? prev?.featureLabel,
       dismissed: detail.blocking ? false : prev?.dismissed,
+      otaReady: prev?.otaReady,
+      otaVersion: prev?.otaVersion,
+    }));
+  }, [loadedWebBuildId]);
+  const markNativeOtaReady = useCallback((detail: OtaUpdateReadyDetail) => {
+    appUpdateRequiredRef.current = true;
+    setAppUpdateNotice((prev) => ({
+      required: true,
+      blocking: prev?.blocking === true,
+      reason: prev?.blocking ? prev.reason : 'build_mismatch',
+      currentBuildId: String(detail.version),
+      loadedBuildId: prev?.loadedBuildId ?? loadedWebBuildId,
+      featureLabel: prev?.featureLabel,
+      dismissed: prev?.otaReady && prev?.otaVersion === detail.version ? prev?.dismissed : false,
+      otaReady: true,
+      otaVersion: detail.version,
     }));
   }, [loadedWebBuildId]);
   const checkForAppUpdate = useCallback(async (options?: { blocking?: boolean; featureLabel?: string }) => {
+    // On native Capacitor shells, never show premature non-blocking "Refresh" prompts from
+    // /api/app-build before the OTA bundle finishes downloading in update-manager.ts.
+    if (isNative() && !options?.blocking) return false;
     const state = appBuildCheckRef.current;
     // Coalesce concurrent checks. Probe recovery never calls this path; only a
     // real socket reconnect or an explicit version-sensitive action may check.
@@ -4583,7 +4610,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!blocked) action();
     });
   }, [checkForAppUpdate, showAppUpdateBlocker]);
-  const reloadForAppUpdate = useCallback(() => {
+  const reloadForAppUpdate = useCallback(async () => {
     syncTaskModeOpenPersistence(showTaskMode);
     try {
       sessionStorage.setItem(RELOAD_INTENT_STORAGE_KEY, JSON.stringify({
@@ -4594,6 +4621,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         at: Date.now(),
       }));
     } catch { /* ignore */ }
+    if (isNative() && appUpdateNotice?.otaReady) {
+      try {
+        const { applyPendingOtaUpdate } = await import('./update-manager.js');
+        if (await applyPendingOtaUpdate()) {
+          setAppUpdateNotice(null);
+          return;
+        }
+      } catch { /* fall through to window reload */ }
+    }
     const pcWebBundle = getPcAppBridge()?.webBundle;
     if (pcWebBundle?.applyAndReload) {
       const bypassActiveIfNoPending = appUpdateNotice?.reason === 'chunk_load_failed'
@@ -4606,7 +4642,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       return;
     }
     window.location.reload();
-  }, [activeSession, appUpdateNotice?.featureLabel, appUpdateNotice?.reason, selectedServerId, showTaskMode]);
+  }, [activeSession, appUpdateNotice?.featureLabel, appUpdateNotice?.otaReady, appUpdateNotice?.reason, selectedServerId, showTaskMode]);
   useEffect(() => {
     const pcWebBundle = getPcAppBridge()?.webBundle;
     if (!pcWebBundle) return;
@@ -4678,9 +4714,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
       }
     };
+    const handleOtaReady = (event: Event) => {
+      const detail = (event as CustomEvent<OtaUpdateReadyDetail>).detail;
+      if (detail && typeof detail.version === 'number') {
+        markNativeOtaReady(detail);
+      }
+    };
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleFocus);
     window.addEventListener(APP_UPDATE_REQUIRED_EVENT, handleUpdateRequired);
+    window.addEventListener(OTA_UPDATE_READY_EVENT, handleOtaReady);
     window.addEventListener('error', handleError);
     window.addEventListener('unhandledrejection', handleUnhandledRejection);
     return () => {
@@ -4688,10 +4731,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener(APP_UPDATE_REQUIRED_EVENT, handleUpdateRequired);
+      window.removeEventListener(OTA_UPDATE_READY_EVENT, handleOtaReady);
       window.removeEventListener('error', handleError);
       window.removeEventListener('unhandledrejection', handleUnhandledRejection);
     };
-  }, [checkForAppUpdate, loadedWebBuildId, markAppUpdateRequired]);
+  }, [checkForAppUpdate, loadedWebBuildId, markAppUpdateRequired, markNativeOtaReady]);
   const [detectedModels, setDetectedModels] = useState<Map<string, string>>(new Map());
   const detectedModelsRef = useRef<Map<string, string>>(new Map());
   const [subUsages, setSubUsages] = useState<Map<string, { inputTokens: number; cacheTokens: number; contextWindow: number; contextWindowSource?: UsageContextWindowSource; model?: string }>>(new Map());
@@ -19145,8 +19189,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             <button class="btn btn-secondary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => setAppUpdateNotice((prev) => prev ? { ...prev, dismissed: true } : prev)}>
               {trans('appUpdate.later', { defaultValue: 'Later' })}
             </button>
-            <button class="btn btn-primary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={reloadForAppUpdate}>
-              {trans('appUpdate.refresh', { defaultValue: 'Refresh' })}
+            <button class="btn btn-primary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={() => { void reloadForAppUpdate(); }}>
+              {appUpdateNotice.otaReady
+                ? trans('pc_app_update.restart_and_update', { defaultValue: 'Restart & Update' })
+                : trans('appUpdate.refresh', { defaultValue: 'Refresh' })}
             </button>
           </div>
         </div>
@@ -19203,8 +19249,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   {trans('common.cancel', { defaultValue: 'Cancel' })}
                 </button>
               )}
-              <button class="btn btn-primary" onClick={reloadForAppUpdate}>
-                {trans('appUpdate.refresh_continue', { defaultValue: 'Refresh and continue' })}
+              <button class="btn btn-primary" onClick={() => { void reloadForAppUpdate(); }}>
+                {appUpdateNotice.otaReady
+                  ? trans('pc_app_update.restart_and_update', { defaultValue: 'Restart & Update' })
+                  : trans('appUpdate.refresh_continue', { defaultValue: 'Refresh and continue' })}
               </button>
             </div>
           </div>

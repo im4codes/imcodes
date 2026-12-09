@@ -1,11 +1,18 @@
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  OTA_UPDATE_READY_EVENT,
   fetchCurrentAppBuildInfo,
   isAppBuildMismatch,
   isChunkLoadFailure,
   normalizeBuildId,
   resolvePcAppWebBundleUpdateCheck,
+  type OtaUpdateReadyDetail,
 } from '../src/app-update.js';
+
+const WEB_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 describe('app update detection', () => {
   it('normalizes and compares concrete build IDs', () => {
@@ -104,5 +111,26 @@ describe('app update detection', () => {
       stillDownloading,
     );
     expect(pendingRes).toEqual({ kind: 'pending', status: stillDownloading });
+  });
+
+  it('exports OTA_UPDATE_READY_EVENT and wires native background-staged OTA notices in app.tsx', () => {
+    expect(OTA_UPDATE_READY_EVENT).toBe('imcodes:ota-update-ready');
+    const sampleDetail: OtaUpdateReadyDetail = {
+      version: 42,
+      buildTime: '2026-12-09T00:00:00.000Z',
+      origin: 'https://app.im.codes',
+    };
+    expect(sampleDetail.version).toBe(42);
+
+    const appSource = readFileSync(join(WEB_ROOT, 'src/app.tsx'), 'utf8');
+    // Suppresses premature non-blocking /api/app-build reload banners on native Capacitor shells
+    expect(appSource).toMatch(/if\s*\(isNative\(\)\s*&&\s*!options\?\.blocking\)\s*return false;/);
+    // Listens for OTA_UPDATE_READY_EVENT and checks getPendingOtaUpdateReady() after initUpdateManager()
+    expect(appSource).toContain('window.addEventListener(OTA_UPDATE_READY_EVENT, handleOtaReady)');
+    expect(appSource).toContain('getPendingOtaUpdateReady');
+    // Invokes applyPendingOtaUpdate() when restarting for a staged native OTA update
+    expect(appSource).toContain('if (isNative() && appUpdateNotice?.otaReady)');
+    expect(appSource).toContain('if (await applyPendingOtaUpdate())');
+    expect(appSource).toContain("trans('pc_app_update.restart_and_update'");
   });
 });

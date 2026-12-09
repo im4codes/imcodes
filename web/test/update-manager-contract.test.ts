@@ -66,9 +66,14 @@ describe('update manager', () => {
     getServerUrlMock.mockResolvedValue('https://deck.test');
     notifyAppReadyMock.mockResolvedValue(undefined);
     downloadMock.mockResolvedValue({ id: 'bundle-2' });
-    setBundleMock.mockResolvedValue(undefined);
-    nextBundleMock.mockResolvedValue(undefined);
-    getNextBundleMock.mockResolvedValue(null);
+    let simNextBundle: { id: string } | null = null;
+    setBundleMock.mockImplementation(async () => {
+      simNextBundle = null;
+    });
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      simNextBundle = id === 'builtin' ? null : { id };
+    });
+    getNextBundleMock.mockImplementation(async () => simNextBundle);
     setMultiDelayMock.mockResolvedValue(undefined);
     cancelDelayMock.mockResolvedValue(undefined);
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '', status: 'success' }, native: '1.2' });
@@ -121,33 +126,69 @@ describe('update manager', () => {
     expect(addListenerMock).not.toHaveBeenCalled();
   });
 
-  it('downloads and applies a newer manifest on cold start, then checks again on resume', async () => {
-    const { initUpdateManager } = await import('../src/update-manager.js');
+  it('downloads and stages a newer manifest in background on cold start (next + kill delay, emits OTA_UPDATE_READY_EVENT) without calling set(), promotes via applyPendingOtaUpdate() or next cold start, and checks again on resume', async () => {
+    const {
+      initUpdateManager,
+      OTA_UPDATE_READY_EVENT,
+      getPendingOtaUpdateReady,
+      applyPendingOtaUpdate,
+    } = await import('../src/update-manager.js');
 
-    await initUpdateManager();
-    await initUpdateManager();
-
-    expect(notifyAppReadyMock).toHaveBeenCalledTimes(1);
-    expect(addListenerMock).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(1));
-    expect(fetch).toHaveBeenCalledWith('https://deck.test/api/updates/manifest.json', { cache: 'no-cache' });
-    expect(downloadMock).toHaveBeenCalledWith({
-      url: 'https://deck.test/api/updates/bundle.zip',
-      version: '2',
-      checksum: 'a'.repeat(64),
+    const storedByKey = new Map<string, string>([
+      ['deck_ota_version:public:https://deck.test', '1'],
+    ]);
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
     });
-    expect(preferencesSetMock).toHaveBeenCalledWith({
-      key: 'deck_ota_version:public:https://deck.test',
-      value: '2',
-    });
-    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-2' });
 
-    const resume = addListenerMock.mock.calls[0]?.[1] as (state: { isActive: boolean }) => void;
-    preferencesGetMock.mockResolvedValueOnce({ value: '2' });
-    resume({ isActive: false });
-    resume({ isActive: true });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(downloadMock).toHaveBeenCalledTimes(1);
+    const readyEvents: Array<{ version: number; buildTime?: string; origin: string }> = [];
+    const onReady = (ev: Event) => {
+      readyEvents.push((ev as CustomEvent).detail);
+    };
+    window.addEventListener(OTA_UPDATE_READY_EVENT, onReady);
+
+    try {
+      await initUpdateManager();
+      await initUpdateManager();
+
+      expect(notifyAppReadyMock).toHaveBeenCalledTimes(1);
+      expect(addListenerMock).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-2' }));
+      expect(fetch).toHaveBeenCalledWith('https://deck.test/api/updates/manifest.json', { cache: 'no-cache' });
+      expect(downloadMock).toHaveBeenCalledWith({
+        url: 'https://deck.test/api/updates/bundle.zip',
+        version: '2',
+        checksum: 'a'.repeat(64),
+      });
+      expect(setMultiDelayMock).toHaveBeenCalledWith({ delayConditions: [{ kind: 'kill' }] });
+      expect(setBundleMock).not.toHaveBeenCalled();
+      expect(readyEvents).toEqual([
+        { version: 2, buildTime: '2026-05-11T00:00:00.000Z', origin: 'https://deck.test' },
+      ]);
+      expect(getPendingOtaUpdateReady()).toEqual({
+        version: 2,
+        buildTime: '2026-05-11T00:00:00.000Z',
+        origin: 'https://deck.test',
+      });
+
+      const applied = await applyPendingOtaUpdate();
+      expect(applied).toBe(true);
+      expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-2' });
+      expect(storedByKey.get('deck_ota_version:public:https://deck.test')).toBe('2');
+      expect(getPendingOtaUpdateReady()).toBeNull();
+
+      const resume = addListenerMock.mock.calls[0]?.[1] as (state: { isActive: boolean }) => void;
+      storedByKey.set('deck_ota_version:public:https://deck.test', '2');
+      resume({ isActive: false });
+      resume({ isActive: true });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(downloadMock).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener(OTA_UPDATE_READY_EVENT, onReady);
+    }
   });
 
   it('silently skips missing servers, stale manifests, fetch failures, and download failures', async () => {
@@ -511,8 +552,11 @@ describe('update manager', () => {
       };
     }));
 
-    const { initUpdateManager } = await import('../src/update-manager.js');
+    const { initUpdateManager, applyPendingOtaUpdate } = await import('../src/update-manager.js');
     await initUpdateManager();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-v5' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyPendingOtaUpdate()).toBe(true);
     await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-v5' }));
     expect(downloadMock).toHaveBeenCalledWith({
       url: 'https://ent.example.com/api/updates/bundle.zip',
@@ -787,8 +831,11 @@ describe('update manager', () => {
         }),
       };
     }));
-    const { initUpdateManager: initBackToEnt } = await import('../src/update-manager.js');
+    const { initUpdateManager: initBackToEnt, applyPendingOtaUpdate: applyBackToEnt } = await import('../src/update-manager.js');
     await initBackToEnt();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-v5-reapply' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyBackToEnt()).toBe(true);
     await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-v5-reapply' }));
 
     // 4. Fail closed on manifest.version <= 0, corrupt/unknown edition, or self-inconsistent active bundle edition
@@ -868,9 +915,15 @@ describe('update manager', () => {
         }),
       };
     }));
-    const { initUpdateManager: initPoisonIsolation } = await import('../src/update-manager.js');
+    const {
+      initUpdateManager: initPoisonIsolation,
+      applyPendingOtaUpdate: applyPoisonIsolation,
+    } = await import('../src/update-manager.js');
     await initPoisonIsolation();
-    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('42'));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-pub-42' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyPoisonIsolation()).toBe(true);
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('42');
 
     getServerUrlMock.mockResolvedValue('https://beta.example.com');
     downloadMock.mockResolvedValueOnce({ id: 'bundle-beta-ent-42' });
@@ -1055,13 +1108,16 @@ describe('update manager', () => {
         }),
       };
     }));
-    const { initUpdateManager } = await import('../src/update-manager.js');
+    const { initUpdateManager, applyPendingOtaUpdate } = await import('../src/update-manager.js');
     await initUpdateManager();
     await waitFor(() => expect(downloadMock).toHaveBeenCalledWith({
       url: 'https://ent.example.com/api/updates/bundle.zip',
       version: '8',
       checksum: lowerSha,
     }));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-sha' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyPendingOtaUpdate()).toBe(true);
     await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ent-sha' }));
 
     // 2. Non-hex or short sha256 fails closed before download
@@ -1194,8 +1250,12 @@ describe('update manager', () => {
       };
     }));
 
-    const { initUpdateManager } = await import('../src/update-manager.js');
+    const { initUpdateManager, applyPendingOtaUpdate } = await import('../src/update-manager.js');
     await initUpdateManager();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-A' }));
+    nextBundleMock.mockClear();
+
+    const applyA = applyPendingOtaUpdate();
     await waitFor(() => expect(ownerWriteADeferred).toBe(true));
 
     // Switch to B while A is paused waiting on its deck_ota_active_owner Preferences.set!
@@ -1220,11 +1280,12 @@ describe('update manager', () => {
 
     // Now resolve A's delayed Preferences.set; A must clean up ONLY bundle-A and yield lock so B queues cleanly via next().
     releaseDelayedOwnerWrite();
+    expect(await applyA).toBe(false);
     await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-B' }));
     await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-A' }));
 
     expect(setBundleMock).not.toHaveBeenCalled();
-    expect(nextBundleMock).toHaveBeenCalledTimes(1);
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-B' });
     expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!)).toEqual({
       origin: 'https://beta.example.com',
       edition: 'enterprise',
@@ -1233,7 +1294,7 @@ describe('update manager', () => {
       bundleId: 'bundle-B',
     });
     expect(storedByKey.get('deck_ota_version:enterprise:https://beta.example.com')).toBeUndefined();
-    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBeUndefined();
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com') || '').toBe('');
   });
 
   it('isolates manual fallback versionSource from CI commit-count OTA versions, allows newer CI upgrades, blocks older CI, and keeps dedup/poison isolated', async () => {
@@ -1270,8 +1331,11 @@ describe('update manager', () => {
         }),
       };
     }));
-    const { initUpdateManager } = await import('../src/update-manager.js');
+    const { initUpdateManager, applyPendingOtaUpdate } = await import('../src/update-manager.js');
     await initUpdateManager();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-fallback-1' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyPendingOtaUpdate()).toBe(true);
     await waitFor(() => expect(storedByKey.get('deck_ota_version:fallback:public:https://manual-then-ci.example.com')).toBe('1796001800'));
 
     // 2. Re-boot on active manual fallback build serving same fallback version -> NO re-download loop;
@@ -1420,9 +1484,15 @@ describe('update manager', () => {
         }),
       };
     }));
-    const { initUpdateManager: initAfterFallbackPoison } = await import('../src/update-manager.js');
+    const {
+      initUpdateManager: initAfterFallbackPoison,
+      applyPendingOtaUpdate: applyAfterFallbackPoison,
+    } = await import('../src/update-manager.js');
     await initAfterFallbackPoison();
-    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ci-7966' }));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-ci-7966' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyAfterFallbackPoison()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-ci-7966' });
     expect(storedByKey.get('deck_ota_version:public:https://poison-seq.example.com')).toBe('7966');
   });
 
@@ -1483,9 +1553,15 @@ describe('update manager', () => {
     downloadMock.mockClear();
     setBundleMock.mockClear();
     downloadMock.mockResolvedValueOnce({ id: 'enterprise-7' });
-    const { initUpdateManager: initRecovered } = await import('../src/update-manager.js');
+    const {
+      initUpdateManager: initRecovered,
+      applyPendingOtaUpdate: applyRecovered,
+    } = await import('../src/update-manager.js');
     await initRecovered();
-    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7' }));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyRecovered()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7' });
     expect(storedByKey.get('deck_ota_bundle_meta:enterprise-7')).toContain('"enterprise"');
 
     vi.resetModules();
@@ -1542,9 +1618,15 @@ describe('update manager', () => {
         }),
       };
     }));
-    const { initUpdateManager: initTailError } = await import('../src/update-manager.js');
+    const {
+      initUpdateManager: initTailError,
+      applyPendingOtaUpdate: applyTailError,
+    } = await import('../src/update-manager.js');
     await initTailError();
-    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-3' }));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'enterprise-3' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyTailError()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-3' });
     await new Promise((resolve) => setTimeout(resolve, 15));
     expect(deleteBundleMock).not.toHaveBeenCalled();
     expect(resetBundleMock).not.toHaveBeenCalled();
@@ -1628,9 +1710,12 @@ describe('update manager', () => {
         }),
       };
     }));
-    const { initUpdateManager: coldBoot1 } = await import('../src/update-manager.js');
+    const { initUpdateManager: coldBoot1, applyPendingOtaUpdate: applyColdBoot1 } = await import('../src/update-manager.js');
     await coldBoot1();
-    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7' }));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyColdBoot1()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-7' });
     expect(downloadMock).toHaveBeenCalledTimes(1);
     expect(setBundleMock).toHaveBeenCalledTimes(1);
     expect(deleteBundleMock).not.toHaveBeenCalled();
@@ -1692,9 +1777,15 @@ describe('update manager', () => {
     remoteManifestBuildTime = '2026-11-29T12:10:00.000Z';
     remoteManifestSha = 'b'.repeat(64);
     downloadMock.mockResolvedValueOnce({ id: 'enterprise-8' });
-    const { initUpdateManager: coldBootUpgrade } = await import('../src/update-manager.js');
+    const {
+      initUpdateManager: coldBootUpgrade,
+      applyPendingOtaUpdate: applyColdBootUpgrade,
+    } = await import('../src/update-manager.js');
     await coldBootUpgrade();
-    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-8' }));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'enterprise-8' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyColdBootUpgrade()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'enterprise-8' });
     expect(downloadMock).toHaveBeenCalledTimes(1);
     expect(JSON.parse(storedByKey.get('deck_ota_bundle_meta:enterprise-8')!).version).toBe(8);
   });
@@ -1908,16 +1999,21 @@ describe('update manager', () => {
     expect(setBundleMock).not.toHaveBeenCalled();
     expect(nextBundleMock).not.toHaveBeenCalled();
 
-    // Subsequent cold launch when server advances to v4 aligns lingering native next (bundle-v3 -> bundle-v4) and uses set() immediately
+    // Subsequent cold launch when server advances to v4 stages bundle-v4 via next() without calling set(), then promotes cleanly via applyPendingOtaUpdate()
     vi.resetModules();
     manifestVersion = 4;
     manifestSha = 'c'.repeat(64);
     manifestBuildTime = '2026-12-03T00:00:00.000Z';
     downloadMock.mockResolvedValueOnce({ id: 'bundle-v4' });
-    const { initUpdateManager: initColdUpgrade } = await import('../src/update-manager.js');
+    const {
+      initUpdateManager: initColdUpgrade,
+      applyPendingOtaUpdate: applyColdUpgrade,
+    } = await import('../src/update-manager.js');
     await initColdUpgrade();
-    await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-v4' }));
-    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-v4' });
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-v4' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyColdUpgrade()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-v4' });
     expect(storedByKey.get('deck_ota_version:public:https://resume-ota.example.com')).toBe('4');
   });
 
@@ -2411,16 +2507,23 @@ describe('update manager', () => {
     expect(currentBundle.id).toBe('bundle-capgo-v3');
     expect(reloadCount).toBe(1);
 
-    // 5. Cold start on v3 when server publishes v4: updates NEXT_VERSION before set('bundle-capgo-v4') so subsequent
-    //    backgrounding does NOT downgrade v4 back to v3!
+    // 5. Cold start on v3 when server publishes v4: stages bundle-capgo-v4 via next() + kill delay WITHOUT immediate reload,
+    //    and preserves v3 across backgrounding until user applies pending update or next cold launch!
     manifestVersion = 4;
     manifestSha = 'c'.repeat(64);
     manifestBuildTime = '2026-12-03T00:00:00.000Z';
     vi.resetModules();
-    const { initUpdateManager: initColdV4 } = await import('../src/update-manager.js');
+    const {
+      initUpdateManager: initColdV4,
+      applyPendingOtaUpdate: applyColdV4,
+    } = await import('../src/update-manager.js');
     await initColdV4();
+    await waitFor(() => expect(nextBundle?.id).toBe('bundle-capgo-v4'));
+    expect(currentBundle.id).toBe('bundle-capgo-v3');
+    appMovedToBackground();
+    expect(currentBundle.id).toBe('bundle-capgo-v3');
+    expect(await applyColdV4()).toBe(true);
     await waitFor(() => expect(currentBundle.id).toBe('bundle-capgo-v4'));
-    expect(nextBundle?.id).toBe('bundle-capgo-v4');
     appMovedToBackground();
     expect(currentBundle.id).toBe('bundle-capgo-v4');
   });
@@ -2608,13 +2711,18 @@ describe('update manager', () => {
       };
     }));
 
-    const { initUpdateManager } = await import('../src/update-manager.js');
+    const { initUpdateManager, applyPendingOtaUpdate } = await import('../src/update-manager.js');
     await initUpdateManager();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v10' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    const applyPromise = applyPendingOtaUpdate();
     await waitFor(() => expect(pausedOnActiveWrite).toBe(true));
 
-    // Switch server while applyNow=true pauses on active_owner write -> final check MUST abort BEFORE set()!
+    // Switch server while applyPendingOtaUpdate() pauses on active_owner write -> final check MUST abort BEFORE set()!
     getServerUrlMock.mockResolvedValue('https://beta-race.example.com');
     releaseOwnerWrite();
+    expect(await applyPromise).toBe(false);
     await waitFor(() => expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v10' }));
     expect(setBundleMock).not.toHaveBeenCalled();
 
@@ -2650,22 +2758,23 @@ describe('update manager', () => {
 
     let releaseDelayPause!: () => void;
     let pausedOnDelay = false;
-    setMultiDelayMock.mockImplementationOnce(async () => {
-      pausedOnDelay = true;
-      await new Promise<void>((resolve) => {
-        releaseDelayPause = resolve;
-      });
-    });
 
     getServerUrlMock.mockResolvedValue('https://alpha-race.example.com');
     const { initUpdateManager: initResumeRace } = await import('../src/update-manager.js');
     // Reset queuedInNative cleanly for this check: simulate prior-next already queued right before resume
     queuedInNative = null;
     await initResumeRace();
-    await waitFor(() => expect(setBundleMock).toHaveBeenCalled());
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalled());
     setBundleMock.mockClear();
     nextBundleMock.mockClear();
     downloadMock.mockClear();
+
+    setMultiDelayMock.mockImplementationOnce(async () => {
+      pausedOnDelay = true;
+      await new Promise<void>((resolve) => {
+        releaseDelayPause = resolve;
+      });
+    });
 
     // Now set prior-next-keep on native and trigger resume for v11, pausing on setMultiDelay:
     queuedInNative = { id: 'prior-next-keep' };
@@ -2902,5 +3011,185 @@ describe('update manager', () => {
     expect(currentBundle.id).toBe('bundle-edge-v2');
     appMovedToBackground();
     expect(currentBundle.id).toBe('bundle-edge-v2');
+  });
+
+  it('applyPendingOtaUpdate rolls back active owner, poisons candidate, and cancels next when CapacitorUpdater.set rejects', async () => {
+    const storedByKey = new Map<string, string>([
+      ['deck_ota_version:public:https://apply-fail.example.com', '1'],
+    ]);
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://apply-fail.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-bad-set-5' });
+    setBundleMock.mockRejectedValueOnce(new Error('native set() failed'));
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 5,
+          sha256: 'a'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      applyPendingOtaUpdate,
+      getPendingOtaUpdateReady,
+    } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-bad-set-5' }));
+    expect(getPendingOtaUpdateReady()?.version).toBe(5);
+
+    const applied = await applyPendingOtaUpdate();
+    expect(applied).toBe(false);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-bad-set-5' });
+    expect(getPendingOtaUpdateReady()).toBeNull();
+    expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+    expect(storedByKey.get('deck_ota_rejected_version:public:https://apply-fail.example.com')).toContain('5');
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'builtin' });
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-bad-set-5' });
+  });
+
+  it('applyPendingOtaUpdate aborts without calling set() when server origin changed after download, and returns false when nothing is pending', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://origin-a.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-origin-a-9' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 9,
+          sha256: 'b'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-01T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      applyPendingOtaUpdate,
+      getPendingOtaUpdateReady,
+    } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-origin-a-9' }));
+    expect(getPendingOtaUpdateReady()?.origin).toBe('https://origin-a.example.com');
+
+    // User switches server before tapping Restart & Update: must abort set(), clear stale next & origin cache
+    getServerUrlMock.mockResolvedValue('https://origin-b.example.com');
+    const appliedSwitched = await applyPendingOtaUpdate();
+    expect(appliedSwitched).toBe(false);
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(nextBundleMock).toHaveBeenCalledWith({ id: 'builtin' });
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-origin-a-9' });
+    expect(getPendingOtaUpdateReady()).toBeNull();
+
+    // Calling applyPendingOtaUpdate() when no next bundle is pending returns false cleanly without calling set()
+    expect(await applyPendingOtaUpdate()).toBe(false);
+    expect(setBundleMock).not.toHaveBeenCalled();
+  });
+
+  it('cold start promotes an already-queued compatible next bundle immediately from local disk without waiting for a download', async () => {
+    const storedByKey = new Map<string, string>([
+      ['deck_ota_next_owner', JSON.stringify({
+        origin: 'https://cold-promote.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 12,
+        bundleId: 'bundle-pre-staged-12',
+      })],
+      ['deck_ota_bundle_meta:bundle-pre-staged-12', JSON.stringify({
+        origin: 'https://cold-promote.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 12,
+        buildTime: '2026-12-05T00:00:00.000Z',
+      })],
+    ]);
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://cold-promote.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+    getNextBundleMock.mockResolvedValue({ id: 'bundle-pre-staged-12' });
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }),
+    })));
+
+    const { initUpdateManager } = await import('../src/update-manager.js');
+    await initUpdateManager();
+
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-pre-staged-12' });
+    expect(downloadMock).not.toHaveBeenCalled();
+    expect(JSON.parse(storedByKey.get('deck_ota_active_owner')!).bundleId).toBe('bundle-pre-staged-12');
+
+    // Simulated WebView reload into the promoted bundle confirms version & clears deck_ota_next_owner
+    vi.resetModules();
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-pre-staged-12', version: '12' }, native: '1.5' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'ota-12', buildTime: '2026-12-05T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 12,
+          sha256: 'c'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-05T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    const { initUpdateManager: initPromoted } = await import('../src/update-manager.js');
+    await initPromoted();
+    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://cold-promote.example.com')).toBe('12'));
+    expect(storedByKey.get('deck_ota_next_owner')).toBe('');
+    expect(downloadMock).not.toHaveBeenCalled();
   });
 });

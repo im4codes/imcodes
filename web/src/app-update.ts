@@ -1,6 +1,13 @@
 import type { PcAppWebBundleBridge, PcAppWebBundleStatus } from './native-platform.js';
 
 export const APP_UPDATE_REQUIRED_EVENT = 'imcodes:app-update-required';
+export const OTA_UPDATE_READY_EVENT = 'imcodes:ota-update-ready';
+
+export interface OtaUpdateReadyDetail {
+  version: number;
+  buildTime?: string;
+  origin: string;
+}
 
 export type AppUpdateReason =
   | 'build_mismatch'
