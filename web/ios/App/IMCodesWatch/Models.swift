@@ -543,7 +543,7 @@ struct WatchConversationItem: Identifiable, Equatable {
             return WatchMessagePreview(text: "", isTruncated: !text.isEmpty, totalCharacters: total)
         }
 
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = text.split(separator: "\n", maxSplits: maxLines, omittingEmptySubsequences: false)
         let truncatedByLines = lines.count > maxLines
         let lineBounded = truncatedByLines ? lines.prefix(maxLines).joined(separator: "\n") : text
 
@@ -582,69 +582,41 @@ struct WatchConversationItem: Identifiable, Equatable {
     ) -> [String] {
         guard !text.isEmpty else { return [] }
         let limit = max(1, maxChunkChars)
-        if text.count <= limit {
-            return [text]
-        }
 
         var chunks: [String] = []
-        var buffer = ""
+        var start = text.startIndex
 
-        func flushBuffer() {
-            if !buffer.isEmpty {
-                chunks.append(buffer)
-                buffer = ""
+        while start < text.endIndex {
+            let windowEnd = text.index(start, offsetBy: limit, limitedBy: text.endIndex) ?? text.endIndex
+            if windowEnd == text.endIndex {
+                chunks.append(String(text[start..<windowEnd]))
+                break
             }
+
+            let window = text[start..<windowEnd]
+            var split = windowEnd
+            let minOffset = limit / 2
+
+            if let newlineIdx = window.lastIndex(where: { $0.isNewline }) {
+                let candidate = text.index(after: newlineIdx)
+                if window.distance(from: start, to: candidate) > minOffset {
+                    split = candidate
+                }
+            }
+            if split == windowEnd, let wsIdx = window.lastIndex(where: { $0.isWhitespace }) {
+                let candidate = text.index(after: wsIdx)
+                if window.distance(from: start, to: candidate) > minOffset {
+                    split = candidate
+                }
+            }
+            if split <= start {
+                split = windowEnd
+            }
+
+            chunks.append(String(text[start..<split]))
+            start = split
         }
 
-        func appendSplitLine(_ line: Substring) {
-            if line.count <= limit {
-                chunks.append(String(line))
-                return
-            }
-            var start = line.startIndex
-            while start < line.endIndex {
-                let remaining = line.distance(from: start, to: line.endIndex)
-                if remaining <= limit {
-                    chunks.append(String(line[start..<line.endIndex]))
-                    break
-                }
-                let maxEnd = line.index(start, offsetBy: limit)
-                let slice = line[start..<maxEnd]
-                var cut = maxEnd
-                let minBoundary = limit / 2
-                if let ws = slice.lastIndex(where: { $0.isWhitespace }),
-                   slice.distance(from: start, to: ws) > minBoundary {
-                    cut = ws
-                }
-                let piece = String(line[start..<cut])
-                if !piece.isEmpty {
-                    chunks.append(piece)
-                }
-                if cut < line.endIndex, line[cut].isWhitespace {
-                    let next = line.index(after: cut)
-                    start = next > start ? next : maxEnd
-                } else {
-                    start = cut > start ? cut : maxEnd
-                }
-            }
-        }
-
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        for line in lines {
-            if line.count > limit {
-                flushBuffer()
-                appendSplitLine(line)
-            } else if buffer.isEmpty {
-                buffer = String(line)
-            } else if buffer.count + 1 + line.count <= limit {
-                buffer.append("\n")
-                buffer.append(contentsOf: line)
-            } else {
-                flushBuffer()
-                buffer = String(line)
-            }
-        }
-        flushBuffer()
         return chunks
     }
 

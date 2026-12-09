@@ -809,11 +809,26 @@ private struct WatchFullTextSheet: View {
     let isPlayingTTS: Bool
     let isLoadingTTS: Bool
     let onToggleTTS: () -> Void
+    private let chunks: [String]
+    private let hasSpeechText: Bool
+    private let totalCharacters: Int
+
+    init(
+        item: WatchConversationItem,
+        isPlayingTTS: Bool,
+        isLoadingTTS: Bool,
+        onToggleTTS: @escaping () -> Void
+    ) {
+        self.item = item
+        self.isPlayingTTS = isPlayingTTS
+        self.isLoadingTTS = isLoadingTTS
+        self.onToggleTTS = onToggleTTS
+        self.chunks = item.fullTextChunks
+        self.hasSpeechText = !item.isUser && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        self.totalCharacters = item.text.count
+    }
 
     var body: some View {
-        let chunks = item.fullTextChunks
-        let hasSpeechText = !item.isUser && !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
         NavigationStack {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
@@ -821,7 +836,7 @@ private struct WatchFullTextSheet: View {
                         Text(item.isUser ? "You" : "Agent")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        Text("\(item.text.count) chars")
+                        Text("\(totalCharacters) chars")
                             .font(.system(size: 9))
                             .foregroundStyle(.secondary)
                         Spacer()

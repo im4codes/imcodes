@@ -160,6 +160,23 @@ struct WatchIOSSmoke {
         let cjkChunks = WatchConversationItem.chunkTextForDisplay(cjkNoSpaces, maxChunkChars: 100)
         assertCondition(cjkChunks.count > 1 && cjkChunks.allSatisfy { $0.count <= 100 } && cjkChunks.joined() == cjkNoSpaces, "CJK no-space text must split cleanly without data loss")
 
+        let asciiNoSpaces = String(repeating: "A", count: 400) + "\n\n" + "B"
+        let exactBoundaryChunks = WatchConversationItem.chunkTextForDisplay(asciiNoSpaces, maxChunkChars: 400)
+        assertCondition(exactBoundaryChunks.allSatisfy { $0.count <= 400 } && exactBoundaryChunks.joined() == asciiNoSpaces, "400 A + double newline + B must preserve consecutive newlines losslessly")
+
+        let formattedCode = "\n  func demo() {\n    let a = \"one two three four\"\n\n    return a\n  }\n" + String(repeating: "    // indented comment line with spaces\n", count: 20)
+        let codeChunks = WatchConversationItem.chunkTextForDisplay(formattedCode, maxChunkChars: 120)
+        assertCondition(codeChunks.count > 1 && codeChunks.allSatisfy { $0.count <= 120 } && codeChunks.joined() == formattedCode, "formatted code with leading newlines, spaces, and blank lines must round-trip losslessly")
+
+        let singleLineLarge = String(repeating: "X", count: 12_000)
+        let singleLineChunks = WatchConversationItem.chunkTextForDisplay(singleLineLarge, maxChunkChars: 400)
+        assertCondition(singleLineChunks.count == 30 && singleLineChunks.allSatisfy { $0.count == 400 } && singleLineChunks.joined() == singleLineLarge, "long single-line ASCII must split linearly in bounded chunks")
+
+        assertCondition(WatchConversationItem.chunkTextForDisplay("", maxChunkChars: 400).isEmpty, "empty text must produce zero chunks")
+        let wsOnly = "   \n\n  "
+        let wsChunks = WatchConversationItem.chunkTextForDisplay(wsOnly, maxChunkChars: 4)
+        assertCondition(wsChunks.allSatisfy { $0.count <= 4 } && wsChunks.joined() == wsOnly, "whitespace-only text must preserve all whitespace characters")
+
         print("watch-ios-smoke ok")
     }
 }
