@@ -47,11 +47,17 @@ describe('useNativeProUnlocked', () => {
     // Newer read #2 resolves unlocked=true, then superseded read #1 resolves unlocked=false -> stays true
     await act(async () => {
       resolvers[1]!({ unlocked: true, verified: true, isTrialEligible: false });
+      await Promise.resolve();
+      await Promise.resolve();
     });
-    expect(screen.getByTestId('pro-flag').textContent).toBe('true');
+    await waitFor(() => {
+      expect(screen.getByTestId('pro-flag').textContent).toBe('true');
+    });
 
     await act(async () => {
       resolvers[0]!({ unlocked: false, verified: true, isTrialEligible: false });
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(screen.getByTestId('pro-flag').textContent).toBe('true');
 
@@ -68,6 +74,8 @@ describe('useNativeProUnlocked', () => {
 
     await act(async () => {
       resolvers[2]!({ unlocked: true, verified: true, isTrialEligible: false });
+      await Promise.resolve();
+      await Promise.resolve();
     });
     expect(screen.getByTestId('pro-flag').textContent).toBe('false');
   });
