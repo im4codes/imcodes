@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -5978,9 +5978,15 @@ function parsePositivePidText(raw: string): number | null {
   return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
 }
 
-function readCompletedPidLines(filePath: string): number[] {
-  if (!existsSync(filePath)) return [];
-  const raw = readFileSync(filePath, 'utf8');
+function parseCompletedSinglePidFile(raw: string): number | null {
+  // Require trailing newline so non-empty truncated writes (e.g. "123") are rejected just like empty files.
+  if (!raw.endsWith('\n')) return null;
+  const body = raw.slice(0, -1).replace(/\r$/, '');
+  if (body.includes('\n')) return null;
+  return parsePositivePidText(body);
+}
+
+function parseCompletedPidLines(raw: string): number[] {
   // Require newline termination on the last line so partial appends are not misread.
   const lines = raw.endsWith('\n') ? raw.slice(0, -1).split('\n') : raw.split('\n').slice(0, -1);
   return lines
@@ -5988,27 +5994,72 @@ function readCompletedPidLines(filePath: string): number[] {
     .filter((pid): pid is number => pid !== null);
 }
 
+function readCompletedPidLines(filePath: string): number[] {
+  if (!existsSync(filePath)) return [];
+  return parseCompletedPidLines(readFileSync(filePath, 'utf8'));
+}
+
 async function waitForPidFile(filePath: string, timeout = 5_000): Promise<number> {
   let pid: number | null = null;
   await vi.waitFor(() => {
     expect(existsSync(filePath)).toBe(true);
-    pid = parsePositivePidText(readFileSync(filePath, 'utf8'));
+    pid = parseCompletedSinglePidFile(readFileSync(filePath, 'utf8'));
     expect(pid).not.toBeNull();
   }, { timeout });
   return pid!;
 }
 
-function cleanupStrayPidsFromFiles(files: readonly string[]): void {
+interface CleanupStrayPidsDeps {
+  exists?: (path: string) => boolean;
+  readFile?: (path: string, encoding: 'utf8') => string;
+  isAlive?: (pid: number) => boolean;
+  isOwnedProcess?: (pid: number, ownerTag: string) => boolean;
+  killPid?: (pid: number, signal: NodeJS.Signals) => void;
+}
+
+function isOwnedTestChildProcess(pid: number, ownerTag: string): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try {
+    const output = execFileSync('ps', ['-o', 'ppid=,command=', '-p', String(pid)], {
+      encoding: 'utf8',
+      timeout: 2_000,
+    }).trim();
+    const match = /^(\d+)\s+(.*)$/s.exec(output);
+    if (!match) return false;
+    const ppid = Number(match[1]);
+    const command = match[2];
+    return ppid === process.pid || (ownerTag.length > 0 && command.includes(ownerTag));
+  } catch {
+    return false;
+  }
+}
+
+function cleanupStrayPidsFromFiles(
+  files: readonly string[],
+  ownerTag: string,
+  deps: CleanupStrayPidsDeps = {},
+): void {
+  const exists = deps.exists ?? existsSync;
+  const readFile = deps.readFile ?? ((p: string, enc: 'utf8') => readFileSync(p, enc));
+  const checkAlive = deps.isAlive ?? isPidAlive;
+  const checkOwned = deps.isOwnedProcess ?? isOwnedTestChildProcess;
+  const killPid = deps.killPid ?? ((pid: number, sig: NodeJS.Signals) => { process.kill(pid, sig); });
+
   for (const filePath of files) {
-    if (!existsSync(filePath)) continue;
-    const raw = readFileSync(filePath, 'utf8');
-    for (const line of raw.split('\n')) {
-      const pid = parsePositivePidText(line);
-      if (pid === null) continue;
+    let pids: number[] = [];
+    try {
+      if (!exists(filePath)) continue;
+      pids = parseCompletedPidLines(readFile(filePath, 'utf8'));
+    } catch {
+      continue;
+    }
+    for (const pid of pids) {
+      if (pid === process.pid) continue;
       try {
-        process.kill(pid, 'SIGKILL');
+        if (!checkAlive(pid) || !checkOwned(pid, ownerTag)) continue;
+        killPid(pid, 'SIGKILL');
       } catch {
-        // Ignore ESRCH / already exited.
+        // Ignore ESRCH / ownership check errors during teardown.
       }
     }
   }
@@ -6030,24 +6081,63 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
       expect(() => isPidAlive(invalid)).toThrow(/Invalid PID/);
     }
 
+    expect(parseCompletedSinglePidFile('')).toBeNull();
+    expect(parseCompletedSinglePidFile('123')).toBeNull();
+    expect(parseCompletedSinglePidFile('0\n')).toBeNull();
+    expect(parseCompletedSinglePidFile('123\n456\n')).toBeNull();
+    expect(parseCompletedSinglePidFile('123\n')).toBe(123);
+
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-pid-helper-'));
     const pidFile = join(dir, 'delayed.pid');
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
     try {
-      // Simulate empty/truncated file before atomic rename completes: waitForPidFile retries cleanly instead of reading 0.
+      // Simulate empty write, non-empty truncated write ("12"), and invalid "0\n" before atomic rename completes.
       writeFileSync(pidFile, '', 'utf8');
-      const timer = setTimeout(() => {
+      timers.push(setTimeout(() => {
+        writeFileSync(pidFile, '12', 'utf8');
+      }, 20));
+      timers.push(setTimeout(() => {
+        writeFileSync(pidFile, '0\n', 'utf8');
+      }, 40));
+      timers.push(setTimeout(() => {
         const tmp = `${pidFile}.tmp`;
         writeFileSync(tmp, `${process.pid}\n`, 'utf8');
         renameSync(tmp, pidFile);
-      }, 40);
-      try {
-        await expect(waitForPidFile(pidFile, 2_000)).resolves.toBe(process.pid);
-      } finally {
-        clearTimeout(timer);
-      }
+      }, 80));
+      await expect(waitForPidFile(pidFile, 2_000)).resolves.toBe(process.pid);
     } finally {
+      for (const t of timers) clearTimeout(t);
       rmSync(dir, { recursive: true, force: true });
     }
+
+    // Pure fixture/mock verification for cleanupStrayPidsFromFiles: ignores truncated trailing records,
+    // dead PIDs, foreign live PIDs, self PID, and read errors; signals only live owned completed records.
+    const killed: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    const fixtures: Record<string, string> = {
+      '/virtual/broken.pid': 'should-throw',
+      '/virtual/log.pid': [
+        `${process.pid}`, // self PID: never kill
+        '101',            // dead owned PID: never kill
+        '202',            // live foreign/unowned PID: never kill
+        '303',            // live owned completed PID: SIGKILL
+        '999',            // truncated final record (no trailing newline): ignored!
+      ].join('\n'),
+    };
+    cleanupStrayPidsFromFiles(
+      ['/virtual/missing.pid', '/virtual/broken.pid', '/virtual/log.pid'],
+      'owner-tag',
+      {
+        exists: (p) => p in fixtures,
+        readFile: (p) => {
+          if (p === '/virtual/broken.pid') throw new Error('EIO simulated');
+          return fixtures[p];
+        },
+        isAlive: (pid) => pid === 202 || pid === 303,
+        isOwnedProcess: (pid, tag) => tag === 'owner-tag' && (pid === 101 || pid === 303),
+        killPid: (pid, signal) => { killed.push({ pid, signal }); },
+      },
+    );
+    expect(killed).toEqual([{ pid: 303, signal: 'SIGKILL' }]);
   });
 
   it('preserves healthy bound MCP servers across partial failure, drains stderr past backpressure, and recovers on retry', async () => {
@@ -6182,8 +6272,11 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
           for (const pid of pids) expect(isPidAlive(pid)).toBe(false);
         }, { timeout: 5_000 });
       } finally {
-        cleanupStrayPidsFromFiles([healthyPidFile, flakyPidFile]);
-        rmSync(dir, { recursive: true, force: true });
+        try {
+          cleanupStrayPidsFromFiles([healthyPidFile, flakyPidFile], dir);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     }
   }, 30_000);
@@ -6230,8 +6323,11 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
       try {
         await coordinator.closeAll();
       } finally {
-        cleanupStrayPidsFromFiles([pidFile]);
-        rmSync(dir, { recursive: true, force: true });
+        try {
+          cleanupStrayPidsFromFiles([pidFile], dir);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     }
   }, 20_000);
@@ -6387,8 +6483,11 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
         await coordinator.closeAll();
         teardown();
       } finally {
-        cleanupStrayPidsFromFiles([pidFile, startedFile]);
-        rmSync(dir, { recursive: true, force: true });
+        try {
+          cleanupStrayPidsFromFiles([pidFile, startedFile], dir);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     }
   }, 25_000);
@@ -6529,8 +6628,11 @@ function atomicWritePidScriptSnippet(targetFileExpr: string): string {
         await coordinator.closeAll();
         teardown();
       } finally {
-        cleanupStrayPidsFromFiles([healthyPidFile, extraPidFile]);
-        rmSync(dir, { recursive: true, force: true });
+        try {
+          cleanupStrayPidsFromFiles([healthyPidFile, extraPidFile], dir);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
       }
     }
   }, 25_000);
