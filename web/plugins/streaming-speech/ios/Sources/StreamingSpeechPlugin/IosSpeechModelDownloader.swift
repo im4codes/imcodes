@@ -373,6 +373,14 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     private let workQueue = DispatchQueue(label: "com.im.codes.speech-model-downloader", qos: .userInitiated)
     private let monitorQueue = DispatchQueue(label: "com.im.codes.speech-model-network-monitor", qos: .userInitiated)
     private let lock = NSLock()
+    private let fileOpsLock = NSLock()
+    private lazy var sessionDelegateQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.im.codes.speech-model-downloader.session-delegate"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .userInitiated
+        return queue
+    }()
     private let customSessionConfiguration: URLSessionConfiguration?
     private let customCellularSessionConfiguration: URLSessionConfiguration?
     private let sessionIdentifier: String?
@@ -415,7 +423,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         hasCreatedWifiSession = true
         let config = customSessionConfiguration
             ?? Self.makeSessionConfiguration(sessionIdentifier: sessionIdentifier, allowCellular: false)
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        return URLSession(configuration: config, delegate: self, delegateQueue: sessionDelegateQueue)
     }()
 
     private lazy var cellularSession: URLSession = {
@@ -437,7 +445,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             }
             config = Self.makeSessionConfiguration(sessionIdentifier: cellularId, allowCellular: true)
         }
-        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        return URLSession(configuration: config, delegate: self, delegateQueue: sessionDelegateQueue)
     }()
 
     private func sessionForDownload(allowCellular: Bool) -> URLSession {
@@ -1089,6 +1097,19 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         }
     }
 
+    private func cancelActiveTasksLocked() -> [ActiveTaskState] {
+        let activeList = Array(activeTasks.values)
+        activeTasks.removeAll()
+        return activeList
+    }
+
+    private func finalizeCancelledTasks(_ cancelledTasks: [ActiveTaskState]) {
+        for active in cancelledTasks {
+            active.task.cancel()
+            active.completion(.failure(DownloadError.cancelled))
+        }
+    }
+
     @discardableResult
     public func cancelDownload() -> Bool {
         lock.lock()
@@ -1102,7 +1123,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         } else {
             _status = .idle
         }
-        let tasksToCancel = activeTasks.values.map(\.task)
+        let cancelledTasks = cancelActiveTasksLocked()
         let assetPackCancel = activeAssetPackCancel
         activeAssetPackCancel = nil
         let completions = pendingCompletions
@@ -1110,9 +1131,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         lock.unlock()
 
         assetPackCancel?()
-        for task in tasksToCancel {
-            task.cancel()
-        }
+        finalizeCancelledTasks(cancelledTasks)
         for cb in completions {
             cb(false)
         }
@@ -1121,7 +1140,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         workQueue.async { [weak self] in
             self?.removeStalePartFiles()
         }
-        return wasInFlight || !tasksToCancel.isEmpty || assetPackCancel != nil
+        return wasInFlight || !cancelledTasks.isEmpty || assetPackCancel != nil
     }
 
     public func deleteDownloadedModels(completion: (() -> Void)? = nil) {
@@ -1134,7 +1153,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         _status = .idle
         activeAssetPackRoot = nil
         _verifiedFingerprints.removeAll()
-        let tasksToCancel = activeTasks.values.map(\.task)
+        let cancelledTasks = cancelActiveTasksLocked()
         let assetPackCancel = activeAssetPackCancel
         activeAssetPackCancel = nil
         let completions = pendingCompletions
@@ -1142,9 +1161,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         lock.unlock()
 
         assetPackCancel?()
-        for task in tasksToCancel {
-            task.cancel()
-        }
+        finalizeCancelledTasks(cancelledTasks)
         for cb in completions {
             cb(false)
         }
@@ -1155,10 +1172,12 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
                 return
             }
             self.removeStalePartFiles()
+            self.fileOpsLock.lock()
             try? self.fileManager.removeItem(at: self.modelsDirectory.appendingPathComponent(Self.verifiedMarkerFilename))
             for asset in self.assets {
                 try? self.fileManager.removeItem(at: self.modelsDirectory.appendingPathComponent(asset.filename))
             }
+            self.fileOpsLock.unlock()
             let finalizeDelete = {
                 let snapshot = self.statusSnapshot()
                 self.notifyStatusObservers(snapshot)
@@ -1308,16 +1327,38 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     /// Releases an isolated downloader's URLSessions after completion (primarily for tests).
     public func invalidateSession() {
         lock.lock()
+        downloadGeneration &+= 1
+        inFlight = false
+        activeAllowCellular = false
         pathMonitor?.cancel()
         pathMonitor = nil
+        let cancelledTasks = cancelActiveTasksLocked()
+        let assetPackCancel = activeAssetPackCancel
+        activeAssetPackCancel = nil
+        let completions = pendingCompletions
+        pendingCompletions.removeAll()
         let invalidateWifi = hasCreatedWifiSession
         let invalidateCellular = hasCreatedCellularSession
         lock.unlock()
+
+        assetPackCancel?()
+        finalizeCancelledTasks(cancelledTasks)
+        for cb in completions {
+            cb(false)
+        }
         if invalidateWifi {
-            wifiSession.finishTasksAndInvalidate()
+            if cancelledTasks.isEmpty {
+                wifiSession.finishTasksAndInvalidate()
+            } else {
+                wifiSession.invalidateAndCancel()
+            }
         }
         if invalidateCellular {
-            cellularSession.finishTasksAndInvalidate()
+            if cancelledTasks.isEmpty {
+                cellularSession.finishTasksAndInvalidate()
+            } else {
+                cellularSession.invalidateAndCancel()
+            }
         }
     }
 
@@ -1442,6 +1483,8 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     }
 
     private func removeStalePartFiles() {
+        fileOpsLock.lock()
+        defer { fileOpsLock.unlock() }
         guard let entries = try? fileManager.contentsOfDirectory(at: modelsDirectory, includingPropertiesForKeys: nil) else {
             return
         }
@@ -1657,7 +1700,9 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             active.finishError = DownloadError.httpStatus(http.statusCode)
             lock.lock()
-            activeTasks[downloadTask.taskIdentifier] = active
+            if activeTasks[downloadTask.taskIdentifier]?.generation == active.generation {
+                activeTasks[downloadTask.taskIdentifier] = active
+            }
             lock.unlock()
             return
         }
@@ -1669,7 +1714,9 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
                 try? fileManager.removeItem(at: active.partURL)
                 active.finishError = DownloadError.cancelled
                 lock.lock()
-                activeTasks[downloadTask.taskIdentifier] = active
+                if activeTasks[downloadTask.taskIdentifier]?.generation == active.generation {
+                    activeTasks[downloadTask.taskIdentifier] = active
+                }
                 lock.unlock()
                 return
             }
@@ -1677,7 +1724,21 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
                 try? fileManager.removeItem(at: active.partURL)
                 active.finishError = DownloadError.checksumMismatch(active.asset.filename)
                 lock.lock()
-                activeTasks[downloadTask.taskIdentifier] = active
+                if activeTasks[downloadTask.taskIdentifier]?.generation == active.generation {
+                    activeTasks[downloadTask.taskIdentifier] = active
+                }
+                lock.unlock()
+                return
+            }
+            fileOpsLock.lock()
+            defer { fileOpsLock.unlock() }
+            guard !isGenerationCancelled(active.generation) else {
+                try? fileManager.removeItem(at: active.partURL)
+                active.finishError = DownloadError.cancelled
+                lock.lock()
+                if activeTasks[downloadTask.taskIdentifier]?.generation == active.generation {
+                    activeTasks[downloadTask.taskIdentifier] = active
+                }
                 lock.unlock()
                 return
             }
@@ -1690,7 +1751,9 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             try? fileManager.removeItem(at: active.partURL)
             active.finishError = DownloadError.fileMoveFailed(active.asset.filename)
             lock.lock()
-            activeTasks[downloadTask.taskIdentifier] = active
+            if activeTasks[downloadTask.taskIdentifier]?.generation == active.generation {
+                activeTasks[downloadTask.taskIdentifier] = active
+            }
             lock.unlock()
         }
     }

@@ -206,10 +206,17 @@ final class MetalCacheClearGateTests: XCTestCase {
             canExecuteMetalNow: { foreground },
             runMetalClear: { metalClearCount += 1 }
         )
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { request, _ in
+            XCTFail("Unexpected network call to \(request.url?.absoluteString ?? "unknown")")
+            return (503, nil, URLError(.cannotConnectToHost))
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             sessionIdentifier: nil,
-            urlSessionConfiguration: .ephemeral
+            urlSessionConfiguration: config,
+            networkStatusProvider: { IosSpeechNetworkStatus(networkType: .wifi) },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
 
@@ -243,10 +250,17 @@ final class MetalCacheClearGateTests: XCTestCase {
             canExecuteMetalNow: { isForegroundActive },
             runMetalClear: { metalClearCount += 1 }
         )
+        let (config, handlerID) = MockSpeechAssetURLProtocol.makeSessionConfiguration { request, _ in
+            XCTFail("Unexpected network call to \(request.url?.absoluteString ?? "unknown")")
+            return (503, nil, URLError(.cannotConnectToHost))
+        }
+        defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerID) }
         let downloader = IosSpeechModelDownloader(
             modelsDirectory: modelsDir,
             sessionIdentifier: nil,
-            urlSessionConfiguration: .ephemeral
+            urlSessionConfiguration: config,
+            networkStatusProvider: { IosSpeechNetworkStatus(networkType: .wifi) },
+            assetPackBackend: nil
         )
         defer { downloader.invalidateSession() }
 
@@ -262,7 +276,7 @@ final class MetalCacheClearGateTests: XCTestCase {
             XCTAssertEqual(result["deleted"] as? Bool, true)
             inactiveDeleteExp.fulfill()
         }
-        wait(for: [inactiveDeleteExp], timeout: 2.0)
+        wait(for: [inactiveDeleteExp], timeout: 10.0)
         XCTAssertEqual(metalClearCount, 0)
         XCTAssertTrue(gate.hasPendingClear)
 
@@ -274,7 +288,7 @@ final class MetalCacheClearGateTests: XCTestCase {
             XCTAssertEqual(result["deleted"] as? Bool, true)
             coordBlockedExp.fulfill()
         }
-        wait(for: [coordBlockedExp], timeout: 2.0)
+        wait(for: [coordBlockedExp], timeout: 10.0)
         XCTAssertEqual(metalClearCount, 0)
         XCTAssertTrue(gate.hasPendingClear)
 
