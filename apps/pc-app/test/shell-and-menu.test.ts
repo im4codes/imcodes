@@ -1717,6 +1717,7 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       userDataDir: tempDir,
       bindDeps: { imcodesHome },
       voiceDeps: {
+        arch: 'arm64',
         isMlxSupported: true,
         mlxHelperPath: mlxBin,
         useResidentMlxWorker: true,
