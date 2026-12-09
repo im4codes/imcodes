@@ -559,7 +559,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     }
   });
 
-  it('keeps mobile header buttons >=28px, unclipped, non-overlapping, and hit-testable at 375px and 393px (with and without shared-return + RD) when data-non-developer-mode="true"', { timeout: 30000 }, async () => {
+  it('keeps mobile header buttons >=28px, strictly single-row, unclipped, non-overlapping, and hit-testable at 320px/360px Android and 375px/393px (with and without shared-return + RD) when data-non-developer-mode="true"', { timeout: 30000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium, devices } = require('playwright') as typeof import('playwright');
     const executablePath = resolveChromiumExecutable(chromium);
@@ -567,8 +567,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const here = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
-    const buildShellHtml = (withSharedReturn: boolean) => `<!doctype html>
-      <html>
+    const buildShellHtml = (withSharedReturn: boolean, nativePlatform?: 'android') => `<!doctype html>
+      <html${nativePlatform ? ` data-native-platform="${nativePlatform}"` : ''}>
         <head>
           <meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -582,7 +582,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                 <div class="mobile-server-switcher-wrap">
                   <button type="button" class="mobile-server-btn">
                     <span class="mobile-server-btn-icon">☁</span>
-                    <span class="mobile-server-btn-name">Production Primary Server</span>
+                    ${withSharedReturn ? '<span class="share-state-indicator share-state-indicator-icon-only"><span class="share-state-icon">⇄</span></span>' : ''}
+                    <span class="mobile-server-btn-name">Production Primary Long Server Name</span>
                     <span class="mobile-server-latency">48ms</span>
                     <span class="mobile-server-btn-chevron">▾</span>
                   </button>
@@ -641,17 +642,27 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
-      for (const viewport of [{ width: 375, height: 812 }, { width: 393, height: 852 }]) {
+      const viewports: Array<{ width: number; height: number; nativePlatform?: 'android' }> = [
+        { width: 320, height: 640, nativePlatform: 'android' },
+        { width: 360, height: 800, nativePlatform: 'android' },
+        { width: 375, height: 812 },
+        { width: 393, height: 852 },
+      ];
+      for (const viewport of viewports) {
         for (const withSharedReturn of [false, true]) {
-          const page = await browser.newPage({ ...devices['iPhone 13 mini'], viewport });
+          const page = await browser.newPage({
+            ...devices['iPhone 13 mini'],
+            viewport: { width: viewport.width, height: viewport.height },
+          });
           try {
-            await page.setContent(buildShellHtml(withSharedReturn));
+            await page.setContent(buildShellHtml(withSharedReturn, viewport.nativePlatform));
 
             const metrics = await page.evaluate(() => {
               const vw = window.innerWidth;
               const header = document.querySelector('.mobile-server-bar') as HTMLElement;
               const actions = document.querySelector('.mobile-server-actions') as HTMLElement;
               const serverBtn = document.querySelector('.mobile-server-btn') as HTMLElement;
+              const serverName = document.querySelector('.mobile-server-btn-name') as HTMLElement;
               const cloudBtn = document.querySelector('[data-testid="mobile-cloud-docs-btn"]') as HTMLElement;
               const nonDevBtn = document.querySelector('[data-testid="nondev-mode-toggle"]') as HTMLElement;
               const composer = document.querySelector('.controls-composer') as HTMLElement;
@@ -677,10 +688,13 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               });
 
               const overlaps: string[] = [];
+              let maxCenterYDelta = 0;
               for (let i = 0; i < headerButtons.length; i += 1) {
                 for (let j = i + 1; j < headerButtons.length; j += 1) {
                   const a = headerButtons[i]!;
                   const b = headerButtons[j]!;
+                  const cyDelta = Math.abs((a.top + a.height / 2) - (b.top + b.height / 2));
+                  if (cyDelta > maxCenterYDelta) maxCenterYDelta = cyDelta;
                   if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5
                     && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5) {
                     overlaps.push(`${a.id}<->${b.id}`);
@@ -691,9 +705,14 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               return {
                 vw,
                 docOverflow: document.documentElement.scrollWidth > vw,
+                headerFlexWrap: getComputedStyle(header).flexWrap,
+                headerHeight: header.getBoundingClientRect().height,
                 headerRight: Math.round(header.getBoundingClientRect().right),
                 actionsRight: Math.round(actions.getBoundingClientRect().right),
                 serverBtnWidth: serverBtn.getBoundingClientRect().width,
+                serverNameTextOverflow: getComputedStyle(serverName).textOverflow,
+                serverNameTruncated: serverName.scrollWidth > serverName.clientWidth,
+                maxCenterYDelta,
                 cloudRect: cloudBtn.getBoundingClientRect(),
                 nonDevRect: nonDevBtn.getBoundingClientRect(),
                 headerButtons,
@@ -706,9 +725,16 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             });
 
             expect(metrics.docOverflow).toBe(false);
+            expect(metrics.headerFlexWrap).toBe('nowrap');
+            expect(metrics.headerHeight, `${viewport.width}px shared=${withSharedReturn} single-row header height`).toBeLessThanOrEqual(46);
+            expect(metrics.maxCenterYDelta, `${viewport.width}px shared=${withSharedReturn} single-row center alignment`).toBeLessThanOrEqual(6);
             expect(metrics.headerRight).toBeLessThanOrEqual(metrics.vw + 1);
             expect(metrics.actionsRight).toBeLessThanOrEqual(metrics.vw + 1);
-            expect(metrics.serverBtnWidth).toBeGreaterThanOrEqual(80);
+            if (viewport.width >= 360) {
+              expect(metrics.serverBtnWidth).toBeGreaterThanOrEqual(80);
+            }
+            expect(metrics.serverNameTextOverflow).toBe('ellipsis');
+            expect(metrics.serverNameTruncated).toBe(true);
             expect(metrics.overlaps).toEqual([]);
             for (const btn of metrics.headerButtons) {
               expect(btn.width, `${viewport.width}px shared=${withSharedReturn} ${btn.id} width >= 28`).toBeGreaterThanOrEqual(27.9);

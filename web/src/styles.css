@@ -33605,6 +33605,7 @@ html.native-ios-mac .global-task-mode-entry-btn {
 
 /* Mobile top header chrome */
 .layout[data-non-developer-mode="true"] .mobile-server-bar {
+  flex-wrap: nowrap;
   gap: 7px;
   padding: 7px 10px;
   background: radial-gradient(ellipse at 25% -75%, rgba(56, 70, 83, 0.85) 0%, transparent 68%), linear-gradient(160deg, #181c22, #101318 75%);
@@ -33639,11 +33640,14 @@ html.native-ios-mac .global-task-mode-entry-btn {
   justify-content: center;
   flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
 }
 
 .layout[data-non-developer-mode="true"] .mobile-server-btn {
   width: auto;
   max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
   min-height: 30px;
   border-radius: 999px;
   border: 0;
@@ -33659,6 +33663,13 @@ html.native-ios-mac .global-task-mode-entry-btn {
 .layout[data-non-developer-mode="true"] .mobile-server-btn:active {
   color: #ffffff;
   background: rgba(255, 255, 255, 0.15);
+}
+
+html .layout[data-non-developer-mode="true"] .mobile-server-btn-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .layout[data-non-developer-mode="true"] .mobile-server-btn-icon {
@@ -33781,6 +33792,7 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
 
 @media (max-width: 420px) {
   html .layout[data-non-developer-mode="true"] .mobile-server-bar {
+    flex-wrap: nowrap;
     gap: 4px;
     padding: 5px 6px;
   }
@@ -33793,10 +33805,16 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
   }
 
   html .layout[data-non-developer-mode="true"] .mobile-server-btn {
+    min-width: 0;
+    overflow: hidden;
     min-height: 28px;
     padding: 2px 7px;
     gap: 4px;
     font-size: 12px;
+  }
+
+  html .layout[data-non-developer-mode="true"] .mobile-server-btn-name {
+    min-width: 0;
   }
 
   html .layout[data-non-developer-mode="true"] .mobile-server-btn-icon {
@@ -33834,8 +33852,9 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
 
 @media (max-width: 640px) {
   html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return {
-    gap: 4px 5px;
-    padding: 5px 6px;
+    flex-wrap: nowrap;
+    gap: 3px;
+    padding: 4px 5px;
   }
 
   html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
@@ -33848,10 +33867,16 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
   }
 
   html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    min-width: 0;
+    overflow: hidden;
     min-height: 28px;
-    padding: 2px 8px;
+    padding: 2px 6px;
     border-radius: 999px;
-    gap: 4px;
+    gap: 3px;
+  }
+
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-server-btn-name {
+    min-width: 0;
   }
 
   html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-server-actions {
@@ -33877,41 +33902,59 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
 
 @media (max-width: 420px) {
   html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return {
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    gap: 3px;
+    padding: 4px;
+  }
+
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    padding: 2px 5px;
+    gap: 3px;
   }
 
   html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-server-actions {
-    margin-left: auto;
-    max-width: 100%;
-    padding: 1px 4px;
-    gap: 2px;
+    padding: 1px 2px;
+    gap: 0;
   }
 }
 
 @media (max-width: 359px) {
-  html .layout[data-non-developer-mode="true"] .mobile-server-bar {
-    flex-wrap: wrap;
-    gap: 4px;
-    padding: 4px 5px;
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar,
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return {
+    flex-wrap: nowrap;
+    gap: 2px;
+    padding: 4px 3px;
   }
 
   html .layout[data-non-developer-mode="true"] .mobile-sidebar-toggle,
-  html .layout[data-non-developer-mode="true"] .mobile-shared-return-btn {
+  html .layout[data-non-developer-mode="true"] .mobile-shared-return-btn,
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-sidebar-toggle,
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-shared-return-btn {
     width: 28px;
     min-width: 28px;
     height: 28px;
     min-height: 28px;
   }
 
-  html .layout[data-non-developer-mode="true"] .mobile-server-btn {
+  html .layout[data-non-developer-mode="true"] .mobile-server-btn,
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-server-btn {
+    min-width: 0;
+    overflow: hidden;
     min-height: 28px;
-    padding: 2px 6px;
+    padding: 2px 4px;
+    gap: 2.5px;
     font-size: 11px;
   }
 
-  html .layout[data-non-developer-mode="true"] .mobile-server-actions {
-    margin-left: auto;
-    max-width: 100%;
+  html .layout[data-non-developer-mode="true"] .mobile-server-btn-name,
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-server-btn-name {
+    min-width: 0;
+  }
+
+  html .layout[data-non-developer-mode="true"] .mobile-server-actions,
+  html .layout[data-non-developer-mode="true"] .mobile-server-bar.has-shared-return .mobile-server-actions {
+    padding: 1px 2px;
+    gap: 0;
   }
 
   html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle,
