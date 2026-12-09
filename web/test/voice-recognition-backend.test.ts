@@ -443,8 +443,8 @@ describe('shared native voice bridge', () => {
     },
   );
 
-  it('calls StreamingSpeech.releaseAudioSession safely when available and ignores UNIMPLEMENTED', async () => {
-    const releaseAudioSession = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('is not implemented'));
+  it('calls StreamingSpeech.releaseAudioSession safely (including onlyIfIdle forwarding) and ignores UNIMPLEMENTED', async () => {
+    const releaseAudioSession = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('is not implemented'));
     Object.assign(bridges.streaming, { releaseAudioSession });
     try {
       vi.stubGlobal('Capacitor', {
@@ -453,12 +453,32 @@ describe('shared native voice bridge', () => {
       });
       const mod = await import('../src/voice-recognition-backend.js');
       await expect(mod.releaseNativeAudioSession()).resolves.toBeUndefined();
-      expect(releaseAudioSession).toHaveBeenCalledTimes(1);
+      expect(releaseAudioSession).toHaveBeenNthCalledWith(1);
+
+      await expect(mod.releaseNativeAudioSession({ onlyIfIdle: true })).resolves.toBeUndefined();
+      expect(releaseAudioSession).toHaveBeenNthCalledWith(2, { onlyIfIdle: true });
 
       await expect(mod.releaseNativeAudioSession()).resolves.toBeUndefined();
-      expect(releaseAudioSession).toHaveBeenCalledTimes(2);
+      expect(releaseAudioSession).toHaveBeenCalledTimes(3);
     } finally {
       delete (bridges.streaming as Record<string, unknown>).releaseAudioSession;
     }
+  });
+
+  it('guards @capgo patch permission-pending start-stop-start lifecycle with per-start sessionToken', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const patchPath = path.resolve(import.meta.dirname, '../patches/@capgo+capacitor-speech-recognition+8.0.10.patch');
+    const patch = fs.readFileSync(patchPath, 'utf8');
+    // Busy guard covers permission-pending activeSessionToken
+    expect(patch).toContain('self.audioEngine.isRunning || self.recognitionTask != nil || self.usingSpeechAnalyzer || self.activeSessionToken != nil');
+    // Token allocated synchronously on main at start(), before requestRecordPermission
+    expect(patch).toContain('let sessionToken = UUID()');
+    expect(patch).toContain('self.activeSessionToken = sessionToken');
+    // stop() clears activeSessionToken on main before cleanup
+    expect(patch).toContain('self.isStoppingManually = true\n+            self.activeSessionToken = nil');
+    // Both permission denied & granted callbacks validate activeSessionToken == sessionToken before mutating/cleaning
+    expect(patch).toContain('guard self.activeSessionToken == sessionToken else');
+    expect(patch).toContain('guard self.activeSessionToken == sessionToken, !self.isStoppingManually else');
   });
 });

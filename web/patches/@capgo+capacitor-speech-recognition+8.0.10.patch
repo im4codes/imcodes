@@ -49,7 +49,7 @@ index 2eb8aec..d14ee21 100644
          @Override
          public void onBufferReceived(byte[] buffer) {}
 diff --git a/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift b/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
-index 51823fa26..cca6d8cac 100644
+index 51823fa..b920374 100644
 --- a/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
 +++ b/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
 @@ -32,6 +32,17 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
@@ -70,7 +70,7 @@ index 51823fa26..cca6d8cac 100644
  
      private let maxDefaultResults = 5
  
-@@ -42,53 +53,70 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -42,53 +53,75 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
      }
  
      @objc func start(_ call: CAPPluginCall) {
@@ -86,7 +86,7 @@ index 51823fa26..cca6d8cac 100644
 -            return
 -        }
 +        performOnMain {
-+            if self.audioEngine.isRunning || self.recognitionTask != nil || self.usingSpeechAnalyzer {
++            if self.audioEngine.isRunning || self.recognitionTask != nil || self.usingSpeechAnalyzer || self.activeSessionToken != nil {
 +                CAPLog.print("[SpeechRecognition] Attempted to start while already running")
 +                call.reject("Speech recognition is already running.")
 +                return
@@ -114,6 +114,8 @@ index 51823fa26..cca6d8cac 100644
 +                addPunctuation: call.getBool("addPunctuation") ?? false
 +            )
 +
++            let sessionToken = UUID()
++            self.activeSessionToken = sessionToken
 +            self.isStoppingManually = false
 +            self.activeCall = call
 +            self.currentOptions = options
@@ -123,6 +125,10 @@ index 51823fa26..cca6d8cac 100644
 +                guard granted else {
 +                    CAPLog.print("[SpeechRecognition] Microphone permission denied by user")
 +                    DispatchQueue.main.async {
++                        guard self.activeSessionToken == sessionToken else {
++                            return
++                        }
++                        self.activeCall = nil
 +                        call.reject("User denied microphone access.")
 +                        self.cleanupRecognitionOnMain(notifyStop: false)
 +                    }
@@ -135,14 +141,12 @@ index 51823fa26..cca6d8cac 100644
                  DispatchQueue.main.async {
 -                    call.reject("User denied microphone access.")
 -                    self.cleanupRecognition(notifyStop: false)
-+                    if self.isStoppingManually {
-+                        call.reject("Speech recognition cancelled.")
-+                        self.cleanupRecognitionOnMain(notifyStop: false)
++                    guard self.activeSessionToken == sessionToken, !self.isStoppingManually else {
 +                        return
 +                    }
 +                    // Always use legacy SFSpeechRecognizer for now — it has lower latency
 +                    // and doesn't require model downloads. SpeechAnalyzer can be enabled later.
-+                    self.beginLegacyRecognition(call: call, options: options)
++                    self.beginLegacyRecognition(call: call, options: options, sessionToken: sessionToken)
                  }
 -                return
 -            }
@@ -159,6 +163,7 @@ index 51823fa26..cca6d8cac 100644
 -        call.resolve()
 +        performOnMain {
 +            self.isStoppingManually = true
++            self.activeSessionToken = nil
 +            if let pendingCall = self.activeCall {
 +                self.activeCall = nil
 +                pendingCall.reject("Speech recognition stopped.")
@@ -174,17 +179,21 @@ index 51823fa26..cca6d8cac 100644
      }
  
      @objc func getSupportedLanguages(_ call: CAPPluginCall) {
-@@ -129,16 +157,20 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -129,16 +162,25 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
          }
      }
  
 -    private func beginRecognition(call: CAPPluginCall, options: RecognitionOptions) {
 +    // MARK: - SFSpeechRecognizer (all iOS versions)
 +
-+    private func beginLegacyRecognition(call: CAPPluginCall, options: RecognitionOptions) {
++    private func beginLegacyRecognition(call: CAPPluginCall, options: RecognitionOptions, sessionToken: UUID) {
++        guard self.activeSessionToken == sessionToken else {
++            return
++        }
 +        CAPLog.print("[SpeechRecognition] Using SFSpeechRecognizer")
 +
          guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: options.language)) else {
++            self.activeCall = nil
              call.reject("Unsupported locale: \(options.language)")
 -            cleanupRecognition(notifyStop: false)
 +            cleanupRecognitionOnMain(notifyStop: false)
@@ -192,15 +201,18 @@ index 51823fa26..cca6d8cac 100644
          }
  
          guard recognizer.isAvailable else {
++            self.activeCall = nil
              call.reject("Speech recognizer is currently unavailable.")
 -            cleanupRecognition(notifyStop: false)
 +            cleanupRecognitionOnMain(notifyStop: false)
              return
          }
  
-@@ -148,12 +180,13 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -147,13 +189,15 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+         do {
              try configureAudioSession()
          } catch {
++            self.activeCall = nil
              call.reject("Failed to configure audio session: \(error.localizedDescription)")
 -            cleanupRecognition(notifyStop: false)
 +            cleanupRecognitionOnMain(notifyStop: false)
@@ -213,7 +225,7 @@ index 51823fa26..cca6d8cac 100644
          if #available(iOS 16.0, *) {
              recognitionRequest.addsPunctuation = options.addPunctuation
          }
-@@ -164,6 +197,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -164,6 +208,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
          inputNode.removeTap(onBus: 0)
          inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
              self?.recognitionRequest?.append(buffer)
@@ -221,24 +233,23 @@ index 51823fa26..cca6d8cac 100644
          }
          hasInstalledTap = true
  
-@@ -174,11 +208,15 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -173,12 +218,14 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+             try audioEngine.start()
              notifyListeners("listeningState", data: ["status": "started"])
          } catch {
++            self.activeCall = nil
              call.reject("Unable to start audio engine: \(error.localizedDescription)")
 -            cleanupRecognition(notifyStop: false)
 +            cleanupRecognitionOnMain(notifyStop: false)
              return
          }
  
-+        let sessionToken = UUID()
-+        self.activeSessionToken = sessionToken
-+
          if options.partialResults {
 +            self.activeCall = nil
              call.resolve()
          }
  
-@@ -186,37 +224,85 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -186,37 +233,85 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
              guard let self else { return }
              if let result {
                  let matches = self.buildMatches(from: result, maxResults: options.maxResults)
@@ -337,7 +348,7 @@ index 51823fa26..cca6d8cac 100644
              if self.audioEngine.isRunning {
                  self.audioEngine.stop()
              }
-@@ -234,17 +320,32 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -234,17 +329,32 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
              self.currentOptions = nil
              self.activeCall = nil
  

@@ -496,12 +496,13 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
     bridges.platform.listeners.listeningState?.({ status: 'stopped' });
     await waitFor(() => expect(screen.getByText(/Recognizer crashed offline/)).toBeTruthy());
 
-    // 3. Unexpected stopped without recognitionError and zero transcript ALSO surfaces error instead of silent idle reset
+    // 3. Normal spontaneous OS stop without recognitionError resets cleanly without spurious error alert
     fireEvent.click(mic(), { detail: 1 });
     await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
     bridges.platform.listeners.listeningState?.({ status: 'stopped' });
-    await waitFor(() => expect(screen.getByText(/Speech recognition stopped unexpectedly/)).toBeTruthy());
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+    expect(document.querySelector('.voice-overlay-error')).toBeNull();
 
     // 4. Intentional user stop on @capgo with no speech MUST NOT trigger a spurious error message
     bridges.platform.stop.mockClear();
@@ -512,6 +513,55 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
     await waitFor(() => expect(bridges.platform.stop).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
     expect(document.querySelector('.voice-overlay-error')).toBeNull();
+    view.unmount();
+  });
+
+  it('does not release StreamingSpeech audio session until active builtin capture stops/flushes, and forceRefresh prewarm never interrupts active system capture', async () => {
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    });
+    VoiceInput.setVoiceRecognitionEngine('builtin');
+    await VoiceInput.prewarm({ requestPermission: false });
+
+    const callSequence: string[] = [];
+    bridges.streaming.stop.mockImplementation(async () => {
+      callSequence.push('streaming.stop');
+      bridges.streaming.listeners.listeningState?.({ status: 'stopped' });
+    });
+    bridges.streaming.releaseAudioSession.mockImplementation(async (opts?: { onlyIfIdle?: boolean }) => {
+      callSequence.push(`streaming.releaseAudioSession(${opts?.onlyIfIdle ? 'idle' : 'full'})`);
+    });
+    bridges.platform.start.mockImplementation(async () => {
+      callSequence.push('platform.start');
+      bridges.platform.listeners.listeningState?.({ status: 'started' });
+    });
+
+    const view = render(<VoiceOverlay open autoStartListening={true} onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
+    await waitFor(() => expect(bridges.streaming.start).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+
+    // Switch engine from active builtin -> system: StreamingSpeech must flush/stop BEFORE releaseAudioSession, and release BEFORE platform.start!
+    callSequence.length = 0;
+    const select = screen.getByLabelText('voice.engine_label') as HTMLSelectElement;
+    fireEvent.change(select, { target: { value: 'system' } });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(1));
+    expect(callSequence).toEqual([
+      'streaming.stop',
+      'streaming.releaseAudioSession(full)',
+      'platform.start',
+    ]);
+
+    // While @capgo ('system') is actively recording, SessionControls visibility/240s forceRefresh prewarm MUST NOT release audio session!
+    bridges.streaming.releaseAudioSession.mockClear();
+    await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+    expect(bridges.streaming.releaseAudioSession).not.toHaveBeenCalled();
+    expect(VoiceInput.isListening()).toBe(true);
+
+    // Clean stop
+    fireEvent.click(screen.getByRole('button', { name: 'voice.voice_input' }), { detail: 1 });
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
     view.unmount();
   });
 });

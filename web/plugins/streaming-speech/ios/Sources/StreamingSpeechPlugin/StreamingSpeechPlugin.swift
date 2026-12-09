@@ -290,6 +290,257 @@ enum RawPcmCaptureLifecyclePolicy {
     }
 }
 
+/// Synchronizes raw PCM tap callback admission, 16 kHz Int16 encoding, ordered main-queue
+/// delivery, and graceful flush barriers without blocking the audio callback thread.
+final class RawPcmCaptureStream {
+    typealias MainDispatcher = (@escaping () -> Void) -> Void
+
+    // Always acquire encodeLock before stateLock when both are needed.
+    private let encodeLock = NSLock()
+    private let stateLock = NSLock()
+    private let encoder = RawPcmChunkEncoder()
+    private let dispatchMain: MainDispatcher
+
+    private var generation: UInt64 = 0
+    private var admittedOwner: UInt64 = 0
+    private var acceptingCallbacks = false
+    private var emittableOwner: UInt64 = 0
+    private var inFlightCallbacks: [UInt64: Int] = [:]
+    private var drainWaiters: [UInt64: [DispatchSemaphore]] = [:]
+
+    init(dispatchMain: @escaping MainDispatcher = { DispatchQueue.main.async(execute: $0) }) {
+        self.dispatchMain = dispatchMain
+    }
+
+    var activeOwner: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return admittedOwner
+    }
+
+    var currentEmittableOwner: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return emittableOwner
+    }
+
+    @discardableResult
+    func beginNextSession(unlessCancelled: () -> Bool = { true }) -> UInt64? {
+        let waitersToWake: [DispatchSemaphore]
+        encodeLock.lock()
+        stateLock.lock()
+        guard unlessCancelled() else {
+            stateLock.unlock()
+            encodeLock.unlock()
+            return nil
+        }
+        generation &+= 1
+        let owner = generation
+        admittedOwner = owner
+        acceptingCallbacks = true
+        emittableOwner = owner
+        encoder.reset()
+        waitersToWake = drainWaiters.values.flatMap { $0 }
+        drainWaiters.removeAll()
+        stateLock.unlock()
+        encodeLock.unlock()
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+        return owner
+    }
+
+    func beginSession(owner: UInt64) {
+        let waitersToWake: [DispatchSemaphore]
+        encodeLock.lock()
+        stateLock.lock()
+        admittedOwner = owner
+        acceptingCallbacks = owner != 0
+        emittableOwner = owner
+        encoder.reset()
+        waitersToWake = drainWaiters.values.flatMap { $0 }
+        drainWaiters.removeAll()
+        stateLock.unlock()
+        encodeLock.unlock()
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+    }
+
+    /// Close callback admission synchronously when stop begins while keeping already-admitted
+    /// callbacks eligible to encode & enqueue before tail flush. Returns the captured owner.
+    @discardableResult
+    func beginStopAdmission(owner: UInt64? = nil, flush: Bool) -> UInt64 {
+        let waitersToWake: [DispatchSemaphore]
+        let capturedOwner: UInt64
+        if !flush {
+            encodeLock.lock()
+        }
+        stateLock.lock()
+        if let owner = owner, admittedOwner != owner && emittableOwner != owner {
+            stateLock.unlock()
+            if !flush {
+                encodeLock.unlock()
+            }
+            return 0
+        }
+        capturedOwner = owner ?? admittedOwner
+        acceptingCallbacks = false
+        if !flush {
+            if owner == nil || admittedOwner == owner {
+                admittedOwner = 0
+            }
+            if owner == nil || emittableOwner == owner {
+                emittableOwner = 0
+            }
+            encoder.reset()
+            waitersToWake = owner == nil
+                ? drainWaiters.values.flatMap { $0 }
+                : (drainWaiters.removeValue(forKey: capturedOwner) ?? [])
+            if owner == nil {
+                drainWaiters.removeAll()
+            }
+        } else {
+            waitersToWake = []
+        }
+        stateLock.unlock()
+        if !flush {
+            encodeLock.unlock()
+        }
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+        return capturedOwner
+    }
+
+    func invalidateIfCurrent(owner: UInt64) {
+        let waitersToWake: [DispatchSemaphore]
+        encodeLock.lock()
+        stateLock.lock()
+        if admittedOwner == owner {
+            admittedOwner = 0
+            acceptingCallbacks = false
+        }
+        if emittableOwner == owner {
+            emittableOwner = 0
+        }
+        encoder.reset()
+        waitersToWake = drainWaiters.removeValue(forKey: owner) ?? []
+        stateLock.unlock()
+        encodeLock.unlock()
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+    }
+
+    func admitCallback(owner: UInt64) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard owner != 0, acceptingCallbacks, admittedOwner == owner else {
+            return false
+        }
+        inFlightCallbacks[owner, default: 0] += 1
+        return true
+    }
+
+    func finishCallback(
+        owner: UInt64,
+        samples: [Float]?,
+        emitChunks: @escaping ([RawPcmEncodedChunk]) -> Void
+    ) {
+        if let samples = samples, !samples.isEmpty {
+            encodeLock.lock()
+            stateLock.lock()
+            let shouldAppend = admittedOwner == owner && emittableOwner == owner
+            let chunks = shouldAppend ? encoder.append(samples: samples) : []
+            stateLock.unlock()
+            if !chunks.isEmpty {
+                // Enqueue onto main while still holding encodeLock and before decrementing
+                // inFlightCallbacks so finishStopAndFlush strictly follows these chunks.
+                dispatchMain { [weak self] in
+                    guard let self = self else { return }
+                    self.stateLock.lock()
+                    let canEmit = self.emittableOwner == owner
+                    self.stateLock.unlock()
+                    guard canEmit else { return }
+                    emitChunks(chunks)
+                }
+            }
+            encodeLock.unlock()
+        }
+        stateLock.lock()
+        var waitersToWake: [DispatchSemaphore] = []
+        if let current = inFlightCallbacks[owner] {
+            if current <= 1 {
+                inFlightCallbacks.removeValue(forKey: owner)
+                waitersToWake = drainWaiters.removeValue(forKey: owner) ?? []
+            } else {
+                inFlightCallbacks[owner] = current - 1
+            }
+        }
+        stateLock.unlock()
+        for waiter in waitersToWake {
+            waiter.signal()
+        }
+    }
+
+    func finishStopAndFlush(
+        owner: UInt64,
+        flush: Bool,
+        waitTimeoutSeconds: TimeInterval = 2.0,
+        emitTailAndResolveOnMain: @escaping (RawPcmEncodedChunk?) -> Void
+    ) {
+        var semaphore: DispatchSemaphore?
+        stateLock.lock()
+        if flush, owner != 0, admittedOwner == owner {
+            acceptingCallbacks = false
+            if (inFlightCallbacks[owner] ?? 0) > 0 {
+                let sem = DispatchSemaphore(value: 0)
+                drainWaiters[owner, default: []].append(sem)
+                semaphore = sem
+            }
+        }
+        stateLock.unlock()
+
+        if let sem = semaphore {
+            _ = sem.wait(timeout: .now() + waitTimeoutSeconds)
+        }
+
+        encodeLock.lock()
+        stateLock.lock()
+        let tailChunk: RawPcmEncodedChunk?
+        if flush, owner != 0, admittedOwner == owner, emittableOwner == owner {
+            admittedOwner = 0
+            tailChunk = encoder.flush()
+            encoder.reset()
+        } else {
+            if owner == 0 || admittedOwner == owner {
+                admittedOwner = 0
+            }
+            if !flush && (owner == 0 || emittableOwner == owner) {
+                emittableOwner = 0
+            }
+            encoder.reset()
+            tailChunk = nil
+        }
+        stateLock.unlock()
+        dispatchMain { [weak self] in
+            guard let self = self else {
+                emitTailAndResolveOnMain(nil)
+                return
+            }
+            self.stateLock.lock()
+            let valid = flush && owner != 0 && self.emittableOwner == owner
+            if self.emittableOwner == owner {
+                self.emittableOwner = 0
+            }
+            self.stateLock.unlock()
+            emitTailAndResolveOnMain(valid ? tailChunk : nil)
+        }
+        encodeLock.unlock()
+    }
+}
+
 /// Thread-safe start-token and at-most-once settlement tracker for raw PCM capture.
 /// Keeps a strong reference to the pending call until ownership is explicitly consumed for
 /// settlement, and invalidates any in-flight start token synchronously on stop/supersede.
@@ -1328,15 +1579,25 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private var ttsSessionReleaseGeneration: UInt64 = 0 // audioQueue only
     private var activeAsrTapOwner: UInt64? // audioQueue only
     private var activeRawPcmTapOwner: UInt64? // audioQueue only
-    private let rawPcmLock = NSLock()
-    private var rawPcmGeneration: UInt64 = 0
-    private var rawPcmActiveOwner: UInt64 = 0
-    private var rawPcmEmittableOwner: UInt64 = 0
-    private let rawPcmEncoder = RawPcmChunkEncoder()
+    private let audioOwnerEpochLock = NSLock()
+    private var audioOwnerEpoch: UInt64 = 0
+    private let rawPcmStream = RawPcmCaptureStream()
     private var isRawPcmCaptureActive: Bool {
-        rawPcmLock.lock()
-        defer { rawPcmLock.unlock() }
-        return rawPcmActiveOwner != 0
+        rawPcmStream.activeOwner != 0
+    }
+
+    @discardableResult
+    private func advanceAudioOwnerEpoch() -> UInt64 {
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        audioOwnerEpoch &+= 1
+        return audioOwnerEpoch
+    }
+
+    private func currentAudioOwnerEpochSnapshot() -> UInt64 {
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        return audioOwnerEpoch
     }
     // Call & lifecycle tracking on main thread.
     private var activeMainOwner: UInt64 = 0
@@ -1451,10 +1712,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if let pendingRawStart = rawPcmStartController.invalidateAndTakePending() {
             pendingRawStart.reject("Raw PCM capture plugin deallocated")
         }
-        rawPcmLock.lock()
-        rawPcmActiveOwner = 0
-        rawPcmEncoder.reset()
-        rawPcmLock.unlock()
+        rawPcmStream.beginStopAdmission(flush: false)
         warmHoldIdleWorkItem?.cancel()
         warmHoldIdleWorkItem = nil
         ttsSessionReleaseWorkItem?.cancel()
@@ -1808,7 +2066,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             audioSessionCategoryConfigured = false
         }
         if deactivateSession {
-            if audioSessionActive || forceTeardown {
+            if audioSessionActive {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 audioSessionActive = false
             }
@@ -1818,19 +2076,42 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     @objc public func releaseAudioSession(_ call: CAPPluginCall) {
+        let onlyIfIdle = call.getBool("onlyIfIdle") ?? false
         DispatchQueue.main.async {
-            if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
-                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
+            let hasActiveOwnerOnMain =
+                self.isTtsPlaybackActiveOnMain
+                || self.ttsGraceTracker.isActive()
+                || self.isRawPcmCaptureActive
+                || self.rawPcmStartController.hasPendingStart
+                || self.activeMainOwner != 0
+                || self.startingCall != nil
+            if onlyIfIdle && hasActiveOwnerOnMain {
+                call.resolve()
+                return
             }
-            if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
-                self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
-            }
-            if self.activeMainOwner != 0 || self.startingCall != nil {
-                self.settleStartingCall(errorMessage: "Offline speech released for another audio consumer")
-                self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+            let cutoffEpoch = self.currentAudioOwnerEpochSnapshot()
+            if !onlyIfIdle {
+                if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
+                    self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
+                }
+                if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
+                    self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
+                }
+                if self.activeMainOwner != 0 || self.startingCall != nil {
+                    self.settleStartingCall(errorMessage: "Offline speech released for another audio consumer")
+                    self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+                }
             }
             self.audioQueue.async { [weak self] in
                 guard let self = self else {
+                    DispatchQueue.main.async { call.resolve() }
+                    return
+                }
+                guard self.currentAudioOwnerEpochSnapshot() <= cutoffEpoch else {
+                    DispatchQueue.main.async { call.resolve() }
+                    return
+                }
+                if onlyIfIdle && (self.activeAsrTapOwner != nil || self.activeRawPcmTapOwner != nil || self.isRawPcmCaptureActive) {
                     DispatchQueue.main.async { call.resolve() }
                     return
                 }
@@ -1891,6 +2172,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 code: "phone_mic_busy"
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
+            self.advanceAudioOwnerEpoch()
             let expectedCall = call
             self.startingCall = call
             let targetLanguage = Qwen3LanguageMapper.resolve(call.getString("language"))
@@ -2309,6 +2591,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 code: "phone_mic_busy"
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
+            self.advanceAudioOwnerEpoch()
             let startController = self.rawPcmStartController
             let (startToken, superseded) = startController.beginStart(call)
             superseded?.reject("Raw PCM capture superseded by new session")
@@ -2366,29 +2649,14 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         if session.isInputGainSettable, session.inputGain != 1.0 {
                             try? session.setInputGain(1.0)
                         }
-                        let owner: UInt64? = {
-                            self.rawPcmLock.lock()
-                            defer { self.rawPcmLock.unlock() }
-                            guard startController.isExpected(token: startToken) else {
-                                return nil
-                            }
-                            self.rawPcmGeneration &+= 1
-                            self.rawPcmActiveOwner = self.rawPcmGeneration
-                            self.rawPcmEmittableOwner = self.rawPcmGeneration
-                            self.rawPcmEncoder.reset()
-                            return self.rawPcmGeneration
-                        }()
+                        let owner = self.rawPcmStream.beginNextSession {
+                            startController.isExpected(token: startToken)
+                        }
                         guard let owner = owner else { return }
                         startedOwner = owner
                         try self.installRawPcmTapAndStartOnAudioQueue(owner: owner)
                         guard startController.isExpected(token: startToken) else {
-                            self.rawPcmLock.lock()
-                            if self.rawPcmActiveOwner == owner {
-                                self.rawPcmActiveOwner = 0
-                                self.rawPcmEmittableOwner = 0
-                                self.rawPcmEncoder.reset()
-                            }
-                            self.rawPcmLock.unlock()
+                            self.rawPcmStream.invalidateIfCurrent(owner: owner)
                             if RawPcmCaptureLifecyclePolicy.shouldRollbackTapOnAudioQueue(
                                 expectedOwner: owner,
                                 activeRawPcmTapOwner: self.activeRawPcmTapOwner,
@@ -2405,13 +2673,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         }
                     } catch {
                         if let owner = startedOwner {
-                            self.rawPcmLock.lock()
-                            if self.rawPcmActiveOwner == owner {
-                                self.rawPcmActiveOwner = 0
-                                self.rawPcmEmittableOwner = 0
-                                self.rawPcmEncoder.reset()
-                            }
-                            self.rawPcmLock.unlock()
+                            self.rawPcmStream.invalidateIfCurrent(owner: owner)
                         }
                         if self.activeAsrTapOwner == nil && (startedOwner == nil || self.activeRawPcmTapOwner == startedOwner) {
                             self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true)
@@ -2506,17 +2768,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if let pending = rawPcmStartController.invalidateAndTakePending() {
             pending.reject("Raw PCM capture stopped before ready")
         }
-        let capturedOwner: UInt64 = {
-            rawPcmLock.lock()
-            defer { rawPcmLock.unlock() }
-            let owner = rawPcmActiveOwner
-            if !flush {
-                rawPcmActiveOwner = 0
-                rawPcmEmittableOwner = 0
-                rawPcmEncoder.reset()
-            }
-            return owner
-        }()
+        let capturedOwner = rawPcmStream.beginStopAdmission(flush: flush)
         if activeMainOwner == 0 {
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
         }
@@ -2528,36 +2780,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             if self.activeAsrTapOwner == nil {
                 self.stopCaptureAudioOnAudioQueue(deactivateSession: deactivateSession, forceTeardown: forceTeardown, allowWarmHold: allowWarmHold)
             }
-            let tailChunk: RawPcmEncodedChunk? = {
-                self.rawPcmLock.lock()
-                defer { self.rawPcmLock.unlock() }
-                guard flush, capturedOwner != 0, self.rawPcmActiveOwner == capturedOwner else {
-                    if !flush || self.rawPcmActiveOwner == capturedOwner {
-                        self.rawPcmActiveOwner = 0
-                        self.rawPcmEmittableOwner = 0
-                        self.rawPcmEncoder.reset()
-                    }
-                    return nil
-                }
-                self.rawPcmActiveOwner = 0
-                let tail = self.rawPcmEncoder.flush()
-                self.rawPcmEncoder.reset()
-                return tail
-            }()
-            // Because stopCaptureAudioOnAudioQueue already removed the tap and stopped the engine,
-            // every consumeRawPcm chunk was already enqueued onto DispatchQueue.main FIFO before
-            // this final block. Keep rawPcmEmittableOwner == capturedOwner until this block runs.
-            DispatchQueue.main.async {
-                let canEmitTail: Bool = {
-                    self.rawPcmLock.lock()
-                    defer { self.rawPcmLock.unlock() }
-                    let valid = flush && capturedOwner != 0 && self.rawPcmEmittableOwner == capturedOwner
-                    if self.rawPcmEmittableOwner == capturedOwner {
-                        self.rawPcmEmittableOwner = 0
-                    }
-                    return valid
-                }()
-                if canEmitTail, let tail = tailChunk {
+            self.rawPcmStream.finishStopAndFlush(owner: capturedOwner, flush: flush) { tail in
+                if let tail = tail {
                     self.notifyListeners("rawPcmChunk", data: ["pcmBase64": tail.pcmBase64, "level": tail.level])
                 }
                 call?.resolve()
@@ -2589,28 +2813,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     private func consumeRawPcm(_ buffer: AVAudioPCMBuffer, owner: UInt64, converter: AVAudioConverter, mono: AVAudioFormat) {
-        let activeBeforeConvert: Bool = {
-            rawPcmLock.lock()
-            defer { rawPcmLock.unlock() }
-            return rawPcmActiveOwner == owner
-        }()
-        guard activeBeforeConvert,
-              let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono) else {
+        guard rawPcmStream.admitCallback(owner: owner) else {
             return
         }
-        let chunks: [RawPcmEncodedChunk] = {
-            rawPcmLock.lock()
-            defer { rawPcmLock.unlock() }
-            guard rawPcmActiveOwner == owner else { return [] }
-            return rawPcmEncoder.append(samples: samples)
-        }()
-        guard !chunks.isEmpty else { return }
-        DispatchQueue.main.async { [weak self] in
+        let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono)
+        rawPcmStream.finishCallback(owner: owner, samples: samples) { [weak self] chunks in
             guard let self = self else { return }
-            self.rawPcmLock.lock()
-            let canEmit = self.rawPcmEmittableOwner == owner
-            self.rawPcmLock.unlock()
-            guard canEmit else { return }
             for chunk in chunks {
                 self.notifyListeners("rawPcmChunk", data: ["pcmBase64": chunk.pcmBase64, "level": chunk.level])
             }
@@ -2709,11 +2917,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            let rawPcmOwner: UInt64 = {
-                self.rawPcmLock.lock()
-                defer { self.rawPcmLock.unlock() }
-                return self.rawPcmActiveOwner
-            }()
+            let rawPcmOwner = self.rawPcmStream.activeOwner
             let asrOwner = self.activeAsrTapOwner
             let hasActive = self.tapInstalled || rawPcmOwner != 0 || asrOwner != nil
             guard BuiltInMicRoutePolicy.shouldReenforceOnRouteChange(
@@ -3060,6 +3264,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             endCapture(nil, deactivateSession: true, forceTeardown: true)
         }
         ttsGraceTracker.clear()
+        advanceAudioOwnerEpoch()
         ttsUtteranceId &+= 1
         ttsExternalPlaybackId = externalPlaybackId
         ttsExternalUtteranceId = externalUtteranceId
@@ -3125,6 +3330,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             ttsInterruptionGuard.markInterrupted(playbackId: stoppedPlaybackId)
         }
         ttsGraceTracker.clear()
+        advanceAudioOwnerEpoch()
         ttsUtteranceId &+= 1
         ttsExternalPlaybackId = nil
         ttsExternalUtteranceId = nil

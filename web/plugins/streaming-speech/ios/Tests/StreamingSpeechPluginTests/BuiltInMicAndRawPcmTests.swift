@@ -333,4 +333,75 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         encoder.reset()
         XCTAssertNil(encoder.flush())
     }
+
+    func testRawPcmCaptureStreamWaitsForInFlightCallbackBeforeTailFlushAndFiltersAbortAndNewOwner() {
+        let mainQueue = DispatchQueue(label: "test.rawpcm.main")
+        let callbackQueue = DispatchQueue(label: "test.rawpcm.callback", attributes: .concurrent)
+        let stopQueue = DispatchQueue(label: "test.rawpcm.stop")
+
+        var events: [String] = []
+        let eventsLock = NSLock()
+        let recordEvent: (String) -> Void = { label in
+            eventsLock.lock()
+            events.append(label)
+            eventsLock.unlock()
+        }
+
+        let stream = RawPcmCaptureStream { block in
+            mainQueue.async(execute: block)
+        }
+        let owner1 = stream.beginNextSession()!
+        XCTAssertTrue(stream.admitCallback(owner: owner1))
+
+        let stopClosedAdmission = DispatchSemaphore(value: 0)
+        let stopResolved = DispatchSemaphore(value: 0)
+        stopQueue.async {
+            _ = stream.beginStopAdmission(owner: owner1, flush: true)
+            stopClosedAdmission.signal()
+            stream.finishStopAndFlush(owner: owner1, flush: true, waitTimeoutSeconds: 2.0) { tail in
+                if tail != nil {
+                    recordEvent("tail")
+                }
+                recordEvent("resolve")
+                stopResolved.signal()
+            }
+        }
+
+        XCTAssertEqual(stopClosedAdmission.wait(timeout: .now() + 1.0), .success)
+        // Admission is closed immediately when stop begins.
+        XCTAssertFalse(stream.admitCallback(owner: owner1))
+        // Stop MUST wait for the already-admitted in-flight callback instead of flushing ahead of it.
+        XCTAssertEqual(stopResolved.wait(timeout: .now() + 0.05), .timedOut)
+
+        // Complete the admitted callback with 1 full chunk (1600 samples) + 400 tail samples.
+        let oneChunkPlusTail = Array(repeating: Float(0.15), count: RawPcmChunkEncoder.targetChunkSamples + 400)
+        callbackQueue.sync {
+            stream.finishCallback(owner: owner1, samples: oneChunkPlusTail) { chunks in
+                for idx in chunks.indices {
+                    recordEvent("chunk:\(idx)")
+                }
+            }
+        }
+
+        XCTAssertEqual(stopResolved.wait(timeout: .now() + 1.0), .success)
+        // Drain any remaining main blocks cleanly.
+        mainQueue.sync {}
+        eventsLock.lock()
+        let recorded = events
+        eventsLock.unlock()
+        XCTAssertEqual(recorded, ["chunk:0", "tail", "resolve"])
+
+        // 2) Abort (flush: false) + immediate new owner MUST filter all stale owner2 chunks without affecting owner3.
+        let owner2 = stream.beginNextSession()!
+        XCTAssertTrue(stream.admitCallback(owner: owner2))
+        _ = stream.beginStopAdmission(owner: owner2, flush: false)
+        let owner3 = stream.beginNextSession()!
+        var leakedOwner2 = false
+        stream.finishCallback(owner: owner2, samples: oneChunkPlusTail) { _ in
+            leakedOwner2 = true
+        }
+        mainQueue.sync {}
+        XCTAssertFalse(leakedOwner2)
+        XCTAssertEqual(stream.activeOwner, owner3)
+    }
 }

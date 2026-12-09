@@ -117,7 +117,7 @@ export type NativeSpeechRecognition = Omit<
   transcribePcm?: (options: { pcmBase64: string; language?: string; hotwords?: string[] }) => Promise<{ text?: string }>;
   transcribeSystemPcm?: (options: { pcmBase64: string; language?: string }) => Promise<{ text?: string }>;
   prewarm?: () => Promise<void>;
-  releaseAudioSession?: () => Promise<void>;
+  releaseAudioSession?: (options?: { onlyIfIdle?: boolean }) => Promise<void>;
   performHaptic?: (options?: { style?: HapticFeedbackStyle }) => Promise<void>;
   startRawPcmCapture?: () => Promise<void>;
   stopRawPcmCapture?: () => Promise<void>;
@@ -388,12 +388,12 @@ export async function openNativeAppSettings(): Promise<boolean> {
 }
 
 /** Release any active or warm-held StreamingSpeech AVAudioSession / AVAudioEngine before handoff to another recognizer. */
-export async function releaseNativeAudioSession(): Promise<void> {
+export async function releaseNativeAudioSession(options?: { onlyIfIdle?: boolean }): Promise<void> {
   if (!isStreamingSpeechAvailable()) return;
   const candidate = StreamingSpeech as unknown as Partial<NativeSpeechRecognition>;
   if (typeof candidate.releaseAudioSession !== 'function') return;
   try {
-    await candidate.releaseAudioSession();
+    await (options !== undefined ? candidate.releaseAudioSession(options) : candidate.releaseAudioSession());
   } catch {
     // Older native shells or UNIMPLEMENTED plugins silently ignore release
   }

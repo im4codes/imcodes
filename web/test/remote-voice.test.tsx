@@ -7673,4 +7673,86 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
 
     controller.stop();
   });
+
+  it('never preempts active remote rawPcm capture on engine switch or forceRefresh prewarm, releasing only after stop/flush before @capgo start', async () => {
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [
+        {
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'available' },
+            { name: 'checkPermissions' },
+            { name: 'requestPermissions' },
+            { name: 'prewarm' },
+            { name: 'releaseAudioSession' },
+            { name: 'start' },
+            { name: 'stop' },
+            { name: 'startRawPcmCapture' },
+            { name: 'stopRawPcmCapture' },
+          ],
+        },
+      ],
+    });
+    const order: string[] = [];
+    const releaseAudioSession = vi.fn(async () => { order.push('releaseAudioSession'); });
+    const startRawPcmCapture = vi.fn(async () => { order.push('startRawPcmCapture'); });
+    const stopRawPcmCapture = vi.fn(async () => { order.push('stopRawPcmCapture'); });
+    Object.assign(streamingBridge, { releaseAudioSession, startRawPcmCapture, stopRawPcmCapture });
+    platformBridge.available.mockResolvedValue({ available: true });
+    platformBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+    platformBridge.start.mockImplementation(async () => {
+      order.push('platform.start');
+      platformBridge.listeners.listeningState?.({ status: 'started' });
+    });
+
+    try {
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-1',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'dev-mac-1', displayName: 'Mac Studio', model: 'qwen3-1.7b', modelLabel: 'Qwen3-ASR 1.7B', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-remote-release' });
+      const startedP = VoiceInput.startListening(vi.fn());
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      const startFrame = JSON.parse(ws.sent[0]!) as { sessionId: string };
+      ws.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
+      await expect(startedP).resolves.toBe(true);
+      expect(startRawPcmCapture).toHaveBeenCalledTimes(1);
+
+      // Switching preference to 'system' + running SessionControls 240s forceRefresh prewarm while remote rawPcmCapture is active MUST NOT release audio session!
+      releaseAudioSession.mockClear();
+      VoiceInput.setVoiceRecognitionEngine('system');
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      expect(releaseAudioSession).not.toHaveBeenCalled();
+
+      // Stopping remote session finishes stopRawPcmCapture + flush cleanly BEFORE next @capgo start calls releaseAudioSession -> platform.start
+      const stopP = VoiceInput.stopListening({ abort: false });
+      ws.emitMessage({ type: 'voice.session.end', sessionId: startFrame.sessionId });
+      await stopP;
+      expect(stopRawPcmCapture).toHaveBeenCalledTimes(1);
+      expect(releaseAudioSession).not.toHaveBeenCalled();
+
+      resetRemoteVoiceClientForTesting({ primaryDeviceId: null, providers: [] });
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      expect(order).toEqual([
+        'startRawPcmCapture',
+        'stopRawPcmCapture',
+        'releaseAudioSession',
+        'platform.start',
+      ]);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      delete (streamingBridge as Record<string, unknown>).releaseAudioSession;
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+    }
+  });
 });

@@ -75,6 +75,7 @@ import {
   hasExpiredRemoteMicPermissionCache,
   hasGrantedWebAudioCapture,
   hasOnlinePrimaryRemoteProvider,
+  hasRemoteVoiceCapturePrime,
   invalidateRemoteMicPermissionCache,
   isRemoteMicPermissionKnownGranted,
   isWebMicPermissionKnownGranted,
@@ -729,13 +730,49 @@ function clearPrewarmCaches(): void {
   _lastAuthorizedPrewarm = null;
 }
 
+/**
+ * Returns true whenever any local, remote, or in-flight capture/stop/handoff owner holds or is
+ * draining microphone / AVAudioSession hardware so idle prewarm or preference setters never
+ * preempt an active recording or ongoing flush.
+ */
+function hasActiveAudioCaptureForReleaseGuard(): boolean {
+  if (_pendingStop || _pendingRemoteStop || _pendingRemoteAbort || _pendingFinalizePromise) {
+    return true;
+  }
+  if (_pendingLocalHandoff && !_pendingLocalHandoff.aborted) {
+    return true;
+  }
+  if (_listening || _activeRemoteSession !== null) {
+    return true;
+  }
+  if (_pendingRemoteStart && !_pendingRemoteStart.aborted) {
+    return true;
+  }
+  if (_nativeSession && !_nativeSession.retired && !_nativeSession.aborted) {
+    return true;
+  }
+  if (_pendingStart && !_pendingStart.session.retired && !_pendingStart.session.aborted) {
+    return true;
+  }
+  if (_webSession && !_webSession.retired && !_webSession.ended) {
+    return true;
+  }
+  if (_pendingDeferredRemotePrime) {
+    return true;
+  }
+  if (typeof hasRemoteVoiceCapturePrime === 'function' && hasRemoteVoiceCapturePrime()) {
+    return true;
+  }
+  return false;
+}
+
 /** Persist the native speech engine preference and invalidate cached recognizer prewarm state. */
 export function setVoiceRecognitionEngine(engine: VoiceRecognitionEngine): void {
   persistVoiceRecognitionEngine(engine);
   clearPrewarmCaches();
   _prewarmEpoch++;
-  if (engine === 'system') {
-    void releaseNativeAudioSession();
+  if (engine === 'system' && !hasActiveAudioCaptureForReleaseGuard()) {
+    void releaseNativeAudioSession({ onlyIfIdle: true });
   }
 }
 
@@ -1712,19 +1749,6 @@ async function attachSessionListeners(
         retireOwner(session.owner);
         return;
       }
-      if (
-        recognition === getPlatformFallbackSpeechRecognition()
-        && !session.stopStarted
-        && !session.owner.normalStopRequested
-        && !session.aborted
-        && !session.errorReported
-        && !_lastError
-        && (!session.text || !session.text.trim())
-      ) {
-        session.errorReported = true;
-        session.recognitionError = 'Speech recognition stopped unexpectedly';
-        reportOwnerError(session.owner, 'Speech recognition stopped unexpectedly');
-      }
       // Serialize cleanup with the next start; a late stopped event from this
       // recognizer cannot tear down a new language session.
       void stopListening();
@@ -1988,8 +2012,12 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
   const startEpoch = _prewarmEpoch;
   const runPromise = (async () => {
     try {
-      if (!isPcAppNativeSpeech() && recognition === getPlatformFallbackSpeechRecognition()) {
-        await releaseNativeAudioSession();
+      if (
+        !isPcAppNativeSpeech()
+        && recognition === getPlatformFallbackSpeechRecognition()
+        && !hasActiveAudioCaptureForReleaseGuard()
+      ) {
+        await releaseNativeAudioSession({ onlyIfIdle: true });
       }
       // Warm native audio graph / MLX Metal shaders / ONNX decoder in parallel with
       // permission & availability checks; ignore absence or rejection on fallback plugins.
@@ -5036,6 +5064,24 @@ async function startLocalListening(
 
   if (_pendingStop) {
     await awaitPendingStopDrain(handoffSignal);
+    if (handoffSignal?.aborted) return false;
+    if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
+      cancelRemoteVoiceCapturePrime();
+      if (alreadyNotifiedListening) {
+        _listening = false;
+        syncTtsVoiceSuppression();
+        onListeningChange?.(false);
+      }
+      return false;
+    }
+  }
+  if (_pendingRemoteStop && !_pendingRemoteStopMicDone && !handoffRecovery) {
+    const micWait = _pendingRemoteStopMicReleased ?? _pendingRemoteStop;
+    try {
+      await withTimeout(micWait, NATIVE_ABORT_DRAIN_MS, 'Previous remote voice mic release timed out');
+    } catch {
+      // Bound wait so stuck remote drain cannot block new local capture forever
+    }
     if (handoffSignal?.aborted) return false;
     if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
       cancelRemoteVoiceCapturePrime();
