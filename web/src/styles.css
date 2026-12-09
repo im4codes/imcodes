@@ -34284,8 +34284,8 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
 .layout[data-non-developer-mode="true"] .subsession-bar,
 .layout[data-non-developer-mode="true"] .subcard-bar-mobile .subsession-bar {
   margin: 2px 12px calc(7px + env(safe-area-inset-bottom, 0px));
-  padding: 3px;
-  gap: 3px;
+  padding: 7px 8px;
+  gap: 6px;
   border: 0;
   border-top: 0;
   border-radius: 14px;
@@ -34297,15 +34297,17 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail):hover,
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail).open,
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail).focused {
-  min-height: 29px;
-  width: auto;
-  min-width: 44px;
-  flex: 1 0 auto;
-  flex-direction: row;
-  gap: 4px;
-  padding: 3px 10px;
+  width: var(--subsession-compact-card-width);
+  min-width: var(--subsession-compact-card-width);
+  flex: 0 0 auto;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 50px;
+  padding: 6px 4px 11px;
   border: 0;
-  border-top-width: 0;
+  border-top: 0;
   border-radius: 10px;
   background: transparent;
   box-shadow: none;
@@ -34313,6 +34315,7 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
   font-size: 11px;
   font-weight: 550;
   transform: none;
+  box-sizing: border-box;
 }
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail)::before {
@@ -34333,38 +34336,93 @@ html .layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-label,
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail).open .subsession-card-label {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
   color: inherit;
-  font-size: 11px;
+  font-size: 10px;
+  line-height: 1.15;
 }
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-icon {
-  font-size: 11px;
-  opacity: 0.85;
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0.9;
+  flex: 0 0 auto;
+}
+
+.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-model {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin-left: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font-size: 8.5px;
+  line-height: 1.1;
+  color: #94a3b8;
+}
+
+.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail).open .subsession-card-model,
+.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail).focused .subsession-card-model {
+  color: #cbd5e1;
+}
+
+.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subcard-running {
+  font-size: 7px;
+  line-height: 1;
+}
+
+.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-badge {
+  font-size: 9px;
+  line-height: 1;
 }
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-seq {
-  position: static;
-  order: -1;
-  padding: 0 4px;
+  position: absolute;
+  bottom: -3px;
+  left: -2px;
+  padding: 1px 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.14);
+  font-size: 8.5px;
+  line-height: 1;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   color: #cbd5e1;
 }
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-team {
-  position: static;
+  position: absolute;
+  bottom: -3px;
+  right: -2px;
   border-radius: 999px;
-  padding: 0 4px;
+  padding: 1px 4px;
+  font-size: 8.5px;
+  line-height: 1;
+  box-shadow: none;
 }
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-ctx {
   left: 8px;
   right: 8px;
-  bottom: 1px;
+  bottom: 2px;
   height: 2px;
   background: rgba(255, 255, 255, 0.08);
   box-shadow: none;
+}
+
+.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail).has-seq .subsession-card-ctx {
+  left: 16px;
+}
+
+.layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail):has(.subsession-card-team) .subsession-card-ctx {
+  right: 16px;
 }
 
 .layout[data-non-developer-mode="true"] .subsession-card:not(.subsession-card-rail) .subsession-card-ctx-fill {

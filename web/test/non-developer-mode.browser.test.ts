@@ -405,6 +405,21 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           composerControls: checkContainerNoOverlap('.controls'),
           footer: checkContainerNoOverlap('.session-usage-footer'),
           subbar: checkContainerNoOverlap('.subcard-bar'),
+          subCard: (() => {
+            const card = document.querySelector('.subsession-card:not(.subsession-card-rail)') as HTMLElement | null;
+            const label = card?.querySelector('.subsession-card-label') as HTMLElement | null;
+            const model = card?.querySelector('.subsession-card-model') as HTMLElement | null;
+            if (!card || !label || !model) return null;
+            const cs = getComputedStyle(card);
+            return {
+              flexDirection: cs.flexDirection,
+              borderTopWidth: cs.borderTopWidth,
+              transform: cs.transform,
+              cardRect: card.getBoundingClientRect(),
+              labelRect: label.getBoundingClientRect(),
+              modelRect: model.getBoundingClientRect(),
+            };
+          })(),
         };
       });
 
@@ -425,6 +440,12 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(mobileGeometry.subbar.found).toBe(true);
       expect(mobileGeometry.subbar.outOfBounds).toEqual([]);
       expect(mobileGeometry.subbar.overlaps).toEqual([]);
+      expect(mobileGeometry.subCard).not.toBeNull();
+      expect(mobileGeometry.subCard!.flexDirection).toBe('column');
+      expect(mobileGeometry.subCard!.cardRect.width).toBeLessThanOrEqual(68);
+      expect(mobileGeometry.subCard!.modelRect.top).toBeGreaterThanOrEqual(mobileGeometry.subCard!.labelRect.bottom - 2);
+      expect(mobileGeometry.subCard!.borderTopWidth).toBe('0px');
+      expect(mobileGeometry.subCard!.transform).toBe('none');
 
       const mobileModelTrigger = mobilePage.getByTestId('session-model-trigger');
       await mobileModelTrigger.tap();
@@ -707,6 +728,191 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           } finally {
             await page.close();
           }
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('stacks Non-Developer sub-session cards vertically with compact width, zero child overlap, and smooth horizontal scroll on mobile and desktop', { timeout: 30000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium, devices } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const buildCardsHtml = (nonDev: boolean) => `<!doctype html>
+      <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>${css}</style>
+        </head>
+        <body style="margin:0;background:#080b10;color:#f1f4f7;">
+          <div class="layout layout-mobile" ${nonDev ? 'data-non-developer-mode="true"' : ''} style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
+            <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;">
+              <div class="subcard-bar subcard-bar-mobile">
+                <div class="subsession-row-with-close">
+                  <button type="button" class="subsession-close-all-strip">×</button>
+                  <div class="subsession-bar">
+                    <button type="button" class="subsession-card has-seq mobile open focused subcard-running-pulse">
+                      <sup class="subsession-card-seq">1</sup>
+                      <span class="subsession-card-icon">cc</span>
+                      <span class="subsession-card-label">ArchitectureReview</span>
+                      <sub class="subsession-card-team">T</sub>
+                      <span class="subsession-card-model">claude-sonnet-4-6</span>
+                      <span class="subcard-running">●</span>
+                      <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:65%"></span></span>
+                    </button>
+                    <button type="button" class="subsession-card has-seq mobile">
+                      <sup class="subsession-card-seq">2</sup>
+                      <span class="subsession-card-icon">cx</span>
+                      <span class="subsession-card-label">CodexExecutor</span>
+                      <span class="subsession-card-model">gpt-5.3-codex</span>
+                      <span class="subsession-card-badge">…</span>
+                      <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:40%"></span></span>
+                    </button>
+                    <button type="button" class="subsession-card has-seq mobile">
+                      <sup class="subsession-card-seq">3</sup>
+                      <span class="subsession-card-icon">gm</span>
+                      <span class="subsession-card-label">GeminiWorker</span>
+                      <sub class="subsession-card-team">T</sub>
+                      <span class="subsession-card-model">gemini-2.5-pro</span>
+                      <span class="subsession-card-badge">⚠️</span>
+                    </button>
+                    <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">4</sup><span class="subsession-card-icon">cc</span><span class="subsession-card-label">SubFour</span><span class="subsession-card-model">haiku-4-5</span></button>
+                    <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">5</sup><span class="subsession-card-icon">cx</span><span class="subsession-card-label">SubFive</span><span class="subsession-card-model">o4-mini</span></button>
+                    <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">6</sup><span class="subsession-card-icon">cc</span><span class="subsession-card-label">SubSix</span><span class="subsession-card-model">sonnet</span></button>
+                    <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">7</sup><span class="subsession-card-icon">cx</span><span class="subsession-card-label">SubSeven</span><span class="subsession-card-model">gpt-5.3-codex</span></button>
+                    <button type="button" class="subsession-card has-seq mobile"><sup class="subsession-card-seq">8</sup><span class="subsession-card-icon">oc</span><span class="subsession-card-label">SubEight</span><span class="subsession-card-model">deepseek-r1</span></button>
+                  </div>
+                </div>
+              </div>
+            </main>
+          </div>
+        </body>
+      </html>`;
+
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      for (const viewport of [{ width: 375, height: 812 }, { width: 1280, height: 800 }]) {
+        const page = await browser.newPage({
+          ...(viewport.width <= 430 ? devices['iPhone 13 mini'] : {}),
+          viewport,
+        });
+        try {
+          await page.setContent(buildCardsHtml(true));
+          const report = await page.evaluate(() => {
+            const vw = window.innerWidth;
+            const bar = document.querySelector('.subsession-bar') as HTMLElement;
+            const barRect = bar.getBoundingClientRect();
+            const cards = Array.from(bar.querySelectorAll('.subsession-card:not(.subsession-card-rail)')) as HTMLElement[];
+            const cardReports = cards.map((card, idx) => {
+              const cs = getComputedStyle(card);
+              const cr = card.getBoundingClientRect();
+              const icon = card.querySelector('.subsession-card-icon') as HTMLElement | null;
+              const label = card.querySelector('.subsession-card-label') as HTMLElement | null;
+              const model = card.querySelector('.subsession-card-model') as HTMLElement | null;
+              const labelCs = label ? getComputedStyle(label) : null;
+              const modelCs = model ? getComputedStyle(model) : null;
+              const ir = icon?.getBoundingClientRect() ?? null;
+              const lr = label?.getBoundingClientRect() ?? null;
+              const mr = model?.getBoundingClientRect() ?? null;
+              const parts = [
+                '.subsession-card-seq',
+                '.subsession-card-team',
+                '.subsession-card-icon',
+                '.subsession-card-label',
+                '.subsession-card-model',
+                '.subcard-running',
+                '.subsession-card-badge',
+                '.subsession-card-ctx',
+              ]
+                .map((sel) => {
+                  const el = card.querySelector(sel) as HTMLElement | null;
+                  return el ? { sel, rect: el.getBoundingClientRect() } : null;
+                })
+                .filter((x): x is { sel: string; rect: DOMRect } => x !== null);
+              const childOverlaps: string[] = [];
+              for (let i = 0; i < parts.length; i += 1) {
+                for (let j = i + 1; j < parts.length; j += 1) {
+                  const a = parts[i]!.rect;
+                  const b = parts[j]!.rect;
+                  if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1
+                    && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1) {
+                    childOverlaps.push(`${parts[i]!.sel}<->${parts[j]!.sel}`);
+                  }
+                }
+              }
+              const minTop = Math.min(cr.top, ...parts.map((p) => p.rect.top));
+              const maxBottom = Math.max(cr.bottom, ...parts.map((p) => p.rect.bottom));
+              return {
+                idx,
+                isOpen: card.classList.contains('open'),
+                flexDirection: cs.flexDirection,
+                borderTopWidth: cs.borderTopWidth,
+                transform: cs.transform,
+                width: cr.width,
+                iconBottom: ir?.bottom ?? null,
+                labelTop: lr?.top ?? null,
+                labelBottom: lr?.bottom ?? null,
+                labelWidth: lr?.width ?? null,
+                labelEllipsis: labelCs?.textOverflow ?? null,
+                modelTop: mr?.top ?? null,
+                modelWidth: mr?.width ?? null,
+                modelEllipsis: modelCs?.textOverflow ?? null,
+                clippedTop: minTop < barRect.top - 0.5,
+                clippedBottom: maxBottom > barRect.bottom + 0.5,
+                childOverlaps,
+              };
+            });
+            return {
+              vw,
+              docOverflow: document.documentElement.scrollWidth > vw,
+              barRadius: getComputedStyle(bar).borderRadius,
+              barScrollable: bar.scrollWidth > bar.clientWidth,
+              cardReports,
+            };
+          });
+
+          expect(report.docOverflow).toBe(false);
+          expect(report.barRadius).toBe('14px');
+          if (viewport.width <= 430) {
+            expect(report.barScrollable).toBe(true);
+          }
+          expect(report.cardReports.length).toBe(8);
+          for (const c of report.cardReports) {
+            expect(c.flexDirection, `vp=${viewport.width} card=${c.idx}`).toBe('column');
+            expect(c.width, `vp=${viewport.width} card=${c.idx} compact width`).toBeLessThanOrEqual(68);
+            expect(c.borderTopWidth, `vp=${viewport.width} card=${c.idx}`).toBe('0px');
+            expect(c.transform, `vp=${viewport.width} card=${c.idx}`).toBe('none');
+            expect(c.labelTop!, `vp=${viewport.width} card=${c.idx}`).toBeGreaterThanOrEqual(c.iconBottom! - 2);
+            expect(c.modelTop!, `vp=${viewport.width} card=${c.idx}`).toBeGreaterThanOrEqual(c.labelBottom! - 2);
+            expect(c.labelWidth!, `vp=${viewport.width} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
+            expect(c.modelWidth!, `vp=${viewport.width} card=${c.idx}`).toBeLessThanOrEqual(c.width + 0.5);
+            expect(c.labelEllipsis).toBe('ellipsis');
+            expect(c.modelEllipsis).toBe('ellipsis');
+            expect(c.clippedTop, `vp=${viewport.width} card=${c.idx} clippedTop`).toBe(false);
+            expect(c.clippedBottom, `vp=${viewport.width} card=${c.idx} clippedBottom`).toBe(false);
+            expect(c.childOverlaps, `vp=${viewport.width} card=${c.idx} overlaps`).toEqual([]);
+          }
+
+          // Developer Mode baseline remains untouched when data-non-developer-mode is absent
+          if (viewport.width === 375) {
+            await page.setContent(buildCardsHtml(false));
+            const devOpenCard = await page.evaluate(() => {
+              const card = document.querySelector('.subsession-card.open') as HTMLElement;
+              const cs = getComputedStyle(card);
+              return { borderTopWidth: cs.borderTopWidth, transform: cs.transform, flexDirection: cs.flexDirection };
+            });
+            expect(devOpenCard.flexDirection).toBe('column');
+            expect(devOpenCard.borderTopWidth).toBe('3px');
+            expect(devOpenCard.transform).not.toBe('none');
+          }
+        } finally {
+          await page.close();
         }
       }
     } finally {
