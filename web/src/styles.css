@@ -5581,6 +5581,10 @@ html.native-ios-mac .chat-dl-btn {
 /* Alias tab editor & list */
 .qp-alias-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
 .qp-alias-search-row { gap: 7px; }
+.qp-machine-panel { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.qp-machine-search-row { gap: 7px; }
+.qp-machine-search-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.qp-machine-group-filter { padding: 6px 10px 4px; margin-bottom: 0; border-bottom: 1px solid rgba(255,255,255,0.08); background: rgba(12,15,20,0.36); flex-shrink: 0; }
 .qp-alias-count { flex-shrink: 0; min-width: 22px; text-align: center; padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700; font-variant-numeric: tabular-nums; color: #e2e8f0; background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.16); }
 .qp-alias-hint { font-size: 11px; line-height: 1.45; color: #94a3b8; padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.08); background: rgba(18,22,28,0.62); flex-shrink: 0; }
 .qp-alias-form { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; overflow: hidden; margin: 8px 10px 4px; padding: 10px; border: 1px solid rgba(255,255,255,0.16); border-radius: 10px; background: rgba(18,22,28,0.92); box-shadow: 0 8px 20px rgba(0,0,0,0.3); }
@@ -5808,6 +5812,9 @@ html.native-ios-mac .chat-dl-btn {
   .qp-custom-grid { grid-template-columns: 1fr; padding: 6px 10px 8px; }
   .qp-builtin-chips { padding: 4px 10px 10px; }
   .qp-card-action-btn { width: 26px; height: 26px; }
+  .qp-machine-panel .qp-machine-group-filter { flex-wrap: nowrap; gap: 5px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+  .qp-machine-panel .qp-machine-group-filter::-webkit-scrollbar { display: none; }
+  .qp-machine-panel .qp-machine-group-filter .controlled-nodes-team-chip { flex: 0 0 auto; white-space: nowrap; }
 }
 
 /* Login & Server Setup */
@@ -14811,10 +14818,12 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .qp-tab:hover:not(.active) { background: rgba(255, 255, 255, 0.05); color: #e2e8f0; }
 .qp-machine-items {
   display: grid;
+  flex: 1 1 auto;
   gap: 7px;
   min-height: 0;
   padding: 10px;
   overflow: auto;
+  align-content: start;
 }
 .qp-machine-item {
   display: flex;
@@ -14842,7 +14851,14 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   gap: 3px;
   min-width: 0;
 }
+.qp-machine-item-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .qp-machine-item-main strong {
+  min-width: 0;
   overflow: hidden;
   font-size: 12px;
   text-overflow: ellipsis;

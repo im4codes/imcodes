@@ -1,5 +1,12 @@
 import { MachineGroupTabs } from './MachineGroupTabs.js';
-import { machineGroupsOf, machinesInGroup, resolveMachineGroup, useRememberedMachineGroup } from '../machine-grouping.js';
+import {
+  formatOtherGroupBadge,
+  machineGroupsOf,
+  resolveMachineGroup,
+  searchMachinesAcrossGroups,
+  useRememberedMachineGroup,
+} from '../machine-grouping.js';
+import { filterMachines } from '../hooks/useMachines.js';
 import { useState, useRef, useEffect, useMemo } from 'preact/hooks';
 import { createPortal } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -2542,10 +2549,25 @@ export function QuickInputPanel({
   const [historySearch, setHistorySearch] = useState('');
   const [activeTab, setActiveTab] = useState<QpTab>('quick');
   const [rememberedMachineGroup, setMachineGroup] = useRememberedMachineGroup(open && activeTab === 'machines');
+  const [machineSearch, setMachineSearch] = useState('');
+  const machineSearchInputRef = useRef<HTMLInputElement>(null);
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   // Legacy peers without groups still show every machine, just as before.
   const machineGroups = machineGroupsOf(machines);
-  const visibleMachines = machineGroups.length ? machinesInGroup(machines, machineGroup) : machines;
+  const hasMachineSearch = machineSearch.trim().length > 0;
+  const visibleMachineEntries = machineGroups.length > 0
+    ? searchMachinesAcrossGroups(
+        machines,
+        machineGroup,
+        machineSearch,
+        filterMachines,
+        t('controlled_nodes.group_direct'),
+      )
+    : filterMachines(machines, machineSearch).map((machine) => ({
+        machine,
+        isOtherGroup: false,
+        groupLabels: [] as string[],
+      }));
   const [insertedPaths, setInsertedPaths] = useState<string[]>([]);
   const [layoutTick, setLayoutTick] = useState(0);
   const [verificationMachines, setVerificationMachines] = useState<VerificationMachineProfile[]>([]);
@@ -3199,42 +3221,95 @@ export function QuickInputPanel({
             are stable. Connectivity is informational: an offline node can still
             be referenced in a task and resolve once it reconnects. */}
         {activeTab === 'machines' && machines.length > 0 && (
-          <div class="qp-machine-items" role="listbox" aria-label={t('quick_input.tab_machines')}>
+          <div class="qp-machine-panel">
+            <div class="qp-add-row qp-machine-search-row">
+              <input
+                ref={machineSearchInputRef}
+                type="search"
+                class="qp-add-input qp-machine-search-input"
+                data-testid="qp-machine-search"
+                value={machineSearch}
+                onInput={(e) => setMachineSearch((e.target as HTMLInputElement).value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && machineSearch) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMachineSearch('');
+                  }
+                }}
+                placeholder={t('controlled_nodes.search_placeholder')}
+                aria-label={t('controlled_nodes.search_placeholder')}
+              />
+              {machineSearch && (
+                <button
+                  type="button"
+                  class="qp-add-cancel qp-search-clear"
+                  data-testid="qp-machine-search-clear"
+                  aria-label={t('controlled_nodes.search_clear')}
+                  title={t('controlled_nodes.search_clear')}
+                  onClick={() => {
+                    setMachineSearch('');
+                    machineSearchInputRef.current?.focus();
+                  }}
+                >✕</button>
+              )}
+              <span class="qp-alias-count" data-testid="qp-machine-count">{visibleMachineEntries.length}</span>
+            </div>
             <div class="qp-alias-hint">{t('machine.usage_hint')}</div>
             {machineGroups.length > 0 && (
-              <div class="controlled-nodes-group-filter" role="tablist" aria-label={t('controlled_nodes.group_filter_label')}>
+              <div class="controlled-nodes-group-filter qp-machine-group-filter" role="tablist" aria-label={t('controlled_nodes.group_filter_label')}>
                 <MachineGroupTabs machines={machines} group={machineGroup} onSelect={setMachineGroup} testIdPrefix="qp-machine-group" />
               </div>
             )}
-            {visibleMachines.length === 0 && <div class="qp-history-empty">{t('controlled_nodes.empty')}</div>}
-            {visibleMachines.map((machine) => (
-              <button
-                key={machine.serverId}
-                type="button"
-                class={`qp-machine-item${machine.online ? '' : ' is-offline'}`}
-                disabled={!onInsertMachine || !machine.nodeId}
-                title={machine.online
-                  ? (machine.remark ? `${machine.displayName} — ${machine.remark}` : machine.displayName)
-                  : t('machine.offline_hint')}
-                onClick={() => {
-                  if (machine.nodeId) onInsertMachine?.(machine.nodeId, machine.displayName);
-                  onClose();
-                }}
-              >
-                <span class="qp-machine-item-main">
-                  <strong>{machine.displayName}</strong>
-                  {machine.remark && (
-                    <span class="qp-machine-remark server-remark-subtitle" title={machine.remark}>
-                      {machine.remark}
+            <div class="qp-machine-items" role="listbox" aria-label={t('quick_input.tab_machines')}>
+              {visibleMachineEntries.length === 0 && (
+                <div class="qp-history-empty" data-testid="qp-machine-empty">
+                  {hasMachineSearch ? t('controlled_nodes.no_matching_machines') : t('controlled_nodes.empty')}
+                </div>
+              )}
+              {visibleMachineEntries.map(({ machine, isOtherGroup, groupLabels }) => {
+                const otherGroupLabel = isOtherGroup ? formatOtherGroupBadge(groupLabels, t) : null;
+                return (
+                  <button
+                    key={machine.serverId}
+                    type="button"
+                    class={`qp-machine-item${machine.online ? '' : ' is-offline'}${isOtherGroup ? ' is-other-group' : ''}`}
+                    disabled={!onInsertMachine || !machine.nodeId}
+                    title={machine.online
+                      ? (machine.remark ? `${machine.displayName} — ${machine.remark}` : machine.displayName)
+                      : t('machine.offline_hint')}
+                    onClick={() => {
+                      if (machine.nodeId) onInsertMachine?.(machine.nodeId, machine.displayName);
+                      onClose();
+                    }}
+                  >
+                    <span class="qp-machine-item-main">
+                      <span class="qp-machine-item-heading">
+                        <strong>{machine.displayName}</strong>
+                        {otherGroupLabel && (
+                          <span
+                            class="controlled-node-other-group-badge"
+                            data-testid={`qp-machine-other-group-${machine.serverId}`}
+                            title={otherGroupLabel}
+                          >
+                            {otherGroupLabel}
+                          </span>
+                        )}
+                      </span>
+                      {machine.remark && (
+                        <span class="qp-machine-remark server-remark-subtitle" title={machine.remark}>
+                          {machine.remark}
+                        </span>
+                      )}
+                      <code>^^({machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE})</code>
                     </span>
-                  )}
-                  <code>^^({machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE})</code>
-                </span>
-                <span class={`qp-machine-status ${machine.online ? 'is-online' : 'is-offline'}`}>
-                  {machine.online ? t('machine.online') : t('machine.offline')}
-                </span>
-              </button>
-            ))}
+                    <span class={`qp-machine-status ${machine.online ? 'is-online' : 'is-offline'}`}>
+                      {machine.online ? t('machine.online') : t('machine.offline')}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
