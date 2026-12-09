@@ -1,7 +1,18 @@
 /**
- * Pure gating and calm delayed scheduler for optional native Pro trial onboarding.
- * Stays completely inert when `hasNativeProPlugin()` is false (web, desktop, OSS builds).
+ * Pure gating, calm delayed scheduler, and App lifecycle hook for optional native
+ * Pro trial onboarding. Stays completely inert when `hasNativeProPlugin()` is false.
  */
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { hasDomBlockingOverlay } from './keyboard-shortcuts.js';
+import {
+  PRO_ENTITLEMENT_CHANGED_EVENT,
+  PRO_UI_OPENED_EVENT,
+  applyProEntitlementEvent,
+  getNativeProStatus,
+  hasNativeProPlugin,
+  openNativeProTrialGuide,
+  type NativeProStatus,
+} from './pro-extension.js';
 
 export const PRO_TRIAL_ONBOARDING_DELAY_MS = 6000;
 const PRO_TRIAL_GUIDE_STORAGE_PREFIX = 'imcodes_pro_trial_guide_v1:';
@@ -25,13 +36,23 @@ export interface ScheduleNativeProTrialOnboardingOptions {
   mainSessionCount: number;
   subSessionCount: number;
   proUnlocked: boolean;
-  proVerified: boolean;
   hasBlockingUi: boolean;
   locale?: string | null;
   delayMs?: number;
   isDomBlocked?: () => boolean;
+  fetchProStatus: () => Promise<NativeProStatus>;
   onOpenTrialGuide: (locale?: string) => Promise<{ unlocked?: boolean; dismissed?: boolean }>;
+  onStatusResolved?: (status: NativeProStatus) => void;
   onUnlockedChange?: (unlocked: boolean) => void;
+}
+
+export interface UseNativeProTrialOnboardingOptions {
+  userId: string | null | undefined;
+  sessionsLoaded: boolean;
+  mainSessionCount: number;
+  subSessionCount: number;
+  hasBlockingUi: boolean;
+  locale: string | null | undefined;
 }
 
 export function getProTrialGuideStorageKey(userId: string): string {
@@ -60,10 +81,15 @@ export function markNativeProTrialGuideSeen(userId: string | null | undefined): 
   }
 }
 
-export function isNativeProTrialDomBlocked(): boolean {
+export function isNativeProTrialDomBlocked(
+  doc: Document | undefined = typeof document !== 'undefined' ? document : undefined,
+): boolean {
+  if (!doc) return false;
   try {
-    if (typeof document === 'undefined') return false;
-    return Boolean(document.querySelector('.voice-overlay, .voice-overlay-backdrop, .ui-scale-onboarding-card'));
+    if (hasDomBlockingOverlay(doc)) return true;
+    return Boolean(
+      doc.querySelector('.voice-overlay, .voice-overlay-backdrop, [data-testid="ui-scale-onboarding-card"]'),
+    );
   } catch {
     return false;
   }
@@ -85,12 +111,12 @@ export function shouldOfferNativeProTrialOnboarding(
 /**
  * Schedule a calm, one-time native Pro trial onboarding prompt once login,
  * initial conversation creation, and verified non-Pro status settle.
+ * Authoritative `fetchProStatus` verification runs only after the settle delay.
  */
 export function scheduleNativeProTrialOnboarding(
   options: ScheduleNativeProTrialOnboardingOptions,
 ): () => void {
   const cleanUserId = typeof options.userId === 'string' ? options.userId.trim() : '';
-  const alreadyGuided = hasSeenNativeProTrialGuide(cleanUserId);
   if (!shouldOfferNativeProTrialOnboarding({
     hasNativePro: options.hasNativePro,
     userId: cleanUserId,
@@ -98,36 +124,58 @@ export function scheduleNativeProTrialOnboarding(
     mainSessionCount: options.mainSessionCount,
     subSessionCount: options.subSessionCount,
     proUnlocked: options.proUnlocked,
-    proVerified: options.proVerified,
-    alreadyGuided,
+    proVerified: true,
+    alreadyGuided: hasSeenNativeProTrialGuide(cleanUserId),
     hasBlockingUi: options.hasBlockingUi,
   })) {
     return () => {};
   }
 
   let cancelled = false;
+  let generation = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const delay = Math.max(0, options.delayMs ?? PRO_TRIAL_ONBOARDING_DELAY_MS);
-  const checkDomBlocked = options.isDomBlocked ?? isNativeProTrialDomBlocked;
+  const checkDomBlocked = options.isDomBlocked ?? (() => isNativeProTrialDomBlocked());
 
   const arm = () => {
     if (cancelled) return;
     timer = setTimeout(() => {
       timer = null;
-      if (cancelled) return;
-      if (hasSeenNativeProTrialGuide(cleanUserId)) return;
+      if (cancelled || hasSeenNativeProTrialGuide(cleanUserId)) return;
       if (checkDomBlocked()) {
         arm();
         return;
       }
-      markNativeProTrialGuideSeen(cleanUserId);
-      const locale = typeof options.locale === 'string' && options.locale.trim()
-        ? options.locale.trim()
-        : undefined;
-      void options.onOpenTrialGuide(locale).then((res) => {
-        if (cancelled) return;
-        if (typeof res?.unlocked === 'boolean') {
-          options.onUnlockedChange?.(res.unlocked);
+      const myGen = ++generation;
+      void options.fetchProStatus().then(async (status) => {
+        if (cancelled || myGen !== generation) return;
+        options.onStatusResolved?.(status);
+        if (hasSeenNativeProTrialGuide(cleanUserId)) return;
+        if (checkDomBlocked()) {
+          arm();
+          return;
+        }
+        if (!shouldOfferNativeProTrialOnboarding({
+          hasNativePro: options.hasNativePro,
+          userId: cleanUserId,
+          sessionsLoaded: options.sessionsLoaded,
+          mainSessionCount: options.mainSessionCount,
+          subSessionCount: options.subSessionCount,
+          proUnlocked: status.unlocked,
+          proVerified: status.verified,
+          alreadyGuided: hasSeenNativeProTrialGuide(cleanUserId),
+          hasBlockingUi: options.hasBlockingUi,
+        })) {
+          return;
+        }
+        markNativeProTrialGuideSeen(cleanUserId);
+        const locale = typeof options.locale === 'string' && options.locale.trim()
+          ? options.locale.trim()
+          : undefined;
+        const guideRes = await options.onOpenTrialGuide(locale);
+        if (cancelled || myGen !== generation) return;
+        if (typeof guideRes?.unlocked === 'boolean') {
+          options.onUnlockedChange?.(guideRes.unlocked);
         }
       }).catch(() => {});
     }, delay);
@@ -136,9 +184,106 @@ export function scheduleNativeProTrialOnboarding(
   arm();
   return () => {
     cancelled = true;
+    generation += 1;
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
     }
+  };
+}
+
+/**
+ * App-level hook syncing `nativeProStatus` / `nativeProUnlocked` from entitlement events
+ * and running the delayed post-login, post-conversation trial onboarding trigger.
+ */
+export function useNativeProTrialOnboarding(
+  options: UseNativeProTrialOnboardingOptions,
+): { nativeProStatus: NativeProStatus; nativeProUnlocked: boolean } {
+  const [nativeProStatus, setNativeProStatus] = useState<NativeProStatus>(() => ({
+    unlocked: false,
+    isTrialEligible: false,
+    verified: false,
+  }));
+  const [manualSuppressVersion, setManualSuppressVersion] = useState(0);
+  const entitlementEpochRef = useRef(0);
+  const sessionsReadyRef = useRef(false);
+  sessionsReadyRef.current = options.sessionsLoaded && (options.mainSessionCount > 0 || options.subSessionCount > 0);
+
+  const cleanUserId = typeof options.userId === 'string' ? options.userId.trim() : '';
+
+  useEffect(() => {
+    entitlementEpochRef.current += 1;
+    setNativeProStatus({ unlocked: false, isTrialEligible: false, verified: false });
+    if (!hasNativeProPlugin() || !cleanUserId) return;
+
+    const onEntitlementChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ unlocked?: boolean; active?: boolean; trialEligible?: boolean; verified?: boolean }>).detail;
+      setNativeProStatus((prev) => {
+        const next = applyProEntitlementEvent(prev, detail);
+        if (next !== prev) entitlementEpochRef.current += 1;
+        return next;
+      });
+    };
+    const onProUiOpened = () => {
+      markNativeProTrialGuideSeen(cleanUserId);
+      entitlementEpochRef.current += 1;
+      setManualSuppressVersion((v) => v + 1);
+    };
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible' || !sessionsReadyRef.current) return;
+      const startEpoch = entitlementEpochRef.current;
+      void getNativeProStatus().then((status) => {
+        if (entitlementEpochRef.current !== startEpoch) return;
+        setNativeProStatus((prev) => (prev.unlocked && !status.unlocked ? prev : status));
+      }).catch(() => {});
+    };
+
+    window.addEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
+    window.addEventListener(PRO_UI_OPENED_EVENT, onProUiOpened);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      entitlementEpochRef.current += 1;
+      window.removeEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
+      window.removeEventListener(PRO_UI_OPENED_EVENT, onProUiOpened);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [cleanUserId]);
+
+  useEffect(() => {
+    const startEpoch = entitlementEpochRef.current;
+    return scheduleNativeProTrialOnboarding({
+      hasNativePro: hasNativeProPlugin(),
+      userId: cleanUserId,
+      sessionsLoaded: options.sessionsLoaded,
+      mainSessionCount: options.mainSessionCount,
+      subSessionCount: options.subSessionCount,
+      proUnlocked: nativeProStatus.unlocked,
+      hasBlockingUi: options.hasBlockingUi,
+      locale: options.locale,
+      fetchProStatus: getNativeProStatus,
+      onOpenTrialGuide: openNativeProTrialGuide,
+      onStatusResolved: (status) => {
+        if (entitlementEpochRef.current !== startEpoch) return;
+        setNativeProStatus((prev) => (prev.unlocked && !status.unlocked ? prev : status));
+      },
+      onUnlockedChange: (unlocked) => {
+        entitlementEpochRef.current += 1;
+        setNativeProStatus((prev) => ({ ...prev, unlocked }));
+      },
+    });
+  }, [
+    cleanUserId,
+    manualSuppressVersion,
+    nativeProStatus.unlocked,
+    options.hasBlockingUi,
+    options.locale,
+    options.mainSessionCount,
+    options.sessionsLoaded,
+    options.subSessionCount,
+  ]);
+
+  return {
+    nativeProStatus,
+    nativeProUnlocked: nativeProStatus.unlocked,
   };
 }

@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildLiveActivityProjection } from '../../shared/live-activity.js';
 import {
+  applyProEntitlementEvent,
   buildLiveOverviewFingerprint,
   buildNativeProActiveItems,
   checkCanAddCustomServer,
@@ -2497,11 +2498,30 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       summarized: false,
     });
 
-    // 2. Plugin returning verified=false keeps verified=false even if unlocked field exists
+    // applyProEntitlementEvent must not infer verified:true from false events or non-Pro from empty payload
+    const initialUnverified = { unlocked: false, isTrialEligible: false, verified: false };
+    expect(applyProEntitlementEvent(initialUnverified, {})).toBe(initialUnverified);
+    expect(applyProEntitlementEvent(initialUnverified, { unlocked: false })).toEqual({
+      unlocked: false,
+      isTrialEligible: false,
+      verified: false,
+    });
+    expect(applyProEntitlementEvent(initialUnverified, { active: false })).toEqual({
+      unlocked: false,
+      isTrialEligible: false,
+      verified: false,
+    });
+    expect(applyProEntitlementEvent(initialUnverified, { unlocked: true })).toEqual({
+      unlocked: true,
+      isTrialEligible: false,
+      verified: false,
+    });
+
+    // 2. Plugin returning verified=false or omitting verified fails closed (verified=false)
     const getProStatus = vi.fn(async () => ({ unlocked: false, verified: false, isTrialEligible: true }));
     const openTrialGuide = vi.fn(async () => ({ unlocked: false, dismissed: true }));
-    const summarizeLiveOverview = vi.fn(async ({ items, locale }: { items: unknown[]; locale?: string }) => ({
-      summary: `${locale ?? 'en'}: ${items.length} active`,
+    const summarizeLiveOverview = vi.fn(async ({ items, locale }: { items: Array<{ round?: number; isAbnormal?: boolean }>; locale?: string }) => ({
+      summary: `${locale ?? 'en'}: ${items.length} active (r=${items[0]?.round ?? 0}, ab=${Boolean(items[0]?.isAbnormal)})`,
       summarized: true,
     }));
     vi.stubGlobal('Capacitor', {
@@ -2516,6 +2536,16 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     });
     resetNativeProTaskSummaryCacheForTesting();
 
+    expect(await getNativeProStatus()).toEqual({
+      unlocked: false,
+      isTrialEligible: true,
+      verified: false,
+    });
+
+    getProStatus.mockResolvedValueOnce({
+      unlocked: false,
+      isTrialEligible: true,
+    });
     expect(await getNativeProStatus()).toEqual({
       unlocked: false,
       isTrialEligible: true,
@@ -2541,20 +2571,52 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(await openNativeProTrialGuide('ja')).toEqual({ unlocked: false, dismissed: true });
     expect(openTrialGuide).toHaveBeenCalledWith({ locale: 'ja' });
 
-    // 3. summarizeLiveOverviewViaNativePro caches by content+locale and fails open on error
-    const overviewItems = [{ taskId: 't1', sessionName: 'deck_m1', label: 'Main', state: 'running' }];
-    expect(buildLiveOverviewFingerprint(overviewItems, 'en')).not.toBe(
-      buildLiveOverviewFingerprint(overviewItems, 'zh-CN'),
+    // 3. summarizeLiveOverviewViaNativePro caches by full meaningful fields (including round & isAbnormal) + locale
+    const round1Item = {
+      taskId: 't1',
+      sessionName: 'deck_m1',
+      label: 'Main',
+      state: 'running' as const,
+      stage: 'rework' as const,
+      round: 1,
+      detail: 'Fix bug',
+      isAbnormal: false,
+    };
+    const round2Item = { ...round1Item, round: 2 };
+    const abnormalItem = { ...round2Item, isAbnormal: true };
+    expect(buildLiveOverviewFingerprint([round1Item], 'en')).not.toBe(
+      buildLiveOverviewFingerprint([round1Item], 'zh-CN'),
     );
-    expect(await summarizeLiveOverviewViaNativePro(overviewItems, 'en')).toEqual({
-      summary: 'en: 1 active',
+    expect(buildLiveOverviewFingerprint([round1Item], 'en')).not.toBe(
+      buildLiveOverviewFingerprint([round2Item], 'en'),
+    );
+    expect(buildLiveOverviewFingerprint([round2Item], 'en')).not.toBe(
+      buildLiveOverviewFingerprint([abnormalItem], 'en'),
+    );
+
+    expect(await summarizeLiveOverviewViaNativePro([round1Item], 'en')).toEqual({
+      summary: 'en: 1 active (r=1, ab=false)',
       summarized: true,
     });
-    expect(await summarizeLiveOverviewViaNativePro(overviewItems, 'en')).toEqual({
-      summary: 'en: 1 active',
+    expect(await summarizeLiveOverviewViaNativePro([round1Item], 'en')).toEqual({
+      summary: 'en: 1 active (r=1, ab=false)',
       summarized: true,
     });
     expect(summarizeLiveOverview).toHaveBeenCalledTimes(1);
+
+    // Changing only round triggers a fresh native summary despite identical stage & detail
+    expect(await summarizeLiveOverviewViaNativePro([round2Item], 'en')).toEqual({
+      summary: 'en: 1 active (r=2, ab=false)',
+      summarized: true,
+    });
+    expect(summarizeLiveOverview).toHaveBeenCalledTimes(2);
+
+    // Changing only isAbnormal triggers a fresh native summary despite identical stage, round, & detail
+    expect(await summarizeLiveOverviewViaNativePro([abnormalItem], 'en')).toEqual({
+      summary: 'en: 1 active (r=2, ab=true)',
+      summarized: true,
+    });
+    expect(summarizeLiveOverview).toHaveBeenCalledTimes(3);
 
     summarizeLiveOverview.mockRejectedValueOnce(new Error('ai busy'));
     expect(

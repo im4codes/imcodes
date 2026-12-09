@@ -68,7 +68,7 @@ export type NativeProEventName =
   | 'liveActivityPreferencesChanged';
 
 export type NativeProEventPayload =
-  | { event: 'proEntitlementChanged'; payload?: { unlocked?: boolean; active?: boolean; trialEligible?: boolean } }
+  | { event: 'proEntitlementChanged'; payload?: { unlocked?: boolean; active?: boolean; trialEligible?: boolean; verified?: boolean } }
   | { event: 'proOpenVoice'; payload?: { serverId?: string; sessionName?: string } }
   | { event: 'proOpenSession'; payload?: { serverId?: string; sessionName?: string; label?: string } }
   | { event: 'proOpenTask'; payload?: { taskId?: string; serverId?: string; sessionName?: string } }
@@ -123,6 +123,24 @@ export function resolveProUnlockedFromPayload(
   if (typeof payload.unlocked === 'boolean') return payload.unlocked;
   if (typeof payload.active === 'boolean') return payload.active;
   return false;
+}
+
+export function applyProEntitlementEvent(
+  prev: NativeProStatus,
+  payload?: { unlocked?: boolean; active?: boolean; trialEligible?: boolean; verified?: boolean } | null,
+): NativeProStatus {
+  if (!payload || typeof payload !== 'object') return prev;
+  const hasExplicitBool = typeof payload.unlocked === 'boolean' || typeof payload.active === 'boolean';
+  const hasTrialEligible = typeof payload.trialEligible === 'boolean';
+  if (!hasExplicitBool && !hasTrialEligible && payload.verified !== true) return prev;
+  const nextUnlocked = hasExplicitBool ? resolveProUnlockedFromPayload(payload) : prev.unlocked;
+  return {
+    ...prev,
+    unlocked: nextUnlocked,
+    ...(hasTrialEligible ? { isTrialEligible: payload.trialEligible } : {}),
+    // Never infer StoreKit verification solely from a false/unverified entitlement event.
+    verified: payload.verified === true ? true : prev.verified,
+  };
 }
 
 export interface NativeProPluginContract {
@@ -228,9 +246,7 @@ export async function getNativeProStatus(): Promise<NativeProStatus> {
       return { unlocked: false, isTrialEligible: false, verified: false };
     }
     const unlocked = resolveProUnlockedFromPayload(res);
-    const verified = typeof res.verified === 'boolean'
-      ? res.verified
-      : (typeof res.unlocked === 'boolean' || typeof res.active === 'boolean');
+    const verified = res.verified === true;
     const isTrialEligible = res.isTrialEligible === true;
     const trialPeriodLabel = typeof res.trialPeriodLabel === 'string' && res.trialPeriodLabel.trim()
       ? res.trialPeriodLabel.trim()
@@ -683,11 +699,19 @@ export function buildLiveOverviewFingerprint(
   const cleanLocale = typeof locale === 'string' ? locale.trim() : '';
   const serialized = JSON.stringify(
     items.map((item) => ({
+      key: 'key' in item && typeof item.key === 'string' ? item.key.trim() : '',
       taskId: 'taskId' in item && typeof item.taskId === 'string' ? item.taskId.trim() : '',
+      serverId: 'serverId' in item && typeof item.serverId === 'string' ? item.serverId.trim() : '',
+      serverName: 'serverName' in item && typeof item.serverName === 'string' ? item.serverName.trim() : '',
       sessionName: 'sessionName' in item && typeof item.sessionName === 'string' ? item.sessionName.trim() : '',
       label: typeof item.label === 'string' ? item.label.trim() : '',
+      badge: 'badge' in item && typeof item.badge === 'string' ? item.badge.trim() : '',
+      colorHex: 'colorHex' in item && typeof item.colorHex === 'string' ? item.colorHex.trim() : '',
       state: typeof item.state === 'string' ? item.state.trim() : '',
       stage: 'stage' in item && typeof item.stage === 'string' ? item.stage.trim() : '',
+      round: 'round' in item && typeof item.round === 'number' && Number.isFinite(item.round) ? Math.floor(item.round) : null,
+      isAbnormal: 'isAbnormal' in item ? item.isAbnormal === true : false,
+      startedAt: 'startedAt' in item && typeof item.startedAt === 'number' && Number.isFinite(item.startedAt) ? item.startedAt : null,
       detail: 'detail' in item && typeof item.detail === 'string' ? item.detail.trim() : '',
       rawText: 'rawText' in item && typeof item.rawText === 'string' ? item.rawText.trim() : '',
     })),

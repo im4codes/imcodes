@@ -1,7 +1,10 @@
 /**
  * @vitest-environment jsdom
  */
+import { h } from 'preact';
+import { render, act, cleanup } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PRO_ENTITLEMENT_CHANGED_EVENT } from '../src/pro-extension.js';
 import {
   getProTrialGuideStorageKey,
   hasSeenNativeProTrialGuide,
@@ -9,16 +12,39 @@ import {
   PRO_TRIAL_ONBOARDING_DELAY_MS,
   scheduleNativeProTrialOnboarding,
   shouldOfferNativeProTrialOnboarding,
+  useNativeProTrialOnboarding,
+  type UseNativeProTrialOnboardingOptions,
 } from '../src/pro-trial-onboarding.js';
 
-describe('pro-trial-onboarding gating and delayed scheduling', () => {
+function HookHarness(
+  props: UseNativeProTrialOnboardingOptions & { onState?: (unlocked: boolean) => void },
+) {
+  const { onState, ...hookOpts } = props;
+  const res = useNativeProTrialOnboarding(hookOpts);
+  onState?.(res.nativeProUnlocked);
+  return h('div', { 'data-unlocked': String(res.nativeProUnlocked) });
+}
+
+async function flushMicrotasks(): Promise<void> {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe('pro-trial-onboarding gating, delayed status check, and DOM modal safety', () => {
   beforeEach(() => {
     localStorage.clear();
+    document.body.innerHTML = '';
     vi.useFakeTimers();
+    vi.unstubAllGlobals();
   });
 
   afterEach(() => {
+    cleanup();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
+    document.body.innerHTML = '';
     localStorage.clear();
   });
 
@@ -41,133 +67,266 @@ describe('pro-trial-onboarding gating and delayed scheduling', () => {
     expect(shouldOfferNativeProTrialOnboarding({ ...base, userId: '   ' })).toBe(false);
     expect(shouldOfferNativeProTrialOnboarding({ ...base, sessionsLoaded: false })).toBe(false);
     expect(shouldOfferNativeProTrialOnboarding({ ...base, mainSessionCount: 0, subSessionCount: 0 })).toBe(false);
-    // Having a sub-session counts as an active conversation
     expect(shouldOfferNativeProTrialOnboarding({ ...base, mainSessionCount: 0, subSessionCount: 1 })).toBe(true);
-    // Already unlocked or unverified fails closed
     expect(shouldOfferNativeProTrialOnboarding({ ...base, proUnlocked: true })).toBe(false);
     expect(shouldOfferNativeProTrialOnboarding({ ...base, proVerified: false })).toBe(false);
-    // Blocking modal or already guided suppresses onboarding
     expect(shouldOfferNativeProTrialOnboarding({ ...base, alreadyGuided: true })).toBe(false);
     expect(shouldOfferNativeProTrialOnboarding({ ...base, hasBlockingUi: true })).toBe(false);
   });
 
-  it('waits the calm settle delay before invoking openTrialGuide(locale), marks user guided, and never repeats', async () => {
-    const onOpenTrialGuide = vi.fn(async () => ({ unlocked: false, dismissed: true }));
-    const onUnlockedChange = vi.fn();
-
-    const cancel = scheduleNativeProTrialOnboarding({
-      hasNativePro: true,
-      userId: 'user-abc',
-      sessionsLoaded: true,
-      mainSessionCount: 1,
-      subSessionCount: 0,
-      proUnlocked: false,
-      proVerified: true,
-      hasBlockingUi: false,
-      locale: 'zh-CN',
-      onOpenTrialGuide,
-      onUnlockedChange,
+  it('defers getProStatus until after login + conversation + 6s delay, and stays closed on legacy/unverified + false events', async () => {
+    const getProStatus = vi.fn(async () => ({ unlocked: false, verified: false, isTrialEligible: true }));
+    const openTrialGuide = vi.fn(async () => ({ unlocked: false, dismissed: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { getProStatus, openTrialGuide } },
     });
 
-    // Must not open immediately at t=0 or before the 6s settle delay
-    expect(onOpenTrialGuide).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS - 100);
-    expect(onOpenTrialGuide).not.toHaveBeenCalled();
-    expect(hasSeenNativeProTrialGuide('user-abc')).toBe(false);
+    const view = render(
+      h(HookHarness, {
+        userId: 'user-boot',
+        sessionsLoaded: true,
+        mainSessionCount: 0,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'en',
+      }),
+    );
 
-    // At 6s it opens once with locale and persists per-user flag
-    await vi.advanceTimersByTimeAsync(100);
-    await Promise.resolve();
-    expect(onOpenTrialGuide).toHaveBeenCalledTimes(1);
-    expect(onOpenTrialGuide).toHaveBeenCalledWith('zh-CN');
-    expect(onUnlockedChange).toHaveBeenCalledWith(false);
-    expect(hasSeenNativeProTrialGuide('user-abc')).toBe(true);
-    expect(localStorage.getItem(getProTrialGuideStorageKey('user-abc'))).toBe('1');
-    cancel();
-
-    // Subsequent scheduling for same user is a no-op
-    scheduleNativeProTrialOnboarding({
-      hasNativePro: true,
-      userId: 'user-abc',
-      sessionsLoaded: true,
-      mainSessionCount: 2,
-      subSessionCount: 1,
-      proUnlocked: false,
-      proVerified: true,
-      hasBlockingUi: false,
-      locale: 'zh-CN',
-      onOpenTrialGuide,
+    // Zero conversations -> never queries getProStatus or opens trial guide even after long wait
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS * 2);
     });
-    await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS * 2);
-    expect(onOpenTrialGuide).toHaveBeenCalledTimes(1);
+    expect(getProStatus).not.toHaveBeenCalled();
+    expect(openTrialGuide).not.toHaveBeenCalled();
 
-    // A second account (user-xyz) has its own per-user storage scope
-    expect(hasSeenNativeProTrialGuide('user-xyz')).toBe(false);
-    scheduleNativeProTrialOnboarding({
-      hasNativePro: true,
-      userId: 'user-xyz',
-      sessionsLoaded: true,
-      mainSessionCount: 1,
-      subSessionCount: 0,
-      proUnlocked: false,
-      proVerified: true,
-      hasBlockingUi: false,
-      locale: 'en',
-      onOpenTrialGuide,
+    // First conversation appears, but t < 6s -> still must NOT query getProStatus yet
+    view.rerender(
+      h(HookHarness, {
+        userId: 'user-boot',
+        sessionsLoaded: true,
+        mainSessionCount: 1,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'en',
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS - 100);
     });
-    await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
-    expect(onOpenTrialGuide).toHaveBeenCalledTimes(2);
-    expect(onOpenTrialGuide).toHaveBeenLastCalledWith('en');
+    expect(getProStatus).not.toHaveBeenCalled();
+    expect(openTrialGuide).not.toHaveBeenCalled();
+
+    // False entitlement event arrived while waiting -> still cannot promote verified or open unverified
+    act(() => {
+      window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: false } }));
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await flushMicrotasks();
+    expect(getProStatus).toHaveBeenCalledTimes(1);
+    expect(openTrialGuide).not.toHaveBeenCalled();
+    expect(hasSeenNativeProTrialGuide('user-boot')).toBe(false);
+
+    // Legacy plugin lacking getProStatus also fails closed
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { openTrialGuide } },
+    });
+    view.rerender(
+      h(HookHarness, {
+        userId: 'user-legacy',
+        sessionsLoaded: true,
+        mainSessionCount: 1,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'en',
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
+    });
+    await flushMicrotasks();
+    expect(openTrialGuide).not.toHaveBeenCalled();
+    expect(hasSeenNativeProTrialGuide('user-legacy')).toBe(false);
   });
 
-  it('cancels pending onboarding cleanly on logout/unmount and defers while transient DOM overlay is visible', async () => {
-    const onOpenTrialGuide = vi.fn(async () => ({ unlocked: true }));
-
-    const cancelOnLogout = scheduleNativeProTrialOnboarding({
-      hasNativePro: true,
-      userId: 'user-cancel',
-      sessionsLoaded: true,
-      mainSessionCount: 1,
-      subSessionCount: 0,
-      proUnlocked: false,
-      proVerified: true,
-      hasBlockingUi: false,
-      locale: 'en',
-      onOpenTrialGuide,
+  it('aborts pending getProStatus when proEntitlementChanged unlocked:true arrives or user logs out, and opens once per verified non-Pro user', async () => {
+    let resolvePendingStatus: ((v: { unlocked: boolean; verified: boolean }) => void) | null = null;
+    const getProStatus = vi.fn(() => new Promise<{ unlocked: boolean; verified: boolean }>((resolve) => {
+      resolvePendingStatus = resolve;
+    }));
+    const openTrialGuide = vi.fn(async () => ({ unlocked: false, dismissed: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { getProStatus, openTrialGuide } },
     });
-    await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS / 2);
-    cancelOnLogout();
-    await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS * 2);
-    expect(onOpenTrialGuide).not.toHaveBeenCalled();
-    expect(hasSeenNativeProTrialGuide('user-cancel')).toBe(false);
 
-    // Defer cleanly while DOM overlay (e.g. VoiceOverlay) is temporarily open, then trigger once closed
-    let domBlocked = true;
-    scheduleNativeProTrialOnboarding({
-      hasNativePro: true,
-      userId: 'user-defer',
-      sessionsLoaded: true,
-      mainSessionCount: 1,
-      subSessionCount: 0,
-      proUnlocked: false,
-      proVerified: true,
-      hasBlockingUi: false,
-      locale: 'ja',
-      isDomBlocked: () => domBlocked,
-      onOpenTrialGuide,
+    let latestUnlocked = false;
+    const view = render(
+      h(HookHarness, {
+        userId: 'user-race-unlock',
+        sessionsLoaded: true,
+        mainSessionCount: 1,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'zh-CN',
+        onState: (u) => { latestUnlocked = u; },
+      }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
     });
-    await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
-    expect(onOpenTrialGuide).not.toHaveBeenCalled();
-    expect(hasSeenNativeProTrialGuide('user-defer')).toBe(false);
+    expect(getProStatus).toHaveBeenCalledTimes(1);
+    expect(resolvePendingStatus).toBeTruthy();
 
-    domBlocked = false;
-    await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
-    expect(onOpenTrialGuide).toHaveBeenCalledTimes(1);
-    expect(onOpenTrialGuide).toHaveBeenCalledWith('ja');
+    // Unlock event arrives WHILE getProStatus() is still in flight
+    act(() => {
+      window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: true } }));
+    });
+    expect(latestUnlocked).toBe(true);
 
-    // markNativeProTrialGuideSeen ignores empty/null userIds
+    // Late non-Pro resolution must NOT overwrite unlocked:true or open trial guide
+    resolvePendingStatus!({ unlocked: false, verified: true });
+    await flushMicrotasks();
+    expect(latestUnlocked).toBe(true);
+    expect(openTrialGuide).not.toHaveBeenCalled();
+
+    // Pending status + logout race
+    resolvePendingStatus = null;
+    view.rerender(
+      h(HookHarness, {
+        userId: 'user-race-logout',
+        sessionsLoaded: true,
+        mainSessionCount: 1,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'zh-CN',
+        onState: (u) => { latestUnlocked = u; },
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
+    });
+    expect(getProStatus).toHaveBeenCalledTimes(2);
+    view.rerender(
+      h(HookHarness, {
+        userId: null,
+        sessionsLoaded: false,
+        mainSessionCount: 0,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'zh-CN',
+        onState: (u) => { latestUnlocked = u; },
+      }),
+    );
+    resolvePendingStatus!({ unlocked: false, verified: true });
+    await flushMicrotasks();
+    expect(openTrialGuide).not.toHaveBeenCalled();
+    expect(hasSeenNativeProTrialGuide('user-race-logout')).toBe(false);
+
+    // Clean verified non-Pro flow triggers openTrialGuide(locale) once and scopes storage per userId
+    getProStatus.mockResolvedValue({ unlocked: false, verified: true });
+    view.rerender(
+      h(HookHarness, {
+        userId: 'user-abc',
+        sessionsLoaded: true,
+        mainSessionCount: 1,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'zh-CN',
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
+    });
+    await flushMicrotasks();
+    expect(openTrialGuide).toHaveBeenCalledTimes(1);
+    expect(openTrialGuide).toHaveBeenCalledWith({ locale: 'zh-CN' });
+    expect(localStorage.getItem(getProTrialGuideStorageKey('user-abc'))).toBe('1');
+
+    // Second user triggers independently
+    view.rerender(
+      h(HookHarness, {
+        userId: 'user-xyz',
+        sessionsLoaded: true,
+        mainSessionCount: 0,
+        subSessionCount: 1,
+        hasBlockingUi: false,
+        locale: 'ja',
+      }),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
+    });
+    await flushMicrotasks();
+    expect(openTrialGuide).toHaveBeenCalledTimes(2);
+    expect(openTrialGuide).toHaveBeenLastCalledWith({ locale: 'ja' });
+  });
+
+  it('defers while real SubSessionRenameDialog aria-modal DOM is open and opens only after the dialog closes', async () => {
+    const getProStatus = vi.fn(async () => ({ unlocked: false, verified: true, isTrialEligible: true }));
+    const openTrialGuide = vi.fn(async () => ({ unlocked: false, dismissed: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { getProStatus, openTrialGuide } },
+    });
+
+    // Mount a realistic child-component SubSessionRenameDialog in document.body (outside App state)
+    const renameDialog = document.createElement('div');
+    renameDialog.setAttribute('role', 'dialog');
+    renameDialog.setAttribute('aria-modal', 'true');
+    renameDialog.className = 'subsession-rename-overlay';
+    document.body.appendChild(renameDialog);
+
+    render(
+      h(HookHarness, {
+        userId: 'user-rename-dom',
+        sessionsLoaded: true,
+        mainSessionCount: 1,
+        subSessionCount: 0,
+        hasBlockingUi: false,
+        locale: 'en',
+      }),
+    );
+
+    // Past initial 6s settle delay -> blocked by real aria-modal rename dialog in DOM
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS * 2);
+    });
+    await flushMicrotasks();
+    expect(openTrialGuide).not.toHaveBeenCalled();
+    expect(hasSeenNativeProTrialGuide('user-rename-dom')).toBe(false);
+
+    // Close the rename dialog -> next settle interval completes and opens trial guide
+    renameDialog.remove();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PRO_TRIAL_ONBOARDING_DELAY_MS);
+    });
+    await flushMicrotasks();
+    expect(openTrialGuide).toHaveBeenCalledTimes(1);
+    expect(openTrialGuide).toHaveBeenCalledWith({ locale: 'en' });
+
+    // Empty/null userId guard check
     markNativeProTrialGuideSeen(null);
     markNativeProTrialGuideSeen('  ');
     expect(hasSeenNativeProTrialGuide(null)).toBe(false);
+
+    // Direct scheduler abort check
+    const abortCancel = scheduleNativeProTrialOnboarding({
+      hasNativePro: false,
+      userId: 'u',
+      sessionsLoaded: true,
+      mainSessionCount: 1,
+      subSessionCount: 0,
+      proUnlocked: false,
+      hasBlockingUi: false,
+      fetchProStatus: getProStatus,
+      onOpenTrialGuide: openTrialGuide,
+    });
+    expect(() => abortCancel()).not.toThrow();
   });
 });
