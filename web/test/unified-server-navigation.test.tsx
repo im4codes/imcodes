@@ -663,8 +663,8 @@ describe('Chromium responsive layout and interaction verification', () => {
             };
             const activeStyle = await selected.evaluate(getHighlight);
             expect(activeStyle.backgroundImage).toContain('linear-gradient');
-            expect(activeStyle.boxShadow).toContain('rgb(56, 189, 248) 0px 0px 0px 2px inset');
-            expect(activeStyle.color).toBe('rgb(240, 249, 255)');
+            expect(activeStyle.boxShadow).toContain('rgba(255, 255, 255, 0.45) 0px 0px 0px 1.5px inset');
+            expect(activeStyle.color).toBe('rgb(255, 255, 255)');
 
             const pinned = buttons.filter({ hasText: similarNames[3]! });
             const pinnedIdleStyle = await pinned.evaluate(getHighlight);
@@ -678,7 +678,7 @@ describe('Chromium responsive layout and interaction verification', () => {
             expect(pinnedActiveStyle.backgroundImage).toBe(activeStyle.backgroundImage);
             expect(pinnedActiveStyle.backgroundImage).not.toBe(pinnedIdleStyle.backgroundImage);
             expect(pinnedActiveStyle.color).toBe(activeStyle.color);
-            expect(pinnedActiveStyle.boxShadow).toContain('rgb(56, 189, 248) 0px 0px 0px 2px inset');
+            expect(pinnedActiveStyle.boxShadow).toContain('rgba(255, 255, 255, 0.45) 0px 0px 0px 1.5px inset');
             expect(pinnedActiveStyle.boxShadow).toContain('rgb(74, 222, 128) 2px 0px 0px 0px inset');
             expect(await pinnedSelected.evaluate((button) => {
               const bounds = button.getBoundingClientRect();

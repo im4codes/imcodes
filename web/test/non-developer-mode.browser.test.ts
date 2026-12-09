@@ -933,6 +933,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               return {
                 idx,
                 isOpen: card.classList.contains('open'),
+                isFocused: card.classList.contains('focused'),
                 isIncognito: card.classList.contains('incognito'),
                 outlineStyle: cs.outlineStyle,
                 boxShadow: cs.boxShadow,
@@ -1048,7 +1049,18 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           <style>${css}</style>
         </head>
         <body style="margin:0;background:#080b10;color:#f1f4f7;">
-          <div class="layout"${nonDevMode ? ' data-non-developer-mode="true"' : ''} style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
+          <div class="layout"${nonDevMode ? ' data-non-developer-mode="true"' : ''} style="width:100vw;height:100vh;display:flex;overflow:hidden;">
+            <div class="server-icon-bar"><button type="button" class="server-icon server-icon-active">S</button></div>
+            <div class="sidebar-panel" style="width:220px;"><div class="sidebar-panel-header">Servers</div><div class="sidebar-content"><div class="sidebar-header">Sessions</div><button type="button" class="server-item active">main</button><button type="button" class="session-tree-node session-tree-node--active">cd</button></div><div class="sidebar-pinned-panel"><div class="sidebar-pinned-header"><span class="sidebar-pinned-title">Pinned</span></div></div></div>
+            <div class="subsession-vertical-rail-host subsession-vertical-rail-host-left">
+              <div class="subsession-vertical-rail">
+                <div class="subsession-vertical-rail-header"><span class="subsession-vertical-rail-title">Subs</span></div>
+                <div class="subsession-vertical-rail-scroll">
+                  <button type="button" class="subsession-card subsession-card-rail" data-testid="rail-closed" style="--subsession-accent-color:#f59e0b"><span class="subsession-card-label">closed</span></button>
+                  <button type="button" class="subsession-card subsession-card-rail open" data-testid="rail-open" style="--subsession-accent-color:#f59e0b"><span class="subsession-card-label">open</span></button>
+                </div>
+              </div>
+            </div>
             <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;">
               <div class="tab-bar" role="tablist">
                 <div class="tab-wrap"><button class="tab brain active" role="tab">cd</button></div>
@@ -1057,9 +1069,15 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               <div class="chat-view" style="flex:1;min-height:0;overflow:auto;">
                 <div class="chat-msg">
                   <div class="chat-bubble">Hello world</div>
+                  <div class="chat-assistant">Assistant slate</div>
+                  <div class="chat-user chat-user-origin-user">User message</div>
+                  <div class="chat-user chat-user-origin-agent">Agent delivery</div>
                   <div class="chat-tool-card">Tool output</div>
                 </div>
               </div>
+              <div class="subcard" style="--subsession-accent-color:#34d399;height:90px;"><div class="subcard-header">card</div></div>
+              <div class="subsession-window subsession-window-active" style="--subsession-accent-color:#f59e0b;min-height:40px;"><div class="subsession-header">win</div></div>
+              <div class="task-pair-status-panel is-collapsed"></div>
               <div class="session-usage-footer">
                 <div class="session-usage-stats">
                   <span data-testid="dev-ctx-cost">ctx 18% · $0.12</span>
@@ -1083,11 +1101,16 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               <div class="subcard-bar">
                 <div class="subcard-toolbar"><button type="button" class="subcard-add">+ New</button></div>
                 <div class="subsession-bar">
-                  <button type="button" class="subsession-card open"><span class="subsession-card-icon">cc</span><span class="subsession-card-label">Ag3</span><span class="subsession-card-model">opus</span></button>
+                  <button type="button" class="subsession-card" data-testid="dev-sub-closed" style="--subsession-accent-color:#f59e0b"><span class="subsession-card-icon">cc</span><span class="subsession-card-label">Ag2</span></button>
+                  <button type="button" class="subsession-card open" data-testid="dev-sub-open" style="--subsession-accent-color:#f59e0b"><span class="subsession-card-icon">cc</span><span class="subsession-card-label">Ag3</span><span class="subsession-card-model">opus</span></button>
                 </div>
               </div>
             </main>
+            <aside class="supervision-task-console is-desktop" style="width:200px;"><div class="supervision-task-console-header"><h2>Tasks</h2></div></aside>
           </div>
+          <div class="menu-dropdown" style="position:fixed;top:0;left:0;">Menu</div>
+          <div class="ask-dialog" style="position:fixed;top:0;left:0;">Ask</div>
+          <div class="subsession-context-menu" style="position:fixed;top:0;left:0;">Ctx</div>
           <script>
             const edge = document.querySelector('.controls-composer-resize-edge');
             const input = document.querySelector('.controls-input');
@@ -1150,6 +1173,20 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             subToolbarVisible: getComputedStyle(subToolbar).display !== 'none',
             statsVisible: getComputedStyle(stats).display !== 'none',
             chatBubbleBg: getComputedStyle(chatBubble).backgroundColor,
+            chatViewBg: getComputedStyle(document.querySelector('.chat-view') as HTMLElement).backgroundColor,
+            chatAssistantBg: getComputedStyle(document.querySelector('.chat-assistant') as HTMLElement).backgroundColor,
+            chatOriginAgentBg: getComputedStyle(document.querySelector('.chat-user-origin-agent') as HTMLElement).backgroundColor,
+            serverBarBgImg: getComputedStyle(document.querySelector('.server-icon-bar') as HTMLElement).backgroundImage,
+            sidebarPanelBgImg: getComputedStyle(document.querySelector('.sidebar-panel') as HTMLElement).backgroundImage,
+            railHeaderBgImg: getComputedStyle(document.querySelector('.subsession-vertical-rail-header') as HTMLElement).backgroundImage,
+            supConsoleBgImg: getComputedStyle(document.querySelector('.supervision-task-console') as HTMLElement).backgroundImage,
+            askDialogBgImg: getComputedStyle(document.querySelector('.ask-dialog') as HTMLElement).backgroundImage,
+            menuDropdownBgImg: getComputedStyle(document.querySelector('.menu-dropdown') as HTMLElement).backgroundImage,
+            subClosedShadow: getComputedStyle(document.querySelector('[data-testid="dev-sub-closed"]') as HTMLElement).boxShadow,
+            subOpenShadow: getComputedStyle(document.querySelector('[data-testid="dev-sub-open"]') as HTMLElement).boxShadow,
+            railClosedTop: getComputedStyle(document.querySelector('[data-testid="rail-closed"]') as HTMLElement).borderTopColor,
+            railOpenTop: getComputedStyle(document.querySelector('[data-testid="rail-open"]') as HTMLElement).borderTopColor,
+            subWinBorderColor: getComputedStyle(document.querySelector('.subsession-window') as HTMLElement).borderTopColor,
             nonDevOffStyle: (() => {
               const btn = document.querySelector('[data-testid="nondev-mode-toggle"]') as HTMLElement;
               const cs = getComputedStyle(btn);
@@ -1185,6 +1222,21 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
         });
 
         expect(initial.mainBg).toBe('rgb(8, 11, 16)');
+        expect(initial.chatViewBg).toBe('rgb(17, 21, 29)');
+        expect(initial.chatAssistantBg).toBe('rgb(29, 34, 43)');
+        expect(initial.chatOriginAgentBg).toBe('rgb(29, 34, 43)');
+        expect(initial.serverBarBgImg).not.toContain('repeating-linear-gradient');
+        expect(initial.sidebarPanelBgImg).not.toContain('repeating-linear-gradient');
+        expect(initial.railHeaderBgImg).not.toContain('34, 211, 238');
+        expect(initial.supConsoleBgImg).not.toContain('34, 211, 238');
+        expect(initial.askDialogBgImg).toContain('linear-gradient');
+        expect(initial.menuDropdownBgImg).toContain('linear-gradient');
+        expect(initial.subClosedShadow).toContain('rgba(255, 255, 255, 0.08)');
+        expect(initial.subOpenShadow).not.toBe(initial.subClosedShadow);
+        expect(initial.subOpenShadow).not.toContain('rgba(255, 255, 255, 0.08)');
+        expect(initial.railClosedTop).toBe('rgba(255, 255, 255, 0.1)');
+        expect(initial.railOpenTop).not.toBe('rgba(255, 255, 255, 0.1)');
+        expect(initial.subWinBorderColor).toBe('rgb(245, 158, 11)');
         expect(initial.tabBarRadius).toBe('14px');
         expect(initial.subBarRadius).toBe('14px');
         expect(initial.controlsRadius).toBe('22px');

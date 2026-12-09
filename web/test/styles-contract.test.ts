@@ -2168,11 +2168,11 @@ describe('styles.css regression contracts', () => {
     expect(originUserRule).toMatch(/max-width:\s*95%/);
     expect(originUserRule).not.toMatch(/max-width:\s*88%/);
     expect(originUserRule).toMatch(/margin-left:\s*auto/);
-    expect(originUserRule).toMatch(/rgba\(46,\s*108,\s*172,\s*0\.94\)/);
-    expect(originUserRule).toMatch(/rgba\(34,\s*86,\s*142,\s*0\.96\)/);
-    expect(originUserRule).toMatch(/border:\s*1px solid rgba\(125,\s*211,\s*252,\s*0\.45\)/);
-    expect(originUserRule).toMatch(/border-right:\s*2px solid rgba\(125,\s*211,\s*252,\s*0\.85\)/);
-    expect(originUserRule).toMatch(/color:\s*#f0f9ff/);
+    expect(originUserRule).toMatch(/rgba\(64,\s*73,\s*88,\s*0\.94\)/);
+    expect(originUserRule).toMatch(/rgba\(48,\s*56,\s*69,\s*0\.96\)/);
+    expect(originUserRule).toMatch(/border:\s*1px solid rgba\(255,\s*255,\s*255,\s*0\.22\)/);
+    expect(originUserRule).toMatch(/border-right:\s*2px solid rgba\(255,\s*255,\s*255,\s*0\.46\)/);
+    expect(originUserRule).toMatch(/color:\s*#f8fafc/);
     expect(originUserRule).not.toMatch(/16,\s*35,\s*62|#1e3a5f|#145338|22,\s*92,\s*60/);
 
     const mobile640 = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
@@ -2186,7 +2186,7 @@ describe('styles.css regression contracts', () => {
     expect(originSystemWidthRule).toMatch(/max-width:\s*100%/);
 
     const originAgentRule = extractDirectStyleRule(topLevelCss, /\.chat-user\.chat-user-origin-agent,\s*\.chat-user\.chat-user-origin-system\s*/) ?? '';
-    expect(originAgentRule).toMatch(/background:\s*#161b22/);
+    expect(originAgentRule).toMatch(/background:\s*#1d222b/);
 
     const failedUserRule = extractDirectStyleRule(topLevelCss, /\.chat-user\.chat-user-origin-user\.chat-failed\s*/) ?? '';
     expect(failedUserRule).toMatch(/background:\s*#3a1a1a/);
@@ -2195,12 +2195,12 @@ describe('styles.css regression contracts', () => {
     expect(pendingOriginUserRule).toMatch(/rgba\(40,\s*96,\s*154,\s*0\.56\)/);
 
     const originUserFoldRule = extractDirectStyleRule(topLevelCss, /\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold\.is-folded::after\s*/) ?? '';
-    expect(originUserFoldRule).toMatch(/rgba\(42,\s*102,\s*164,\s*0\.96\)/);
+    expect(originUserFoldRule).toMatch(/rgba\(56,\s*65,\s*80,\s*0\.96\)/);
     expect(originUserFoldRule).not.toMatch(/15,\s*41,\s*70|#1e3a5f|19,\s*80,\s*52|#145338/);
 
     const originUserToggleRule = extractDirectStyleRule(topLevelCss, /\.chat-user\.chat-user-origin-user\s+\.chat-user-message-fold-toggle\s*/) ?? '';
-    expect(originUserToggleRule).toMatch(/border-color:\s*rgba\(186,\s*230,\s*253,\s*0\.42\)/);
-    expect(originUserToggleRule).toMatch(/color:\s*#e0f2fe/);
+    expect(originUserToggleRule).toMatch(/border-color:\s*rgba\(255,\s*255,\s*255,\s*0\.26\)/);
+    expect(originUserToggleRule).toMatch(/color:\s*#f1f5f9/);
 
     const originUserPreviewRule = extractDirectStyleRule(topLevelCss, /\.chat-user\.chat-user-origin-user\s+\.chat-local-image-preview\s*/) ?? '';
     expect(originUserPreviewRule).toMatch(/border:\s*1px solid rgba\(186,\s*230,\s*253,\s*0\.36\)/);
@@ -2477,11 +2477,11 @@ describe('styles.css regression contracts', () => {
   it('uses structured 2-col/1-col grid cards for Quick Input custom phrases/commands with opaque blurred backdrop pseudo-element and compact built-in micro-chips', () => {
     const qpRule = cssWithoutComments.match(/\.qp\s*\{[^}]*\}/)?.[0] ?? '';
     expect(qpRule).not.toMatch(/backdrop-filter|transform|filter|contain:/);
-    expect(qpRule).toMatch(/border:\s*1px solid rgba\(56,\s*189,\s*248,\s*0\.24\)/);
+    expect(qpRule).toMatch(/border:\s*1px solid rgba\(255,\s*255,\s*255,\s*0\.18\)/);
 
     const qpBeforeRule = cssWithoutComments.match(/\.qp::before\s*\{[^}]*\}/)?.[0] ?? '';
     expect(qpBeforeRule).toMatch(/backdrop-filter:\s*blur\(12px\)/);
-    expect(qpBeforeRule).toMatch(/rgba\(8,\s*13,\s*22,\s*0\.97\)/);
+    expect(qpBeforeRule).toMatch(/rgba\(12,\s*15,\s*20,\s*0\.98\)/);
 
     const gridRule = cssWithoutComments.match(/\.qp-custom-grid\s*\{[^}]*\}/)?.[0] ?? '';
     expect(gridRule).toMatch(/display:\s*grid/);
@@ -2864,6 +2864,21 @@ describe('styles.css regression contracts', () => {
     expect(glassCss).toContain('.layout .controls-composer-voice-ready');
     expect(glassCss).toContain('.layout .subsession-bar');
     expect(glassCss).toContain('.layout .subsession-card');
+    expect(glassCss).toContain('.layout .server-icon-bar');
+    expect(glassCss).toContain('.layout .sidebar');
+    expect(glassCss).toContain('.layout .sidebar-header');
+    expect(glassCss).toContain('.layout .session-tree-node');
+    expect(glassCss).toContain('.layout .sidebar-pinned-panel');
+    expect(glassCss).toContain('.layout .subsession-vertical-rail-header');
+    expect(glassCss).toContain('.layout .subsession-card.subsession-card-rail');
+    expect(glassCss).toContain('.layout .subcard');
+    expect(glassCss).toContain('.layout .subsession-window');
+    expect(glassCss).toContain('.layout .desktop-fb-float');
+    expect(glassCss).toContain('.layout .supervision-task-console');
+    expect(glassCss).toContain('.layout .task-pair-status-panel');
+    expect(glassCss).toMatch(/\.layout\s+\.subsession-card:not\(\.subsession-card-rail\)\.open[\s\S]*--subsession-accent-color/);
+    expect(cssWithoutComments).toMatch(/--chrome-bg:\s*#080b10/);
+    expect(cssWithoutComments).toMatch(/--chrome-panel:\s*#12161c/);
 
     // Desktop composer hides vertical scrollbar while preserving vertical overflow scrolling and desktop wrap
     expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)[\s\S]*?\.controls-input\s*\{[\s\S]*?overflow-y:\s*auto[\s\S]*?scrollbar-width:\s*none/);
