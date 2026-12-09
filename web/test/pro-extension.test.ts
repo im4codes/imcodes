@@ -4,26 +4,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildLiveActivityProjection } from '../../shared/live-activity.js';
 import {
+  buildLiveOverviewFingerprint,
   buildNativeProActiveItems,
   checkCanAddCustomServer,
   getCachedNativeProTaskSummary,
   getNativeProLiveActivityPreferences,
   getNativeProLiveActivityPushTokens,
+  getNativeProStatus,
   hasNativeProPlugin,
   isNativeProTaskSummarySupported,
   MAX_NATIVE_PRO_ACTIVE_ITEMS,
   noteNativeProLiveActivityPreferenceConfirmed,
   openNativeProPaywall,
   openNativeProSettings,
+  openNativeProTrialGuide,
   polishTranscriptViaNativePro,
   readSyncedCustomServersFromNativePro,
   resetNativeProLiveActivitySyncForTesting,
   resetNativeProTaskSummaryCacheForTesting,
   resolveAppPreferredLiveActivityLocale,
   resolveProSessionLabelTarget,
+  resolveProUnlockedFromPayload,
   setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
   subscribeNativeProLiveActivityToken,
+  summarizeLiveOverviewViaNativePro,
   summarizeTaskSummaryViaNativePro,
   syncNativeProPreferredLocale,
   syncCustomServersToNativePro,
@@ -48,6 +53,12 @@ describe('pro-extension thin Capacitor bridge', () => {
     expect(hasNativeProPlugin()).toBe(false);
     expect(await checkCanAddCustomServer(5)).toEqual({ allowed: true });
     expect(await openNativeProPaywall('server_limit')).toEqual({});
+    expect(await openNativeProTrialGuide('en')).toEqual({});
+    expect(await getNativeProStatus()).toEqual({ unlocked: false, isTrialEligible: false, verified: false });
+    expect(await summarizeLiveOverviewViaNativePro([{ label: 'Main', state: 'running' }], 'en')).toEqual({
+      summary: '',
+      summarized: false,
+    });
     expect(await openNativeProSettings()).toBe(false);
     expect(await readSyncedCustomServersFromNativePro()).toEqual([]);
     expect(await polishTranscriptViaNativePro('raw voice input')).toBe('raw voice input');
@@ -94,7 +105,9 @@ describe('pro-extension thin Capacitor bridge', () => {
     const removeSpy = vi.fn(async () => undefined);
     const mockPlugin: Required<NativeProPluginContract> = {
       canAddCustomServer: vi.fn(async ({ count }) => ({ allowed: count < 1, reason: count >= 1 ? 'server_limit' : undefined })),
+      getProStatus: vi.fn(async () => ({ unlocked: false, isTrialEligible: true, trialPeriodLabel: '14 days', verified: true })),
       openPaywall: vi.fn(async () => ({ unlocked: true })),
+      openTrialGuide: vi.fn(async () => ({ unlocked: false, dismissed: true })),
       openSettings: vi.fn(async () => ({ opened: true })),
       syncCustomServers: vi.fn(async () => undefined),
       getSyncedCustomServers: vi.fn(async () => ({
@@ -108,6 +121,7 @@ describe('pro-extension thin Capacitor bridge', () => {
       })),
       polishTranscript: vi.fn(async ({ text }) => ({ text: `${text} (polished)`, polished: true })),
       summarizeTaskSummary: vi.fn(async ({ rawText }) => ({ summary: `AI: ${rawText}`, summarized: true })),
+      summarizeLiveOverview: vi.fn(async ({ items }) => ({ summary: `Overview (${items.length})`, summarized: true })),
       updateLiveActivity: vi.fn(async () => undefined),
       getLiveActivityPreferences: vi.fn(async () => ({ mainSessionsOnly: false })),
       setLiveActivityPreferences: vi.fn(async () => undefined),
@@ -2457,5 +2471,101 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     const pAfterSettle = await summarizeTaskSummaryViaNativePro(hungArgs);
     expect(pAfterSettle).toEqual({ summary: 'AI:tsk_single_hung', summarized: true });
     expect(summarizeTaskSummary).toHaveBeenCalledTimes(3);
+  });
+
+  it('supports getNativeProStatus, openNativeProTrialGuide, summarizeLiveOverviewViaNativePro, and unlocked/active entitlement payloads', async () => {
+    expect(resolveProUnlockedFromPayload({ unlocked: true })).toBe(true);
+    expect(resolveProUnlockedFromPayload({ active: true })).toBe(true);
+    expect(resolveProUnlockedFromPayload({ unlocked: false, active: true })).toBe(false);
+    expect(resolveProUnlockedFromPayload(null)).toBe(false);
+
+    // 1. Legacy plugin missing getProStatus fails closed (verified: false) and falls back from openTrialGuide -> openPaywall
+    const legacyPaywall = vi.fn(async () => ({ unlocked: false }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          openPaywall: legacyPaywall,
+        },
+      },
+    });
+    expect(await getNativeProStatus()).toEqual({ unlocked: false, isTrialEligible: false, verified: false });
+    expect(await openNativeProTrialGuide('zh-CN')).toEqual({ unlocked: false });
+    expect(legacyPaywall).toHaveBeenCalledWith({ reason: 'trial_onboarding' });
+    expect(await summarizeLiveOverviewViaNativePro([{ label: 'Worker', state: 'running' }], 'zh-CN')).toEqual({
+      summary: '',
+      summarized: false,
+    });
+
+    // 2. Plugin returning verified=false keeps verified=false even if unlocked field exists
+    const getProStatus = vi.fn(async () => ({ unlocked: false, verified: false, isTrialEligible: true }));
+    const openTrialGuide = vi.fn(async () => ({ unlocked: false, dismissed: true }));
+    const summarizeLiveOverview = vi.fn(async ({ items, locale }: { items: unknown[]; locale?: string }) => ({
+      summary: `${locale ?? 'en'}: ${items.length} active`,
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus,
+          openTrialGuide,
+          summarizeLiveOverview,
+        },
+      },
+    });
+    resetNativeProTaskSummaryCacheForTesting();
+
+    expect(await getNativeProStatus()).toEqual({
+      unlocked: false,
+      isTrialEligible: true,
+      verified: false,
+    });
+
+    getProStatus.mockResolvedValueOnce({
+      unlocked: false,
+      isTrialEligible: true,
+      trialPeriodLabel: '14-day trial',
+      verified: true,
+    });
+    expect(await getNativeProStatus()).toEqual({
+      unlocked: false,
+      isTrialEligible: true,
+      trialPeriodLabel: '14-day trial',
+      verified: true,
+    });
+
+    getProStatus.mockRejectedValueOnce(new Error('storekit unavailable'));
+    expect(await getNativeProStatus()).toEqual({ unlocked: false, isTrialEligible: false, verified: false });
+
+    expect(await openNativeProTrialGuide('ja')).toEqual({ unlocked: false, dismissed: true });
+    expect(openTrialGuide).toHaveBeenCalledWith({ locale: 'ja' });
+
+    // 3. summarizeLiveOverviewViaNativePro caches by content+locale and fails open on error
+    const overviewItems = [{ taskId: 't1', sessionName: 'deck_m1', label: 'Main', state: 'running' }];
+    expect(buildLiveOverviewFingerprint(overviewItems, 'en')).not.toBe(
+      buildLiveOverviewFingerprint(overviewItems, 'zh-CN'),
+    );
+    expect(await summarizeLiveOverviewViaNativePro(overviewItems, 'en')).toEqual({
+      summary: 'en: 1 active',
+      summarized: true,
+    });
+    expect(await summarizeLiveOverviewViaNativePro(overviewItems, 'en')).toEqual({
+      summary: 'en: 1 active',
+      summarized: true,
+    });
+    expect(summarizeLiveOverview).toHaveBeenCalledTimes(1);
+
+    summarizeLiveOverview.mockRejectedValueOnce(new Error('ai busy'));
+    expect(
+      await summarizeLiveOverviewViaNativePro([{ label: 'Worker 2', state: 'waiting' }], 'fr'),
+    ).toEqual({ summary: '', summarized: false });
+
+    // Timeout fallback for summarizeLiveOverviewViaNativePro
+    vi.useFakeTimers();
+    summarizeLiveOverview.mockImplementationOnce(() => new Promise(() => {}));
+    const timedOut = summarizeLiveOverviewViaNativePro([{ label: 'Hung', state: 'running' }], 'de');
+    await vi.advanceTimersByTimeAsync(8000);
+    await expect(timedOut).resolves.toEqual({ summary: '', summarized: false });
   });
 });

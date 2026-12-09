@@ -214,8 +214,10 @@ import { UiScaleOnboardingCard } from './components/UiScaleOnboardingCard.js';
 import { applyGlobalFontDelta, useGlobalFontDelta } from './global-font.js';
 import {
   UI_SCALE_EVENT,
+  UI_SCALE_PROMPT_EVENT,
   applyUiScale,
   getActiveCssZoom,
+  shouldShowUiScaleOnboardingPrompt,
   useUiScale,
 } from './ui-scale.js';
 import { QUICK_DATA_UPDATED_MSG } from '@shared/quick-data.js';
@@ -586,17 +588,27 @@ import {
   type LiveActivitySwitchTrackerSnapshot,
 } from '@shared/live-activity.js';
 import {
+  PRO_ENTITLEMENT_CHANGED_EVENT,
+  PRO_UI_OPENED_EVENT,
   getNativeProLiveActivityPreferences,
+  getNativeProStatus,
   hasNativeProPlugin,
   noteNativeProLiveActivityPreferenceConfirmed,
   openNativeProSettings,
+  openNativeProTrialGuide,
   resolveAppPreferredLiveActivityLocale,
   resolveProSessionLabelTarget,
+  resolveProUnlockedFromPayload,
   setNativeProLiveActivityPreferences,
   shouldSkipNativeProLiveActivityUpdate,
   subscribeNativeProEvents,
   updateNativeProLiveActivity,
+  type NativeProStatus,
 } from './pro-extension.js';
+import {
+  markNativeProTrialGuideSeen,
+  scheduleNativeProTrialOnboarding,
+} from './pro-trial-onboarding.js';
 import { ShareTargetModal } from './components/ShareTargetModal.js';
 import { isIdleSessionStateTimelineEvent, noteLiveIdleSignal, isRunningTimelineEvent } from './timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
@@ -2801,7 +2813,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         return;
       }
       if (event.event === 'proEntitlementChanged') {
-        window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: event.payload ?? {} }));
+        const unlocked = resolveProUnlockedFromPayload(event.payload);
+        window.dispatchEvent(
+          new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+            detail: { ...(event.payload ?? {}), unlocked, active: unlocked },
+          }),
+        );
         return;
       }
       if (event.event === 'liveActivityPreferencesChanged' && typeof event.payload?.mainSessionsOnly === 'boolean') {
@@ -14215,6 +14232,91 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || renameRequest !== null
     || (remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
     || (remoteDesktopWallOpen && !remoteDesktopWallMinimized);
+
+  const [nativeProStatus, setNativeProStatus] = useState<NativeProStatus>(() => ({
+    unlocked: false,
+    isTrialEligible: false,
+    verified: false,
+  }));
+  const nativeProUnlocked = nativeProStatus.unlocked;
+  const [uiScalePromptPending, setUiScalePromptPending] = useState<boolean>(() => shouldShowUiScaleOnboardingPrompt());
+
+  useEffect(() => {
+    const syncUiScalePrompt = () => setUiScalePromptPending(shouldShowUiScaleOnboardingPrompt());
+    window.addEventListener(UI_SCALE_PROMPT_EVENT, syncUiScalePrompt);
+    return () => window.removeEventListener(UI_SCALE_PROMPT_EVENT, syncUiScalePrompt);
+  }, []);
+
+  useEffect(() => {
+    const userId = auth?.userId ?? null;
+    if (!hasNativeProPlugin() || !userId) {
+      setNativeProStatus({ unlocked: false, isTrialEligible: false, verified: false });
+      return;
+    }
+    let cancelled = false;
+    const refreshStatus = () => {
+      void getNativeProStatus().then((status) => {
+        if (!cancelled) setNativeProStatus(status);
+      }).catch(() => {});
+    };
+    refreshStatus();
+
+    const onEntitlementChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ unlocked?: boolean; active?: boolean; trialEligible?: boolean }>).detail;
+      const unlocked = resolveProUnlockedFromPayload(detail);
+      setNativeProStatus((prev) => ({
+        ...prev,
+        unlocked,
+        ...(typeof detail?.trialEligible === 'boolean' ? { isTrialEligible: detail.trialEligible } : {}),
+        verified: true,
+      }));
+    };
+    const onProUiOpened = () => {
+      markNativeProTrialGuideSeen(userId);
+      setNativeProStatus((prev) => ({ ...prev }));
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshStatus();
+    };
+    window.addEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
+    window.addEventListener(PRO_UI_OPENED_EVENT, onProUiOpened);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      cancelled = true;
+      window.removeEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
+      window.removeEventListener(PRO_UI_OPENED_EVENT, onProUiOpened);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [auth?.userId]);
+
+  useEffect(() => {
+    return scheduleNativeProTrialOnboarding({
+      hasNativePro: hasNativeProPlugin(),
+      userId: auth?.userId ?? null,
+      sessionsLoaded,
+      mainSessionCount: sessions.length,
+      subSessionCount: subSessions.length,
+      proUnlocked: nativeProUnlocked,
+      proVerified: nativeProStatus.verified,
+      hasBlockingUi: hasBlockingNavigationOverlay || hasBlockingComposerOverlay || uiScalePromptPending,
+      locale: i18n.language,
+      onOpenTrialGuide: openNativeProTrialGuide,
+      onUnlockedChange: (unlocked) => {
+        setNativeProStatus((prev) => ({ ...prev, unlocked, verified: true }));
+      },
+    });
+  }, [
+    auth?.userId,
+    hasBlockingComposerOverlay,
+    hasBlockingNavigationOverlay,
+    i18n.language,
+    nativeProStatus.verified,
+    nativeProUnlocked,
+    sessions.length,
+    sessionsLoaded,
+    subSessions.length,
+    uiScalePromptPending,
+  ]);
 
   const pinnedSidebarVisible = Boolean(selectedServerId) && (isMobile ? mobileSidebarOpen : !sidebarCollapsed);
   const visiblePinnedSubSessions = pinnedSidebarVisible

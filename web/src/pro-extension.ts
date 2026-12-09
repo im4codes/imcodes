@@ -68,7 +68,7 @@ export type NativeProEventName =
   | 'liveActivityPreferencesChanged';
 
 export type NativeProEventPayload =
-  | { event: 'proEntitlementChanged'; payload?: { active?: boolean } }
+  | { event: 'proEntitlementChanged'; payload?: { unlocked?: boolean; active?: boolean; trialEligible?: boolean } }
   | { event: 'proOpenVoice'; payload?: { serverId?: string; sessionName?: string } }
   | { event: 'proOpenSession'; payload?: { serverId?: string; sessionName?: string; label?: string } }
   | { event: 'proOpenTask'; payload?: { taskId?: string; serverId?: string; sessionName?: string } }
@@ -97,9 +97,45 @@ export interface NativeProPolishContext {
   hotwords?: string[];
 }
 
+export interface NativeProLiveOverviewItemInput {
+  taskId?: string;
+  sessionName?: string;
+  label: string;
+  state: string;
+  stage?: string;
+  rawText?: string;
+}
+
+export interface NativeProStatus {
+  unlocked: boolean;
+  isTrialEligible: boolean;
+  trialPeriodLabel?: string;
+  verified: boolean;
+}
+
+export const PRO_UI_OPENED_EVENT = 'imcodes:pro-ui-opened';
+export const PRO_ENTITLEMENT_CHANGED_EVENT = 'imcodes:pro-entitlement-changed';
+
+export function resolveProUnlockedFromPayload(
+  payload?: { unlocked?: boolean; active?: boolean } | null,
+): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  if (typeof payload.unlocked === 'boolean') return payload.unlocked;
+  if (typeof payload.active === 'boolean') return payload.active;
+  return false;
+}
+
 export interface NativeProPluginContract {
   canAddCustomServer?: (args: { count: number }) => Promise<{ allowed?: boolean; reason?: string }>;
+  getProStatus?: () => Promise<{
+    unlocked?: boolean;
+    active?: boolean;
+    isTrialEligible?: boolean;
+    trialPeriodLabel?: string;
+    verified?: boolean;
+  }>;
   openPaywall?: (args: { reason?: string }) => Promise<{ unlocked?: boolean }>;
+  openTrialGuide?: (args?: { locale?: string }) => Promise<{ unlocked?: boolean; dismissed?: boolean }>;
   openSettings?: () => Promise<{ opened?: boolean }>;
   syncCustomServers?: (args: { urls: string[] }) => Promise<void>;
   getSyncedCustomServers?: () => Promise<{ urls?: unknown[] }>;
@@ -115,6 +151,10 @@ export interface NativeProPluginContract {
     rawText: string;
     status?: string;
     round?: number;
+    locale?: string;
+  }) => Promise<{ summary?: string; summarized?: boolean }>;
+  summarizeLiveOverview?: (args: {
+    items: Array<NativeProLiveActivityItem | NativeProLiveOverviewItemInput>;
     locale?: string;
   }) => Promise<{ summary?: string; summarized?: boolean }>;
   updateLiveActivity?: (args: NativeProLiveActivitySnapshot) => Promise<void>;
@@ -167,20 +207,98 @@ export async function checkCanAddCustomServer(
   }
 }
 
+function emitWindowCustomEvent(eventName: string, detail?: unknown): void {
+  try {
+    if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(eventName, detail !== undefined ? { detail } : undefined));
+    }
+  } catch {
+    // Ignore non-browser environments.
+  }
+}
+
+export async function getNativeProStatus(): Promise<NativeProStatus> {
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.getProStatus !== 'function') {
+    return { unlocked: false, isTrialEligible: false, verified: false };
+  }
+  try {
+    const res = await plugin.getProStatus();
+    if (!res || typeof res !== 'object') {
+      return { unlocked: false, isTrialEligible: false, verified: false };
+    }
+    const unlocked = resolveProUnlockedFromPayload(res);
+    const verified = typeof res.verified === 'boolean'
+      ? res.verified
+      : (typeof res.unlocked === 'boolean' || typeof res.active === 'boolean');
+    const isTrialEligible = res.isTrialEligible === true;
+    const trialPeriodLabel = typeof res.trialPeriodLabel === 'string' && res.trialPeriodLabel.trim()
+      ? res.trialPeriodLabel.trim()
+      : undefined;
+    return {
+      unlocked,
+      isTrialEligible,
+      ...(trialPeriodLabel ? { trialPeriodLabel } : {}),
+      verified,
+    };
+  } catch {
+    return { unlocked: false, isTrialEligible: false, verified: false };
+  }
+}
+
 export async function openNativeProPaywall(reason: string): Promise<{ unlocked?: boolean }> {
+  emitWindowCustomEvent(PRO_UI_OPENED_EVENT, { kind: 'paywall', reason });
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.openPaywall !== 'function') {
     return {};
   }
   try {
     const res = await plugin.openPaywall({ reason });
-    return typeof res?.unlocked === 'boolean' ? { unlocked: res.unlocked } : {};
+    if (typeof res?.unlocked === 'boolean') {
+      emitWindowCustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { unlocked: res.unlocked, active: res.unlocked });
+      return { unlocked: res.unlocked };
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+export async function openNativeProTrialGuide(
+  locale?: string,
+): Promise<{ unlocked?: boolean; dismissed?: boolean }> {
+  emitWindowCustomEvent(PRO_UI_OPENED_EVENT, { kind: 'trial_guide' });
+  const plugin = getNativeProPlugin();
+  if (!plugin) return {};
+  const cleanLocale = normalizeOptionalLocale(locale) ?? resolveAppPreferredLiveActivityLocale();
+  try {
+    if (typeof plugin.openTrialGuide === 'function') {
+      const res = await plugin.openTrialGuide(cleanLocale ? { locale: cleanLocale } : {});
+      const out: { unlocked?: boolean; dismissed?: boolean } = {};
+      if (typeof res?.unlocked === 'boolean') {
+        out.unlocked = res.unlocked;
+        emitWindowCustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { unlocked: res.unlocked, active: res.unlocked });
+      }
+      if (typeof res?.dismissed === 'boolean') {
+        out.dismissed = res.dismissed;
+      }
+      return out;
+    }
+    if (typeof plugin.openPaywall === 'function') {
+      const res = await plugin.openPaywall({ reason: 'trial_onboarding' });
+      if (typeof res?.unlocked === 'boolean') {
+        emitWindowCustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { unlocked: res.unlocked, active: res.unlocked });
+        return { unlocked: res.unlocked };
+      }
+    }
+    return {};
   } catch {
     return {};
   }
 }
 
 export async function openNativeProSettings(): Promise<boolean> {
+  emitWindowCustomEvent(PRO_UI_OPENED_EVENT, { kind: 'settings' });
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.openSettings !== 'function') {
     return false;
@@ -432,23 +550,12 @@ export function getCachedNativeProTaskSummary(args: NativeProTaskSummaryArgs): s
   return hit;
 }
 
-/**
- * Summarize a Task Mode card snippet through the optional native Pro on-device
- * AI bridge with content-addressed LRU caching, single-flight deduplication,
- * bounded concurrency and wait queue, and fail-open fallback to the cleaned text.
- */
-export async function summarizeTaskSummaryViaNativePro(
-  args: NativeProTaskSummaryArgs,
+async function runCachedNativeProSummary(
+  scope: TaskSummaryScope,
+  key: string,
+  fallbackText: string,
+  invokeNative: () => Promise<{ summary?: string; summarized?: boolean } | null | undefined>,
 ): Promise<NativeProTaskSummaryResult> {
-  const cleanedFallback = cleanGlobalTaskCardSummary(args.rawText);
-  if (!cleanedFallback) return { summary: '', summarized: false };
-  const plugin = getNativeProPlugin();
-  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') {
-    return { summary: cleanedFallback, summarized: false };
-  }
-  const scope = ensureTaskSummaryPluginScope(plugin);
-  const key = buildTaskSummaryFingerprint(args);
-
   const cached = scope.cache.get(key);
   if (cached !== undefined) {
     setBoundedMapEntry(scope.cache, key, cached, TASK_SUMMARY_CACHE_MAX);
@@ -462,19 +569,18 @@ export async function summarizeTaskSummaryViaNativePro(
 
   // Keep same-fingerprint single-flight aligned with real native execution lifetime, even after JS timeout/cooldown.
   if (scope.nativeInFlight.has(key)) {
-    return { summary: cleanedFallback, summarized: false };
+    return { summary: fallbackText, summarized: false };
   }
 
   const cooldownUntil = scope.cooldown.get(key);
   if (cooldownUntil !== undefined) {
     if (Date.now() < cooldownUntil) {
-      return { summary: cleanedFallback, summarized: false };
+      return { summary: fallbackText, summarized: false };
     }
     scope.cooldown.delete(key);
   }
 
   const deadline = Date.now() + TASK_SUMMARY_TIMEOUT_MS;
-  const summarizeFn = plugin.summarizeTaskSummary.bind(plugin);
   const promise = (async (): Promise<NativeProTaskSummaryResult> => {
     const acquired = !scope.disposed && scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT
       ? ((scope.activeCount += 1), true)
@@ -484,22 +590,13 @@ export async function summarizeTaskSummaryViaNativePro(
       if (!scope.disposed) {
         setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
-      return { summary: cleanedFallback, summarized: false };
+      return { summary: fallbackText, summarized: false };
     }
 
     scope.nativeInFlight.add(key);
     let rawCallPromise: Promise<{ summary?: string; summarized?: boolean } | null | undefined>;
     try {
-      rawCallPromise = Promise.resolve(
-        summarizeFn({
-          taskId: args.taskId,
-          title: args.title,
-          rawText: args.rawText,
-          ...(args.status ? { status: args.status } : {}),
-          ...(typeof args.round === 'number' ? { round: args.round } : {}),
-          ...(args.locale ? { locale: args.locale } : {}),
-        }),
-      );
+      rawCallPromise = Promise.resolve(invokeNative());
     } catch (err) {
       rawCallPromise = Promise.reject(err);
     }
@@ -536,7 +633,7 @@ export async function summarizeTaskSummaryViaNativePro(
       if (!scope.disposed) {
         setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
-      return { summary: cleanedFallback, summarized: false };
+      return { summary: fallbackText, summarized: false };
     } finally {
       if (uiTimer !== null) clearTimeout(uiTimer);
     }
@@ -550,6 +647,78 @@ export async function summarizeTaskSummaryViaNativePro(
       scope.inFlight.delete(key);
     }
   }
+}
+
+/**
+ * Summarize a Task Mode card snippet through the optional native Pro on-device
+ * AI bridge with content-addressed LRU caching, single-flight deduplication,
+ * bounded concurrency and wait queue, and fail-open fallback to the cleaned text.
+ */
+export async function summarizeTaskSummaryViaNativePro(
+  args: NativeProTaskSummaryArgs,
+): Promise<NativeProTaskSummaryResult> {
+  const cleanedFallback = cleanGlobalTaskCardSummary(args.rawText);
+  if (!cleanedFallback) return { summary: '', summarized: false };
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') {
+    return { summary: cleanedFallback, summarized: false };
+  }
+  const scope = ensureTaskSummaryPluginScope(plugin);
+  const key = buildTaskSummaryFingerprint(args);
+  const summarizeFn = plugin.summarizeTaskSummary.bind(plugin);
+  return runCachedNativeProSummary(scope, key, cleanedFallback, () => summarizeFn({
+    taskId: args.taskId,
+    title: args.title,
+    rawText: args.rawText,
+    ...(args.status ? { status: args.status } : {}),
+    ...(typeof args.round === 'number' ? { round: args.round } : {}),
+    ...(args.locale ? { locale: args.locale } : {}),
+  }));
+}
+
+export function buildLiveOverviewFingerprint(
+  items: ReadonlyArray<NativeProLiveActivityItem | NativeProLiveOverviewItemInput>,
+  locale?: string,
+): string {
+  const cleanLocale = typeof locale === 'string' ? locale.trim() : '';
+  const serialized = JSON.stringify(
+    items.map((item) => ({
+      taskId: 'taskId' in item && typeof item.taskId === 'string' ? item.taskId.trim() : '',
+      sessionName: 'sessionName' in item && typeof item.sessionName === 'string' ? item.sessionName.trim() : '',
+      label: typeof item.label === 'string' ? item.label.trim() : '',
+      state: typeof item.state === 'string' ? item.state.trim() : '',
+      stage: 'stage' in item && typeof item.stage === 'string' ? item.stage.trim() : '',
+      detail: 'detail' in item && typeof item.detail === 'string' ? item.detail.trim() : '',
+      rawText: 'rawText' in item && typeof item.rawText === 'string' ? item.rawText.trim() : '',
+    })),
+  );
+  return `live-overview\u001f${cleanLocale}\u001f${fnv1aHex(serialized)}`;
+}
+
+/**
+ * Summarize live active session/task overview items via the optional native Pro
+ * on-device AI bridge, sharing bounded caching/concurrency/timeout protections
+ * and failing open to `{ summary: '', summarized: false }`.
+ */
+export async function summarizeLiveOverviewViaNativePro(
+  items: ReadonlyArray<NativeProLiveActivityItem | NativeProLiveOverviewItemInput>,
+  locale?: string,
+): Promise<NativeProTaskSummaryResult> {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { summary: '', summarized: false };
+  }
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.summarizeLiveOverview !== 'function') {
+    return { summary: '', summarized: false };
+  }
+  const scope = ensureTaskSummaryPluginScope(plugin);
+  const cleanLocale = normalizeOptionalLocale(locale);
+  const key = buildLiveOverviewFingerprint(items, cleanLocale);
+  const overviewFn = plugin.summarizeLiveOverview.bind(plugin);
+  return runCachedNativeProSummary(scope, key, '', () => overviewFn({
+    items: [...items],
+    ...(cleanLocale ? { locale: cleanLocale } : {}),
+  }));
 }
 
 export async function updateNativeProLiveActivity(
