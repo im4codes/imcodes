@@ -78,8 +78,19 @@ describe('app update detection', () => {
       check: vi.fn(async () => unavailableStatus),
     };
     const fallbackRes = await resolvePcAppWebBundleUpdateCheck(devBridge, unavailableStatus);
-    expect(devBridge.check).not.toHaveBeenCalled();
+    expect(devBridge.check).toHaveBeenCalledTimes(1);
     expect(fallbackRes).toEqual({ kind: 'fallback', status: unavailableStatus });
+
+    // Long-lived session recovery: after prior up_to_date or unavailable, subsequent checks re-query webBundle.check()
+    // and surface 'ready' once a new version finishes downloading.
+    const upToDateStatus = { ...downloadedStatus, state: 'up_to_date' as const, pendingVersion: null };
+    const laterBridge = {
+      getStatus: vi.fn(async () => upToDateStatus),
+      check: vi.fn(async () => downloadedStatus),
+    };
+    const laterRes = await resolvePcAppWebBundleUpdateCheck(laterBridge, upToDateStatus);
+    expect(laterBridge.check).toHaveBeenCalledTimes(1);
+    expect(laterRes).toEqual({ kind: 'ready', status: downloadedStatus });
 
     const stillDownloading = { ...downloadedStatus, state: 'downloading' as const, pendingVersion: null };
     const pendingRes = await resolvePcAppWebBundleUpdateCheck(

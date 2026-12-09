@@ -28,6 +28,13 @@ const MANIFEST_FETCH_TIMEOUT_MS = 10_000;
 const BUNDLE_FETCH_TIMEOUT_MS = 60_000;
 const CSP_HEAD_TIMEOUT_MS = 5_000;
 
+/**
+ * Fallback CSP when HEAD / fails or omits Content-Security-Policy.
+ * Matches shared/app-content-security-policy.ts APP_CSP_DIRECTIVES without breaking pc-app's rootDir.
+ */
+export const DEFAULT_PC_APP_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss: ws: https://api.github.com blob:; worker-src 'self' blob:; img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self'; frame-ancestors 'none'";
+
 export type PcAppWebBundleState =
   | 'idle'
   | 'checking'
@@ -122,6 +129,31 @@ const MIME_BY_EXT: Record<string, string> = {
   '.ogg': 'audio/ogg',
 };
 
+const WINDOWS_RESERVED_BASENAMES = new Set([
+  'con',
+  'prn',
+  'aux',
+  'nul',
+  'com1',
+  'com2',
+  'com3',
+  'com4',
+  'com5',
+  'com6',
+  'com7',
+  'com8',
+  'com9',
+  'lpt1',
+  'lpt2',
+  'lpt3',
+  'lpt4',
+  'lpt5',
+  'lpt6',
+  'lpt7',
+  'lpt8',
+  'lpt9',
+]);
+
 function getMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();
   return MIME_BY_EXT[ext] ?? 'application/octet-stream';
@@ -175,8 +207,8 @@ function isValidStagedBundle(raw: unknown, originDir: string): raw is StagedWebB
 
   const indexPath = path.join(originDir, candidate.dirName, 'index.html');
   try {
-    const s = statSync(indexPath);
-    return s.isFile() && s.size > 0;
+    const ls = lstatSync(indexPath);
+    return !ls.isSymbolicLink() && ls.isFile() && ls.size > 0;
   } catch {
     return false;
   }
@@ -185,8 +217,13 @@ function isValidStagedBundle(raw: unknown, originDir: string): raw is StagedWebB
 function writeJsonAtomic(filePath: string, data: unknown): void {
   mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-  writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
-  renameSync(tmpPath, filePath);
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    removeDirQuietly(tmpPath);
+    throw err;
+  }
 }
 
 function removeDirQuietly(dirPath: string): void {
@@ -197,9 +234,18 @@ function removeDirQuietly(dirPath: string): void {
   }
 }
 
-function normalizeZipEntryPath(rawName: string): { isDir: boolean; segments: string[]; normalized: string } {
+function canonicalCollisionKey(segments: string[]): string {
+  return segments
+    .map((seg) => seg.normalize('NFKC').replace(/[. ]+$/, '').toLowerCase())
+    .join('/');
+}
+
+function normalizeZipEntryPath(rawName: string): { isDir: boolean; segments: string[]; collisionKey: string } {
   if (!rawName || rawName.includes('\0') || rawName.includes('\\')) {
     throw new Error(`Unsafe zip entry path: ${rawName}`);
+  }
+  if (/[\u0000-\u001f\u007f]/.test(rawName)) {
+    throw new Error(`Control character rejected in zip entry path: ${rawName}`);
   }
   if (/^[a-zA-Z]:/.test(rawName) || rawName.startsWith('/')) {
     throw new Error(`Absolute zip entry path rejected: ${rawName}`);
@@ -209,25 +255,36 @@ function normalizeZipEntryPath(rawName: string): { isDir: boolean; segments: str
     clean = clean.slice(2);
   }
   if (clean === '' || clean === '.') {
-    return { isDir: true, segments: [], normalized: '' };
+    return { isDir: true, segments: [], collisionKey: '' };
   }
   const isDir = clean.endsWith('/');
   const trimmed = isDir ? clean.slice(0, -1) : clean;
   if (!trimmed) {
-    return { isDir: true, segments: [], normalized: '' };
+    return { isDir: true, segments: [], collisionKey: '' };
   }
-  const segments = trimmed.split('/');
-  for (const seg of segments) {
+  const rawSegments = trimmed.split('/');
+  const segments: string[] = [];
+  for (const rawSeg of rawSegments) {
+    const seg = rawSeg.normalize('NFC');
     if (!seg || seg === '.' || seg === '..') {
       throw new Error(`Unsafe zip path segment in entry: ${rawName}`);
     }
+    // Reject cross-platform illegal NTFS characters, trailing dots/spaces, and Windows reserved device names
+    if (/[:*?"<>|]/.test(seg) || seg.endsWith('.') || seg.endsWith(' ')) {
+      throw new Error(`Cross-platform unsafe zip path segment rejected: ${rawName}`);
+    }
+    const baseName = seg.split('.')[0]?.toLowerCase() ?? '';
+    if (WINDOWS_RESERVED_BASENAMES.has(baseName)) {
+      throw new Error(`Reserved platform filename rejected in zip entry: ${rawName}`);
+    }
+    segments.push(seg);
   }
-  return { isDir, segments, normalized: segments.join('/') };
+  return { isDir, segments, collisionKey: canonicalCollisionKey(segments) };
 }
 
 /**
  * Pure-Node ZIP archive extractor with strict security limits against Zip-Slip,
- * symlinks, special device nodes, path collisions, entry count floods, and zip bombs.
+ * symlinks, special device nodes, cross-platform path collisions, entry count floods, and zip bombs.
  */
 export function extractZipSafely(zipBuffer: Buffer, targetDir: string): void {
   if (zipBuffer.length < 22) {
@@ -275,8 +332,8 @@ export function extractZipSafely(zipBuffer: Buffer, targetDir: string): void {
   const resolvedTargetDir = path.resolve(targetDir);
   mkdirSync(resolvedTargetDir, { recursive: true });
 
-  const seenFilesLower = new Set<string>();
-  const seenDirsLower = new Set<string>();
+  const seenFilesKey = new Set<string>();
+  const seenDirsKey = new Set<string>();
   let totalDeclaredUncompressed = 0;
   let totalActualUncompressed = 0;
   let cursor = cdOffset;
@@ -323,27 +380,25 @@ export function extractZipSafely(zipBuffer: Buffer, targetDir: string): void {
       if (uncompressedSize !== 0) {
         throw new Error(`Directory zip entry has non-zero size: ${rawName}`);
       }
-      const lower = parsedPath.normalized.toLowerCase();
-      if (seenFilesLower.has(lower)) {
+      if (seenFilesKey.has(parsedPath.collisionKey)) {
         throw new Error(`Zip entry path collision between file and directory: ${rawName}`);
       }
-      seenDirsLower.add(lower);
+      seenDirsKey.add(parsedPath.collisionKey);
       continue;
     }
 
-    const lowerPath = parsedPath.normalized.toLowerCase();
-    if (seenFilesLower.has(lowerPath) || seenDirsLower.has(lowerPath)) {
+    if (seenFilesKey.has(parsedPath.collisionKey) || seenDirsKey.has(parsedPath.collisionKey)) {
       throw new Error(`Duplicate or colliding zip entry rejected: ${rawName}`);
     }
     // Check parent segments cannot collide with previously written files
     for (let s = 1; s < parsedPath.segments.length; s += 1) {
-      const prefix = parsedPath.segments.slice(0, s).join('/').toLowerCase();
-      if (seenFilesLower.has(prefix)) {
+      const prefixKey = canonicalCollisionKey(parsedPath.segments.slice(0, s));
+      if (seenFilesKey.has(prefixKey)) {
         throw new Error(`Zip entry parent collides with file: ${rawName}`);
       }
-      seenDirsLower.add(prefix);
+      seenDirsKey.add(prefixKey);
     }
-    seenFilesLower.add(lowerPath);
+    seenFilesKey.add(parsedPath.collisionKey);
 
     if (method !== 0 && method !== 8) {
       throw new Error(`Unsupported zip compression method ${method} for ${rawName}`);
@@ -390,7 +445,8 @@ export function extractZipSafely(zipBuffer: Buffer, targetDir: string): void {
       throw new Error(`Resolved zip destination escaped target directory: ${rawName}`);
     }
     mkdirSync(path.dirname(destPath), { recursive: true });
-    writeFileSync(destPath, fileBytes);
+    // Enforce exclusive file creation so filesystem-level canonicalization collisions fail extraction.
+    writeFileSync(destPath, fileBytes, { flag: 'wx' });
   }
 
   const indexPath = path.join(resolvedTargetDir, 'index.html');
@@ -460,7 +516,6 @@ function isSameOrSupersededActive(active: StagedWebBundle, remote: ParsedManifes
     return false;
   }
   if (active.version > remote.version) {
-    // Only consider active newer if remote buildTime is not strictly newer
     if (!remote.buildTime || !active.buildTime) return true;
     const activeMs = Date.parse(active.buildTime);
     const remoteMs = Date.parse(remote.buildTime);
@@ -473,6 +528,33 @@ function isSameOrSupersededActive(active: StagedWebBundle, remote: ParsedManifes
     return true;
   }
   return false;
+}
+
+async function fetchSameOriginOnly(
+  fetchFn: typeof fetch,
+  url: string,
+  expectedOrigin: string,
+  init: RequestInit,
+): Promise<Response> {
+  const res = await fetchFn(url, {
+    ...init,
+    redirect: 'manual',
+  });
+  if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
+    throw new Error(`Unexpected redirect response from ${url}`);
+  }
+  if (res.url) {
+    let actualOrigin: string;
+    try {
+      actualOrigin = new URL(res.url).origin;
+    } catch {
+      throw new Error(`Invalid response URL from ${url}`);
+    }
+    if (actualOrigin !== expectedOrigin) {
+      throw new Error(`Cross-origin response rejected: ${actualOrigin} !== ${expectedOrigin}`);
+    }
+  }
+  return res;
 }
 
 async function readResponseWithSizeCap(res: Response, maxBytes: number): Promise<Buffer> {
@@ -642,7 +724,7 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
 
       let rawManifest: unknown;
       try {
-        const res = await fetchFn(`${origin}/api/updates/manifest.json`, {
+        const res = await fetchSameOriginOnly(fetchFn, `${origin}/api/updates/manifest.json`, origin, {
           cache: 'no-cache',
           headers: { Accept: 'application/json' },
           signal: AbortSignal.timeout(MANIFEST_FETCH_TIMEOUT_MS),
@@ -660,34 +742,33 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
         return emitStatus(buildStatusFromDisk(origin, 'unavailable'));
       }
 
-      const disk = loadState(origin);
       const originDir = originDirPath(origin);
-
-      if (disk.active && isSameOrSupersededActive(disk.active, remote)) {
-        if (disk.pending && disk.pending.sha256 === disk.active.sha256) {
-          const oldPendingDir = disk.pending.dirName;
-          saveState(origin, { origin, active: disk.active, pending: null });
-          if (oldPendingDir !== disk.active.dirName) {
-            removeDirQuietly(path.join(originDir, oldPendingDir));
-          }
-        }
-        return emitStatus(buildStatusFromDisk(origin, 'up_to_date'));
-      }
-
-      if (disk.pending && disk.pending.sha256 === remote.sha256) {
-        return emitStatus(buildStatusFromDisk(origin, 'downloaded'));
-      }
-
-      emitStatus(buildStatusFromDisk(origin, 'downloading'));
-
-      mkdirSync(originDir, { recursive: true });
       const ts = `${nowFn()}-${Math.random().toString(16).slice(2, 8)}`;
       const tempZipPath = path.join(originDir, `tmp-${remote.version}-${ts}.zip`);
       const stagingDirName = `staging-${remote.version}-${ts}`;
       const stagingDirPath = path.join(originDir, stagingDirName);
 
       try {
-        const bundleRes = await fetchFn(remote.bundleUrl, {
+        const disk = loadState(origin);
+        if (disk.active && isSameOrSupersededActive(disk.active, remote)) {
+          if (disk.pending && disk.pending.sha256 === disk.active.sha256) {
+            const oldPendingDir = disk.pending.dirName;
+            saveState(origin, { origin, active: disk.active, pending: null });
+            if (oldPendingDir !== disk.active.dirName) {
+              removeDirQuietly(path.join(originDir, oldPendingDir));
+            }
+          }
+          return emitStatus(buildStatusFromDisk(origin, 'up_to_date'));
+        }
+
+        if (disk.pending && disk.pending.sha256 === remote.sha256) {
+          return emitStatus(buildStatusFromDisk(origin, 'downloaded'));
+        }
+
+        emitStatus(buildStatusFromDisk(origin, 'downloading'));
+
+        mkdirSync(originDir, { recursive: true });
+        const bundleRes = await fetchSameOriginOnly(fetchFn, remote.bundleUrl, origin, {
           cache: 'no-cache',
           signal: AbortSignal.timeout(BUNDLE_FETCH_TIMEOUT_MS),
         });
@@ -705,17 +786,17 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
         extractZipSafely(zipBuf, stagingDirPath);
         removeDirQuietly(tempZipPath);
 
-        let cspHeader: string | undefined;
+        let cspHeader = DEFAULT_PC_APP_CSP;
         try {
-          const headRes = await fetchFn(`${origin}/`, {
+          const headRes = await fetchSameOriginOnly(fetchFn, `${origin}/`, origin, {
             method: 'HEAD',
             cache: 'no-cache',
             signal: AbortSignal.timeout(CSP_HEAD_TIMEOUT_MS),
           });
-          const rawCsp = headRes.headers.get('content-security-policy')?.trim();
+          const rawCsp = headRes.ok ? headRes.headers.get('content-security-policy')?.trim() : '';
           if (rawCsp) cspHeader = rawCsp;
         } catch {
-          // Best-effort CSP capture; falls back to existing headers/default policy when absent.
+          // Keep authoritative shared default CSP fallback when HEAD / is unavailable.
         }
 
         const latestDisk = loadState(origin);
@@ -727,7 +808,7 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
           sha256: remote.sha256,
           ...(remote.buildTime ? { buildTime: remote.buildTime } : {}),
           dirName: stagingDirName,
-          ...(cspHeader ? { cspHeader } : {}),
+          cspHeader,
         };
         saveState(origin, {
           origin,
@@ -770,11 +851,17 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
 
     const prevActiveDirName = disk.active?.dirName;
     const nextActive = disk.pending;
-    saveState(origin, {
-      origin,
-      active: nextActive,
-      pending: null,
-    });
+    try {
+      saveState(origin, {
+        origin,
+        active: nextActive,
+        pending: null,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      emitStatus(buildStatusFromDisk(origin, 'error', message));
+      return false;
+    }
 
     if (prevActiveDirName && prevActiveDirName !== nextActive.dirName) {
       removeDirQuietly(path.join(originDirPath(origin), prevActiveDirName));
@@ -791,11 +878,15 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
     const prevActiveDirName = disk.active?.dirName;
     if (!prevActiveDirName) return;
 
-    saveState(origin, {
-      origin,
-      active: null,
-      pending: disk.pending,
-    });
+    try {
+      saveState(origin, {
+        origin,
+        active: null,
+        pending: disk.pending,
+      });
+    } catch {
+      return;
+    }
     if (prevActiveDirName !== disk.pending?.dirName) {
       removeDirQuietly(path.join(originDirPath(origin), prevActiveDirName));
     }
@@ -847,7 +938,7 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
       contentType: getMimeType(resolved),
       isHtml,
       isImmutable,
-      ...(isHtml && disk.active.cspHeader ? { cspHeader: disk.active.cspHeader } : {}),
+      ...(isHtml ? { cspHeader: disk.active.cspHeader || DEFAULT_PC_APP_CSP } : {}),
     };
   };
 
@@ -862,7 +953,7 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
       return getStatus(deps.getCurrentOrigin?.() ?? null);
     });
 
-    ipcMain.handle(PC_APP_WEB_BUNDLE_CHANNELS.check, async (event) => {
+    ipcMain.handle(PC_APP_WEB_BUNDLE_CHANNELS.check, async (event, rawOptions) => {
       if (!isTrustedSender(event)) {
         return getStatus(null);
       }
@@ -870,7 +961,10 @@ export function createPcAppWebBundleController(deps: PcAppWebBundleControllerDep
       if (!origin) {
         return getStatus(null);
       }
-      return checkAndStageOrigin(origin, { force: true });
+      const force = Boolean(
+        rawOptions && typeof rawOptions === 'object' && (rawOptions as { force?: unknown }).force === true,
+      );
+      return checkAndStageOrigin(origin, { force });
     });
 
     ipcMain.handle(PC_APP_WEB_BUNDLE_CHANNELS.applyAndReload, async (event, rawOptions) => {

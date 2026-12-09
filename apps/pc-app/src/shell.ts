@@ -76,6 +76,7 @@ import {
   type PcAppVoiceControllerDeps,
 } from './voice-ipc.js';
 import {
+  DEFAULT_PC_APP_CSP,
   createPcAppWebBundleController,
   type PcAppWebBundleController,
   type PcAppWebBundleControllerDeps,
@@ -316,7 +317,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
 
   const selectTrustedServer = async (origin: string): Promise<string> => {
     bypassLocalBundleOnce = false;
-    webBundle.promotePendingForOrigin(origin);
+    try {
+      webBundle.promotePendingForOrigin(origin);
+    } catch {
+      // Never block server startup/selection on local bundle cache promotion errors.
+    }
     localNodeControllerRef?.invalidateOriginContext();
     try {
       return await controller.selectServer(origin);
@@ -329,6 +334,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     win: ShellWindowLike,
     extra?: Pick<WelcomeDataUrlOptions, 'initialUrl' | 'initialLabel' | 'errorMessage'>,
   ) => {
+    bypassLocalBundleOnce = false;
     localNodeControllerRef?.invalidateOriginContext();
     controller.clearActiveOrigin();
     await win.loadURL(
@@ -561,9 +567,14 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onRemoveServer: (origin) => void handleRemoveServer(origin),
       onReload: () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
+          bypassLocalBundleOnce = false;
           const origin = controller.currentTrustedOrigin();
           if (origin) {
-            webBundle.promotePendingForOrigin(origin);
+            try {
+              webBundle.promotePendingForOrigin(origin);
+            } catch {
+              // Never block explicit reload on bundle cache errors.
+            }
           }
           mainWindow.webContents.reload();
         }
@@ -776,10 +787,23 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     },
     onApplyAndReload: (origin, options) => {
       if (!mainWindow || mainWindow.isDestroyed()) return false;
-      const promoted = webBundle.promotePendingForOrigin(origin);
-      if (!promoted && options?.bypassActiveIfNoPending) {
-        bypassLocalBundleOnce = true;
+      let promoted = false;
+      try {
+        promoted = webBundle.promotePendingForOrigin(origin);
+      } catch {
+        promoted = false;
       }
+      if (!promoted && options?.bypassActiveIfNoPending) {
+        try {
+          webBundle.invalidateActiveForOrigin(origin);
+        } catch {
+          // Ignore cache invalidation write failures; still bypass to live network.
+        }
+        bypassLocalBundleOnce = true;
+        mainWindow.webContents.reloadIgnoringCache();
+        return true;
+      }
+      bypassLocalBundleOnce = false;
       mainWindow.webContents.reload();
       return true;
     },
@@ -891,9 +915,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
             headers['X-Content-Type-Options'] = 'nosniff';
             headers['Referrer-Policy'] = 'no-referrer';
             headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=()';
-            if (asset.cspHeader) {
-              headers['Content-Security-Policy'] = appendLoopbackFrameSrcToCsp(asset.cspHeader);
-            }
+            headers['Content-Security-Policy'] = appendLoopbackFrameSrcToCsp(
+              asset.cspHeader ?? DEFAULT_PC_APP_CSP,
+            );
           } else if (asset.isImmutable) {
             headers['Cache-Control'] = 'public, max-age=31536000, immutable';
           } else {
@@ -1039,11 +1063,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     win.webContents.on('did-finish-load', () => {
-      bypassLocalBundleOnce = false;
       const origin = controller.currentTrustedOrigin();
       if (origin) {
+        bypassLocalBundleOnce = false;
         void syncLocaleFromOriginCookies(origin);
-        void webBundle.checkAndStageOrigin(origin);
+        void webBundle.checkAndStageOrigin(origin).catch(() => {});
       }
       deepLinkController.onDidFinishLoad(origin);
       localNodeController.notifyChanged();
@@ -1052,10 +1076,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     (win.webContents as { on?: (event: string, listener: (...args: unknown[]) => void) => unknown }).on?.(
       'did-fail-load',
       (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
-        bypassLocalBundleOnce = false;
         if (isMainFrame === false || errorCode === -3) return;
         const activeOrigin = controller.getActiveOrigin();
-        if (!activeOrigin || !webBundle.hasActiveBundle(activeOrigin)) return;
+        if (!activeOrigin) return;
         if (typeof validatedURL === 'string' && validatedURL) {
           try {
             if (new URL(validatedURL).origin !== activeOrigin) return;
@@ -1063,7 +1086,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
             return;
           }
         }
-        webBundle.invalidateActiveForOrigin(activeOrigin);
+        bypassLocalBundleOnce = false;
+        if (webBundle.hasActiveBundle(activeOrigin)) {
+          webBundle.invalidateActiveForOrigin(activeOrigin);
+        }
       },
     );
 

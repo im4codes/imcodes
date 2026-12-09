@@ -8,7 +8,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
 import { createPcAppShell, type ShellWindowLike } from '../src/shell.js';
 import type { PcAppIpcMainLike } from '../src/voice-ipc.js';
+import { APP_CSP_DIRECTIVES, buildAppContentSecurityPolicy } from '../../../shared/app-content-security-policy.js';
 import {
+  DEFAULT_PC_APP_CSP,
   PC_APP_WEB_BUNDLE_CHANNELS,
   createPcAppWebBundleController,
   extractZipSafely,
@@ -214,6 +216,32 @@ describe('PC App pre-downloaded web bundle manager & protocol serving', () => {
         path.join(tempDir, 'mismatch-len'),
       ),
     ).toThrow(/size mismatch/i);
+
+    // Rejects cross-platform NTFS/macOS unsafe paths: trailing dot/space, illegal chars, reserved names, Unicode NFKC collision
+    for (const badName of ['index.html.', 'index.html ', 'assets/a:b.js', 'assets/a*b.js', 'CON.txt', 'assets/nul.js']) {
+      expect(() =>
+        extractZipSafely(
+          buildZipBuffer([
+            { name: 'index.html', data: '<html>ok</html>' },
+            { name: badName, data: 'bad' },
+          ]),
+          path.join(tempDir, `bad-${createHash('sha256').update(badName).digest('hex').slice(0, 8)}`),
+        ),
+      ).toThrow(/unsafe|reserved/i);
+    }
+    expect(() =>
+      extractZipSafely(
+        buildZipBuffer([
+          { name: 'index.html', data: '<html>ok</html>' },
+          { name: 'assets/caf\u00e9.txt', data: '1' },
+          { name: 'assets/cafe\u0301.txt', data: '2' },
+        ]),
+        path.join(tempDir, 'unicode-dup'),
+      ),
+    ).toThrow(/Duplicate or colliding/);
+
+    // Keeps shared CSP fallback parity with shared/app-content-security-policy.ts
+    expect(DEFAULT_PC_APP_CSP).toBe(buildAppContentSecurityPolicy(APP_CSP_DIRECTIVES));
   });
 
   it('downloads pending bundle in background without mutating active, rejects bad sha256/cross-origin url, and isolates per origin', async () => {
@@ -541,6 +569,178 @@ describe('PC App pre-downloaded web bundle manager & protocol serving', () => {
     // Main-frame load failure invalidates broken active bundle cleanly
     webContentsEmitter.emit('did-fail-load', {}, -2, 'ERR_FAILED', `${origin}/`, true);
     expect(shell.webBundle.hasActiveBundle(origin)).toBe(false);
+
+    // P0 #4 counterexample: during Force Reload, ignored subframe/aborted/other-origin did-fail-load must NOT clear bypass!
+    await shell.webBundle.checkAndStageOrigin(origin, { force: true });
+    reloadItem?.click?.();
+    expect(await (await httpsHandler(new Request(`${origin}/`))).text()).toContain('bundle-v2');
+    forceReloadItem?.click?.();
+    webContentsEmitter.emit('did-fail-load', {}, -2, 'ERR_FAILED', `${origin}/subframe`, false);
+    webContentsEmitter.emit('did-fail-load', {}, -3, 'ERR_ABORTED', `${origin}/`, true);
+    webContentsEmitter.emit('did-fail-load', {}, -2, 'ERR_FAILED', 'https://other.im.codes/', true);
+    expect(await (await httpsHandler(new Request(`${origin}/`))).text()).toBe('live-network');
+    expect(await (await httpsHandler(new Request(`${origin}/assets/main.js`))).text()).toBe('live-network');
+    webContentsEmitter.emit('did-finish-load');
+    expect(await (await httpsHandler(new Request(`${origin}/`))).text()).toContain('bundle-v2');
+
+    // P0 #1 counterexample: fallback refresh when no pending bundle is staged bypasses & invalidates stale active bundle
+    const fallbackApply = await ipcHandlers.get(PC_APP_WEB_BUNDLE_CHANNELS.applyAndReload)?.({
+      sender: win.webContents,
+      senderFrame: mainFrame,
+    }, { bypassActiveIfNoPending: true });
+    expect(fallbackApply).toEqual({ ok: true });
+    expect(reloadIgnoringCacheSpy).toHaveBeenCalledTimes(3);
+    expect(shell.webBundle.hasActiveBundle(origin)).toBe(false);
+    expect(await (await httpsHandler(new Request(`${origin}/`))).text()).toBe('live-network');
+
+    await shell.dispose();
+  });
+
+  it('rejects HTTP redirects across manifest/bundle/HEAD, enforces fallback CSP when HEAD fails, and survives state write failures', async () => {
+    const origin = 'https://secure.im.codes';
+    const zipV1 = buildZipBuffer([
+      { name: 'index.html', data: '<html>v1</html>' },
+      { name: 'assets/v1.js', data: 'console.log(1);' },
+    ]);
+    const zipV2 = buildZipBuffer([
+      { name: 'index.html', data: '<html>v2</html>' },
+    ]);
+    const manifestV1 = {
+      version: 1,
+      versionSource: 'ci',
+      edition: 'public',
+      sha256: sha256Hex(zipV1),
+      url: '/api/updates/bundle.zip',
+    };
+    const manifestV2 = {
+      version: 2,
+      versionSource: 'ci',
+      edition: 'public',
+      sha256: sha256Hex(zipV2),
+      url: '/api/updates/bundle.zip',
+    };
+
+    let mode: 'ok-no-csp' | 'redirect-manifest' | 'redirect-bundle' | 'v2' = 'ok-no-csp';
+    const redirectHeaders = new Map<string, string>();
+    const fetchMock = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual');
+      const url = typeof input === 'string' ? input : input.toString();
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url === `${origin}/api/updates/manifest.json`) {
+        if (mode === 'redirect-manifest') {
+          return new Response(null, { status: 302, headers: { Location: 'https://evil.example.com/m.json' } });
+        }
+        return new Response(JSON.stringify(mode === 'v2' ? manifestV2 : manifestV1), { status: 200 });
+      }
+      if (url === `${origin}/api/updates/bundle.zip`) {
+        if (mode === 'redirect-bundle') {
+          return new Response(null, { status: 302, headers: { Location: 'https://evil.example.com/b.zip' } });
+        }
+        return new Response(new Uint8Array(mode === 'v2' ? zipV2 : zipV1), { status: 200 });
+      }
+      if (method === 'HEAD' && url === `${origin}/`) {
+        redirectHeaders.set('head', '500');
+        return new Response(null, { status: 500 });
+      }
+      return new Response(null, { status: 404 });
+    }) as typeof fetch;
+
+    const protocolHandlers = new Map<string, (req: Request) => Response | Promise<Response>>();
+    let currentUrl = '';
+    const win: ShellWindowLike = {
+      isDestroyed: () => false,
+      on: vi.fn(),
+      loadURL: async (nextUrl: string) => {
+        currentUrl = nextUrl;
+      },
+      webContents: Object.assign(new EventEmitter(), {
+        getURL: () => currentUrl,
+        setWindowOpenHandler: vi.fn(),
+        reload: vi.fn(),
+        reloadIgnoringCache: vi.fn(),
+        toggleDevTools: vi.fn(),
+        session: Object.assign(new EventEmitter(), {
+          setPermissionRequestHandler: vi.fn(),
+          setPermissionCheckHandler: vi.fn(),
+          protocol: {
+            handle: (scheme: string, handler: (req: Request) => Response | Promise<Response>) => {
+              protocolHandlers.set(scheme, handler);
+            },
+          },
+          fetch: vi.fn(async () => new Response('live', { status: 200 })),
+        }),
+      }),
+    };
+
+    const shell = createPcAppShell({
+      platform: 'darwin',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      webBundleDeps: { cooldownMs: 0, fetchImpl: fetchMock },
+      createMainWindow: () => win,
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      setApplicationMenu: vi.fn(),
+      openExternal: vi.fn(),
+      showSaveDialogSync: vi.fn(() => undefined),
+      showMessageBox: vi.fn(async () => ({ response: 0 })),
+      promptAddServer: vi.fn(async () => null),
+    });
+
+    await shell.addAndSelectServer(origin, 'Secure');
+    // HEAD 500 still captures authoritative DEFAULT_PC_APP_CSP fallback
+    const staged = await shell.webBundle.checkAndStageOrigin(origin);
+    expect(staged.state).toBe('downloaded');
+    expect(redirectHeaders.get('head')).toBe('500');
+    await shell.selectServer(origin);
+    const httpsHandler = protocolHandlers.get('https')!;
+    const htmlRes = await httpsHandler(new Request(`${origin}/`));
+    expect(await htmlRes.text()).toBe('<html>v1</html>');
+    expect(htmlRes.headers.get('content-security-policy')).toContain("default-src 'self'");
+    expect(htmlRes.headers.get('content-security-policy')).toContain('http://127.0.0.1:*');
+
+    // Redirect on manifest & redirect on bundle both fail safely without disturbing active v1
+    mode = 'redirect-manifest';
+    expect((await shell.webBundle.checkAndStageOrigin(origin)).state).toBe('unavailable');
+    expect(shell.webBundle.resolveBundleAsset(origin, '/assets/v1.js')).not.toBeNull();
+
+    mode = 'redirect-bundle';
+    // Fake new version manifest by temporarily staging via a v2 manifest + 302 zip response
+    const v2FetchController = createPcAppWebBundleController({
+      userDataDir: tempDir,
+      cooldownMs: 0,
+      fetchImpl: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        expect(init?.redirect).toBe('manual');
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === `${origin}/api/updates/manifest.json`) {
+          return new Response(JSON.stringify(manifestV2), { status: 200 });
+        }
+        return new Response(null, { status: 302, headers: { Location: 'https://evil.example.com/b.zip' } });
+      }) as typeof fetch,
+    });
+    const redirZipStatus = await v2FetchController.checkAndStageOrigin(origin);
+    expect(redirZipStatus.state).toBe('error');
+    expect(redirZipStatus.error).toMatch(/redirect/i);
+    expect(shell.webBundle.resolveBundleAsset(origin, '/assets/v1.js')).not.toBeNull();
+
+    // P0 #6 counterexample: state write failure during promotion/staging never throws or breaks startup/active v1
+    mode = 'v2';
+    expect((await shell.webBundle.checkAndStageOrigin(origin)).state).toBe('downloaded');
+    const originDir = path.join(tempDir, 'web-bundles', readdirSync(path.join(tempDir, 'web-bundles'))[0]!);
+    const statePath = path.join(originDir, 'state.json');
+    const savedStateText = readFileSync(statePath, 'utf8');
+    // Replace state.json with a directory so atomic renameSync(tmp, state.json) throws EISDIR reliably even as root
+    rmSync(statePath);
+    mkdirSync(statePath);
+    expect(shell.webBundle.promotePendingForOrigin(origin)).toBe(false);
+    await expect(shell.selectServer(origin)).resolves.toBe(origin);
+    expect((await shell.webBundle.checkAndStageOrigin(origin)).state).toBe('error');
+
+    // Restore state.json and confirm original active v1 directory was NEVER deleted
+    rmSync(statePath, { recursive: true, force: true });
+    writeFileSync(statePath, savedStateText);
+    expect(shell.webBundle.resolveBundleAsset(origin, '/assets/v1.js')).not.toBeNull();
 
     await shell.dispose();
   });

@@ -4596,7 +4596,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } catch { /* ignore */ }
     const pcWebBundle = getPcAppBridge()?.webBundle;
     if (pcWebBundle?.applyAndReload) {
-      const bypassActiveIfNoPending = appUpdateNotice?.reason === 'chunk_load_failed';
+      const bypassActiveIfNoPending = appUpdateNotice?.reason === 'chunk_load_failed'
+        || pcWebBundleStatusRef.current?.state !== 'downloaded';
       void pcWebBundle.applyAndReload({ bypassActiveIfNoPending }).then((res) => {
         if (!res?.ok) window.location.reload();
       }).catch(() => {
@@ -4620,8 +4621,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           loadedBuildId: loadedWebBuildId,
           blocking: false,
         });
-      } else if (status.state === 'unavailable') {
-        void checkForAppUpdate();
       }
     };
     void pcWebBundle.getStatus?.().then(handleStatus).catch(() => {});
@@ -4630,7 +4629,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       cancelled = true;
       unsubscribe?.();
     };
-  }, [checkForAppUpdate, loadedWebBuildId, markAppUpdateRequired]);
+  }, [loadedWebBuildId, markAppUpdateRequired]);
   const showSuccessToast = useCallback((title: string) => {
     const id = Date.now() + Math.random();
     setToasts((prev) => [...prev, { id, kind: 'success', title }]);

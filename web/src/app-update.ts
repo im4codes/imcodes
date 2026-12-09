@@ -95,8 +95,9 @@ export interface PcWebBundleUpdateResolution {
 
 /**
  * Coordinates non-blocking PC App web-update prompts with background web-bundle staging:
- * waits while checking/downloading, surfaces ready prompts once downloaded, and falls
- * back to live `/api/app-build` checks when bundles are unavailable/up-to-date/error.
+ * always invokes `webBundle.check()` (unless already `downloaded`) so long-lived sessions pick up
+ * newly published versions or recover after `unavailable`/`error`, while suppressing premature
+ * `/api/app-build` prompts while checks/downloads are in progress.
  */
 export async function resolvePcAppWebBundleUpdateCheck(
   webBundle: PcAppWebBundleBridge | null | undefined,
@@ -104,10 +105,11 @@ export async function resolvePcAppWebBundleUpdateCheck(
 ): Promise<PcWebBundleUpdateResolution> {
   if (!webBundle) return { kind: 'fallback', status: null };
   let status = cachedStatus ?? (await webBundle.getStatus?.().catch(() => null)) ?? null;
-  if (!status || status.state === 'idle' || status.state === 'checking' || status.state === 'downloading') {
-    const checked = await webBundle.check?.().catch(() => null);
-    if (checked) status = checked;
+  if (status?.state === 'downloaded') {
+    return { kind: 'ready', status };
   }
+  const checked = await webBundle.check?.().catch(() => null);
+  if (checked) status = checked;
   if (status?.state === 'downloaded') {
     return { kind: 'ready', status };
   }
