@@ -2568,6 +2568,10 @@ describe('styles.css regression contracts', () => {
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
     expect(mobileBlocks).toMatch(/\.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
     expect(mobileBlocks).toMatch(/\.btn\.btn-primary\.btn-send-embedded-compact\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-trailing-actions\.controls-composer-trailing-reserve-send\s*\{[^}]*padding-right:\s*32px/);
+    expect(mobileBlocks).toMatch(/\.btn-voice-embedded,\s*\.btn-attachment-embedded\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-with-reserve-send\s+\.controls-input\.controls-input-with-trailing-1\s*\{[^}]*padding-right:\s*74px/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-with-reserve-send\s+\.controls-input\.controls-input-with-trailing-2\s*\{[^}]*padding-right:\s*118px/);
     expect(mobileBlocks).toMatch(/\.controls-composer-with-send-compact\s+\.controls-input\.controls-input-with-trailing-2\s*\{[^}]*padding-right:\s*74px/);
     expect(mobileBlocks).toMatch(/\.controls-composer-with-send-compact\s+\.controls-input\.controls-input-with-trailing-3\s*\{[^}]*padding-right:\s*118px/);
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-2\s*\{[^}]*padding-right:\s*74px/);

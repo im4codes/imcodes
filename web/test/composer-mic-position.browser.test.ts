@@ -1,0 +1,178 @@
+/**
+ * @vitest-environment node
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const MIC_GEOMETRY_HTML = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body>
+  <div id="app">
+    <div class="layout" data-testid="layout">
+      <main class="main">
+        <div class="controls-wrapper">
+          <div class="controls" data-testid="controls">
+            <div class="controls-composer" data-testid="composer">
+              <div class="controls-input" data-testid="input" contenteditable="true" role="textbox"></div>
+              <div class="controls-composer-trailing-actions" data-testid="trailing">
+                <button type="button" class="btn btn-voice btn-voice-embedded" data-testid="mob-mic">M</button>
+                <button type="button" class="btn btn-voice btn-attachment-embedded" data-testid="mob-attach">+</button>
+              </div>
+            </div>
+            <button type="button" class="btn btn-voice" data-testid="upload">U</button>
+            <button type="button" class="btn btn-voice" data-voice-trigger="desktop" data-testid="desktop-mic">M</button>
+            <button type="button" class="btn btn-primary" data-testid="send">Send</button>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>`;
+
+interface RectSnapshot {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+}
+
+describe('Composer mic stationary geometry in real Chromium', () => {
+  it('keeps mic rect and center stationary across unfocused, focused, typing, and active recording states on Desktop (1280px), iPad (820px), and Mobile (390px)', { timeout: 30000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    if (!existsSync(chromium.executablePath())) {
+      return;
+    }
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage();
+
+      async function measureMicRect(selector: string, anchorSelector: string): Promise<RectSnapshot> {
+        return page.evaluate(({ sel, anchorSel }) => {
+          const el = document.querySelector(sel) as HTMLElement;
+          const anchor = document.querySelector(anchorSel) as HTMLElement;
+          const r = el.getBoundingClientRect();
+          const ar = anchor.getBoundingClientRect();
+          const left = r.left - ar.left;
+          const top = r.top - ar.top;
+          return {
+            left,
+            top,
+            width: r.width,
+            height: r.height,
+            cx: left + r.width / 2,
+            cy: top + r.height / 2,
+          };
+        }, { sel: selector, anchorSel: anchorSelector });
+      }
+
+      // 1. Desktop (1280x800) & iPad (820x1024): desktop toolbar mic stays stationary
+      for (const vp of [{ width: 1280, height: 800 }, { width: 820, height: 1024 }]) {
+        await page.setViewportSize(vp);
+        await page.setContent(MIC_GEOMETRY_HTML);
+        await page.addStyleTag({ content: css });
+        await page.evaluate(() => {
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          trailing.remove();
+        });
+
+        const base = await measureMicRect('[data-testid="desktop-mic"]', '[data-testid="controls"]');
+
+        // Focused + inline-ready
+        await page.evaluate(() => {
+          const mic = document.querySelector('[data-testid="desktop-mic"]')!;
+          mic.classList.add('btn-voice-inline-ready');
+        });
+        const focused = await measureMicRect('[data-testid="desktop-mic"]', '[data-testid="controls"]');
+
+        // Typing + inline-active
+        await page.evaluate(() => {
+          const input = document.querySelector('[data-testid="input"]')!;
+          input.textContent = 'hello world';
+          const mic = document.querySelector('[data-testid="desktop-mic"]')!;
+          mic.classList.remove('btn-voice-inline-ready');
+          mic.classList.add('btn-voice-inline-active');
+        });
+        const active = await measureMicRect('[data-testid="desktop-mic"]', '[data-testid="controls"]');
+
+        for (const next of [focused, active]) {
+          expect(Math.abs(next.cx - base.cx)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(next.cy - base.cy)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(next.width - base.width)).toBeLessThanOrEqual(0.5);
+          expect(Math.abs(next.height - base.height)).toBeLessThanOrEqual(0.5);
+        }
+      }
+
+      // 2. Mobile (390x844) with fixed 64px composer: unfocused -> focused (+compact +send) -> typing -> active
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.setContent(MIC_GEOMETRY_HTML);
+      await page.addStyleTag({ content: css });
+      await page.evaluate(() => {
+        // Hide desktop toolbar buttons as mobile JSX does, fix composer height to 64px, reserve send slot when unfocused
+        for (const sel of ['[data-testid="upload"]', '[data-testid="desktop-mic"]', '[data-testid="send"]']) {
+          document.querySelector(sel)?.remove();
+        }
+        const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+        const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+        const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+        composer.style.height = '64px';
+        input.style.height = '64px';
+        composer.classList.add('controls-composer-with-trailing', 'controls-composer-with-reserve-send');
+        input.classList.add('controls-input-with-trailing', 'controls-input-with-trailing-2');
+        trailing.classList.add('controls-composer-trailing-reserve-send');
+      });
+
+      const mobBase = await measureMicRect('[data-testid="mob-mic"]', '[data-testid="composer"]');
+      expect(mobBase.width).toBe(28);
+      expect(mobBase.height).toBe(28);
+
+      // Focus + add Send button + switch mic to compact inline-ready
+      await page.evaluate(() => {
+        const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+        const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+        const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+        const mic = document.querySelector('[data-testid="mob-mic"]') as HTMLElement;
+        composer.classList.remove('controls-composer-with-reserve-send');
+        composer.classList.add('controls-composer-with-send-compact');
+        input.classList.remove('controls-input-with-trailing-2');
+        input.classList.add('controls-input-with-trailing-3');
+        trailing.classList.remove('controls-composer-trailing-reserve-send');
+        mic.classList.add('btn-voice-embedded-compact', 'btn-voice-inline-ready');
+        const send = document.createElement('button');
+        send.type = 'button';
+        send.className = 'btn btn-primary btn-send-embedded-compact';
+        send.textContent = '↑';
+        trailing.appendChild(send);
+      });
+      const mobFocused = await measureMicRect('[data-testid="mob-mic"]', '[data-testid="composer"]');
+
+      // Active recording state
+      await page.evaluate(() => {
+        const mic = document.querySelector('[data-testid="mob-mic"]') as HTMLElement;
+        mic.classList.remove('btn-voice-inline-ready');
+        mic.classList.add('btn-voice-inline-active');
+      });
+      const mobActive = await measureMicRect('[data-testid="mob-mic"]', '[data-testid="composer"]');
+
+      for (const next of [mobFocused, mobActive]) {
+        expect(Math.abs(next.cx - mobBase.cx)).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(next.cy - mobBase.cy)).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(next.width - mobBase.width)).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(next.height - mobBase.height)).toBeLessThanOrEqual(0.5);
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+});

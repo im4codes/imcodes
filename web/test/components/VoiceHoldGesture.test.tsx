@@ -5618,11 +5618,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       await page.addScriptTag({ content: bundleCode });
       await page.waitForSelector('button[data-voice-trigger="desktop"]');
 
-      // Focus empty desktop composer -> compact inline mic renders
+      // Focus empty desktop composer -> desktop mic stays stationary in utility bar and switches intent to inline
       await page.click('.controls-input');
-      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+      await page.waitForSelector('button[data-voice-trigger="desktop"][data-voice-intent="inline"]');
 
-      // Press Tab -> focus must land on replacement desktop external mic (never drop to body),
+      // Press Tab -> focus must land on stationary desktop external mic (never drop to body),
       // and Enter must activate VoiceOverlay
       await page.keyboard.press('Tab');
       const afterTab = await page.evaluate(() => ({
@@ -5642,20 +5642,20 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
 
       // Repeat with Space activation
       await page.click('.controls-input');
-      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+      await page.waitForSelector('button[data-voice-trigger="desktop"][data-voice-intent="inline"]');
       await page.keyboard.press('Tab');
       expect(await page.evaluate(() => (document.activeElement as HTMLElement | null)?.getAttribute('data-voice-trigger'))).toBe('desktop');
       await page.keyboard.press('Space');
       await page.waitForSelector('.mock-voice-overlay');
       await page.click('.mock-voice-close');
 
-      // Normal blur outside (click body) must restore external mic without stealing focus to it
+      // Normal blur outside (click body) restores overlay visual state without stealing focus to external mic
       await page.click('.controls-input');
-      await page.waitForSelector('.btn-voice-embedded.btn-voice-embedded-compact');
+      await page.waitForSelector('button[data-voice-trigger="desktop"][data-voice-intent="inline"]');
       await page.evaluate(() => {
         (document.querySelector('.controls-input') as HTMLElement).blur();
       });
-      await page.waitForSelector('button[data-voice-trigger="desktop"]');
+      await page.waitForSelector('button[data-voice-trigger="desktop"][data-voice-intent="overlay"]');
       expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
     } finally {
       await browser.close();

@@ -14532,5 +14532,106 @@ afterEach(() => {
       fireEvent.pointerUp(mobInput, { pointerId: 1, button: 0, pointerType: 'touch', isPrimary: true, clientX: 20, clientY: 20 });
       expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
     });
+
+    it('never triggers auto-dictate or prompt on non-tap pointermove, cancelled touch, or failed hold, and fires once on paired click if pointerup focus initially failed', async () => {
+      const dispatchTouchPointer = (el: Element, type: string, clientX: number, clientY: number, pointerId: number) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        Object.assign(ev, { clientX, clientY, pointerId, pointerType: 'touch', isPrimary: true, button: 0 });
+        fireEvent(el, ev);
+      };
+
+      // 1. pref === true: move past slop + pointercancel + failed hold do NOT start inline voice
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      getUserPrefMock.mockImplementation(async (key: unknown) => (
+        key === PREF_KEY_AUTO_DICTATE_ON_FOCUS ? true : null
+      ));
+      const viewTrue = render(
+        <SessionControls ws={makeWs() as any} serverId="srv-auto-nontap-true" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const inputTrue = screen.getByRole('textbox') as HTMLDivElement;
+
+      // Drag / move past slop before release
+      dispatchTouchPointer(inputTrue, 'pointerdown', 20, 20, 10);
+      dispatchTouchPointer(inputTrue, 'pointermove', 38, 20, 10);
+      dispatchTouchPointer(inputTrue, 'pointerup', 38, 20, 10);
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+
+      // Blur back to unfocused, then pointerCancel
+      act(() => inputTrue.blur());
+      dispatchTouchPointer(inputTrue, 'pointerdown', 20, 20, 11);
+      dispatchTouchPointer(inputTrue, 'pointercancel', 20, 20, 11);
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+
+      // Paired click rescue: pointerUp fails initial focus(), then paired genuine click confirms focus and fires auto-dictate once
+      act(() => inputTrue.blur());
+      const origFocus = inputTrue.focus.bind(inputTrue);
+      let failNextFocus = true;
+      vi.spyOn(inputTrue, 'focus').mockImplementation((opts?: FocusOptions) => {
+        if (failNextFocus) {
+          failNextFocus = false;
+          return;
+        }
+        origFocus(opts);
+      });
+      dispatchTouchPointer(inputTrue, 'pointerdown', 20, 20, 12);
+      dispatchTouchPointer(inputTrue, 'pointerup', 20, 20, 12);
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+      fireEvent.click(inputTrue, { button: 0, clientX: 20, clientY: 20 });
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+      // Stop first active inline voice, blur, then verify a successful pointerUp triggers once and its trailing synthetic click does not double-trigger
+      fireEvent.click(document.querySelector('.btn-voice-inline-active') as HTMLButtonElement);
+      act(() => inputTrue.blur());
+      dispatchTouchPointer(inputTrue, 'pointerdown', 20, 20, 13);
+      dispatchTouchPointer(inputTrue, 'pointerup', 20, 20, 13);
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(2);
+      fireEvent.click(inputTrue, { button: 0, clientX: 20, clientY: 20 });
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(2);
+      viewTrue.unmount();
+
+      // 2. pref === null: move / pointercancel do NOT surface auto-dictate-prompt; paired click after focus failure DOES surface it once
+      __resetPrefCacheForTests();
+      voiceOverlayMock.startListening?.mockClear();
+      getUserPrefMock.mockResolvedValue(null);
+      render(
+        <SessionControls ws={makeWs() as any} serverId="srv-auto-nontap-null" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const inputNull = screen.getByRole('textbox') as HTMLDivElement;
+
+      dispatchTouchPointer(inputNull, 'pointerdown', 20, 20, 20);
+      dispatchTouchPointer(inputNull, 'pointermove', 40, 20, 20);
+      dispatchTouchPointer(inputNull, 'pointerup', 40, 20, 20);
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+
+      act(() => inputNull.blur());
+      dispatchTouchPointer(inputNull, 'pointerdown', 20, 20, 21);
+      dispatchTouchPointer(inputNull, 'pointercancel', 20, 20, 21);
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+
+      act(() => inputNull.blur());
+      const origNullFocus = inputNull.focus.bind(inputNull);
+      let failNullFocus = true;
+      vi.spyOn(inputNull, 'focus').mockImplementation((opts?: FocusOptions) => {
+        if (failNullFocus) {
+          failNullFocus = false;
+          return;
+        }
+        origNullFocus(opts);
+      });
+      dispatchTouchPointer(inputNull, 'pointerdown', 20, 20, 22);
+      dispatchTouchPointer(inputNull, 'pointerup', 20, 20, 22);
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+      fireEvent.click(inputNull, { button: 0, clientX: 20, clientY: 20 });
+      expect(screen.getByTestId('auto-dictate-prompt')).toBeTruthy();
+    });
   });
 });

@@ -3724,18 +3724,24 @@ html.native-ios-mac .chat-dl-btn {
        registers immediately and is not mistaken for a gesture. */
     touch-action: manipulation;
   }
+  .controls-composer-trailing-actions.controls-composer-trailing-reserve-send {
+    padding-right: 32px;
+  }
   .btn-voice-embedded,
   .btn-attachment-embedded {
-    width: 40px;
-    height: auto;
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
     padding: 0;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border-radius: 10px;
+    border-radius: 999px;
+    align-self: flex-end;
     background: rgba(15,23,42,0.82);
     border: 1px solid rgba(125,211,252,0.18);
     color: #cbd5e1;
+    flex-shrink: 0;
   }
   .btn-voice.btn-voice-embedded-compact {
     width: 28px;
@@ -3763,6 +3769,12 @@ html.native-ios-mac .chat-dl-btn {
     height: 15px;
     display: block;
     pointer-events: none;
+  }
+  .controls-composer-with-reserve-send .controls-input.controls-input-with-trailing-1 {
+    padding-right: 74px;
+  }
+  .controls-composer-with-reserve-send .controls-input.controls-input-with-trailing-2 {
+    padding-right: 118px;
   }
   .controls-composer-with-send-compact .controls-input.controls-input-with-trailing-2 {
     padding-right: 74px;
@@ -3813,8 +3825,17 @@ html.native-ios-mac .chat-dl-btn {
     bottom: calc(100% + 6px);
     top: auto;
   }
+  .controls-composer-mobile-expanded .controls-composer-trailing-actions.controls-composer-trailing-reserve-send {
+    padding-right: 34px;
+  }
   .controls-composer-mobile-expanded .btn-voice-embedded,
-  .controls-composer-mobile-expanded .btn-attachment-embedded { height: 34px; }
+  .controls-composer-mobile-expanded .btn-attachment-embedded {
+    width: 30px;
+    height: 30px;
+    min-width: 30px;
+    border-radius: 999px;
+    align-self: center;
+  }
   .controls-composer-mobile-expanded .btn-voice.btn-voice-embedded-compact {
     width: 30px;
     height: 30px;
@@ -3826,6 +3847,12 @@ html.native-ios-mac .chat-dl-btn {
     height: 30px;
     min-width: 30px;
     align-self: center;
+  }
+  .controls-composer-mobile-expanded.controls-composer-with-reserve-send .controls-input.controls-input-with-trailing-1 {
+    padding-right: 82px;
+  }
+  .controls-composer-mobile-expanded.controls-composer-with-reserve-send .controls-input.controls-input-with-trailing-2 {
+    padding-right: 126px;
   }
   .controls-composer-mobile-expanded.controls-composer-with-send-compact .controls-input.controls-input-with-trailing-2 {
     padding-right: 82px;
