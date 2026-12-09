@@ -2797,7 +2797,8 @@ describe('styles.css regression contracts', () => {
     expect(swipeSettledRule).toMatch(/animation:\s*none/);
     expect(swipeSettledRule).toMatch(/will-change:\s*auto/);
 
-    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before[\s\S]*?animation:\s*none/);
+    expect(cssWithoutComments).not.toMatch(/html\[data-native-platform="ios"\]\s+\.controls-wrapper-running::before\b/);
+    expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.controls-queued-hint::after[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.shortcut-btn-auto-active::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.delegation-reply-card\[data-verdict\]::before[\s\S]*?animation:\s*none/);
     expect(cssWithoutComments).toMatch(/html\[data-native-platform="ios"\]\s+\.discussions-pulse\s*\{[^}]*will-change:\s*auto/);
@@ -2831,6 +2832,7 @@ describe('styles.css regression contracts', () => {
 
     const reducedBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(prefers-reduced-motion:\s*reduce\)/).join('\n');
     expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
+    expect(reducedBlocks).toMatch(/\.controls-wrapper-running::before\s*\{[^}]*animation:\s*none;[^}]*left:\s*0;[^}]*width:\s*100%/);
   });
 
   it('promotes the Global Apple Liquid Glass CSS rules under .layout without unguarded blur, desktop wrap regressions, or ChatView item mutations', () => {
@@ -2880,6 +2882,7 @@ describe('styles.css regression contracts', () => {
     expect(glassCss).toContain('.layout .session-usage-footer');
     expect(glassCss).toContain('.layout .shortcut-btn-nondev-mode.is-on');
     expect(glassCss).toContain('.layout .controls-wrapper');
+    expect(glassCss).toMatch(/\.layout\s+\.controls-wrapper::before\s*\{[^}]*rgba\(56,\s*189,\s*248/);
     expect(glassCss).toContain('.layout .controls-composer');
     expect(glassCss).toContain('.layout .controls-composer-voice-ready');
     expect(glassCss).toContain('.layout .subsession-bar');
@@ -3022,6 +3025,9 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subsession-card:not\(\.subsession-card-rail\)\s+\.subsession-card-ctx-fill\s*\{[^}]*background:/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.chat-view::-webkit-scrollbar-thumb/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subcard:not\(\.subcard-open\):not\(\.subcard-focused\):not\(:hover\)/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.controls-wrapper::before\s*\{[^}]*rgba\(245,\s*196,\s*81/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.subcard-running-pulse::after,\s*html\.pro-unlocked\s+\.layout\s+\.tab\.busy::after\s*\{[^}]*rgba\(245,\s*196,\s*81/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.layout\s+\.session-ctx-bar\s*\{[^}]*border-color:\s*var\(--pro-gold-border\)/);
   });
 
   it('styles auto-dictate mic A glyph in cyan by default and champagne gold under html.pro-unlocked without breaking touch-callout suppression', () => {
