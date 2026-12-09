@@ -842,7 +842,7 @@ describe('SettingsPage push notification settings', () => {
     });
     for (const checkbox of checkboxes) {
       expect(checkbox.style.colorScheme).toBe('dark');
-      expect(checkbox.style.accentColor).toBe('#38bdf8');
+      expect(['#38bdf8', 'rgb(56, 189, 248)']).toContain(checkbox.style.accentColor);
     }
 
     const { readFileSync } = await import('node:fs');
