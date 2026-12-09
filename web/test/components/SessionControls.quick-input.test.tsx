@@ -854,3 +854,148 @@ it('puts each percent picker status before its title without changing reference 
     expect(view.container.querySelector('.controls-task-pair-picker')).toBeNull();
   } finally { cleanup(); delete (window as any).__imcodesTaskPairSnapshot; }
 });
+
+describe('inline ^ controlled-node paste filtering', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  const makePasteEvent = (plainText: string, files: File[] = []) => ({
+    clipboardData: {
+      files,
+      getData: (type: string) => (type === 'text/plain' ? plainText : ''),
+    },
+  });
+
+  it('filters .controls-machine-picker when pasting search text or nodeId with outer whitespace while ^ picker is open (both execCommand and fallback)', () => {
+    const props = {
+      ws: { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any,
+      activeSession: makeSession(),
+      quickData: makeQuickData(),
+      sessions: [],
+      subSessions: [],
+      serverId: 'srv-1',
+    };
+
+    // 1. Fallback insertion path (execCommand returns false) with trailing newline & spaces
+    const origExecCommand = (document as any).execCommand;
+    try {
+      (document as any).execCommand = vi.fn(() => false);
+      const view1 = render(<SessionControls {...props} />);
+      const input1 = screen.getByRole('textbox');
+      input1.textContent = '^';
+      fireEvent.input(input1);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input1, makePasteEvent(` ${CONTROLLED_NODE_ID_MAX}\n`));
+      expect(input1.textContent).toBe(`^${CONTROLLED_NODE_ID_MAX}`);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      const filteredRows1 = Array.from(view1.container.querySelectorAll('[data-machine-node-id]'))
+        .map((el) => el.getAttribute('data-machine-node-id'));
+      expect(filteredRows1).toEqual([CONTROLLED_NODE_ID_MAX]);
+      cleanup();
+
+      // 2. Native execCommand('insertText') + input event path
+      const view2 = render(<SessionControls {...props} />);
+      const input2 = screen.getByRole('textbox');
+      (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+        if (commandId !== 'insertText') return false;
+        input2.textContent = `${input2.textContent ?? ''}${value ?? ''}`;
+        fireEvent.input(input2);
+        return true;
+      });
+      input2.textContent = 'run ^';
+      fireEvent.input(input2);
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+
+      fireEvent.paste(input2, makePasteEvent(' offline\r\n'));
+      expect(input2.textContent).toBe('run ^offline');
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      const filteredRows2 = Array.from(view2.container.querySelectorAll('[data-machine-node-id]'))
+        .map((el) => el.getAttribute('data-machine-node-id'));
+      expect(filteredRows2).toEqual([CONTROLLED_NODE_ID_MAX]);
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('does not open .controls-machine-picker when pasting text containing ^ while picker is closed', () => {
+    const origExecCommand = (document as any).execCommand;
+    const view = render(
+      <SessionControls
+        ws={{ connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    const input = screen.getByRole('textbox');
+    (document as any).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+      if (commandId !== 'insertText') return false;
+      input.textContent = `${input.textContent ?? ''}${value ?? ''}`;
+      fireEvent.input(input);
+      return true;
+    });
+    try {
+      input.textContent = 'run ';
+      fireEvent.input(input);
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+
+      fireEvent.paste(input, makePasteEvent('^offline'));
+      expect(input.textContent).toBe('run ^offline');
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+
+  it('dismisses open .controls-machine-picker when pasting RemoteDesktop citations, multi-word prose, or files', () => {
+    const origExecCommand = (document as any).execCommand;
+    const props = {
+      ws: { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any,
+      activeSession: makeSession(),
+      quickData: makeQuickData(),
+      sessions: [],
+      subSessions: [],
+      serverId: 'srv-1',
+    };
+
+    try {
+      (document as any).execCommand = vi.fn(() => false);
+
+      // 1. Pasting [RemoteDesktop: ...] citation converts to ^^(id)-(name) and dismisses picker
+      const view1 = render(<SessionControls {...props} />);
+      const input1 = screen.getByRole('textbox');
+      input1.textContent = '^';
+      fireEvent.input(input1);
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      fireEvent.paste(input1, makePasteEvent('[RemoteDesktop: Foo | id=1234567890]'));
+      expect(view1.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      // 2. Pasting multi-word prose dismisses picker
+      const view2 = render(<SessionControls {...props} />);
+      const input2 = screen.getByRole('textbox');
+      input2.textContent = '^';
+      fireEvent.input(input2);
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      fireEvent.paste(input2, makePasteEvent('hello world'));
+      expect(view2.container.querySelector('.controls-machine-picker')).toBeNull();
+      cleanup();
+
+      // 3. Pasting a file dismisses picker without leaving a stale popup open
+      const view3 = render(<SessionControls {...props} />);
+      const input3 = screen.getByRole('textbox');
+      input3.textContent = '^';
+      fireEvent.input(input3);
+      expect(view3.container.querySelector('.controls-machine-picker')).toBeTruthy();
+      const imgFile = new File(['png'], 'shot.png', { type: 'image/png' });
+      fireEvent.paste(input3, makePasteEvent('', [imgFile]));
+      expect(view3.container.querySelector('.controls-machine-picker')).toBeNull();
+    } finally {
+      (document as any).execCommand = origExecCommand;
+    }
+  });
+});

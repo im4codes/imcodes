@@ -12227,6 +12227,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
   }, [fileDropTargetRef, handleFileDragEnter, handleFileDragLeave, handleFileDragOver, handleFileDrop]);
 
+  const syncInlineMachinePicker = (text: string, allowTrigger: boolean) => {
+    const machineTrigger = allowTrigger ? matchInlineMachineTrigger(text) : null;
+    if (machineTrigger !== null) {
+      if (
+        activeInlineMachinePrefixRef.current !== null
+        && stripInlineMachineTrigger(text) !== activeInlineMachinePrefixRef.current
+      ) {
+        invalidateInlineMachineIntent();
+      }
+      setMachineQuery(machineTrigger);
+      setMachineHighlightIdx(0);
+      setMachinePickerOpen(true);
+    } else if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+      dismissInlineMachinePicker();
+    }
+  };
+
   // Paste: upload files from clipboard, or insert plain text
   const handlePaste = (e: Event) => {
     const ce = e as ClipboardEvent;
@@ -12238,6 +12255,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const chatText = files?.length ? readChatClipboardText(clipboard?.getData('text/html') ?? '', plainText) : null;
     e.preventDefault();
     if (files?.length && chatText === null) {
+      if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+        dismissInlineMachinePicker();
+      }
       requestOrUploadFiles(files, 'paste');
       return;
     }
@@ -12245,6 +12265,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!rawText) return;
     const text = convertRemoteDesktopCitationsToComposerReferences(rawText);
     if (text.length > INLINE_PASTE_TEXT_CHAR_LIMIT && !isShellLike) {
+      if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+        dismissInlineMachinePicker();
+      }
       if (!serverId) {
         showSendWarning(t('upload.long_text_requires_attachment'));
         return;
@@ -12260,30 +12283,60 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       })();
       return;
     }
-    // `execCommand('insertText')` fires a native `input` event; flag it so the
-    // inline `;` alias and `^` machine triggers are skipped for this paste-driven
-    // input (paste must never open either picker).
-    dismissInlineMachinePicker();
+    // `execCommand('insertText')` fires a native `input` event; flag it so
+    // paste never opens the inline `;` alias picker or a closed `^` machine
+    // picker. When `^` is already open, allow pasting search terms to filter it
+    // (trimming accidental outer whitespace on single-token queries).
+    const wasMachinePickerOpen = machinePickerOpenRef.current;
+    const trimmedPaste = text.trim();
+    const effectivePasteText = (
+      wasMachinePickerOpen
+      && trimmedPaste.length > 0
+      && !/\s/u.test(trimmedPaste)
+      && !trimmedPaste.startsWith('^^(')
+    )
+      ? trimmedPaste
+      : text;
+    if (!wasMachinePickerOpen) {
+      dismissInlineMachinePicker();
+      machinePasteSuppressRef.current = true;
+    } else {
+      machinePasteSuppressRef.current = false;
+    }
     aliasPasteSuppressRef.current = true;
-    machinePasteSuppressRef.current = true;
     cloudDocPasteSuppressRef.current = true;
     quickPhraseInputSuppressRef.current = true;
     let inserted = false;
     try {
-      inserted = document.execCommand('insertText', false, text);
+      inserted = document.execCommand('insertText', false, effectivePasteText);
     } catch {
       inserted = false;
     }
     if (!inserted && divRef.current) {
       const current = readComposerElementText(divRef.current, { preserveEditingLines: true });
-      const next = current + text;
+      const next = current + effectivePasteText;
       writeComposerManualText(divRef.current, next);
+      publishComposerText(next);
       syncHistoryEditOrDraft(
         next,
         getNavigableHistory(quickData.data, activeSessionIncognito ? undefined : activeSession?.name),
       );
+      try {
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(divRef.current);
+        range.collapse(false);
+        sel?.removeAllRanges();
+        sel?.addRange(range);
+      } catch { /* jsdom lacks Selection API */ }
+      syncInlineMachinePicker(next, wasMachinePickerOpen && !imeComposingRef.current);
     }
-    queueMicrotask(() => { quickPhraseInputSuppressRef.current = false; });
+    queueMicrotask(() => {
+      quickPhraseInputSuppressRef.current = false;
+      aliasPasteSuppressRef.current = false;
+      machinePasteSuppressRef.current = false;
+      cloudDocPasteSuppressRef.current = false;
+    });
     setHasText(!!(divRef.current ? readComposerElementText(divRef.current).trim() : ''));
     if (!inserted) syncMobileComposerMetrics();
   };
@@ -15825,23 +15878,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
                 // Inline `^` machine autocomplete. Independent of the `@`/`;`
                 // triggers. Suppressed during IME composition and on the input
-                // event immediately following a paste (both must not open it).
-                const machineTrigger = (imeComposingRef.current || machinePasteSuppressed)
-                  ? null
-                  : matchInlineMachineTrigger(text);
-                if (machineTrigger !== null) {
-                  if (
-                    activeInlineMachinePrefixRef.current !== null
-                    && stripInlineMachineTrigger(text) !== activeInlineMachinePrefixRef.current
-                  ) {
-                    invalidateInlineMachineIntent();
-                  }
-                  setMachineQuery(machineTrigger);
-                  setMachineHighlightIdx(0);
-                  setMachinePickerOpen(true);
-                } else if (machinePickerOpen || activeInlineMachinePrefixRef.current !== null) {
-                  dismissInlineMachinePicker();
-                }
+                // event immediately following a paste when the picker was closed.
+                syncInlineMachinePicker(text, !(imeComposingRef.current || machinePasteSuppressed));
 
                 const taskPairTrigger = inputIsComposing ? null : matchTaskPairReferenceTrigger(text);
                 const taskPairMatches = taskPairTrigger === null
