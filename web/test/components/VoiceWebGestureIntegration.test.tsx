@@ -90,6 +90,7 @@ vi.mock('../../src/api.js', () => ({
 
 import { SessionControls } from '../../src/components/SessionControls.js';
 import * as VoiceInput from '../../src/components/VoiceInput.js';
+import { resetRemoteVoiceClientForTesting } from '../../src/remote-voice-client.js';
 import type { SessionInfo } from '../../src/types.js';
 
 const makeSession = (): SessionInfo => ({
@@ -129,6 +130,16 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
   let instances: FakeRecInstance[] = [];
   let inUserGesture = false;
   let origTouchPoints: PropertyDescriptor | undefined;
+  let origPermissions: PropertyDescriptor | undefined;
+
+  const stubMicPermissionState = (
+    queryImpl: (() => Promise<{ state: string; addEventListener?: any; removeEventListener?: any }>) | undefined,
+  ): void => {
+    Object.defineProperty(navigator, 'permissions', {
+      configurable: true,
+      value: queryImpl ? { query: vi.fn(queryImpl) } : undefined,
+    });
+  };
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -136,7 +147,9 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     localStorage.clear();
     instances = [];
     inUserGesture = false;
+    resetRemoteVoiceClientForTesting();
     origTouchPoints = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints');
+    origPermissions = Object.getOwnPropertyDescriptor(navigator, 'permissions');
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
     vi.stubGlobal('Capacitor', { isNativePlatform: () => false });
@@ -162,11 +175,14 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
 
   afterEach(async () => {
     await VoiceInput.stopListening({ abort: true });
+    resetRemoteVoiceClientForTesting();
     cleanup();
     vi.useRealTimers();
     vi.unstubAllGlobals();
     if (origTouchPoints) Object.defineProperty(navigator, 'maxTouchPoints', origTouchPoints);
     else delete (navigator as { maxTouchPoints?: number }).maxTouchPoints;
+    if (origPermissions) Object.defineProperty(navigator, 'permissions', origPermissions);
+    else delete (navigator as { permissions?: Permissions }).permissions;
   });
 
   it('starts Web Speech synchronously inside the embedded mic button gesture, deduplicates pointerdown+click, adopts in VoiceOverlay, and sends transcript', async () => {
@@ -222,6 +238,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
   });
 
   it('primes Web Speech in synchronous pointerdown, aborts silently on short tap to allow typing/paste, and completes hold-to-talk even with lostpointercapture(buttons=0) + early onend', async () => {
+    stubMicPermissionState(async () => ({ state: 'granted', addEventListener: vi.fn(), removeEventListener: vi.fn() }));
     const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
     render(
       <SessionControls
@@ -233,6 +250,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
         serverId="srv-1"
       />,
     );
+    await vi.advanceTimersByTimeAsync(0);
 
     const input = document.querySelector('.controls-input') as HTMLElement;
 
@@ -299,6 +317,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
   });
 
   it('keeps primed hold alive across 50ms pending lostpointercapture(buttons=0), adopts same recognizer at 175ms, and still cancels cleanly on window pointerup/cancel', async () => {
+    stubMicPermissionState(async () => ({ state: 'granted', addEventListener: vi.fn(), removeEventListener: vi.fn() }));
     const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
     render(
       <SessionControls
@@ -310,6 +329,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
         serverId="srv-1"
       />,
     );
+    await vi.advanceTimersByTimeAsync(0);
 
     const input = document.querySelector('.controls-input') as HTMLElement;
 
@@ -421,6 +441,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
   });
 
   it('transitions hold HUD cleanly to voice.no_speech (never stuck on recognizing) on empty primed end and mid-hold onend', async () => {
+    stubMicPermissionState(async () => ({ state: 'granted', addEventListener: vi.fn(), removeEventListener: vi.fn() }));
     const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
     render(
       <SessionControls
@@ -432,6 +453,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
         serverId="srv-1"
       />,
     );
+    await vi.advanceTimersByTimeAsync(0);
 
     const input = document.querySelector('.controls-input') as HTMLElement;
 
@@ -659,6 +681,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
   });
 
   it('recovers primed mobile Web hold-to-talk stuck at voice.starting when WebKit never emits onstart/onerror/onend and allows immediate retry', async () => {
+    stubMicPermissionState(async () => ({ state: 'granted', addEventListener: vi.fn(), removeEventListener: vi.fn() }));
     const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
     render(
       <SessionControls
@@ -670,6 +693,7 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
         serverId="srv-1"
       />,
     );
+    await vi.advanceTimersByTimeAsync(0);
 
     const input = document.querySelector('.controls-input') as HTMLElement;
     const ev1Down = new Event('pointerdown', { bubbles: true, cancelable: true });
@@ -1918,5 +1942,221 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     instances[2].onstart?.();
     await vi.advanceTimersByTimeAsync(0);
     expect(VoiceInput.isListening()).toBe(true);
+  });
+
+  it('counterexample (P0-2): never speculatively calls Web Speech rec.start() on fast or slow composer taps when permission is prompt/denied/unknown, while keeping confirmed holds & explicit mic taps working', async () => {
+    for (const mode of ['prompt', 'denied', 'unobservable'] as const) {
+      resetRemoteVoiceClientForTesting();
+      instances = [];
+      stubMicPermissionState(
+        mode === 'unobservable'
+          ? undefined
+          : async () => ({ state: mode, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
+      );
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      const view = render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.needsComposerHoldGesturePrime()).toBe(false);
+      expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(false);
+      expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      // Fast 60ms tap -> ZERO rec.start()
+      inUserGesture = true;
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 301, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      inUserGesture = false;
+      expect(instances).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(60);
+      fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 301, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(50);
+      expect(instances).toHaveLength(0);
+
+      // Slow 220ms tap (past 140ms, before 350ms HUD) -> ZERO rec.start()
+      inUserGesture = true;
+      fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 302, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+      }));
+      inUserGesture = false;
+      await vi.advanceTimersByTimeAsync(220);
+      expect(instances).toHaveLength(0);
+      fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+        clientX: 180, clientY: 500, pointerId: 302, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+      }));
+      await vi.advanceTimersByTimeAsync(200);
+      expect(instances).toHaveLength(0);
+      view.unmount();
+    }
+
+    // Confirmed hold (350ms) when permission was 'prompt' STILL invokes rec.start() on HUD confirmation
+    resetRemoteVoiceClientForTesting();
+    instances = [];
+    stubMicPermissionState(async () => ({ state: 'prompt', addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+    const wsHold = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    render(
+      <SessionControls
+        ws={wsHold}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    const holdInput = document.querySelector('.controls-input') as HTMLElement;
+    holdInput.blur();
+    fireEvent(holdInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 303, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(349);
+    expect(instances).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(instances).toHaveLength(1);
+    expect(instances[0].start).toHaveBeenCalledTimes(1);
+    fireEvent(holdInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 303, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(50);
+  });
+
+  it('counterexample (P0-1): captures silently before 350ms HUD when Web Speech or native permission probe resolves at ~180ms during hold, and never starts if released at 170ms', async () => {
+    // A. Browser Web Speech: permissions.query still pending at t=0 and t=140ms, resolves 'granted' at t=180ms
+    let resolvePermQuery!: (status: { state: string; addEventListener?: any; removeEventListener?: any }) => void;
+    stubMicPermissionState(() => new Promise((resolve) => { resolvePermQuery = resolve; }));
+    const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+    const view = render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    const input = document.querySelector('.controls-input') as HTMLElement;
+    fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 310, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    expect(instances).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(140);
+    expect(instances).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(40); // t=180ms
+    resolvePermQuery({ state: 'granted', addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(instances).toHaveLength(1);
+    expect(instances[0].start).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+    instances[0].onstart?.();
+    instances[0].onresult?.({
+      results: { length: 1, 0: { 0: { transcript: 'late ready opening' }, isFinal: false } },
+    });
+    await vi.advanceTimersByTimeAsync(170); // t=350ms HUD opens and adopts same instance
+    expect(instances).toHaveLength(1);
+    expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+    expect(document.querySelector('.voice-hold-hud-transcript')?.textContent).toBe('late ready opening');
+    fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 310, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    instances[0].onend?.();
+    await vi.advanceTimersByTimeAsync(400);
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'late ready opening' }));
+
+    // A2. Release at 170ms -> 180ms permission resolution never triggers rec.start()
+    resetRemoteVoiceClientForTesting();
+    instances = [];
+    let resolveLateCancelQuery!: (status: { state: string; addEventListener?: any; removeEventListener?: any }) => void;
+    stubMicPermissionState(() => new Promise((resolve) => { resolveLateCancelQuery = resolve; }));
+    fireEvent(input, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 311, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(140);
+    expect(instances).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(30); // t=170ms
+    fireEvent(input, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 311, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    await vi.advanceTimersByTimeAsync(10); // t=180ms after release
+    resolveLateCancelQuery({ state: 'granted', addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(instances).toHaveLength(0);
+    view.unmount();
+
+    // B. Capacitor native (StreamingSpeech): checkPermissions pending past 140ms, resolves 'granted' at 180ms
+    stubMicPermissionState(undefined);
+    VoiceInput.setVoiceRecognitionEngine('builtin');
+    await VoiceInput.prewarm({ forceRefresh: true }).catch(() => {});
+    for (const key of Object.keys(nativeListeners)) delete nativeListeners[key];
+    for (const key of Object.keys(systemSpeechListeners)) delete systemSpeechListeners[key];
+    let resolveNativePerms!: (v: { speechRecognition: string }) => void;
+    nativeBridge.available.mockReset().mockResolvedValue({ available: true });
+    nativeBridge.checkPermissions
+      .mockReset()
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveNativePerms = resolve; }))
+      .mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
+    nativeBridge.start.mockReset().mockResolvedValue(undefined);
+    nativeBridge.stop.mockReset().mockResolvedValue(undefined);
+    nativeBridge.prewarm.mockReset().mockResolvedValue(undefined);
+    nativeBridge.addListener.mockReset().mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+      nativeListeners[eventName] = handler;
+      return { remove: async () => { if (nativeListeners[eventName] === handler) delete nativeListeners[eventName]; } };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      isPluginAvailable: () => true,
+    });
+    const viewNative = render(
+      <SessionControls
+        ws={ws}
+        activeSession={makeSession()}
+        quickData={makeQuickData()}
+        sessions={[]}
+        subSessions={[]}
+        serverId="srv-1"
+      />,
+    );
+    const nativeInput = document.querySelector('.controls-input') as HTMLElement;
+    fireEvent(nativeInput, Object.assign(new Event('pointerdown', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 312, button: 0, buttons: 1, pointerType: 'touch', isPrimary: true,
+    }));
+    expect(nativeBridge.start).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(140);
+    expect(nativeBridge.start).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(40); // t=180ms
+    resolveNativePerms({ speechRecognition: 'granted' });
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(1); // t=181ms (< 350ms HUD)
+    expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.voice-hold-hud')).toBeNull();
+    nativeListeners.partialResults?.({ matches: ['native late ready'], isFinal: false });
+    await vi.advanceTimersByTimeAsync(169); // t=350ms HUD adopts without restarting
+    expect(nativeBridge.start).toHaveBeenCalledTimes(1);
+    expect(document.querySelector('.voice-hold-hud')).not.toBeNull();
+    expect(document.querySelector('.voice-hold-hud-transcript')?.textContent).toBe('native late ready');
+    fireEvent(nativeInput, Object.assign(new Event('pointerup', { bubbles: true, cancelable: true }), {
+      clientX: 180, clientY: 500, pointerId: 312, button: 0, buttons: 0, pointerType: 'touch', isPrimary: true,
+    }));
+    nativeListeners.listeningState?.({ status: 'stopped' });
+    await vi.advanceTimersByTimeAsync(400);
+    viewNative.unmount();
   });
 });

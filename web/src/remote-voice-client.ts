@@ -120,6 +120,25 @@ let _observedWebPermissionStatus: PermissionStatus | null = null;
 let _observedWebPermissionHandler: (() => void) | null = null;
 let _preferredBuiltInMicDeviceId: string | null = null;
 let _primedCapture: PrimedRemoteVoiceCapture | null = null;
+const _micPermissionListeners = new Set<() => void>();
+let _inFlightRemoteMicProbe: Promise<void> | null = null;
+
+function notifyRemoteMicPermissionChanged(): void {
+  for (const listener of [..._micPermissionListeners]) {
+    try {
+      listener();
+    } catch {
+      // Isolate subscribers.
+    }
+  }
+}
+
+export function subscribeRemoteMicPermissionChange(listener: () => void): () => void {
+  _micPermissionListeners.add(listener);
+  return () => {
+    _micPermissionListeners.delete(listener);
+  };
+}
 
 function emitState(): void {
   const snapshot = getRemoteVoiceState();
@@ -228,6 +247,9 @@ export function markNativeRawPcmPermissionKnownGranted(granted: boolean): void {
   _nativeMicPermissionEpoch += 1;
   _nativeRawPcmPermissionKnownGranted = granted;
   _nativeRawPcmPermissionCheckedAt = granted ? Date.now() : 0;
+  if (granted) {
+    notifyRemoteMicPermissionChanged();
+  }
 }
 
 export function markWebMicPermissionKnownGranted(granted: boolean): void {
@@ -235,12 +257,16 @@ export function markWebMicPermissionKnownGranted(granted: boolean): void {
   _webMicPermissionKnownGranted = granted;
   _webMicPermissionAffirmativelyGranted = granted;
   _webMicPermissionCheckedAt = granted ? Date.now() : 0;
+  if (granted) {
+    notifyRemoteMicPermissionChanged();
+  }
 }
 
 function recordRuntimeWebCaptureSuccess(): void {
   _webMicPermissionEpoch += 1;
   _webMicPermissionKnownGranted = true;
   _webMicPermissionCheckedAt = Date.now();
+  notifyRemoteMicPermissionChanged();
 }
 
 export function markRemoteMicPermissionKnownGranted(granted: boolean): void {
@@ -272,6 +298,7 @@ function applyWebPermissionState(state: string | undefined): void {
     _webMicPermissionKnownGranted = true;
     _webMicPermissionAffirmativelyGranted = true;
     _webMicPermissionCheckedAt = Date.now();
+    notifyRemoteMicPermissionChanged();
   } else if (state === 'denied' || state === 'prompt') {
     _webMicPermissionEpoch += 1;
     _webMicPermissionKnownGranted = false;
@@ -303,6 +330,7 @@ function syncObservedWebPermissionStatus(status: PermissionStatus): void {
 export function invalidateRemoteMicPermissionCache(): void {
   _nativeMicPermissionEpoch += 1;
   _webMicPermissionEpoch += 1;
+  _inFlightRemoteMicProbe = null;
   _nativeRawPcmPermissionKnownGranted = null;
   _nativeRawPcmPermissionCheckedAt = 0;
   _webMicPermissionKnownGranted = null;
@@ -1283,7 +1311,11 @@ export async function probeRemoteMicPermission(options?: { forceRefresh?: boolea
     _nativeRawPcmPermissionCheckedAt = 0;
     _webMicPermissionKnownGranted = null;
     _webMicPermissionCheckedAt = 0;
+    _inFlightRemoteMicProbe = null;
+  } else if (_inFlightRemoteMicProbe) {
+    return _inFlightRemoteMicProbe;
   }
+
   const nativeProbeEpoch = ++_nativeMicPermissionEpoch;
   const webProbeEpoch = ++_webMicPermissionEpoch;
   const nativeCapture = getNativeRawPcmCapture();
@@ -1294,6 +1326,7 @@ export async function probeRemoteMicPermission(options?: { forceRefresh?: boolea
           if (status?.speechRecognition === 'granted') {
             _nativeRawPcmPermissionKnownGranted = true;
             _nativeRawPcmPermissionCheckedAt = Date.now();
+            notifyRemoteMicPermissionChanged();
           } else if (
             status?.speechRecognition === 'denied'
             || status?.speechRecognition === 'prompt'
@@ -1308,8 +1341,19 @@ export async function probeRemoteMicPermission(options?: { forceRefresh?: boolea
 
   const webProbe = refreshWebMicPermissionFromQuery(webProbeEpoch);
 
-  await Promise.all([nativeProbe, webProbe]);
-  await refreshPreferredBuiltInMicDeviceId();
+  let probePromise!: Promise<void>;
+  probePromise = (async () => {
+    try {
+      await Promise.all([nativeProbe, webProbe]);
+      await refreshPreferredBuiltInMicDeviceId();
+    } finally {
+      if (_inFlightRemoteMicProbe === probePromise) {
+        _inFlightRemoteMicProbe = null;
+      }
+    }
+  })();
+  _inFlightRemoteMicProbe = probePromise;
+  return probePromise;
 }
 
 /**

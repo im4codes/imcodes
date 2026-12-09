@@ -76,13 +76,16 @@ import {
   hasOnlinePrimaryRemoteProvider,
   invalidateRemoteMicPermissionCache,
   isRemoteMicPermissionKnownGranted,
+  isWebMicPermissionKnownGranted,
   markNativeRawPcmPermissionKnownGranted,
+  markWebMicPermissionKnownGranted,
   primeRemoteVoiceCapture,
   probeRemoteMicPermission,
   refreshRemoteVoiceProviders,
   resolveRemoteVoiceRoute,
   setRemoteVoiceFallbackNotice,
   startRemoteVoiceSession,
+  subscribeRemoteMicPermissionChange,
   type ActiveRemoteVoiceSessionHandle,
   type RemoteVoiceFallbackInfo,
 } from '../remote-voice-client.js';
@@ -532,10 +535,31 @@ let _lastAuthorizedPrewarm: PrewarmCacheEntry | null = null;
 let _prewarmEpoch = 0;
 let _prewarmInFlight: {
   promise: Promise<void>;
+  remoteProbePromise: Promise<void>;
   requestPermission: boolean;
   recognition: NativeSpeechRecognition;
   epoch: number;
 } | null = null;
+const _primeReadinessListeners = new Set<() => void>();
+
+function notifyPrimeReadinessChanged(): void {
+  for (const listener of [..._primeReadinessListeners]) {
+    try {
+      listener();
+    } catch {
+      // Isolate subscribers.
+    }
+  }
+}
+
+export function subscribePrimeReadiness(listener: () => void): () => void {
+  _primeReadinessListeners.add(listener);
+  return () => {
+    _primeReadinessListeners.delete(listener);
+  };
+}
+
+subscribeRemoteMicPermissionChange(notifyPrimeReadinessChanged);
 let _onLevel: ((level: number) => void) | null = null;
 let _onModelLoading: ((loading: boolean, variant?: string) => void) | null = null;
 let _modelLoadingActive = false;
@@ -712,6 +736,7 @@ export function setVoiceRecognitionEngine(engine: VoiceRecognitionEngine): void 
 function setAuthorizedPrewarmEntry(entry: PrewarmCacheEntry): void {
   if (entry.permissionGranted && entry.available) {
     _lastAuthorizedPrewarm = entry;
+    notifyPrimeReadinessChanged();
   } else {
     _lastAuthorizedPrewarm = null;
   }
@@ -1887,6 +1912,7 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
     : Promise.resolve();
   if (!isNative()) {
     await remoteProbePromise;
+    notifyPrimeReadinessChanged();
     return;
   }
   const requestPermission = options?.requestPermission !== false;
@@ -1902,6 +1928,8 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
   const cached = forceRefresh ? null : getFreshPrewarmCache(recognition);
   const primeStillValid = forceRefresh ? false : getPrimeReadyPrewarmCache(recognition) !== null;
   if (cached && primeStillValid && (cached.permissionGranted || !requestPermission)) {
+    await remoteProbePromise;
+    notifyPrimeReadinessChanged();
     return;
   }
 
@@ -1909,11 +1937,17 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
     const inflight = _prewarmInFlight;
     const sameEngine = inflight.epoch === _prewarmEpoch && inflight.recognition === recognition;
     const shouldAwaitOnly = !forceRefresh && sameEngine && (inflight.requestPermission || !requestPermission);
-    await inflight.promise;
-    if (shouldAwaitOnly) return;
+    await Promise.all([inflight.promise, inflight.remoteProbePromise, remoteProbePromise]);
+    if (shouldAwaitOnly) {
+      notifyPrimeReadinessChanged();
+      return;
+    }
     if (sameEngine) {
       const afterWait = getFreshPrewarmCache(recognition);
-      if (afterWait && afterWait.permissionGranted && getPrimeReadyPrewarmCache(recognition) !== null) return;
+      if (afterWait && afterWait.permissionGranted && getPrimeReadyPrewarmCache(recognition) !== null) {
+        notifyPrimeReadinessChanged();
+        return;
+      }
     }
   }
 
@@ -2000,10 +2034,17 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
     }
   })();
 
-  const entry = { promise: runPromise, requestPermission, recognition, epoch: startEpoch };
+  const entry = {
+    promise: runPromise,
+    remoteProbePromise,
+    requestPermission,
+    recognition,
+    epoch: startEpoch,
+  };
   _prewarmInFlight = entry;
   try {
     await Promise.all([runPromise, remoteProbePromise]);
+    notifyPrimeReadinessChanged();
   } finally {
     if (_prewarmInFlight === entry) {
       _prewarmInFlight = null;
@@ -2938,6 +2979,9 @@ function startWebListening(
       clearWebStartConfirmTimer(session);
       if (session.captureStarted) return;
       session.captureStarted = true;
+      if (!isNative()) {
+        markWebMicPermissionKnownGranted(true);
+      }
       setOwnerListening(session.owner, true);
       if (!session.primed) {
         void startWebLevelMeter(generation);
@@ -2973,6 +3017,9 @@ function startWebListening(
         if (!session.retired && generation === _generation && isOwnerCurrent(session.owner)) {
           const errStr = String(e.error);
           const mapped = /not-allowed|service-not-allowed|permission/i.test(errStr) ? 'permission_denied' : errStr;
+          if (mapped === 'permission_denied' && !isNative()) {
+            markWebMicPermissionKnownGranted(false);
+          }
           if (session.primed) {
             clearWebStartConfirmTimer(session);
             session.earlyError = mapped;
@@ -3360,14 +3407,34 @@ export function needsPointerDownGesturePrime(): boolean {
 }
 
 /**
+ * Composer-specific variant of `needsPointerDownGesturePrime()` that fails closed for
+ * browser Web Speech unless mic permission is already known granted without prompting
+ * (via Permissions API or prior live capture), preventing quick/slow composer taps
+ * from triggering an OS/browser microphone permission prompt before hold confirmation.
+ * Explicit VoiceOverlay / mic-button interactions continue using `needsPointerDownGesturePrime()`.
+ */
+export function needsComposerHoldGesturePrime(): boolean {
+  if (!isAvailable()) return false;
+  if (hasOnlinePrimaryRemoteProvider() || isPcAppNativeSpeech() || isNative()) {
+    return needsPointerDownGesturePrime();
+  }
+  if (!isWebSpeechAvailable()) return false;
+  const isVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+  if (isVisible && (!isWebMicPermissionKnownGranted() || hasExpiredRemoteMicPermissionCache())) {
+    void probeRemoteMicPermission({ forceRefresh: hasExpiredRemoteMicPermissionCache() });
+  }
+  return isWebMicPermissionKnownGranted();
+}
+
+/**
  * Returns true when `pointerdown` on the composer can prime speech/audio capture at t=0
  * without running blocking main-thread AVAudioEngine setup/teardown on single keyboard taps.
  * Skips blocking `@capgo` `'system'` native prime (platform fallback recognizer / legacy
  * shell without `StreamingSpeech` `startWithoutPrompt()`), while keeping t=0 priming
- * enabled for `StreamingSpeech`, remote voice, and browser Web Speech.
+ * enabled for `StreamingSpeech`, remote voice, and permission-known browser Web Speech.
  */
 export function needsNonBlockingComposerPointerDownPrime(): boolean {
-  if (!needsPointerDownGesturePrime()) return false;
+  if (!needsComposerHoldGesturePrime()) return false;
   if (
     isCapacitorNative()
     && !isPcAppNativeSpeech()

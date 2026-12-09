@@ -4226,7 +4226,11 @@ describe('Web Mobile final drain', () => {
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
       expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(true);
 
-      // 3. Browser Web Speech: t=0 prime remains enabled!
+      // 3. Browser Web Speech: explicit direct gesture keeps needsPointerDownGesturePrime=true,
+      // while composer speculative prime (needsComposerHoldGesturePrime / needsNonBlockingComposerPointerDownPrime)
+      // fails closed until permission is known granted without prompting.
+      const remoteClient = await import('../../src/remote-voice-client.js');
+      remoteClient.resetRemoteVoiceClientForTesting();
       (globalThis as any).Capacitor = { isNativePlatform: () => false };
       class FakeWebSpeech {
         start = vi.fn();
@@ -4236,7 +4240,12 @@ describe('Web Mobile final drain', () => {
       (globalThis as any).SpeechRecognition = FakeWebSpeech;
       (globalThis as any).webkitSpeechRecognition = FakeWebSpeech;
       expect(VoiceInput.needsPointerDownGesturePrime()).toBe(true);
+      expect(VoiceInput.needsComposerHoldGesturePrime()).toBe(false);
+      expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(false);
+      remoteClient.markWebMicPermissionKnownGranted(true);
+      expect(VoiceInput.needsComposerHoldGesturePrime()).toBe(true);
       expect(VoiceInput.needsNonBlockingComposerPointerDownPrime()).toBe(true);
+      remoteClient.resetRemoteVoiceClientForTesting();
     } finally {
       VoiceInput.setVoiceRecognitionEngine('builtin');
       (globalThis as any).Capacitor = origCap;

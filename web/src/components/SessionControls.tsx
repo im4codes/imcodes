@@ -289,6 +289,7 @@ export const ATTACHMENT_BADGE_COLLAPSE_THRESHOLD = 3;
 export const ATTACHMENT_BADGE_COLLAPSED_VISIBLE_COUNT = 2;
 const VOICE_HOLD_TAP_GUARD_MS = 280;
 const VOICE_HOLD_EARLY_PRIME_DELAY_MS = 140;
+const VOICE_HOLD_EARLY_PRIME_RETRY_MS = 230;
 const VOICE_HOLD_UNFOCUSED_DELAY_MS = 350;
 const VOICE_HOLD_SLIDE_INTENT_MS = 180;
 const VOICE_HOLD_SLIDE_PROMOTE_PX = 24;
@@ -787,12 +788,42 @@ function computeVoiceHoldDropOffsetPx(
   return delta > 24 ? Math.min(delta, 560) : null;
 }
 
+const _localPrewarmSettlementListeners = new Set<() => void>();
+
+function notifyLocalPrewarmSettled(): void {
+  for (const listener of [..._localPrewarmSettlementListeners]) {
+    try {
+      listener();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function subscribeVoiceInputReadiness(listener: () => void): () => void {
+  _localPrewarmSettlementListeners.add(listener);
+  const subscribeFn = readVoiceInputMethod<(cb: () => void) => () => void>('subscribePrimeReadiness');
+  const unsubRemote = subscribeFn ? subscribeFn(listener) : null;
+  return () => {
+    _localPrewarmSettlementListeners.delete(listener);
+    if (typeof unsubRemote === 'function') {
+      try {
+        unsubRemote();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+}
+
 function prewarmVoiceInput(options?: { requestPermission?: boolean; forceRefresh?: boolean }): void {
   if (!Object.prototype.hasOwnProperty.call(VoiceInput, 'prewarm')) return;
   const fn = (VoiceInput as { prewarm?: (opts?: { requestPermission?: boolean; forceRefresh?: boolean }) => Promise<void> }).prewarm;
   if (typeof fn === 'function') {
     try {
-      void Promise.resolve(fn(options)).catch(() => {});
+      void Promise.resolve(fn(options))
+        .catch(() => {})
+        .finally(notifyLocalPrewarmSettled);
     } catch {
       /* ignore */
     }
@@ -806,6 +837,8 @@ function readVoiceInputMethod<T extends (...args: never[]) => unknown>(key: stri
 }
 
 function shouldPrimeVoiceInputEarlyHold(): boolean {
+  const composerFn = readVoiceInputMethod<() => boolean>('needsComposerHoldGesturePrime');
+  if (composerFn) return composerFn();
   const fn = readVoiceInputMethod<() => boolean>('needsPointerDownGesturePrime');
   if (fn) return fn();
   return shouldPrimeVoiceInputOnPointerDown();
@@ -3708,6 +3741,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ? formatRemoteVoiceFallbackReason(remoteVoiceFallbackNotice)
     : null;
   const voiceHoldEarlyPrimeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voiceHoldEarlyPrimeRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const voiceHoldReadinessUnsubRef = useRef<(() => void) | null>(null);
   const voiceHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldSlideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldStartTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -9657,11 +9692,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, []);
 
-  const clearVoiceHoldTimers = useCallback((preserveDrop = false) => {
+  const clearVoiceHoldEarlyPrime = useCallback(() => {
     if (voiceHoldEarlyPrimeTimerRef.current !== null) {
       clearTimeout(voiceHoldEarlyPrimeTimerRef.current);
       voiceHoldEarlyPrimeTimerRef.current = null;
     }
+    if (voiceHoldEarlyPrimeRetryTimerRef.current !== null) {
+      clearTimeout(voiceHoldEarlyPrimeRetryTimerRef.current);
+      voiceHoldEarlyPrimeRetryTimerRef.current = null;
+    }
+    if (voiceHoldReadinessUnsubRef.current !== null) {
+      const unsub = voiceHoldReadinessUnsubRef.current;
+      voiceHoldReadinessUnsubRef.current = null;
+      unsub();
+    }
+  }, []);
+
+  const clearVoiceHoldTimers = useCallback((preserveDrop = false) => {
+    clearVoiceHoldEarlyPrime();
     if (voiceHoldTimerRef.current !== null) {
       clearTimeout(voiceHoldTimerRef.current);
       voiceHoldTimerRef.current = null;
@@ -9676,7 +9724,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       voiceHoldRecognizingTimerRef.current = null;
     }
     if (!preserveDrop) clearVoiceHoldDropTimer();
-  }, [clearVoiceHoldDropTimer, clearVoiceHoldStartTimeout]);
+  }, [clearVoiceHoldDropTimer, clearVoiceHoldEarlyPrime, clearVoiceHoldStartTimeout]);
 
   const clearComposerVoiceWindowListeners = useCallback(() => {
     voiceWindowCleanupRef.current?.();
@@ -10762,18 +10810,48 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     clearVoiceHoldTimers(prior?.drainPromise != null);
     if (!didPrimeVoiceGestureRef.current) {
-      voiceHoldEarlyPrimeTimerRef.current = setTimeout(() => {
-        voiceHoldEarlyPrimeTimerRef.current = null;
-        if (voiceHoldPointerRef.current !== ptr || ptr.waitingForDrain) return;
-        if (!mountedRef.current || inputDisabledRef.current || voiceOpenRef.current) return;
-        if (didPrimeVoiceGestureRef.current) return;
-        if (!canPrimeForHold(voiceHoldTxRef.current)) return;
-        if (!shouldPrimeVoiceInputEarlyHold()) return;
+      const attemptLateSilentPrime = (allowBeforeDelay: boolean): boolean => {
+        if (
+          voiceHoldPointerRef.current !== ptr
+          || ptr.waitingForDrain
+          || !mountedRef.current
+          || inputDisabledRef.current
+          || voiceOpenRef.current
+        ) {
+          clearVoiceHoldEarlyPrime();
+          return false;
+        }
+        if (didPrimeVoiceGestureRef.current) {
+          clearVoiceHoldEarlyPrime();
+          return true;
+        }
+        if (!canPrimeForHold(voiceHoldTxRef.current)) return false;
+        const elapsed = Date.now() - ptr.downAt;
+        const ready = elapsed >= VOICE_HOLD_EARLY_PRIME_DELAY_MS
+          ? shouldPrimeVoiceInputEarlyHold()
+          : (allowBeforeDelay && shouldPrimeVoiceInputOnPointerDown());
+        if (!ready) return false;
         didPrimeVoiceGestureRef.current = primeVoiceInputGesture({
           deferAudioPause: true,
           projectKey: resolvedVoiceHotwordProjectKey,
         });
+        if (didPrimeVoiceGestureRef.current) {
+          clearVoiceHoldEarlyPrime();
+        }
+        return didPrimeVoiceGestureRef.current;
+      };
+
+      voiceHoldReadinessUnsubRef.current = subscribeVoiceInputReadiness(() => {
+        void attemptLateSilentPrime(true);
+      });
+      voiceHoldEarlyPrimeTimerRef.current = setTimeout(() => {
+        voiceHoldEarlyPrimeTimerRef.current = null;
+        void attemptLateSilentPrime(false);
       }, VOICE_HOLD_EARLY_PRIME_DELAY_MS);
+      voiceHoldEarlyPrimeRetryTimerRef.current = setTimeout(() => {
+        voiceHoldEarlyPrimeRetryTimerRef.current = null;
+        void attemptLateSilentPrime(false);
+      }, VOICE_HOLD_EARLY_PRIME_RETRY_MS);
     }
 
     voiceHoldTimerRef.current = setTimeout(() => {
@@ -10784,6 +10862,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     voiceOpen,
     activateComposerVoiceHold,
     attachComposerVoiceWindowListeners,
+    clearVoiceHoldEarlyPrime,
     clearVoiceHoldTimers,
     flushDeferredPrimeCancel,
     resolvedVoiceHotwordProjectKey,
@@ -12786,6 +12865,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       setComposerFocused((prev) => (prev === composerFocusedRef.current ? prev : composerFocusedRef.current));
     }
   }, [voiceHoldReady]);
+
+  useEffect(() => {
+    if (inputDisabled || voiceOpen) {
+      clearVoiceHoldEarlyPrime();
+    }
+  }, [clearVoiceHoldEarlyPrime, inputDisabled, voiceOpen]);
 
   useEffect(() => {
     if (!voiceHoldReady || typeof document === 'undefined' || typeof window === 'undefined') return;
