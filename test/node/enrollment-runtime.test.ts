@@ -406,15 +406,32 @@ describe('controlled node enrollment and runtime', () => {
   it('tells the server which daemons share its computer: after authenticating, and again only when that changes', async () => {
     const socket = new MockSocket();
     let bound = ['daemon-a'];
-    const discoverLocalDaemons = vi.fn(async () => bound);
+    const pendingScans: Array<Promise<string[]>> = [];
+    const discoverLocalDaemons = vi.fn(() => {
+      const scan = Promise.resolve(bound);
+      pendingScans.push(scan);
+      return scan;
+    });
+    const flushScans = async (): Promise<void> => {
+      while (pendingScans.length > 0) {
+        await Promise.all(pendingScans.splice(0));
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+    };
     let now = 1_000_000;
-    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     const runtime = createControlledNodeRuntime({
       serverUrl: 'https://im.example',
       serverId: 'controlled-1',
       token: 'secret',
       nodeRole: NODE_ROLE.CONTROLLED,
-    }, () => socket, { discoverLocalDaemons, cleanupLegacyUpgradeRescue: async () => {} });
+    }, () => socket, {
+      platform: 'linux',
+      arch: 'x64',
+      now: () => now,
+      discoverLocalDaemons,
+      cleanupLegacyUpgradeRescue: async () => {},
+      installMacosRemoteDesktopComponents: async () => false,
+    });
     const reports = () => socket.sent
       .map((frame) => JSON.parse(frame) as Record<string, unknown>)
       .filter((frame) => frame.type === DAEMON_MSG.CONTROLLED_NODE_LOCAL_DAEMONS);
@@ -425,27 +442,31 @@ describe('controlled node enrollment and runtime', () => {
       expect(discoverLocalDaemons).not.toHaveBeenCalled();
 
       socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await flushScans();
       await vi.waitFor(() => expect(reports()).toEqual([
         { type: DAEMON_MSG.CONTROLLED_NODE_LOCAL_DAEMONS, serverIds: ['daemon-a'] },
       ]));
-      expect(discoverLocalDaemons).toHaveBeenCalled();
+      expect(discoverLocalDaemons).toHaveBeenCalledTimes(1);
 
       // Every 5 s heartbeat is not a rescan.
       socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await flushScans();
       expect(discoverLocalDaemons).toHaveBeenCalledTimes(1);
 
       // A later rescan that finds the same daemons sends nothing new.
       now += CONTROLLED_NODE_LOCAL_DAEMONS_RESCAN_MS;
       socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
-      await vi.waitFor(() => expect(discoverLocalDaemons).toHaveBeenCalledTimes(2));
-      // Let that scan settle completely (its result handling is a promise chain).
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(discoverLocalDaemons).toHaveBeenCalledTimes(2);
+      // Let that scan and its .finally() continuation settle completely before advancing `now`.
+      await flushScans();
       expect(reports()).toHaveLength(1);
 
       // A daemon installed after the node is reported on the next rescan.
       bound = ['daemon-a', 'daemon-b'];
       now += CONTROLLED_NODE_LOCAL_DAEMONS_RESCAN_MS;
       socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      expect(discoverLocalDaemons).toHaveBeenCalledTimes(3);
+      await flushScans();
       await vi.waitFor(() => expect(reports()).toHaveLength(2));
       expect(reports()[1]).toEqual({
         type: DAEMON_MSG.CONTROLLED_NODE_LOCAL_DAEMONS,
@@ -453,7 +474,6 @@ describe('controlled node enrollment and runtime', () => {
       });
     } finally {
       runtime.stop();
-      clock.mockRestore();
     }
   });
 
@@ -520,7 +540,9 @@ describe('controlled node enrollment and runtime', () => {
       });
       const runtime = createControlledNodeRuntime({
         serverUrl: 'https://im.example', serverId: 'fallback-1', token: 'secret', nodeRole: NODE_ROLE.CONTROLLED,
-      }, (url) => { urls.push(url); const socket = new MockSocket(); sockets.push(socket); return socket; }, { endpoints });
+      }, (url) => { urls.push(url); const socket = new MockSocket(); sockets.push(socket); return socket; }, {
+        platform: 'linux', arch: 'x64', endpoints, installMacosRemoteDesktopComponents: async () => false,
+      });
       runtime.start();
       // three connection timeouts on the enrolled address (20 s each plus the retry delay)
       for (let guard = 0; guard < 40 && urls.length < 4; guard += 1) await vi.advanceTimersByTimeAsync(5_000);
@@ -553,7 +575,9 @@ describe('controlled node enrollment and runtime', () => {
       const onHeartbeatAck = vi.fn();
       const runtime = createControlledNodeRuntime({
         serverUrl: 'https://im.example', serverId: 'mismatch-1', token: 'secret', nodeRole: NODE_ROLE.CONTROLLED,
-      }, (url) => { urls.push(url); const socket = new MockSocket(); sockets.push(socket); return socket; }, { endpoints, onAuthenticated, onHeartbeatAck });
+      }, (url) => { urls.push(url); const socket = new MockSocket(); sockets.push(socket); return socket; }, {
+        platform: 'linux', arch: 'x64', endpoints, onAuthenticated, onHeartbeatAck, installMacosRemoteDesktopComponents: async () => false,
+      });
       runtime.start();
       for (let guard = 0; guard < 40 && urls.length < 4; guard += 1) await vi.advanceTimersByTimeAsync(5_000);
       expect(urls[3]).toContain('proxy.example');
@@ -583,7 +607,12 @@ describe('controlled node enrollment and runtime', () => {
       serverId: 'controlled-1',
       token: 'secret',
       nodeRole: NODE_ROLE.CONTROLLED,
-    }, () => socket, { onAuthenticated, onHeartbeatAck, cleanupLegacyUpgradeRescue });
+    }, () => socket, {
+      onAuthenticated,
+      onHeartbeatAck,
+      cleanupLegacyUpgradeRescue,
+      installMacosRemoteDesktopComponents: async () => false,
+    });
     runtime.start();
     socket.open();
 
@@ -2718,6 +2747,7 @@ describe('controlled node enrollment and runtime', () => {
       token: 'secret',
       nodeRole: NODE_ROLE.CONTROLLED,
     }, () => socket, {
+      installMacosRemoteDesktopComponents: async () => false,
       onAuthenticationError,
       onAuthenticated: () => markServiceHealthy(journalPath, 7, {
         isStableRuntime: () => true,
@@ -2827,7 +2857,13 @@ describe('controlled node enrollment and runtime', () => {
       serverId: 'controlled-1',
       token: 'secret',
       nodeRole: NODE_ROLE.CONTROLLED,
-    }, () => sockets.shift()!, { onAuthenticated: persistHealthy, onAuthenticationError });
+    }, () => sockets.shift()!, {
+      platform: 'linux',
+      arch: 'x64',
+      onAuthenticated: persistHealthy,
+      onAuthenticationError,
+      installMacosRemoteDesktopComponents: async () => false,
+    });
     runtime.start();
     firstSocket.open();
 
@@ -2881,7 +2917,7 @@ describe('recovered upgrade failure reporting', () => {
     const readPreviousUpgradeFailure = vi.fn(async () => ({ targetVersion: '2026.9.4544-dev.5197' }));
     const runtime = createControlledNodeRuntime({
       serverUrl: 'https://im.example', serverId: 'controlled-1', token: 'secret', nodeRole: NODE_ROLE.CONTROLLED,
-    }, () => socket, { platform, readPreviousUpgradeFailure });
+    }, () => socket, { platform, readPreviousUpgradeFailure, installMacosRemoteDesktopComponents: async () => false });
     runtime.start();
     socket.open();
     socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));

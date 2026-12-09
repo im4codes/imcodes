@@ -2040,7 +2040,7 @@ export function createControlledNodeRuntime(
   let localDaemonsScannedAt = Number.NEGATIVE_INFINITY;
   let localDaemonsScanInFlight = false;
   const reportLocalDaemonsIfDue = (): void => {
-    const now = Date.now();
+    const now = options.now?.() ?? Date.now();
     if (localDaemonsScanInFlight
       || now - localDaemonsScannedAt < CONTROLLED_NODE_LOCAL_DAEMONS_RESCAN_MS) return;
     localDaemonsScannedAt = now;
