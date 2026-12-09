@@ -3779,6 +3779,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     x: number;
     y: number;
     moved: boolean;
+    holdActivated: boolean;
     preFocusCaret: { node: Node; offset: number } | null;
   } | null>(null);
   const skipZoomCaretOnNextClickRef = useRef(false);
@@ -3831,6 +3832,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const touchTapCompatShieldCleanupRef = useRef<(() => void) | null>(null);
   const suppressComposerClickFocusRef = useRef(false);
   const suppressComposerClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const postVoiceHoldClickGuardUntilRef = useRef(0);
   const suppressNextVoiceButtonClickRef = useRef(false);
   const suppressNextVoiceButtonClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressAutoDictateUntilBlurRef = useRef(false);
@@ -9570,7 +9572,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const maybeTriggerAutoDictateOnComposerActivation = useCallback((userInitiated: boolean) => {
     if (!userInitiated || inputDisabledRef.current || !VoiceInput.isAvailable()) return;
-    if (voiceHoldPendingRef.current || voiceHoldActiveRef.current || inlineVoiceActiveRef.current) return;
+    const activeHoldTx = voiceHoldTxRef.current;
+    const hasLiveVoiceHold = !!activeHoldTx
+      && (activeHoldTx.phase === 'starting' || activeHoldTx.phase === 'recording' || activeHoldTx.phase === 'ended');
+    if (
+      voiceHoldPendingRef.current
+      || voiceHoldActiveRef.current
+      || hasLiveVoiceHold
+      || inlineVoiceActiveRef.current
+      || composerTapStateRef.current?.holdActivated
+      || Date.now() < postVoiceHoldClickGuardUntilRef.current
+    ) {
+      return;
+    }
     const pref = autoDictatePrefRef.current;
     if (!pref.loaded) return;
     if (pref.value === null) {
@@ -9803,6 +9817,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       voiceHoldRecognizingTimerRef.current = null;
       if (voiceHoldActiveRef.current) setVoiceHoldRecognizing(false);
     }, durationMs);
+  }, []);
+
+  const armPostVoiceHoldClickSuppression = useCallback((suppressFocus: boolean) => {
+    postVoiceHoldClickGuardUntilRef.current = Date.now() + 600;
+    if (!suppressFocus) return;
+    suppressComposerClickFocusRef.current = true;
+    if (suppressComposerClickTimerRef.current !== null) {
+      clearTimeout(suppressComposerClickTimerRef.current);
+    }
+    suppressComposerClickTimerRef.current = setTimeout(() => {
+      suppressComposerClickTimerRef.current = null;
+      suppressComposerClickFocusRef.current = false;
+    }, 500);
   }, []);
 
   const releaseVoiceHoldInteraction = useCallback((preserveDrop = false) => {
@@ -10085,6 +10112,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearTimeout(suppressComposerClickTimerRef.current);
       suppressComposerClickTimerRef.current = null;
     }
+    suppressAutoDictateUntilBlurRef.current = true;
+    armPostVoiceHoldClickSuppression(false);
     if (protectTouchCompat && !inputDisabledRef.current) {
       armTouchTapCompatMouseShield();
     }
@@ -10097,6 +10126,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [
     activeSession?.name,
     activeSessionIncognito,
+    armPostVoiceHoldClickSuppression,
     armTouchTapCompatMouseShield,
     draftKey,
     fillInput,
@@ -10154,9 +10184,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         try { await VoiceInput.stopListening({ abort: true }); } catch { /* Already released the UI. */ }
       })();
     }
+    armPostVoiceHoldClickSuppression(false);
     voiceHoldTxRef.current = null;
     resetVoiceHoldInteractionState();
-  }, [clearDeferredPrimeCancel, rescueVoiceHoldToComposer, resetVoiceHoldInteractionState]);
+  }, [armPostVoiceHoldClickSuppression, clearDeferredPrimeCancel, rescueVoiceHoldToComposer, resetVoiceHoldInteractionState]);
   voiceHoldInterruptHandlerRef.current = retireOrphanedVoiceHold;
 
   // Lifecycle events must still be observed after pointer listeners detach for the final drain.
@@ -10181,6 +10212,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   ): Promise<void> => {
     if (tx.drainPromise !== null) return tx.drainPromise;
 
+    const didPreRecordingFallback =
+      !tx.didStartRecording
+      && (outcome === 'failed' || outcome === 'cancel');
+    armPostVoiceHoldClickSuppression(!didPreRecordingFallback);
+
     const shouldKeepHudForDrain = outcome === 'send' || outcome === 'edit';
     if (shouldKeepHudForDrain) {
       releaseVoiceHoldInteraction();
@@ -10196,9 +10232,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Any hold that never succeeded in active capture falls back to typing focus
     // (regardless of slide zone), whereas explicit slide-to-cancel after active
     // recording stops cleanly without popping open the keyboard.
-    const didPreRecordingFallback =
-      !tx.didStartRecording
-      && (outcome === 'failed' || outcome === 'cancel');
     if (didPreRecordingFallback) {
       fallbackToComposerClick(tx.pointerType);
     }
@@ -10389,6 +10422,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     return tx.drainPromise;
   }, [
+    armPostVoiceHoldClickSuppression,
     closeVoiceHoldHud,
     fallbackToComposerClick,
     handleVoiceSend,
@@ -10453,6 +10487,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
 
     // Dismiss any active keyboard, selection, or iOS magnifying loupe before starting voice capture.
+    suppressAutoDictateUntilBlurRef.current = false;
+    suppressComposerClickFocusRef.current = false;
+    if (suppressComposerClickTimerRef.current !== null) {
+      clearTimeout(suppressComposerClickTimerRef.current);
+      suppressComposerClickTimerRef.current = null;
+    }
     updateComposerFocused(false);
     applyComposerVoiceTouchLock(divRef.current, true);
     try { divRef.current?.blur(); } catch { /* ignore */ }
@@ -10492,6 +10532,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
     voiceHoldTxRef.current = tx;
     voiceHoldActiveRef.current = true;
+    if (composerTapStateRef.current) {
+      composerTapStateRef.current.holdActivated = true;
+    }
+    armPostVoiceHoldClickSuppression(false);
     voiceHoldZoneRef.current = 'send';
     voiceHoldLiveAudioRef.current = false;
     voiceHoldDragXRef.current = 0;
@@ -10769,7 +10813,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         && !(tapX === 0 && tapY === 0)
         ? resolveContentEditableCaretAtPoint(el, tapX, tapY)
         : null;
-      composerTapStateRef.current = { x: tapX, y: tapY, moved: false, preFocusCaret };
+      composerTapStateRef.current = { x: tapX, y: tapY, moved: false, holdActivated: false, preFocusCaret };
+      postVoiceHoldClickGuardUntilRef.current = 0;
+      if (!isAlreadyFocused) {
+        suppressAutoDictateUntilBlurRef.current = false;
+      }
     }
     suppressComposerClickFocusRef.current = false;
     if (suppressComposerClickTimerRef.current !== null) {
@@ -11088,6 +11136,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     event.preventDefault();
     if ((cancelled || tx.error !== null) && !tx.didStartRecording) {
+      armPostVoiceHoldClickSuppression(false);
       try { divRef.current?.blur(); } catch { /* ignore */ }
       void finalizeVoiceHold(tx, 'failed');
       return;
@@ -11096,17 +11145,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       retireOrphanedVoiceHold();
       return;
     }
-    suppressComposerClickFocusRef.current = true;
-    if (suppressComposerClickTimerRef.current !== null) {
-      clearTimeout(suppressComposerClickTimerRef.current);
-    }
-    suppressComposerClickTimerRef.current = setTimeout(() => {
-      suppressComposerClickTimerRef.current = null;
-      suppressComposerClickFocusRef.current = false;
-    }, 80);
+    armPostVoiceHoldClickSuppression(true);
     try { divRef.current?.blur(); } catch { /* ignore */ }
     void finalizeVoiceHold(tx, tx.error !== null ? 'failed' : tx.zone);
-  }, [armTouchTapCompatMouseShield, clearComposerVoiceWindowListeners, fallbackToComposerClick, finalizeVoiceHold, retireOrphanedVoiceHold]);
+  }, [
+    armPostVoiceHoldClickSuppression,
+    armTouchTapCompatMouseShield,
+    clearComposerVoiceWindowListeners,
+    fallbackToComposerClick,
+    finalizeVoiceHold,
+    retireOrphanedVoiceHold,
+  ]);
 
   voicePointerMoveHandlerRef.current = handleComposerVoicePointerMove;
   voicePointerEndHandlerRef.current = handleComposerVoicePointerEnd;
@@ -11153,6 +11202,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       suppressNextVoiceButtonClickRef.current = false;
       suppressComposerClickFocusRef.current = false;
+      postVoiceHoldClickGuardUntilRef.current = 0;
       disarmTouchTapCompatMouseShield();
       clearVoiceHoldTimers();
       clearComposerVoiceWindowListeners();
@@ -15772,7 +15822,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   placeContentEditableCaretAtPoint(el, clickX, clickY);
                 }
               }
-              maybeTriggerAutoDictateOnComposerActivation(!tapState?.moved && (event.button === undefined || event.button === 0));
+              const postHoldClickBlocked = !!tapState?.holdActivated || Date.now() < postVoiceHoldClickGuardUntilRef.current;
+              maybeTriggerAutoDictateOnComposerActivation(
+                !postHoldClickBlocked && !tapState?.moved && (event.button === undefined || event.button === 0),
+              );
             }}
             onPointerDown={handleComposerVoicePointerDown}
             onPointerMove={handleComposerVoicePointerMove}

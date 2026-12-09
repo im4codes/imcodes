@@ -14873,5 +14873,199 @@ afterEach(() => {
       expect(document.activeElement).toBe(input2);
       expect(screen.getByTestId('auto-dictate-prompt')).toBeTruthy();
     });
+
+    it('never triggers auto-dictate or prompt on mobile hold-to-talk (send, cancel, edit, post-activation fail) or delayed synthetic clicks up to 450ms, while rapid subsequent short taps still work', async () => {
+      const dispatchTouchPointer = (el: Element, type: string, clientX: number, clientY: number, pointerId: number) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        Object.assign(ev, { clientX, clientY, pointerId, pointerType: 'touch', isPrimary: true, button: 0 });
+        fireEvent(el, ev);
+      };
+
+      const startInlineCallCount = () => (voiceOverlayMock.startListening?.mock.calls ?? []).filter(
+        (args) => Boolean((args[3] as { interruptPendingStop?: boolean } | undefined)?.interruptPendingStop),
+      ).length;
+
+      const mountMobile = async (prefValue: true | null, serverId: string) => {
+        __resetPrefCacheForTests();
+        voiceOverlayMock.startListening?.mockClear();
+        voiceOverlayMock.stopListening?.mockClear();
+        voiceOverlayMock.props = null;
+        Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+        getUserPrefMock.mockImplementation(async (key: unknown) => (
+          key === PREF_KEY_AUTO_DICTATE_ON_FOCUS ? prefValue : null
+        ));
+        const view = render(
+          <SessionControls ws={makeWs() as any} serverId={serverId} activeSession={makeSession()} quickData={makeQuickData() as any} />,
+        );
+        await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        return view;
+      };
+
+      // 1. pref === true: send, cancel, edit, post-activation failure + delayed synthetic clicks (100ms, 250ms, 450ms) never trigger inline auto-dictate; send/cancel never refocus; rapid subsequent tap at 150ms still works
+      const viewTrue = await mountMobile(true, 'srv-hold-true');
+      const inputTrue = screen.getByRole('textbox') as HTMLDivElement;
+      vi.useFakeTimers();
+      try {
+        // (a) SEND hold
+        dispatchTouchPointer(inputTrue, 'pointerdown', 180, 500, 101);
+        await vi.advanceTimersByTimeAsync(360);
+        expect(document.querySelector('.voice-hold-hud')).toBeTruthy();
+        voiceOverlayMock.onListeningChange?.(true);
+        voiceOverlayMock.onResult?.('send hold text', true);
+        dispatchTouchPointer(inputTrue, 'pointerup', 180, 500, 101);
+        expect(document.activeElement).not.toBe(inputTrue);
+        for (const delta of [100, 150, 200]) {
+          await vi.advanceTimersByTimeAsync(delta);
+          fireEvent.click(inputTrue, { button: 0, clientX: 180, clientY: 500 });
+          expect(document.activeElement).not.toBe(inputTrue);
+          expect(document.querySelector('.btn-voice-inline-active')).toBeNull();
+          expect(startInlineCallCount()).toBe(0);
+        }
+
+        // (b) CANCEL hold (slide left <= -56px)
+        await vi.advanceTimersByTimeAsync(200);
+        dispatchTouchPointer(inputTrue, 'pointerdown', 180, 500, 102);
+        await vi.advanceTimersByTimeAsync(360);
+        expect(document.querySelector('.voice-hold-hud')).toBeTruthy();
+        voiceOverlayMock.onListeningChange?.(true);
+        dispatchTouchPointer(inputTrue, 'pointermove', 60, 500, 102);
+        dispatchTouchPointer(inputTrue, 'pointerup', 60, 500, 102);
+        expect(document.activeElement).not.toBe(inputTrue);
+        for (const delta of [100, 150, 200]) {
+          await vi.advanceTimersByTimeAsync(delta);
+          fireEvent.click(inputTrue, { button: 0, clientX: 60, clientY: 500 });
+          expect(document.activeElement).not.toBe(inputTrue);
+          expect(document.querySelector('.btn-voice-inline-active')).toBeNull();
+          expect(startInlineCallCount()).toBe(0);
+        }
+
+        // (c) EDIT hold (slide right >= +56px) opens VoiceOverlay without activating continuous auto-dictation on delayed clicks
+        await vi.advanceTimersByTimeAsync(200);
+        dispatchTouchPointer(inputTrue, 'pointerdown', 180, 500, 103);
+        await vi.advanceTimersByTimeAsync(360);
+        expect(document.querySelector('.voice-hold-hud')).toBeTruthy();
+        voiceOverlayMock.onListeningChange?.(true);
+        voiceOverlayMock.onResult?.('edit hold text', true);
+        dispatchTouchPointer(inputTrue, 'pointermove', 300, 500, 103);
+        dispatchTouchPointer(inputTrue, 'pointerup', 300, 500, 103);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(screen.getByText('voice-overlay-close')).toBeTruthy();
+        for (const delta of [100, 150, 200]) {
+          await vi.advanceTimersByTimeAsync(delta);
+          fireEvent.click(inputTrue, { button: 0, clientX: 300, clientY: 500 });
+          expect(document.querySelector('.btn-voice-inline-active')).toBeNull();
+          expect(startInlineCallCount()).toBe(0);
+        }
+        fireEvent.click(screen.getByText('voice-overlay-close'));
+        act(() => inputTrue.blur());
+        await vi.advanceTimersByTimeAsync(200);
+
+        // (d) Post-activation failure during active recording + delayed clicks
+        let errorCb: ((err: string) => void) | undefined;
+        voiceOverlayMock.startListening?.mockImplementationOnce(async (onResult, onListeningChange, onError) => {
+          voiceOverlayMock.onResult = onResult;
+          voiceOverlayMock.onListeningChange = onListeningChange ?? null;
+          errorCb = onError;
+          onListeningChange?.(true);
+          return true;
+        });
+        dispatchTouchPointer(inputTrue, 'pointerdown', 180, 500, 104);
+        await vi.advanceTimersByTimeAsync(360);
+        expect(document.querySelector('.voice-hold-hud')).toBeTruthy();
+        voiceOverlayMock.onResult?.('rescued hold text', true);
+        act(() => { errorCb?.('network'); });
+        dispatchTouchPointer(inputTrue, 'pointerup', 180, 500, 104);
+        expect(inputTrue.textContent).toContain('rescued hold text');
+        for (const delta of [100, 150, 200]) {
+          await vi.advanceTimersByTimeAsync(delta);
+          fireEvent.click(inputTrue, { button: 0, clientX: 180, clientY: 500 });
+          expect(document.querySelector('.btn-voice-inline-active')).toBeNull();
+          expect(startInlineCallCount()).toBe(0);
+        }
+
+        // (e) Rapid genuine short tap 150ms after a completed SEND hold STILL starts inline auto-dictation cleanly
+        await vi.advanceTimersByTimeAsync(200);
+        act(() => inputTrue.blur());
+        dispatchTouchPointer(inputTrue, 'pointerdown', 180, 500, 105);
+        await vi.advanceTimersByTimeAsync(360);
+        expect(document.querySelector('.voice-hold-hud')).toBeTruthy();
+        voiceOverlayMock.onListeningChange?.(true);
+        voiceOverlayMock.onResult?.('quick follow up', true);
+        dispatchTouchPointer(inputTrue, 'pointerup', 180, 500, 105);
+        await vi.advanceTimersByTimeAsync(150);
+        dispatchTouchPointer(inputTrue, 'pointerdown', 20, 20, 106);
+        dispatchTouchPointer(inputTrue, 'pointerup', 20, 20, 106);
+        fireEvent.click(inputTrue, { button: 0, clientX: 20, clientY: 20 });
+        expect(startInlineCallCount()).toBe(1);
+        expect(document.querySelector('.btn-voice-inline-active')).toBeTruthy();
+      } finally {
+        vi.useRealTimers();
+        viewTrue.unmount();
+      }
+
+      // 2. pref === null: send hold + pre-recording permission failure hold never surface auto-dictate-prompt across delayed clicks up to 450ms; subsequent genuine short tap at 150ms still surfaces prompt cleanly
+      const viewNull = await mountMobile(null, 'srv-hold-null');
+      const inputNull = screen.getByRole('textbox') as HTMLDivElement;
+      vi.useFakeTimers();
+      try {
+        // Send hold with delayed clicks
+        dispatchTouchPointer(inputNull, 'pointerdown', 180, 500, 201);
+        await vi.advanceTimersByTimeAsync(360);
+        expect(document.querySelector('.voice-hold-hud')).toBeTruthy();
+        voiceOverlayMock.onListeningChange?.(true);
+        dispatchTouchPointer(inputNull, 'pointerup', 180, 500, 201);
+        for (const delta of [100, 150, 200]) {
+          await vi.advanceTimersByTimeAsync(delta);
+          fireEvent.click(inputNull, { button: 0, clientX: 180, clientY: 500 });
+          expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+          expect(document.activeElement).not.toBe(inputNull);
+        }
+
+        // Pre-recording permission failure after hold HUD activation keeps keyboard focus intact without surfacing auto-dictate-prompt
+        await vi.advanceTimersByTimeAsync(200);
+        let resolveStart!: (ok: boolean) => void;
+        voiceOverlayMock.startListening?.mockImplementationOnce(() => new Promise<boolean>((r) => {
+          resolveStart = r;
+        }));
+        dispatchTouchPointer(inputNull, 'pointerdown', 180, 500, 202);
+        await vi.advanceTimersByTimeAsync(360);
+        expect(document.querySelector('.voice-hold-hud')).toBeTruthy();
+        await act(async () => {
+          resolveStart(false);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        dispatchTouchPointer(inputNull, 'pointerup', 180, 500, 202);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(document.activeElement).toBe(inputNull);
+        await vi.advanceTimersByTimeAsync(100);
+        fireEvent.click(inputNull, { button: 0, clientX: 180, clientY: 500 });
+        await vi.advanceTimersByTimeAsync(200);
+        fireEvent.click(inputNull, { button: 0, clientX: 180, clientY: 500 });
+        expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+
+        // Blur and wait 200ms, then send hold + 150ms rapid short tap -> prompt appears cleanly
+        act(() => inputNull.blur());
+        await vi.advanceTimersByTimeAsync(200);
+        dispatchTouchPointer(inputNull, 'pointerdown', 180, 500, 203);
+        await vi.advanceTimersByTimeAsync(360);
+        expect(document.querySelector('.voice-hold-hud')).toBeTruthy();
+        voiceOverlayMock.onListeningChange?.(true);
+        dispatchTouchPointer(inputNull, 'pointerup', 180, 500, 203);
+        await vi.advanceTimersByTimeAsync(150);
+        dispatchTouchPointer(inputNull, 'pointerdown', 20, 20, 204);
+        dispatchTouchPointer(inputNull, 'pointerup', 20, 20, 204);
+        fireEvent.click(inputNull, { button: 0, clientX: 20, clientY: 20 });
+        expect(screen.getByTestId('auto-dictate-prompt')).toBeTruthy();
+      } finally {
+        vi.useRealTimers();
+        viewNull.unmount();
+      }
+    });
   });
 });
