@@ -43,7 +43,7 @@ import { EmbeddingStatusIcon } from './EmbeddingStatusIcon.js';
 import { SharedStateIndicator } from './SharedStateIndicator.js';
 import type { SharedStateSummary } from '../tab-sharing-ui.js';
 import type { EmbeddingStatus } from '@shared/embedding-status.js';
-import { SUBSESSION_BAR_MAX_EXPANDED_CARDS } from '@shared/scale-limits.js';
+import { SUBSESSION_BAR_MAX_EXPANDED_CARDS, SUBSESSION_BAR_MOBILE_MAX_EXPANDED_CARDS } from '@shared/scale-limits.js';
 import type { DiskUsage } from '@shared/disk-usage.js';
 import type { MemoryShortRefHealth } from '@shared/memory-short-ref-health.js';
 import { formatDaemonVersionMobile, formatDaemonVersionShort, getBuildTimeCompact } from '../util/format-version.js';
@@ -1210,9 +1210,10 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const currentExpandedPreviewBudget = expandedPreviewKeyRef.current === orderedSessionIdsKey
     ? expandedPreviewBudget
     : EXPANDED_PREVIEW_INITIAL_COUNT;
+  const maxExpandedCards = isMobile ? SUBSESSION_BAR_MOBILE_MAX_EXPANDED_CARDS : SUBSESSION_BAR_MAX_EXPANDED_CARDS;
   const { cardSessions: expandedCardSessions, overflowSessions: expandedOverflowSessions } = useMemo(
-    () => selectPrioritizedExpandedSessions(orderedSessions, openIds, focusedSubId, SUBSESSION_BAR_MAX_EXPANDED_CARDS),
-    [orderedSessions, openIds, focusedSubId],
+    () => selectPrioritizedExpandedSessions(orderedSessions, openIds, focusedSubId, maxExpandedCards),
+    [orderedSessions, openIds, focusedSubId, maxExpandedCards],
   );
   const hydratedExpandedPreviewIds = useMemo(
     () => new Set(expandedCardSessions.slice(0, currentExpandedPreviewBudget).map((sub) => sub.id)),

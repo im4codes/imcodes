@@ -111,6 +111,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'preac
 import type { WsClient, TimelineEvent, ServerMessage } from '../ws-client.js';
 import { TimelineDB, type DrainCursor } from '../timeline-db.js';
 import {
+  compactSubscribedTimelineStores,
   evictTimelineStoreIfIdle,
   getTimelineStore,
   hasTimelineStoreSubscribers,
@@ -118,6 +119,7 @@ import {
   setOnTimelineStoreIdle,
   __resetTimelineStoresForTests,
 } from '../stores/timeline-store.js';
+import { isConstrainedMobileRuntime } from '../native-platform.js';
 import {
   getTimelineHistoryMeta,
   isTimelineHistoryCanonicalOrdered,
@@ -238,6 +240,11 @@ sharedDb.open().catch(() => {});
 // render immediately from in-memory state without waiting for IDB or network.
 // Canonical per-session stores prevent duplicate merge/cache work across panes.
 const MAX_CACHED_SESSIONS = 24;
+const MAX_MOBILE_CACHED_SESSIONS = 6;
+
+function getMaxCachedSessions(): number {
+  return isConstrainedMobileRuntime() ? MAX_MOBILE_CACHED_SESSIONS : MAX_CACHED_SESSIONS;
+}
 const eventsCache = new Map<string, TimelineEvent[]>();
 interface VerifiedTimelineCursor {
   epoch: number;
@@ -554,6 +561,12 @@ export function __setStaleWindowPeekMinAgeMsForTests(ms: number | null): void {
 /** The peek is a handful of messages; a small budget keeps its reply tiny on a mobile link. */
 const STALE_WINDOW_PEEK_BUDGET_BYTES = 256 * 1024;
 const MAX_HISTORY_EVENTS = 2000;
+const MAX_MOBILE_HISTORY_EVENTS = 400;
+const MAX_MOBILE_MEMORY_WARNING_TAIL = 120;
+
+function getMaxHistoryEvents(): number {
+  return isConstrainedMobileRuntime() ? MAX_MOBILE_HISTORY_EVENTS : MAX_HISTORY_EVENTS;
+}
 /**
  * Conversation rows and tool/state rows have separate in-memory budgets.  A
  * generic newest-N merge lets a burst of tool results evict an older
@@ -574,11 +587,12 @@ const MAX_PIN_CONTEXT_EVENTS = MESSAGE_PIN_LIMITS.CONTEXT_EVENTS_BEFORE
  * message. Keep the larger bounded history window until the session changes.
  */
 function retainedTimelineMergeLimit(...eventSets: readonly TimelineEvent[][]): number {
-  if (eventSets.some((events) => events.length > MAX_HISTORY_EVENTS)) {
-    return MAX_HISTORY_EVENTS + MAX_PIN_CONTEXT_EVENTS;
+  const maxHistory = getMaxHistoryEvents();
+  if (eventSets.some((events) => events.length > maxHistory)) {
+    return maxHistory + MAX_PIN_CONTEXT_EVENTS;
   }
   return eventSets.some((events) => events.length > MAX_MEMORY_EVENTS)
-    ? MAX_HISTORY_EVENTS
+    ? maxHistory
     : MAX_MEMORY_EVENTS;
 }
 /**
@@ -589,7 +603,9 @@ function retainedTimelineMergeLimit(...eventSets: readonly TimelineEvent[][]): n
 // Expanded windows retain an independent text tail, but each window still has
 // one bounded budget. Text is selected first inside this budget so a dense
 // tool burst cannot evict the conversation history.
-const MAX_WINDOW_CACHED_EVENTS = MAX_HISTORY_EVENTS + MAX_TEXT_MEMORY_EVENTS + MAX_PIN_CONTEXT_EVENTS;
+function getMaxWindowCachedEvents(): number {
+  return getMaxHistoryEvents() + MAX_TEXT_MEMORY_EVENTS + MAX_PIN_CONTEXT_EVENTS;
+}
 
 function isTimelineTextHistoryEvent(event: TimelineEvent): boolean {
   return (TIMELINE_TEXT_HISTORY_EVENT_TYPES as readonly string[]).includes(event.type);
@@ -634,7 +650,7 @@ function mergeTimelineEventsForWindow(
     incomingEvents,
     maxDetailEvents,
     maxTextEvents,
-    MAX_WINDOW_CACHED_EVENTS,
+    getMaxWindowCachedEvents(),
   );
 }
 
@@ -1058,9 +1074,10 @@ function flushAndEvictCacheKeyResources(cacheKey: string): void {
 }
 
 function enforceEventsCacheLimit(protectedKey?: string): void {
-  if (eventsCache.size <= MAX_CACHED_SESSIONS) return;
+  const maxSessions = getMaxCachedSessions();
+  if (eventsCache.size <= maxSessions) return;
   for (const key of eventsCache.keys()) {
-    if (eventsCache.size <= MAX_CACHED_SESSIONS) break;
+    if (eventsCache.size <= maxSessions) break;
     if (key === protectedKey || hasTimelineStoreSubscribers(key)) continue;
     flushAndEvictCacheKeyResources(key);
   }
@@ -1106,8 +1123,9 @@ function getCachedEvents(cacheKey: string): TimelineEvent[] | undefined {
 }
 
 function boundCachedEvents(events: TimelineEvent[]): TimelineEvent[] {
-  return events.length > MAX_WINDOW_CACHED_EVENTS
-    ? events.slice(events.length - MAX_WINDOW_CACHED_EVENTS)
+  const maxWindow = getMaxWindowCachedEvents();
+  return events.length > maxWindow
+    ? events.slice(events.length - maxWindow)
     : events;
 }
 
@@ -1134,7 +1152,7 @@ function setCachedEvents(
   const bounded = boundCachedEvents(events);
   if (bounded.length > 0) prewarmSettledEmptyKeys.delete(cacheKey);
   if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
-  getTimelineStore(cacheKey).replace(bounded, undefined, undefined, MAX_WINDOW_CACHED_EVENTS);
+  getTimelineStore(cacheKey).replace(bounded, undefined, undefined, getMaxWindowCachedEvents());
   setEventsCacheEntry(cacheKey, bounded);
   if (opts?.persistSnapshot !== false) {
     scheduleTimelineSnapshotPersist(cacheKey, bounded);
@@ -1631,7 +1649,7 @@ function loadSynchronousTimelineSeed(
     if (!isCacheKeyIncognito(cacheKey)) {
       const snap = loadPersistedTimelineSnapshotWithFallback(cacheKey, rawSessionIdForFallback);
       if (snap.some(isGuaranteedVisibleTimelineEvent)) {
-        return mergeTimelineEventsForWindow(snap, memCached, MAX_WINDOW_CACHED_EVENTS);
+        return mergeTimelineEventsForWindow(snap, memCached, getMaxWindowCachedEvents());
       }
     }
     return memCached;
@@ -1882,20 +1900,116 @@ function scheduleTimelineSnapshotPersist(cacheKey: string, events: TimelineEvent
   }, TIMELINE_SNAPSHOT_WRITE_DELAY_MS));
 }
 
+const compactionListeners = new Map<string, Set<() => void>>();
+
+function subscribeTimelineCompaction(cacheKey: string, listener: () => void): () => void {
+  let set = compactionListeners.get(cacheKey);
+  if (!set) {
+    set = new Set();
+    compactionListeners.set(cacheKey, set);
+  }
+  set.add(listener);
+  return () => {
+    const current = compactionListeners.get(cacheKey);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) compactionListeners.delete(cacheKey);
+  };
+}
+
+function notifyTimelineCacheCompacted(cacheKey: string): void {
+  const listeners = compactionListeners.get(cacheKey);
+  if (!listeners) return;
+  for (const listener of [...listeners]) listener();
+}
+
+function trimUnverifiedLiveIdsToRetained(cacheKey: string, retainedIds?: ReadonlySet<string>): void {
+  const unverified = unverifiedLiveEventIdsByCacheKey.get(cacheKey);
+  if (!unverified || unverified.size === 0) return;
+  if (retainedIds) {
+    for (const id of [...unverified]) {
+      if (!retainedIds.has(id)) unverified.delete(id);
+    }
+  }
+  if (unverified.size > MAX_MOBILE_MEMORY_WARNING_TAIL) {
+    const overflow = unverified.size - MAX_MOBILE_MEMORY_WARNING_TAIL;
+    let dropped = 0;
+    for (const id of unverified) {
+      if (dropped >= overflow) break;
+      unverified.delete(id);
+      dropped += 1;
+    }
+  }
+  if (unverified.size === 0) unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
+}
+
+function compactSubscribedTimelineCachesOnMemoryPressure(): void {
+  const tailLimit = MAX_MOBILE_MEMORY_WARNING_TAIL;
+  const compactedKeys = new Set<string>();
+  for (const [key, cached] of eventsCache.entries()) {
+    if (cached.length > tailLimit) {
+      const trimmed = markTimelineHistoryReset(cached.slice(cached.length - tailLimit), true);
+      eventsCache.set(key, trimmed);
+      getTimelineStore(key).replace(trimmed, undefined, undefined, tailLimit);
+      lastWrittenTimelineSnapshotTails.delete(key);
+      trimUnverifiedLiveIdsToRetained(key, new Set(trimmed.map((e) => e.eventId)));
+      compactedKeys.add(key);
+    } else {
+      trimUnverifiedLiveIdsToRetained(key);
+    }
+  }
+  for (const key of compactSubscribedTimelineStores(tailLimit)) {
+    lastWrittenTimelineSnapshotTails.delete(key);
+    trimUnverifiedLiveIdsToRetained(key);
+    compactedKeys.add(key);
+  }
+  for (const key of [...unverifiedLiveEventIdsByCacheKey.keys()]) {
+    if (!eventsCache.has(key) && !hasTimelineStoreSubscribers(key)) {
+      unverifiedLiveEventIdsByCacheKey.delete(key);
+    } else {
+      trimUnverifiedLiveIdsToRetained(key);
+    }
+  }
+  for (const [key, tail] of [...lastWrittenTimelineSnapshotTails.entries()]) {
+    if (!eventsCache.has(key) && !hasTimelineStoreSubscribers(key)) {
+      lastWrittenTimelineSnapshotTails.delete(key);
+    } else if (tail.length > tailLimit) {
+      lastWrittenTimelineSnapshotTails.set(key, tail.slice(tail.length - tailLimit));
+    }
+  }
+  for (const key of compactedKeys) {
+    notifyTimelineCacheCompacted(key);
+  }
+}
+
+function runMobileMemoryPressureTrim(): void {
+  flushTimelineSnapshotsBeforeFreeze();
+  pruneIdleTimelineCaches();
+  compactSubscribedTimelineCachesOnMemoryPressure();
+}
+
 function handleTimelinePageHide(): void {
   flushTimelineSnapshotsBeforeFreeze();
-  if (typeof document !== 'undefined' && document.documentElement?.getAttribute('data-native-platform') === 'ios') {
-    pruneIdleTimelineCaches();
+  if (isConstrainedMobileRuntime()) {
+    runMobileMemoryPressureTrim();
   }
 }
 
 if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushTimelineSnapshotsBeforeFreeze();
+    if (document.visibilityState !== 'hidden') return;
+    flushTimelineSnapshotsBeforeFreeze();
+    if (isConstrainedMobileRuntime()) {
+      runMobileMemoryPressureTrim();
+    }
   });
   window.addEventListener('pagehide', handleTimelinePageHide);
   window.addEventListener('beforeunload', flushTimelineSnapshotsBeforeFreeze);
   window.addEventListener('imcodes:memory-warning', () => {
+    if (isConstrainedMobileRuntime()) {
+      runMobileMemoryPressureTrim();
+      return;
+    }
     pruneIdleTimelineCaches();
   });
 }
@@ -3904,8 +4018,13 @@ export function useTimeline(
       latest = nextEvents;
       if (timer === null) timer = setTimeout(apply, PASSIVE_TIMELINE_FLUSH_MS + Math.random() * PASSIVE_TIMELINE_JITTER_MS);
     });
+    const unsubscribeCompaction = subscribeTimelineCompaction(cacheKey, () => {
+      olderCursorRef.current = null;
+      setHasOlderHistory(true);
+    });
     return () => {
       unsubscribe();
+      unsubscribeCompaction();
       if (timer !== null) clearTimeout(timer);
       applyPassiveCacheSnapshotRef.current = null;
     };
@@ -5556,16 +5675,17 @@ export function useTimeline(
       // remains tail-limited and a later pin replaces, rather than endlessly
       // accumulating, older context windows.
       setEvents((previous) => {
+        const maxHistory = getMaxHistoryEvents();
         const shared = getSharedTimelineBase(
           cacheKeyRef.current,
           previous,
-          MAX_HISTORY_EVENTS + context.length,
+          maxHistory + context.length,
         );
-        const recent = shared.length > MAX_HISTORY_EVENTS
-          ? shared.slice(shared.length - MAX_HISTORY_EVENTS)
+        const recent = shared.length > maxHistory
+          ? shared.slice(shared.length - maxHistory)
           : shared;
         const base = removeReconciledLocalUserMessages(recent, context);
-        const result = mergeTimelineEventsForWindow(base, context, MAX_HISTORY_EVENTS + context.length);
+        const result = mergeTimelineEventsForWindow(base, context, maxHistory + context.length);
         if (cacheKeyRef.current) setCachedEvents(cacheKeyRef.current, result);
         return result;
       });
@@ -5975,7 +6095,7 @@ export function useTimeline(
             if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey) return false;
             const chunk = filterAcceptedTimelineEvents(backfillCacheKey, recovered.slice(offset, offset + APPLY_CHUNK));
             if (chunk.length > 0) {
-              mergeEvents(chunk, wideMerge ? MAX_HISTORY_EVENTS : undefined);
+              mergeEvents(chunk, wideMerge ? getMaxHistoryEvents() : undefined);
               for (const recoveredEvent of chunk) {
                 settleOptimisticByCommandAckEvent(recoveredEvent);
                 settleOptimisticByTimelineProgress(recoveredEvent);
@@ -7094,7 +7214,7 @@ export function useTimeline(
           const olderCursor = getOlderTimelineCursor(msg);
           if (hasStructuredOlderPage(msg) && olderCursor) olderCursorRef.current = olderCursor;
           if (acceptedEvents.length > 0) {
-            mergeHistoryEventsYielding(acceptedEvents, MAX_HISTORY_EVENTS);
+            mergeHistoryEventsYielding(acceptedEvents, getMaxHistoryEvents());
           }
           if (shouldPreserveOlderAvailability) {
             return;
@@ -7211,7 +7331,7 @@ export function useTimeline(
             idbPutEvents(acceptedEvents);
           } else {
             // While a hole is open the window keeps the tail AND the cache it will be stitched to.
-            mergeHistoryEventsYielding(acceptedEvents, getTimelineGap(cacheKeyRef.current) ? MAX_HISTORY_EVENTS : undefined);
+            mergeHistoryEventsYielding(acceptedEvents, getTimelineGap(cacheKeyRef.current) ? getMaxHistoryEvents() : undefined);
           }
           if (msg.type === TIMELINE_MESSAGES.HISTORY && responseState !== 'error') {
             maybeRequestTextFloorSyncRef.current(msg.hasMore === true, acceptedEvents);

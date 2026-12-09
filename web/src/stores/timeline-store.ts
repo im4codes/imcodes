@@ -6,6 +6,7 @@ import {
   isTimelineHistoryCanonicalOrdered,
   markTimelineHistoryReset,
 } from '../timeline/timeline-history-meta.js';
+import { isConstrainedMobileRuntime } from '../native-platform.js';
 
 export interface TimelineStoreSnapshot {
   events: TimelineEvent[];
@@ -24,6 +25,11 @@ export interface TimelineStore {
 }
 
 export const MAX_TIMELINE_STORES = 24;
+export const MAX_MOBILE_TIMELINE_STORES = 8;
+
+function getMaxTimelineStores(): number {
+  return isConstrainedMobileRuntime() ? MAX_MOBILE_TIMELINE_STORES : MAX_TIMELINE_STORES;
+}
 
 interface TimelineStoreEntry {
   store: TimelineStore;
@@ -108,9 +114,10 @@ function touchStoreEntry(cacheKey: string, entry: TimelineStoreEntry): void {
 }
 
 function evictOverflowIdleStores(protectedKey?: string): void {
-  if (stores.size <= MAX_TIMELINE_STORES) return;
+  const maxStores = getMaxTimelineStores();
+  if (stores.size <= maxStores) return;
   for (const [key, entry] of stores) {
-    if (stores.size <= MAX_TIMELINE_STORES) break;
+    if (stores.size <= maxStores) break;
     if (key === protectedKey || entry.hasListeners()) continue;
     stores.delete(key);
   }
@@ -156,6 +163,24 @@ export function evictTimelineStoreIfIdle(cacheKey: string): boolean {
   const entry = stores.get(cacheKey);
   if (!entry || entry.hasListeners()) return false;
   return stores.delete(cacheKey);
+}
+
+/**
+ * Compact oversized in-memory stores to their newest `maxEvents` tail under mobile memory pressure.
+ * Preserves canonical ordering provenance so older pages remain loadable from TimelineDB/daemon.
+ */
+export function compactSubscribedTimelineStores(maxEvents: number): string[] {
+  if (maxEvents <= 0) return [];
+  const compacted: string[] = [];
+  for (const [key, entry] of stores) {
+    const snap = entry.store.getSnapshot();
+    if (snap.events.length <= maxEvents) continue;
+    const wasCanonical = isTimelineHistoryCanonicalOrdered(snap.events);
+    const trimmed = markTimelineHistoryReset(snap.events.slice(snap.events.length - maxEvents), wasCanonical);
+    entry.store.replace(trimmed, snap.epoch, snap.seq, maxEvents);
+    compacted.push(key);
+  }
+  return compacted;
 }
 
 export function useTimelineStore(cacheKey: string | null | undefined): TimelineStoreSnapshot {

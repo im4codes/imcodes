@@ -23986,4 +23986,146 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
     }
   }, 20_000);
+
+  it('skips cross-server startup prewarm on native iOS, caps server-switch prewarm to 2, and prunes hidden retainedOpenSubIds on memory-warning/iOS hide', async () => {
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => window.setTimeout(() => cb(Date.now()), 16));
+    const { prewarmTimelineCacheFromDb } = await import('../src/hooks/useTimeline.js');
+    const prewarmSpy = prewarmTimelineCacheFromDb as unknown as ReturnType<typeof vi.fn>;
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+    nativeState.value = true;
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://srv-a.example' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://srv-a.example');
+    getAuthKeyMock.mockResolvedValue('secret-key');
+    writeCachedServerSessions('srv-2', [
+      { name: 'deck_beta_brain', project: 'beta', role: 'brain', state: 'idle', agentType: 'claude-code' } as any,
+      { name: 'deck_gamma_brain', project: 'gamma', role: 'brain', state: 'idle', agentType: 'codex' } as any,
+      { name: 'deck_delta_brain', project: 'delta', role: 'brain', state: 'idle', agentType: 'gemini' } as any,
+    ]);
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        const base = serverList().servers[0];
+        return {
+          servers: [
+            { ...base, id: 'srv-1', name: 'Alpha', status: 'online', isOwner: true },
+            { ...base, id: 'srv-2', name: 'Beta', status: 'online', isOwner: true },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        const base = sessionList().sessions[0]!;
+        return {
+          sessions: [
+            base,
+            { ...base, name: 'deck_beta_brain', project_name: 'Beta', label: 'Beta Brain', project_dir: '/work/beta' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return { sessions: [] };
+      }
+      if (path === '/api/server/srv-1/team/list' || path === '/api/server/srv-2/team/list') return { team: [] };
+      if (path === '/api/server/srv-1/cron/jobs' || path === '/api/server/srv-2/cron/jobs') return { jobs: [] };
+      return {};
+    });
+    useSubSessionsState.subSessions = [
+      {
+        id: 'sub-a',
+        sessionName: 'deck_sub_alpha',
+        parentSession: 'deck_alpha_brain',
+        label: 'Alpha Sub',
+        description: 'Alpha sub',
+        cwd: '/work/alpha',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'sub-b',
+        sessionName: 'deck_sub_beta',
+        parentSession: 'deck_beta_brain',
+        label: 'Beta Sub',
+        description: 'Beta sub',
+        cwd: '/work/beta',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+    ];
+    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      // 1. Startup multi-server prewarm loop skipped on native iOS
+      expect(prewarmSpy).not.toHaveBeenCalled();
+
+      // 2. Open sub-a on tab deck_alpha_brain
+      fireEvent.click(await screen.findByText('subbar-open-sub-a'));
+      const winA = await screen.findByTestId('sub-session-window-sub-a');
+      expect((winA.closest('[data-subsession-retained]') as HTMLElement)?.style.display).toBe('contents');
+
+      // Switch to tab deck_beta_brain -> sub-a remains retained (display: none), open sub-b (display: contents)
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await screen.findByTestId('session-pane-deck_beta_brain', undefined, { timeout: 5000 });
+      fireEvent.click(await screen.findByText('subbar-open-sub-b'));
+      const winB = await screen.findByTestId('sub-session-window-sub-b', undefined, { timeout: 5000 });
+      await waitFor(() => {
+        expect((screen.getByTestId('sub-session-window-sub-a').closest('[data-subsession-retained]') as HTMLElement)?.style.display).toBe('none');
+        expect((winB.closest('[data-subsession-retained]') as HTMLElement)?.style.display).toBe('contents');
+      });
+
+      // imcodes:memory-warning unmounts hidden sub-a while keeping active visible sub-b mounted
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('sub-session-window-sub-a')).toBeNull();
+        expect(screen.getByTestId('sub-session-window-sub-b')).toBeTruthy();
+      });
+
+      // Switch back to deck_alpha_brain (restoring open sub-a and making sub-b hidden), then iOS visibilitychange=hidden prunes hidden sub-b while keeping open sub-a
+      fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
+      await screen.findByTestId('session-pane-deck_alpha_brain', undefined, { timeout: 5000 });
+      await screen.findByTestId('sub-session-window-sub-a', undefined, { timeout: 5000 });
+      await waitFor(() => {
+        expect((screen.getByTestId('sub-session-window-sub-b').closest('[data-subsession-retained]') as HTMLElement)?.style.display).toBe('none');
+      });
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('sub-session-window-sub-b')).toBeNull();
+        expect(screen.getByTestId('sub-session-window-sub-a')).toBeTruthy();
+      });
+
+      // 3. Explicit server selection triggers prewarm capped at limit: 2
+      fireEvent.click(screen.getByTestId('server-icon-srv-2'));
+      await waitFor(() => expect(prewarmSpy).toHaveBeenCalledWith(
+        expect.arrayContaining([
+          { serverId: 'srv-2', sessionId: 'deck_beta_brain' },
+          { serverId: 'srv-2', sessionId: 'deck_gamma_brain' },
+          { serverId: 'srv-2', sessionId: 'deck_delta_brain' },
+        ]),
+        { limit: 2 },
+      ));
+    } finally {
+      view.unmount();
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  }, 20_000);
 });

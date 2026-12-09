@@ -638,6 +638,7 @@ import {
 import {
   applyNativePlatformClasses,
   getPcAppBridge,
+  isConstrainedMobileRuntime,
   isNativeMacDesktop,
   shouldUseIosMacTextScale,
   type PcAppWebBundleStatus,
@@ -4889,6 +4890,35 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setOpenSubIdsRaw(next);
   }, [persistOpenSubIds]);
 
+  useEffect(() => {
+    const pruneHiddenRetained = () => {
+      setRetainedOpenSubIds((retained) => {
+        const currentOpen = openSubIdsRef.current;
+        let changed = false;
+        const next = new Set<string>();
+        for (const id of retained) {
+          if (currentOpen.has(id)) next.add(id);
+          else changed = true;
+        }
+        return changed ? next : retained;
+      });
+    };
+    const onMemoryWarning = () => {
+      pruneHiddenRetained();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'hidden') return;
+      if (!isConstrainedMobileRuntime() && !(isNative() && !isNativeMacDesktop()) && !isMobileDevice()) return;
+      pruneHiddenRetained();
+    };
+    window.addEventListener('imcodes:memory-warning', onMemoryWarning);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('imcodes:memory-warning', onMemoryWarning);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
   // Panels pinned to the sidebar — synced to server, write-through cache
   const [pinnedPanels, setPinnedPanels] = useSyncedPreference<PinnedPanel[]>('sidebar_pinned_panels', [], 0);
   // Pinned session tabs — lifted to app.tsx so handleStopProject can guard
@@ -5052,12 +5082,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (isNavigableMainSession(cached)) addTarget(cached.name);
     }
     if (targets.length > 0) {
-      void prewarmTimelineCacheFromDb(targets);
+      const mobileBounded = isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop());
+      void prewarmTimelineCacheFromDb(targets, mobileBounded ? { limit: 2 } : undefined);
     }
   }, []);
 
   useEffect(() => {
     if (!auth || orderedServers.length === 0) return;
+    if (isConstrainedMobileRuntime() || isMobileDevice() || (isNative() && !isNativeMacDesktop())) return;
     // Prioritize every server's remembered active session first so bounded
     // background prewarming never starves later servers behind multi-tab lists.
     const rememberedTargets: { serverId: string; sessionId: string }[] = [];

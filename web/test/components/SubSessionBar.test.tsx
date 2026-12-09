@@ -3520,4 +3520,51 @@ describe('SubSessionBar', () => {
     expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
     view.unmount();
   });
+
+  it('caps expanded preview cards at 8 on mobile while retaining 24-card capacity on desktop', () => {
+    const fourteenSubs = Array.from({ length: 14 }, (_, idx) => makeSubSession({
+      id: `cap-${idx + 1}`,
+      sessionName: `deck_sub_cap_${idx + 1}`,
+      label: `cap-${idx + 1}`,
+    }));
+
+    // Mobile (desktopLayoutCapable=false): max 8 expanded cards, remaining 6 as overflow pills
+    const mobileView = render(
+      <SubSessionBar
+        subSessions={fourteenSubs}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={false}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(mobileView.container.querySelectorAll('[data-testid^="subsession-preview-"]')).toHaveLength(8);
+    expect(mobileView.getByTestId('subsession-overflow-pills').querySelectorAll('.subsession-pill')).toHaveLength(6);
+
+    // Desktop (desktopLayoutCapable=true): renders all 14 within the 24-card desktop budget
+    mobileView.rerender(
+      <SubSessionBar
+        subSessions={fourteenSubs}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={true}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(mobileView.queryByTestId('subsession-overflow-pills')).toBeNull();
+    expect(mobileView.container.querySelectorAll('.subcard-drag-wrap')).toHaveLength(14);
+    mobileView.unmount();
+  });
 });

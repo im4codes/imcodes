@@ -25,6 +25,8 @@ export const WATCH_RECENT_TEXT_CONCURRENCY = 20;
  * Normal workloads (`<= 24` sub-sessions in a main session) are unaffected.
  */
 export const SUBSESSION_BAR_MAX_EXPANDED_CARDS = 24;
+/** Constrained mobile viewport cap for simultaneously hydrated expanded `<SubSessionCard>` widgets. */
+export const SUBSESSION_BAR_MOBILE_MAX_EXPANDED_CARDS = 8;
 
 /**
  * Bounded IndexedDB open and transaction inactivity timeouts (ms). iOS/Safari

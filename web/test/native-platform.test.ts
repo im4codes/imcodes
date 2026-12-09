@@ -13,6 +13,7 @@ import {
   applyNativePlatformClasses,
   getPcAppBridge,
   isAndroidDevice,
+  isConstrainedMobileRuntime,
   isDesignedForIpadMac,
   isMobilePhone,
   isNativeMacDesktop,
@@ -545,5 +546,51 @@ describe('native platform detection and uniform UI scaling', () => {
       navigator: { platform: 'Win32', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
       pcApp: { platform: 'win32', isElectron: true },
     })).toBe(false);
+  });
+
+  it('detects constrained native mobile runtimes while excluding desktop, Electron, and Mac Catalyst/Designed-for-iPad', () => {
+    const html = document.createElement('html');
+    expect(isConstrainedMobileRuntime(env({
+      navigator: { platform: 'iPhone', userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', maxTouchPoints: 5 },
+      matchMedia: () => ({ matches: false }),
+    }), html)).toBe(true);
+
+    expect(isConstrainedMobileRuntime({
+      capacitor: { isNativePlatform: () => true, getPlatform: () => 'android' },
+      navigator: { platform: 'Linux armv8l', userAgent: 'Mozilla/5.0 (Linux; Android 14)', maxTouchPoints: 5 },
+    }, html)).toBe(true);
+
+    // Mac Catalyst / Designed-for-iPad must remain false
+    expect(isConstrainedMobileRuntime(env({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', maxTouchPoints: 0 },
+      nativeHost: { isMacDesktop: true, pageZoomApplied: true, scaleMode: 'native-page-zoom' },
+    }), html)).toBe(false);
+
+    // Electron PC App and plain web browsers must remain false
+    expect(isConstrainedMobileRuntime({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0 Electron/45.3.3' },
+      pcApp: { platform: 'darwin', isElectron: true },
+    }, html)).toBe(false);
+    expect(isConstrainedMobileRuntime({
+      navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0' },
+    }, html)).toBe(false);
+
+    // Synthetic data-native-platform="ios" without native-mac-desktop is constrained mobile; with native-mac-desktop is false
+    html.setAttribute('data-native-platform', 'ios');
+    expect(isConstrainedMobileRuntime({ navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0' } }, html)).toBe(true);
+    html.classList.add(IOS_MAC_DESKTOP_CLASS);
+    expect(isConstrainedMobileRuntime({ navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0' } }, html)).toBe(false);
+  });
+
+  it('wires SceneDelegate and AppDelegate background entry hooks to handleMemoryWarning()', () => {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const sceneDelegate = readFileSync(resolve(dir, '../ios/App/App/SceneDelegate.swift'), 'utf8');
+    const appDelegate = readFileSync(resolve(dir, '../ios/App/App/AppDelegate.swift'), 'utf8');
+    expect(sceneDelegate).toMatch(/func sceneDidEnterBackground[\s\S]*AppDelegate\.shared\?\.handleSceneDidEnterBackground\(\)/);
+    expect(appDelegate).toMatch(/func applicationDidEnterBackground[\s\S]*handleSceneDidEnterBackground\(\)/);
+    expect(appDelegate).toMatch(/func handleSceneDidEnterBackground\(\)\s*\{\s*handleMemoryWarning\(\)\s*\}/);
+    expect(appDelegate).toContain('URLCache.shared.removeAllCachedResponses()');
+    expect(appDelegate).toContain('WKWebsiteDataTypeMemoryCache');
+    expect(appDelegate).toContain("imcodes:memory-warning");
   });
 });

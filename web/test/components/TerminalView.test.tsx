@@ -923,4 +923,79 @@ describe('TerminalView desktop autoFocus guard', () => {
     expect(hint.textContent).toBe('Shared participants cannot use shell sessions.');
     unmount();
   });
+
+  it('uses bounded scrollback on mobile (400 preview / 1200 normal) vs desktop (2000 / 5000) and releases pending raw chunks on memory warning', () => {
+    // Desktop normal + preview
+    (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+    const d1 = render(<TerminalView sessionName="sb-desktop-normal" />);
+    expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({ scrollback: 5000 });
+    d1.unmount();
+
+    (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+    const d2 = render(<TerminalView sessionName="sb-desktop-preview" preview />);
+    expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({ scrollback: 2000 });
+    d2.unmount();
+
+    // Mobile normal + preview
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390, writable: true });
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+      Object.defineProperty(globalThis, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: (q: string) => ({ matches: q === '(pointer: coarse)', media: q, addEventListener: vi.fn(), removeEventListener: vi.fn() }),
+      });
+
+      (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+      const m1 = render(<TerminalView sessionName="sb-mobile-normal" />);
+      expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({ scrollback: 1200 });
+      m1.unmount();
+
+      (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+      const m2 = render(<TerminalView sessionName="sb-mobile-preview" preview />);
+      expect((TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0]).toMatchObject({ scrollback: 400 });
+      m2.unmount();
+
+      // Memory warning flushes pending raw chunks while visible, and discards queued bytes when hidden
+      let rawHandler: ((data: Uint8Array) => void) | null = null;
+      const ws = {
+        sendInput: vi.fn(),
+        sendResize: vi.fn(),
+        sendSnapshotRequest: vi.fn(),
+        onTerminalRaw: vi.fn((_session: string, handler: (data: Uint8Array) => void) => {
+          rawHandler = handler;
+          return vi.fn();
+        }),
+        onMessage: vi.fn(() => vi.fn()),
+      } as any;
+      (TerminalMock as unknown as ReturnType<typeof vi.fn>).mockClear();
+      const m3 = render(<TerminalView sessionName="sb-mem-warn" ws={ws} connected active />);
+      const termInstance = (TerminalMock as unknown as ReturnType<typeof vi.fn>).mock.results.at(-1)?.value;
+      termInstance.write.mockClear();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      rawHandler!(new Uint8Array([65, 66, 67]));
+      expect(termInstance.write).not.toHaveBeenCalled();
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(termInstance.write).toHaveBeenCalledTimes(1);
+
+      // While hidden, memory warning discards buffered chunks without writing to xterm
+      termInstance.write.mockClear();
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      rawHandler!(new Uint8Array([68, 69]));
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(termInstance.write).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(100);
+      expect(termInstance.write).not.toHaveBeenCalled();
+
+      m3.unmount();
+    } finally {
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
 });

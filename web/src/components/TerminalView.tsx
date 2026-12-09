@@ -194,6 +194,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
         const baseFontSize = nextScale ? IOS_MAC_TERMINAL_FONT_SIZE : 13;
         term.options.fontSize = Math.max(8, baseFontSize + globalFontDeltaRef.current);
         term.options.lineHeight = nextScale ? 1.45 : 1.4;
+        term.options.scrollback = nextMobile ? (previewRef.current ? 400 : 1200) : (previewRef.current ? 2000 : 5000);
         term.options.disableStdin = nextMobile && !mobileInput;
         fitRef.current?.fit();
         cancelAnimationFrame(rafId);
@@ -349,7 +350,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       fontSize: Math.max(8, (useIosMacTextScale ? IOS_MAC_TERMINAL_FONT_SIZE : 13) + globalFontDeltaRef.current),
       lineHeight: useIosMacTextScale ? 1.45 : 1.4,
       convertEol: true,
-      scrollback: preview ? 2000 : 5000,
+      scrollback: isMobileRef.current ? (preview ? 400 : 1200) : (preview ? 2000 : 5000),
       allowTransparency: false,
       cursorBlink: !preview,
       // On mobile: disable xterm stdin unless mobileInput is set (shell sessions
@@ -640,9 +641,18 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       scheduleFit(false);
     };
 
+    const onMemoryWarning = () => {
+      if (!activeRef.current || document.visibilityState === 'hidden') {
+        discardPendingRaw();
+      } else {
+        flushPendingRaw();
+      }
+    };
+
     window.addEventListener('blur', onWindowBlur);
     window.addEventListener('focus', onWindowFocus);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('imcodes:memory-warning', onMemoryWarning);
 
     // NOTE: do NOT repaint linesRef.current on resize — xterm reflows natively,
     // and repainting with a stale diff buffer clobbers live PTY output (especially
@@ -674,6 +684,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       window.removeEventListener('blur', onWindowBlur);
       window.removeEventListener('focus', onWindowFocus);
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('imcodes:memory-warning', onMemoryWarning);
       observer.disconnect();
       term.dispose();
       termRef.current = null;

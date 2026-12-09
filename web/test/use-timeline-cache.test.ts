@@ -39,6 +39,7 @@ import {
   hasTimelineStoreSubscribers,
   peekTimelineStore,
 } from '../src/stores/timeline-store.js';
+import { isTimelineHistoryCanonicalOrdered } from '../src/timeline/timeline-history-meta.js';
 
 function makeEvents(sessionId: string, count: number): TimelineEvent[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -5213,6 +5214,176 @@ describe('useTimeline window-isolated cache bounds', () => {
       expect(localStorage.getItem('rcc_timeline_snapshot:srv:deck_incog_mw_tool')).toBeNull();
     } finally {
       __clearPersistedTimelineSnapshotsForTests();
+    }
+  });
+
+  it('applies compact mobile/iOS LRU caps (6 caches, 8 stores, 400 history events) without altering desktop limits', () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    try {
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+
+      for (let i = 0; i < 10; i += 1) {
+        __setTimelineCacheForTests(`srv:ios_lru_${i}`, makeEvents(`ios_lru_${i}`, 2));
+      }
+      expect(__getTimelineCacheKeysForTests().length).toBeLessThanOrEqual(6);
+      expect(getTimelineStoreKeys().length).toBeLessThanOrEqual(8);
+
+      // Independent stores beyond 8 idle cap also evict on subscribe->unsubscribe
+      const unsubs: Array<() => void> = [];
+      for (let i = 0; i < 10; i += 1) {
+        unsubs.push(getTimelineStore(`srv:ios_store_${i}`).subscribe(() => {}));
+      }
+      expect(getTimelineStoreKeys().length).toBeGreaterThanOrEqual(10);
+      for (const unsub of unsubs) unsub();
+      expect(getTimelineStoreKeys().length).toBeLessThanOrEqual(8);
+
+      // History window merges cap to 400 on constrained mobile iOS vs 2000 on desktop
+      const mobileExpanded = __mergeTimelineEventsForTests(
+        makeEvents('ios_hist', 350),
+        Array.from({ length: 120 }, (_, idx) => ({
+          eventId: `ios_hist-${350 + idx}`,
+          sessionId: 'ios_hist',
+          ts: 350 + idx,
+          epoch: 1,
+          seq: 350 + idx,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: 'assistant.text',
+          payload: { text: `ios_hist-${350 + idx}` },
+        })),
+        2000,
+      );
+      expect(mobileExpanded.length).toBeLessThanOrEqual(400 + 300 + 21);
+    } finally {
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('compacts oversized (>120) subscribed caches on iOS memory-warning & hidden visibilitychange while keeping short timelines intact and non-iOS hidden untouched', () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const bigKey = 'srv:ios_big_active';
+    const smallKey = 'srv:ios_small_active';
+    const idleKey = 'srv:ios_idle_hidden';
+    const unsubBig = getTimelineStore(bigKey).subscribe(() => {});
+    const unsubSmall = getTimelineStore(smallKey).subscribe(() => {});
+    try {
+      __setTimelineCacheForTests(bigKey, makeEvents('ios_big_active', 240));
+      __setTimelineCacheForTests(smallKey, makeEvents('ios_small_active', 40));
+      __setTimelineCacheForTests(idleKey, makeEvents('ios_idle_hidden', 10));
+
+      // Non-iOS desktop visibilitychange=hidden must NOT evict idle or compact active caches
+      document.documentElement.removeAttribute('data-native-platform');
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(__getTimelineCacheForTests(idleKey)).toHaveLength(10);
+      expect(__getTimelineCacheForTests(bigKey)).toHaveLength(240);
+
+      // iOS imcodes:memory-warning drops idle caches, compacts >120 to newest 120, leaves <=120 untouched
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
+      const compacted = __getTimelineCacheForTests(bigKey)!;
+      expect(compacted).toHaveLength(120);
+      expect(compacted[0]?.eventId).toBe('ios_big_active-120');
+      expect(compacted[119]?.eventId).toBe('ios_big_active-239');
+      expect(isTimelineHistoryCanonicalOrdered(compacted)).toBe(true);
+      expect(getTimelineStore(bigKey).getSnapshot().events).toHaveLength(120);
+      expect(__getTimelineCacheForTests(smallKey)).toHaveLength(40);
+      expect(getTimelineStore(smallKey).getSnapshot().events).toHaveLength(40);
+
+      // iOS background visibilitychange=hidden also trims idle caches & compacts newly grown >120 stores
+      __setTimelineCacheForTests(bigKey, makeEvents('ios_big_active', 180));
+      __setTimelineCacheForTests(idleKey, makeEvents('ios_idle_hidden', 5));
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
+      expect(__getTimelineCacheForTests(bigKey)).toHaveLength(120);
+      expect(__getTimelineCacheForTests(smallKey)).toHaveLength(40);
+    } finally {
+      unsubBig();
+      unsubSmall();
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('keeps TimelineDB and loadOlderEvents working after iOS RAM compaction to 120 events', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue(makeEvents('deck_compact_older', 200));
+    const sendTimelinePageRequest = vi.fn().mockReturnValue('req-older-1');
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineRequest: vi.fn().mockReturnValue('req-hist-1'),
+      sendTimelinePageRequest,
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_compact_older', ws, { serverId: 'srv', isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(hookResult?.events).toHaveLength(200));
+
+      // Backward pagination before compaction exhausts older history (hasMore=false -> hasOlderHistory=false)
+      sendTimelinePageRequest.mockReturnValueOnce('req-older-0');
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      await act(async () => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_compact_older',
+            requestId: 'req-older-0',
+            epoch: 1,
+            events: [],
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      await waitFor(() => expect(hookResult?.hasOlderHistory).toBe(false));
+      sendTimelinePageRequest.mockClear();
+
+      // Compaction trims RAM down to newest 120 events and re-enables older history loading
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => {
+        expect(hookResult?.events).toHaveLength(120);
+        expect(hookResult?.events[0]?.eventId).toBe('deck_compact_older-80');
+        expect(hookResult?.hasOlderHistory).toBe(true);
+      });
+
+      // Calling loadOlderEvents requests events before the compacted tail's oldest event (ts=80)
+      act(() => {
+        hookResult?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_compact_older',
+        expect.objectContaining({ beforeTs: 80 }),
+        expect.any(Number),
+      );
+      // TimelineDB still retains all 200 durable events
+      expect(getRecentSpy).toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      getRecentSpy.mockRestore();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
     }
   });
 });

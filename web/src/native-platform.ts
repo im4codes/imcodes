@@ -493,6 +493,23 @@ export function isAndroidDevice(env: NativePlatformEnvironment = readNativePlatf
 }
 
 /**
+ * Returns true on constrained native mobile runtimes (iPhone, iPad, Android via Capacitor,
+ * or synthetic `data-native-platform="ios"|"android"`), excluding desktop browsers,
+ * Electron PC App, and macOS Designed-for-iPad / Mac Catalyst shells.
+ */
+export function isConstrainedMobileRuntime(
+  env: NativePlatformEnvironment = readNativePlatformEnvironment(),
+  root: HTMLElement | undefined = globalThis.document?.documentElement,
+): boolean {
+  if (isNativeMacDesktop(env) || isPcAppDesktop(env)) return false;
+  if (root?.classList?.contains(IOS_MAC_DESKTOP_CLASS)) return false;
+  const nativePlatform = getNativePlatform(env);
+  if (nativePlatform === 'ios' || nativePlatform === 'android') return true;
+  const attrPlatform = root?.getAttribute?.('data-native-platform');
+  return attrPlatform === 'ios' || attrPlatform === 'android';
+}
+
+/**
  * Legacy chat-only text inflation (`html.native-ios-mac`) is disabled in favor of uniform
  * whole-page CSS zoom via `ui-scale.ts`.
  */
