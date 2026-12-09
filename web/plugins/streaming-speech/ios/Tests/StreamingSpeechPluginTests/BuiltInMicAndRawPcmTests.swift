@@ -318,4 +318,19 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         )
         _ = activeAsrTapOwner
     }
+
+    func testRawPcmChunkEncoderFlushPreservesPartialTailWithoutDroppingOnResetOrder() {
+        let encoder = RawPcmChunkEncoder()
+        let first = encoder.append(samples: Array(repeating: 0.1, count: RawPcmChunkEncoder.targetChunkSamples))
+        XCTAssertEqual(first.count, 1)
+        let pendingPartial = encoder.append(samples: Array(repeating: 0.2, count: 400))
+        XCTAssertTrue(pendingPartial.isEmpty)
+
+        // Tail must flush completely before reset discards encoder buffer
+        let tail = encoder.flush()
+        XCTAssertNotNil(tail)
+        XCTAssertEqual(Data(base64Encoded: tail!.pcmBase64)?.count, 400 * 2)
+        encoder.reset()
+        XCTAssertNil(encoder.flush())
+    }
 }

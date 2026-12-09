@@ -99,6 +99,21 @@ function isValidPcmBase64Chunk(raw: unknown): raw is string {
   return bytes > 0 && bytes % 2 === 0 && bytes <= REMOTE_VOICE_MAX_PCM_CHUNK_BYTES;
 }
 
+function summarizeRemotePcmChunk(pcmBase64: string): { byteLength: number; nonSilent: boolean } {
+  const buf = Buffer.from(pcmBase64.trim(), 'base64');
+  let sumSq = 0;
+  const sampleCount = Math.floor(buf.byteLength / 2);
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = buf.readInt16LE(i * 2) / 32768;
+    sumSq += sample * sample;
+  }
+  const rms = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0;
+  return {
+    byteLength: buf.byteLength,
+    nonSilent: rms > 0.002,
+  };
+}
+
 function splitBase64PcmIntoChunks(raw: string): string[] | null {
   const trimmed = raw.trim();
   if (!trimmed) return [];
@@ -439,6 +454,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
     onEvent?: (event: PcAppVoiceEvent) => void;
     loggedFirstLevel: boolean;
     loggedFirstResult: boolean;
+    remoteChunkCount?: number;
+    remoteNonSilentChunkCount?: number;
+    remoteLastResultLen?: number;
     waitersForEnd: Array<() => void>;
   }
 
@@ -2848,12 +2866,27 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           sessionId,
           loggedFirstLevel: false,
           loggedFirstResult: false,
+          remoteChunkCount: 0,
+          remoteNonSilentChunkCount: 0,
+          remoteLastResultLen: 0,
           waitersForEnd: [],
           onEvent: (payload) => {
             if (payload.type === 'start') {
+              appendVoiceLog(`mlx serve remote ready sessionId=${sessionId}`);
               refreshRemoteIdleTimer(utt);
               emitRemoteEvent({ type: 'voice.session.ready', sessionId });
             } else if (payload.type === 'result') {
+              const textLen = typeof payload.text === 'string' ? payload.text.trim().length : 0;
+              utt.remoteLastResultLen = textLen;
+              if (!utt.loggedFirstResult) {
+                utt.loggedFirstResult = true;
+                appendVoiceLog(
+                  `remote first result sessionId=${sessionId} isFinal=${Boolean(payload.isFinal)} len=${textLen}`,
+                );
+              }
+              if (payload.isFinal) {
+                appendVoiceLog(`remote final result sessionId=${sessionId} len=${textLen}`);
+              }
               refreshRemoteIdleTimer(utt);
               emitRemoteEvent({
                 type: 'voice.session.result',
@@ -2868,6 +2901,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
                 code: sanitizeRemoteVoiceErrorCode(payload.code),
               });
             } else if (payload.type === 'end') {
+              appendVoiceLog(
+                `remote end sessionId=${sessionId} chunks=${utt.remoteChunkCount ?? 0} nonSilentChunks=${utt.remoteNonSilentChunkCount ?? 0} finalLen=${utt.remoteLastResultLen ?? 0}`,
+              );
               clearRemoteIdleTimer();
               clearRemoteStopTimer();
               if (activeRemoteSession?.utt === utt) {
@@ -2937,12 +2973,22 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       if (!worker || worker.state === 'stopping' || worker.utterance !== activeRemoteSession.utt) {
         return { ok: false, error: 'session_not_found' };
       }
+      const utt = activeRemoteSession.utt;
+      const metrics = summarizeRemotePcmChunk(options.pcmBase64);
+      utt.remoteChunkCount = (utt.remoteChunkCount ?? 0) + 1;
+      if (metrics.nonSilent) {
+        utt.remoteNonSilentChunkCount = (utt.remoteNonSilentChunkCount ?? 0) + 1;
+      }
+      if (utt.remoteChunkCount === 1) {
+        appendVoiceLog(
+          `remote first audio sessionId=${options.sessionId} chunkBytes=${metrics.byteLength} nonSilent=${metrics.nonSilent}`,
+        );
+      }
       try {
         worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'pcm', data: options.pcmBase64.trim() })}\n`);
-        refreshRemoteIdleTimer(activeRemoteSession.utt);
+        refreshRemoteIdleTimer(utt);
         return { ok: true };
       } catch {
-        const utt = activeRemoteSession.utt;
         cleanupRemoteSession(utt, {
           sendWorkerAbort: false,
           errorCode: 'helper_error',
@@ -2988,6 +3034,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       clearRemoteStopTimer();
 
       if (options.abort) {
+        appendVoiceLog(
+          `remote abort sessionId=${targetSessionId} chunks=${utt.remoteChunkCount ?? 0} nonSilentChunks=${utt.remoteNonSilentChunkCount ?? 0}`,
+        );
         cleanupRemoteSession(utt, {
           sendWorkerAbort: true,
           shutdownIfNotReady: true,
@@ -3005,6 +3054,9 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       }
 
       utt.stopRequested = true;
+      appendVoiceLog(
+        `remote stop sessionId=${targetSessionId} chunks=${utt.remoteChunkCount ?? 0} nonSilentChunks=${utt.remoteNonSilentChunkCount ?? 0} finalLen=${utt.remoteLastResultLen ?? 0}`,
+      );
       try {
         worker.proc.stdin?.write(`${JSON.stringify({ cmd: 'stop' })}\n`);
       } catch {

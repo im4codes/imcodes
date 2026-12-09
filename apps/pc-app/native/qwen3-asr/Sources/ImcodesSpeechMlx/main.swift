@@ -1835,14 +1835,46 @@ final class QwenSegmentedDecodeEngine {
                                 "isFinal": true,
                             ])
                         }
-                    } else if !decodeAudio.isEmpty, let result = try? decodeFn(
-                        decodeAudio,
-                        prefixCopy,
-                        { [weak self] in
-                            guard let self else { throw CancellationError() }
-                            if self.isAbortedNow() { throw CancellationError() }
+                    } else if !decodeAudio.isEmpty {
+                        var decodedResult: QwenSegmentedDecodeResult? = nil
+                        var decodeFailed = false
+                        do {
+                            decodedResult = try decodeFn(
+                                decodeAudio,
+                                prefixCopy,
+                                { [weak self] in
+                                    guard let self else { throw CancellationError() }
+                                    if self.isAbortedNow() { throw CancellationError() }
+                                }
+                            )
+                        } catch is CancellationError {
+                            break
+                        } catch {
+                            decodeFailed = true
+                            fputs("[QwenSegmentedDecodeEngine] decode failed (isFinal=\(isFinalPass) samples=\(decodeAudio.count)): \(type(of: error)) \(error.localizedDescription)\n", stderr)
+                            fflush(stderr)
+                            if isFinalPass {
+                                if !lastEmittedText.isEmpty || !committedText.isEmpty {
+                                    let rawFinal = !lastEmittedText.isEmpty ? lastEmittedText : committedText
+                                    let sanitizedFinal = hotwordTerms.isEmpty
+                                        ? rawFinal
+                                        : stripVoiceHotwordHallucination(rawFinal, hotwordTerms: hotwordTerms, allowSingle: false, wholeOnly: true)
+                                    pendingRetractionFinal = false
+                                    _ = emitJsonIfNotAborted([
+                                        "type": "result",
+                                        "text": sanitizedFinal,
+                                        "isFinal": true,
+                                    ])
+                                } else {
+                                    _ = emitJsonIfNotAborted([
+                                        "type": "error",
+                                        "code": "helper_error",
+                                        "message": "Speech decoding failed",
+                                    ])
+                                }
+                            }
                         }
-                    ) {
+                        if !decodeFailed, let result = decodedResult {
                         if isAbortedNow() {
                             break
                         }
@@ -2052,8 +2084,9 @@ final class QwenSegmentedDecodeEngine {
                                 }
                             }
                         }
-                    }
-                } else {
+                        }
+                        }
+                    } else {
                     if isAbortedNow() {
                         break
                     }

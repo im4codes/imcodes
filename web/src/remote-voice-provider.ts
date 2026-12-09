@@ -58,6 +58,9 @@ export class RemoteVoiceProviderController {
   private currentInfo: PcAppRemoteVoiceProviderInfo | null = null;
   private activeSessionId: string | null = null;
   private lastActivityAt = 0;
+  private frameQueueState: { queue: Promise<void>; depth: number } = { queue: Promise.resolve(), depth: 0 };
+  private frameEnqueueSeq = 0;
+  private abortedUntilSeqBySession = new Map<string, number>();
 
   constructor(deps: RemoteVoiceProviderDeps = {}) {
     this.deps = deps;
@@ -92,6 +95,8 @@ export class RemoteVoiceProviderController {
 
   private detachSocket(options?: { closeCode?: number; closeReason?: string }): void {
     this.clearTimers();
+    this.abortedUntilSeqBySession.clear();
+    this.frameQueueState = { queue: Promise.resolve(), depth: 0 };
     const ws = this.ws;
     this.ws = null;
     this.abortActiveSession();
@@ -194,7 +199,7 @@ export class RemoteVoiceProviderController {
     }
   }
 
-  private async handleServerFrame(raw: unknown, expectedWs: WebSocket, expectedGen: number): Promise<void> {
+  private enqueueServerFrame(raw: unknown, expectedWs: WebSocket, expectedGen: number): void {
     let parsed: RemoteVoiceServerFrame;
     try {
       parsed = (typeof raw === 'string' ? JSON.parse(raw) : raw) as RemoteVoiceServerFrame;
@@ -207,8 +212,54 @@ export class RemoteVoiceProviderController {
       this.safeSend({ type: 'voice.provider.pong' });
       return;
     }
+
+    const seq = ++this.frameEnqueueSeq;
+    const sid = 'sessionId' in parsed && typeof parsed.sessionId === 'string' ? parsed.sessionId : '';
+    if (parsed.type === 'voice.session.abort' && sid) {
+      this.abortedUntilSeqBySession.set(sid, seq);
+    }
+
+    // Serialize all stateful session frames per connection generation so start, audio chunks,
+    // stop, and abort always execute in strict wire order against Electron voice-ipc.
+    const state = this.frameQueueState;
+    state.depth += 1;
+    const run = async (): Promise<void> => {
+      try {
+        if (!this.running || this.ws !== expectedWs || expectedGen !== this.connectionGen) return;
+        await this.handleParsedServerFrame(parsed, expectedWs, expectedGen, seq);
+      } finally {
+        state.depth -= 1;
+      }
+    };
+    if (state.depth === 1) {
+      // Queue was idle: invoke synchronously up to first await so immediate callers observe
+      // synchronous IPC dispatch while later overlapping frames chain behind it.
+      state.queue = run().catch(() => {});
+    } else {
+      state.queue = state.queue
+        .catch(() => {})
+        .then(run)
+        .catch(() => {});
+    }
+  }
+
+  private async handleParsedServerFrame(
+    parsed: RemoteVoiceServerFrame,
+    expectedWs: WebSocket,
+    expectedGen: number,
+    seq: number,
+  ): Promise<void> {
     const voice = this.getVoiceBridge();
     if (!voice) return;
+
+    const sid = 'sessionId' in parsed && typeof parsed.sessionId === 'string' ? parsed.sessionId : '';
+    const abortedUntilSeq = sid ? (this.abortedUntilSeqBySession.get(sid) ?? 0) : 0;
+    if (
+      (parsed.type === 'voice.session.start' || parsed.type === 'voice.session.audio' || parsed.type === 'voice.session.stop')
+      && abortedUntilSeq > seq
+    ) {
+      return;
+    }
 
     if (parsed.type === 'voice.session.start') {
       this.activeSessionId = parsed.sessionId;
@@ -258,6 +309,9 @@ export class RemoteVoiceProviderController {
     }
 
     if (parsed.type === 'voice.session.abort') {
+      if (sid && this.abortedUntilSeqBySession.get(sid) === seq) {
+        this.abortedUntilSeqBySession.delete(sid);
+      }
       if (this.activeSessionId === parsed.sessionId) {
         this.activeSessionId = null;
       }
@@ -370,7 +424,7 @@ export class RemoteVoiceProviderController {
     ws.addEventListener('message', (event) => {
       if (!this.running || this.ws !== ws || gen !== this.connectionGen) return;
       this.lastActivityAt = Date.now();
-      void this.handleServerFrame((event as MessageEvent).data, ws, gen);
+      this.enqueueServerFrame((event as MessageEvent).data, ws, gen);
     });
 
     ws.addEventListener('close', () => {

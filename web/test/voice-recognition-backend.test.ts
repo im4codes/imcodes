@@ -442,4 +442,23 @@ describe('shared native voice bridge', () => {
       }
     },
   );
+
+  it('calls StreamingSpeech.releaseAudioSession safely when available and ignores UNIMPLEMENTED', async () => {
+    const releaseAudioSession = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('is not implemented'));
+    Object.assign(bridges.streaming, { releaseAudioSession });
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      });
+      const mod = await import('../src/voice-recognition-backend.js');
+      await expect(mod.releaseNativeAudioSession()).resolves.toBeUndefined();
+      expect(releaseAudioSession).toHaveBeenCalledTimes(1);
+
+      await expect(mod.releaseNativeAudioSession()).resolves.toBeUndefined();
+      expect(releaseAudioSession).toHaveBeenCalledTimes(2);
+    } finally {
+      delete (bridges.streaming as Record<string, unknown>).releaseAudioSession;
+    }
+  });
 });

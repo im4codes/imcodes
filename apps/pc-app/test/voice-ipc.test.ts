@@ -3738,4 +3738,89 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
       vi.useRealTimers();
     }
   });
+
+  it('logs bounded non-content remote session lifecycle and chunk counters to voice.log without leaking transcript or audio bytes', async () => {
+    const weights = Buffer.from('weights-remote-log');
+    const sha = createHash('sha256').update(weights).digest('hex');
+    const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+      '0.6b': {
+        choice: 'qwen3-0.6b',
+        variant: '0.6b',
+        repoId: 'aufklarer/test-log-0.6b',
+        revision: 'log06',
+        files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+      },
+      '1.7b': {
+        choice: 'qwen3-1.7b',
+        variant: '1.7b',
+        repoId: 'aufklarer/test-log-1.7b',
+        revision: 'log17',
+        files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+      },
+    };
+    const modelDir = path.join(tempDir, 'speech-models', '1.7b');
+    mkdirSync(modelDir, { recursive: true });
+    writeFileSync(path.join(modelDir, 'config.json'), weights);
+    writeFileSync(path.join(modelDir, '.verified-log17'), '');
+
+    const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+    const voice = createPcAppVoiceController({
+      platform: 'darwin',
+      arch: 'arm64',
+      userDataDir: tempDir,
+      speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+      mlxHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech-mlx',
+      isMlxSupported: () => true,
+      useResidentMlxWorker: true,
+      isMainWebContents: () => true,
+      getCurrentTrustedOrigin: () => 'https://deck.example',
+      getActiveOrigin: () => 'https://deck.example',
+      getTrustedOrigins: () => new Set(['https://deck.example']),
+      getSenderUrl: () => 'https://deck.example',
+      sendToRenderer: vi.fn(),
+      getMediaAccessStatus: () => 'granted',
+      manifests,
+      spawnHelper: () => {
+        const proc = createFakeChildProcess();
+        procs.push(proc);
+        queueMicrotask(() => {
+          proc.stdout.emit('data', '{"type":"ready","variant":"1.7b"}\n');
+        });
+        return proc as unknown as ChildProcess;
+      },
+    });
+    await voice.setSpeechModel('qwen3-1.7b');
+
+    expect(await voice.startRemoteSession({ sessionId: 'rem-log-1' })).toEqual({ ok: true });
+    procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+
+    const silentChunk = Buffer.alloc(320, 0).toString('base64');
+    const nonSilentBuf = Buffer.alloc(320);
+    for (let i = 0; i < 160; i++) nonSilentBuf.writeInt16LE(1500, i * 2);
+    const nonSilentChunk = nonSilentBuf.toString('base64');
+
+    expect(voice.pushRemotePcm({ sessionId: 'rem-log-1', pcmBase64: silentChunk })).toEqual({ ok: true });
+    expect(voice.pushRemotePcm({ sessionId: 'rem-log-1', pcmBase64: nonSilentChunk })).toEqual({ ok: true });
+
+    const secretTranscript = 'PRIVATE_TRANSCRIPT_DO_NOT_LOG_TEXT';
+    procs[0]!.stdout.emit('data', JSON.stringify({ type: 'result', text: secretTranscript, isFinal: false }) + '\n');
+    const stopP = voice.stopRemoteSession({ sessionId: 'rem-log-1' });
+    procs[0]!.stdout.emit('data', JSON.stringify({ type: 'result', text: secretTranscript, isFinal: true }) + '\n');
+    procs[0]!.stdout.emit('data', '{"type":"end"}\n');
+    await stopP;
+
+    const voiceLogPath = path.join(tempDir, 'voice.log');
+    const logContent = readFileSync(voiceLogPath, 'utf8');
+    expect(logContent).toContain('mlx serve remote ready sessionId=rem-log-1');
+    expect(logContent).toContain('remote first audio sessionId=rem-log-1 chunkBytes=320 nonSilent=false');
+    expect(logContent).toContain(`remote first result sessionId=rem-log-1 isFinal=false len=${secretTranscript.length}`);
+    expect(logContent).toContain(`remote final result sessionId=rem-log-1 len=${secretTranscript.length}`);
+    expect(logContent).toContain(`remote stop sessionId=rem-log-1 chunks=2 nonSilentChunks=1 finalLen=${secretTranscript.length}`);
+    expect(logContent).toContain(`remote end sessionId=rem-log-1 chunks=2 nonSilentChunks=1 finalLen=${secretTranscript.length}`);
+    expect(logContent).not.toContain(secretTranscript);
+    expect(logContent).not.toContain(silentChunk);
+    expect(logContent).not.toContain(nonSilentChunk);
+
+    await voice.dispose();
+  });
 });

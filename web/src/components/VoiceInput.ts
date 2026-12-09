@@ -20,6 +20,7 @@ import {
   isOpenNativeAppSettingsAvailable,
   isStreamingSpeechAvailable,
   openNativeAppSettings,
+  releaseNativeAudioSession,
   setVoiceRecognitionEngine as persistVoiceRecognitionEngine,
   supportsNativeSpeechStartWithoutPrompt,
   transcribeNativePcm,
@@ -413,6 +414,8 @@ interface NativeSession {
   retired: boolean;
   stopStarted: boolean;
   abortSent?: boolean;
+  errorReported?: boolean;
+  recognitionError?: string;
   primed: boolean;
   deferAudioPause: boolean;
   captureStarted: boolean;
@@ -731,6 +734,9 @@ export function setVoiceRecognitionEngine(engine: VoiceRecognitionEngine): void 
   persistVoiceRecognitionEngine(engine);
   clearPrewarmCaches();
   _prewarmEpoch++;
+  if (engine === 'system') {
+    void releaseNativeAudioSession();
+  }
 }
 
 function setAuthorizedPrewarmEntry(entry: PrewarmCacheEntry): void {
@@ -1665,12 +1671,21 @@ async function attachSessionListeners(
       if (session.primed) {
         const hadCapture = session.captureStarted || session.text !== null;
         const bufferedText = session.text;
+        const isPlatformRecognizer = recognition === getPlatformFallbackSpeechRecognition();
+        const unexpectedPlatformEmptyStop = Boolean(
+          isPlatformRecognizer
+          && !session.stopStarted
+          && !session.aborted
+          && !session.owner.normalStopRequested
+          && (!bufferedText || !bufferedText.trim()),
+        );
+        const primedError = session.recognitionError ?? _lastError;
         session.retired = true;
         if (_nativeSession === session) _nativeSession = null;
         if (_pendingStart?.session === session) _pendingStart = null;
         void cleanupSessionListeners(session);
         _generation++;
-        if (hadCapture) {
+        if (hadCapture && !unexpectedPlatformEmptyStop && !primedError) {
           recordPrimedOutcome({
             generation: _generation,
             error: null,
@@ -1683,7 +1698,11 @@ async function attachSessionListeners(
           clearPrewarmCaches();
           recordPrimedOutcome({
             generation: _generation,
-            error: _lastError ?? 'Speech recognition stopped before capture started',
+            error: primedError ?? (
+              unexpectedPlatformEmptyStop
+                ? 'Speech recognition stopped unexpectedly'
+                : 'Speech recognition stopped before capture started'
+            ),
             text: null,
             endedWithCapture: false,
             session,
@@ -1692,6 +1711,19 @@ async function attachSessionListeners(
         setOwnerListening(session.owner, false);
         retireOwner(session.owner);
         return;
+      }
+      if (
+        recognition === getPlatformFallbackSpeechRecognition()
+        && !session.stopStarted
+        && !session.owner.normalStopRequested
+        && !session.aborted
+        && !session.errorReported
+        && !_lastError
+        && (!session.text || !session.text.trim())
+      ) {
+        session.errorReported = true;
+        session.recognitionError = 'Speech recognition stopped unexpectedly';
+        reportOwnerError(session.owner, 'Speech recognition stopped unexpectedly');
       }
       // Serialize cleanup with the next start; a late stopped event from this
       // recognizer cannot tear down a new language session.
@@ -1703,6 +1735,8 @@ async function attachSessionListeners(
         ? data.message.trim()
         : 'Speech recognition error';
       console.warn('[voice] recognitionError:', message);
+      session.errorReported = true;
+      session.recognitionError = message;
       if (session.primed) {
         clearPrewarmCaches();
         session.retired = true;
@@ -1954,6 +1988,9 @@ export async function prewarm(options?: { requestPermission?: boolean; forceRefr
   const startEpoch = _prewarmEpoch;
   const runPromise = (async () => {
     try {
+      if (!isPcAppNativeSpeech() && recognition === getPlatformFallbackSpeechRecognition()) {
+        await releaseNativeAudioSession();
+      }
       // Warm native audio graph / MLX Metal shaders / ONNX decoder in parallel with
       // permission & availability checks; ignore absence or rejection on fallback plugins.
       void Promise.resolve(recognition.prewarm?.()).catch(() => {});
@@ -2502,6 +2539,12 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       if (!session.primed && session.deferAudioPause) {
         session.deferAudioPause = false;
         pauseBackgroundAudio();
+      }
+      if (!isPcAppNativeSpeech() && target === getPlatformFallbackSpeechRecognition()) {
+        await releaseNativeAudioSession();
+        if (!isSessionStarting()) {
+          throw new SilentSpeculativeAbortError();
+        }
       }
       const canPassHotwords = canAcceptHotwordsForRecognition(target);
       const ownerHotwords = canPassHotwords
@@ -3426,6 +3469,31 @@ export function needsComposerHoldGesturePrime(): boolean {
   return isWebMicPermissionKnownGranted();
 }
 
+function isBlockingPlatformFallbackPrime(): boolean {
+  if (
+    !isCapacitorNative()
+    || isPcAppNativeSpeech()
+    || hasOnlinePrimaryRemoteProvider()
+  ) {
+    return false;
+  }
+  try {
+    const primary = getNativeSpeechRecognition();
+    const cached = getPrimeReadyPrewarmCache(primary);
+    if (!cached) return true;
+    const platformFallback = getPlatformFallbackSpeechRecognition();
+    return (
+      cached.effective === platformFallback
+      || (
+        !isStreamingSpeechAvailable()
+        && typeof cached.effective.startWithoutPrompt !== 'function'
+      )
+    );
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Returns true when `pointerdown` on the composer can prime speech/audio capture at t=0
  * without running blocking main-thread AVAudioEngine setup/teardown on single keyboard taps.
@@ -3435,30 +3503,16 @@ export function needsComposerHoldGesturePrime(): boolean {
  */
 export function needsNonBlockingComposerPointerDownPrime(): boolean {
   if (!needsComposerHoldGesturePrime()) return false;
-  if (
-    isCapacitorNative()
-    && !isPcAppNativeSpeech()
-    && !hasOnlinePrimaryRemoteProvider()
-  ) {
-    try {
-      const primary = getNativeSpeechRecognition();
-      const cached = getPrimeReadyPrewarmCache(primary);
-      if (!cached) return false;
-      const platformFallback = getPlatformFallbackSpeechRecognition();
-      if (
-        cached.effective === platformFallback
-        || (
-          !isStreamingSpeechAvailable()
-          && typeof cached.effective.startWithoutPrompt !== 'function'
-        )
-      ) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-  return true;
+  return !isBlockingPlatformFallbackPrime();
+}
+
+/**
+ * Returns true when `pointerdown` on the VoiceOverlay mic button should prime capture
+ * without running blocking `@capgo` `'system'` main-thread AVAudioEngine setup/teardown.
+ */
+export function needsVoiceOverlayPointerDownGesturePrime(): boolean {
+  if (!needsPointerDownGesturePrime()) return false;
+  return !isBlockingPlatformFallbackPrime();
 }
 
 /**

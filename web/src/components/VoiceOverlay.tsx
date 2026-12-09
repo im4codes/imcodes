@@ -1874,9 +1874,15 @@ export function VoiceOverlay({
             suppressMicClickRef.current = false;
             event.currentTarget.setPointerCapture?.(event.pointerId);
             if (!listeningRef.current && startingTokenRef.current === null && !pendingFlushRef.current
-              && Object.prototype.hasOwnProperty.call(VoiceInput, 'needsPointerDownGesturePrime')
               && Object.prototype.hasOwnProperty.call(VoiceInput, 'primeVoiceGesture')
-              && VoiceInput.needsPointerDownGesturePrime()) {
+              && (
+                Object.prototype.hasOwnProperty.call(VoiceInput, 'needsVoiceOverlayPointerDownGesturePrime')
+                  ? (VoiceInput as { needsVoiceOverlayPointerDownGesturePrime: () => boolean }).needsVoiceOverlayPointerDownGesturePrime()
+                  : (
+                    Object.prototype.hasOwnProperty.call(VoiceInput, 'needsPointerDownGesturePrime')
+                    && VoiceInput.needsPointerDownGesturePrime()
+                  )
+              )) {
               const primed = VoiceInput.primeVoiceGesture({
                 deferAudioPause: true,
                 projectKey: projectKey ?? null,

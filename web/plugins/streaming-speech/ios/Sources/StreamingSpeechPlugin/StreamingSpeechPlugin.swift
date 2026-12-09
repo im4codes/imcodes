@@ -1279,6 +1279,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         CAPPluginMethod(name: "startRawPcmCapture", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "startRawPcmCaptureWithoutPrompt", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stopRawPcmCapture", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "releaseAudioSession", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "speak", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "playAudio", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "stopSpeaking", returnType: CAPPluginReturnPromise),
@@ -1330,6 +1331,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private let rawPcmLock = NSLock()
     private var rawPcmGeneration: UInt64 = 0
     private var rawPcmActiveOwner: UInt64 = 0
+    private var rawPcmEmittableOwner: UInt64 = 0
     private let rawPcmEncoder = RawPcmChunkEncoder()
     private var isRawPcmCaptureActive: Bool {
         rawPcmLock.lock()
@@ -1611,9 +1613,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         dispatchPrecondition(condition: .onQueue(audioQueue))
         let desiredOptions: AVAudioSession.CategoryOptions = [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]
         let categoryMatches = audioSessionCategoryConfigured
+            && audioSessionActive
             && session.category == .playAndRecord
             && (session.mode == .spokenAudio || session.mode == .default)
             && session.categoryOptions.contains(desiredOptions)
+            && !session.categoryOptions.contains(.duckOthers)
             && !session.categoryOptions.contains(.allowBluetooth)
         if !categoryMatches {
             do {
@@ -1662,6 +1666,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         cachedInputFormat = nil
         cachedMonoFormat = nil
         cachedConverter = nil
+        audioSessionCategoryConfigured = false
     }
 
     private func prepareGraphOnAudioQueue() throws -> (
@@ -1678,6 +1683,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                    let cachedMono = cachedMonoFormat,
                    let cachedConv = cachedConverter,
                    cachedIn == format {
+                    cachedConv.reset()
                     return (existing, format, cachedMono, cachedConv)
                 }
                 if tapInstalled {
@@ -1759,6 +1765,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 self.tapInstalled = false
             }
             let tapFrames = AVAudioFrameCount(max(512, Int(fmt.sampleRate / 40)))
+            conv.reset()
             eng.inputNode.installTap(onBus: 0, bufferSize: tapFrames, format: fmt) { buffer, _ in
                 onBuffer(buffer, mono, conv)
             }
@@ -1801,12 +1808,38 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             audioSessionCategoryConfigured = false
         }
         if deactivateSession {
-            if audioSessionActive {
+            if audioSessionActive || forceTeardown {
                 try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
                 audioSessionActive = false
             }
         } else if allowWarmHold && audioSessionActive {
             scheduleWarmHoldDeactivationOnAudioQueue()
+        }
+    }
+
+    @objc public func releaseAudioSession(_ call: CAPPluginCall) {
+        DispatchQueue.main.async {
+            if self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive() {
+                self.stopTtsPlaybackOnMain(deactivateSession: true, reason: .capturePreempted)
+            }
+            if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
+                self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true, allowWarmHold: false)
+            }
+            if self.activeMainOwner != 0 || self.startingCall != nil {
+                self.settleStartingCall(errorMessage: "Offline speech released for another audio consumer")
+                self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+            }
+            self.audioQueue.async { [weak self] in
+                guard let self = self else {
+                    DispatchQueue.main.async { call.resolve() }
+                    return
+                }
+                self.cancelTtsSessionReleaseOnAudioQueue()
+                self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+                DispatchQueue.main.async {
+                    call.resolve()
+                }
+            }
         }
     }
 
@@ -2341,6 +2374,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                             }
                             self.rawPcmGeneration &+= 1
                             self.rawPcmActiveOwner = self.rawPcmGeneration
+                            self.rawPcmEmittableOwner = self.rawPcmGeneration
                             self.rawPcmEncoder.reset()
                             return self.rawPcmGeneration
                         }()
@@ -2351,6 +2385,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                             self.rawPcmLock.lock()
                             if self.rawPcmActiveOwner == owner {
                                 self.rawPcmActiveOwner = 0
+                                self.rawPcmEmittableOwner = 0
                                 self.rawPcmEncoder.reset()
                             }
                             self.rawPcmLock.unlock()
@@ -2373,6 +2408,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                             self.rawPcmLock.lock()
                             if self.rawPcmActiveOwner == owner {
                                 self.rawPcmActiveOwner = 0
+                                self.rawPcmEmittableOwner = 0
                                 self.rawPcmEncoder.reset()
                             }
                             self.rawPcmLock.unlock()
@@ -2470,17 +2506,17 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if let pending = rawPcmStartController.invalidateAndTakePending() {
             pending.reject("Raw PCM capture stopped before ready")
         }
-        let flushedChunk: RawPcmEncodedChunk? = {
+        let capturedOwner: UInt64 = {
             rawPcmLock.lock()
             defer { rawPcmLock.unlock() }
-            rawPcmActiveOwner = 0
-            let tail = flush ? rawPcmEncoder.flush() : nil
-            rawPcmEncoder.reset()
-            return tail
+            let owner = rawPcmActiveOwner
+            if !flush {
+                rawPcmActiveOwner = 0
+                rawPcmEmittableOwner = 0
+                rawPcmEncoder.reset()
+            }
+            return owner
         }()
-        if let tail = flushedChunk {
-            notifyListeners("rawPcmChunk", data: ["pcmBase64": tail.pcmBase64, "level": tail.level])
-        }
         if activeMainOwner == 0 {
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
         }
@@ -2489,14 +2525,41 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 DispatchQueue.main.async { call?.resolve() }
                 return
             }
-            self.rawPcmLock.lock()
-            self.rawPcmActiveOwner = 0
-            self.rawPcmEncoder.reset()
-            self.rawPcmLock.unlock()
             if self.activeAsrTapOwner == nil {
                 self.stopCaptureAudioOnAudioQueue(deactivateSession: deactivateSession, forceTeardown: forceTeardown, allowWarmHold: allowWarmHold)
             }
+            let tailChunk: RawPcmEncodedChunk? = {
+                self.rawPcmLock.lock()
+                defer { self.rawPcmLock.unlock() }
+                guard flush, capturedOwner != 0, self.rawPcmActiveOwner == capturedOwner else {
+                    if !flush || self.rawPcmActiveOwner == capturedOwner {
+                        self.rawPcmActiveOwner = 0
+                        self.rawPcmEmittableOwner = 0
+                        self.rawPcmEncoder.reset()
+                    }
+                    return nil
+                }
+                self.rawPcmActiveOwner = 0
+                let tail = self.rawPcmEncoder.flush()
+                self.rawPcmEncoder.reset()
+                return tail
+            }()
+            // Because stopCaptureAudioOnAudioQueue already removed the tap and stopped the engine,
+            // every consumeRawPcm chunk was already enqueued onto DispatchQueue.main FIFO before
+            // this final block. Keep rawPcmEmittableOwner == capturedOwner until this block runs.
             DispatchQueue.main.async {
+                let canEmitTail: Bool = {
+                    self.rawPcmLock.lock()
+                    defer { self.rawPcmLock.unlock() }
+                    let valid = flush && capturedOwner != 0 && self.rawPcmEmittableOwner == capturedOwner
+                    if self.rawPcmEmittableOwner == capturedOwner {
+                        self.rawPcmEmittableOwner = 0
+                    }
+                    return valid
+                }()
+                if canEmitTail, let tail = tailChunk {
+                    self.notifyListeners("rawPcmChunk", data: ["pcmBase64": tail.pcmBase64, "level": tail.level])
+                }
                 call?.resolve()
             }
         }
@@ -2526,7 +2589,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     private func consumeRawPcm(_ buffer: AVAudioPCMBuffer, owner: UInt64, converter: AVAudioConverter, mono: AVAudioFormat) {
-        guard let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono) else {
+        let activeBeforeConvert: Bool = {
+            rawPcmLock.lock()
+            defer { rawPcmLock.unlock() }
+            return rawPcmActiveOwner == owner
+        }()
+        guard activeBeforeConvert,
+              let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono) else {
             return
         }
         let chunks: [RawPcmEncodedChunk] = {
@@ -2539,9 +2608,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.rawPcmLock.lock()
-            let stillActive = self.rawPcmActiveOwner == owner
+            let canEmit = self.rawPcmEmittableOwner == owner
             self.rawPcmLock.unlock()
-            guard stillActive else { return }
+            guard canEmit else { return }
             for chunk in chunks {
                 self.notifyListeners("rawPcmChunk", data: ["pcmBase64": chunk.pcmBase64, "level": chunk.level])
             }

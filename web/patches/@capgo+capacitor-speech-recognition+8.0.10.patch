@@ -49,14 +49,17 @@ index 2eb8aec..d14ee21 100644
          @Override
          public void onBufferReceived(byte[] buffer) {}
 diff --git a/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift b/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
-index 51823fa..6cd0f4e 100644
+index 51823fa26..cca6d8cac 100644
 --- a/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
 +++ b/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
-@@ -32,6 +32,14 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -32,6 +32,17 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
      private var activeCall: CAPPluginCall?
      private var currentOptions: RecognitionOptions?
      private var hasInstalledTap = false
 +    private var usingSpeechAnalyzer = false
++    private var activeSessionToken: UUID?
++    private var isStoppingManually = false
++    private var isAudioSessionActive = false
 +
 +    // iOS 26+ SpeechAnalyzer properties
 +    private var analyzerTask: Task<(), Error>?
@@ -67,27 +70,102 @@ index 51823fa..6cd0f4e 100644
  
      private let maxDefaultResults = 5
  
-@@ -42,7 +50,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -42,53 +53,70 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
      }
  
      @objc func start(_ call: CAPPluginCall) {
 -        if self.audioEngine.isRunning || recognitionTask != nil {
-+        if self.audioEngine.isRunning || recognitionTask != nil || usingSpeechAnalyzer {
-             CAPLog.print("[SpeechRecognition] Attempted to start while already running")
-             call.reject("Speech recognition is already running.")
-             return
-@@ -76,7 +84,9 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
-             }
+-            CAPLog.print("[SpeechRecognition] Attempted to start while already running")
+-            call.reject("Speech recognition is already running.")
+-            return
+-        }
+-
+-        guard isSpeechPermissionGranted else {
+-            CAPLog.print("[SpeechRecognition] Missing speech permission, rejecting start()")
+-            call.reject("Missing speech recognition permission.")
+-            return
+-        }
++        performOnMain {
++            if self.audioEngine.isRunning || self.recognitionTask != nil || self.usingSpeechAnalyzer {
++                CAPLog.print("[SpeechRecognition] Attempted to start while already running")
++                call.reject("Speech recognition is already running.")
++                return
++            }
  
-             DispatchQueue.main.async {
+-        let options = RecognitionOptions(
+-            language: call.getString("language") ?? Locale.current.identifier,
+-            maxResults: call.getInt("maxResults") ?? maxDefaultResults,
+-            partialResults: call.getBool("partialResults") ?? false,
+-            addPunctuation: call.getBool("addPunctuation") ?? false
+-        )
++            guard self.isSpeechPermissionGranted else {
++                CAPLog.print("[SpeechRecognition] Missing speech permission, rejecting start()")
++                call.reject("Missing speech recognition permission.")
++                return
++            }
+ 
+-        self.activeCall = call
+-        self.currentOptions = options
+-        CAPLog.print("[SpeechRecognition] Starting session | language=\(options.language) partialResults=\(options.partialResults) punctuation=\(options.addPunctuation)")
++            let options = RecognitionOptions(
++                language: call.getString("language") ?? Locale.current.identifier,
++                maxResults: call.getInt("maxResults") ?? self.maxDefaultResults,
++                partialResults: call.getBool("partialResults") ?? false,
++                addPunctuation: call.getBool("addPunctuation") ?? false
++            )
++
++            self.isStoppingManually = false
++            self.activeCall = call
++            self.currentOptions = options
++            CAPLog.print("[SpeechRecognition] Starting session | language=\(options.language) partialResults=\(options.partialResults) punctuation=\(options.addPunctuation)")
++
++            AVAudioSession.sharedInstance().requestRecordPermission { granted in
++                guard granted else {
++                    CAPLog.print("[SpeechRecognition] Microphone permission denied by user")
++                    DispatchQueue.main.async {
++                        call.reject("User denied microphone access.")
++                        self.cleanupRecognitionOnMain(notifyStop: false)
++                    }
++                    return
++                }
+ 
+-        AVAudioSession.sharedInstance().requestRecordPermission { granted in
+-            guard granted else {
+-                CAPLog.print("[SpeechRecognition] Microphone permission denied by user")
+                 DispatchQueue.main.async {
+-                    call.reject("User denied microphone access.")
+-                    self.cleanupRecognition(notifyStop: false)
++                    if self.isStoppingManually {
++                        call.reject("Speech recognition cancelled.")
++                        self.cleanupRecognitionOnMain(notifyStop: false)
++                        return
++                    }
++                    // Always use legacy SFSpeechRecognizer for now — it has lower latency
++                    // and doesn't require model downloads. SpeechAnalyzer can be enabled later.
++                    self.beginLegacyRecognition(call: call, options: options)
+                 }
+-                return
+-            }
+-
+-            DispatchQueue.main.async {
 -                self.beginRecognition(call: call, options: options)
-+                // Always use legacy SFSpeechRecognizer for now — it has lower latency
-+                // and doesn't require model downloads. SpeechAnalyzer can be enabled later.
-+                self.beginLegacyRecognition(call: call, options: options)
              }
          }
      }
-@@ -88,7 +98,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+ 
+     @objc func stop(_ call: CAPPluginCall) {
+         CAPLog.print("[SpeechRecognition] stop() invoked")
+-        cleanupRecognition(notifyStop: true)
+-        call.resolve()
++        performOnMain {
++            self.isStoppingManually = true
++            if let pendingCall = self.activeCall {
++                self.activeCall = nil
++                pendingCall.reject("Speech recognition stopped.")
++            }
++            self.cleanupRecognitionOnMain(notifyStop: true)
++            call.resolve()
++        }
      }
  
      @objc func isListening(_ call: CAPPluginCall) {
@@ -96,7 +174,7 @@ index 51823fa..6cd0f4e 100644
      }
  
      @objc func getSupportedLanguages(_ call: CAPPluginCall) {
-@@ -129,7 +139,11 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -129,16 +157,20 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
          }
      }
  
@@ -108,8 +186,26 @@ index 51823fa..6cd0f4e 100644
 +
          guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: options.language)) else {
              call.reject("Unsupported locale: \(options.language)")
-             cleanupRecognition(notifyStop: false)
-@@ -154,6 +168,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+-            cleanupRecognition(notifyStop: false)
++            cleanupRecognitionOnMain(notifyStop: false)
+             return
+         }
+ 
+         guard recognizer.isAvailable else {
+             call.reject("Speech recognizer is currently unavailable.")
+-            cleanupRecognition(notifyStop: false)
++            cleanupRecognitionOnMain(notifyStop: false)
+             return
+         }
+ 
+@@ -148,12 +180,13 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+             try configureAudioSession()
+         } catch {
+             call.reject("Failed to configure audio session: \(error.localizedDescription)")
+-            cleanupRecognition(notifyStop: false)
++            cleanupRecognitionOnMain(notifyStop: false)
+             return
+         }
  
          let recognitionRequest = SFSpeechAudioBufferRecognitionRequest()
          recognitionRequest.shouldReportPartialResults = options.partialResults
@@ -117,7 +213,7 @@ index 51823fa..6cd0f4e 100644
          if #available(iOS 16.0, *) {
              recognitionRequest.addsPunctuation = options.addPunctuation
          }
-@@ -164,6 +179,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -164,6 +197,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
          inputNode.removeTap(onBus: 0)
          inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
              self?.recognitionRequest?.append(buffer)
@@ -125,7 +221,57 @@ index 51823fa..6cd0f4e 100644
          }
          hasInstalledTap = true
  
-@@ -207,11 +223,47 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -174,11 +208,15 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+             notifyListeners("listeningState", data: ["status": "started"])
+         } catch {
+             call.reject("Unable to start audio engine: \(error.localizedDescription)")
+-            cleanupRecognition(notifyStop: false)
++            cleanupRecognitionOnMain(notifyStop: false)
+             return
+         }
+ 
++        let sessionToken = UUID()
++        self.activeSessionToken = sessionToken
++
+         if options.partialResults {
++            self.activeCall = nil
+             call.resolve()
+         }
+ 
+@@ -186,37 +224,85 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+             guard let self else { return }
+             if let result {
+                 let matches = self.buildMatches(from: result, maxResults: options.maxResults)
+-                if options.partialResults {
+-                    DispatchQueue.main.async {
++                let isFinal = result.isFinal
++                self.performOnMain {
++                    guard self.activeSessionToken == sessionToken else { return }
++                    if options.partialResults {
+                         self.notifyListeners("partialResults", data: ["matches": matches])
++                    } else if isFinal {
++                        let settledCall = self.activeCall
++                        self.activeCall = nil
++                        settledCall?.resolve(["matches": matches])
+                     }
+-                } else if result.isFinal {
+-                    DispatchQueue.main.async {
+-                        self.activeCall?.resolve(["matches": matches])
+-                    }
+-                }
+ 
+-                if result.isFinal {
+-                    self.cleanupRecognition(notifyStop: true)
++                    if isFinal {
++                        self.cleanupRecognitionOnMain(notifyStop: true)
++                    }
+                 }
+             }
+ 
+             if let error {
+-                self.handleRecognitionError(error)
++                self.handleRecognitionError(error, token: sessionToken)
+             }
          }
      }
  
@@ -161,16 +307,70 @@ index 51823fa..6cd0f4e 100644
 +
 +    // MARK: - Shared helpers
 +
++    private func performOnMain(_ block: @escaping () -> Void) {
++        if Thread.isMainThread {
++            block()
++        } else {
++            DispatchQueue.main.async(execute: block)
++        }
++    }
++
      private func configureAudioSession() throws {
          let session = AVAudioSession.sharedInstance()
 -        try session.setCategory(.playAndRecord, options: [.defaultToSpeaker, .duckOthers])
 +        try session.setCategory(.playAndRecord, options: [.defaultToSpeaker, .duckOthers, .allowBluetoothA2DP])
          try session.setMode(.measurement)
          try session.setActive(true, options: .notifyOthersOnDeactivation)
++        isAudioSessionActive = true
 +        if let builtInMic = session.availableInputs?.first(where: { $0.portType == .builtInMic }),
 +           session.preferredInput?.uid != builtInMic.uid {
 +            try? session.setPreferredInput(builtInMic)
 +        }
      }
  
-     private func cleanupRecognition(notifyStop: Bool) {
+-    private func cleanupRecognition(notifyStop: Bool) {
+-        DispatchQueue.main.async {
++    private func cleanupRecognitionOnMain(notifyStop: Bool) {
++        performOnMain {
+             CAPLog.print("[SpeechRecognition] Cleaning up recognition resources")
++            self.activeSessionToken = nil
+             if self.audioEngine.isRunning {
+                 self.audioEngine.stop()
+             }
+@@ -234,17 +320,32 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+             self.currentOptions = nil
+             self.activeCall = nil
+ 
++            if self.isAudioSessionActive {
++                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
++                self.isAudioSessionActive = false
++            }
++
+             if notifyStop {
+                 self.notifyListeners("listeningState", data: ["status": "stopped"])
+             }
+         }
+     }
+ 
+-    private func handleRecognitionError(_ error: Error) {
+-        DispatchQueue.main.async {
++    private func handleRecognitionError(_ error: Error, token: UUID) {
++        performOnMain {
++            guard self.activeSessionToken == token, !self.isStoppingManually else {
++                return
++            }
+             CAPLog.print("[SpeechRecognition] Error from recognizer: \(error.localizedDescription)")
+-            self.cleanupRecognition(notifyStop: true)
+-            self.activeCall?.reject(error.localizedDescription)
++            let unsettledCall = self.activeCall
++            let partialMode = self.currentOptions?.partialResults ?? false
++            self.cleanupRecognitionOnMain(notifyStop: false)
++            if !partialMode, let callToReject = unsettledCall {
++                callToReject.reject(error.localizedDescription)
++            } else {
++                self.notifyListeners("recognitionError", data: ["message": error.localizedDescription])
++            }
++            self.notifyListeners("listeningState", data: ["status": "stopped"])
+         }
+     }
+ 

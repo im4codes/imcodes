@@ -7557,4 +7557,120 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
     }
   });
+
+  it('serializes burst voice.session.start -> N x audio -> stop frames per connection generation and fast-cancels queued frames on abort', async () => {
+    let ipcListener: ((ev: PcAppRemoteVoiceEvent) => void) | null = null;
+    const callOrder: string[] = [];
+    let releaseSlowStart!: () => void;
+    let resolveSlowAudio!: () => void;
+    const currentInfo: PcAppRemoteVoiceProviderInfo = {
+      deviceId: 'dev-m3',
+      model: 'qwen3-1.7b',
+      modelLabel: 'Qwen3-ASR 1.7B',
+      ready: true,
+      busy: false,
+    };
+
+    const startRemoteSessionMock = vi.fn(async ({ sessionId }: { sessionId: string }) => {
+      callOrder.push(`start:begin:${sessionId}`);
+      if (sessionId === 's-burst') {
+        await new Promise<void>((res) => {
+          releaseSlowStart = res;
+        });
+      }
+      callOrder.push(`start:end:${sessionId}`);
+      return { ok: true };
+    });
+    const pushRemotePcmMock = vi.fn(async ({ sessionId, pcmBase64 }: { sessionId: string; pcmBase64: string }) => {
+      callOrder.push(`audio:begin:${sessionId}:${pcmBase64}`);
+      if (pcmBase64 === 'CHUNK-1') {
+        await new Promise<void>((res) => {
+          resolveSlowAudio = res;
+        });
+      }
+      callOrder.push(`audio:end:${sessionId}:${pcmBase64}`);
+      return { ok: true };
+    });
+    const stopRemoteSessionMock = vi.fn(async ({ sessionId, abort }: { sessionId: string; abort?: boolean }) => {
+      callOrder.push(`${abort ? 'abort' : 'stop'}:${sessionId}`);
+      return { ok: true };
+    });
+
+    const controller = new RemoteVoiceProviderController({
+      isSupported: () => true,
+      getWsBaseUrl: () => 'https://relay.example',
+      fetchTicket: async () => ({ ticket: 't-serial' }),
+      getBridge: () => ({
+        voice: {
+          getRemoteProviderInfo: async () => currentInfo,
+          startRemoteSession: startRemoteSessionMock,
+          pushRemotePcm: pushRemotePcmMock,
+          stopRemoteSession: stopRemoteSessionMock,
+          subscribeRemoteEvents: (cb) => {
+            ipcListener = cb;
+            return () => { ipcListener = null; };
+          },
+        },
+      }),
+    });
+
+    FakeWebSocket.instances.length = 0;
+    await controller.start();
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    ws.emitOpen();
+
+    // Emit start, 2 audio chunks, and stop synchronously in the same tick while startRemoteSession is slow
+    ws.emitMessage({ type: 'voice.session.start', sessionId: 's-burst', locale: 'zh-CN' });
+    ws.emitMessage({ type: 'voice.session.audio', sessionId: 's-burst', pcmBase64: 'CHUNK-1' });
+    ws.emitMessage({ type: 'voice.session.audio', sessionId: 's-burst', pcmBase64: 'CHUNK-2' });
+    ws.emitMessage({ type: 'voice.session.stop', sessionId: 's-burst' });
+
+    await waitFor(() => expect(startRemoteSessionMock).toHaveBeenCalledTimes(1));
+    expect(pushRemotePcmMock).not.toHaveBeenCalled();
+    expect(stopRemoteSessionMock).not.toHaveBeenCalled();
+
+    releaseSlowStart();
+    await waitFor(() => expect(pushRemotePcmMock).toHaveBeenCalledTimes(1));
+    expect(stopRemoteSessionMock).not.toHaveBeenCalled();
+
+    resolveSlowAudio();
+    await waitFor(() => expect(stopRemoteSessionMock).toHaveBeenCalledTimes(1));
+    expect(callOrder).toEqual([
+      'start:begin:s-burst',
+      'start:end:s-burst',
+      'audio:begin:s-burst:CHUNK-1',
+      'audio:end:s-burst:CHUNK-1',
+      'audio:begin:s-burst:CHUNK-2',
+      'audio:end:s-burst:CHUNK-2',
+      'stop:s-burst',
+    ]);
+    ipcListener?.({ type: 'voice.session.end', sessionId: 's-burst' });
+
+    // Queued frames for s-abort are fast-cancelled when abort arrives before they dequeue
+    callOrder.length = 0;
+    let releasePauseAudio!: () => void;
+    pushRemotePcmMock.mockImplementationOnce(async ({ sessionId, pcmBase64 }: { sessionId: string; pcmBase64: string }) => {
+      callOrder.push(`audio:begin:${sessionId}:${pcmBase64}`);
+      await new Promise<void>((res) => {
+        releasePauseAudio = res;
+      });
+      callOrder.push(`audio:end:${sessionId}:${pcmBase64}`);
+      return { ok: true };
+    });
+
+    ws.emitMessage({ type: 'voice.session.start', sessionId: 's-abort' });
+    ws.emitMessage({ type: 'voice.session.audio', sessionId: 's-abort', pcmBase64: 'PAUSE-1' });
+    ws.emitMessage({ type: 'voice.session.audio', sessionId: 's-abort', pcmBase64: 'SKIP-2' });
+    ws.emitMessage({ type: 'voice.session.stop', sessionId: 's-abort' });
+    await waitFor(() => expect(callOrder).toContain('audio:begin:s-abort:PAUSE-1'));
+
+    ws.emitMessage({ type: 'voice.session.abort', sessionId: 's-abort' });
+    releasePauseAudio();
+    await waitFor(() => expect(callOrder).toContain('abort:s-abort'));
+    expect(callOrder).not.toContain('audio:begin:s-abort:SKIP-2');
+    expect(callOrder).not.toContain('stop:s-abort');
+
+    controller.stop();
+  });
 });

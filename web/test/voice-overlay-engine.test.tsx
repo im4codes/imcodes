@@ -8,6 +8,7 @@ const bridges = vi.hoisted(() => {
     checkPermissions: vi.fn(),
     requestPermissions: vi.fn(),
     prewarm: vi.fn(),
+    releaseAudioSession: vi.fn(),
     start: vi.fn(),
     startWithoutPrompt: vi.fn(),
     stop: vi.fn(),
@@ -20,7 +21,10 @@ const bridges = vi.hoisted(() => {
 vi.mock('@capacitor/core', () => ({ registerPlugin: () => bridges.streaming }));
 vi.mock('@capgo/capacitor-speech-recognition', () => ({ SpeechRecognition: bridges.platform }));
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown>) =>
+      typeof opts?.error === 'string' ? `${key}: ${opts.error}` : key,
+  }),
 }));
 vi.mock('../src/screen-awake.js', () => ({
   holdScreenAwake: () => () => {},
@@ -35,6 +39,7 @@ function resetBridge(bridge: typeof bridges.streaming) {
   bridge.checkPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
   bridge.requestPermissions.mockReset().mockResolvedValue({ speechRecognition: 'granted' });
   bridge.prewarm.mockReset().mockResolvedValue(undefined);
+  bridge.releaseAudioSession.mockReset().mockResolvedValue(undefined);
   bridge.start.mockReset().mockImplementation(async () => {
     bridge.listeners.listeningState?.({ status: 'started' });
   });
@@ -450,5 +455,63 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('skips blocking pointerDown prime on @capgo system engine, releases StreamingSpeech session before system start/switch, surfaces recognitionError & unexpected stop without spurious error on intentional stop', async () => {
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+    });
+    VoiceInput.setVoiceRecognitionEngine('builtin');
+    await VoiceInput.prewarm({ requestPermission: false });
+
+    // Switching engine to 'system' calls StreamingSpeech.releaseAudioSession()
+    bridges.streaming.releaseAudioSession.mockClear();
+    VoiceInput.setVoiceRecognitionEngine('system');
+    await waitFor(() => expect(bridges.streaming.releaseAudioSession).toHaveBeenCalledTimes(1));
+
+    await VoiceInput.prewarm({ requestPermission: false });
+    expect(VoiceInput.needsVoiceOverlayPointerDownGesturePrime()).toBe(false);
+
+    const view = render(<VoiceOverlay open autoStartListening={false} onSend={vi.fn(() => 'accepted')} onClose={vi.fn()} />);
+    const mic = () => screen.getByRole('button', { name: 'voice.voice_input' });
+    const pointerOn = (el: Element, type: 'PointerDown' | 'PointerUp', pointerId: number) =>
+      fireEvent(el, new MouseEvent(type.toLowerCase(), { bubbles: true, cancelable: true, button: 0, clientX: 100, clientY: 100 }) as unknown as Event);
+
+    // 1. Tap on @capgo mic button MUST NOT start on pointerDown (skips blocking prime), and releases StreamingSpeech before platform.start
+    bridges.streaming.releaseAudioSession.mockClear();
+    pointerOn(mic(), 'PointerDown', 11);
+    expect(bridges.platform.start).not.toHaveBeenCalled();
+    pointerOn(mic(), 'PointerUp', 11);
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(1));
+    expect(bridges.streaming.releaseAudioSession).toHaveBeenCalledTimes(1);
+    const releaseOrder = bridges.streaming.releaseAudioSession.mock.invocationCallOrder[0]!;
+    const startOrder = bridges.platform.start.mock.invocationCallOrder[0]!;
+    expect(releaseOrder).toBeLessThan(startOrder);
+
+    // 2. Async recognitionError after start() already resolved surfaces error in VoiceOverlay (not silent reset!)
+    bridges.platform.listeners.recognitionError?.({ message: 'Recognizer crashed offline' });
+    bridges.platform.listeners.listeningState?.({ status: 'stopped' });
+    await waitFor(() => expect(screen.getByText(/Recognizer crashed offline/)).toBeTruthy());
+
+    // 3. Unexpected stopped without recognitionError and zero transcript ALSO surfaces error instead of silent idle reset
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    bridges.platform.listeners.listeningState?.({ status: 'stopped' });
+    await waitFor(() => expect(screen.getByText(/Speech recognition stopped unexpectedly/)).toBeTruthy());
+
+    // 4. Intentional user stop on @capgo with no speech MUST NOT trigger a spurious error message
+    bridges.platform.stop.mockClear();
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    fireEvent.click(mic(), { detail: 1 }); // user intentionally taps stop
+    await waitFor(() => expect(bridges.platform.stop).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
+    expect(document.querySelector('.voice-overlay-error')).toBeNull();
+    view.unmount();
   });
 });
