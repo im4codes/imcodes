@@ -2966,8 +2966,9 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(/\.discussions-nav-row\s*\{[^}]*background:\s*rgba\(14,\s*17,\s*22,\s*0\.94\)/);
     const lightMediaQuickMenu = cssWithoutComments.slice(
       cssWithoutComments.indexOf('.controlled-node-quick-menu-head {'),
-      cssWithoutComments.indexOf('/* ── Session Tree'),
+      cssWithoutComments.indexOf('.session-tree {'),
     );
+    expect(lightMediaQuickMenu.length).toBeGreaterThan(0);
     expect(lightMediaQuickMenu).not.toMatch(/@media\s*\(\s*prefers-color-scheme:\s*light\s*\)\s*\{[^}]*rgba\(15,\s*23,\s*42/);
     expect(lightMediaQuickMenu).not.toMatch(/@media\s*\(\s*prefers-color-scheme:\s*light\s*\)\s*\{[^}]*rgba\(8,\s*96,\s*122/);
 
