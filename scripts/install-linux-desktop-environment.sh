@@ -395,6 +395,7 @@ if [[ "$PKG_MGR" == "apt" ]]; then
     xfce4-whiskermenu-plugin
     fonts-noto-core
     fonts-noto-color-emoji
+    librsvg2-common
   )
   if ! apt-get install -y -qq "${OPTIONAL_PACKAGES[@]}" -o DPkg::Lock::Timeout=180; then
     for opt_pkg in "${OPTIONAL_PACKAGES[@]}"; do
@@ -436,6 +437,7 @@ elif [[ "$PKG_MGR" == "dnf" || "$PKG_MGR" == "yum" ]]; then
     zip
     curl
     wget
+    librsvg2
   )
   if ! "$PKG_MGR" install -y -q "${OPTIONAL_PACKAGES[@]}"; then
     for opt_pkg in "${OPTIONAL_PACKAGES[@]}"; do
@@ -1105,6 +1107,213 @@ safe_write_regular_file "$HELPERS_FILE" "$NEW_HELPERS" || true
 XFCE_HELPER_SETUP
 fi
 
+# --- IM.codes branded wallpaper for unconfigured / auto-provisioned desktops ---
+IMCODES_WALLPAPER_DIR="/usr/local/share/imcodes"
+IMCODES_WALLPAPER_SVG="${IMCODES_WALLPAPER_DIR}/imcodes-wallpaper.svg"
+IMCODES_WALLPAPER_PNG="${IMCODES_WALLPAPER_DIR}/imcodes-wallpaper.png"
+install -d -m 0755 "$IMCODES_WALLPAPER_DIR"
+cat > "$IMCODES_WALLPAPER_SVG" <<'WALLPAPER'
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+  <defs>
+    <radialGradient id="bg-glow" cx="50%" cy="46%" r="62%" fx="50%" fy="46%">
+      <stop offset="0%" stop-color="#111d33"/>
+      <stop offset="48%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#070b12"/>
+    </radialGradient>
+    <radialGradient id="grid-fade" cx="50%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.75"/>
+      <stop offset="65%" stop-color="#ffffff" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="grid-mask">
+      <rect width="1920" height="1080" fill="url(#grid-fade)"/>
+    </mask>
+    <linearGradient id="im-beam" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="52%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <linearGradient id="im-card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#162235" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#0b1322" stop-opacity="0.96"/>
+    </linearGradient>
+    <pattern id="center-grid" width="60" height="60" patternUnits="userSpaceOnUse">
+      <path d="M 60 0 L 0 0 0 60" fill="none" stroke="#94a3b8" stroke-width="1" stroke-opacity="0.14"/>
+    </pattern>
+  </defs>
+  <rect width="1920" height="1080" fill="#070b12"/>
+  <rect width="1920" height="1080" fill="url(#bg-glow)"/>
+  <rect width="1920" height="1080" fill="url(#center-grid)" mask="url(#grid-mask)"/>
+  <g opacity="0.36">
+    <rect x="898" y="382" width="124" height="124" rx="28" fill="url(#im-card)" stroke="url(#im-beam)" stroke-opacity="0.55" stroke-width="1.5"/>
+    <rect x="922" y="395" width="76" height="2.5" rx="1.25" fill="url(#im-beam)" opacity="0.85"/>
+    <path d="M 914 416 L 914 402 L 928 402" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <path d="M 992 402 L 1006 402 L 1006 416" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <path d="M 914 472 L 914 486 L 928 486" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <path d="M 992 486 L 1006 486 L 1006 472" fill="none" stroke="#38bdf8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" opacity="0.72"/>
+    <text x="960" y="452" text-anchor="middle" fill="#e2e8f0" font-family="DejaVu Sans, Noto Sans, Liberation Sans, sans-serif" font-size="38" font-weight="700" letter-spacing="2">IM</text>
+    <text x="960" y="476" text-anchor="middle" fill="url(#im-beam)" font-family="DejaVu Sans, Noto Sans, Liberation Sans, sans-serif" font-size="17" font-weight="600" letter-spacing="1">.codes</text>
+    <text x="960" y="548" text-anchor="middle" fill="#cbd5e1" font-family="DejaVu Sans, Noto Sans, Liberation Sans, sans-serif" font-size="16" font-weight="600" letter-spacing="4.5">POWERED BY IM.codes</text>
+  </g>
+</svg>
+WALLPAPER
+chmod 0644 "$IMCODES_WALLPAPER_SVG"
+
+IMCODES_WALLPAPER_PATH="$IMCODES_WALLPAPER_SVG"
+rm -f "$IMCODES_WALLPAPER_PNG"
+if command -v rsvg-convert >/dev/null 2>&1; then
+  rsvg-convert -w 1920 -h 1080 "$IMCODES_WALLPAPER_SVG" -o "$IMCODES_WALLPAPER_PNG" 2>/dev/null || rm -f "$IMCODES_WALLPAPER_PNG"
+elif command -v python3 >/dev/null 2>&1; then
+  python3 -c '
+import sys
+try:
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(sys.argv[1], 1920, 1080, False)
+    pb.savev(sys.argv[2], "png", [], [])
+except Exception:
+    sys.exit(1)
+' "$IMCODES_WALLPAPER_SVG" "$IMCODES_WALLPAPER_PNG" 2>/dev/null || rm -f "$IMCODES_WALLPAPER_PNG"
+elif command -v magick >/dev/null 2>&1; then
+  magick -background none "$IMCODES_WALLPAPER_SVG" -resize 1920x1080 "$IMCODES_WALLPAPER_PNG" 2>/dev/null || rm -f "$IMCODES_WALLPAPER_PNG"
+elif command -v convert >/dev/null 2>&1; then
+  convert -background none "$IMCODES_WALLPAPER_SVG" -resize 1920x1080 "$IMCODES_WALLPAPER_PNG" 2>/dev/null || rm -f "$IMCODES_WALLPAPER_PNG"
+fi
+if [[ -s "$IMCODES_WALLPAPER_PNG" ]]; then
+  chmod 0644 "$IMCODES_WALLPAPER_PNG"
+  IMCODES_WALLPAPER_PATH="$IMCODES_WALLPAPER_PNG"
+fi
+
+run_as_target_user env HOME="$TARGET_HOME" \
+  bash -s -- "$TARGET_HOME" "$IMCODES_WALLPAPER_PATH" <<'XFCE_WALLPAPER_SETUP' || true
+set -euo pipefail
+normalize_posix_path() {
+  local p="$1"
+  while [[ "$p" == *"//"* ]]; do
+    p="${p//\/\///}"
+  done
+  while [[ "$p" == */ && "$p" != "/" ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "$p"
+}
+safe_ensure_dir_under() {
+  local root="$1"
+  shift
+  local cur="$root" comp=""
+  [[ -d "$cur" ]] || return 1
+  for comp in "$@"; do
+    cur="$cur/$comp"
+    if [[ -L "$cur" ]]; then
+      echo "WARN: refusing to traverse symlink $cur" >&2
+      return 1
+    elif [[ -e "$cur" ]]; then
+      if [[ ! -d "$cur" ]]; then
+        echo "WARN: unexpected non-directory at $cur" >&2
+        return 1
+      fi
+    else
+      mkdir -m 0700 "$cur" || return 1
+    fi
+  done
+  return 0
+}
+safe_write_regular_file() {
+  local target_file="$1"
+  local content="$2"
+  local parent_dir="${target_file%/*}"
+  if [[ -L "$target_file" ]]; then
+    echo "WARN: refusing to modify symlink $target_file" >&2
+    return 1
+  fi
+  if [[ -e "$target_file" && ! -f "$target_file" ]]; then
+    echo "WARN: refusing to overwrite non-regular file $target_file" >&2
+    return 1
+  fi
+  local tmp_file=""
+  tmp_file="$(mktemp "$parent_dir/.imcodes-tmp.XXXXXX")" || return 1
+  if ! printf '%s' "$content" > "$tmp_file" || ! chmod 0644 "$tmp_file" || ! mv -f "$tmp_file" "$target_file"; then
+    rm -f "$tmp_file"
+    return 1
+  fi
+  return 0
+}
+xml_escape() {
+  local s="$1"
+  s="${s//&/&amp;}"
+  s="${s//</&lt;}"
+  s="${s//>/&gt;}"
+  s="${s//\"/&quot;}"
+  printf '%s' "$s"
+}
+
+TARGET_HOME="$(normalize_posix_path "$1")"
+WALLPAPER_PATH="$2"
+[[ -n "$TARGET_HOME" && -d "$TARGET_HOME" && -n "$WALLPAPER_PATH" ]] || exit 0
+
+DESKTOP_XML="$TARGET_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+# Never overwrite an existing user wallpaper configuration.
+if [[ -e "$DESKTOP_XML" || -L "$DESKTOP_XML" ]]; then
+  exit 0
+fi
+
+safe_ensure_dir_under "$TARGET_HOME" .config xfce4 xfconf xfce-perchannel-xml || exit 0
+if [[ -e "$DESKTOP_XML" || -L "$DESKTOP_XML" ]]; then
+  exit 0
+fi
+
+ESCAPED_WALLPAPER="$(xml_escape "$WALLPAPER_PATH")"
+DESKTOP_XML_CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<channel name=\"xfce4-desktop\" version=\"1.0\">
+  <property name=\"backdrop\" type=\"empty\">
+    <property name=\"screen0\" type=\"empty\">
+      <property name=\"monitorscreen\" type=\"empty\">
+        <property name=\"workspace0\" type=\"empty\">
+          <property name=\"color-style\" type=\"int\" value=\"0\"/>
+          <property name=\"image-style\" type=\"int\" value=\"5\"/>
+          <property name=\"last-image\" type=\"string\" value=\"${ESCAPED_WALLPAPER}\"/>
+          <property name=\"rgba1\" type=\"array\">
+            <value type=\"double\" value=\"0.027451\"/>
+            <value type=\"double\" value=\"0.043137\"/>
+            <value type=\"double\" value=\"0.070588\"/>
+            <value type=\"double\" value=\"1.000000\"/>
+          </property>
+        </property>
+      </property>
+      <property name=\"monitor0\" type=\"empty\">
+        <property name=\"workspace0\" type=\"empty\">
+          <property name=\"color-style\" type=\"int\" value=\"0\"/>
+          <property name=\"image-style\" type=\"int\" value=\"5\"/>
+          <property name=\"last-image\" type=\"string\" value=\"${ESCAPED_WALLPAPER}\"/>
+          <property name=\"rgba1\" type=\"array\">
+            <value type=\"double\" value=\"0.027451\"/>
+            <value type=\"double\" value=\"0.043137\"/>
+            <value type=\"double\" value=\"0.070588\"/>
+            <value type=\"double\" value=\"1.000000\"/>
+          </property>
+        </property>
+      </property>
+      <property name=\"monitorVNC-0\" type=\"empty\">
+        <property name=\"workspace0\" type=\"empty\">
+          <property name=\"color-style\" type=\"int\" value=\"0\"/>
+          <property name=\"image-style\" type=\"int\" value=\"5\"/>
+          <property name=\"last-image\" type=\"string\" value=\"${ESCAPED_WALLPAPER}\"/>
+          <property name=\"rgba1\" type=\"array\">
+            <value type=\"double\" value=\"0.027451\"/>
+            <value type=\"double\" value=\"0.043137\"/>
+            <value type=\"double\" value=\"0.070588\"/>
+            <value type=\"double\" value=\"1.000000\"/>
+          </property>
+        </property>
+      </property>
+    </property>
+  </property>
+</channel>
+"
+safe_write_regular_file "$DESKTOP_XML" "$DESKTOP_XML_CONTENT" || true
+XFCE_WALLPAPER_SETUP
+
 # --- persistent virtual display + session ----------------------------------
 RUNTIME_DIR_NAME="imcodes-desktop"
 DISPLAY_NUM_BARE="${DISPLAY_NUM#:}"
@@ -1141,6 +1350,51 @@ fi
 
 exec dbus-launch --exit-with-session bash -c '
   pulseaudio --start --exit-idle-time=-1 2>/dev/null || true
+  IMCODES_WP="/usr/local/share/imcodes/imcodes-wallpaper.svg"
+  if [[ -s "/usr/local/share/imcodes/imcodes-wallpaper.png" ]]; then
+    IMCODES_WP="/usr/local/share/imcodes/imcodes-wallpaper.png"
+  fi
+  DESKTOP_XML="\${XDG_CONFIG_HOME:-\$HOME/.config}/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+  MANAGED_OK=0
+  if [[ ! -e "\$DESKTOP_XML" && ! -L "\$DESKTOP_XML" ]]; then
+    MANAGED_OK=1
+  elif [[ -f "\$DESKTOP_XML" ]] && grep -qE "imcodes-wallpaper\\.(svg|png)" "\$DESKTOP_XML" 2>/dev/null; then
+    MANAGED_OK=1
+  fi
+  if [[ "\$MANAGED_OK" -eq 1 && -s "\$IMCODES_WP" ]]; then
+    (
+      set +e
+      sleep 2
+      apply_ws() {
+        local ws_base="\$1"
+        local cur=""
+        cur="\$(xfconf-query -c xfce4-desktop -p "\${ws_base}/last-image" 2>/dev/null || true)"
+        case "\$cur" in
+          ""|/usr/share/backgrounds/*|/usr/share/xfce4/backdrops/*|/usr/share/images/desktop-base/*|/usr/share/wallpapers/*|/usr/local/share/imcodes/imcodes-wallpaper.*)
+            xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -n -t int -s 0 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -s 0 2>/dev/null || true
+            xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -n -t int -s 5 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -s 5 2>/dev/null || true
+            xfconf-query -c xfce4-desktop -p "\${ws_base}/rgba1" -n -t double -s 0.027451 -t double -s 0.043137 -t double -s 0.070588 -t double -s 1.000000 2>/dev/null || true
+            xfconf-query -c xfce4-desktop -p "\${ws_base}/last-image" -n -t string -s "\$IMCODES_WP" 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/last-image" -s "\$IMCODES_WP" 2>/dev/null || true
+            ;;
+        esac
+      }
+      if command -v xfconf-query >/dev/null 2>&1; then
+        for prop in \$(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep -E "/last-image\$" || true); do
+          apply_ws "\${prop%/last-image}"
+        done
+        if command -v xrandr >/dev/null 2>&1; then
+          while IFS= read -r mon; do
+            [[ -n "\$mon" ]] || continue
+            apply_ws "/backdrop/screen0/monitor\${mon}/workspace0"
+          done < <(xrandr --listmonitors 2>/dev/null | awk "NR>1 {print \\\$NF}" || true)
+        fi
+        for mon in screen default Xvfb VNC-0 0; do
+          apply_ws "/backdrop/screen0/monitor\${mon}/workspace0"
+        done
+      fi
+      xfdesktop --reload 2>/dev/null || true
+    ) >/dev/null 2>&1 &
+  fi
   exec startxfce4
 '
 SESSION

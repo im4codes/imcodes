@@ -62,7 +62,7 @@ describe.skipIf(process.platform === 'win32')('real Bash desktop installer (no h
     expect(result.output.includes('x11vnc listening on 127.0.0.1:5999')).toBe(vnc);
     const calls = await fixture.calls();
     expect(calls).toContain('apt-get install -y -qq xvfb x11-utils x11-xserver-utils xauth dbus-x11 libx11-6 libxext6 libxtst6 libxfixes3 libxrandr2 xfce4');
-    expect(calls).toContain('apt-get install -y -qq mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji -o DPkg::Lock::Timeout=180');
+    expect(calls).toContain('apt-get install -y -qq mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget ca-certificates xfce4-whiskermenu-plugin fonts-noto-core fonts-noto-color-emoji librsvg2-common -o DPkg::Lock::Timeout=180');
     expect(calls).toContain('apt-get install -y -qq pulseaudio -o DPkg::Lock::Timeout=180');
     expect(calls.includes('x11vnc')).toBe(vnc);
     expect(calls).not.toContain('curl -fsSL');
@@ -633,6 +633,134 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     expect(existsSync(join(outsideXdg.root, 'outside-xdg/xfce4/helpers/google-chrome.desktop'))).toBe(false);
     expect(existsSync(join(outsideXdg.root, 'home/.local/share/xfce4/helpers/google-chrome.desktop'))).toBe(false);
     expect(await readFile(join(outsideXdg.root, 'home/.config/xfce4/helpers.rc'), 'utf8')).toBe('WebBrowser=firefox\n');
+  });
+
+  it('installs IM.codes centered SVG wallpaper, librsvg support, and pre-seeds xfce4-desktop.xml only when absent', async () => {
+    const fresh = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    const res = await fresh.run(script, ['--no-firefox']);
+    expect(res.code).toBe(0);
+
+    const svgPath = join(fresh.root, 'usr/local/share/imcodes/imcodes-wallpaper.svg');
+    expect(existsSync(svgPath)).toBe(true);
+    const svg = await readFile(svgPath, 'utf8');
+    expect(svg).toContain('viewBox="0 0 1920 1080"');
+    expect(svg).toContain('#070b12');
+    expect(svg).toContain('IM');
+    expect(svg).toContain('.codes');
+    expect(svg).toContain('POWERED BY IM.codes');
+    expect(svg).not.toContain('aiDesk.to');
+
+    const desktopXmlPath = join(fresh.root, 'home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml');
+    expect(existsSync(desktopXmlPath)).toBe(true);
+    const xml = await readFile(desktopXmlPath, 'utf8');
+    expect(xml).toContain('name="monitorscreen"');
+    expect(xml).toContain('name="monitor0"');
+    expect(xml).toContain('name="monitorVNC-0"');
+    expect(xml).toContain('name="image-style" type="int" value="5"');
+    expect(xml).toContain('name="color-style" type="int" value="0"');
+    expect(xml).toContain('imcodes-wallpaper.svg');
+
+    // Generated session script must parse cleanly under bash -n.
+    const sessionPath = join(fresh.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh');
+    const syntax = spawnSync('bash', ['-n', sessionPath], { encoding: 'utf8' });
+    expect(syntax.status).toBe(0);
+
+    // Optional PNG rasterization fallback takes precedence when rsvg-convert produces a non-empty PNG.
+    const pngFixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    await writeFile(
+      join(pngFixture.root, 'bin/rsvg-convert'),
+      '#!/bin/sh\nout=""\nwhile [ $# -gt 0 ]; do if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi; done\nprintf "PNGDATA" > "$out"\n',
+      { mode: 0o755 },
+    );
+    expect((await pngFixture.run(script, ['--no-firefox'])).code).toBe(0);
+    expect(existsSync(join(pngFixture.root, 'usr/local/share/imcodes/imcodes-wallpaper.png'))).toBe(true);
+    expect(await readFile(join(pngFixture.root, 'home/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml'), 'utf8'))
+      .toContain('imcodes-wallpaper.png');
+
+    // dnf/yum builds include librsvg2 cleanly.
+    const dnfFixture = await desktopShellFixture(dirs, { pkgMgr: 'dnf', firefox: true, chrome: true });
+    expect((await dnfFixture.run(script, ['--no-firefox'])).code).toBe(0);
+    expect(await dnfFixture.calls()).toContain('dnf install -y -q mousepad ristretto xarchiver xfce4-taskmanager xfce4-screenshooter unzip zip curl wget librsvg2');
+
+    // Pre-existing user xfce4-desktop.xml must NEVER be overwritten.
+    const existing = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    const existingXmlDir = join(existing.root, 'home/.config/xfce4/xfconf/xfce-perchannel-xml');
+    await mkdir(existingXmlDir, { recursive: true });
+    const customXml = '<channel name="xfce4-desktop" version="1.0"><property name="last-image" type="string" value="/home/ai/custom.jpg"/></channel>\n';
+    await writeFile(join(existingXmlDir, 'xfce4-desktop.xml'), customXml);
+    expect((await existing.run(script, ['--no-firefox'])).code).toBe(0);
+    expect(await readFile(join(existingXmlDir, 'xfce4-desktop.xml'), 'utf8')).toBe(customXml);
+
+    // Symlinked ~/.config must be refused safely without traversing into outside target.
+    const symFixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    const outsideTarget = join(symFixture.root, 'outside-config');
+    await mkdir(outsideTarget, { recursive: true });
+    await symlink(outsideTarget, join(symFixture.root, 'home/.config'));
+    expect((await symFixture.run(script, ['--no-firefox'])).code).toBe(0);
+    expect(existsSync(join(outsideTarget, 'xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml'))).toBe(false);
+  });
+
+  it('applies session runtime wallpaper only to unset or stock monitors and leaves user configs untouched', async () => {
+    const fixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
+    expect((await fixture.run(script, ['--no-firefox'])).code).toBe(0);
+    const session = await readFile(join(fixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
+    // Extract the inner bash -c body between `exec dbus-launch --exit-with-session bash -c '` and closing `'`
+    const match = /exec dbus-launch --exit-with-session bash -c '\n([\s\S]*)\n'\s*$/.exec(session);
+    expect(match?.[1]).toBeTruthy();
+    const innerBody = match![1]
+      .replaceAll('  sleep 2', '  sleep 0')
+      .replaceAll('  exec startxfce4', '  wait');
+
+    const runSessionSnippet = async (homeDir: string) => {
+      const binDir = join(homeDir, 'mock-bin');
+      const xfLog = join(homeDir, 'xfconf-set.log');
+      await mkdir(binDir, { recursive: true });
+      await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      await writeFile(join(binDir, 'xfdesktop'), '#!/bin/sh\necho "reload $*" >> "$XF_LOG"\n', { mode: 0o755 });
+      await writeFile(join(binDir, 'xrandr'), '#!/bin/sh\necho "Monitors: 1"\necho " 0: +*Virtual-1 1920/508x1080/285+0+0  Virtual-1"\n', { mode: 0o755 });
+      await writeFile(join(binDir, 'xfconf-query'), `#!/usr/bin/env bash
+if [[ "$*" == *" -l"* ]]; then
+  echo "/backdrop/screen0/monitorscreen/workspace0/last-image"
+  echo "/backdrop/screen0/monitorCustom/workspace0/last-image"
+  exit 0
+fi
+if [[ "$*" == *" -s "* ]]; then
+  echo "$*" >> "$XF_LOG"
+  exit 0
+fi
+case "$*" in
+  *"/monitorscreen/workspace0/last-image"*) echo "${join(fixture.root, 'usr/share/backgrounds/xfce/xfce-stripes.jpg')}" ;;
+  *"/monitorCustom/workspace0/last-image"*) echo "/home/ai/Pictures/mine.png" ;;
+  *) echo "" ;;
+esac
+`, { mode: 0o755 });
+      const res = spawnSync('bash', ['-c', innerBody], {
+        encoding: 'utf8',
+        env: {
+          PATH: `${binDir}:/usr/bin:/bin`,
+          HOME: homeDir,
+          XF_LOG: xfLog,
+        },
+      });
+      expect(res.status).toBe(0);
+      return existsSync(xfLog) ? await readFile(xfLog, 'utf8') : '';
+    };
+
+    // 1. Pre-seeded IM.codes config updates stock / discovered monitors, never touches monitorCustom
+    const managedLog = await runSessionSnippet(join(fixture.root, 'home'));
+    expect(managedLog).toContain('/backdrop/screen0/monitorscreen/workspace0/last-image');
+    expect(managedLog).toContain('/backdrop/screen0/monitorVirtual-1/workspace0/last-image');
+    expect(managedLog).not.toContain('monitorCustom');
+
+    // 2. Pre-existing user xfce4-desktop.xml without imcodes-wallpaper is completely untouched
+    const userHome = join(fixture.root, 'custom-user-home');
+    await mkdir(join(userHome, '.config/xfce4/xfconf/xfce-perchannel-xml'), { recursive: true });
+    await writeFile(
+      join(userHome, '.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml'),
+      '<channel name="xfce4-desktop" version="1.0"><property name="last-image" type="string" value="/home/ai/bg.png"/></channel>\n',
+    );
+    const customLog = await runSessionSnippet(userHome);
+    expect(customLog).toBe('');
   });
 });
 
