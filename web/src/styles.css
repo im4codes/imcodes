@@ -11054,7 +11054,7 @@ html.mobile-nav-gesture-active .chat-view {
 .file-badge { position: absolute; top: -6px; right: -6px; background: #f59e0b; color: #000; font-size: 10px; font-weight: 700; min-width: 16px; height: 16px; border-radius: 8px; display: flex; align-items: center; justify-content: center; padding: 0 4px; line-height: 1; }
 
 /* ── Transport chat view ─────────────────────────────────────────── */
-.transport-chat-wrap { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #0f172a; }
+.transport-chat-wrap { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #080b10; }
 .transport-chat-messages { flex: 1; overflow-y: auto; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
 .transport-chat-input-row { flex-shrink: 0; display: flex; flex-direction: column; }
 .transport-chat-textarea:focus { border-color: #3b82f6 !important; }
@@ -11065,12 +11065,12 @@ html.mobile-nav-gesture-active .chat-view {
   justify-content: center;
   gap: 4px;
 }
-.desktop-view-toggle { display: flex; align-items: center; justify-content: flex-end; padding: 2px 8px; background: #0f172a; gap: 4px; }
+.desktop-view-toggle { display: flex; align-items: center; justify-content: flex-end; padding: 2px 8px; background: rgba(14, 18, 24, 0.92); gap: 4px; }
 .desktop-server-latency { margin-right: auto; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-family: monospace; white-space: nowrap; line-height: 1; }
 .desktop-view-toggle .view-toggle { font-size: 12px; padding: 2px 8px; }
 .desktop-view-toggle .desktop-main-maximize-toggle { display: inline-flex; align-items: center; justify-content: center; min-width: 34px; }
-.desktop-fb-float { position: fixed; z-index: 1500; display: flex; flex-direction: column; background: #0f172a; border: 1px solid #334155; border-radius: 8px; box-shadow: 0 8px 32px rgba(0,0,0,0.5); overflow: hidden; }
-.desktop-fb-titlebar { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid #334155; cursor: grab; flex-shrink: 0; user-select: none; }
+.desktop-fb-float { position: fixed; z-index: 1500; display: flex; flex-direction: column; background: rgba(14, 18, 24, 0.96); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 10px; box-shadow: 0 12px 36px rgba(0,0,0,0.55); overflow: hidden; }
+.desktop-fb-titlebar { display: flex; align-items: center; justify-content: space-between; padding: 6px 10px; border-bottom: 1px solid rgba(255, 255, 255, 0.1); cursor: grab; flex-shrink: 0; user-select: none; }
 .desktop-fb-titlebar:active { cursor: grabbing; }
 .desktop-fb-resize-corner { position: absolute; right: 0; bottom: 0; width: 16px; height: 16px; cursor: nwse-resize; }
 .desktop-fb-resize-corner::after { content: ''; position: absolute; right: 3px; bottom: 3px; width: 8px; height: 8px; border-right: 2px solid #475569; border-bottom: 2px solid #475569; }
@@ -11095,7 +11095,7 @@ html.mobile-nav-gesture-active .chat-view {
 .subcard-size-panel { display: flex; align-items: center; gap: 8px; padding: 4px 8px 4px; flex-wrap: wrap; }
 .subcard-size-label { font-size: 11px; color: #475569; }
 .subcard-size-field { display: flex; align-items: center; gap: 4px; font-size: 11px; color: #64748b; }
-.subcard-size-input { width: 56px; background: #0f172a; border: 1px solid #334155; border-radius: 4px; color: #e2e8f0; padding: 2px 6px; font-size: 12px; font-family: inherit; outline: none; }
+.subcard-size-input { width: 56px; background: rgba(12, 16, 22, 0.88); border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 4px; color: #e2e8f0; padding: 2px 6px; font-size: 12px; font-family: inherit; outline: none; }
 .subcard-size-input:focus { border-color: #3b82f6; }
 .subcard-toolbar-label { font-size: 11px; color: #64748b; }
 .daemon-stats-inline { font-size: 11px; margin-left: 8px; white-space: nowrap; }
@@ -13435,7 +13435,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   will-change: opacity, transform;
 }
 .discussions-progress-segment.is-skipped { background: linear-gradient(90deg, #dc2626, #f87171); box-shadow: 0 0 10px rgba(248, 113, 113, 0.35); }
-.discussions-progress-segment.is-pending { background: linear-gradient(90deg, #1e293b, #475569); }
+.discussions-progress-segment.is-pending { background: linear-gradient(90deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.18)); }
 .discussions-progress-segment-index {
   font-size: 9px;
   font-weight: 700;
@@ -15600,7 +15600,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 /* browse button next to inputs */
 .input-with-browse { display: flex; gap: 6px; }
 .input-with-browse .input, .input-with-browse input { flex: 1; min-width: 0; }
-.btn-browse { flex-shrink: 0; background: #1e293b; border: 1px solid #334155; color: #94a3b8; border-radius: 4px; padding: 0 10px; cursor: pointer; font-size: 14px; height: 100%; display: flex; align-items: center; }
+.btn-browse { flex-shrink: 0; background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.14); color: #94a3b8; border-radius: 6px; padding: 0 10px; cursor: pointer; font-size: 14px; height: 100%; display: flex; align-items: center; }
 .btn-browse:hover { border-color: #64748b; color: #e2e8f0; }
 /* ── Repository management (RepoPage + RepoCallbackModal) ──────────────────
  * Dark-slate + cyan-accent tech UI matching GlobalTaskModeView / CronManager.
@@ -16506,43 +16506,43 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 
 @keyframes repo-action-focus-job {
   0% {
-    border-color: rgba(148, 163, 184, 0.18);
-    background: rgba(15, 23, 42, 0.45);
-    box-shadow: 0 0 0 0 rgba(15, 23, 42, 0);
+    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(18, 22, 28, 0.52);
+    box-shadow: 0 0 0 0 rgba(0, 0, 0, 0);
   }
   18% {
     border-color: color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 88%, white 12%);
-    background: color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 12%, rgba(15, 23, 42, 0.72));
+    background: color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 12%, rgba(20, 24, 31, 0.78));
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 42%, transparent), 0 0 22px color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 28%, transparent);
   }
   55% {
-    border-color: color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 54%, rgba(148, 163, 184, 0.18));
-    background: color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 7%, rgba(15, 23, 42, 0.6));
+    border-color: color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 54%, rgba(255, 255, 255, 0.12));
+    background: color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 7%, rgba(18, 22, 28, 0.64));
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 18%, transparent), 0 0 10px color-mix(in srgb, var(--repo-action-focus-color, #60a5fa) 12%, transparent);
   }
   100% {
-    border-color: rgba(148, 163, 184, 0.18);
-    background: rgba(15, 23, 42, 0.45);
-    box-shadow: 0 0 0 0 rgba(15, 23, 42, 0);
+    border-color: rgba(255, 255, 255, 0.12);
+    background: rgba(18, 22, 28, 0.52);
+    box-shadow: 0 0 0 0 rgba(0, 0, 0, 0);
   }
 }
 
 @keyframes repo-action-focus-step {
   0% {
     background: transparent;
-    box-shadow: 0 0 0 0 rgba(15, 23, 42, 0);
+    box-shadow: 0 0 0 0 rgba(0, 0, 0, 0);
   }
   18% {
-    background: color-mix(in srgb, var(--repo-action-focus-color, #f87171) 16%, rgba(15, 23, 42, 0.12));
+    background: color-mix(in srgb, var(--repo-action-focus-color, #f87171) 16%, rgba(18, 22, 28, 0.14));
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--repo-action-focus-color, #f87171) 36%, transparent), 0 0 16px color-mix(in srgb, var(--repo-action-focus-color, #f87171) 18%, transparent);
   }
   55% {
-    background: color-mix(in srgb, var(--repo-action-focus-color, #f87171) 8%, rgba(15, 23, 42, 0.08));
+    background: color-mix(in srgb, var(--repo-action-focus-color, #f87171) 8%, rgba(18, 22, 28, 0.1));
     box-shadow: 0 0 0 1px color-mix(in srgb, var(--repo-action-focus-color, #f87171) 14%, transparent), 0 0 8px color-mix(in srgb, var(--repo-action-focus-color, #f87171) 10%, transparent);
   }
   100% {
     background: transparent;
-    box-shadow: 0 0 0 0 rgba(15, 23, 42, 0);
+    box-shadow: 0 0 0 0 rgba(0, 0, 0, 0);
   }
 }
 
@@ -16780,12 +16780,12 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   0%, 100% {
     border-color: rgba(59, 130, 246, 0.4);
     box-shadow: 0 0 16px rgba(37, 99, 235, 0.14);
-    background: rgba(15, 23, 42, 0.82);
+    background: rgba(18, 22, 28, 0.84);
   }
   50% {
     border-color: rgba(56, 189, 248, 0.85);
     box-shadow: 0 0 22px rgba(56, 189, 248, 0.28);
-    background: rgba(10, 25, 47, 0.95);
+    background: rgba(24, 30, 38, 0.94);
   }
 }
 @keyframes discussions-active-text {
@@ -22046,7 +22046,7 @@ button.quick-agent-delegation-preset.active {
   margin-top: 13px;
   overflow: hidden;
   border-radius: 999px;
-  background: #1e293b;
+  background: rgba(255, 255, 255, 0.08);
 }
 
 .capability-progress span {
@@ -23614,13 +23614,13 @@ button.quick-agent-delegation-preset.active {
 .task-pair-decision-copy[data-objective-overflow="true"] .expandable-task-objective-text { overscroll-behavior-y: contain; }
 .task-pair-decision-copy .expandable-task-objective-text:focus-visible { outline: 1px solid currentColor; outline-offset: 2px; }
 .task-pair-decision-records { margin: 0; padding-left: 22px; }
-.task-pair-decision textarea { display: block; width: 100%; min-height: 64px; max-height: 200px; margin: 7px 0; resize: vertical; box-sizing: border-box; border: 1px solid #475569; border-radius: 6px; padding: 7px; background: #0f172a; color: #e2e8f0; font: inherit; }
+.task-pair-decision textarea { display: block; width: 100%; min-height: 64px; max-height: 200px; margin: 7px 0; resize: vertical; box-sizing: border-box; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 8px; padding: 7px; background: rgba(12, 16, 22, 0.88); color: #e2e8f0; font: inherit; }
 .task-pair-decision-options { display: flex; flex-wrap: wrap; gap: 6px; }
-.task-pair-decision button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; border: 1px solid #475569; border-radius: 6px; padding: 6px 8px; color: #e0f2fe; background: #1e293b; cursor: pointer; font: inherit; }
+.task-pair-decision button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; border: 1px solid rgba(255, 255, 255, 0.14); border-radius: 8px; padding: 6px 8px; color: #f1f5f9; background: rgba(255, 255, 255, 0.06); cursor: pointer; font: inherit; }
 .task-pair-decision button:disabled { opacity: .5; cursor: default; }
 .task-pair-decision details { margin-top: 8px; }
 .task-pair-decision details > summary { cursor: pointer; color: #7dd3fc; }
-.task-pair-decision article { margin-top: 8px; padding-top: 6px; border-top: 1px solid #334155; }
+.task-pair-decision article { margin-top: 8px; padding-top: 6px; border-top: 1px solid rgba(255, 255, 255, 0.1); }
 
 /* Desktop event summaries use high-density flex layout; mobile stays opt-in. */
 .task-pair-card-overview {
@@ -24416,10 +24416,10 @@ button.quick-agent-delegation-preset.active {
 .guide-toggle-all-btn {
   min-height: 36px;
   padding: 6px 12px;
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  border-radius: 8px;
-  background: rgba(15, 23, 42, 0.72);
-  color: #cbd5e1;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #e2e8f0;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
@@ -25425,7 +25425,7 @@ button.quick-agent-delegation-preset.active {
   height: var(--imcodes-ui-dvh);
   margin: 0;
   overflow: hidden;
-  background: #0b1120;
+  background: #080b10;
 }
 
 .cloud-docs-panel.is-standalone {
@@ -25696,7 +25696,7 @@ button.quick-agent-delegation-preset.active {
   gap: 10px;
   padding: 8px 14px;
   font-size: 12px;
-  border-bottom: 1px solid #1e293b;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .cloud-docs-banner.is-error {
@@ -30565,19 +30565,19 @@ html.native-ios-mac .global-task-mode-entry-btn {
   inset: 0;
   z-index: 9990;
   pointer-events: none;
-  background: linear-gradient(90deg, rgba(8, 13, 22, 0.96) 0%, rgba(15, 23, 42, 0.9) 76%, rgba(15, 23, 42, 0.2) 100%);
-  border-right: 1px solid rgba(56, 189, 248, 0.34);
-  box-shadow: 18px 0 44px rgba(2, 6, 23, 0.58);
+  background: linear-gradient(90deg, rgba(8, 11, 16, 0.96) 0%, rgba(16, 20, 26, 0.9) 76%, rgba(16, 20, 26, 0.2) 100%);
+  border-right: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 18px 0 44px rgba(0, 0, 0, 0.58);
   transform: translate3d(calc((var(--swipe-task-progress, 0) - 1) * var(--swipe-task-sign, 1) * 100%), 0, 0);
   opacity: calc(0.35 + var(--swipe-task-progress, 0) * 0.65);
   will-change: transform, opacity;
 }
 
 .task-mode-swipe-preview.is-from-right {
-  background: linear-gradient(270deg, rgba(8, 13, 22, 0.96) 0%, rgba(15, 23, 42, 0.9) 76%, rgba(15, 23, 42, 0.2) 100%);
+  background: linear-gradient(270deg, rgba(8, 11, 16, 0.96) 0%, rgba(16, 20, 26, 0.9) 76%, rgba(16, 20, 26, 0.2) 100%);
   border-right: none;
-  border-left: 1px solid rgba(56, 189, 248, 0.34);
-  box-shadow: -18px 0 44px rgba(2, 6, 23, 0.58);
+  border-left: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: -18px 0 44px rgba(0, 0, 0, 0.58);
 }
 
 .task-mode-swipe-preview.is-armed {
@@ -30601,9 +30601,9 @@ html.native-ios-mac .global-task-mode-entry-btn {
   max-width: calc(100vw - 32px);
   padding: 8px 14px 8px 10px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.94);
-  border: 1px solid rgba(148, 163, 184, 0.3);
-  box-shadow: 0 14px 32px rgba(2, 6, 23, 0.55);
+  background: rgba(18, 22, 28, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
   color: #e2e8f0;
   font-size: 13px;
   font-weight: 600;

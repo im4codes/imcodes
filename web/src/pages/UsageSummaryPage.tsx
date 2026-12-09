@@ -63,7 +63,7 @@ export function UsageSummaryPage({ onBack }: Props) {
   const applyFilters = () => setQuery(cleanQuery(draft));
 
   return (
-    <div style={{ background: '#0a0e1a', color: '#e2e8f0', minHeight: '100%', padding: 20, overflowY: 'auto' }}>
+    <div style={{ background: '#080b10', color: '#e2e8f0', minHeight: '100%', padding: 20, overflowY: 'auto' }}>
       <div style={{ maxWidth: 1120, margin: '0 auto' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 18 }}>
           <button class="btn btn-secondary" onClick={onBack}>{t('usageSummary.back')}</button>

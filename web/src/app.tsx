@@ -16282,7 +16282,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ? sharedEntriesError
       : null;
     return (
-      <div style={{ position: 'fixed', inset: 0, width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#0a0e1a', flexDirection: 'column', gap: 16 }}>
+      <div style={{ position: 'fixed', inset: 0, width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#080b10', flexDirection: 'column', gap: 16 }}>
         <div class="spinner" style={{ width: 32, height: 32 }} />
         <div style={{ color: sharedRestoreError ? '#fca5a5' : '#64748b', fontSize: 14 }}>
           {sharedRestoreError ?? (connecting ? trans('common.reconnecting') : trans('common.loading'))}
@@ -18013,7 +18013,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
-            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
           }}
         >
           <SettingsPage
@@ -18056,7 +18056,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 10000,
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))',
-            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
+            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
           }}
         >
           <LoginPage
@@ -18080,7 +18080,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 9999,
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))',
-            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
+            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflowY: 'auto', boxSizing: 'border-box',
           }}
         >
           <Suspense fallback={<div style={{ textAlign: 'center', padding: 48, color: '#64748b' }}>{trans('common.loading')}</div>}>
@@ -18352,7 +18352,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
-            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
           }}
         >
           <AdminPage onBack={() => setShowAdminPage(false)} />
@@ -18365,7 +18365,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           style={{
             position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
-            background: '#0a0e1a', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
+            background: '#080b10', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
           }}
         >
           <EnterpriseConsoleComponent

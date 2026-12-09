@@ -1016,7 +1016,7 @@ export function SettingsPage({
         height: '100%',
         minHeight: 0,
         overflow: 'hidden',
-        background: '#0a0e1a',
+        background: '#080b10',
         color: '#e2e8f0',
       }}
     >

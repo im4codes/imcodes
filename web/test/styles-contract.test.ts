@@ -2949,5 +2949,10 @@ describe('styles.css regression contracts', () => {
     const sharedContextSrc = readFileSync(resolve(__dirname, '../src/components/SharedContextManagementPanel.tsx'), 'utf8');
     expect(sharedContextSrc).toContain("base: '#080b10'");
     expect(sharedContextSrc).toContain('repeating-linear-gradient(90deg');
+
+    for (const rel of ['../src/app.tsx', '../src/pages/SettingsPage.tsx', '../src/pages/AdminPage.tsx', '../src/pages/UsageSummaryPage.tsx']) {
+      const pageSrc = readFileSync(resolve(__dirname, rel), 'utf8');
+      expect(pageSrc).not.toContain("background: '#0a0e1a'");
+    }
   });
 });
