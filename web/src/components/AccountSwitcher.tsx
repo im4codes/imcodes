@@ -92,8 +92,8 @@ export function AccountSwitcher({
           gap: 8,
           padding: compact ? '6px 8px' : '8px 10px',
           borderRadius: 6,
-          background: isCurrent ? 'rgba(59, 130, 246, 0.14)' : 'rgba(15, 23, 42, 0.45)',
-          border: isCurrent ? '1px solid rgba(96, 165, 250, 0.45)' : '1px solid #334155',
+          background: isCurrent ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.045)',
+          border: isCurrent ? '1px solid rgba(56, 189, 248, 0.45)' : '1px solid rgba(255, 255, 255, 0.12)',
         }}
       >
         <button
@@ -284,8 +284,8 @@ export function AccountSwitcher({
           gap: 8,
           padding: '6px 8px',
           borderRadius: 6,
-          background: '#1e293b',
-          border: '1px solid #334155',
+          background: 'rgba(255, 255, 255, 0.06)',
+          border: '1px solid rgba(255, 255, 255, 0.14)',
           color: '#e2e8f0',
           cursor: 'pointer',
           textAlign: 'left',
@@ -329,8 +329,8 @@ export function AccountSwitcher({
             marginTop: 6,
             padding: 8,
             borderRadius: 8,
-            background: '#0f172a',
-            border: '1px solid #334155',
+            background: '#14181f',
+            border: '1px solid rgba(255, 255, 255, 0.16)',
             boxShadow: '0 8px 24px rgba(0, 0, 0, 0.35)',
           }}
         >

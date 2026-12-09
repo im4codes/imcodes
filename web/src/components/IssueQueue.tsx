@@ -22,7 +22,7 @@ const PRIORITY_BG: Record<number, string> = {
   0: '#450a0a',
   1: '#431407',
   2: '#422006',
-  3: '#1e293b',
+  3: 'rgba(255, 255, 255, 0.08)',
 };
 
 interface PriorityBadgeProps {
@@ -34,7 +34,7 @@ function PriorityBadge({ priority }: PriorityBadgeProps) {
     <span
       class="badge"
       style={{
-        background: PRIORITY_BG[priority] ?? '#1e293b',
+        background: PRIORITY_BG[priority] ?? 'rgba(255, 255, 255, 0.08)',
         color: PRIORITY_COLORS[priority] ?? '#94a3b8',
         fontSize: '10px',
       }}
@@ -87,7 +87,7 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px' }}>
               <PriorityBadge priority={currentIssue.priority} />
               <span style={{ color: '#60a5fa', fontSize: '11px' }}>#{currentIssue.id}</span>
-              <span class="badge" style={{ background: '#1e3a5f', color: '#93c5fd', fontSize: '10px' }}>
+              <span class="badge" style={{ background: 'rgba(56, 189, 248, 0.16)', color: '#7dd3fc', fontSize: '10px' }}>
                 IN PROGRESS
               </span>
             </div>
@@ -95,7 +95,7 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
             {currentIssue.labels.length > 0 && (
               <div style={{ marginTop: '4px', display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
                 {currentIssue.labels.map((label) => (
-                  <span key={label} class="badge" style={{ background: '#1e293b', color: '#94a3b8', fontSize: '10px' }}>
+                  <span key={label} class="badge" style={{ background: 'rgba(255, 255, 255, 0.08)', color: '#94a3b8', fontSize: '10px' }}>
                     {label}
                   </span>
                 ))}
@@ -113,7 +113,7 @@ export function IssueQueue({ issues, currentIssueId, completedIssues }: IssueQue
             <div
               key={issue.id}
               class="issue-card issue-card--upcoming"
-              style={{ border: `1px solid ${PRIORITY_COLORS[issue.priority] ?? '#334155'}40`, borderRadius: '6px', padding: '8px 12px', background: '#0f172a', marginBottom: '6px' }}
+              style={{ border: `1px solid ${PRIORITY_COLORS[issue.priority] ?? 'rgba(255, 255, 255, 0.14)'}40`, borderRadius: '6px', padding: '8px 12px', background: 'rgba(255, 255, 255, 0.04)', marginBottom: '6px' }}
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '2px' }}>
                 <PriorityBadge priority={issue.priority} />

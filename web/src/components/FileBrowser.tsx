@@ -4296,9 +4296,9 @@ export function FileBrowser({
           value={newDocType}
           onChange={(e) => setNewDocType((e.target as HTMLSelectElement).value as '' | '.docx' | '.xlsx' | '.pptx' | '.md')}
           style={{
-            background: '#0f172a',
+            background: '#080b10',
             color: '#e2e8f0',
-            border: '1px solid #334155',
+            border: '1px solid rgba(255, 255, 255, 0.14)',
             borderRadius: 4,
             padding: '3px 6px',
             fontSize: 12,
@@ -4342,8 +4342,8 @@ export function FileBrowser({
       data-testid="fb-shared-docs-panel"
       style={{
         padding: '8px 12px',
-        background: '#0f172a',
-        borderBottom: '1px solid #334155',
+        background: '#14181f',
+        borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
         maxHeight: 180,
         overflowY: 'auto',
         fontSize: 12,
@@ -4407,7 +4407,7 @@ export function FileBrowser({
                 justifyContent: 'space-between',
                 padding: '4px 8px',
                 borderRadius: 4,
-                background: '#1e293b',
+                background: 'rgba(255, 255, 255, 0.06)',
                 cursor: 'pointer',
                 color: '#e2e8f0',
               }}
@@ -4427,8 +4427,8 @@ export function FileBrowser({
               style={{
                 marginTop: 6,
                 padding: 8,
-                background: '#020617',
-                border: '1px solid #334155',
+                background: '#080b10',
+                border: '1px solid rgba(255, 255, 255, 0.12)',
                 borderRadius: 4,
                 display: 'flex',
                 flexDirection: 'column',
@@ -4512,12 +4512,12 @@ export function FileBrowser({
                     value={sharedNewName}
                     onInput={(e) => setSharedNewName((e.target as HTMLInputElement).value)}
                     placeholder={t('doc_share.new_file_name', 'Name...')}
-                    style={{ flex: 1, minWidth: 80, padding: '3px 6px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, fontSize: 11 }}
+                    style={{ flex: 1, minWidth: 80, padding: '3px 6px', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, fontSize: 11 }}
                   />
                   <select
                     value={sharedNewKind}
                     onChange={(e) => setSharedNewKind((e.target as HTMLSelectElement).value as any)}
-                    style={{ padding: '3px', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, fontSize: 11 }}
+                    style={{ padding: '3px', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, fontSize: 11 }}
                   >
                     <option value="docx">.docx</option>
                     <option value="xlsx">.xlsx</option>
@@ -4562,7 +4562,7 @@ export function FileBrowser({
                     justifyContent: 'space-between',
                     padding: '3px 6px',
                     borderRadius: 3,
-                    background: '#1e293b',
+                    background: 'rgba(255, 255, 255, 0.055)',
                     cursor: 'pointer',
                     color: '#e2e8f0',
                   }}

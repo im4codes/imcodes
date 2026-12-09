@@ -33,8 +33,8 @@ function TerminalPlaceholder({ sessionName }: { sessionName: string }) {
         class="review-flow__terminal-header"
         style={{
           padding: '6px 12px',
-          background: '#1e293b',
-          borderBottom: '1px solid #334155',
+          background: '#14181f',
+          borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
           fontSize: '11px',
           color: '#94a3b8',
           borderRadius: '6px 6px 0 0',

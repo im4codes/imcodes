@@ -49,7 +49,7 @@ function RevokeConfirmDialog({
           <>
             <div style={{ fontSize: 13, color: '#94a3b8', lineHeight: 1.6 }}>
               {t('api_key.revoke_dialog_about')}{' '}
-              <code style={{ color: '#f87171', background: '#0f172a', padding: '2px 6px', borderRadius: 4 }}>{displayName}</code>.<br /><br />
+              <code style={{ color: '#f87171', background: 'rgba(255, 255, 255, 0.06)', padding: '2px 6px', borderRadius: 4 }}>{displayName}</code>.<br /><br />
               <strong style={{ color: '#e2e8f0' }}>{t('api_key.revoke_dialog_warning_strong')}</strong><br />
               {t('api_key.revoke_dialog_warning_daemons')}
             </div>
@@ -69,7 +69,7 @@ function RevokeConfirmDialog({
           <>
             <div style={{ fontSize: 13, color: '#94a3b8', marginBottom: 4 }}>
               {t('api_key.revoke_dialog_confirm_prompt')}{' '}
-              <code style={{ color: '#f87171', background: '#0f172a', padding: '2px 6px', borderRadius: 4 }}>{displayName}</code>
+              <code style={{ color: '#f87171', background: 'rgba(255, 255, 255, 0.06)', padding: '2px 6px', borderRadius: 4 }}>{displayName}</code>
             </div>
             <input
               class="ask-custom-input"

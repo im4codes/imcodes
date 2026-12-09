@@ -104,16 +104,16 @@ const SC_IS_MOBILE = typeof navigator !== 'undefined' && /iPhone|iPad|iPod|Andro
 
 const DT = {
   bg: {
-    base: '#08111d',          // deep canvas
-    surface: 'rgba(15,23,42,0.84)',       // card background
-    surfaceElev: 'rgba(15,23,42,0.92)',   // elevated card
-    input: 'rgba(8,13,22,0.78)',         // input fields
-    muted: 'rgba(125,211,252,0.07)', // subtle overlay
+    base: '#080b10',          // deep obsidian canvas
+    surface: 'rgba(20, 24, 31, 0.88)',       // card background
+    surfaceElev: 'rgba(24, 28, 34, 0.94)',   // elevated card
+    input: 'rgba(10, 13, 18, 0.86)',         // input fields
+    muted: 'rgba(255, 255, 255, 0.06)', // subtle overlay
   },
   border: {
-    subtle: 'rgba(125,211,252,0.16)',
-    default: 'rgba(125,211,252,0.26)',
-    strong: 'rgba(34,211,238,0.44)',
+    subtle: 'rgba(255, 255, 255, 0.10)',
+    default: 'rgba(255, 255, 255, 0.16)',
+    strong: 'rgba(255, 255, 255, 0.24)',
   },
   text: {
     primary: '#e6edf3',
@@ -127,9 +127,9 @@ const DT = {
   radius: { sm: 5, md: 8, lg: 10, xl: 12, pill: 999 },
   space: { xs: 4, sm: 6, md: 10, lg: 12, xl: 14, xxl: 18 },
   shadow: {
-    sm: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 10px 24px rgba(0,0,0,0.24)',
-    md: 'inset 0 1px 0 rgba(255,255,255,0.04), 0 18px 36px rgba(0,0,0,0.34)',
-    accent: 'inset 0 1px 0 rgba(255,255,255,0.06), 0 0 0 1px rgba(34,211,238,0.12), 0 18px 42px rgba(8,145,178,0.20)',
+    sm: 'inset 0 1px 0 rgba(255,255,255,0.05), 0 10px 24px rgba(0,0,0,0.34)',
+    md: 'inset 0 1px 0 rgba(255,255,255,0.06), 0 18px 36px rgba(0,0,0,0.42)',
+    accent: 'inset 0 1px 0 rgba(255,255,255,0.08), 0 0 0 1px rgba(255,255,255,0.10), 0 18px 42px rgba(0,0,0,0.45)',
   },
 } as const;
 
@@ -144,7 +144,7 @@ const shellStyle = {
   overflowY: 'auto',
   overflowX: 'hidden',
   WebkitOverflowScrolling: 'touch',
-  background: `repeating-linear-gradient(90deg, transparent 0 24px, rgba(125,211,252,0.024) 24px 25px), repeating-linear-gradient(0deg, transparent 0 24px, rgba(129,140,248,0.018) 24px 25px), radial-gradient(circle at 18% 0%, rgba(34,211,238,0.16), transparent 38%), radial-gradient(circle at 88% 12%, rgba(168,85,247,0.12), transparent 34%), linear-gradient(180deg, #08111d 0%, #090e19 100%)`,
+  background: `repeating-linear-gradient(90deg, transparent 0 24px, rgba(255,255,255,0.018) 24px 25px), repeating-linear-gradient(0deg, transparent 0 24px, rgba(255,255,255,0.014) 24px 25px), radial-gradient(circle at 18% 0%, rgba(255,255,255,0.04), transparent 38%), linear-gradient(180deg, #080b10 0%, #0d1016 100%)`,
   fontSize: SC_IS_MOBILE ? 12 : 12.5,
   lineHeight: 1.45,
   position: 'relative',
@@ -152,13 +152,13 @@ const shellStyle = {
 } as const;
 
 const sectionStyle = {
-  border: '1px solid rgba(56,189,248,0.16)',
+  border: '1px solid rgba(255,255,255,0.10)',
   borderRadius: 10,
   padding: SC_IS_MOBILE ? '10px' : '12px 14px',
   display: 'flex',
   flexDirection: 'column',
   gap: 8,
-  background: 'linear-gradient(180deg, rgba(13,21,36,0.92), rgba(8,13,22,0.92))',
+  background: 'linear-gradient(180deg, rgba(20,24,31,0.92), rgba(12,15,20,0.94))',
   boxShadow: DT.shadow.sm,
   backdropFilter: 'blur(18px)',
   flexShrink: 0,
@@ -168,7 +168,7 @@ const heroStyle = {
   ...sectionStyle,
   gap: 8,
   padding: SC_IS_MOBILE ? '10px' : '10px 14px',
-  background: 'linear-gradient(135deg, rgba(34,211,238,0.14) 0%, rgba(15,23,42,0.92) 46%, rgba(76,29,149,0.18) 100%)',
+  background: 'linear-gradient(135deg, rgba(255,255,255,0.09) 0%, rgba(20,24,31,0.94) 52%, rgba(12,15,20,0.98) 100%)',
   border: `1px solid ${DT.border.strong}`,
   boxShadow: DT.shadow.accent,
   overflow: 'hidden',
@@ -185,7 +185,7 @@ const rowStyle = {
 const inputStyle = {
   flex: SC_IS_MOBILE ? '1 1 100%' : '1 1 180px',
   minWidth: 0,
-  background: 'linear-gradient(180deg, rgba(8,13,22,0.88), rgba(15,23,42,0.76))',
+  background: 'rgba(10,13,18,0.88)',
   color: DT.text.primary,
   border: `1px solid ${DT.border.default}`,
   borderRadius: 7,
@@ -193,7 +193,7 @@ const inputStyle = {
   fontSize: 12.5,
   transition: 'border-color 0.15s, box-shadow 0.15s, background 0.15s',
   outline: 'none',
-  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 0 0 1px rgba(8,13,22,0.28)',
+  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04), 0 0 0 1px rgba(0,0,0,0.28)',
 } as const;
 
 // Compact style for numeric inputs like a recall threshold or scoring weight.
@@ -223,19 +223,19 @@ const buttonStyle = {
 
 const subtleButtonStyle = {
   ...buttonStyle,
-  background: 'linear-gradient(180deg, rgba(15,23,42,0.72), rgba(8,13,22,0.80))',
+  background: 'rgba(255,255,255,0.06)',
   color: DT.text.primary,
   border: `1px solid ${DT.border.subtle}`,
   padding: SC_IS_MOBILE ? '7px 12px' : '5px 10px',
   fontSize: 12,
   borderRadius: 7,
-  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.04), 0 0 12px rgba(34,211,238,0.06)',
+  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.06)',
 } as const;
 
 const tabStyle = {
-  background: 'rgba(15,23,42,0.34)',
+  background: 'rgba(255,255,255,0.04)',
   color: DT.text.secondary,
-  border: '1px solid rgba(125,211,252,0.10)',
+  border: '1px solid rgba(255,255,255,0.08)',
   padding: SC_IS_MOBILE ? '7px 10px' : '5px 12px',
   fontSize: 12,
   fontWeight: 500,
@@ -256,11 +256,11 @@ const tabStyle = {
 
 const tabActiveStyle = {
   ...tabStyle,
-  background: 'linear-gradient(135deg, rgba(8,145,178,0.32), rgba(37,99,235,0.24) 55%, rgba(124,58,237,0.22))',
-  color: DT.text.primary,
+  background: 'rgba(255,255,255,0.14)',
+  color: '#ffffff',
   fontWeight: 700,
-  border: '1px solid rgba(103,232,249,0.46)',
-  boxShadow: '0 0 16px rgba(34,211,238,0.14), inset 0 1px 0 rgba(255,255,255,0.08)',
+  border: '1px solid rgba(255,255,255,0.26)',
+  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.12)',
 } as const;
 
 const tabBarStyle = {
@@ -271,12 +271,12 @@ const tabBarStyle = {
   alignItems: 'stretch',
   padding: 3,
   borderRadius: 8,
-  background: 'linear-gradient(180deg, rgba(8,13,22,0.88), rgba(15,23,42,0.72))',
+  background: 'rgba(14,17,22,0.88)',
   border: `1px solid ${DT.border.subtle}`,
   width: '100%',
   boxSizing: 'border-box',
   overflow: 'visible',
-  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.035), 0 0 18px rgba(34,211,238,0.08)',
+  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.05)',
   backdropFilter: 'blur(16px)',
   flexShrink: 0,
 } as const;
@@ -301,7 +301,7 @@ const pillStyle = {
   gap: DT.space.xs,
   padding: '2px 8px',
   borderRadius: DT.radius.pill,
-  background: 'linear-gradient(180deg, rgba(8,13,22,0.86), rgba(15,23,42,0.74))',
+  background: 'rgba(255,255,255,0.06)',
   border: `1px solid ${DT.border.subtle}`,
   color: DT.text.secondary,
   fontSize: 11.5,
@@ -329,7 +329,7 @@ const statCardStyle = {
   borderRadius: DT.radius.md,
   padding: SC_IS_MOBILE ? '6px 8px' : '6px 10px',
   border: `1px solid ${DT.border.subtle}`,
-  background: 'linear-gradient(180deg, rgba(8,13,22,0.82), rgba(15,23,42,0.76))',
+  background: 'rgba(255,255,255,0.04)',
   display: 'flex',
   flexDirection: 'column',
   gap: 2,
@@ -345,7 +345,7 @@ const resourceCardStyle = {
   borderRadius: SC_IS_MOBILE ? DT.radius.md : DT.radius.lg,
   padding: SC_IS_MOBILE ? DT.space.sm : DT.space.lg,
   border: `1px solid ${DT.border.subtle}`,
-  background: 'linear-gradient(180deg, rgba(15,23,42,0.92), rgba(8,13,22,0.88))',
+  background: 'linear-gradient(180deg, rgba(22,26,33,0.92), rgba(14,17,22,0.94))',
   display: 'flex',
   flexDirection: 'column',
   gap: SC_IS_MOBILE ? DT.space.sm : DT.space.md,
@@ -362,9 +362,9 @@ const memorySectionStyle = {
 
 const memoryFormPanelStyle = {
   ...resourceCardStyle,
-  background: 'linear-gradient(180deg, rgba(15,23,42,0.98), rgba(13,20,35,0.98))',
-  border: '1px solid rgba(96,165,250,0.16)',
-  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.025)',
+  background: 'linear-gradient(180deg, rgba(24,28,34,0.98), rgba(14,17,22,0.98))',
+  border: '1px solid rgba(255,255,255,0.14)',
+  boxShadow: 'inset 0 1px 0 rgba(255,255,255,0.05)',
 } as const;
 
 const memorySoftPanelStyle = {
@@ -431,8 +431,8 @@ function memoryRecordCardStyle(isArchived = false) {
       ? '3px solid rgba(251,191,36,0.36)'
       : '3px solid rgba(56,189,248,0.40)',
     background: isArchived
-      ? 'linear-gradient(180deg, rgba(30,41,59,0.72), rgba(15,23,42,0.86))'
-      : 'linear-gradient(180deg, rgba(15,23,42,0.95), rgba(8,13,22,0.92))',
+      ? 'linear-gradient(180deg, rgba(24,28,34,0.76), rgba(14,17,22,0.88))'
+      : 'linear-gradient(180deg, rgba(20,24,31,0.95), rgba(12,15,20,0.94))',
     opacity: isArchived ? 0.76 : 1,
   };
 }
@@ -3060,8 +3060,8 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
         position: SC_IS_MOBILE ? 'relative' : 'sticky',
         top: SC_IS_MOBILE ? undefined : 0,
         zIndex: 10,
-        background: 'linear-gradient(180deg, rgba(8,13,22,0.94), rgba(15,23,42,0.82))',
-        boxShadow: SC_IS_MOBILE ? 'inset 0 1px 0 rgba(255,255,255,0.035)' : '0 10px 24px rgba(0,0,0,0.30), inset 0 1px 0 rgba(255,255,255,0.04)',
+        background: 'rgba(14,17,22,0.94)',
+        boxShadow: SC_IS_MOBILE ? 'inset 0 1px 0 rgba(255,255,255,0.05)' : '0 10px 24px rgba(0,0,0,0.34), inset 0 1px 0 rgba(255,255,255,0.06)',
       }}>
         {tabs.map((tab) => (
           <button

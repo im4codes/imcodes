@@ -3152,7 +3152,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // Set status bar to match app background
     import('@capacitor/status-bar').then(({ StatusBar, Style }) => {
       StatusBar.setStyle({ style: Style.Dark });
-      StatusBar.setBackgroundColor({ color: '#0f172a' });
+      StatusBar.setBackgroundColor({ color: '#080b10' });
     }).catch(() => {});
     // Start OTA update manager (checks for web bundle updates)
     import('./update-manager.js').then(({ initUpdateManager }) => {
@@ -16661,7 +16661,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
             {/* Pinned panels — server-bound panels filtered by current server; follow-current panels wait until target server hydrates */}
             {renderSidebarPinnedPanels()}
-            <div style={{ marginTop: 'auto', padding: '10px 12px 6px', borderTop: '1px solid #1e293b' }}>
+            <div style={{ marginTop: 'auto', padding: '10px 12px 6px', borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
               <AccountSwitcher
                 compact
                 accounts={savedAccounts}
@@ -17736,7 +17736,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               <ErrorBoundary>
               {/* Server switcher — collapsible via sidebar toggle */}
               {(unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && !mobileHideServerBar && (
-                <div style={{ padding: '8px 12px', borderBottom: '1px solid #1e293b' }}>
+                <div style={{ padding: '8px 12px', borderBottom: '1px solid rgba(255, 255, 255, 0.08)' }}>
                   {unfoldedServers.map(renderMobileSidebarServer)}
                   {renderMobileFoldedServerToggle()}
                   {mobileFoldedOpen && foldedServers.map(renderMobileSidebarServer)}
@@ -19004,10 +19004,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             bottom: 16,
             zIndex: 10050,
             width: 'min(360px, calc(var(--imcodes-ui-vw, 100vw) - 32px))',
-            background: '#0f172a',
-            border: '1px solid #38bdf8',
+            background: '#14181f',
+            border: '1px solid rgba(255, 255, 255, 0.16)',
             borderRadius: 10,
-            boxShadow: '0 18px 42px rgba(0,0,0,0.45)',
+            boxShadow: '0 18px 42px rgba(0,0,0,0.55)',
             padding: 14,
             color: '#e2e8f0',
             display: 'flex',
@@ -19041,7 +19041,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             height: 'var(--vvh, var(--imcodes-ui-dvh))',
             boxSizing: 'border-box',
             zIndex: 10060,
-            background: 'rgba(2, 6, 23, 0.72)',
+            background: 'rgba(4, 6, 10, 0.72)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -19051,8 +19051,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           <div
             style={{
               width: 'min(460px, 100%)',
-              background: '#111827',
-              border: '1px solid #38bdf8',
+              background: '#14181f',
+              border: '1px solid rgba(255, 255, 255, 0.16)',
               borderRadius: 12,
               boxShadow: '0 24px 60px rgba(0,0,0,0.55)',
               padding: 20,

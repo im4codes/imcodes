@@ -31,9 +31,10 @@
   flex-direction: column;
   gap: 8px;
   padding: 12px;
-  border: 1px solid #334155;
-  border-radius: 8px;
-  background: rgb(15 23 42 / 60%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  background: rgba(18, 22, 28, 0.88);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 
 .daemon-rd-setup-section h3 {
@@ -70,31 +71,32 @@
   flex: 1;
   min-width: 0;
   padding: 6px 8px;
-  border: 1px solid #334155;
-  border-radius: 6px;
-  background: #0f172a;
-  color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+  background: #0b0e14;
+  color: #f1f5f9;
 }
 
 .daemon-rd-setup-primary,
 .daemon-rd-setup-secondary {
   flex-shrink: 0;
   padding: 6px 12px;
-  border-radius: 6px;
+  border-radius: 7px;
   font-size: 12px;
   cursor: pointer;
 }
 
 .daemon-rd-setup-primary {
   align-self: flex-start;
-  border: 1px solid #0e7490;
-  background: #155e75;
-  color: #ecfeff;
+  border: 1px solid rgba(255, 255, 255, 0.30);
+  background: linear-gradient(160deg, #4a4e55, #343940);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 .daemon-rd-setup-secondary {
-  border: 1px solid #334155;
-  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
   color: #cbd5e1;
 }
 

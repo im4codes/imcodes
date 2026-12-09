@@ -288,16 +288,16 @@ function toDateInput(date: Date): string {
 const fieldStyle = { display: 'grid', gap: 4 } as const;
 const labelStyle = { color: '#94a3b8', fontSize: 12 } as const;
 const inputStyle = {
-  background: '#111827',
-  border: '1px solid #334155',
+  background: '#080b10',
+  border: '1px solid rgba(255, 255, 255, 0.14)',
   borderRadius: 6,
   color: '#e2e8f0',
   padding: '8px 10px',
   minWidth: 0,
 } as const;
 const metricStyle = {
-  background: '#111827',
-  border: '1px solid #334155',
+  background: 'rgba(255, 255, 255, 0.045)',
+  border: '1px solid rgba(255, 255, 255, 0.12)',
   borderRadius: 8,
   padding: 14,
 } as const;
@@ -306,14 +306,14 @@ const rowStyle = {
   gridTemplateColumns: 'minmax(0, 1fr) auto',
   gap: 12,
   alignItems: 'center',
-  background: '#111827',
-  border: '1px solid #1f2937',
+  background: 'rgba(255, 255, 255, 0.04)',
+  border: '1px solid rgba(255, 255, 255, 0.10)',
   borderRadius: 6,
   padding: '10px 12px',
 } as const;
 const mutedBlockStyle = {
-  background: '#111827',
-  border: '1px solid #334155',
+  background: 'rgba(255, 255, 255, 0.04)',
+  border: '1px solid rgba(255, 255, 255, 0.12)',
   borderRadius: 8,
   color: '#94a3b8',
   padding: 24,

@@ -52,13 +52,13 @@ export function SplitView({ tasks, onAbort, onRetry }: SplitViewProps) {
             <div
               key={task.id}
               class="split-view__item split-view__item--review"
-              style={{ background: '#1e293b', borderRadius: '8px', border: '1px solid #334155', padding: '12px' }}
+              style={{ background: 'rgba(255, 255, 255, 0.045)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.12)', padding: '12px' }}
             >
               <div style={{ marginBottom: '10px' }}>
                 <span style={{ fontSize: '12px', color: '#94a3b8' }}>{task.title}</span>
                 <span
                   class="badge"
-                  style={{ marginLeft: '8px', background: '#1e3a5f', color: '#93c5fd', fontSize: '10px' }}
+                  style={{ marginLeft: '8px', background: 'rgba(56, 189, 248, 0.16)', color: '#7dd3fc', fontSize: '10px' }}
                 >
                   {task.state === 'code_review' ? 'Code Review' : 'Design Review'}
                 </span>
@@ -76,7 +76,7 @@ export function SplitView({ tasks, onAbort, onRetry }: SplitViewProps) {
           <div
             key={task.id}
             class="split-view__item"
-            style={{ background: '#1e293b', borderRadius: '8px', border: '1px solid #334155', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}
+            style={{ background: 'rgba(255, 255, 255, 0.045)', borderRadius: '8px', border: '1px solid rgba(255, 255, 255, 0.12)', padding: '12px', display: 'flex', flexDirection: 'column', gap: '10px' }}
           >
             <TaskCard
               task={task}

@@ -84,7 +84,7 @@ export class ErrorBoundary extends Component<Props, State> {
             ? i18next.t('appUpdate.error_reload_message', 'App updated — reload to continue')
             : i18next.t('appUpdate.error_retry_message', 'Component error — tap to retry')}
           <button
-            style={{ display: 'block', margin: '8px auto', background: '#1e293b', border: '1px solid #334155', color: '#94a3b8', padding: '4px 12px', borderRadius: 4, cursor: 'pointer', fontSize: 11 }}
+            style={{ display: 'block', margin: '8px auto', background: 'rgba(255, 255, 255, 0.06)', border: '1px solid rgba(255, 255, 255, 0.14)', color: '#94a3b8', padding: '4px 12px', borderRadius: 4, cursor: 'pointer', fontSize: 11 }}
             onClick={() => chunkLoadFailure ? window.location.reload() : this.setState({ error: null })}
           >
             {chunkLoadFailure

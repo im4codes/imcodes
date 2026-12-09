@@ -41,7 +41,7 @@ const PRIORITY_BG: Record<number, string> = {
   0: '#450a0a',
   1: '#431407',
   2: '#422006',
-  3: '#1e293b',
+  3: 'rgba(255, 255, 255, 0.08)',
 };
 
 export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
@@ -66,7 +66,7 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
       class={`task-card task-card--${task.state}`}
       style={{
         borderLeft: `4px solid ${borderColor}`,
-        background: '#1e293b',
+        background: 'rgba(255, 255, 255, 0.045)',
         borderRadius: '6px',
         overflow: 'hidden',
         marginBottom: '8px',
@@ -93,7 +93,7 @@ export function TaskCard({ task, priority, onAbort, onRetry }: TaskCardProps) {
               <span
                 class="badge"
                 style={{
-                  background: PRIORITY_BG[priority] ?? '#1e293b',
+                  background: PRIORITY_BG[priority] ?? 'rgba(255, 255, 255, 0.08)',
                   color: PRIORITY_COLORS[priority] ?? '#94a3b8',
                   fontSize: '10px',
                 }}

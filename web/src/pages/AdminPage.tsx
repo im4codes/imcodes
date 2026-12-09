@@ -188,7 +188,8 @@ export function AdminPage({ onBack }: Props) {
   };
 
   const cardStyle: Record<string, string> = {
-    background: '#1e293b',
+    background: 'rgba(255, 255, 255, 0.045)',
+    border: '1px solid rgba(255, 255, 255, 0.12)',
     borderRadius: '12px',
     padding: '20px',
     marginBottom: '16px',
@@ -196,9 +197,9 @@ export function AdminPage({ onBack }: Props) {
 
   const btnSecondary: Record<string, string> = {
     padding: '8px 16px',
-    background: '#334155',
+    background: 'rgba(255, 255, 255, 0.08)',
     color: '#e2e8f0',
-    border: 'none',
+    border: '1px solid rgba(255, 255, 255, 0.14)',
     borderRadius: '8px',
     cursor: 'pointer',
     fontSize: '14px',
@@ -329,7 +330,7 @@ export function AdminPage({ onBack }: Props) {
                   aria-label={t('admin.search_placeholder')}
                   style={{
                     width: '100%', boxSizing: 'border-box', padding: '9px 12px', borderRadius: '8px',
-                    border: '1px solid #475569', background: '#0f172a', color: '#e2e8f0', fontSize: '13px',
+                    border: '1px solid rgba(255, 255, 255, 0.14)', background: '#080b10', color: '#e2e8f0', fontSize: '13px',
                     outline: 'none',
                   }}
                 />
@@ -347,8 +348,8 @@ export function AdminPage({ onBack }: Props) {
                         }}
                         style={{
                           padding: '6px 10px', borderRadius: '9999px', cursor: 'pointer', fontSize: '12px',
-                          border: selected ? '1px solid #60a5fa' : '1px solid #475569',
-                          background: selected ? '#3b82f633' : '#0f172a',
+                          border: selected ? '1px solid rgba(56, 189, 248, 0.55)' : '1px solid rgba(255, 255, 255, 0.14)',
+                          background: selected ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.05)',
                           color: selected ? '#93c5fd' : '#94a3b8',
                         }}
                       >
@@ -373,7 +374,7 @@ export function AdminPage({ onBack }: Props) {
                   </thead>
                   <tbody>
                     {visibleUsers.map((user) => (
-                      <tr key={user.id} style={{ borderBottom: '1px solid #1e293b' }}>
+                      <tr key={user.id} style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.08)' }}>
                         <td style={{ padding: '10px 8px' }}>{user.username ?? '-'}</td>
                         <td style={{ padding: '10px 8px', color: '#94a3b8' }}>{user.displayName ?? '-'}</td>
                         <td style={{ padding: '10px 8px' }}>
@@ -450,7 +451,7 @@ export function AdminPage({ onBack }: Props) {
         {/* Confirmation dialog */}
         {confirmAction && (
           <div style={{ position: 'fixed', inset: 0, width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', boxSizing: 'border-box', background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 10000 }}>
-            <div style={{ background: '#1e293b', borderRadius: '12px', padding: '24px', maxWidth: '400px', width: '90%' }}>
+            <div style={{ background: '#14181f', border: '1px solid rgba(255, 255, 255, 0.16)', borderRadius: '12px', padding: '24px', maxWidth: '400px', width: '90%' }}>
               <h3 style={{ fontSize: '16px', fontWeight: '600', marginBottom: '12px' }}>
                 {confirmAction.type === 'delete' ? t('admin.confirm_delete_title') : t('admin.confirm_disable_title')}
               </h3>

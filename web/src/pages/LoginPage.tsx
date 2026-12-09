@@ -996,7 +996,7 @@ export function LoginPage({
         )}
 
         {!addAccountMode && savedAccounts.length > 0 && onQuickSwitchAccount && (
-          <div style={{ marginBottom: 16, padding: 10, borderRadius: 8, background: 'rgba(15, 23, 42, 0.6)', border: '1px solid #334155' }}>
+          <div style={{ marginBottom: 16, padding: 10, borderRadius: 8, background: 'rgba(255, 255, 255, 0.045)', border: '1px solid rgba(255, 255, 255, 0.12)' }}>
             <div style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>{t('account.saved_accounts_signin')}</div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {savedAccounts.map((acc) => (

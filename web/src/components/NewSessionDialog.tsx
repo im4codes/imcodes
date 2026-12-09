@@ -1469,8 +1469,8 @@ export function NewSessionDialog({
               }
               style={{
                 width: "100%",
-                background: "#0f172a",
-                border: "1px solid #334155",
+                background: "#080b10",
+                border: "1px solid rgba(255, 255, 255, 0.14)",
                 color: "#e2e8f0",
                 padding: "8px 12px",
                 borderRadius: 4,
@@ -1510,8 +1510,8 @@ export function NewSessionDialog({
                 }}
                 style={{
                   width: "100%",
-                  background: "#0f172a",
-                  border: "1px solid #334155",
+                  background: "#080b10",
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
                   color: "#e2e8f0",
                   borderRadius: 4,
                   padding: "8px 12px",
@@ -1612,8 +1612,8 @@ export function NewSessionDialog({
                   }
                   style={{
                     width: "100%",
-                    background: "#0f172a",
-                    border: "1px solid #334155",
+                    background: "#080b10",
+                    border: "1px solid rgba(255, 255, 255, 0.14)",
                     color: "#e2e8f0",
                     padding: "8px 12px",
                     borderRadius: 4,
@@ -1684,8 +1684,8 @@ export function NewSessionDialog({
                   disabled={starting}
                   style={{
                     width: "100%",
-                    background: "#0f172a",
-                    border: "1px solid #334155",
+                    background: "#080b10",
+                    border: "1px solid rgba(255, 255, 255, 0.14)",
                     color: "#e2e8f0",
                     padding: "8px 12px",
                     borderRadius: 4,
@@ -1712,8 +1712,8 @@ export function NewSessionDialog({
             disabled={starting}
             style={{
               width: "100%",
-              background: "#0f172a",
-              border: "1px solid #334155",
+              background: "#080b10",
+              border: "1px solid rgba(255, 255, 255, 0.14)",
               color: "#e2e8f0",
               padding: "8px 12px",
               borderRadius: 4,
@@ -1739,8 +1739,8 @@ export function NewSessionDialog({
                 }
                 style={{
                   width: "100%",
-                  background: "#0f172a",
-                  border: "1px solid #334155",
+                  background: "#080b10",
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
                   color: "#e2e8f0",
                   padding: "8px 12px",
                   borderRadius: 4,
@@ -1778,8 +1778,8 @@ export function NewSessionDialog({
                     }
                     style={{
                       width: "100%",
-                      background: "#0f172a",
-                      border: "1px solid #334155",
+                      background: "#080b10",
+                      border: "1px solid rgba(255, 255, 255, 0.14)",
                       color: "#e2e8f0",
                       padding: "8px 12px",
                       borderRadius: 4,
@@ -1838,8 +1838,8 @@ export function NewSessionDialog({
                 rows={3}
                 style={{
                   width: "100%",
-                  background: "#0f172a",
-                  border: "1px solid #334155",
+                  background: "#080b10",
+                  border: "1px solid rgba(255, 255, 255, 0.14)",
                   color: "#e2e8f0",
                   padding: "8px 12px",
                   borderRadius: 4,
@@ -1863,8 +1863,8 @@ export function NewSessionDialog({
               }
               style={{
                 width: "100%",
-                background: "#0f172a",
-                border: "1px solid #334155",
+                background: "#080b10",
+                border: "1px solid rgba(255, 255, 255, 0.14)",
                 color: "#e2e8f0",
                 padding: "8px 12px",
                 borderRadius: 4,

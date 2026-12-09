@@ -101,7 +101,7 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
           Step 2: Run this command on your machine
         </div>
         {hasBindUrl && (
-          <div style={{ background: '#0f172a', borderRadius: 8, padding: 14 }}>
+          <div style={{ background: 'rgba(255, 255, 255, 0.045)', border: '1px solid rgba(255, 255, 255, 0.12)', borderRadius: 8, padding: 14 }}>
             <pre style={{ margin: 0, color: '#e2e8f0', fontSize: 13, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
               {fullCmd}
             </pre>

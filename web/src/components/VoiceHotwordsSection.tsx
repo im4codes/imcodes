@@ -38,8 +38,8 @@ const textareaStyle = {
   minHeight: 84,
   padding: '8px 10px',
   borderRadius: 8,
-  border: '1px solid rgba(148, 163, 184, 0.24)',
-  background: 'rgba(15, 23, 42, 0.6)',
+  border: '1px solid rgba(255, 255, 255, 0.14)',
+  background: '#080b10',
   color: '#e2e8f0',
   fontSize: '12px',
   lineHeight: 1.5,
@@ -162,9 +162,9 @@ export function VoiceHotwordsSection({
                   onInput={handleProjectSelect}
                   onChange={handleProjectSelect}
                   style={{
-                    background: 'rgba(15, 23, 42, 0.7)',
+                    background: '#080b10',
                     color: '#e2e8f0',
-                    border: '1px solid rgba(148, 163, 184, 0.25)',
+                    border: '1px solid rgba(255, 255, 255, 0.14)',
                     borderRadius: 6,
                     padding: '2px 8px',
                     fontSize: '12px',

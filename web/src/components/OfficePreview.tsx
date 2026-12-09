@@ -293,7 +293,7 @@ function PdfPreview({ data }: { data: ArrayBuffer }) {
       <div style={{ padding: 24, textAlign: 'center' }}>
         <div style={{ color: '#f87171', marginBottom: 12, fontSize: 13 }}>{error}</div>
         <button onClick={() => { setError(null); setRetryKey((k) => k + 1); }}
-          style={{ padding: '6px 16px', background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}>
+          style={{ padding: '6px 16px', background: 'rgba(255, 255, 255, 0.08)', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}>
           Retry
         </button>
       </div>
@@ -1302,7 +1302,7 @@ function OnlyOfficeEmbeddedEditor({
               type="button"
               data-testid="onlyoffice-error-fallback-btn"
               onClick={onFallbackLocal}
-              style={{ padding: '6px 14px', background: '#1e293b', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
+              style={{ padding: '6px 14px', background: 'rgba(255, 255, 255, 0.08)', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 4, cursor: 'pointer', fontSize: 12 }}
             >
               {t('office_preview.switch_local_preview', 'Use Local Preview')}
             </button>
@@ -1359,7 +1359,7 @@ function OnlyOfficeEmbeddedEditor({
         position: isFullscreen ? 'fixed' : 'relative',
         inset: isFullscreen ? 0 : undefined,
         zIndex: isFullscreen ? 9999 : undefined,
-        background: '#0f172a',
+        background: '#080b10',
       }}
     >
       <div
@@ -1371,8 +1371,8 @@ function OnlyOfficeEmbeddedEditor({
           justifyContent: 'space-between',
           gap: 8,
           padding: '6px 12px',
-          background: '#1e293b',
-          borderBottom: '1px solid #334155',
+          background: '#14181f',
+          borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
           fontSize: 12,
           color: '#e2e8f0',
           flexWrap: 'wrap',
@@ -1568,7 +1568,7 @@ function OnlyOfficeEmbeddedEditor({
               gap: 8,
               padding: '6px 10px',
               borderRadius: 6,
-              background: 'rgba(15, 23, 42, 0.94)',
+              background: 'rgba(20, 24, 31, 0.94)',
               border: '1px solid #f59e0b',
               color: '#fef3c7',
               fontSize: 12,
@@ -1603,8 +1603,8 @@ function OnlyOfficeEmbeddedEditor({
                 style={{
                   padding: '3px 8px',
                   borderRadius: 4,
-                  border: '1px solid #475569',
-                  background: '#1e293b',
+                  border: '1px solid rgba(255, 255, 255, 0.16)',
+                  background: 'rgba(255, 255, 255, 0.08)',
                   color: '#e2e8f0',
                   cursor: 'pointer',
                   fontSize: 11,
@@ -2430,9 +2430,9 @@ function OfficePreviewDocument({
       }}
       style={{
         padding: '4px 10px',
-        background: '#1e293b',
+        background: 'rgba(255, 255, 255, 0.08)',
         color: '#e2e8f0',
-        border: '1px solid #334155',
+        border: '1px solid rgba(255, 255, 255, 0.14)',
         borderRadius: 4,
         cursor: 'pointer',
         fontSize: 11,
@@ -2536,7 +2536,7 @@ function OfficePreviewDocument({
         style={{
           overflow: 'auto',
           padding: 12,
-          background: '#0f172a',
+          background: '#080b10',
           color: '#e2e8f0',
           borderRadius: 4,
           fontSize: 12,
@@ -2563,8 +2563,8 @@ function OfficePreviewDocument({
             justifyContent: 'space-between',
             gap: 8,
             padding: '6px 12px',
-            background: '#1e293b',
-            borderBottom: '1px solid #334155',
+            background: '#14181f',
+            borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
             fontSize: 12,
             color: '#cbd5e1',
           }}

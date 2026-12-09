@@ -367,7 +367,7 @@ export function DeleteServerDialog({ serverName, onConfirm, onCancel }: DeleteCo
           <strong style={{ color: '#e2e8f0' }}>{t('server.delete_tmux_note')}</strong>{t('server.delete_tmux_suffix')}
         </div>
         <div style={{ fontSize: 13, color: '#94a3b8', marginBottom: 4 }}>
-          {t('server.delete_confirm_prompt')} <code style={{ color: '#f87171', background: '#1e293b', padding: '2px 6px', borderRadius: 4 }}>{serverName}</code>
+          {t('server.delete_confirm_prompt')} <code style={{ color: '#f87171', background: 'rgba(255, 255, 255, 0.06)', padding: '2px 6px', borderRadius: 4 }}>{serverName}</code>
         </div>
         <input
           class="ask-custom-input"

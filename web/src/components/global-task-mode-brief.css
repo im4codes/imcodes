@@ -26,9 +26,9 @@
   width: 15px;
   padding: 0;
   border-radius: 5px;
-  border: 1px solid rgba(56, 189, 248, 0.36);
-  background: linear-gradient(135deg, rgba(14, 165, 233, 0.16), rgba(99, 102, 241, 0.14));
-  color: #7dd3fc;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.115), rgba(255, 255, 255, 0.045));
+  color: #e2e8f0;
   cursor: pointer;
   line-height: 1;
   transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease, color 140ms ease;
@@ -59,10 +59,10 @@
 .global-task-card .global-task-brief-icon-btn:hover,
 .global-task-card .global-task-brief-icon-btn:focus-visible {
   outline: none;
-  border-color: rgba(34, 211, 238, 0.78);
-  background: linear-gradient(135deg, rgba(14, 165, 233, 0.28), rgba(99, 102, 241, 0.26));
-  box-shadow: 0 0 10px rgba(34, 211, 238, 0.25);
-  color: #e0f2fe;
+  border-color: rgba(255, 255, 255, 0.36);
+  background: linear-gradient(160deg, #4a4e55, #343940);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  color: #ffffff;
 }
 
 .global-task-card .global-task-progress-wrap.is-inspectable {
@@ -125,26 +125,27 @@
   gap: 5px;
   padding: 5px 10px;
   border-radius: 7px;
-  border: 1px solid rgba(34, 211, 238, 0.45);
-  background: linear-gradient(135deg, rgba(8, 145, 178, 0.22), rgba(79, 70, 229, 0.2));
-  color: #a5f3fc;
+  border: 1px solid rgba(255, 255, 255, 0.20);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.045));
+  color: #f1f5f9;
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  box-shadow: 0 0 12px rgba(34, 211, 238, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   transition: border-color 140ms ease, box-shadow 140ms ease, background 140ms ease;
 }
 
 .global-task-brief-detail-btn:hover,
 .global-task-brief-detail-btn:focus-visible {
   outline: none;
-  border-color: rgba(34, 211, 238, 0.82);
-  box-shadow: 0 0 16px rgba(34, 211, 238, 0.28);
-  color: #ecfeff;
+  border-color: rgba(255, 255, 255, 0.36);
+  background: linear-gradient(160deg, #4a4e55, #343940);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  color: #ffffff;
 }
 
-/* Sci-Fi Floating Brief & Progress HUD Modal */
+/* Liquid Glass Floating Brief & Progress HUD Modal */
 .global-task-brief-hud-backdrop {
   position: fixed;
   inset: 0;
@@ -156,7 +157,7 @@
   justify-content: center;
   padding: calc(14px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px)) calc(14px + env(safe-area-inset-left, 0px));
   box-sizing: border-box;
-  background: radial-gradient(circle at 50% 20%, rgba(14, 116, 144, 0.22), rgba(2, 6, 23, 0.82) 72%);
+  background: radial-gradient(circle at 50% 20%, rgba(255, 255, 255, 0.06), rgba(4, 6, 10, 0.80) 72%);
   backdrop-filter: blur(14px) saturate(135%);
   -webkit-backdrop-filter: blur(14px) saturate(135%);
   animation: gtHudFadeIn 150ms ease-out;
@@ -166,7 +167,7 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 :is(html.native-ios-mac, html.native-mac-desktop) .global-task-brief-hud-backdrop {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
-  background: rgba(2, 6, 23, 0.88);
+  background: rgba(6, 9, 14, 0.88);
 }
 
 .global-task-brief-hud {
@@ -177,13 +178,11 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   flex-direction: column;
   overflow: hidden;
   border-radius: 16px;
-  border: 1px solid rgba(56, 189, 248, 0.38);
-  background:
-    linear-gradient(180deg, rgba(14, 24, 48, 0.97) 0%, rgba(7, 13, 28, 0.985) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: linear-gradient(180deg, rgba(24, 28, 36, 0.97) 0%, rgba(12, 15, 21, 0.99) 100%);
   box-shadow:
     0 28px 80px rgba(0, 0, 0, 0.78),
-    0 0 0 1px rgba(125, 211, 252, 0.14) inset,
-    0 0 36px rgba(34, 211, 238, 0.16);
+    inset 0 1px 0 rgba(255, 255, 255, 0.10);
   color: #e2e8f0;
   animation: gtHudRiseIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -194,9 +193,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   top: 0;
   left: 24px;
   right: 24px;
-  height: 2px;
-  background: linear-gradient(90deg, transparent, #22d3ee 28%, #818cf8 55%, #34d399 78%, transparent);
-  opacity: 0.9;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.38) 50%, transparent);
+  opacity: 0.75;
   pointer-events: none;
 }
 
@@ -205,7 +204,7 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   width: 11px;
   height: 11px;
   pointer-events: none;
-  border-color: rgba(34, 211, 238, 0.72);
+  border-color: rgba(255, 255, 255, 0.24);
   border-style: solid;
   z-index: 2;
 }
@@ -217,10 +216,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 
 .global-task-brief-hud-header {
   padding: 14px 16px 12px;
-  border-bottom: 1px solid rgba(56, 189, 248, 0.16);
-  background:
-    radial-gradient(ellipse at top right, rgba(56, 189, 248, 0.12), transparent 55%),
-    rgba(9, 17, 34, 0.72);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.015));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -250,9 +247,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   text-transform: uppercase;
   padding: 2px 6px;
   border-radius: 4px;
-  border: 1px solid rgba(34, 211, 238, 0.4);
-  background: rgba(8, 145, 178, 0.18);
-  color: #67e8f9;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
 }
 
 .global-task-brief-hud-chip {
@@ -261,8 +258,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   gap: 4px;
   padding: 2px 7px;
   border-radius: 5px;
-  background: rgba(30, 41, 59, 0.85);
-  border: 1px solid rgba(148, 163, 184, 0.18);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   color: #cbd5e1;
   font-size: 11px;
 }
@@ -287,8 +284,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   align-items: center;
   justify-content: center;
   border-radius: 8px;
-  border: 1px solid rgba(148, 163, 184, 0.25);
-  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
   color: #cbd5e1;
   cursor: pointer;
   font-size: 16px;
@@ -298,8 +295,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 .global-task-brief-hud-close:hover,
 .global-task-brief-hud-close:focus-visible {
   outline: none;
-  border-color: rgba(56, 189, 248, 0.72);
-  color: #f8fafc;
+  border-color: rgba(255, 255, 255, 0.36);
+  background: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
 }
 
 .global-task-brief-hud-title {
@@ -325,8 +323,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   gap: 5px;
   padding: 8px 10px;
   border-radius: 10px;
-  border: 1px solid rgba(56, 189, 248, 0.2);
-  background: rgba(2, 6, 23, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(8, 11, 16, 0.78);
 }
 
 .global-task-brief-hud-progress-stats {
@@ -396,8 +394,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   justify-content: space-between;
   gap: 8px;
   padding: 8px 16px;
-  border-bottom: 1px solid rgba(56, 189, 248, 0.14);
-  background: rgba(7, 13, 28, 0.85);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(14, 17, 23, 0.90);
 }
 
 .global-task-brief-hud-tabs {
@@ -405,8 +403,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   gap: 4px;
   padding: 3px;
   border-radius: 9px;
-  border: 1px solid rgba(56, 189, 248, 0.22);
-  background: rgba(15, 23, 42, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(8, 11, 16, 0.84);
 }
 
 .global-task-brief-hud-tab {
@@ -422,9 +420,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 }
 
 .global-task-brief-hud-tab.is-active {
-  background: linear-gradient(135deg, rgba(14, 165, 233, 0.3), rgba(99, 102, 241, 0.28));
-  color: #ecfeff;
-  box-shadow: 0 0 12px rgba(34, 211, 238, 0.2);
+  background: linear-gradient(160deg, #4a4e55, #343940);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 .global-task-brief-hud-tools {
@@ -439,8 +437,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   gap: 4px;
   padding: 5px 9px;
   border-radius: 7px;
-  border: 1px solid rgba(148, 163, 184, 0.24);
-  background: rgba(15, 23, 42, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
   color: #cbd5e1;
   font-size: 11.5px;
   font-weight: 500;
@@ -450,8 +448,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 .global-task-brief-hud-tool-btn:hover:not(:disabled),
 .global-task-brief-hud-tool-btn:focus-visible:not(:disabled) {
   outline: none;
-  border-color: rgba(56, 189, 248, 0.68);
-  color: #f0f9ff;
+  border-color: rgba(255, 255, 255, 0.30);
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
 }
 
 .global-task-brief-hud-tool-btn:disabled {
@@ -519,8 +518,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   color: #94a3b8;
   font-size: 12.5px;
   border-radius: 10px;
-  border: 1px dashed rgba(148, 163, 184, 0.25);
-  background: rgba(15, 23, 42, 0.45);
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.03);
 }
 
 .global-task-brief-hud-checklist {
@@ -536,9 +535,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   gap: 10px;
   padding: 9px 11px;
   border-radius: 10px;
-  border: 1px solid rgba(148, 163, 184, 0.16);
-  border-left: 3px solid rgba(100, 116, 139, 0.7);
-  background: rgba(15, 23, 42, 0.74);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-left: 3px solid rgba(255, 255, 255, 0.22);
+  background: rgba(20, 24, 31, 0.82);
 }
 
 .global-task-brief-hud-item.is-implemented {
@@ -567,8 +566,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 5px;
-  background: rgba(30, 41, 59, 0.92);
-  color: #7dd3fc;
+  background: rgba(255, 255, 255, 0.09);
+  color: #e2e8f0;
 }
 
 .global-task-brief-hud-item-text {
@@ -593,8 +592,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   border-radius: 5px;
   font-size: 10.5px;
   font-weight: 600;
-  border: 1px solid rgba(100, 116, 139, 0.35);
-  background: rgba(30, 41, 59, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
   color: #94a3b8;
   white-space: nowrap;
 }
@@ -614,8 +613,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 .global-task-brief-hud-markdown {
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(56, 189, 248, 0.16);
-  background: rgba(2, 6, 23, 0.52);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(8, 11, 16, 0.72);
   font-size: 12.5px;
   line-height: 1.5;
   overflow-wrap: anywhere;
@@ -633,18 +632,18 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   gap: 8px;
   padding: 11px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(56, 189, 248, 0.24);
-  background: rgba(15, 23, 42, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(20, 24, 31, 0.85);
 }
 
 .global-task-audit-summary-panel.is-rework {
   border-color: rgba(248, 113, 113, 0.42);
-  background: linear-gradient(135deg, rgba(127, 29, 29, 0.24), rgba(15, 23, 42, 0.86));
+  background: linear-gradient(135deg, rgba(127, 29, 29, 0.22), rgba(18, 22, 28, 0.90));
 }
 
 .global-task-audit-summary-panel.is-pass {
   border-color: rgba(52, 211, 153, 0.36);
-  background: linear-gradient(135deg, rgba(6, 78, 59, 0.22), rgba(15, 23, 42, 0.86));
+  background: linear-gradient(135deg, rgba(6, 78, 59, 0.22), rgba(18, 22, 28, 0.90));
 }
 
 .global-task-audit-summary-badges {
@@ -745,9 +744,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   gap: 7px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  border-left: 3px solid rgba(100, 116, 139, 0.75);
-  background: rgba(15, 23, 42, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-left: 3px solid rgba(255, 255, 255, 0.28);
+  background: rgba(20, 24, 31, 0.82);
 }
 
 .global-task-audit-finding-card.is-blocking {
@@ -774,9 +773,9 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11.5px;
   font-weight: 700;
-  background: rgba(30, 41, 59, 0.95);
-  color: #7dd3fc;
-  border: 1px solid rgba(56, 189, 248, 0.3);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  border: 1px solid rgba(255, 255, 255, 0.16);
 }
 
 .global-task-audit-blocking-tag {
@@ -792,11 +791,11 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 .global-task-audit-finding-location {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
-  color: #a5f3fc;
-  background: rgba(8, 47, 73, 0.45);
+  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.07);
   padding: 1px 6px;
   border-radius: 5px;
-  border: 1px solid rgba(34, 211, 238, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   overflow-wrap: anywhere;
 }
 
@@ -842,8 +841,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 
 .global-task-audit-raw-toggle {
   border-radius: 9px;
-  border: 1px solid rgba(148, 163, 184, 0.22);
-  background: rgba(15, 23, 42, 0.54);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(18, 22, 28, 0.72);
   padding: 6px 10px;
 }
 
@@ -871,8 +870,8 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 
 .global-task-brief-hud-footer {
   padding: 10px 16px;
-  border-top: 1px solid rgba(56, 189, 248, 0.14);
-  background: rgba(6, 12, 26, 0.9);
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(14, 17, 23, 0.94);
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -889,16 +888,16 @@ html[data-native-platform="ios"] .global-task-brief-hud-backdrop,
 }
 
 .global-task-brief-hud-btn-secondary {
-  border: 1px solid rgba(148, 163, 184, 0.28);
-  background: rgba(15, 23, 42, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.07);
   color: #cbd5e1;
 }
 
 .global-task-brief-hud-btn-primary {
-  border: 1px solid rgba(34, 211, 238, 0.55);
-  background: linear-gradient(135deg, rgba(14, 165, 233, 0.34), rgba(79, 70, 229, 0.32));
-  color: #ecfeff;
-  box-shadow: 0 0 16px rgba(34, 211, 238, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  background: linear-gradient(160deg, #4a4e55, #343940);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
 
 @media (max-width: 600px) {

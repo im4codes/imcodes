@@ -80,7 +80,7 @@ export function ShareTargetModal({
         width: 'var(--imcodes-ui-vw, 100%)',
         height: 'var(--vvh, var(--imcodes-ui-dvh))',
         boxSizing: 'border-box',
-        background: 'rgba(2, 6, 23, 0.75)',
+        background: 'rgba(4, 6, 10, 0.75)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -100,13 +100,13 @@ export function ShareTargetModal({
           width: '100%',
           maxWidth: 460,
           maxHeight: 'calc(var(--imcodes-ui-vh, 100vh) * 0.85)',
-          background: '#0f172a',
-          border: '1px solid #334155',
+          background: '#14181f',
+          border: '1px solid rgba(255, 255, 255, 0.16)',
           borderRadius: 12,
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
-          boxShadow: '0 20px 50px rgba(0, 0, 0, 0.5)',
+          boxShadow: '0 20px 50px rgba(0, 0, 0, 0.56)',
           color: '#e2e8f0',
         }}
       >
@@ -117,7 +117,7 @@ export function ShareTargetModal({
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '14px 16px',
-            borderBottom: '1px solid #1e293b',
+            borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
           }}
         >
           <div style={{ fontWeight: 600, fontSize: 15 }}>
@@ -175,7 +175,8 @@ export function ShareTargetModal({
             <div
               data-testid="share-target-files-section"
               style={{
-                background: '#1e293b',
+                background: 'rgba(255, 255, 255, 0.05)',
+                border: '1px solid rgba(255, 255, 255, 0.10)',
                 borderRadius: 8,
                 padding: '10px 12px',
                 display: 'flex',
@@ -232,7 +233,8 @@ export function ShareTargetModal({
             <div
               data-testid="share-target-text-preview"
               style={{
-                background: '#1e293b',
+                background: 'rgba(255, 255, 255, 0.05)',
+                border: '1px solid rgba(255, 255, 255, 0.10)',
                 borderRadius: 8,
                 padding: '8px 12px',
                 fontSize: 12,
@@ -276,8 +278,8 @@ export function ShareTargetModal({
                 width: '100%',
                 padding: '8px 10px',
                 borderRadius: 8,
-                background: '#1e293b',
-                border: '1px solid #334155',
+                background: '#080b10',
+                border: '1px solid rgba(255, 255, 255, 0.14)',
                 color: '#f8fafc',
                 fontSize: 13,
               }}
@@ -320,7 +322,7 @@ export function ShareTargetModal({
                   textAlign: 'center',
                   color: '#64748b',
                   fontSize: 13,
-                  background: '#1e293b',
+                  background: 'rgba(255, 255, 255, 0.04)',
                   borderRadius: 8,
                 }}
               >
@@ -361,8 +363,8 @@ export function ShareTargetModal({
                         textAlign: 'left',
                         padding: '10px 12px',
                         borderRadius: 8,
-                        background: isCurrent ? 'rgba(59, 130, 246, 0.16)' : '#1e293b',
-                        border: isCurrent ? '1px solid #3b82f6' : '1px solid #334155',
+                        background: isCurrent ? 'rgba(56, 189, 248, 0.16)' : 'rgba(255, 255, 255, 0.05)',
+                        border: isCurrent ? '1px solid rgba(56, 189, 248, 0.55)' : '1px solid rgba(255, 255, 255, 0.12)',
                         color: '#f8fafc',
                         cursor: hasUsableContent && effectiveServerId ? 'pointer' : 'not-allowed',
                         opacity: hasUsableContent && effectiveServerId ? 1 : 0.5,
@@ -438,7 +440,7 @@ export function ShareTargetModal({
             display: 'flex',
             justifyContent: 'flex-end',
             padding: '10px 16px',
-            borderTop: '1px solid #1e293b',
+            borderTop: '1px solid rgba(255, 255, 255, 0.09)',
           }}
         >
           <button

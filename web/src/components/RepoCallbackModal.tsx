@@ -573,7 +573,7 @@ export function RepoCallbackModal({
         height: 'var(--vvh, var(--imcodes-ui-dvh))',
         boxSizing: 'border-box',
         zIndex: 10000,
-        background: 'rgba(2, 6, 23, 0.72)',
+        background: 'rgba(4, 6, 10, 0.72)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
@@ -594,12 +594,12 @@ export function RepoCallbackModal({
           maxHeight: 'min(100%, calc(var(--imcodes-ui-vh, 100vh) * 0.9))',
           display: 'flex',
           flexDirection: 'column',
-          background: '#0f172a',
+          background: '#14181f',
           color: '#e2e8f0',
-          border: '1px solid #334155',
+          border: '1px solid rgba(255, 255, 255, 0.16)',
           borderRadius: 10,
           overflow: 'hidden',
-          boxShadow: '0 20px 50px rgba(0, 0, 0, 0.5)',
+          boxShadow: '0 20px 50px rgba(0, 0, 0, 0.56)',
         }}
       >
         {/* Header */}
@@ -610,7 +610,7 @@ export function RepoCallbackModal({
             alignItems: 'center',
             gap: 8,
             padding: '12px 16px',
-            borderBottom: '1px solid #1e293b',
+            borderBottom: '1px solid rgba(255, 255, 255, 0.09)',
             flexWrap: 'wrap',
             minWidth: 0,
           }}
@@ -688,8 +688,8 @@ export function RepoCallbackModal({
           <div class="repo-cb-section" style={{
             padding: 12,
             borderRadius: 8,
-            background: '#111c33',
-            border: '1px solid #1e293b',
+            background: 'rgba(255, 255, 255, 0.04)',
+            border: '1px solid rgba(255, 255, 255, 0.10)',
             display: 'flex',
             flexDirection: 'column',
             gap: 10,
@@ -721,7 +721,7 @@ export function RepoCallbackModal({
                   value={String(draft.intervalMs)}
                   disabled={readOnly || loading || loadError}
                   onChange={(e) => setDraft((prev) => ({ ...prev, intervalMs: Number((e.target as HTMLSelectElement).value) }))}
-                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
+                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
                 >
                   {REPO_CALLBACK_INTERVAL_PRESETS_MS.map((ms) => (
                     <option key={ms} value={String(ms)}>
@@ -743,7 +743,7 @@ export function RepoCallbackModal({
                     );
                     setDraft((prev) => ({ ...prev, lookbackWindow }));
                   }}
-                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
+                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
                 >
                   {REPO_CALLBACK_LOOKBACK_WINDOWS.map((win) => (
                     <option key={win} value={win}>
@@ -763,7 +763,7 @@ export function RepoCallbackModal({
                     userEditedTargetRef.current = true;
                     setDraft((prev) => ({ ...prev, target: (e.target as HTMLSelectElement).value }));
                   }}
-                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
+                  style={{ width: '100%', minWidth: 0, maxWidth: '100%', boxSizing: 'border-box', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6, padding: '6px 8px', fontSize: 12 }}
                 >
                   <option value={REPO_CALLBACK_TARGET_BRAIN}>{t('repo.callback_target_brain')}</option>
                   {targetOptions.map((opt) => (
@@ -797,9 +797,9 @@ export function RepoCallbackModal({
                   class={`repo-cb-event ${isCi ? 'is-ci' : 'is-standard'}`}
                   style={{
                     borderRadius: 8,
-                    border: isCi ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid #1e293b',
+                    border: isCi ? '1px solid rgba(239, 68, 68, 0.45)' : '1px solid rgba(255, 255, 255, 0.10)',
                     borderLeft: isCi ? '3px solid #ef4444' : undefined,
-                    background: isCi ? 'rgba(127, 29, 29, 0.12)' : '#111c33',
+                    background: isCi ? 'rgba(127, 29, 29, 0.12)' : 'rgba(255, 255, 255, 0.04)',
                     padding: 10,
                     display: 'flex',
                     flexDirection: 'column',
@@ -861,7 +861,7 @@ export function RepoCallbackModal({
                           value={tplKey}
                           disabled={readOnly || loading || loadError}
                           onChange={(e) => handleSelectTemplate(eventType, (e.target as HTMLSelectElement).value)}
-                          style={{ flex: 1, minWidth: 'min(160px, 100%)', maxWidth: '100%', boxSizing: 'border-box', background: '#0f172a', color: '#e2e8f0', border: '1px solid #334155', borderRadius: 6, padding: '5px 8px', fontSize: 12 }}
+                          style={{ flex: 1, minWidth: 'min(160px, 100%)', maxWidth: '100%', boxSizing: 'border-box', background: '#080b10', color: '#e2e8f0', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 6, padding: '5px 8px', fontSize: 12 }}
                         >
                           <option value="default">{t('repo.callback_tpl_source_default')}</option>
                           {eligibleGlobal.map((tpl) => (
@@ -900,9 +900,9 @@ export function RepoCallbackModal({
                           minWidth: 0,
                           maxWidth: '100%',
                           boxSizing: 'border-box',
-                          background: '#0f172a',
+                          background: '#080b10',
                           color: '#e2e8f0',
-                          border: '1px solid #334155',
+                          border: '1px solid rgba(255, 255, 255, 0.14)',
                           borderRadius: 6,
                           padding: 8,
                           fontSize: 12,
@@ -929,9 +929,9 @@ export function RepoCallbackModal({
                               minWidth: 'min(150px, 100%)',
                               maxWidth: '100%',
                               boxSizing: 'border-box',
-                              background: '#0f172a',
+                              background: '#080b10',
                               color: '#e2e8f0',
-                              border: '1px solid #334155',
+                              border: '1px solid rgba(255, 255, 255, 0.14)',
                               borderRadius: 6,
                               padding: '5px 8px',
                               fontSize: 12,
@@ -979,7 +979,7 @@ export function RepoCallbackModal({
           )}
 
           {/* Independent Recent Callbacks List */}
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid #1e293b', paddingTop: 12, minWidth: 0 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid rgba(255, 255, 255, 0.09)', paddingTop: 12, minWidth: 0 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, minWidth: 0 }}>
               <span style={{ fontSize: 12, fontWeight: 600, color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
                 {t('repo.callback_recent_title')} ({filteredCallbacks.length})
@@ -998,9 +998,9 @@ export function RepoCallbackModal({
                     style={{
                       fontSize: 11,
                       padding: '2px 8px',
-                      background: filter === key ? '#1d4ed8' : '#1e293b',
+                      background: filter === key ? 'rgba(56, 189, 248, 0.22)' : 'rgba(255, 255, 255, 0.06)',
                       color: filter === key ? '#ffffff' : '#cbd5e1',
-                      border: '1px solid #334155',
+                      border: `1px solid ${filter === key ? 'rgba(56, 189, 248, 0.55)' : 'rgba(255, 255, 255, 0.14)'}`,
                     }}
                   >
                     {t(`repo.callback_filter_${key}`)}
@@ -1031,8 +1031,8 @@ export function RepoCallbackModal({
                       style={{
                         padding: '8px 10px',
                         borderRadius: 6,
-                        background: '#111c33',
-                        border: '1px solid #1e293b',
+                        background: 'rgba(255, 255, 255, 0.04)',
+                        border: '1px solid rgba(255, 255, 255, 0.10)',
                         display: 'flex',
                         flexDirection: 'column',
                         gap: 4,
@@ -1164,9 +1164,9 @@ export function RepoCallbackModal({
                         style={{
                           fontSize: 11,
                           padding: '2px 10px',
-                          background: '#1e293b',
+                          background: 'rgba(255, 255, 255, 0.06)',
                           color: safePage <= 1 ? '#64748b' : '#cbd5e1',
-                          border: '1px solid #334155',
+                          border: '1px solid rgba(255, 255, 255, 0.14)',
                           cursor: safePage <= 1 ? 'not-allowed' : 'pointer',
                         }}
                       >
@@ -1180,9 +1180,9 @@ export function RepoCallbackModal({
                         style={{
                           fontSize: 11,
                           padding: '2px 10px',
-                          background: '#1e293b',
+                          background: 'rgba(255, 255, 255, 0.06)',
                           color: safePage >= totalPages ? '#64748b' : '#cbd5e1',
-                          border: '1px solid #334155',
+                          border: '1px solid rgba(255, 255, 255, 0.14)',
                           cursor: safePage >= totalPages ? 'not-allowed' : 'pointer',
                         }}
                       >

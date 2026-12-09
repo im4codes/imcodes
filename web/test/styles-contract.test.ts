@@ -2909,4 +2909,45 @@ describe('styles.css regression contracts', () => {
     expect(glassCss).not.toMatch(/\.layout\s+\.controls\s*\{[^}]*flex-wrap:\s*nowrap/);
     expect(glassCss).toContain('.composer-height-resizing-top .layout .controls');
   });
+
+  it('themes all sidebar panels, pages, dialogs, and portals with obsidian-slate Liquid Glass', () => {
+    // Root Liquid Glass tokens
+    expect(cssWithoutComments).toMatch(/:root\s*\{[^}]*--nd-bg:\s*#080b10/);
+    expect(cssWithoutComments).toMatch(/:root\s*\{[^}]*--nd-glass-edge:/);
+
+    // Core dialogs, menus, pinned panels, and pages use obsidian-slate Liquid Glass surfaces
+    expect(cssWithoutComments).toMatch(/\.dialog\s*\{[^}]*background:\s*linear-gradient\(180deg,\s*#1b1f26,\s*#12161c\)/);
+    expect(cssWithoutComments).toMatch(/\.repo-page\s*\{[^}]*background:\s*var\(--nd-bg,\s*#080b10\)/);
+    expect(cssWithoutComments).toMatch(/\.cron-manager-toolbar\s*\{[^}]*rgba\(255,\s*255,\s*255,\s*0\.045\)/);
+    expect(cssWithoutComments).toMatch(/\.fb-modal\s*\{[^}]*rgba\(22,\s*26,\s*34/);
+    expect(cssWithoutComments).toMatch(/\.remote-desktop-remote-browser > \.fb-panel\s*\{[^}]*rgba\(12,\s*15,\s*20/);
+    expect(cssWithoutComments).toMatch(/\.controlled-nodes-panel\s*\{[^}]*var\(--nd-bg\)/);
+    expect(cssWithoutComments).toMatch(/\.cloud-docs-share-panel\s*\{[^}]*rgba\(24,\s*28,\s*36/);
+    expect(cssWithoutComments).toMatch(/\.discussions-page\s*\{[^}]*background:\s*var\(--nd-bg,\s*#080b10\)/);
+    expect(cssWithoutComments).toMatch(/\.settings-page-root\s*\{[^}]*background:\s*var\(--nd-bg,\s*#080b10\)/);
+    expect(cssWithoutComments).toMatch(/\.cc-preset-manager-dialog\s*\{[^}]*rgba\(24,\s*28,\s*36/);
+
+    // SharedContext overrides inside .layout win cascade while preserving pre-shell contract hooks
+    const globalGlassSection = css.slice(css.indexOf('/* ── Global Apple Liquid Glass Shell'));
+    expect(globalGlassSection).toContain('.layout .shared-context-floating-panel');
+    expect(globalGlassSection).toContain('.layout .shared-context-tab-tech:hover');
+    expect(globalGlassSection).toContain('.layout .shared-context-shell-tech input:focus');
+
+    // Portal dialogs & standalone CSS files use obsidian-slate palette instead of legacy navy
+    const repoCallbackSrc = readFileSync(resolve(__dirname, '../src/components/RepoCallbackModal.tsx'), 'utf8');
+    expect(repoCallbackSrc).toContain("background: '#14181f'");
+    expect(repoCallbackSrc).not.toContain("background: '#0f172a'");
+    expect(repoCallbackSrc).not.toContain("background: '#111c33'");
+
+    const gtmCss = readFileSync(resolve(__dirname, '../src/components/global-task-mode-brief.css'), 'utf8');
+    expect(gtmCss).toContain('backdrop-filter: none');
+    expect(gtmCss).not.toContain('#0f172a');
+
+    const rdWorkspaceCss = readFileSync(resolve(__dirname, '../src/components/remote-desktop-workspace.css'), 'utf8');
+    expect(rdWorkspaceCss).not.toContain('#0f172a');
+
+    const sharedContextSrc = readFileSync(resolve(__dirname, '../src/components/SharedContextManagementPanel.tsx'), 'utf8');
+    expect(sharedContextSrc).toContain("base: '#080b10'");
+    expect(sharedContextSrc).toContain('repeating-linear-gradient(90deg');
+  });
 });

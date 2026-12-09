@@ -95,10 +95,10 @@ const containerStyle: Record<string, string | number> = {
   right: 0,
   maxHeight: 280,
   overflowY: 'auto',
-  background: '#1e293b',
-  border: '1px solid #334155',
+  background: '#14181f',
+  border: '1px solid rgba(255, 255, 255, 0.16)',
   borderRadius: 8,
-  boxShadow: '0 -4px 12px rgba(0,0,0,0.4)',
+  boxShadow: '0 -4px 16px rgba(0,0,0,0.48)',
   zIndex: 50,
   padding: '4px 0',
 };

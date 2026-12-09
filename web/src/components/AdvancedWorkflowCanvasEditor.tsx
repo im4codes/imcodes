@@ -298,8 +298,8 @@ export function autoLayoutPositions(nodes: ReadonlyArray<{ id: string }>): Recor
 // ── Inline styles (consistent with surrounding panel theme) ─────────────────
 const cardStyle = {
   marginTop: 12,
-  background: '#0b1220',
-  border: '1px solid #334155',
+  background: '#14181f',
+  border: '1px solid rgba(255, 255, 255, 0.14)',
   borderRadius: 8,
   padding: 10,
   display: 'grid',
@@ -310,17 +310,17 @@ const headerRowStyle = {
 } as const;
 const sectionLabelStyle = { fontSize: 12, color: '#94a3b8', fontWeight: 600 } as const;
 const btnStyle = {
-  padding: '4px 10px', borderRadius: 5, border: '1px solid #475569', background: '#1e293b',
+  padding: '4px 10px', borderRadius: 5, border: '1px solid rgba(255, 255, 255, 0.16)', background: 'rgba(255, 255, 255, 0.07)',
   color: '#cbd5e1', fontSize: 11, cursor: 'pointer',
 } as const;
 const inputStyle = {
-  width: '100%', background: '#0f172a', border: '1px solid #334155', borderRadius: 5,
+  width: '100%', background: '#080b10', border: '1px solid rgba(255, 255, 255, 0.14)', borderRadius: 5,
   color: '#e2e8f0', fontSize: 12, padding: '5px 7px', outline: 'none',
   fontFamily: 'inherit',
 } as const;
 const labelStyle = { fontSize: 11, color: '#94a3b8', display: 'grid', gap: 3 } as const;
 const inspectorCardStyle = {
-  background: '#0f172a', border: '1px solid #334155', borderRadius: 6, padding: 8, display: 'grid', gap: 6,
+  background: 'rgba(255, 255, 255, 0.04)', border: '1px solid rgba(255, 255, 255, 0.12)', borderRadius: 6, padding: 8, display: 'grid', gap: 6,
 } as const;
 
 export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: AdvancedWorkflowCanvasEditorProps) {
@@ -955,7 +955,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
       {showNormalizeBanner && (
         <div
           style={{
-            background: '#1e293b',
+            background: 'rgba(255, 255, 255, 0.06)',
             border: '1px solid #f59e0b',
             borderRadius: 6,
             padding: 8,
@@ -1015,8 +1015,8 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
             onClick={() => adjustZoom(1 / CANVAS_ZOOM_STEP)}
             disabled={clampedZoom <= CANVAS_ZOOM_MIN + 0.001}
             style={{
-              padding: '2px 8px', borderRadius: 4, border: '1px solid #475569',
-              background: '#1e293b', color: '#cbd5e1', fontSize: 12, cursor: 'pointer',
+              padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(255, 255, 255, 0.16)',
+              background: 'rgba(255, 255, 255, 0.07)', color: '#cbd5e1', fontSize: 12, cursor: 'pointer',
               opacity: clampedZoom <= CANVAS_ZOOM_MIN + 0.001 ? 0.5 : 1,
             }}
             data-testid="p2p-editor-zoom-out"
@@ -1026,8 +1026,8 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
             type="button"
             onClick={() => setZoom(CANVAS_ZOOM_DEFAULT)}
             style={{
-              padding: '2px 8px', borderRadius: 4, border: '1px solid #475569',
-              background: '#1e293b', color: '#cbd5e1', fontSize: 11, fontFamily: 'monospace',
+              padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(255, 255, 255, 0.16)',
+              background: 'rgba(255, 255, 255, 0.07)', color: '#cbd5e1', fontSize: 11, fontFamily: 'monospace',
               cursor: 'pointer', minWidth: 56,
             }}
             data-testid="p2p-editor-zoom-reset"
@@ -1039,8 +1039,8 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
             onClick={() => adjustZoom(CANVAS_ZOOM_STEP)}
             disabled={clampedZoom >= CANVAS_ZOOM_MAX - 0.001}
             style={{
-              padding: '2px 8px', borderRadius: 4, border: '1px solid #475569',
-              background: '#1e293b', color: '#cbd5e1', fontSize: 12, cursor: 'pointer',
+              padding: '2px 8px', borderRadius: 4, border: '1px solid rgba(255, 255, 255, 0.16)',
+              background: 'rgba(255, 255, 255, 0.07)', color: '#cbd5e1', fontSize: 12, cursor: 'pointer',
               opacity: clampedZoom >= CANVAS_ZOOM_MAX - 0.001 ? 0.5 : 1,
             }}
             data-testid="p2p-editor-zoom-in"
@@ -1065,7 +1065,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
         preserveAspectRatio="xMinYMin meet"
         width="100%"
         style={{
-          display: 'block', background: '#070d1a', border: '1px solid #1e293b',
+          display: 'block', background: '#080b10', border: '1px solid rgba(255, 255, 255, 0.12)',
           borderRadius: 6, touchAction: 'none', userSelect: 'none',
           minHeight: 320,
         }}
@@ -1169,10 +1169,10 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
           const pos = positions[node.id] ?? { x: 0, y: 0 };
           const isSelected = selection?.kind === 'node' && selection.id === node.id;
           const fill = node.nodeKind === 'script'
-            ? '#1e3a5f'
+            ? '#1d2733'
             : node.nodeKind === 'logic'
-              ? '#3b2a55'
-              : '#0f172a';
+              ? '#241e2e'
+              : '#14181f';
           return (
             <g
               key={node.id}
@@ -1214,7 +1214,7 @@ export function AdvancedWorkflowCanvasEditor({ value, onChange, readOnly }: Adva
               {!readOnly && (
                 <circle
                   cx={CANVAS_NODE_WIDTH} cy={CANVAS_NODE_HEIGHT / 2} r={6}
-                  fill="#38bdf8" stroke="#0f172a" strokeWidth={1.5}
+                  fill="#38bdf8" stroke="#080b10" strokeWidth={1.5}
                   data-testid={`p2p-editor-node-anchor-${node.id}`}
                   onPointerDown={(event) => beginEdgeCreate(event as unknown as PointerEvent, node.id)}
                   style={{ cursor: 'crosshair' }}
