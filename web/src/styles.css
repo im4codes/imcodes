@@ -34470,6 +34470,69 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   }
 }
 
+@media (max-width: 359px) {
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) {
+    gap: 2px;
+    padding: 4px 3px;
+  }
+
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-sidebar-toggle,
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-shared-return-btn {
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+    min-height: 24px;
+  }
+
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-btn {
+    padding: 2px 4px;
+    gap: 2px;
+  }
+
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-btn-icon,
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-btn-chevron {
+    width: 12px;
+    min-width: 12px;
+    height: 12px;
+  }
+
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-btn-name {
+    min-width: 20px;
+  }
+
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle,
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    width: 24px;
+    min-width: 24px;
+    height: 24px;
+    min-height: 24px;
+  }
+
+  html .layout .mobile-server-bar:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 14px;
+    min-width: 14px;
+    height: 24px;
+    min-height: 24px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle,
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn,
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .daemon-remote-desktop-btn {
+    width: 21px;
+    min-width: 21px;
+    height: 21px;
+    min-height: 21px;
+  }
+
+  html .layout .mobile-server-bar.has-shared-return:has(.mobile-topbar-pro-btn) .mobile-remote-desktop-group .controlled-nodes-quick-trigger {
+    width: 11px;
+    min-width: 11px;
+    height: 21px;
+    min-height: 21px;
+  }
+}
+
 @media (max-width: 420px) {
   html .layout .mobile-server-bar {
     flex-wrap: nowrap;

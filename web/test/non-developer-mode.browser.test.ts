@@ -1432,11 +1432,14 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     }
   });
 
-  it('keeps mobile-server-bar single-row without overflow or collapsing server name at 320px and 390px with mobile-topbar-pro-btn', async () => {
-    const executablePath = findChromiumExecutable();
+  it('keeps mobile-server-bar single-row without overflow or collapsing server name at 320px and 390px with mobile-topbar-pro-btn', { timeout: 30000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium, devices } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
     if (!executablePath) return;
 
-    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
     const browser = await chromium.launch({ executablePath, headless: true });
     try {
       for (const width of [320, 390]) {
@@ -1447,7 +1450,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
         try {
           await page.setContent(`<!doctype html>
             <html>
-              <head><style>${css}</style></head>
+              <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>${css}</style></head>
               <body style="margin:0;background:#080b10;color:#f1f4f7;">
                 <div class="layout layout-mobile" data-non-developer-mode="true" style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
                   <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;">
