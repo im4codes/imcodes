@@ -4035,14 +4035,15 @@ export function FileBrowser({
         kind: 'segment' as const,
         seg,
         isLast: idx === count - 1,
+        isRoot: idx === 0 && count > 1 && seg.label.length <= 4,
       }));
     }
     const hiddenLabels = breadcrumbSegments.slice(1, -2).map((seg) => seg.label).join(' / ');
     return [
-      { kind: 'segment' as const, seg: breadcrumbSegments[0], isLast: false },
+      { kind: 'segment' as const, seg: breadcrumbSegments[0], isLast: false, isRoot: breadcrumbSegments[0].label.length <= 4 },
       { kind: 'ellipsis' as const, tooltip: hiddenLabels },
-      { kind: 'segment' as const, seg: breadcrumbSegments[count - 2], isLast: false },
-      { kind: 'segment' as const, seg: breadcrumbSegments[count - 1], isLast: true },
+      { kind: 'segment' as const, seg: breadcrumbSegments[count - 2], isLast: false, isRoot: false },
+      { kind: 'segment' as const, seg: breadcrumbSegments[count - 1], isLast: true, isRoot: false },
     ];
   }, [breadcrumbSegments, breadcrumbExpanded]);
 
@@ -4227,7 +4228,7 @@ export function FileBrowser({
         )}
       </div>
       <div class="fb-breadcrumb-row" title={currentLabel}>
-        <div class="fb-breadcrumb-segments">
+        <div class={`fb-breadcrumb-segments${breadcrumbExpanded ? '' : ' is-compact'}`}>
           {breadcrumbDisplayItems.map((item, i) => {
             if (item.kind === 'ellipsis') {
               return (
@@ -4248,7 +4249,7 @@ export function FileBrowser({
               <>
                 {i > 0 && <span class="fb-breadcrumb-sep">›</span>}
                 <span
-                  class={`fb-breadcrumb-seg${item.isLast ? ' active' : ''}`}
+                  class={`fb-breadcrumb-seg${item.isRoot ? ' is-root' : ''}${item.isLast ? ' active' : ''}`}
                   title={item.seg.path}
                   onClick={item.isLast ? undefined : () => navigateTo(item.seg.path)}
                 >{shortenPathSegment(item.seg.label, item.isLast ? 18 : 12)}</span>

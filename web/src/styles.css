@@ -14210,6 +14210,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .fb-nav-btn-error:hover { color: #fca5a5; border-color: #991b1b; }
 .fb-breadcrumb-row { display: flex; align-items: center; min-width: 0; padding: 0 10px 6px; }
 .fb-breadcrumb-segments { display: flex; align-items: center; gap: 2px; overflow-x: auto; overflow-y: hidden; flex: 1; min-width: 0; scrollbar-width: none; }
+.fb-breadcrumb-segments.is-compact { overflow-x: hidden; }
 .fb-breadcrumb-segments::-webkit-scrollbar { display: none; }
 .fb-breadcrumb-actions { display: flex; align-items: center; gap: 5px; margin-left: 8px; flex-shrink: 0; }
 .fb-breadcrumb-action { display: inline-flex; align-items: center; justify-content: center; gap: 3px; min-width: 26px; height: 24px; padding: 0 6px; color: #bdefff; background: rgba(10, 43, 63, 0.82); border: 1px solid rgba(85, 202, 244, 0.42); border-radius: 6px; cursor: pointer; font-size: 11px; white-space: nowrap; flex-shrink: 0; transition: color .12s, border-color .12s, background .12s; }
@@ -14221,6 +14222,9 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .fb-breadcrumb-seg { color: #94a3b8; cursor: pointer; padding: 1px 4px; border-radius: 3px; font-size: 12px; white-space: nowrap; max-width: 14ch; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; }
 .fb-breadcrumb-seg:hover { color: #e2e8f0; background: #1e293b; }
 .fb-breadcrumb-seg.active { color: #e2e8f0; cursor: default; max-width: 22ch; }
+.fb-breadcrumb-segments.is-compact > .fb-breadcrumb-seg { flex: 0 1 auto; min-width: 22px; max-width: 10ch; }
+.fb-breadcrumb-segments.is-compact > .fb-breadcrumb-seg.is-root { flex: 0 0 auto; min-width: auto; }
+.fb-breadcrumb-segments.is-compact > .fb-breadcrumb-seg.active { flex: 0 1 auto; min-width: 36px; max-width: 16ch; }
 .fb-breadcrumb-ellipsis { appearance: none; background: transparent; border: 0; color: #64748b; cursor: pointer; padding: 1px 4px; border-radius: 3px; font: inherit; font-size: 12px; line-height: 1.2; flex-shrink: 0; }
 .fb-breadcrumb-ellipsis:hover { color: #e2e8f0; background: #1e293b; }
 .fb-breadcrumb-sep { color: #334155; font-size: 11px; flex-shrink: 0; }
