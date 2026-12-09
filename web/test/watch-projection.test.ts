@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWatchProjectionStore, type WatchApplicationContext } from '../src/watch-projection.js';
+import { brainKey } from '../src/global-task-mode-store.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 
 const localStorageData = new Map<string, string>();
@@ -1508,5 +1509,166 @@ describe('watch projection store', () => {
       updatedAt: 64_000,
     });
     dispose();
+  });
+
+  it('enriches Watch snapshots and session summaries with Pro AI summaries ONLY when Pro is unlocked, ignores streaming deltas, and cleans up safely', async () => {
+    const snapshots: WatchApplicationContext[] = [];
+    const aiCache = new Map<string, string>();
+    const summarizeTaskSummary = vi.fn(async ({ taskId, rawText }: { taskId: string; rawText: string }) => {
+      const summary = `AI:${taskId}:${rawText.slice(0, 18)}`;
+      return { summary, summarized: true };
+    });
+
+    const makeCacheKey = (args: { taskId: string; rawText: string; status?: string; round?: number; locale?: string }) =>
+      `${args.taskId}|${args.status ?? ''}|${args.round ?? ''}|${args.locale ?? ''}|${args.rawText}`;
+
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async (snapshot) => {
+        snapshots.push(snapshot);
+      },
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: (args) => aiCache.get(makeCacheKey(args)) ?? null,
+      summarizeTaskSummary: async (args) => {
+        const res = await summarizeTaskSummary(args);
+        if (res.summarized && res.summary) {
+          aiCache.set(makeCacheKey(args), res.summary);
+        }
+        return res;
+      },
+    });
+
+    const summaryListener = vi.fn();
+    const unsubSummaries = store.subscribeSessionSummaries(summaryListener);
+
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'BuildBox', baseUrl: 'https://build.example' },
+      [
+        { name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', agentType: 'claude-code', state: 'working' },
+        { name: 'deck_secret_brain', project: 'Secret', role: 'brain', agentType: 'claude-code', state: 'working', incognito: true },
+      ],
+      [],
+    );
+
+    const hugeRaw = `HEAD 1234567890abcdef Working tree clean; ${'Implemented watch sync fix across tests and handlers. '.repeat(60)}`;
+    store.handleTimelineEvent({
+      eventId: 'evt-alpha-reply',
+      sessionId: 'deck_alpha_brain',
+      ts: 50_000,
+      seq: 1,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: hugeRaw, streaming: false },
+    });
+    store.handleTimelineEvent({
+      eventId: 'evt-secret-reply',
+      sessionId: 'deck_secret_brain',
+      ts: 50_000,
+      seq: 1,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Confidential private session text that must stay hidden', streaming: false },
+    });
+    store.setGlobalTasks([
+      {
+        serverId: 'srv-1',
+        serverName: 'BuildBox',
+        serverOnline: true,
+        projectName: 'Alpha',
+        brainSession: 'deck_alpha_brain',
+        brainLabel: 'Alpha',
+        taskId: 'tsk_watch_1',
+        title: 'Watch Task',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 2, implemented: 1, audited: 0 },
+        liveSummary: 'Round 1 HEAD abcdef123456 Working on Watch summary sync',
+        createdAt: 1000,
+        updatedAt: 50_000,
+        isTerminal: false,
+        needsAttention: false,
+      },
+      {
+        serverId: 'srv-1',
+        serverName: 'BuildBox',
+        serverOnline: true,
+        projectName: 'Alpha',
+        brainSession: 'deck_alpha_brain',
+        brainLabel: 'Alpha',
+        taskId: 'tsk_watch_brain_fallback',
+        title: 'Watch Brain Fallback',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 0, implemented: 0, audited: 0 },
+        createdAt: 1000,
+        updatedAt: 49_000,
+        isTerminal: false,
+        needsAttention: false,
+      },
+    ], {
+      [brainKey('srv-1', 'deck_alpha_brain')]: {
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+        eventId: 'evt-brain-watch',
+        ts: 49_500,
+        text: 'Checking Watch fallback brain text path',
+      },
+    });
+
+    // 1. Pro NOT unlocked: zero AI calls, isAiSummary omitted, bounded fallback in sessionSummaries, incognito excluded
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+    const nonProSnapshot = store.getSnapshot();
+    expect(nonProSnapshot.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBeUndefined();
+    expect(nonProSnapshot.tasks?.[0]?.isAiSummary).toBeUndefined();
+    expect((nonProSnapshot.tasks?.[0]?.liveSummary ?? '').length).toBeGreaterThan(0);
+
+    const nonProSummaries = store.getSessionSummaries();
+    expect(nonProSummaries.has('deck_secret_brain')).toBe(false);
+    const alphaNonProSummary = nonProSummaries.get('deck_alpha_brain');
+    expect(alphaNonProSummary?.isAi).toBeUndefined();
+    expect((alphaNonProSummary?.text ?? '').length).toBeLessThanOrEqual(160);
+
+    // 2. Streaming deltas must NOT fire sessionSummaries listeners or AI extraction calls
+    const callsBeforeStream = summaryListener.mock.calls.length;
+    store.handleTimelineEvent({
+      eventId: 'evt-alpha-stream',
+      sessionId: 'deck_alpha_brain',
+      ts: 50_100,
+      seq: 2,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Streaming partial delta chunk that should not re-render tree', streaming: true },
+    });
+    expect(summaryListener.mock.calls.length).toBe(callsBeforeStream);
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+
+    // 3. Unlock Pro -> AI extraction populates Watch sessions + tasks AND SessionTree summaries
+    store.setProUnlocked(true, 'en');
+    await vi.waitFor(() => {
+      const snap = store.getSnapshot();
+      expect(snap.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBe(true);
+      expect(snap.tasks?.[0]?.isAiSummary).toBe(true);
+    });
+    const proSnap = store.getSnapshot();
+    expect(proSnap.sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.previewText).toContain('AI:watch-session:srv-1:deck_alpha_brain:');
+    expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_1')?.liveSummary).toContain('AI:tsk_watch_1:');
+    expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_brain_fallback')?.liveSummary).toContain('AI:tsk_watch_brain_fallback:');
+    expect(proSnap.tasks?.find((t) => t.taskId === 'tsk_watch_brain_fallback')?.isAiSummary).toBe(true);
+    expect(store.getSessionSummaries().get('deck_alpha_brain')).toMatchObject({
+      isAi: true,
+      text: expect.stringContaining('AI:watch-session:srv-1:deck_alpha_brain:'),
+    });
+
+    // 4. Revoking Pro immediately drops isAiSummary without calling AI
+    const countAfterUnlock = summarizeTaskSummary.mock.calls.length;
+    store.setProUnlocked(false, 'en');
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(countAfterUnlock);
+    expect(store.getSnapshot().sessions.find((s) => s.sessionName === 'deck_alpha_brain')?.isAiSummary).toBeUndefined();
+    expect(store.getSnapshot().tasks?.[0]?.isAiSummary).toBeUndefined();
+    expect(store.getSessionSummaries().get('deck_alpha_brain')?.isAi).toBeUndefined();
+    unsubSummaries();
   });
 });

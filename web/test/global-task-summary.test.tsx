@@ -1,9 +1,9 @@
 /** @vitest-environment jsdom */
-import { cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanGlobalTaskCardSummary } from '../../shared/global-task-mode.js';
 import en from '../src/i18n/locales/en.json';
-import { clearGlobalTaskModeSessionState, globalTaskModeStore } from '../src/global-task-mode-store.js';
+import { brainKey, clearGlobalTaskModeSessionState, globalTaskModeStore } from '../src/global-task-mode-store.js';
 import { resetNativeProTaskSummaryCacheForTesting } from '../src/pro-extension.js';
 
 vi.mock('../src/components/VoiceOverlay.js', () => ({
@@ -164,7 +164,12 @@ describe('GlobalTaskModeView smart summaries', () => {
 
     vi.stubGlobal('Capacitor', {
       isNativePlatform: () => true,
-      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
     });
 
     const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
@@ -257,7 +262,12 @@ describe('GlobalTaskModeView smart summaries', () => {
     }));
     vi.stubGlobal('Capacitor', {
       isNativePlatform: () => true,
-      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
     });
 
     const { getCachedNativeProTaskSummary, summarizeTaskSummaryViaNativePro } = await import('../src/pro-extension.js');
@@ -358,7 +368,12 @@ describe('GlobalTaskModeView smart summaries', () => {
     });
     vi.stubGlobal('Capacitor', {
       isNativePlatform: () => true,
-      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
     });
 
     const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
@@ -428,5 +443,110 @@ describe('GlobalTaskModeView smart summaries', () => {
     globalTaskModeStore.setState({ tasks: [recoverTask, makeOther(4)] });
     await vi.advanceTimersByTimeAsync(50);
     expect(recoverCallCount).toBe(2);
+  });
+
+  it('summarizes latestBrainEvent.text via Pro and renders the live overview banner ONLY when Pro is unlocked and active tasks exist', async () => {
+    const rawBrainText = 'HEAD abc123def456 Working tree clean — Fixed CSS layout and ready for push after verification.';
+    const summarizeTaskSummary = vi.fn(async ({ rawText }: { rawText: string }) => ({
+      summary: rawText.includes('Fixed CSS') ? 'CSS layout fixed; ready to verify' : `AI:${rawText}`,
+      summarized: true,
+    }));
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ label: string }> }) => ({
+      summary: `Live overview: ${items.map((i) => i.label).join(', ')}`,
+      summarized: true,
+    }));
+
+    // 1. Non-Pro unlocked=false: zero AI calls and no live overview banner
+    const getProStatus = vi.fn(async () => ({ unlocked: false, verified: true, isTrialEligible: false }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { getProStatus, summarizeTaskSummary, summarizeLiveOverview } },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      latestBrainTexts: {
+        [brainKey('srv-1', 'deck_cd_brain')]: {
+          serverId: 'srv-1',
+          sessionName: 'deck_cd_brain',
+          eventId: 'evt-brain-1',
+          ts: 500,
+          text: rawBrainText,
+        },
+      },
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_brain_pro',
+          title: 'Brain AI Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          createdAt: 100,
+          updatedAt: 500,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    const brainPreview = await screen.findByTestId('task-mode-brain-preview-tsk_brain_pro');
+    expect(brainPreview.querySelector('.global-task-brain-preview-text')?.getAttribute('title')).toBe(rawBrainText);
+    await waitFor(() => expect(getProStatus).toHaveBeenCalled());
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+    expect(summarizeLiveOverview).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
+
+    // 2. Unlock Pro via entitlement event -> triggers both latestBrainEvent AI summary & live overview banner
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: { unlocked: true, active: true } }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toContain('Live overview: Brain AI Task');
+      expect(brainPreview.querySelector('.global-task-brain-preview-text')?.textContent).toBe('CSS layout fixed; ready to verify');
+    });
+    // Raw text remains in title attribute for hover / TTS
+    expect(brainPreview.querySelector('.global-task-brain-preview-text')?.getAttribute('title')).toBe(rawBrainText);
+
+    // 3. When no active tasks exist (e.g. only terminal tasks), hide the live overview banner
+    globalTaskModeStore.setState({
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_brain_done',
+          title: 'Finished Task',
+          status: 'done',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 1, audited: 1 },
+          createdAt: 100,
+          updatedAt: 600,
+          isTerminal: true,
+          needsAttention: false,
+        },
+      ],
+    });
+    view.rerender(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    await waitFor(() => {
+      expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
+    });
   });
 });

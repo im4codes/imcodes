@@ -8,11 +8,13 @@ import {
   buildLiveOverviewFingerprint,
   buildNativeProActiveItems,
   checkCanAddCustomServer,
+  getCachedNativeProLiveOverview,
   getCachedNativeProTaskSummary,
   getNativeProLiveActivityPreferences,
   getNativeProLiveActivityPushTokens,
   getNativeProStatus,
   hasNativeProPlugin,
+  isNativeProLiveOverviewSupported,
   isNativeProTaskSummarySupported,
   MAX_NATIVE_PRO_ACTIVE_ITEMS,
   noteNativeProLiveActivityPreferenceConfirmed,
@@ -2493,6 +2495,8 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(await getNativeProStatus()).toEqual({ unlocked: false, isTrialEligible: false, verified: false });
     expect(await openNativeProTrialGuide('zh-CN')).toEqual({ unlocked: false });
     expect(legacyPaywall).toHaveBeenCalledWith({ reason: 'trial_onboarding' });
+    expect(isNativeProLiveOverviewSupported()).toBe(false);
+    expect(getCachedNativeProLiveOverview([{ label: 'Worker', state: 'running' }], 'zh-CN')).toBeNull();
     expect(await summarizeLiveOverviewViaNativePro([{ label: 'Worker', state: 'running' }], 'zh-CN')).toEqual({
       summary: '',
       summarized: false,
@@ -2614,10 +2618,13 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       buildLiveOverviewFingerprint([abnormalItem], 'en'),
     );
 
+    expect(isNativeProLiveOverviewSupported()).toBe(true);
+    expect(getCachedNativeProLiveOverview([round1Item], 'en')).toBeNull();
     expect(await summarizeLiveOverviewViaNativePro([round1Item], 'en')).toEqual({
       summary: 'en: 1 active (r=1, ab=false)',
       summarized: true,
     });
+    expect(getCachedNativeProLiveOverview([round1Item], 'en')).toBe('en: 1 active (r=1, ab=false)');
     expect(await summarizeLiveOverviewViaNativePro([round1Item], 'en')).toEqual({
       summary: 'en: 1 active (r=1, ab=false)',
       summarized: true,

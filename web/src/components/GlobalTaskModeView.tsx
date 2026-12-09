@@ -10,19 +10,27 @@ import {
   isNoAuditorSentinel,
   type GlobalTaskAccessScope,
   type GlobalTaskBrainSummary,
+  type GlobalTaskBrainTextEvent,
   type GlobalTaskCompletionStats,
   type GlobalTaskShareRole,
   type GlobalTaskSummaryRow,
   type GlobalTaskWindowStats,
 } from '@shared/global-task-mode.js';
 import {
+  MAX_NATIVE_PRO_ACTIVE_ITEMS,
   TASK_SUMMARY_CACHE_MAX,
+  buildLiveOverviewFingerprint,
   buildTaskSummaryFingerprint,
+  getCachedNativeProLiveOverview,
   getCachedNativeProTaskSummary,
+  isNativeProLiveOverviewSupported,
   isNativeProTaskSummarySupported,
+  summarizeLiveOverviewViaNativePro,
   summarizeTaskSummaryViaNativePro,
+  type NativeProLiveOverviewItemInput,
   type NativeProTaskSummaryArgs,
 } from '../pro-extension.js';
+import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
 import { isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
 import {
   collectTaskPairTitles,
@@ -89,6 +97,7 @@ export interface GlobalTaskModeViewProps {
   pinnedSessionNames?: ReadonlySet<string>;
   serverOrder?: readonly string[];
   tabOrder?: readonly string[];
+  proUnlocked?: boolean;
 }
 
 interface TaskModeTargetSnapshot {
@@ -440,6 +449,8 @@ interface DisplayedTaskSummaryRequest {
 function collectDisplayedTaskSummaryRequests(
   tasks: readonly GlobalTaskSummaryRow[],
   locale: string,
+  latestBrainTexts?: Readonly<Record<string, GlobalTaskBrainTextEvent>>,
+  mutedServerIds?: ReadonlySet<string>,
 ): DisplayedTaskSummaryRequest[] {
   const items: DisplayedTaskSummaryRequest[] = [];
   const seen = new Set<string>();
@@ -469,6 +480,12 @@ function collectDisplayedTaskSummaryRequests(
     if (showLiveSummary) {
       pushReq(task, task.liveSummary, task.round);
     }
+    const latestBrainEvent = task.brainSession && !mutedServerIds?.has(task.serverId)
+      ? latestBrainTexts?.[brainKey(task.serverId, task.brainSession)]
+      : undefined;
+    if (latestBrainEvent?.text) {
+      pushReq(task, latestBrainEvent.text, task.round);
+    }
   }
   return items;
 }
@@ -476,18 +493,22 @@ function collectDisplayedTaskSummaryRequests(
 function resolveTaskCardSummaryDisplay(
   args: NativeProTaskSummaryArgs,
   proSummaries: Readonly<Record<string, string>>,
+  proUnlocked = true,
 ): string {
-  const key = buildTaskSummaryFingerprint(args);
-  return getCachedNativeProTaskSummary(args)
-    ?? proSummaries[key]
-    ?? cleanGlobalTaskCardSummary(args.rawText);
+  if (proUnlocked) {
+    const key = buildTaskSummaryFingerprint(args);
+    const aiText = getCachedNativeProTaskSummary(args) ?? proSummaries[key];
+    if (aiText) return aiText;
+  }
+  return cleanGlobalTaskCardSummary(args.rawText);
 }
 
 function syncVisibleTaskSummaries(
   prev: Readonly<Record<string, string>>,
   requests: ReadonlyArray<DisplayedTaskSummaryRequest>,
+  proUnlocked: boolean,
 ): Record<string, string> {
-  if (!isNativeProTaskSummarySupported() || requests.length === 0) {
+  if (!proUnlocked || !isNativeProTaskSummarySupported() || requests.length === 0) {
     return Object.keys(prev).length === 0 ? (prev as Record<string, string>) : {};
   }
   const next: Record<string, string> = {};
@@ -579,14 +600,17 @@ export function GlobalTaskModeView({
   pinnedSessionNames,
   serverOrder,
   tabOrder,
+  proUnlocked: proUnlockedProp,
 }: GlobalTaskModeViewProps) {
   const { t, i18n } = useTranslation();
   const locale = i18n?.resolvedLanguage || i18n?.language || (typeof document !== 'undefined' ? document.documentElement?.lang : '') || 'en';
+  const proUnlocked = useNativeProUnlocked(proUnlockedProp);
 
   const [state, setState] = useState<GlobalTaskModeState>(() => globalTaskModeStore.getState());
   const [statusFilter, setStatusFilter] = useState<GlobalTaskStatusFilter>('all');
   const [finishedExpanded, setFinishedExpanded] = useState(true);
   const [proSummaries, setProSummaries] = useState<Record<string, string>>({});
+  const [liveOverview, setLiveOverview] = useState<{ key: string; summary: string } | null>(null);
   const proSummariesRef = useRef<Record<string, string>>({});
   proSummariesRef.current = proSummaries;
   const activeSummaryKeysRef = useRef<Set<string>>(new Set());
@@ -1178,8 +1202,8 @@ export function GlobalTaskModeView({
       ...(statusFilter !== 'done' ? activeTasks : []),
       ...((statusFilter === 'done' || finishedExpanded) ? terminalTasks : []),
     ];
-    return collectDisplayedTaskSummaryRequests(shown, locale);
-  }, [activeTasks, finishedExpanded, locale, statusFilter, terminalTasks]);
+    return collectDisplayedTaskSummaryRequests(shown, locale, state.latestBrainTexts, mutedSet);
+  }, [activeTasks, finishedExpanded, locale, mutedSet, state.latestBrainTexts, statusFilter, terminalTasks]);
 
   useEffect(() => {
     const activeKeys = new Set(summaryRequests.map((item) => item.key));
@@ -1188,11 +1212,11 @@ export function GlobalTaskModeView({
       if (!activeKeys.has(k)) settledSummaryKeysRef.current.delete(k);
     }
 
-    const synced = syncVisibleTaskSummaries(proSummariesRef.current, summaryRequests);
+    const synced = syncVisibleTaskSummaries(proSummariesRef.current, summaryRequests, proUnlocked);
     proSummariesRef.current = synced;
     setProSummaries((prev) => (prev === synced ? prev : synced));
 
-    if (!isNativeProTaskSummarySupported() || summaryRequests.length === 0) {
+    if (!proUnlocked || !isNativeProTaskSummarySupported() || summaryRequests.length === 0) {
       settledSummaryKeysRef.current.clear();
       return;
     }
@@ -1214,7 +1238,56 @@ export function GlobalTaskModeView({
     return () => {
       cancelled = true;
     };
-  }, [summaryRequests]);
+  }, [proUnlocked, summaryRequests]);
+
+  const liveOverviewItems = useMemo<NativeProLiveOverviewItemInput[]>(() => {
+    if (!proUnlocked || activeTasks.length === 0) return [];
+    return activeTasks.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS).map((task) => {
+      const latestBrain = task.brainSession && !mutedSet.has(task.serverId)
+        ? state.latestBrainTexts[brainKey(task.serverId, task.brainSession)]?.text
+        : undefined;
+      const rawText = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || latestBrain?.trim() || '';
+      return {
+        key: taskKey(task.serverId, task.taskId),
+        taskId: task.taskId,
+        serverId: task.serverId,
+        serverName: task.serverName,
+        sessionName: task.brainSession,
+        label: task.title || task.brainLabel || task.projectName || task.taskId,
+        state: task.status,
+        stage: task.status,
+        round: task.round,
+        isAbnormal: task.needsAttention || task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'rework',
+        detail: task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '',
+        rawText,
+      };
+    });
+  }, [activeTasks, mutedSet, proUnlocked, state.latestBrainTexts]);
+
+  const liveOverviewKey = useMemo(
+    () => (liveOverviewItems.length > 0 ? buildLiveOverviewFingerprint(liveOverviewItems, locale) : ''),
+    [liveOverviewItems, locale],
+  );
+
+  useEffect(() => {
+    if (!proUnlocked || !isNativeProLiveOverviewSupported() || liveOverviewItems.length === 0 || !liveOverviewKey) {
+      setLiveOverview(null);
+      return;
+    }
+    const cached = getCachedNativeProLiveOverview(liveOverviewItems, locale);
+    if (cached) {
+      setLiveOverview({ key: liveOverviewKey, summary: cached });
+      return;
+    }
+    let cancelled = false;
+    void summarizeLiveOverviewViaNativePro(liveOverviewItems, locale).then((res) => {
+      if (cancelled || !res.summarized || !res.summary) return;
+      setLiveOverview({ key: liveOverviewKey, summary: res.summary });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [liveOverviewItems, liveOverviewKey, locale, proUnlocked]);
 
   const tasksByServer = useMemo(() => {
     const byServer = new Map<string, Map<string, GlobalTaskSummaryRow>>();
@@ -2119,7 +2192,7 @@ export function GlobalTaskModeView({
                       status: task.status,
                       round: task.lastAudit.round ?? task.round,
                       locale,
-                    }, proSummaries)
+                    }, proSummaries, proUnlocked)
                   : undefined}
                 onOpenDetails={() => openBriefModal(task, 'audit')}
               />
@@ -2137,7 +2210,7 @@ export function GlobalTaskModeView({
                   status: task.status,
                   round: task.round,
                   locale,
-                }, proSummaries)}
+                }, proSummaries, proUnlocked)}
               </div>
             )}
 
@@ -2147,7 +2220,16 @@ export function GlobalTaskModeView({
                 data-testid={`task-mode-brain-preview-${task.taskId}`}
                 onClick={(e) => e.stopPropagation()}
               >
-                <span class="global-task-brain-preview-text" title={latestBrainEvent.text}>{latestBrainEvent.text}</span>
+                <span class="global-task-brain-preview-text" title={latestBrainEvent.text}>
+                  {resolveTaskCardSummaryDisplay({
+                    taskId: task.taskId,
+                    title: task.title,
+                    rawText: latestBrainEvent.text,
+                    status: task.status,
+                    round: task.round,
+                    locale,
+                  }, proSummaries, proUnlocked) || latestBrainEvent.text}
+                </span>
                 <button
                   type="button"
                   class={`global-task-speak-btn${isSpeakingThisCard ? ' is-speaking' : ''}`}
@@ -2505,6 +2587,22 @@ export function GlobalTaskModeView({
 
       {/* Scrollable Body */}
       <div class="global-task-mode-body">
+        {proUnlocked && activeTasks.length > 0 && liveOverview && liveOverview.key === liveOverviewKey && liveOverview.summary && (
+          <section
+            class="global-task-overview-banner"
+            data-testid="task-mode-live-overview"
+            aria-label={t('taskMode.live_overview', 'Live overview')}
+            title={liveOverview.summary}
+          >
+            <span class="global-task-overview-banner-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                <path d="M12 2l2.1 5.9L20 10l-5.9 2.1L12 18l-2.1-5.9L4 10l5.9-2.1L12 2zm7 12l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z" />
+              </svg>
+            </span>
+            <span class="global-task-overview-banner-text">{liveOverview.summary}</span>
+          </section>
+        )}
+
         {/* Quick Dispatch Brain Bar */}
         <section class="global-task-quickbar" data-testid="task-mode-quickbar">
           <div class="global-task-quickbar-header">

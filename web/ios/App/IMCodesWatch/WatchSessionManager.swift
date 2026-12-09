@@ -523,7 +523,8 @@ final class WatchSessionManager: NSObject, ObservableObject {
         serverId: String,
         baseUrl: URL,
         apiKey: String,
-        manualNames: Set<String>
+        manualNames: Set<String>,
+        aiCandidates: [WatchSessionRow]
     ) async -> (String, Result<[WatchSessionRow], Error>) {
         do {
             let response = try await restClient.fetchSessions(
@@ -531,11 +532,15 @@ final class WatchSessionManager: NSObject, ObservableObject {
                 serverId: serverId,
                 apiKey: apiKey
             )
-            let rowsToCache = Self.prepareSessionsForCache(response.sessions, manualNames: manualNames)
+            let mergedSessions = WatchSessionRow.mergePreservingAiSummaries(
+                response.sessions,
+                aiCandidates: aiCandidates
+            )
+            let rowsToCache = Self.prepareSessionsForCache(mergedSessions, manualNames: manualNames)
             if let encoded = try? JSONEncoder().encode(rowsToCache) {
                 Self.writeCacheData(encoded, named: Self.cachedSessionsFileName(for: serverId))
             }
-            return (serverId, .success(response.sessions))
+            return (serverId, .success(mergedSessions))
         } catch {
             return (serverId, .failure(error))
         }
@@ -557,12 +562,15 @@ final class WatchSessionManager: NSObject, ObservableObject {
         }
         guard isAllPinnedSelected, allPinnedBatchToken == batchToken else { return }
 
-        let serverTargets: [(serverId: String, baseUrl: URL, manualNames: Set<String>)] = displayServers.compactMap { server in
+        let contextSessionsByServer = Dictionary(grouping: applicationContext.sessions, by: \.serverId)
+        let existingSessionsByServer = sessionsByServerId
+        let serverTargets: [(serverId: String, baseUrl: URL, manualNames: Set<String>, aiCandidates: [WatchSessionRow])] = displayServers.compactMap { server in
             if !force && networkLoadedSessionServers.contains(server.id) {
                 return nil
             }
             guard let baseUrl = currentBaseUrl(for: server.id) else { return nil }
-            return (server.id, baseUrl, manualSessionNames(for: server.id))
+            let aiCandidates = (contextSessionsByServer[server.id] ?? []) + (existingSessionsByServer[server.id] ?? [])
+            return (server.id, baseUrl, manualSessionNames(for: server.id), aiCandidates)
         }
         guard !serverTargets.isEmpty else { return }
 
@@ -583,7 +591,8 @@ final class WatchSessionManager: NSObject, ObservableObject {
                             serverId: target.serverId,
                             baseUrl: target.baseUrl,
                             apiKey: apiKey,
-                            manualNames: target.manualNames
+                            manualNames: target.manualNames,
+                            aiCandidates: target.aiCandidates
                         )
                     }
                 }
@@ -608,7 +617,8 @@ final class WatchSessionManager: NSObject, ObservableObject {
                                 serverId: target.serverId,
                                 baseUrl: target.baseUrl,
                                 apiKey: apiKey,
-                                manualNames: target.manualNames
+                                manualNames: target.manualNames,
+                                aiCandidates: target.aiCandidates
                             )
                         }
                     }
@@ -780,6 +790,30 @@ final class WatchSessionManager: NSObject, ObservableObject {
         } else if selectedServerId != Self.allPinnedServerId && !displayServers.isEmpty && !displayServers.contains(where: { $0.id == selectedServerId }) {
             selectedServerId = displayServers.count == 1 ? displayServers.first?.id : nil
         }
+        if !context.sessions.isEmpty {
+            for (serverId, rows) in sessionsByServerId {
+                sessionsByServerId[serverId] = WatchSessionRow.mergePreservingAiSummaries(
+                    rows,
+                    aiCandidates: context.sessions
+                )
+            }
+            if !sessionRows.isEmpty {
+                sessionRows = WatchSessionRow.mergePreservingAiSummaries(
+                    sessionRows,
+                    aiCandidates: context.sessions
+                )
+            }
+        }
+        if let contextTasks = context.tasks, !contextTasks.isEmpty {
+            if globalTasks.isEmpty {
+                globalTasks = contextTasks
+            } else {
+                globalTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(
+                    globalTasks,
+                    aiCandidates: contextTasks
+                )
+            }
+        }
         if let selectedServerId, selectedServerId == Self.allPinnedServerId || loadedSessionsServerId != selectedServerId {
             hydrateCachedSessions(for: selectedServerId)
         }
@@ -893,13 +927,17 @@ final class WatchSessionManager: NSObject, ObservableObject {
 
         do {
             let response = try await restClient.fetchSessions(baseUrl: baseUrl, serverId: serverId, apiKey: apiKey)
-            sessionsByServerId[serverId] = response.sessions
+            let aiCandidates = applicationContext.sessions + (sessionsByServerId[serverId] ?? [])
+            let fetchedSessions = WatchSessionRow.mergePreservingAiSummaries(
+                response.sessions,
+                aiCandidates: aiCandidates
+            )
+            sessionsByServerId[serverId] = fetchedSessions
             if selectedServerId == serverId {
-                sessionRows = response.sessions
+                sessionRows = fetchedSessions
                 loadedSessionsServerId = serverId
             }
             networkLoadedSessionServers.insert(serverId)
-            let fetchedSessions = response.sessions
             let manualNames = manualSessionNames(for: serverId)
             let cacheFileName = Self.cachedSessionsFileName(for: serverId)
             Task.detached(priority: .utility) {
@@ -933,7 +971,12 @@ final class WatchSessionManager: NSObject, ObservableObject {
         defer { isLoadingGlobalTasks = false }
 
         do {
-            let nextTasks = try await restClient.fetchGlobalTasks(baseUrl: baseUrl, apiKey: apiKey)
+            let fetchedTasks = try await restClient.fetchGlobalTasks(baseUrl: baseUrl, apiKey: apiKey)
+            let aiCandidates = (applicationContext.tasks ?? []) + globalTasks
+            let nextTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(
+                fetchedTasks,
+                aiCandidates: aiCandidates
+            )
             globalTasks = nextTasks
             let cacheFileName = Self.cachedGlobalTasksFileName
             Task.detached(priority: .utility) {

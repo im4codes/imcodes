@@ -6293,6 +6293,7 @@
   "taskMode": {
     "title": "任务模式",
     "workspace_tab": "工作区",
+    "live_overview": "实时概览",
     "pinch_hint": "双指捏合打开任务模式",
     "pinch_keep_pinching": "继续捏合切换任务模式",
     "pinch_release_to_switch": "已达触发点 · 松手切换任务模式",

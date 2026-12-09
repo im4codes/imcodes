@@ -473,4 +473,57 @@ describe('SessionTree', () => {
       expect(btn.getAttribute('type')).toBe('button');
     }
   });
+
+  it('renders 1-line sessionSummaries for main and sub-sessions with AI sparkles only when isAi is true', () => {
+    const summaries = new Map<string, { text: string; isAi?: boolean }>([
+      ['deck_main_brain', { text: 'Investigating build failure in CI shard 2', isAi: true }],
+      ['deck_sub_1', { text: 'Plain deterministic fallback preview' }],
+    ]);
+
+    const { rerender } = render(
+      <SessionTree
+        serverId="srv-1"
+        sessions={sessions}
+        subSessions={subSessions}
+        activeSession="deck_main_brain"
+        unreadCounts={new Map([['deck_main_brain', 3]])}
+        sessionSummaries={summaries}
+        onSelectSession={vi.fn()}
+        onSelectSubSession={vi.fn()}
+        height={240}
+        onResizeHeight={vi.fn()}
+      />,
+    );
+
+    const mainSummary = screen.getByTestId('session-tree-summary-deck_main_brain');
+    expect(mainSummary.textContent).toContain('Investigating build failure in CI shard 2');
+    expect(mainSummary.getAttribute('title')).toBe('Investigating build failure in CI shard 2');
+    expect(mainSummary.querySelector('.session-tree-summary-ai-icon')).not.toBeNull();
+    expect(mainSummary.closest('button')?.className).toContain('session-tree-node--has-summary');
+    expect(screen.getByText('3').className).toContain('sidebar-unread-badge');
+
+    // Expand sub-sessions and verify non-AI fallback renders without sparkles icon
+    fireEvent.click(screen.getByTitle('Expand'));
+    const subSummary = screen.getByTestId('session-tree-summary-deck_sub_1');
+    expect(subSummary.textContent).toContain('Plain deterministic fallback preview');
+    expect(subSummary.querySelector('.session-tree-summary-ai-icon')).toBeNull();
+
+    // Empty / cleared summaries remove summary row and has-summary class cleanly
+    rerender(
+      <SessionTree
+        serverId="srv-1"
+        sessions={sessions}
+        subSessions={subSessions}
+        activeSession="deck_main_brain"
+        unreadCounts={new Map([['deck_main_brain', 3]])}
+        sessionSummaries={new Map([['deck_main_brain', { text: '   ' }]])}
+        onSelectSession={vi.fn()}
+        onSelectSubSession={vi.fn()}
+        height={240}
+        onResizeHeight={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('session-tree-summary-deck_main_brain')).toBeNull();
+    expect(screen.getByText('main').closest('button')?.className).not.toContain('session-tree-node--has-summary');
+  });
 });

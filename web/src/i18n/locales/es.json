@@ -6293,6 +6293,7 @@
   "taskMode": {
     "title": "Modo Tareas",
     "workspace_tab": "Espacio de trabajo",
+    "live_overview": "Resumen en vivo",
     "pinch_hint": "Pellizca hacia adentro para Modo de Tareas",
     "pinch_keep_pinching": "Pellizca más para abrir Modo Tareas",
     "pinch_release_to_switch": "Punto alcanzado · Suelta para abrir Modo Tareas",

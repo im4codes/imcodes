@@ -98,11 +98,17 @@ export interface NativeProPolishContext {
 }
 
 export interface NativeProLiveOverviewItemInput {
+  key?: string;
   taskId?: string;
+  serverId?: string;
+  serverName?: string;
   sessionName?: string;
   label: string;
   state: string;
   stage?: string;
+  round?: number;
+  isAbnormal?: boolean;
+  detail?: string;
   rawText?: string;
 }
 
@@ -722,6 +728,27 @@ export function buildLiveOverviewFingerprint(
     })),
   );
   return `live-overview\u001f${cleanLocale}\u001f${fnv1aHex(serialized)}`;
+}
+
+export function isNativeProLiveOverviewSupported(): boolean {
+  const plugin = getNativeProPlugin();
+  return Boolean(plugin && typeof plugin.summarizeLiveOverview === 'function');
+}
+
+export function getCachedNativeProLiveOverview(
+  items: ReadonlyArray<NativeProLiveActivityItem | NativeProLiveOverviewItemInput>,
+  locale?: string,
+): string | null {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.summarizeLiveOverview !== 'function') return null;
+  const scope = ensureTaskSummaryPluginScope(plugin);
+  const cleanLocale = normalizeOptionalLocale(locale);
+  const key = buildLiveOverviewFingerprint(items, cleanLocale);
+  const hit = scope.cache.get(key);
+  if (hit === undefined) return null;
+  setBoundedMapEntry(scope.cache, key, hit, TASK_SUMMARY_CACHE_MAX);
+  return hit;
 }
 
 /**

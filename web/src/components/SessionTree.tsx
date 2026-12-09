@@ -45,6 +45,8 @@ interface Props {
   sharedSubSessionStates?: ReadonlyMap<string, SharedStateSummary>;
   /** Set of sub-session labels participating in active P2P discussions. */
   p2pSessionLabels?: Set<string>;
+  /** Compact 1-line summary previews keyed by sessionName. */
+  sessionSummaries?: ReadonlyMap<string, { text: string; isAi?: boolean }>;
   onSelectSession: (sessionName: string) => void;
   onSelectSubSession: (sub: SubSession) => void;
   /** Open new session dialog. */
@@ -129,6 +131,7 @@ function UnreadBadge({ count }: { count: number }) {
 
 // ── Single session node (main or sub-session) ─────────────────────────────────
 interface NodeProps {
+  sessionKey: string;
   label: string;
   agentType: string;
   state: string;
@@ -139,20 +142,23 @@ interface NodeProps {
   idleFlashToken: number;
   sharedState?: SharedStateSummary | null;
   inP2p?: boolean;
+  summary?: { text: string; isAi?: boolean };
   onClick: () => void;
 }
 
 function SessionNode({
-  label, agentType, state, isActive, isTransport, isSub, unread, idleFlashToken, sharedState, inP2p, onClick,
+  sessionKey, label, agentType, state, isActive, isTransport, isSub, unread, idleFlashToken, sharedState, inP2p, summary, onClick,
 }: NodeProps) {
   const { t } = useTranslation();
   const activeIdleFlashToken = useIdleFlashPlayback(idleFlashToken);
   const badge = getAgentBadgeConfig(agentType);
+  const summaryText = summary?.text?.trim() ?? '';
 
   const classes = [
     'session-tree-node',
     isSub ? 'session-tree-node--sub' : 'session-tree-node--main',
     isActive ? 'session-tree-node--active' : '',
+    summaryText ? 'session-tree-node--has-summary' : '',
   ].filter(Boolean).join(' ');
 
   return (
@@ -190,6 +196,18 @@ function SessionNode({
 
       {/* State dot */}
       <StateDot state={state} />
+
+      {/* Optional compact 1-line summary */}
+      {summaryText && (
+        <span class="session-tree-summary" data-testid={`session-tree-summary-${sessionKey}`} title={summaryText}>
+          {summary?.isAi && (
+            <svg class="session-tree-summary-ai-icon" viewBox="0 0 24 24" width="10" height="10" fill="currentColor" aria-hidden="true">
+              <path d="M12 2l2.1 5.9L20 10l-5.9 2.1L12 18l-2.1-5.9L4 10l5.9-2.1L12 2zm7 12l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z" />
+            </svg>
+          )}
+          <span class="session-tree-summary-text">{summaryText}</span>
+        </span>
+      )}
     </button>
   );
 }
@@ -226,6 +244,7 @@ function SessionTreeInner({
   idleFlashTokens,
   sharedSubSessionStates,
   p2pSessionLabels,
+  sessionSummaries,
   onSelectSession,
   onSelectSubSession,
   onNewSession,
@@ -358,6 +377,7 @@ function SessionTreeInner({
           return (
             <SessionNode
               key={sub.id}
+              sessionKey={sub.sessionName}
               label={subLabel}
               agentType={sub.type}
               state={sub.state}
@@ -368,6 +388,7 @@ function SessionTreeInner({
               idleFlashToken={subIdleFlashToken}
               sharedState={sharedSubSessionStates?.get(sub.id) ?? sharedSubSessionStates?.get(sub.sessionName)}
               inP2p={!!p2pSessionLabels?.has(sub.sessionName)}
+              summary={sessionSummaries?.get(sub.sessionName)}
               onClick={() => onSelectSubSession(sub)}
             />
           );
@@ -409,6 +430,7 @@ function SessionTreeInner({
                       </button>
                     )}
                     <SessionNode
+                      sessionKey={session.name}
                       label={sessionLabel}
                       agentType={session.agentType}
                       state={session.state}
@@ -419,6 +441,7 @@ function SessionTreeInner({
                       idleFlashToken={idleFlashToken}
                       sharedState={session.sharedState}
                       inP2p={!!p2pSessionLabels?.has(session.name)}
+                      summary={sessionSummaries?.get(session.name)}
                       onClick={() => onSelectSession(session.name)}
                     />
                     {onNewSubSession && (

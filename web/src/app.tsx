@@ -574,7 +574,7 @@ import {
   type TerminalSubscribeViewMode,
 } from './terminal-subscribe-mode.js';
 import { onWatchCommand, resolveWatchApiKey, syncSnapshotToWatch } from './watch-bridge.js';
-import { watchProjectionStore } from './watch-projection.js';
+import { watchProjectionStore, type WatchSessionSummaryEntry } from './watch-projection.js';
 import {
   subscribeShareReceiver,
   type PendingSharedSessionUpload,
@@ -602,6 +602,7 @@ import {
   updateNativeProLiveActivity,
 } from './pro-extension.js';
 import { useNativeProTrialOnboarding } from './pro-trial-onboarding.js';
+import { useNativeProUnlocked } from './hooks/useNativeProUnlocked.js';
 import { ShareTargetModal } from './components/ShareTargetModal.js';
 import { isIdleSessionStateTimelineEvent, noteLiveIdleSignal, isRunningTimelineEvent } from './timeline-running.js';
 import { isOlderActivityGeneration, isWorkingSessionState, type ActivityGenerationLike } from '@shared/session-activity-types.js';
@@ -15461,6 +15462,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       subUsages.get(session.sessionName)?.model,
     ),
   })), [detectedModels, subSessions, subUsages]));
+  const nativeProUnlocked = useNativeProUnlocked();
+  const [sessionSummaries, setSessionSummaries] = useState<ReadonlyMap<string, WatchSessionSummaryEntry>>(
+    () => watchProjectionStore.getSessionSummaries?.() ?? new Map(),
+  );
+  useEffect(() => watchProjectionStore.subscribeSessionSummaries?.(() => {
+    setSessionSummaries(watchProjectionStore.getSessionSummaries());
+  }) ?? (() => {}), []);
+  const appLocale = i18n?.resolvedLanguage || i18n?.language || 'en';
+  useEffect(() => {
+    watchProjectionStore.setProUnlocked?.(nativeProUnlocked, appLocale);
+  }, [appLocale, nativeProUnlocked]);
+  useEffect(() => {
+    watchProjectionStore.setGlobalTasks?.(globalTaskSnapshot.activeTasks, globalTaskSnapshot.latestBrainTexts);
+  }, [globalTaskSnapshot.activeTasks, globalTaskSnapshot.latestBrainTexts]);
   const [watchLiveActivityHintVersion, setWatchLiveActivityHintVersion] = useState(0);
   useEffect(() => watchProjectionStore.subscribeLiveActivityHints?.(() => {
     setWatchLiveActivityHintVersion((prev) => prev + 1);
@@ -16599,6 +16614,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               unreadCounts={unreadCounts}
               idleFlashTokens={idleFlashTokens}
               p2pSessionLabels={p2pSessionLabels}
+              sessionSummaries={sessionSummaries}
               onSelectSession={(name) => {
                 selectMainSessionTab(name);
               }}
@@ -17730,6 +17746,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 unreadCounts={unreadCounts}
                 idleFlashTokens={idleFlashTokens}
                 p2pSessionLabels={p2pSessionLabels}
+                sessionSummaries={sessionSummaries}
                 onSelectSession={(name) => {
                   selectMainSessionTab(name);
                   closeSidebar();
@@ -18392,6 +18409,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             pinnedSessionNames={pinnedTabs}
             serverOrder={serverOrder}
             tabOrder={tabOrder}
+            proUnlocked={nativeProUnlocked}
           />
         </div>
       )}

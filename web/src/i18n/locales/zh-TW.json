@@ -6293,6 +6293,7 @@
   "taskMode": {
     "title": "任務模式",
     "workspace_tab": "工作區",
+    "live_overview": "即時概覽",
     "pinch_hint": "雙指捏合開啟任務模式",
     "pinch_keep_pinching": "繼續捏合切換任務模式",
     "pinch_release_to_switch": "已達觸發點 · 放手切換任務模式",

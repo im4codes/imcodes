@@ -177,6 +177,131 @@ struct WatchIOSSmoke {
         let wsChunks = WatchConversationItem.chunkTextForDisplay(wsOnly, maxChunkChars: 4)
         assertCondition(wsChunks.allSatisfy { $0.count <= 4 } && wsChunks.joined() == wsOnly, "whitespace-only text must preserve all whitespace characters")
 
+        // Pro AI summary WatchApplicationContext decoding, legacy fallback, and REST freshness preservation
+        let aiContextPayload = """
+        {
+          "v": 1,
+          "snapshotStatus": "fresh",
+          "generatedAt": 5000,
+          "currentServerId": "srv-1",
+          "servers": [],
+          "sessions": [
+            {
+              "serverId": "srv-1",
+              "sessionName": "deck_ai_main",
+              "title": "AI Main",
+              "state": "working",
+              "agentBadge": "cc",
+              "isSubSession": false,
+              "previewText": "AI summary for session",
+              "previewUpdatedAt": 10000,
+              "isAiSummary": true
+            }
+          ],
+          "tasks": [
+            {
+              "taskId": "tsk_ai_1",
+              "serverId": "srv-1",
+              "title": "AI Task",
+              "status": "working",
+              "round": 2,
+              "liveSummary": "AI summary for task",
+              "isAiSummary": true,
+              "updatedAt": 20000
+            }
+          ],
+          "apiKey": null
+        }
+        """.data(using: .utf8)!
+        let aiContext = try decoder.decode(WatchApplicationContext.self, from: aiContextPayload)
+        assertCondition(aiContext.sessions.count == 1 && aiContext.sessions[0].effectiveIsAiSummary, "AI session preview should decode isAiSummary=true")
+        assertCondition(aiContext.tasks?.count == 1 && aiContext.tasks?[0].isAiSummary == true, "AI task should decode tasks and isAiSummary=true")
+
+        let legacyContextPayload = """
+        {
+          "v": 1,
+          "snapshotStatus": "fresh",
+          "servers": [],
+          "sessions": [
+            {
+              "serverId": "srv-1",
+              "sessionName": "deck_legacy_main",
+              "title": "Legacy Main",
+              "state": "idle",
+              "agentBadge": "cx",
+              "isSubSession": false,
+              "previewText": "Plain preview",
+              "previewUpdatedAt": 9000
+            }
+          ]
+        }
+        """.data(using: .utf8)!
+        let legacyContext = try decoder.decode(WatchApplicationContext.self, from: legacyContextPayload)
+        assertCondition(legacyContext.tasks == nil, "legacy context omitting tasks should decode nil")
+        assertCondition(legacyContext.sessions[0].isAiSummary == nil && !legacyContext.sessions[0].effectiveIsAiSummary, "legacy session omitting isAiSummary should decode false/nil")
+
+        let restSessionsSameTs = [
+            try decoder.decode(WatchSessionRow.self, from: """
+            {
+              "serverId": "srv-1",
+              "sessionName": "deck_ai_main",
+              "title": "AI Main",
+              "state": "working",
+              "agentBadge": "cc",
+              "isSubSession": false,
+              "previewText": "Raw noisy server message",
+              "previewUpdatedAt": 10000
+            }
+            """.data(using: .utf8)!)
+        ]
+        let mergedSameSessions = WatchSessionRow.mergePreservingAiSummaries(restSessionsSameTs, aiCandidates: aiContext.sessions)
+        assertCondition(mergedSameSessions[0].previewText == "AI summary for session" && mergedSameSessions[0].effectiveIsAiSummary, "matching timestamp REST poll should preserve Pro AI session summary")
+
+        let restSessionsNewerTs = [
+            try decoder.decode(WatchSessionRow.self, from: """
+            {
+              "serverId": "srv-1",
+              "sessionName": "deck_ai_main",
+              "title": "AI Main",
+              "state": "idle",
+              "agentBadge": "cc",
+              "isSubSession": false,
+              "previewText": "Brand new user reply",
+              "previewUpdatedAt": 25000
+            }
+            """.data(using: .utf8)!)
+        ]
+        let mergedNewerSessions = WatchSessionRow.mergePreservingAiSummaries(restSessionsNewerTs, aiCandidates: aiContext.sessions)
+        assertCondition(mergedNewerSessions[0].previewText == "Brand new user reply" && !mergedNewerSessions[0].effectiveIsAiSummary, "newer timestamp REST poll must replace stale AI session summary")
+
+        let restTasksSameSource = [
+            WatchGlobalTaskRow(
+                taskId: "tsk_ai_1",
+                serverId: "srv-1",
+                title: "AI Task",
+                status: "working",
+                round: 2,
+                liveSummary: "Raw noisy backend summary",
+                updatedAt: 20500
+            )
+        ]
+        let mergedSameTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(restTasksSameSource, aiCandidates: aiContext.tasks ?? [])
+        assertCondition(mergedSameTasks[0].liveSummary == "AI summary for task" && mergedSameTasks[0].isAiSummary == true, "matching round/status/ts REST poll should preserve Pro AI task summary")
+
+        let restTasksNewRound = [
+            WatchGlobalTaskRow(
+                taskId: "tsk_ai_1",
+                serverId: "srv-1",
+                title: "AI Task",
+                status: "in_audit",
+                round: 3,
+                liveSummary: "Round 3 raw audit summary",
+                updatedAt: 21000
+            )
+        ]
+        let mergedNewRoundTasks = WatchGlobalTaskRow.mergePreservingAiSummaries(restTasksNewRound, aiCandidates: aiContext.tasks ?? [])
+        assertCondition(mergedNewRoundTasks[0].liveSummary == "Round 3 raw audit summary" && mergedNewRoundTasks[0].isAiSummary == nil, "changed status/round REST poll must clear stale AI task summary")
+
         print("watch-ios-smoke ok")
     }
 }

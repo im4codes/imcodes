@@ -6293,6 +6293,7 @@
   "taskMode": {
     "title": "タスクモード",
     "workspace_tab": "ワークスペース",
+    "live_overview": "ライブ概要",
     "pinch_hint": "2本指ピンチでタスクモードを開く",
     "pinch_keep_pinching": "さらにピンチしてタスクモードへ",
     "pinch_release_to_switch": "トリガー到達 · 指を離してタスクモードへ",
