@@ -1384,7 +1384,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
       await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
 
-      // 4. Clearing default (and explicit default='direct') routes Take Photo & Choose Files direct, while Relay button still forces R2
+      // 4. Clearing default prompts Take Photo via upload-transport-choice-dialog, while explicit default='direct' skips prompt and uploads direct
       fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
       fireEvent.click(await screen.findByTestId('composer-upload-default-toggle'));
       expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
@@ -1392,8 +1392,12 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       const cameraInputAfterClear = screen.getByTestId('composer-camera-upload-input') as HTMLInputElement;
       Object.defineProperty(cameraInputAfterClear, 'files', { configurable: true, value: [new File(['img2'], 'cam2.jpg', { type: 'image/jpeg' })] });
       fireEvent(cameraInputAfterClear, new Event('change', { bubbles: true }));
+      expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(5);
+      fireEvent.click(screen.getByTestId('upload-choice-direct-btn'));
       await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(6));
       expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
+      expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
       await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
 
       saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.DIRECT);
@@ -1406,10 +1410,18 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
           serverId="srv-1"
         />,
       );
+      const cameraInputDirectDefault = screen.getByTestId('composer-camera-upload-input') as HTMLInputElement;
+      Object.defineProperty(cameraInputDirectDefault, 'files', { configurable: true, value: [new File(['img3'], 'cam3.jpg', { type: 'image/jpeg' })] });
+      fireEvent(cameraInputDirectDefault, new Event('change', { bubbles: true }));
+      expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(7));
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
+      await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
+
       const androidFileInputDirect = screen.getByTestId('composer-android-file-upload-input') as HTMLInputElement;
       Object.defineProperty(androidFileInputDirect, 'files', { configurable: true, value: [new File(['bin'], 'data.bin', { type: 'application/octet-stream' })] });
       fireEvent(androidFileInputDirect, new Event('change', { bubbles: true }));
-      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(7));
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(8));
       expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
 
       // 5. True Desktop (split) and iOS mobile do NOT render Android camera/gallery/android-file inputs or media menu buttons
@@ -1468,4 +1480,174 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
       }
     }
   });
+
+  it.each(['camera', 'gallery'] as const)(
+    'prompts for Direct vs Relay upload on Android %s selection when R2 is enabled and no default transport is saved',
+    async (source) => {
+      const prevCapacitor = (globalThis as Record<string, unknown>).Capacitor;
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'android',
+      };
+      setServerR2RelayEnabled(true);
+      expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
+
+      try {
+        const ws = makeWs();
+        const { rerender } = render(
+          <SessionControls
+            ws={ws as never}
+            connected={true}
+            activeSession={makeSession(`android-choice-${source}`)}
+            quickData={makeQuickData() as never}
+            serverId="srv-1"
+          />,
+        );
+
+        const inputTestId = source === 'camera'
+          ? 'composer-camera-upload-input'
+          : 'composer-gallery-upload-input';
+        const getInput = () => screen.getByTestId(inputTestId) as HTMLInputElement;
+
+        const dispatchFiles = (files: File[]) => {
+          const input = getInput();
+          Object.defineProperty(input, 'files', { configurable: true, value: files });
+          fireEvent(input, new Event('change', { bubbles: true }));
+        };
+
+        // Empty selection does not open dialog
+        dispatchFiles([]);
+        expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+        expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+        // 1. Cancel aborts without uploading
+        const f1 = new File(['photo-1'], `${source}-1.jpg`, { type: 'image/jpeg' });
+        dispatchFiles([f1]);
+        expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
+        expect(screen.getByTestId('upload-choice-summary').textContent).toContain(`${source}-1.jpg`);
+        expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByTestId('upload-choice-cancel-btn'));
+        expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+        expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+        // 2. Selecting Relay uploads with preferRelay=true without persisting default (including multi-file gallery snapshot)
+        const relayFiles = source === 'gallery'
+          ? [
+              new File(['photo-2a'], `${source}-2a.jpg`, { type: 'image/jpeg' }),
+              new File(['photo-2b'], `${source}-2b.jpg`, { type: 'image/jpeg' }),
+            ]
+          : [new File(['photo-2'], `${source}-2.jpg`, { type: 'image/jpeg' })];
+        dispatchFiles(relayFiles);
+        // Mutating/clearing the FileList reference immediately after dispatch must not lose the snapshot
+        relayFiles.length = 0;
+        expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
+        if (source === 'gallery') {
+          expect(screen.getByTestId('upload-choice-summary').textContent).toContain('2 files selected');
+        }
+        fireEvent.click(screen.getByTestId('upload-choice-relay-btn'));
+        const expectedCallsAfterRelay = source === 'gallery' ? 2 : 1;
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay));
+        expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
+          expect.objectContaining({ preferRelay: true }),
+        );
+        expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0].file.name).toBe(
+          source === 'gallery' ? `${source}-2b.jpg` : `${source}-2.jpg`,
+        );
+        expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
+        await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
+
+        // 3. Selecting Direct uploads without preferRelay without persisting default
+        const f3 = new File(['photo-3'], `${source}-3.jpg`, { type: 'image/jpeg' });
+        dispatchFiles([f3]);
+        expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
+        fireEvent.click(screen.getByTestId('upload-choice-direct-btn'));
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 1));
+        expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
+        expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0].file.name).toBe(`${source}-3.jpg`);
+        expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
+        await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
+
+        // 4. Scope change / disabling R2 auto-dismisses pending choice, and inputDisabled ignores selection
+        const fScope = new File(['scope'], `${source}-scope.jpg`, { type: 'image/jpeg' });
+        dispatchFiles([fScope]);
+        expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
+        rerender(
+          <SessionControls
+            ws={ws as never}
+            connected={true}
+            activeSession={makeSession(`android-choice-${source}-other`)}
+            quickData={makeQuickData() as never}
+            serverId="srv-1"
+          />,
+        );
+        await waitFor(() => expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull());
+        expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 1);
+
+        dispatchFiles([new File(['r2-off'], `${source}-r2-off.jpg`, { type: 'image/jpeg' })]);
+        expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
+        act(() => { setServerR2RelayEnabled(false); });
+        await waitFor(() => expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull());
+        act(() => { setServerR2RelayEnabled(true); });
+
+        rerender(
+          <SessionControls
+            ws={ws as never}
+            connected={true}
+            activeSession={null}
+            quickData={makeQuickData() as never}
+            serverId="srv-1"
+          />,
+        );
+        dispatchFiles([new File(['disabled'], `${source}-disabled.jpg`, { type: 'image/jpeg' })]);
+        expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+        expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 1);
+
+        rerender(
+          <SessionControls
+            ws={ws as never}
+            connected={true}
+            activeSession={makeSession(`android-choice-${source}-other`)}
+            quickData={makeQuickData() as never}
+            serverId="srv-1"
+          />,
+        );
+
+        // 5. Remembering choice persists per-server default and skips dialog on subsequent camera & gallery selections
+        const rememberChoice = source === 'camera' ? 'relay' : 'direct';
+        const fRemember = new File(['remember'], `${source}-remember.jpg`, { type: 'image/jpeg' });
+        dispatchFiles([fRemember]);
+        expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
+        fireEvent.click(screen.getByTestId('upload-choice-remember-checkbox'));
+        fireEvent.click(screen.getByTestId(rememberChoice === 'relay' ? 'upload-choice-relay-btn' : 'upload-choice-direct-btn'));
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 2));
+        expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(
+          rememberChoice === 'relay' ? FILE_RELAY_MODE.R2 : FILE_RELAY_MODE.DIRECT,
+        );
+        await waitFor(() => expect((screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement).disabled).toBe(false));
+
+        // Subsequent selection on the other Android media input uses the saved default without prompting
+        const otherInput = screen.getByTestId(
+          source === 'camera' ? 'composer-gallery-upload-input' : 'composer-camera-upload-input',
+        ) as HTMLInputElement;
+        const fFollowup = new File(['followup'], `${source}-followup.jpg`, { type: 'image/jpeg' });
+        Object.defineProperty(otherInput, 'files', { configurable: true, value: [fFollowup] });
+        fireEvent(otherInput, new Event('change', { bubbles: true }));
+        expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 3));
+        if (rememberChoice === 'relay') {
+          expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
+            expect.objectContaining({ preferRelay: true }),
+          );
+        } else {
+          expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
+        }
+      } finally {
+        if (prevCapacitor === undefined) {
+          delete (globalThis as Record<string, unknown>).Capacitor;
+        } else {
+          (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
+        }
+      }
+    },
+  );
 });

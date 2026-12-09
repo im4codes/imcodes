@@ -2756,7 +2756,7 @@ type UploadScope = {
 
 type PendingUploadChoice = {
   files: File[];
-  source: 'paste' | 'drop';
+  source: 'paste' | 'drop' | 'camera' | 'gallery';
   scope: UploadScope;
 };
 
@@ -12137,7 +12137,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     await uploadAttachmentFiles(Array.from(files), options);
   }, [closeQuickSuggestions, uploadAttachmentFiles]);
 
-  const requestOrUploadFiles = useCallback((files: FileList | null, source: 'paste' | 'drop') => {
+  const requestOrUploadFiles = useCallback((files: FileList | null, source: 'paste' | 'drop' | 'camera' | 'gallery') => {
     if (!files || files.length === 0 || inputDisabled) return;
     // Snapshot FileList synchronously before clipboard/DataTransfer clears after event dispatch.
     const snapshot = Array.from(files);
@@ -12834,10 +12834,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     void handleFileUpload(input.files);
     input.value = '';
   };
-  const handleAndroidUploadInputChange = (e: Event) => {
+  const handleAndroidUploadInputChange = (e: Event, source: 'camera' | 'gallery') => {
     const input = e.target as HTMLInputElement;
-    const preferRelay = resolveLiveDefaultUploadTransport() === FILE_RELAY_MODE.R2;
-    void handleFileUpload(input.files, preferRelay ? { preferRelay: true } : undefined);
+    requestOrUploadFiles(input.files, source);
     input.value = '';
   };
   const defaultUploadModeLabel = effectiveDefaultUploadTransport === FILE_RELAY_MODE.R2
@@ -16103,7 +16102,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   accept="image/*"
                   capture="environment"
                   style={{ display: 'none' }}
-                  onChange={handleAndroidUploadInputChange}
+                  onChange={(e) => handleAndroidUploadInputChange(e, 'camera')}
                 />
                 <input
                   ref={galleryInputRef}
@@ -16112,7 +16111,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   accept="image/*,video/*"
                   multiple
                   style={{ display: 'none' }}
-                  onChange={handleAndroidUploadInputChange}
+                  onChange={(e) => handleAndroidUploadInputChange(e, 'gallery')}
                 />
                 <input
                   ref={androidFileInputRef}
