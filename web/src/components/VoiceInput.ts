@@ -739,7 +739,7 @@ function hasActiveAudioCaptureForReleaseGuard(): boolean {
   if (_pendingStop || _pendingRemoteStop || _pendingRemoteAbort || _pendingFinalizePromise) {
     return true;
   }
-  if (_pendingLocalHandoff && !_pendingLocalHandoff.aborted) {
+  if (_pendingLocalHandoff) {
     return true;
   }
   if (_listening || _activeRemoteSession !== null) {
