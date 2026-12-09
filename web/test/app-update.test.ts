@@ -81,15 +81,21 @@ describe('app update detection', () => {
     expect(devBridge.check).toHaveBeenCalledTimes(1);
     expect(fallbackRes).toEqual({ kind: 'fallback', status: unavailableStatus });
 
-    // Long-lived session recovery: after prior up_to_date or unavailable, subsequent checks re-query webBundle.check()
-    // and surface 'ready' once a new version finishes downloading.
+    // When bundle check returns up_to_date (including cooldown-cached up_to_date), suppress premature
+    // /api/app-build prompts until a subsequent check actually finishes downloading the new bundle.
     const upToDateStatus = { ...downloadedStatus, state: 'up_to_date' as const, pendingVersion: null };
     const laterBridge = {
       getStatus: vi.fn(async () => upToDateStatus),
-      check: vi.fn(async () => downloadedStatus),
+      check: vi
+        .fn()
+        .mockResolvedValueOnce(upToDateStatus)
+        .mockResolvedValueOnce(downloadedStatus),
     };
-    const laterRes = await resolvePcAppWebBundleUpdateCheck(laterBridge, upToDateStatus);
-    expect(laterBridge.check).toHaveBeenCalledTimes(1);
+    const suppressedRes = await resolvePcAppWebBundleUpdateCheck(laterBridge, upToDateStatus);
+    expect(suppressedRes).toEqual({ kind: 'pending', status: upToDateStatus });
+
+    const laterRes = await resolvePcAppWebBundleUpdateCheck(laterBridge, suppressedRes.status);
+    expect(laterBridge.check).toHaveBeenCalledTimes(2);
     expect(laterRes).toEqual({ kind: 'ready', status: downloadedStatus });
 
     const stillDownloading = { ...downloadedStatus, state: 'downloading' as const, pendingVersion: null };

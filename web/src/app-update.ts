@@ -96,8 +96,10 @@ export interface PcWebBundleUpdateResolution {
 /**
  * Coordinates non-blocking PC App web-update prompts with background web-bundle staging:
  * always invokes `webBundle.check()` (unless already `downloaded`) so long-lived sessions pick up
- * newly published versions or recover after `unavailable`/`error`, while suppressing premature
- * `/api/app-build` prompts while checks/downloads are in progress.
+ * newly published versions or recover after `unavailable`/`error`. Suppresses `/api/app-build`
+ * prompts when bundle checks return `checking`, `downloading`, or `up_to_date` (including
+ * cooldown-cached `up_to_date`), falling back to live `/api/app-build` only when bundles are
+ * genuinely `unavailable`/`error`/absent.
  */
 export async function resolvePcAppWebBundleUpdateCheck(
   webBundle: PcAppWebBundleBridge | null | undefined,
@@ -113,7 +115,7 @@ export async function resolvePcAppWebBundleUpdateCheck(
   if (status?.state === 'downloaded') {
     return { kind: 'ready', status };
   }
-  if (status && (status.state === 'checking' || status.state === 'downloading')) {
+  if (status && (status.state === 'checking' || status.state === 'downloading' || status.state === 'up_to_date')) {
     return { kind: 'pending', status };
   }
   return { kind: 'fallback', status };
