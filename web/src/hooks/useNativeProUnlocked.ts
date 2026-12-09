@@ -9,10 +9,11 @@ import {
 export interface NativeProEntitlementState {
   unlocked: boolean;
   verified: boolean;
+  settled: boolean;
 }
 
 /**
- * Tracks live native Pro entitlement state (`{ unlocked, verified }`).
+ * Tracks live native Pro entitlement state (`{ unlocked, verified, settled }`).
  * Fails closed (`false`) whenever native Pro is unavailable, unverified, or not unlocked,
  * and enforces latest-generation-wins precedence across concurrent status reads and events.
  */
@@ -20,6 +21,7 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
   const [detectedEntitlement, setDetectedEntitlement] = useState<NativeProEntitlementState>({
     unlocked: false,
     verified: false,
+    settled: false,
   });
   const generationRef = useRef(0);
 
@@ -27,7 +29,7 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
     const startGen = ++generationRef.current;
     if (explicitUnlocked !== undefined) return;
     if (!hasNativeProPlugin()) {
-      setDetectedEntitlement({ unlocked: false, verified: false });
+      setDetectedEntitlement({ unlocked: false, verified: false, settled: true });
       return;
     }
 
@@ -42,12 +44,14 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
           setDetectedEntitlement({
             unlocked: expectedUnlocked,
             verified: false,
+            settled: true,
           });
           return;
         }
         setDetectedEntitlement({
           unlocked: nextUnlocked,
           verified,
+          settled: true,
         });
       });
     };
@@ -67,6 +71,7 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
           setDetectedEntitlement({
             unlocked: nextUnlocked,
             verified: detail.verified,
+            settled: true,
           });
           return;
         }
@@ -75,6 +80,7 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
         setDetectedEntitlement({
           unlocked: nextUnlocked,
           verified: false,
+          settled: true,
         });
         runStatusRead(true, nextUnlocked);
         return;
@@ -91,7 +97,7 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
   }, [explicitUnlocked]);
 
   return explicitUnlocked !== undefined
-    ? { unlocked: explicitUnlocked, verified: false }
+    ? { unlocked: explicitUnlocked, verified: false, settled: true }
     : detectedEntitlement;
 }
 

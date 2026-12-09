@@ -152,6 +152,7 @@ const {
     pending: null as Promise<void> | null,
     mode: 'native' as 'native' | 'web',
     webReloads: 0,
+    useRealLoginPage: false,
   },
   loginState: {
     userId: 'user-1',
@@ -207,6 +208,15 @@ vi.mock('../src/api.js', () => {
     SharedOpenTimeoutError,
     DEFAULT_SHARED_ENTRY_OPEN_TIMEOUT_MS: 15_000,
     apiFetch: (...args: unknown[]) => apiFetchMock(...args),
+    exchangeNonceWithRetry: vi.fn(),
+    passkeyDesktopExchange: vi.fn(),
+    passkeyLoginBegin: vi.fn(),
+    passkeyLoginComplete: vi.fn(),
+    passkeyRegisterBegin: vi.fn(),
+    passkeyRegisterComplete: vi.fn(),
+    passwordLogin: vi.fn(),
+    passwordChange: vi.fn(),
+    passwordRegister: vi.fn(),
     clearApiKey: (...args: unknown[]) => clearApiKeyMock(...args),
     configure: vi.fn((baseUrl: string) => {
       apiConfigState.baseUrl = (baseUrl || 'http://localhost').replace(/\/$/, '');
@@ -584,55 +594,64 @@ vi.mock('../src/components/ErrorBoundary.js', () => ({
 }));
 
 vi.mock('../src/components/LanguageSwitcher.js', () => ({ LanguageSwitcher: textComponent('language-switcher') }));
-vi.mock('../src/pages/LoginPage.js', () => ({
-  LoginPage: ({
-    onLogin,
-    onLoginSuccess,
-    beginAuthAttempt,
-    completionMode,
-    onChangeServer,
-    sessionNotStuck,
-  }: {
-    onLogin?: () => void;
-    onLoginSuccess: (userId: string, url: string) => void;
-    beginAuthAttempt?: () => { isCurrent: () => boolean; finish: () => void };
-    completionMode?: 'reload' | 'callback';
-    onChangeServer?: () => void | Promise<void>;
-    sessionNotStuck?: boolean;
-  }) => (
-    <div>
-      {sessionNotStuck && <span>login.session_not_stuck</span>}
-      <button
-        type="button"
-        onClick={async () => {
-          const attempt = beginAuthAttempt?.();
-          try {
-            if (loginAttemptState.pending) await loginAttemptState.pending;
-            if (attempt?.isCurrent() ?? true) {
-              if (loginAttemptState.mode === 'web') {
-                onLogin?.();
-                if (completionMode !== 'callback') {
-                  // Model the real Web LoginPage path: it owns the cookie login
-                  // and reloads directly; it does not call native onLoginSuccess.
-                  loginAttemptState.webReloads += 1;
+vi.mock('../src/pages/LoginPage.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/pages/LoginPage.js')>();
+  return {
+    LoginPage: (props: {
+      onLogin?: () => void;
+      onLoginSuccess?: (userId: string, url: string) => void;
+      beginAuthAttempt?: () => { isCurrent: () => boolean; finish: () => void };
+      completionMode?: 'reload' | 'callback';
+      onChangeServer?: () => void | Promise<void>;
+      sessionNotStuck?: boolean;
+    }) => {
+      if (loginAttemptState.useRealLoginPage) {
+        return <actual.LoginPage {...(props as Parameters<typeof actual.LoginPage>[0])} />;
+      }
+      const {
+        onLogin,
+        onLoginSuccess,
+        beginAuthAttempt,
+        completionMode,
+        onChangeServer,
+        sessionNotStuck,
+      } = props;
+      return (
+        <div>
+          {sessionNotStuck && <span>login.session_not_stuck</span>}
+          <button
+            type="button"
+            onClick={async () => {
+              const attempt = beginAuthAttempt?.();
+              try {
+                if (loginAttemptState.pending) await loginAttemptState.pending;
+                if (attempt?.isCurrent() ?? true) {
+                  if (loginAttemptState.mode === 'web') {
+                    onLogin?.();
+                    if (completionMode !== 'callback') {
+                      // Model the real Web LoginPage path: it owns the cookie login
+                      // and reloads directly; it does not call native onLoginSuccess.
+                      loginAttemptState.webReloads += 1;
+                    }
+                  } else {
+                    onLoginSuccess?.(loginState.userId, loginState.baseUrl);
+                  }
                 }
-              } else {
-                onLoginSuccess(loginState.userId, loginState.baseUrl);
+              } finally {
+                attempt?.finish();
               }
-            }
-          } finally {
-            attempt?.finish();
-          }
-        }}
-      >login-page</button>
-      {onChangeServer && (
-        <button type="button" onClick={() => void onChangeServer()}>
-          change-server
-        </button>
-      )}
-    </div>
-  ),
-}));
+            }}
+          >login-page</button>
+          {onChangeServer && (
+            <button type="button" onClick={() => void onChangeServer()}>
+              change-server
+            </button>
+          )}
+        </div>
+      );
+    },
+  };
+});
 vi.mock('../src/pages/ServerSetupPage.js', () => ({
   ServerSetupPage: ({ onConnect }: { onConnect: (url: string) => void | Promise<void> }) => (
     <button type="button" onClick={() => void onConnect('https://new-server.example')}>
@@ -23337,6 +23356,108 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(document.documentElement.classList.contains('pro-unlocked')).toBe(false);
       expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('1');
     } finally {
+      localStorage.removeItem('imcodes_pro_theme_unlocked');
+      document.documentElement.classList.remove('pro-unlocked');
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
+
+  it('syncs native Pro crown + theme-color + localStorage on LoginPage without rcc_auth, and clears stale cached 1 only after native probe settles', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    loginAttemptState.useRealLoginPage = true;
+    localStorage.removeItem('rcc_auth');
+
+    const themeMeta = document.createElement('meta');
+    themeMeta.setAttribute('name', 'theme-color');
+    themeMeta.setAttribute('content', '#0a0e1a');
+    document.head.appendChild(themeMeta);
+
+    try {
+      // 1. Fresh unauthenticated native launch (no cache) with StoreKit unlocked -> shows Pro crown on LoginPage
+      localStorage.removeItem('imcodes_pro_theme_unlocked');
+      document.documentElement.classList.remove('pro-unlocked');
+      vi.stubGlobal('Capacitor', {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            getProStatus: vi.fn(async () => ({ unlocked: true, active: true, verified: true })),
+            addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+            syncCustomServers: vi.fn(async () => undefined),
+            updateLiveActivity: vi.fn(async () => undefined),
+          },
+        },
+      });
+
+      const { App } = await importApp();
+      const unlockedView = render(<App />);
+      try {
+        await waitFor(() => {
+          expect(unlockedView.container.querySelector('.login-brand-logo-wrap svg.login-brand-pro-crown')).not.toBeNull();
+          expect(document.documentElement.classList.contains('pro-unlocked')).toBe(true);
+          expect(themeMeta.getAttribute('content')).toBe('#080b10');
+          expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('1');
+        });
+
+        // Live revoke while still on LoginPage clears theme + hint + theme-color immediately
+        await act(async () => {
+          window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: { unlocked: false, active: false, verified: true } }));
+        });
+        await waitFor(() => {
+          expect(document.documentElement.classList.contains('pro-unlocked')).toBe(false);
+          expect(themeMeta.getAttribute('content')).toBe('#0a0e1a');
+          expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('0');
+        });
+      } finally {
+        unlockedView.unmount();
+      }
+
+      // 2. Stale '1' cache on unauthenticated launch: must NOT clobber pro-unlocked/#080b10/'1' while initial native probe is pending,
+      // then clears everything + restores #0a0e1a once native probe explicitly resolves revoked ({ unlocked: false }).
+      let resolvePendingStatus!: (res: { unlocked: boolean; active: boolean; verified: boolean }) => void;
+      vi.stubGlobal('Capacitor', {
+        isNativePlatform: () => true,
+        getPlatform: () => 'ios',
+        Plugins: {
+          ImcodesPro: {
+            getProStatus: vi.fn(() => new Promise((resolve) => { resolvePendingStatus = resolve; })),
+            addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+            syncCustomServers: vi.fn(async () => undefined),
+            updateLiveActivity: vi.fn(async () => undefined),
+          },
+        },
+      });
+      localStorage.setItem('imcodes_pro_theme_unlocked', '1');
+      document.documentElement.classList.add('pro-unlocked');
+      themeMeta.setAttribute('content', '#080b10');
+
+      const revokedView = render(<App />);
+      try {
+        await waitFor(() => {
+          expect(revokedView.container.querySelector('.login-brand-logo-wrap svg.login-brand-pro-crown')).not.toBeNull();
+        });
+        // Initial probe still pending -> pre-paint Pro theme must remain intact
+        expect(document.documentElement.classList.contains('pro-unlocked')).toBe(true);
+        expect(themeMeta.getAttribute('content')).toBe('#080b10');
+        expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('1');
+
+        await act(async () => {
+          resolvePendingStatus({ unlocked: false, active: false, verified: true });
+          await Promise.resolve();
+        });
+        await waitFor(() => {
+          expect(document.documentElement.classList.contains('pro-unlocked')).toBe(false);
+          expect(themeMeta.getAttribute('content')).toBe('#0a0e1a');
+          expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('0');
+        });
+      } finally {
+        revokedView.unmount();
+      }
+    } finally {
+      loginAttemptState.useRealLoginPage = false;
+      themeMeta.remove();
       localStorage.removeItem('imcodes_pro_theme_unlocked');
       document.documentElement.classList.remove('pro-unlocked');
       nativeState.value = false;

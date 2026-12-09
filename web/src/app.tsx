@@ -1370,6 +1370,10 @@ export function App() {
   useEffect(() => () => {
     if (typeof document !== 'undefined') {
       document.documentElement.classList.remove('pro-unlocked');
+      const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeColorMeta) {
+        themeColorMeta.setAttribute('content', '#0a0e1a');
+      }
     }
   }, []);
 
@@ -14108,6 +14112,45 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     void refreshSavedAccounts();
   };
 
+  const { unlocked: nativeProUnlocked, verified: nativeProVerified, settled: nativeProSettled } = useNativeProEntitlement();
+  const enterpriseSyncedProTheme = enterprisePlugin.enabled && enterprisePlugin.useSyncedProTheme
+    ? enterprisePlugin.useSyncedProTheme({
+        userId: auth?.userId,
+        baseUrl: auth?.baseUrl,
+        nativeProUnlocked,
+        nativeProVerified,
+        hasNativeProPlugin: hasNativeProPlugin(),
+      })
+    : false;
+  const proThemeUnlocked = nativeProUnlocked || enterpriseSyncedProTheme;
+  const waitingForEnterpriseSplashSync = Boolean(
+    !proThemeUnlocked
+    && !splashDone
+    && !hasNativeProPlugin()
+    && auth?.userId
+    && enterprisePlugin.enabled
+    && enterprisePlugin.useSyncedProTheme,
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    // Never overwrite the synchronous pre-paint splash hint with a temporary
+    // un-settled `false` before the initial entitlement probe resolves.
+    if (!proThemeUnlocked && (!nativeProSettled || waitingForEnterpriseSplashSync)) {
+      return;
+    }
+    const root = document.documentElement;
+    root.classList.toggle('pro-unlocked', proThemeUnlocked);
+    const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeColorMeta) {
+      themeColorMeta.setAttribute('content', proThemeUnlocked ? '#080b10' : '#0a0e1a');
+    }
+    try {
+      window.localStorage.setItem('imcodes_pro_theme_unlocked', proThemeUnlocked ? '1' : '0');
+    } catch {
+      // Ignore storage access failures in restricted environments
+    }
+  }, [nativeProSettled, proThemeUnlocked, waitingForEnterpriseSplashSync]);
+
   if (!nativeReady || !splashDone) {
     return null; // Wait for startup readiness while the HTML splash remains visible
   }
@@ -15618,27 +15661,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       subUsages.get(session.sessionName)?.model,
     ),
   })), [detectedModels, subSessions, subUsages]));
-  const { unlocked: nativeProUnlocked, verified: nativeProVerified } = useNativeProEntitlement();
-  const enterpriseSyncedProTheme = enterprisePlugin.enabled && enterprisePlugin.useSyncedProTheme
-    ? enterprisePlugin.useSyncedProTheme({
-        userId: auth?.userId,
-        baseUrl: auth?.baseUrl,
-        nativeProUnlocked,
-        nativeProVerified,
-        hasNativeProPlugin: hasNativeProPlugin(),
-      })
-    : false;
-  const proThemeUnlocked = nativeProUnlocked || enterpriseSyncedProTheme;
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const root = document.documentElement;
-    root.classList.toggle('pro-unlocked', proThemeUnlocked);
-    try {
-      window.localStorage.setItem('imcodes_pro_theme_unlocked', proThemeUnlocked ? '1' : '0');
-    } catch {
-      // Ignore storage access failures in restricted environments
-    }
-  }, [proThemeUnlocked]);
   const handleOpenWorkspacePro = useCallback(() => {
     if (nativeProUnlocked) void openNativeProSettings();
     else void openNativeProPaywall('session_tree');

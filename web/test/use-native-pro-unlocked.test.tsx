@@ -10,8 +10,8 @@ function Harness({ explicit }: { explicit?: boolean }) {
 }
 
 function EntitlementHarness() {
-  const { unlocked, verified } = useNativeProEntitlement();
-  return <div data-testid="entitlement">{`${unlocked}:${verified}`}</div>;
+  const { unlocked, verified, settled } = useNativeProEntitlement();
+  return <div data-testid="entitlement">{`${unlocked}:${verified}:${settled}`}</div>;
 }
 
 describe('useNativeProUnlocked', () => {
@@ -87,7 +87,7 @@ describe('useNativeProUnlocked', () => {
 
   it('useNativeProEntitlement re-queries verification when an event omits verified and supports explicit verified transitions', async () => {
     render(<EntitlementHarness />);
-    expect(screen.getByTestId('entitlement').textContent).toBe('false:false');
+    expect(screen.getByTestId('entitlement').textContent).toBe('false:false:true');
     cleanup();
 
     // Counterexample 1: unverified/in-flight initial read + event omitting `verified` during purchase:
@@ -107,14 +107,14 @@ describe('useNativeProUnlocked', () => {
 
     render(<EntitlementHarness />);
     await waitFor(() => expect(getProStatus).toHaveBeenCalledTimes(1));
-    expect(screen.getByTestId('entitlement').textContent).toBe('false:false');
+    expect(screen.getByTestId('entitlement').textContent).toBe('false:false:false');
 
     await act(async () => {
       window.dispatchEvent(
         new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: true, active: true } }),
       );
     });
-    expect(screen.getByTestId('entitlement').textContent).toBe('true:false');
+    expect(screen.getByTestId('entitlement').textContent).toBe('true:false:true');
     await waitFor(() => expect(getProStatus).toHaveBeenCalledTimes(2));
 
     // Stale initial read resolving false:false is discarded; fresh read resolves true:true.
@@ -122,13 +122,13 @@ describe('useNativeProUnlocked', () => {
       resolvers[0]!({ unlocked: false, verified: false, isTrialEligible: false });
       await Promise.resolve();
     });
-    expect(screen.getByTestId('entitlement').textContent).toBe('true:false');
+    expect(screen.getByTestId('entitlement').textContent).toBe('true:false:true');
 
     await act(async () => {
       resolvers[1]!({ unlocked: true, verified: true, isTrialEligible: false });
       await Promise.resolve();
     });
-    await waitFor(() => expect(screen.getByTestId('entitlement').textContent).toBe('true:true'));
+    await waitFor(() => expect(screen.getByTestId('entitlement').textContent).toBe('true:true:true'));
 
     // Counterexample 2: prior true:true state + revoke event omitting `verified` must NOT produce false:true;
     // it transitions to false:false first, stays false:false if fresh read is verified:false,
@@ -138,14 +138,14 @@ describe('useNativeProUnlocked', () => {
         new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: false, active: false } }),
       );
     });
-    expect(screen.getByTestId('entitlement').textContent).toBe('false:false');
+    expect(screen.getByTestId('entitlement').textContent).toBe('false:false:true');
     await waitFor(() => expect(getProStatus).toHaveBeenCalledTimes(3));
 
     await act(async () => {
       resolvers[2]!({ unlocked: false, verified: false, isTrialEligible: false });
       await Promise.resolve();
     });
-    expect(screen.getByTestId('entitlement').textContent).toBe('false:false');
+    expect(screen.getByTestId('entitlement').textContent).toBe('false:false:true');
 
     await act(async () => {
       window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: {} }));
@@ -155,7 +155,7 @@ describe('useNativeProUnlocked', () => {
       resolvers[3]!({ unlocked: false, verified: true, isTrialEligible: false });
       await Promise.resolve();
     });
-    await waitFor(() => expect(screen.getByTestId('entitlement').textContent).toBe('false:true'));
+    await waitFor(() => expect(screen.getByTestId('entitlement').textContent).toBe('false:true:true'));
 
     // Explicit verified event updates synchronously without an extra getProStatus call.
     await act(async () => {
@@ -163,7 +163,7 @@ describe('useNativeProUnlocked', () => {
         new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: true, active: true, verified: true } }),
       );
     });
-    expect(screen.getByTestId('entitlement').textContent).toBe('true:true');
+    expect(screen.getByTestId('entitlement').textContent).toBe('true:true:true');
     expect(getProStatus).toHaveBeenCalledTimes(4);
   });
 
