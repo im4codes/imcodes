@@ -672,11 +672,33 @@ export function GlobalTaskModeView({
   const activeSummaryKeysRef = useRef<Set<string>>(new Set());
   const settledSummaryKeysRef = useRef<Set<string>>(new Set());
   const boardBodyRef = useRef<HTMLDivElement>(null);
+  const overviewSlotRef = useRef<HTMLDivElement>(null);
   const viewportGenerationRef = useRef(0);
+  const overviewViewportGenerationRef = useRef(0);
+  const overviewRequestGenerationRef = useRef(0);
   const prevMeasurementSignatureRef = useRef('');
   const latestVisibleCardKeysRef = useRef<ReadonlySet<string> | null>(null);
+  const latestOverviewCardKeysRef = useRef<ReadonlySet<string> | null>(null);
   const latestLiveOverviewKeyRef = useRef('');
+  const prevOverviewSlotHeightRef = useRef<number | null>(null);
+  const skippedOverviewShiftRef = useRef(false);
+  const ownBannerShiftRef = useRef<{
+    scrollTop: number;
+    scrollHeight: number;
+    bodyBottom: number;
+    bodyWidth: number;
+    expiresAt: number;
+  } | null>(null);
   const [summaryViewportState, setSummaryViewportState] = useState<{
+    signature: string;
+    mode: 'unmeasured' | 'fallback' | 'viewport';
+    visibleKeys: ReadonlySet<string>;
+  }>({
+    signature: '',
+    mode: 'unmeasured',
+    visibleKeys: new Set<string>(),
+  });
+  const [overviewViewportState, setOverviewViewportState] = useState<{
     signature: string;
     mode: 'unmeasured' | 'fallback' | 'viewport';
     visibleKeys: ReadonlySet<string>;
@@ -1277,21 +1299,43 @@ export function GlobalTaskModeView({
     () => `${displayedTasks.map((task) => taskKey(task.serverId, task.taskId)).join('\n')}\u0001slot:${overviewSlotVisible ? '1' : '0'}`,
     [displayedTasks, overviewSlotVisible],
   );
+  const displayedTaskKeysRef = useRef<string[]>([]);
+  displayedTaskKeysRef.current = displayedTasks.map((task) => taskKey(task.serverId, task.taskId));
   if (prevMeasurementSignatureRef.current !== measurementSignature) {
     prevMeasurementSignatureRef.current = measurementSignature;
     viewportGenerationRef.current += 1;
+    overviewViewportGenerationRef.current += 1;
+    overviewRequestGenerationRef.current += 1;
     latestVisibleCardKeysRef.current = null;
+    latestOverviewCardKeysRef.current = null;
     latestLiveOverviewKeyRef.current = '';
+    ownBannerShiftRef.current = null;
   }
+
+  useLayoutEffect(() => {
+    ownBannerShiftRef.current = null;
+  }, [expandedTaskKeys]);
 
   // Scope Pro summarization strictly to cards visible in the scroll viewport (hard-capped at MAX_NATIVE_PRO_ACTIVE_ITEMS).
   useLayoutEffect(() => {
     const bodyEl = boardBodyRef.current;
-    if (!bodyEl || displayedTasks.length === 0) {
+    const currentTaskKeys = displayedTaskKeysRef.current;
+    if (!bodyEl || currentTaskKeys.length === 0) {
       viewportGenerationRef.current += 1;
+      overviewViewportGenerationRef.current += 1;
+      overviewRequestGenerationRef.current += 1;
       latestVisibleCardKeysRef.current = null;
+      latestOverviewCardKeysRef.current = null;
       latestLiveOverviewKeyRef.current = '';
+      ownBannerShiftRef.current = null;
       setSummaryViewportState((prev) => (
+        prev.signature === measurementSignature
+        && prev.mode === 'unmeasured'
+        && prev.visibleKeys.size === 0
+          ? prev
+          : { signature: measurementSignature, mode: 'unmeasured', visibleKeys: new Set<string>() }
+      ));
+      setOverviewViewportState((prev) => (
         prev.signature === measurementSignature
         && prev.mode === 'unmeasured'
         && prev.visibleKeys.size === 0
@@ -1313,14 +1357,26 @@ export function GlobalTaskModeView({
 
     if (!hasLayout) {
       const fallbackKeys = new Set(
-        displayedTasks.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS).map((task) => taskKey(task.serverId, task.taskId)),
+        currentTaskKeys.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS),
       );
       if (!latestVisibleCardKeysRef.current || !setsEqual(latestVisibleCardKeysRef.current, fallbackKeys)) {
         viewportGenerationRef.current += 1;
         latestVisibleCardKeysRef.current = fallbackKeys;
+      }
+      if (!latestOverviewCardKeysRef.current || !setsEqual(latestOverviewCardKeysRef.current, fallbackKeys)) {
+        overviewViewportGenerationRef.current += 1;
+        overviewRequestGenerationRef.current += 1;
+        latestOverviewCardKeysRef.current = fallbackKeys;
         latestLiveOverviewKeyRef.current = '';
       }
       setSummaryViewportState((prev) => (
+        prev.signature === measurementSignature
+        && prev.mode === 'fallback'
+        && prev.visibleKeys.size === 0
+          ? prev
+          : { signature: measurementSignature, mode: 'fallback', visibleKeys: new Set<string>() }
+      ));
+      setOverviewViewportState((prev) => (
         prev.signature === measurementSignature
         && prev.mode === 'fallback'
         && prev.visibleKeys.size === 0
@@ -1353,13 +1409,71 @@ export function GlobalTaskModeView({
       return next;
     };
 
-    const applyVisibleKeys = (nextKeys: ReadonlySet<string>) => {
+    const isSelfInducedBannerIoShift = (): boolean => {
+      const supp = ownBannerShiftRef.current;
+      if (!supp) return false;
+      if (Date.now() > supp.expiresAt) {
+        ownBannerShiftRef.current = null;
+        return false;
+      }
+      const currBodyRect = bodyEl.getBoundingClientRect();
+      const unchangedGeometry = Math.abs(bodyEl.scrollTop - supp.scrollTop) <= 1
+        && Math.abs(bodyEl.scrollHeight - supp.scrollHeight) <= 1
+        && Math.abs(currBodyRect.bottom - supp.bodyBottom) <= 1
+        && Math.abs(currBodyRect.width - supp.bodyWidth) <= 1;
+      if (!unchangedGeometry) {
+        ownBannerShiftRef.current = null;
+        return false;
+      }
+      return true;
+    };
+
+    const measureVisibleKeysFromDom = (): Set<string> => {
+      const currentBodyRect = bodyEl.getBoundingClientRect();
+      const visibleMap = new Map<string, boolean>();
+      for (const el of cardEls) {
+        const k = el.getAttribute('data-task-summary-key');
+        if (!k) continue;
+        const rect = el.getBoundingClientRect();
+        const verticallyVisible = rect.height > 0 && rect.bottom > currentBodyRect.top && rect.top < currentBodyRect.bottom;
+        const horizontallyVisible = currentBodyRect.width <= 0 || rect.width <= 0 || (rect.right > currentBodyRect.left && rect.left < currentBodyRect.right);
+        visibleMap.set(k, verticallyVisible && horizontallyVisible);
+      }
+      const next = new Set<string>();
+      for (const k of orderedKeys) {
+        if (visibleMap.get(k)) {
+          next.add(k);
+          if (next.size >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
+        }
+      }
+      return next;
+    };
+
+    const applyOverviewVisibleKeys = (nextKeys: ReadonlySet<string>) => {
+      skippedOverviewShiftRef.current = false;
+      const prevOverviewKeys = latestOverviewCardKeysRef.current;
+      const overviewChanged = !prevOverviewKeys || !setsEqual(prevOverviewKeys, nextKeys);
+      if (overviewChanged) {
+        overviewViewportGenerationRef.current += 1;
+        overviewRequestGenerationRef.current += 1;
+        latestOverviewCardKeysRef.current = nextKeys;
+        latestLiveOverviewKeyRef.current = '';
+      }
+      setOverviewViewportState((prev) => (
+        prev.signature === measurementSignature
+        && prev.mode === 'viewport'
+        && setsEqual(prev.visibleKeys, nextKeys)
+          ? prev
+          : { signature: measurementSignature, mode: 'viewport', visibleKeys: nextKeys }
+      ));
+    };
+
+    const applyVisibleKeys = (nextKeys: ReadonlySet<string>, source: 'layout' | 'io') => {
       const prevKeys = latestVisibleCardKeysRef.current;
       const changed = !prevKeys || !setsEqual(prevKeys, nextKeys);
       if (changed) {
         viewportGenerationRef.current += 1;
         latestVisibleCardKeysRef.current = nextKeys;
-        latestLiveOverviewKeyRef.current = '';
       }
       setSummaryViewportState((prev) => (
         prev.signature === measurementSignature
@@ -1368,7 +1482,26 @@ export function GlobalTaskModeView({
           ? prev
           : { signature: measurementSignature, mode: 'viewport', visibleKeys: nextKeys }
       ));
+
+      if (source === 'io' && isSelfInducedBannerIoShift()) {
+        skippedOverviewShiftRef.current = true;
+        return;
+      }
+
+      applyOverviewVisibleKeys(nextKeys);
     };
+
+    const onBodyScroll = () => {
+      const supp = ownBannerShiftRef.current;
+      if (supp && Math.abs(bodyEl.scrollTop - supp.scrollTop) <= 1) {
+        return;
+      }
+      ownBannerShiftRef.current = null;
+      if (skippedOverviewShiftRef.current) {
+        applyOverviewVisibleKeys(measureVisibleKeysFromDom());
+      }
+    };
+    bodyEl.addEventListener('scroll', onBodyScroll, { passive: true });
 
     let disposed = false;
     let observerDelivered = false;
@@ -1381,7 +1514,7 @@ export function GlobalTaskModeView({
           if (!k) continue;
           intersectingByKey.set(k, Boolean(entry.isIntersecting));
         }
-        applyVisibleKeys(buildCappedVisibleSet());
+        applyVisibleKeys(buildCappedVisibleSet(), 'io');
       },
       { root: bodyEl, threshold: 0.01, rootMargin: '0px' },
     );
@@ -1391,18 +1524,47 @@ export function GlobalTaskModeView({
     }
 
     if (!observerDelivered && !disposed) {
-      applyVisibleKeys(buildCappedVisibleSet());
+      applyVisibleKeys(buildCappedVisibleSet(), 'layout');
     }
 
     return () => {
       disposed = true;
+      bodyEl.removeEventListener('scroll', onBodyScroll);
       observer.disconnect();
     };
-  }, [displayedTasks, measurementSignature]);
+  }, [measurementSignature]);
+
+  useLayoutEffect(() => {
+    const slotEl = overviewSlotRef.current;
+    const bodyEl = boardBodyRef.current;
+    const nextHeight = slotEl ? slotEl.getBoundingClientRect().height : 0;
+    const prevHeight = prevOverviewSlotHeightRef.current;
+    prevOverviewSlotHeightRef.current = nextHeight;
+
+    if (
+      prevHeight !== null
+      && Math.abs(nextHeight - prevHeight) > 0.5
+      && bodyEl
+      && overviewSlotVisible
+    ) {
+      const bodyRect = bodyEl.getBoundingClientRect();
+      ownBannerShiftRef.current = {
+        scrollTop: bodyEl.scrollTop,
+        scrollHeight: bodyEl.scrollHeight,
+        bodyBottom: bodyRect.bottom,
+        bodyWidth: bodyRect.width,
+        expiresAt: Date.now() + 500,
+      };
+    }
+  }, [liveOverview?.key, liveOverview?.summary, overviewSlotVisible]);
 
   const summaryViewportMeasured = displayedTasks.length > 0
     && summaryViewportState.signature === measurementSignature
     && summaryViewportState.mode !== 'unmeasured';
+
+  const overviewViewportMeasured = displayedTasks.length > 0
+    && overviewViewportState.signature === measurementSignature
+    && overviewViewportState.mode !== 'unmeasured';
 
   const firstScreenSummaryTasks = useMemo<GlobalTaskSummaryRow[]>(() => {
     if (!summaryViewportMeasured) return [];
@@ -1414,14 +1576,19 @@ export function GlobalTaskModeView({
       .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
   }, [displayedTasks, summaryViewportMeasured, summaryViewportState]);
 
-  const firstScreenActiveTasks = useMemo(
-    () => firstScreenSummaryTasks.filter((task) => !task.isTerminal).slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS),
-    [firstScreenSummaryTasks],
-  );
+  const firstScreenOverviewActiveTasks = useMemo<GlobalTaskSummaryRow[]>(() => {
+    if (!overviewViewportMeasured) return [];
+    const visible = overviewViewportState.mode === 'fallback'
+      ? displayedTasks.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS)
+      : displayedTasks
+        .filter((task) => overviewViewportState.visibleKeys.has(taskKey(task.serverId, task.taskId)))
+        .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
+    return visible.filter((task) => !task.isTerminal).slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
+  }, [displayedTasks, overviewViewportMeasured, overviewViewportState]);
 
   const liveOverviewItems = useMemo<NativeProLiveOverviewItemInput[]>(() => {
-    if (!proUnlocked || firstScreenActiveTasks.length === 0) return [];
-    return firstScreenActiveTasks.map((task) => {
+    if (!proUnlocked || firstScreenOverviewActiveTasks.length === 0) return [];
+    return firstScreenOverviewActiveTasks.map((task) => {
       const normalized = normalizeLiveActivityTaskState(task);
       const latestBrain = task.brainSession && !mutedSet.has(task.serverId)
         ? state.latestBrainTexts[brainKey(task.serverId, task.brainSession)]?.text
@@ -1442,12 +1609,21 @@ export function GlobalTaskModeView({
         rawText,
       };
     });
-  }, [firstScreenActiveTasks, mutedSet, proUnlocked, state.latestBrainTexts]);
+  }, [firstScreenOverviewActiveTasks, mutedSet, proUnlocked, state.latestBrainTexts]);
 
   const liveOverviewKey = useMemo(
     () => (liveOverviewItems.length > 0 ? buildLiveOverviewFingerprint(liveOverviewItems, locale) : ''),
     [liveOverviewItems, locale],
   );
+
+  // Synchronously publish/invalidate desired overview fingerprint at render/commit BEFORE async completions can settle.
+  const desiredLiveOverviewKey = overviewSlotVisible && (displayedTasks.length === 0 || overviewViewportMeasured)
+    ? liveOverviewKey
+    : '';
+  if (latestLiveOverviewKeyRef.current !== desiredLiveOverviewKey) {
+    latestLiveOverviewKeyRef.current = desiredLiveOverviewKey;
+    overviewRequestGenerationRef.current += 1;
+  }
 
   // Schedule live overview BEFORE per-card summaries with synchronous validity gating so stale subsets never launch.
   useEffect(() => {
@@ -1456,7 +1632,7 @@ export function GlobalTaskModeView({
       setLiveOverview(null);
       return;
     }
-    if (displayedTasks.length > 0 && !summaryViewportMeasured) return;
+    if (displayedTasks.length > 0 && !overviewViewportMeasured) return;
     if (liveOverviewItems.length === 0 || !liveOverviewKey) {
       latestLiveOverviewKeyRef.current = '';
       setLiveOverview(null);
@@ -1471,31 +1647,42 @@ export function GlobalTaskModeView({
     const abortController = new AbortController();
     let cancelled = false;
     const reqKey = liveOverviewKey;
-    const reqGen = viewportGenerationRef.current;
+    const reqViewportGen = overviewViewportGenerationRef.current;
+    const reqKeyGen = overviewRequestGenerationRef.current;
     void summarizeLiveOverviewViaNativePro(liveOverviewItems, locale, {
       maxSummaryCharacters: LIVE_OVERVIEW_MAX_SUMMARY_CHARACTERS,
       signal: abortController.signal,
       shouldStart: () => (
         !cancelled
         && proUnlockedRef.current
-        && viewportGenerationRef.current === reqGen
+        && overviewViewportGenerationRef.current === reqViewportGen
+        && overviewRequestGenerationRef.current === reqKeyGen
         && latestLiveOverviewKeyRef.current === reqKey
       ),
     }).then((res) => {
       if (cancelled || !proUnlockedRef.current || !res.summarized || !res.summary) return;
-      if (viewportGenerationRef.current !== reqGen || latestLiveOverviewKeyRef.current !== reqKey) return;
+      if (
+        overviewViewportGenerationRef.current !== reqViewportGen
+        || overviewRequestGenerationRef.current !== reqKeyGen
+        || latestLiveOverviewKeyRef.current !== reqKey
+      ) {
+        return;
+      }
       setLiveOverview({ key: reqKey, summary: res.summary });
     });
     return () => {
       cancelled = true;
       abortController.abort();
     };
-  }, [activeTasks.length, displayedTasks.length, liveOverviewItems, liveOverviewKey, locale, proUnlocked, summaryViewportMeasured]);
+  }, [activeTasks.length, displayedTasks.length, liveOverviewItems, liveOverviewKey, locale, overviewViewportMeasured, proUnlocked]);
 
   const summaryRequests = useMemo(
     () => collectDisplayedTaskSummaryRequests(firstScreenSummaryTasks, locale, state.latestBrainTexts, mutedSet),
     [firstScreenSummaryTasks, locale, mutedSet, state.latestBrainTexts],
   );
+  if (!proUnlocked || !isNativeProTaskSummarySupported() || displayedTasks.length === 0 || summaryViewportMeasured) {
+    activeSummaryKeysRef.current = new Set(summaryRequests.map((item) => item.key));
+  }
 
   useEffect(() => {
     if (displayedTasks.length > 0 && !summaryViewportMeasured) return;
@@ -2891,8 +3078,8 @@ export function GlobalTaskModeView({
 
       {/* Auto-expanding Pro Overview Slot (mounted outside scrollable body so content never gets clipped inside list) */}
       {overviewSlotVisible && (
-        <div class="global-task-overview-slot" data-testid="task-mode-live-overview-slot">
-          {liveOverview && liveOverview.summary && (liveOverviewItems.length > 0 || !summaryViewportMeasured) && (
+        <div class="global-task-overview-slot" ref={overviewSlotRef} data-testid="task-mode-live-overview-slot">
+          {liveOverview && liveOverview.summary && (liveOverviewItems.length > 0 || !overviewViewportMeasured) && (
             <section
               class="global-task-overview-banner"
               data-testid="task-mode-live-overview"

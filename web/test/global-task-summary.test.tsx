@@ -1710,4 +1710,276 @@ describe('GlobalTaskModeView smart summaries', () => {
     });
     expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
   });
+
+  it('prevents self-induced banner height oscillation (8 vs 7 cards & zero-visible collapse) while updating on genuine task/scroll changes', async () => {
+    const overviewCallSizes: number[] = [];
+    const summarizeTaskSummary = vi.fn(async ({ rawText }: { rawText: string }) => ({ summary: rawText, summarized: true }));
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ taskId?: string; detail?: string }> }) => {
+      overviewCallSizes.push(items.length);
+      if (items[0]?.detail?.includes('phase-2')) {
+        return { summary: 'Brief overview', summarized: true };
+      }
+      if (items.length >= 8) {
+        return {
+          summary: Array.from({ length: 12 }, (_, idx) => `L${idx + 1}: item`).join('\n'),
+          summarized: true,
+        };
+      }
+      return { summary: 'Brief overview', summarized: true };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    type ObsRec = { callback: IntersectionObserverCallback; disconnected: boolean };
+    const observers: ObsRec[] = [];
+    class GeoIO implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '0px';
+      readonly thresholds = [0.01];
+      private readonly rec: ObsRec;
+      constructor(cb: IntersectionObserverCallback) {
+        this.rec = { callback: cb, disconnected: false };
+        observers.push(this.rec);
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn(() => { this.rec.disconnected = true; });
+      takeRecords = vi.fn(() => []);
+    }
+    vi.stubGlobal('IntersectionObserver', GeoIO);
+
+    let scrollOffset = 0;
+    const getSlotHeight = () => {
+      const banner = document.querySelector('[data-testid="task-mode-live-overview"]');
+      if (!banner) return 0;
+      const lines = (banner.textContent ?? '').split('\n').length;
+      return lines > 3 ? 180 : 36;
+    };
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const slotHeight = getSlotHeight();
+      if (this.getAttribute('data-testid') === 'task-mode-live-overview-slot') {
+        return { top: 117, bottom: 117 + slotHeight, height: slotHeight, left: 0, right: 390, width: 390, x: 0, y: 117, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.classList.contains('global-task-mode-body')) {
+        const bodyTop = 117 + slotHeight;
+        return { top: bodyTop, bottom: 844, height: Math.max(0, 844 - bodyTop), left: 0, right: 390, width: 390, x: 0, y: bodyTop, toJSON: () => ({}) } as DOMRect;
+      }
+      const key = this.getAttribute('data-task-summary-key');
+      if (key) {
+        const m = /(\d+)$/.exec(key);
+        const idx = m ? Number(m[1]) : 0;
+        const bodyTop = 117 + slotHeight;
+        const top = bodyTop + idx * 80 - scrollOffset;
+        return { top, bottom: top + 72, height: 72, left: 0, right: 390, width: 390, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      }
+      return { top: 0, bottom: 0, height: 0, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+
+    try {
+      const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+      const makeTasks = (detailPrefix: string) => Array.from({ length: 10 }, (_, idx) => ({
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: `deck_osc_${idx}`,
+        brainLabel: `O${idx}`,
+        taskId: `tsk_osc_${idx}`,
+        title: `Osc task ${idx}`,
+        status: 'working',
+        flags: [] as string[],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: `${detailPrefix} ${idx}`,
+        createdAt: 100 + idx,
+        updatedAt: 900 - idx,
+        isTerminal: false,
+        needsAttention: false,
+      }));
+
+      globalTaskModeStore.setState({
+        loading: false,
+        connected: true,
+        connecting: false,
+        servers: [{ id: 'srv-1', name: 'M3', online: true }],
+        brains: [],
+        tasks: makeTasks('phase-1'),
+      });
+
+      render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+      await waitFor(() => {
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toContain('L12: item');
+      });
+      // Initial 8 visible cards (bodyTop=117, 117 + 7*80 = 677 < 844, 117 + 8*80 = 757 < 844? Wait: idx=0..7 => 8 cards, idx=8 at 757..829, idx=9 at 837..909 -> capped at MAX_NATIVE_PRO_ACTIVE_ITEMS=8)
+      expect(overviewCallSizes).toEqual([8]);
+
+      // Simulate browser IO firing after banner expanded to 180px (bodyTop=297 -> idx 7 at 297+560=857 > 844 leaves viewport!)
+      const activeObs = observers[observers.length - 1]!;
+      const card7 = document.querySelector('[data-testid="task-mode-card-tsk_osc_7"]')!;
+      await act(async () => {
+        activeObs.callback(
+          [{ target: card7, isIntersecting: false } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+
+      // Must NOT flip to 7-card 'Brief overview' or trigger any extra summarizeLiveOverview call!
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toContain('L12: item');
+      expect(overviewCallSizes).toEqual([8]);
+
+      // A genuine task content update below still refreshes overview cleanly and handles the reverse shrink (180 -> 36px) without oscillation
+      await act(async () => {
+        globalTaskModeStore.setState({ tasks: makeTasks('phase-2') });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Brief overview');
+      });
+      expect(overviewCallSizes).toEqual([8, 8]);
+
+      // Reverse IO callback pulling card 7 back into view due to banner shrinking 180 -> 36px must also not re-trigger
+      await act(async () => {
+        activeObs.callback(
+          [{ target: card7, isIntersecting: true } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Brief overview');
+      expect(overviewCallSizes).toEqual([8, 8]);
+
+      // Zero-visible clear via genuine user scroll down past all cards must stay cleared when collapse IO runs
+      const bodyEl = document.querySelector('.global-task-mode-body') as HTMLDivElement;
+      scrollOffset = 2000;
+      bodyEl.scrollTop = 2000;
+      await act(async () => {
+        fireEvent.scroll(bodyEl);
+        activeObs.callback(
+          Array.from({ length: 10 }, (_, idx) => ({
+            target: document.querySelector(`[data-testid="task-mode-card-tsk_osc_${idx}"]`)!,
+            isIntersecting: false,
+          })) as unknown as IntersectionObserverEntry[],
+          {} as IntersectionObserver,
+        );
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
+      });
+
+      // Collapse (36 -> 0px) bringing a card into IO must NOT re-trigger overview without real scroll/external trigger
+      await act(async () => {
+        activeObs.callback(
+          [{ target: card7, isIntersecting: true } as unknown as IntersectionObserverEntry],
+          {} as IntersectionObserver,
+        );
+      });
+      expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
+      expect(overviewCallSizes).toEqual([8, 8]);
+
+      // Genuine user scroll back up updates overview cleanly
+      scrollOffset = 0;
+      bodyEl.scrollTop = 0;
+      await act(async () => {
+        fireEvent.scroll(bodyEl);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Brief overview');
+      });
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it('rejects a same-ID superseded overview response that resolves after commit C before passive effects flush', async () => {
+    const resolvers: Array<{ detail: string; resolve: (v: { summary?: string; summarized?: boolean }) => void }> = [];
+    const summarizeTaskSummary = vi.fn(async ({ rawText }: { rawText: string }) => ({ summary: rawText, summarized: true }));
+    const summarizeLiveOverview = vi.fn((args: { items: Array<{ detail?: string }> }) => (
+      new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        resolvers.push({ detail: args.items[0]?.detail ?? '', resolve });
+      })
+    ));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const makeRow = (liveSummary: string) => [{
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_race',
+      brainLabel: 'Main',
+      taskId: 'tsk_race_1',
+      title: 'Race task',
+      status: 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary,
+      createdAt: 100,
+      updatedAt: 500,
+      isTerminal: false,
+      needsAttention: false,
+    }];
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: makeRow('State A'),
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await waitFor(() => expect(resolvers).toHaveLength(1));
+    await act(async () => {
+      resolvers[0]!.resolve({ summary: 'Summary A', summarized: true });
+    });
+    expect((await screen.findByTestId('task-mode-live-overview')).textContent).toBe('Summary A');
+
+    // Trigger B (same task ID, different liveSummary) and wait until B is in flight
+    await act(async () => {
+      globalTaskModeStore.setState({ tasks: makeRow('State B') });
+    });
+    await waitFor(() => expect(resolvers).toHaveLength(2));
+    expect(resolvers[1]!.detail).toBe('State B');
+
+    // Commit C synchronously AND resolve B in a microtask before passive useEffect of C runs!
+    await act(async () => {
+      globalTaskModeStore.setState({ tasks: makeRow('State C') });
+      resolvers[1]!.resolve({ summary: 'Summary B (stale)', summarized: true });
+      await Promise.resolve();
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Summary A');
+    });
+
+    // Summary B must NEVER have replaced Summary A; wait for C to launch and settle
+    expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Summary A');
+    await waitFor(() => expect(resolvers).toHaveLength(3));
+    expect(resolvers[2]!.detail).toBe('State C');
+    await act(async () => {
+      resolvers[2]!.resolve({ summary: 'Summary C', summarized: true });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Summary C');
+    });
+    view.unmount();
+  });
 });
