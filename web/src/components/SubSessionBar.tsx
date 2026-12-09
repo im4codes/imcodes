@@ -101,7 +101,10 @@ import {
   probeDirectConnectivity,
   subscribeDirectFileConnectionStatus,
 } from '../direct-file-transfer.js';
-import { isImeComposingKeyEvent } from '../ime-keyboard.js';
+import { SubSessionRenameDialog } from './SubSessionRenameDialog.js';
+
+const EDITABLE_CONTEXT_MENU_SELECTOR =
+  'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
 
 function cpuClass(cpu: number | null | undefined): string {
   const severity = cpuSeverity(cpu);
@@ -142,7 +145,7 @@ interface CollapsedSubSessionButtonProps {
   onEntryDragStart: (id: string, event: JSX.TargetedDragEvent<HTMLButtonElement>) => void;
   onEntryDragOver: (id: string, event: JSX.TargetedDragEvent<HTMLButtonElement>) => void;
   onEntryDragEnd: (id: string, event: JSX.TargetedDragEvent<HTMLButtonElement>) => void;
-  onContextMenu: (id: string, event: JSX.TargetedMouseEvent<HTMLButtonElement>) => void;
+  onContextMenu: (id: string, event: JSX.TargetedMouseEvent<HTMLElement>) => void;
   pinned: boolean;
   t: (key: string, vars?: Record<string, unknown>) => string;
 }
@@ -910,8 +913,6 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const [subSessionContextMenu, setSubSessionContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [renameTarget, setRenameTarget] = useState<{ id: string; label: string | null } | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const showMobileFooter = isMobile && !!daemonBadgeState;
   const localClockNow = useNowTicker(showMobileFooter || (!!stats && (desktopLayoutCapable || showDaemonDetails)));
   const localClockText = useMemo(() => formatLocalDateTime(localClockNow), [localClockNow]);
@@ -1383,7 +1384,9 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     setSubSessionContextMenu({ id, x, y });
   }, []);
 
-  const handleSubSessionContextMenu = useCallback((id: string, event: JSX.TargetedMouseEvent<HTMLButtonElement>) => {
+  const handleSubSessionContextMenu = useCallback((id: string, event: JSX.TargetedMouseEvent<HTMLElement>) => {
+    const target = event.target as Element | null;
+    if (target?.closest(EDITABLE_CONTEXT_MENU_SELECTOR)) return;
     event.preventDefault();
     event.stopPropagation();
     if (!desktopLayoutCapableRef.current) return;
@@ -1399,36 +1402,17 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
     setRenameTarget(null);
   }, []);
 
-  useEffect(() => {
-    if (!renameTarget) return;
-    renameInputRef.current?.focus();
-    renameInputRef.current?.select();
-  }, [renameTarget]);
-
-  useEffect(() => {
-    if (!renameTarget) return;
-    if (!onRenameSubSession || !subSessions.some((sub) => sub.id === renameTarget.id)) {
-      setRenameTarget(null);
-    }
-  }, [onRenameSubSession, renameTarget, subSessions]);
-
   const renameFromContextMenu = useCallback(() => {
     const sub = contextSubSession;
     closeSubSessionContextMenu();
     if (!sub || !onRenameSubSession) return;
-    setRenameDraft(sub.label ?? '');
     setRenameTarget({ id: sub.id, label: sub.label ?? null });
   }, [closeSubSessionContextMenu, contextSubSession, onRenameSubSession]);
 
-  const submitRenameDialog = useCallback((event?: JSX.TargetedEvent<HTMLFormElement, Event>) => {
-    event?.preventDefault();
-    if (!renameTarget || !onRenameSubSession) {
-      setRenameTarget(null);
-      return;
-    }
-    onRenameSubSession(renameTarget.id, renameDraft.trim() || null);
-    setRenameTarget(null);
-  }, [onRenameSubSession, renameDraft, renameTarget]);
+  const submitRenameDialog = useCallback((id: string, label: string | null) => {
+    if (!onRenameSubSession) return;
+    onRenameSubSession(id, label);
+  }, [onRenameSubSession]);
 
   useEffect(() => {
     save(P2P_MOBILE_COMPACT_STORAGE_KEY, p2pHidden);
@@ -2458,6 +2442,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
                 onTouchCancel={() => handleExpandedEntryTouchCancel(sub.id)}
                 onClick={(event) => handleEntryClick(sub.id, event)}
                 onDblClick={(event) => handleEntryDoubleClick(sub.id, event)}
+                onContextMenu={(event) => handleSubSessionContextMenu(sub.id, event)}
                 onDragStart={(e) => {
                   const target = e.target as Element | null;
                   if (!desktopLayoutCapable || shouldIgnoreSubSessionEntryGestureTarget(target, e.currentTarget as Element)) {
@@ -2592,82 +2577,14 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
         </div>,
         document.body,
       )}
-      {renameTarget && createPortal(
-        <div
-          class="ask-dialog-overlay"
-          data-testid="subsession-rename-overlay"
-          onMouseDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.stopPropagation();
-            if (event.target === event.currentTarget) closeRenameDialog();
-          }}
-        >
-          <form
-            class="ask-dialog"
-            data-testid="subsession-rename-dialog"
-            style={{ maxWidth: 400 }}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="subsession-rename-dialog-title"
-            onSubmit={submitRenameDialog}
-            onKeyDown={(event) => {
-              event.stopPropagation();
-              if (isImeComposingKeyEvent(event)) {
-                if (event.key === 'Enter') event.preventDefault();
-                return;
-              }
-              if (event.key === 'Escape') {
-                event.preventDefault();
-                closeRenameDialog();
-              }
-            }}
-          >
-            <div id="subsession-rename-dialog-title" class="ask-question" style={{ fontWeight: 600 }}>
-              {t('session.rename_plain')}
-            </div>
-            <input
-              ref={renameInputRef}
-              type="text"
-              class="ask-custom-input"
-              data-testid="subsession-rename-input"
-              aria-label={t('session.rename_plain')}
-              value={renameDraft}
-              onInput={(event) => setRenameDraft(event.currentTarget.value)}
-              onKeyDown={(event) => {
-                if (isImeComposingKeyEvent(event)) {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    event.stopPropagation();
-                  }
-                  return;
-                }
-                if (event.key === 'Enter') {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  submitRenameDialog();
-                }
-              }}
-            />
-            <div class="ask-actions">
-              <button
-                type="button"
-                class="ask-btn-cancel"
-                data-testid="subsession-rename-cancel"
-                onClick={closeRenameDialog}
-              >
-                {t('common.cancel')}
-              </button>
-              <button
-                type="submit"
-                class="ask-btn-submit"
-                data-testid="subsession-rename-submit"
-              >
-                {t('common.save')}
-              </button>
-            </div>
-          </form>
-        </div>,
-        document.body,
+      {renameTarget && (
+        <SubSessionRenameDialog
+          targetId={renameTarget.id}
+          initialLabel={renameTarget.label}
+          exists={Boolean(onRenameSubSession) && subSessions.some((sub) => sub.id === renameTarget.id)}
+          onSubmit={submitRenameDialog}
+          onClose={closeRenameDialog}
+        />
       )}
     </div>
     </>

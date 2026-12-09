@@ -226,6 +226,7 @@ import {
 } from './components/QuickInputPanel.js';
 import { NewSessionDialog } from './components/NewSessionDialog.js';
 import { SubSessionBar, SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY, SUBSESSION_BAR_COLLAPSED_STORAGE_KEY } from './components/SubSessionBar.js';
+import { SubSessionRenameDialog } from './components/SubSessionRenameDialog.js';
 import {
   loadSubSessionDesktopDockSide,
   loadSubSessionDesktopLayout,
@@ -2184,6 +2185,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // (rooted at sub.cwd, layered above the window) — no shared toggle needed.
   const [serverCtxMenu, setServerCtxMenu] = useState<{ server: ServerInfo; x: number; y: number } | null>(null);
   const [renameServerTarget, setRenameServerTarget] = useState<ServerInfo | null>(null);
+  const [renameSubTarget, setRenameSubTarget] = useState<{ id: string; label: string | null } | null>(null);
   const [remarkServerTarget, setRemarkServerTarget] = useState<ServerInfo | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ServerInfo | null>(null);
 
@@ -14170,6 +14172,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
     || renameServerTarget !== null
+    || renameSubTarget !== null
     || remarkServerTarget !== null
     || deleteTarget !== null
     || renameRequest !== null
@@ -14199,6 +14202,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || cloneSessionTarget !== null
     || shareDialogTarget !== null
     || renameServerTarget !== null
+    || renameSubTarget !== null
     || remarkServerTarget !== null
     || deleteTarget !== null
     || pendingQuestions.length > 0
@@ -18523,8 +18527,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               desktopLayoutCapable={desktopLayoutCapable}
               onRestart={() => restartSubSession(sub.id)}
               onRename={() => {
-                const label = prompt('Rename sub-session:', sub.label ?? '');
-                if (label !== null) renameSubSession(sub.id, label);
+                setRenameSubTarget({ id: sub.id, label: sub.label ?? null });
               }}
               onSettings={(openIntent) => setSettingsTarget({ sessionName: sub.sessionName, sessionInstanceId: sub.sessionInstanceId ?? undefined, runtimeEpoch: sub.runtimeEpoch ?? undefined, activeModel: sub.activeModel, requestedModel: sub.requestedModel, modelDisplay: sub.modelDisplay, providerId: sub.providerId, subId: sub.id, label: sub.label || '', description: sub.description || '', cwd: sub.cwd || '', type: sub.type, parentSession: sub.parentSession, transportConfig: sub.transportConfig ?? null, supervisionMode: sub.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: false })}
               onShareSession={selectedShareTarget ? undefined : openShareDialogForSession}
@@ -18733,6 +18736,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           serverName={renameServerTarget.name}
           onConfirm={(name) => confirmRenameServer(renameServerTarget, name)}
           onCancel={() => setRenameServerTarget(null)}
+        />
+      )}
+
+      {renameSubTarget && (
+        <SubSessionRenameDialog
+          targetId={renameSubTarget.id}
+          initialLabel={renameSubTarget.label}
+          exists={subSessions.some((sub) => sub.id === renameSubTarget.id)}
+          onSubmit={(id, label) => renameSubSession(id, label ?? '')}
+          onClose={() => setRenameSubTarget(null)}
         />
       )}
 

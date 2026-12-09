@@ -3428,4 +3428,96 @@ describe('SubSessionBar', () => {
       styleEl.remove();
     }
   });
+
+  it('opens desktop context menu and elevated z-index rename dialog from expanded sub-session cards while ignoring editable inputs and mobile contextmenu', () => {
+    const onOpen = vi.fn();
+    const onRename = vi.fn();
+    const promptSpy = vi.fn();
+    vi.stubGlobal('prompt', promptSpy);
+
+    const view = render(
+      <SubSessionBar
+        subSessions={[makeSubSession({ id: 'sub-exp-1', sessionName: 'deck_sub_exp1', label: 'exp-one' })]}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable
+        onOpen={onOpen}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRenameSubSession={onRename}
+        pinnedSubSessionIds={new Set()}
+        onToggleSubSessionPin={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    const dragWrap = view.container.querySelector('.subcard-drag-wrap') as HTMLDivElement;
+    const preview = view.container.querySelector('[data-testid="subsession-preview-sub-exp-1"]') as HTMLDivElement;
+    expect(dragWrap).not.toBeNull();
+    expect(preview).not.toBeNull();
+
+    // Right-clicking editable controls inside an expanded card must preserve native menu & not open subsession context menu
+    const textarea = document.createElement('textarea');
+    const textInput = document.createElement('input');
+    const select = document.createElement('select');
+    const editableDiv = document.createElement('div');
+    editableDiv.setAttribute('contenteditable', 'true');
+    preview.append(textarea, textInput, select, editableDiv);
+
+    for (const el of [textarea, textInput, select, editableDiv]) {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 50, clientY: 60 });
+      el.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+      expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+    }
+
+    // Right-clicking non-editable expanded card surface opens context menu without opening window
+    fireEvent.contextMenu(preview, { clientX: 80, clientY: 90 });
+    const ctxMenu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement | null;
+    expect(ctxMenu).not.toBeNull();
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Clicking Rename opens SubSessionRenameDialog stacked above the context menu (>= 20010)
+    fireEvent.click(document.body.querySelector('[data-testid="subsession-context-rename"]') as HTMLButtonElement);
+    expect(promptSpy).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+
+    const overlay = document.body.querySelector('[data-testid="subsession-rename-overlay"]') as HTMLDivElement | null;
+    const renameInput = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement | null;
+    expect(overlay).not.toBeNull();
+    expect(Number(overlay!.style.zIndex)).toBeGreaterThanOrEqual(20010);
+    expect(Number(overlay!.style.zIndex)).toBeGreaterThan(20000);
+    expect(renameInput?.value).toBe('exp-one');
+
+    fireEvent.input(renameInput!, { target: { value: '  expanded renamed  ' } });
+    fireEvent.click(document.body.querySelector('[data-testid="subsession-rename-submit"]') as HTMLButtonElement);
+    expect(onRename).toHaveBeenCalledWith('sub-exp-1', 'expanded renamed');
+    expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+    // Mobile (desktopLayoutCapable=false) still suppresses expanded contextmenu
+    view.rerender(
+      <SubSessionBar
+        subSessions={[makeSubSession({ id: 'sub-exp-1', sessionName: 'deck_sub_exp1', label: 'exp-one' })]}
+        openIds={new Set()}
+        collapsed={false}
+        desktopLayoutCapable={false}
+        onOpen={onOpen}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRenameSubSession={onRename}
+        pinnedSubSessionIds={new Set()}
+        onToggleSubSessionPin={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(view.container.querySelector('.subcard-drag-wrap') as HTMLDivElement, { clientX: 40, clientY: 50 });
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+    view.unmount();
+  });
 });

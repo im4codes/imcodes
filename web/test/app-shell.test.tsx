@@ -141,6 +141,7 @@ const {
     loadedServerId: null as string | null,
     authoritativeLoadedServerId: undefined as string | null | undefined,
     createMock: null as ((...args: any[]) => Promise<any>) | null,
+    renameMock: null as ((id: string, label: string) => void) | null,
     enableReactiveHydrateShared: false,
   },
   updateSubLocalMock: vi.fn(),
@@ -442,7 +443,9 @@ vi.mock('../src/hooks/useSubSessions.js', () => ({
       close: vi.fn(),
       hydrateShared,
       restart: vi.fn(),
-      rename: vi.fn(),
+      rename: (...args: any[]) => (
+        useSubSessionsState.renameMock ? useSubSessionsState.renameMock(...(args as [string, string])) : undefined
+      ),
       updateLocal: updateSubLocalMock,
     };
   },
@@ -1198,7 +1201,7 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
   ),
 }));
 vi.mock('../src/components/SubSessionWindow.js', () => ({
-  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed }: any) => {
+  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, onRename, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed }: any) => {
     const incomingViewer = !!sharedState
       && sharedState.outgoing !== true
       && sharedState.effectiveRole !== 'participant';
@@ -1271,6 +1274,7 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
       <button onClick={onToggleMaximized}>sub-window-toggle-max-{sub?.id}</button>
       <button onClick={onViewRepo}>sub-window-repo-{sub?.id}</button>
       <button onClick={() => onSettings?.({ surface: 'session' })}>sub-window-settings-{sub?.id}</button>
+      {onRename && <button onClick={onRename}>sub-window-rename-{sub?.id}</button>}
       {onAskAnswer && (
         <>
           <InlineAskFixture serverId={serverId} sessionId={sub.sessionName} eventId="evt-sub-inline-a" onAskAnswer={onAskAnswer} />
@@ -23736,6 +23740,65 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
     } finally {
       nonDevMockState.value = 'developer';
+      view.unmount();
+    }
+  }, 15000);
+
+  it('opens in-app SubSessionRenameDialog from SubSessionWindow without window.prompt and clears whitespace-only submissions', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    const subWin = {
+      id: 'sub-win-rename',
+      sessionName: 'deck_sub_win_rename',
+      type: 'claude-code-sdk',
+      runtimeType: 'transport',
+      label: 'win-initial',
+      state: 'idle',
+      parentSession: 'deck_alpha_brain',
+      cwd: '/tmp/proj',
+    };
+    const renameSpy = vi.fn();
+    const promptSpy = vi.fn();
+    vi.stubGlobal('prompt', promptSpy);
+    useSubSessionsState.subSessions = [subWin];
+    useSubSessionsState.visibleSubSessions = [subWin];
+    useSubSessionsState.renameMock = renameSpy;
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      fireEvent.click(await screen.findByText('subbar-open-sub-win-rename'));
+      const renameBtn = await screen.findByText('sub-window-rename-sub-win-rename');
+      fireEvent.click(renameBtn);
+
+      expect(promptSpy).not.toHaveBeenCalled();
+      const overlay = document.body.querySelector('[data-testid="subsession-rename-overlay"]') as HTMLDivElement | null;
+      const dialog = document.body.querySelector('[data-testid="subsession-rename-dialog"]') as HTMLFormElement | null;
+      const input = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement | null;
+      expect(overlay).not.toBeNull();
+      expect(dialog).not.toBeNull();
+      expect(Number(overlay!.style.zIndex)).toBeGreaterThanOrEqual(20010);
+      expect(input?.value).toBe('win-initial');
+
+      fireEvent.input(input!, { target: { value: '  updated-win  ' } });
+      fireEvent.click(document.body.querySelector('[data-testid="subsession-rename-submit"]') as HTMLButtonElement);
+      expect(renameSpy).toHaveBeenCalledWith('sub-win-rename', 'updated-win');
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+      // Whitespace-only submit clears label to empty string ('') for renameSubSession
+      fireEvent.click(renameBtn);
+      const secondInput = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement;
+      fireEvent.input(secondInput, { target: { value: '   ' } });
+      fireEvent.click(document.body.querySelector('[data-testid="subsession-rename-submit"]') as HTMLButtonElement);
+      expect(renameSpy).toHaveBeenCalledWith('sub-win-rename', '');
+      expect(promptSpy).not.toHaveBeenCalled();
+    } finally {
+      useSubSessionsState.renameMock = null;
+      useSubSessionsState.subSessions = [];
+      useSubSessionsState.visibleSubSessions = [];
+      vi.unstubAllGlobals();
       view.unmount();
     }
   }, 15000);
