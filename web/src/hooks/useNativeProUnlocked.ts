@@ -32,19 +32,27 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
     }
 
     let cancelled = false;
-    const refreshStatus = () => {
+    const runStatusRead = (preserveUnlockedUnlessVerified = false, expectedUnlocked = false) => {
       const requestGen = ++generationRef.current;
       void getNativeProStatus().then((status) => {
         if (cancelled || requestGen !== generationRef.current) return;
+        const verified = status.verified === true;
+        if (preserveUnlockedUnlessVerified && !verified) {
+          setDetectedEntitlement({
+            unlocked: expectedUnlocked,
+            verified: false,
+          });
+          return;
+        }
         setDetectedEntitlement({
           unlocked: status.unlocked === true,
-          verified: status.verified === true,
+          verified,
         });
       });
     };
 
     if (startGen === generationRef.current) {
-      refreshStatus();
+      runStatusRead();
     }
 
     const onEntitlementChanged = (event: Event) => {
@@ -61,16 +69,16 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
           });
           return;
         }
-        // Apply live unlocked immediately, clear verification until refreshed, and
-        // query StoreKit so verified always corresponds to the current entitlement state.
+        // Apply live unlocked immediately, clear verification until StoreKit responds, and
+        // confirm verification without letting an unverified fallback status clobber unlocked.
         setDetectedEntitlement({
           unlocked: nextUnlocked,
           verified: false,
         });
-        refreshStatus();
+        runStatusRead(true, nextUnlocked);
         return;
       }
-      refreshStatus();
+      runStatusRead();
     };
 
     window.addEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, onEntitlementChanged);
