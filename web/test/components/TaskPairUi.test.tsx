@@ -1768,7 +1768,7 @@ describe('TaskPairStatusPanel', () => {
           source: 'daemon' as const,
           confidence: 'high' as const,
           type: TASK_PAIR_TIMELINE_EVENT,
-          payload: { taskId: 't-r2-ev', verb: TASK_PAIR_VERBS.REWORK },
+          payload: { taskId: 't-r2-ev', verb: 'REWORK' },
         },
         {
           eventId: 'ev-rw-2',
@@ -1779,7 +1779,7 @@ describe('TaskPairStatusPanel', () => {
           source: 'daemon' as const,
           confidence: 'high' as const,
           type: TASK_PAIR_TIMELINE_EVENT,
-          payload: { taskId: 't-r2-ev', verb: TASK_PAIR_VERBS.REWORK },
+          payload: { taskId: 't-r2-ev', verb: 'REWORK' },
         },
       ];
       const { container } = render(<TaskPairStatusPanel events={events} serverId="s-rework" />);
