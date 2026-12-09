@@ -691,13 +691,33 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
     expect((await existing.run(script, ['--no-firefox'])).code).toBe(0);
     expect(await readFile(join(existingXmlDir, 'xfce4-desktop.xml'), 'utf8')).toBe(customXml);
 
-    // Symlinked ~/.config must be refused safely without traversing into outside target.
+    // Symlinked ~/.config must be refused safely without traversing into outside target
+    // and must NOT leave runtime wallpaper updates authorized when session starts.
     const symFixture = await desktopShellFixture(dirs, { firefox: true, chrome: true });
     const outsideTarget = join(symFixture.root, 'outside-config');
     await mkdir(outsideTarget, { recursive: true });
     await symlink(outsideTarget, join(symFixture.root, 'home/.config'));
     expect((await symFixture.run(script, ['--no-firefox'])).code).toBe(0);
     expect(existsSync(join(outsideTarget, 'xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml'))).toBe(false);
+    expect(existsSync(join(outsideTarget, 'imcodes/managed-wallpaper'))).toBe(false);
+
+    const symSession = await readFile(join(symFixture.root, 'usr/local/lib/imcodes/imcodes-desktop-session.sh'), 'utf8');
+    const symMatch = /exec dbus-launch --exit-with-session bash -c '\n([\s\S]*)\n'\s*$/.exec(symSession);
+    expect(symMatch?.[1]).toBeTruthy();
+    const symInner = symMatch![1].replaceAll('  sleep 2', '  sleep 0').replaceAll('  exec startxfce4', '  wait');
+    const symBin = join(symFixture.root, 'sym-mock-bin');
+    const symXfLog = join(symFixture.root, 'sym-xfconf-set.log');
+    await mkdir(symBin, { recursive: true });
+    await writeFile(join(symBin, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    await writeFile(join(symBin, 'xfdesktop'), '#!/bin/sh\necho "reload $*" >> "$XF_LOG"\n', { mode: 0o755 });
+    await writeFile(join(symBin, 'xrandr'), '#!/bin/sh\necho "Monitors: 1"\necho " 0: +*Virtual-1 1920/508x1080/285+0+0  Virtual-1"\n', { mode: 0o755 });
+    await writeFile(join(symBin, 'xfconf-query'), '#!/bin/sh\necho "$*" >> "$XF_LOG"\nexit 0\n', { mode: 0o755 });
+    const symRuntimeRes = spawnSync('bash', ['-c', symInner], {
+      encoding: 'utf8',
+      env: { PATH: `${symBin}:/usr/bin:/bin`, HOME: join(symFixture.root, 'home'), XF_LOG: symXfLog },
+    });
+    expect(symRuntimeRes.status).toBe(0);
+    expect(existsSync(symXfLog)).toBe(false);
   });
 
   it('applies session runtime wallpaper only to unset or stock monitors and leaves user configs untouched', async () => {
@@ -711,15 +731,21 @@ echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
       .replaceAll('  sleep 2', '  sleep 0')
       .replaceAll('  exec startxfce4', '  wait');
 
-    const runSessionSnippet = async (homeDir: string) => {
+    const runSessionSnippet = async (
+      homeDir: string,
+      opts: { failReadCustom?: boolean; failList?: boolean; xdgConfigHome?: string } = {},
+    ) => {
       const binDir = join(homeDir, 'mock-bin');
-      const xfLog = join(homeDir, 'xfconf-set.log');
+      const xfLog = join(homeDir, `xfconf-set-${Math.random().toString(36).slice(2)}.log`);
       await mkdir(binDir, { recursive: true });
       await writeFile(join(binDir, 'pulseaudio'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       await writeFile(join(binDir, 'xfdesktop'), '#!/bin/sh\necho "reload $*" >> "$XF_LOG"\n', { mode: 0o755 });
       await writeFile(join(binDir, 'xrandr'), '#!/bin/sh\necho "Monitors: 1"\necho " 0: +*Virtual-1 1920/508x1080/285+0+0  Virtual-1"\n', { mode: 0o755 });
       await writeFile(join(binDir, 'xfconf-query'), `#!/usr/bin/env bash
 if [[ "$*" == *" -l"* ]]; then
+  if [[ "${opts.failList ? '1' : '0'}" -eq 1 ]]; then
+    exit 1
+  fi
   echo "/backdrop/screen0/monitorscreen/workspace0/last-image"
   echo "/backdrop/screen0/monitorCustom/workspace0/last-image"
   exit 0
@@ -730,18 +756,22 @@ if [[ "$*" == *" -s "* ]]; then
 fi
 case "$*" in
   *"/monitorscreen/workspace0/last-image"*) echo "${join(fixture.root, 'usr/share/backgrounds/xfce/xfce-stripes.jpg')}" ;;
-  *"/monitorCustom/workspace0/last-image"*) echo "/home/ai/Pictures/mine.png" ;;
-  *) echo "" ;;
+  *"/monitorCustom/workspace0/last-image"*)
+    if [[ "${opts.failReadCustom ? '1' : '0'}" -eq 1 ]]; then
+      exit 1
+    fi
+    echo "/home/ai/Pictures/mine.png"
+    ;;
+  *) exit 1 ;;
 esac
 `, { mode: 0o755 });
-      const res = spawnSync('bash', ['-c', innerBody], {
-        encoding: 'utf8',
-        env: {
-          PATH: `${binDir}:/usr/bin:/bin`,
-          HOME: homeDir,
-          XF_LOG: xfLog,
-        },
-      });
+      const env: Record<string, string> = {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        HOME: homeDir,
+        XF_LOG: xfLog,
+      };
+      if (opts.xdgConfigHome !== undefined) env.XDG_CONFIG_HOME = opts.xdgConfigHome;
+      const res = spawnSync('bash', ['-c', innerBody], { encoding: 'utf8', env });
       expect(res.status).toBe(0);
       return existsSync(xfLog) ? await readFile(xfLog, 'utf8') : '';
     };
@@ -752,12 +782,27 @@ esac
     expect(managedLog).toContain('/backdrop/screen0/monitorVirtual-1/workspace0/last-image');
     expect(managedLog).not.toContain('monitorCustom');
 
-    // 2. Pre-existing user xfce4-desktop.xml without imcodes-wallpaper is completely untouched
+    // 2. Counterexample: read failure on an existing property (while writes succeed) MUST NOT treat failure as unset
+    const readFailLog = await runSessionSnippet(join(fixture.root, 'home'), { failReadCustom: true });
+    expect(readFailLog).toContain('/backdrop/screen0/monitorscreen/workspace0/last-image');
+    expect(readFailLog).not.toContain('monitorCustom');
+
+    // 3. Counterexample: xfconf-query -l failure skips all writes rather than creating fallback monitor properties
+    const listFailLog = await runSessionSnippet(join(fixture.root, 'home'), { failList: true });
+    expect(listFailLog).toBe('');
+
+    // 4. Counterexample: outside XDG_CONFIG_HOME is rejected
+    const outsideCfgLog = await runSessionSnippet(join(fixture.root, 'home'), {
+      xdgConfigHome: join(fixture.root, 'outside-xdg'),
+    });
+    expect(outsideCfgLog).toBe('');
+
+    // 5. Pre-existing user xfce4-desktop.xml without managed-wallpaper marker (even containing imcodes-wallpaper text) is untouched
     const userHome = join(fixture.root, 'custom-user-home');
     await mkdir(join(userHome, '.config/xfce4/xfconf/xfce-perchannel-xml'), { recursive: true });
     await writeFile(
       join(userHome, '.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml'),
-      '<channel name="xfce4-desktop" version="1.0"><property name="last-image" type="string" value="/home/ai/bg.png"/></channel>\n',
+      '<channel name="xfce4-desktop" version="1.0"><!-- imcodes-wallpaper.svg --><property name="last-image" type="string" value="/home/ai/bg.png"/></channel>\n',
     );
     const customLog = await runSessionSnippet(userHome);
     expect(customLog).toBe('');

@@ -1253,6 +1253,7 @@ WALLPAPER_PATH="$2"
 [[ -n "$TARGET_HOME" && -d "$TARGET_HOME" && -n "$WALLPAPER_PATH" ]] || exit 0
 
 DESKTOP_XML="$TARGET_HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+MANAGED_MARKER="$TARGET_HOME/.config/imcodes/managed-wallpaper"
 # Never overwrite an existing user wallpaper configuration.
 if [[ -e "$DESKTOP_XML" || -L "$DESKTOP_XML" ]]; then
   exit 0
@@ -1260,6 +1261,10 @@ fi
 
 safe_ensure_dir_under "$TARGET_HOME" .config xfce4 xfconf xfce-perchannel-xml || exit 0
 if [[ -e "$DESKTOP_XML" || -L "$DESKTOP_XML" ]]; then
+  exit 0
+fi
+safe_ensure_dir_under "$TARGET_HOME" .config imcodes || exit 0
+if [[ -L "$MANAGED_MARKER" ]]; then
   exit 0
 fi
 
@@ -1311,7 +1316,9 @@ DESKTOP_XML_CONTENT="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
   </property>
 </channel>
 "
-safe_write_regular_file "$DESKTOP_XML" "$DESKTOP_XML_CONTENT" || true
+if safe_write_regular_file "$DESKTOP_XML" "$DESKTOP_XML_CONTENT"; then
+  safe_write_regular_file "$MANAGED_MARKER" "wallpaper=${WALLPAPER_PATH}"$'\n' || true
+fi
 XFCE_WALLPAPER_SETUP
 
 # --- persistent virtual display + session ----------------------------------
@@ -1354,34 +1361,87 @@ exec dbus-launch --exit-with-session bash -c '
   if [[ -s "/usr/local/share/imcodes/imcodes-wallpaper.png" ]]; then
     IMCODES_WP="/usr/local/share/imcodes/imcodes-wallpaper.png"
   fi
-  DESKTOP_XML="\${XDG_CONFIG_HOME:-\$HOME/.config}/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+  normalize_posix_path() {
+    local p="\$1"
+    while [[ "\$p" == *"//"* ]]; do
+      p="\${p//\\/\\///}"
+    done
+    while [[ "\$p" == */ && "\$p" != "/" ]]; do
+      p="\${p%/}"
+    done
+    printf "%s\n" "\$p"
+  }
+  path_components_safe_under() {
+    local root="\$1"
+    local target="\$2"
+    [[ -n "\$root" && -d "\$root" && ! -L "\$root" ]] || return 1
+    if [[ "\$target" == "\$root" ]]; then
+      return 0
+    fi
+    [[ "\$target" == "\$root/"* ]] || return 1
+    local rel="\${target#"\$root/"}"
+    local cur="\$root" seg=""
+    local IFS=/
+    for seg in \$rel; do
+      [[ -n "\$seg" && "\$seg" != "." && "\$seg" != ".." ]] || return 1
+      cur="\$cur/\$seg"
+      if [[ -L "\$cur" ]]; then
+        return 1
+      fi
+    done
+    return 0
+  }
+  HOME_NORM="\$(normalize_posix_path "\${HOME:-}")"
+  CFG_ROOT="\$(normalize_posix_path "\${XDG_CONFIG_HOME:-\$HOME_NORM/.config}")"
+  DESKTOP_XML="\${CFG_ROOT}/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml"
+  MANAGED_MARKER="\${HOME_NORM}/.config/imcodes/managed-wallpaper"
   MANAGED_OK=0
-  if [[ ! -e "\$DESKTOP_XML" && ! -L "\$DESKTOP_XML" ]]; then
-    MANAGED_OK=1
-  elif [[ -f "\$DESKTOP_XML" ]] && grep -qE "imcodes-wallpaper\\.(svg|png)" "\$DESKTOP_XML" 2>/dev/null; then
+  if path_components_safe_under "\$HOME_NORM" "\$CFG_ROOT" \
+    && path_components_safe_under "\$HOME_NORM" "\$DESKTOP_XML" \
+    && path_components_safe_under "\$HOME_NORM" "\$MANAGED_MARKER" \
+    && [[ -f "\$MANAGED_MARKER" && ! -L "\$MANAGED_MARKER" ]] \
+    && [[ -f "\$DESKTOP_XML" && ! -L "\$DESKTOP_XML" ]] \
+    && grep -qE "^wallpaper=/usr/local/share/imcodes/imcodes-wallpaper\\.(svg|png)\$" "\$MANAGED_MARKER" 2>/dev/null \
+    && grep -qE "/usr/local/share/imcodes/imcodes-wallpaper\\.(svg|png)" "\$DESKTOP_XML" 2>/dev/null; then
     MANAGED_OK=1
   fi
   if [[ "\$MANAGED_OK" -eq 1 && -s "\$IMCODES_WP" ]]; then
     (
       set +e
       sleep 2
-      apply_ws() {
-        local ws_base="\$1"
-        local cur=""
-        cur="\$(xfconf-query -c xfce4-desktop -p "\${ws_base}/last-image" 2>/dev/null || true)"
-        case "\$cur" in
-          ""|/usr/share/backgrounds/*|/usr/share/xfce4/backdrops/*|/usr/share/images/desktop-base/*|/usr/share/wallpapers/*|/usr/local/share/imcodes/imcodes-wallpaper.*)
-            xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -n -t int -s 0 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -s 0 2>/dev/null || true
-            xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -n -t int -s 5 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -s 5 2>/dev/null || true
-            xfconf-query -c xfce4-desktop -p "\${ws_base}/rgba1" -n -t double -s 0.027451 -t double -s 0.043137 -t double -s 0.070588 -t double -s 1.000000 2>/dev/null || true
-            xfconf-query -c xfce4-desktop -p "\${ws_base}/last-image" -n -t string -s "\$IMCODES_WP" 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/last-image" -s "\$IMCODES_WP" 2>/dev/null || true
-            ;;
-        esac
-      }
-      if command -v xfconf-query >/dev/null 2>&1; then
-        for prop in \$(xfconf-query -c xfce4-desktop -l 2>/dev/null | grep -E "/last-image\$" || true); do
+      LIST_OUTPUT=""
+      if command -v xfconf-query >/dev/null 2>&1 && LIST_OUTPUT="\$(xfconf-query -c xfce4-desktop -l 2>/dev/null)"; then
+        apply_ws() {
+          local ws_base="\$1"
+          local last_prop="\${ws_base}/last-image"
+          local style_prop="\${ws_base}/image-style"
+          local cur=""
+          local cur_style=""
+          if grep -Fqx "\$last_prop" <<< "\$LIST_OUTPUT"; then
+            if ! cur="\$(xfconf-query -c xfce4-desktop -p "\$last_prop" 2>/dev/null)"; then
+              return 0
+            fi
+            case "\$cur" in
+              ""|/usr/share/backgrounds/*|/usr/share/xfce4/backdrops/*|/usr/share/images/desktop-base/*|/usr/share/wallpapers/*|/usr/local/share/imcodes/imcodes-wallpaper.*) ;;
+              *) return 0 ;;
+            esac
+          elif grep -Fqx "\$style_prop" <<< "\$LIST_OUTPUT"; then
+            if ! cur_style="\$(xfconf-query -c xfce4-desktop -p "\$style_prop" 2>/dev/null)"; then
+              return 0
+            fi
+            if [[ "\$cur_style" == "0" ]]; then
+              return 0
+            fi
+          fi
+          xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -n -t int -s 0 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -s 0 2>/dev/null || true
+          xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -n -t int -s 5 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -s 5 2>/dev/null || true
+          xfconf-query -c xfce4-desktop -p "\${ws_base}/rgba1" -n -t double -s 0.027451 -t double -s 0.043137 -t double -s 0.070588 -t double -s 1.000000 2>/dev/null || true
+          xfconf-query -c xfce4-desktop -p "\$last_prop" -n -t string -s "\$IMCODES_WP" 2>/dev/null || xfconf-query -c xfce4-desktop -p "\$last_prop" -s "\$IMCODES_WP" 2>/dev/null || true
+        }
+        while IFS= read -r prop; do
+          [[ -n "\$prop" ]] || continue
           apply_ws "\${prop%/last-image}"
-        done
+        done < <(grep -E "/last-image\$" <<< "\$LIST_OUTPUT" || true)
         if command -v xrandr >/dev/null 2>&1; then
           while IFS= read -r mon; do
             [[ -n "\$mon" ]] || continue
@@ -1391,8 +1451,8 @@ exec dbus-launch --exit-with-session bash -c '
         for mon in screen default Xvfb VNC-0 0; do
           apply_ws "/backdrop/screen0/monitor\${mon}/workspace0"
         done
+        xfdesktop --reload 2>/dev/null || true
       fi
-      xfdesktop --reload 2>/dev/null || true
     ) >/dev/null 2>&1 &
   fi
   exec startxfce4
