@@ -95,10 +95,43 @@ export function resolveTaskPairReworkCount(input: {
   const eventsCount = Math.max(0, Number.isFinite(input.eventsCount) ? input.eventsCount : 0);
   const auditRound = Math.max(0, Number.isFinite(input.auditRound) ? input.auditRound : 0);
   const deliveryRound = Math.max(1, Number.isFinite(input.deliveryRound) ? input.deliveryRound : 1);
-  const inferred = input.status === 'rework'
-    ? Math.max(1, auditRound - Math.max(0, deliveryRound - 1))
-    : Math.max(0, auditRound - deliveryRound);
-  return Math.max(eventsCount, inferred, input.status === 'rework' ? 1 : 0);
+  const completedDeliveryRounds = Math.max(0, deliveryRound - 1);
+  // Pre-audit / rework statuses in the current deliveryRound have not yet
+  // opened or passed an audit for this deliveryRound, so only prior
+  // deliveryRounds (deliveryRound - 1) count as completed clean audit passes.
+  const preAuditOrRework = input.status === 'queued'
+    || input.status === 'working'
+    || input.status === 'awaiting_audit'
+    || input.status === 'awaiting_brain_decision'
+    || input.status === 'rework';
+  const baselinePasses = preAuditOrRework ? completedDeliveryRounds : deliveryRound;
+  const inferred = Math.max(input.status === 'rework' ? 1 : 0, auditRound - baselinePasses);
+  return Math.max(eventsCount, inferred);
+}
+
+/**
+ * Return true only when a `task_pair.event` `REWORK` timeline marker actually
+ * took effect (an applied verdict or Brain reopen into `rework`), ignoring
+ * rejected, held (`verdict_held`), or record-only markers while preserving
+ * legacy test payloads that omit `effect` / `toStatus`.
+ */
+export function isAppliedReworkTimelineEvent(eventPayload: Record<string, unknown>): boolean {
+  if (eventPayload.verb !== 'REWORK') return false;
+  const judgement = typeof eventPayload.verdictJudgement === 'string'
+    ? eventPayload.verdictJudgement.trim()
+    : '';
+  if (judgement === 'inconsistent' || judgement === 'missing_severity') return false;
+  const toStatus = typeof eventPayload.toStatus === 'string'
+    ? eventPayload.toStatus.trim()
+    : '';
+  if (toStatus && toStatus !== 'rework') return false;
+  const effect = typeof eventPayload.effect === 'string'
+    ? eventPayload.effect.trim().toLowerCase()
+    : '';
+  if (effect) {
+    return effect === 'verdict' || effect === 'reopened';
+  }
+  return eventPayload.unusual !== true;
 }
 
 type SnapshotScopeMeta = {
@@ -491,7 +524,7 @@ export function TaskPairStatusPanel({
         if (eventTitle) nextTaskTitles.set(eventPayload.taskId, eventTitle);
         const eventBrain = resolveTimelinePayloadBrain(eventPayload);
         if (eventBrain) nextTaskBrains.set(eventPayload.taskId, eventBrain);
-        if (eventPayload.verb === 'REWORK') {
+        if (isAppliedReworkTimelineEvent(eventPayload)) {
           nextReworkCounts.set(eventPayload.taskId, (nextReworkCounts.get(eventPayload.taskId) ?? 0) + 1);
         }
       }

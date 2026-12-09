@@ -14,7 +14,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { TaskPairEventChip } from '../../src/components/TaskPairEventChip.js';
-import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey, resolveTaskPairReworkCount } from '../../src/components/TaskPairStatusPanel.js';
+import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey, isAppliedReworkTimelineEvent, resolveTaskPairReworkCount } from '../../src/components/TaskPairStatusPanel.js';
 import { resolveOrderedTaskPairRows } from '../../src/task-pair-panel-order.js';
 import { SubSessionTaskTitle } from '../../src/components/SubSessionTaskTitle.js';
 import { SupervisionTaskPairSnapshotBridge, taskConsoleStateToPairSnapshot } from '../../src/components/SupervisionTaskConsole.js';
@@ -1742,20 +1742,35 @@ describe('TaskPairStatusPanel', () => {
     expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'in_audit', auditRound: 1, deliveryRound: 1 })).toBe(0);
     expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'passed', auditRound: 1, deliveryRound: 1 })).toBe(0);
     expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'rework', auditRound: 1, deliveryRound: 1 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 1, deliveryRound: 1 })).toBe(1);
     expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'in_audit', auditRound: 2, deliveryRound: 1 })).toBe(1);
     expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'rework', auditRound: 2, deliveryRound: 1 })).toBe(2);
     expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 1, deliveryRound: 2 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 2, deliveryRound: 2 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'queued', auditRound: 2, deliveryRound: 2 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'in_audit', auditRound: 3, deliveryRound: 2 })).toBe(1);
     expect(resolveTaskPairReworkCount({ eventsCount: 2, status: 'working', auditRound: 0, deliveryRound: 1 })).toBe(2);
+
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'recorded', toStatus: 'in_audit', unusual: true })).toBe(false);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'verdict_held', toStatus: 'in_audit', verdictJudgement: 'missing_severity' })).toBe(false);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'recorded', toStatus: 'rework', unusual: true })).toBe(false);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', toStatus: 'in_audit', verdictJudgement: 'inconsistent' })).toBe(false);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'verdict', toStatus: 'rework', verdictJudgement: 'consistent' })).toBe(true);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'verdict', toStatus: 'rework', verdictJudgement: 'consistent', unusual: true })).toBe(true);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK', effect: 'reopened', toStatus: 'rework' })).toBe(true);
+    expect(isAppliedReworkTimelineEvent({ taskId: 't', verb: 'REWORK' })).toBe(true);
 
     try {
       (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
         authoritative: true,
         serverId: 's-rework',
         tasks: [
-          { taskId: 't-r0', title: 'Fresh work', status: 'working', updatedAt: 40, pair: { status: 'working', round: 0, deliveryRound: 1, executor: 'e0', auditor: 'a0' } },
-          { taskId: 't-r0-multi', title: 'Round 2 clean', status: 'working', updatedAt: 30, pair: { status: 'working', round: 1, deliveryRound: 2, executor: 'e1', auditor: 'a1' } },
+          { taskId: 't-r0', title: 'Fresh work', status: 'working', updatedAt: 50, pair: { status: 'working', round: 0, deliveryRound: 1, executor: 'e0', auditor: 'a0' } },
+          { taskId: 't-r0-multi', title: 'Round 2 clean', status: 'working', updatedAt: 40, pair: { status: 'working', round: 1, deliveryRound: 2, executor: 'e1', auditor: 'a1' } },
+          { taskId: 't-r1-next-round', title: 'Round 2 after rework', status: 'working', updatedAt: 35, pair: { status: 'working', round: 2, deliveryRound: 2, executor: 'e4', auditor: 'a4' } },
           { taskId: 't-r1-snap', title: 'Audited after 1 rework', status: 'in_audit', updatedAt: 20, pair: { status: 'in_audit', round: 2, deliveryRound: 1, executor: 'e2', auditor: 'a2' } },
           { taskId: 't-r2-ev', title: 'Reworked twice via events', status: 'rework', updatedAt: 10, pair: { status: 'rework', round: 1, deliveryRound: 1, executor: 'e3', auditor: 'a3' } },
+          { taskId: 't-rejected-then-real', title: 'Rejected then real rework', status: 'working', updatedAt: 5, pair: { status: 'working', round: 0, deliveryRound: 1, executor: 'e5', auditor: 'a5' } },
         ],
       };
       const events = [
@@ -1781,6 +1796,50 @@ describe('TaskPairStatusPanel', () => {
           type: TASK_PAIR_TIMELINE_EVENT,
           payload: { taskId: 't-r2-ev', verb: 'REWORK' },
         },
+        {
+          eventId: 'ev-unapplied-1',
+          sessionId: 's-rework',
+          ts: 3,
+          seq: 3,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-r0', verb: 'REWORK', effect: 'recorded', toStatus: 'working', unusual: true },
+        },
+        {
+          eventId: 'ev-unapplied-2',
+          sessionId: 's-rework',
+          ts: 4,
+          seq: 4,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-rejected-then-real', verb: 'REWORK', effect: 'verdict_held', toStatus: 'in_audit', verdictJudgement: 'missing_severity' },
+        },
+        {
+          eventId: 'ev-unapplied-3',
+          sessionId: 's-rework',
+          ts: 5,
+          seq: 5,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-rejected-then-real', verb: 'REWORK', effect: 'recorded', toStatus: 'rework', unusual: true },
+        },
+        {
+          eventId: 'ev-applied-real',
+          sessionId: 's-rework',
+          ts: 6,
+          seq: 6,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-rejected-then-real', verb: 'REWORK', effect: 'verdict', toStatus: 'rework', verdictJudgement: 'consistent' },
+        },
       ];
       const { container } = render(<TaskPairStatusPanel events={events} serverId="s-rework" />);
       const rowByTask = (id: string) => container.querySelector(`.task-pair-status-row[data-task-id="${id}"]`);
@@ -1793,6 +1852,10 @@ describe('TaskPairStatusPanel', () => {
       expect(r0MultiBadge?.textContent).toBe('R0');
       expect(r0MultiBadge?.classList.contains('is-reworked')).toBe(false);
 
+      const r1NextRoundBadge = rowByTask('t-r1-next-round')?.querySelector('.task-pair-status-sequence');
+      expect(r1NextRoundBadge?.textContent).toBe('R1');
+      expect(r1NextRoundBadge?.classList.contains('is-reworked')).toBe(true);
+
       const r1Badge = rowByTask('t-r1-snap')?.querySelector('.task-pair-status-sequence');
       expect(r1Badge?.textContent).toBe('R1');
       expect(r1Badge?.classList.contains('is-reworked')).toBe(true);
@@ -1803,6 +1866,10 @@ describe('TaskPairStatusPanel', () => {
       expect(r2Badge?.textContent).toBe('R2');
       expect(r2Badge?.classList.contains('is-reworked')).toBe(true);
       expect(r2Row?.querySelector('.task-pair-status-badge')?.textContent).toContain('2');
+
+      const rejectedThenRealBadge = rowByTask('t-rejected-then-real')?.querySelector('.task-pair-status-sequence');
+      expect(rejectedThenRealBadge?.textContent).toBe('R1');
+      expect(rejectedThenRealBadge?.classList.contains('is-reworked')).toBe(true);
     } finally {
       delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
     }
