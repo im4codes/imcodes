@@ -173,9 +173,9 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
     expect(css).toMatch(/\.chat-user-supervision-prompt\s*\{[^}]*align-self:\s*flex-start;/);
     expect(css).toMatch(/\.chat-user-supervision-prompt\s*\{[^}]*margin-inline-start:\s*0;/);
 
-    // Unified 95% max-width and distinct pale-blue styling for human user bubble
+    // Unified 95% max-width and distinct Liquid Glass obsidian-slate styling for human user bubble
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s*\{[^}]*max-width:\s*95%;/);
-    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s*\{[^}]*border-right:\s*2px solid rgba\(125,\s*211,\s*252/);
+    expect(css).toMatch(/\.chat-user\.chat-user-origin-user\s*\{[^}]*border-right:\s*2px solid rgba\(255,\s*255,\s*255/);
 
     // Pending / failed states and restored 10-line unified fold height for human user bubble
     expect(css).toMatch(/\.chat-user\.chat-user-origin-user\.chat-pending\s*\{/);
