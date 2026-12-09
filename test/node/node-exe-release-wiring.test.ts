@@ -12,6 +12,8 @@ const execFile = promisify(execFileCb);
 import { computeAndroidInputsHash } from '../../scripts/android-inputs-hash.mjs';
 // @ts-expect-error ESM script module
 import {
+  buildPackageTarArgs,
+  isGnuTar,
   packageControlledNodeImageBundle,
   restoreControlledNodeImageBundle,
   verifyRestoredControlledNodeBundle,
@@ -1792,6 +1794,123 @@ exit 0
         }),
       ).toThrow(/unsafe_tar_entry_type/);
       expect(existsSync(join(tmpRoot, 'never-evil'))).toBe(false);
+
+      // Tar flavor detection and GNU vs BSD (macOS bsdtar) package flag selection
+      expect(isGnuTar({ versionOutput: 'tar (GNU tar) 1.35\n' })).toBe(true);
+      expect(isGnuTar({ versionOutput: 'bsdtar 3.5.3 - libarchive 3.5.3 zlib/1.2.12\n' })).toBe(false);
+
+      const gnuArgs = buildPackageTarArgs({ artifactsDir: srcDir, outFile: bundleFile, gnuTar: true });
+      expect(gnuArgs).toEqual([
+        '--sort=name',
+        '--owner=0',
+        '--group=0',
+        '--numeric-owner',
+        '--exclude=installers',
+        '--exclude=installers/*',
+        '--exclude=daemon-runtime/*.tar.gz',
+        '--exclude=daemon-runtime/*.zip',
+        '-czf',
+        bundleFile,
+        '-C',
+        srcDir,
+        '.',
+      ]);
+
+      const bsdArgs = buildPackageTarArgs({ artifactsDir: srcDir, outFile: bundleFile, gnuTar: false });
+      expect(bsdArgs).toEqual([
+        '--uid',
+        '0',
+        '--gid',
+        '0',
+        '--numeric-owner',
+        '--no-mac-metadata',
+        '--exclude=installers',
+        '--exclude=installers/*',
+        '--exclude=daemon-runtime/*.tar.gz',
+        '--exclude=daemon-runtime/*.zip',
+        '-czf',
+        bundleFile,
+        '-C',
+        srcDir,
+        '.',
+      ]);
+      expect(bsdArgs).not.toContain('--sort=name');
+      expect(bsdArgs).not.toContain('--owner=0');
+      expect(bsdArgs).not.toContain('--group=0');
+
+      if (process.platform === 'linux' && existsSync('/usr/bin/tar')) {
+        const shimBin = join(tmpRoot, 'bsdtar-shim-bin');
+        const shimScript = join(tmpRoot, 'bsdtar-shim.cjs');
+        const shimLog = join(tmpRoot, 'bsdtar-invocations.jsonl');
+        const shimOutDir = join(tmpRoot, 'bsdtar-restored');
+        const shimBundle = join(tmpRoot, 'bsdtar-bundle.tar.gz');
+        mkdirSync(shimBin, { recursive: true });
+        writeFileSync(
+          shimScript,
+          `const { appendFileSync } = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(shimLog)}, JSON.stringify(args) + '\\n');
+if (args[0] === '--version') {
+  process.stdout.write('bsdtar 3.5.3 - libarchive 3.5.3 zlib/1.2.12\\n');
+  process.exit(0);
+}
+for (const arg of args) {
+  if (arg.startsWith('--sort=') || arg.startsWith('--owner=') || arg.startsWith('--group=')) {
+    process.stderr.write('bsdtar: Option ' + arg + ' is not supported\\n');
+    process.exit(1);
+  }
+}
+const mapped = [];
+for (const arg of args) {
+  if (arg === '--no-mac-metadata') continue;
+  if (arg === '--uid') { mapped.push('--owner'); continue; }
+  if (arg === '--gid') { mapped.push('--group'); continue; }
+  mapped.push(arg);
+}
+const res = execFileSync('/usr/bin/tar', mapped, { encoding: 'utf8' });
+process.stdout.write(res);
+`,
+        );
+        writeFileSync(
+          join(shimBin, 'tar'),
+          `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(shimScript)} "$@"\n`,
+          { mode: 0o755 },
+        );
+        const shimEnv = { ...process.env, PATH: `${shimBin}:${process.env.PATH ?? ''}` };
+        const pkgOut = JSON.parse(
+          execFileSync(
+            process.execPath,
+            ['scripts/controlled-node-image-bundle.mjs', 'package', '--artifacts-dir', srcDir, '--out', shimBundle],
+            { env: shimEnv, encoding: 'utf8' },
+          ),
+        ) as { sha256: string };
+        execFileSync(
+          process.execPath,
+          [
+            'scripts/controlled-node-image-bundle.mjs',
+            'restore',
+            '--bundle',
+            shimBundle,
+            '--expected-sha256',
+            pkgOut.sha256,
+            '--artifacts-dir',
+            shimOutDir,
+          ],
+          { env: shimEnv, encoding: 'utf8' },
+        );
+        expect(existsSync(join(shimOutDir, 'installers'))).toBe(false);
+        expect(existsSync(join(shimOutDir, 'daemon-runtime', 'daemon-runtime-linux-x64.tar.gz'))).toBe(false);
+        expect(existsSync(join(shimOutDir, 'imcodes-node-linux'))).toBe(true);
+        const loggedCalls = readFileSync(shimLog, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line) as string[]);
+        expect(loggedCalls[0]).toEqual(['--version']);
+        expect(loggedCalls[1]).toEqual(
+          expect.arrayContaining(['--uid', '0', '--gid', '0', '--numeric-owner', '--no-mac-metadata', '-czf']),
+        );
+      }
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

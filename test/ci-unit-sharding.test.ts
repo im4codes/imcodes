@@ -1,9 +1,17 @@
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile as execFileCb, execFileSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
+// @ts-expect-error ESM script module
+import { computeAndroidInputsHash } from '../scripts/android-inputs-hash.mjs';
+
+const execFile = promisify(execFileCb);
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 type Job = {
   name?: string;
@@ -383,63 +391,165 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(macPkgRun.indexOf('sign-pkg "$PKG"')).toBeLessThan(macPkgRun.indexOf('notarize "$PKG"'));
   });
 
-  it('computes release_version.outputs.android_changed fail-open while skipping android-release on unrelated dev pushes', () => {
+  it('computes release_version.outputs.android_changed fail-open while skipping android-release on unrelated dev pushes', async () => {
     const versionStep = ci().jobs.release_version!.steps.find((s) => (s as { id?: string }).id === 'version');
     expect(versionStep?.run).toBeTruthy();
 
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-ci-android-gate-'));
+    let remoteAndroidHash = '';
+    const server = createServer((req, res) => {
+      if (req.url === '/android/latest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-v1.0.0',
+          version: '1.0.0',
+          inputHash: remoteAndroidHash,
+        }));
+        return;
+      }
+      if (req.url === '/android/invalid.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ schemaVersion: 1, tag: 'android-v1.0.0' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise()));
+    const addr = server.address();
+    const baseUrl = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+
+    // Bind and immediately close an ephemeral socket to obtain a fast-failing unreachable URL.
+    const deadServer = createServer();
+    await new Promise<void>((resolvePromise) => deadServer.listen(0, '127.0.0.1', () => resolvePromise()));
+    const deadAddr = deadServer.address();
+    const deadPort = typeof deadAddr === 'object' && deadAddr ? deadAddr.port : 1;
+    await new Promise<void>((resolvePromise) => deadServer.close(() => resolvePromise()));
+    const unreachableUrl = `http://127.0.0.1:${deadPort}/android/latest.json`;
+
     try {
       const repo = join(dir, 'repo');
       mkdirSync(join(repo, 'src'), { recursive: true });
       mkdirSync(join(repo, 'web', 'android'), { recursive: true });
+      mkdirSync(join(repo, 'scripts'), { recursive: true });
+      copyFileSync(join(REPO_ROOT, 'scripts', 'controlled-node-inputs-hash.mjs'), join(repo, 'scripts', 'controlled-node-inputs-hash.mjs'));
+      copyFileSync(join(REPO_ROOT, 'scripts', 'android-inputs-hash.mjs'), join(repo, 'scripts', 'android-inputs-hash.mjs'));
+
       const git = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
       git(['init']);
       git(['config', 'user.email', 'test@example.com']);
       git(['config', 'user.name', 'Test']);
       writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+      writeFileSync(join(repo, 'web', 'android', 'marker.txt'), 'base\n');
       git(['add', '.']);
       git(['commit', '-m', 'base']);
       const baseSha = git(['rev-parse', 'HEAD']);
+      const baseAndroidHash = computeAndroidInputsHash({ repoRoot: repo });
 
-      // Commit 2: change only src/
+      // Commit 2: change only src/ (does not affect Android inputs hash)
       writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 2;\n');
       git(['add', '.']);
       git(['commit', '-m', 'daemon only']);
       const daemonSha = git(['rev-parse', 'HEAD']);
+      const daemonAndroidHash = computeAndroidInputsHash({ repoRoot: repo });
+      expect(daemonAndroidHash).toBe(baseAndroidHash);
 
-      // Commit 3: change web/android/
-      writeFileSync(join(repo, 'web', 'android', 'marker.txt'), 'change\n');
-      git(['add', '.']);
-      git(['commit', '-m', 'android change']);
-      const androidSha = git(['rev-parse', 'HEAD']);
-
-      const evalAndroidChanged = (params: { ref: string; eventName: string; before: string; sha: string }) => {
+      const evalVersionOutputs = async (params: {
+        ref: string;
+        eventName: string;
+        before: string;
+        sha: string;
+        androidCompareUrl?: string;
+      }) => {
         const out = join(dir, `out-${Math.random().toString(36).slice(2)}.txt`);
         writeFileSync(out, '');
-        execFileSync('bash', ['--noprofile', '--norc', '-c', versionStep!.run!], {
+        await execFile('bash', ['--noprofile', '--norc', '-c', versionStep!.run!], {
           cwd: repo,
           env: {
             ...process.env,
+            GITHUB_ACTIONS: '',
             GITHUB_REF: params.ref,
             GITHUB_EVENT_NAME: params.eventName,
             GITHUB_EVENT_BEFORE: params.before,
             GITHUB_SHA: params.sha,
             GITHUB_RUN_NUMBER: '10',
             GITHUB_OUTPUT: out,
+            CONTROLLED_NODE_COMPARE_URL_OVERRIDE: '',
+            ANDROID_COMPARE_URL_OVERRIDE: params.androidCompareUrl ?? '',
           },
-          stdio: 'pipe',
         });
-        const line = readFileSync(out, 'utf8').trim().split('\n').find((l) => l.startsWith('android_changed='));
-        return line?.slice('android_changed='.length);
+        const outputs: Record<string, string> = {};
+        for (const line of readFileSync(out, 'utf8').trim().split('\n')) {
+          const eq = line.indexOf('=');
+          if (eq > 0) outputs[line.slice(0, eq)] = line.slice(eq + 1);
+        }
+        return outputs;
       };
 
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha })).toBe('false');
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'push', before: daemonSha, sha: androidSha })).toBe('true');
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'workflow_dispatch', before: baseSha, sha: daemonSha })).toBe('true');
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'push', before: '0'.repeat(40), sha: daemonSha })).toBe('true');
-      expect(evalAndroidChanged({ ref: 'refs/heads/dev', eventName: 'push', before: 'f'.repeat(40), sha: daemonSha })).toBe('true');
-      expect(evalAndroidChanged({ ref: 'refs/heads/master', eventName: 'push', before: baseSha, sha: daemonSha })).toBe('true');
+      remoteAndroidHash = baseAndroidHash;
+      // Unchanged Android hash on dev (including after src/-only change) skips Android release
+      const devDaemon = await evalVersionOutputs({
+        ref: 'refs/heads/dev',
+        eventName: 'push',
+        before: baseSha,
+        sha: daemonSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      });
+      expect(devDaemon.android_changed).toBe('false');
+      expect(devDaemon.android_input_hash).toBe(daemonAndroidHash);
+
+      // Matching hash on master also skips Android release
+      const masterUnchanged = await evalVersionOutputs({
+        ref: 'refs/heads/master',
+        eventName: 'push',
+        before: baseSha,
+        sha: daemonSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      });
+      expect(masterUnchanged.android_changed).toBe('false');
+
+      // Fail-open when compare metadata is empty, 404, invalid, or unreachable
+      expect((await evalVersionOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha })).android_changed).toBe('true');
+      expect((await evalVersionOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha, androidCompareUrl: `${baseUrl}/missing.json` })).android_changed).toBe('true');
+      expect((await evalVersionOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha, androidCompareUrl: `${baseUrl}/android/invalid.json` })).android_changed).toBe('true');
+      expect((await evalVersionOutputs({ ref: 'refs/heads/dev', eventName: 'push', before: baseSha, sha: daemonSha, androidCompareUrl: unreachableUrl })).android_changed).toBe('true');
+
+      // Force true on workflow_dispatch and non-dev/master refs even when hashes match
+      expect((await evalVersionOutputs({
+        ref: 'refs/heads/dev',
+        eventName: 'workflow_dispatch',
+        before: baseSha,
+        sha: daemonSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      })).android_changed).toBe('true');
+      expect((await evalVersionOutputs({
+        ref: 'refs/heads/feature/android-gate',
+        eventName: 'push',
+        before: baseSha,
+        sha: daemonSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      })).android_changed).toBe('true');
+
+      // Commit 3: change web/android/ -> local hash changes and flips android_changed to true
+      writeFileSync(join(repo, 'web', 'android', 'marker.txt'), 'change\n');
+      git(['add', '.']);
+      git(['commit', '-m', 'android change']);
+      const androidSha = git(['rev-parse', 'HEAD']);
+      const androidShaHash = computeAndroidInputsHash({ repoRoot: repo });
+      expect(androidShaHash).not.toBe(baseAndroidHash);
+
+      const devAndroid = await evalVersionOutputs({
+        ref: 'refs/heads/dev',
+        eventName: 'push',
+        before: daemonSha,
+        sha: androidSha,
+        androidCompareUrl: `${baseUrl}/android/latest.json`,
+      });
+      expect(devAndroid.android_changed).toBe('true');
+      expect(devAndroid.android_input_hash).toBe(androidShaHash);
     } finally {
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
       rmSync(dir, { recursive: true, force: true });
     }
   });

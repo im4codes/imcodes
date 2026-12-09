@@ -22,6 +22,60 @@ const SHA256_RE = /^[0-9a-f]{64}$/i;
 const COMMIT_RE = /^[0-9a-f]{40}$/i;
 const DESKTOP_TARGETS = Object.freeze(['linux-x64', 'darwin-arm64', 'darwin-x64', 'win32-x64']);
 const DATA_EXTENSIONS = new Set(['.json', '.zip', '.dmg', '.dll', '.cat', '.deb', '.pkg', '.iss', '.ps1', '.cmd', '.txt']);
+const BUNDLE_EXCLUDES = Object.freeze([
+  '--exclude=installers',
+  '--exclude=installers/*',
+  '--exclude=daemon-runtime/*.tar.gz',
+  '--exclude=daemon-runtime/*.zip',
+]);
+
+let cachedIsGnuTar = null;
+
+/**
+ * Detect whether `tar` is GNU tar (vs BSD `bsdtar` on macOS).
+ */
+export function isGnuTar({ versionOutput } = {}) {
+  if (typeof versionOutput === 'string') {
+    return /\bGNU tar\b/u.test(versionOutput);
+  }
+  if (cachedIsGnuTar !== null) {
+    return cachedIsGnuTar;
+  }
+  try {
+    const out = execFileSync('tar', ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    cachedIsGnuTar = /\bGNU tar\b/u.test(out);
+  } catch {
+    cachedIsGnuTar = false;
+  }
+  return cachedIsGnuTar;
+}
+
+/**
+ * Build `tar` create argv compatible with GNU tar or BSD `tar` (`bsdtar`).
+ */
+export function buildPackageTarArgs({
+  artifactsDir,
+  outFile,
+  gnuTar = isGnuTar(),
+}) {
+  const absDir = resolve(artifactsDir);
+  const absOut = resolve(outFile);
+  const ownerSortArgs = gnuTar
+    ? ['--sort=name', '--owner=0', '--group=0', '--numeric-owner']
+    : ['--uid', '0', '--gid', '0', '--numeric-owner', '--no-mac-metadata'];
+  return [
+    ...ownerSortArgs,
+    ...BUNDLE_EXCLUDES,
+    '-czf',
+    absOut,
+    '-C',
+    absDir,
+    '.',
+  ];
+}
 
 function isDataFile(fileName) {
   if (fileName.endsWith('.tar.gz')) return true;
@@ -95,6 +149,7 @@ export function verifyTarArchiveSafe(bundlePath) {
 export function packageControlledNodeImageBundle({
   artifactsDir = 'server/controlled-node-artifacts',
   outFile = 'controlled-node-image-bundle.tar.gz',
+  gnuTar = isGnuTar(),
 } = {}) {
   const absDir = resolve(artifactsDir);
   if (!existsSync(absDir) || !statSync(absDir).isDirectory()) {
@@ -106,21 +161,7 @@ export function packageControlledNodeImageBundle({
 
   execFileSync(
     'tar',
-    [
-      '--sort=name',
-      '--owner=0',
-      '--group=0',
-      '--numeric-owner',
-      '--exclude=installers',
-      '--exclude=installers/*',
-      '--exclude=daemon-runtime/*.tar.gz',
-      '--exclude=daemon-runtime/*.zip',
-      '-czf',
-      absOut,
-      '-C',
-      absDir,
-      '.',
-    ],
+    buildPackageTarArgs({ artifactsDir: absDir, outFile: absOut, gnuTar }),
     { stdio: 'pipe' },
   );
 
