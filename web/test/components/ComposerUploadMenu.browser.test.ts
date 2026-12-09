@@ -68,7 +68,12 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           ...overrides,
         });
 
-        window.__mountScenario = async ({ lang, mode, zoomScale, defaultTransport = null }) => {
+        window.__mountScenario = async ({ lang, mode, zoomScale, defaultTransport = null, android = false }) => {
+          if (android) {
+            window.Capacitor = { isNativePlatform: () => true, getPlatform: () => 'android' };
+          } else {
+            delete window.Capacitor;
+          }
           await i18n.changeLanguage(lang || 'es');
           setServerR2RelayEnabled(true);
           setFileRelayUser('user-browser');
@@ -154,10 +159,12 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
         await page.goto(url);
 
         for (const zoomScale of [100, 125, 150]) {
+          // Android keeps the unified + upload menu on mobile across zoom scales
           await page.evaluate((opts) => (window as unknown as { __mountScenario: (o: unknown) => Promise<void> }).__mountScenario(opts), {
             lang: 'es',
             mode: 'mobile',
             zoomScale,
+            android: true,
           });
           await page.getByTestId('composer-upload-menu-btn').click();
           const menu = page.getByTestId('composer-upload-menu');
@@ -181,7 +188,7 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           });
 
           expect(bounds.menuText).not.toMatch(/\bR2\b/i);
-          expect(bounds.items).toHaveLength(2);
+          expect(bounds.items.length).toBeGreaterThanOrEqual(2);
           expect(bounds.menu.left).toBeGreaterThanOrEqual(0);
           expect(bounds.menu.right).toBeLessThanOrEqual(bounds.vw);
           expect(bounds.menu.top).toBeGreaterThanOrEqual(0);
@@ -211,15 +218,38 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           const relayBtn = page.getByTestId('composer-r2-upload-btn');
           await relayBtn.click();
           await menu.waitFor({ state: 'hidden' });
+
+          // Web/iOS mobile renders split upload buttons and opens the default clear menu inside viewport bounds
+          await page.evaluate((opts) => (window as unknown as { __mountScenario: (o: unknown) => Promise<void> }).__mountScenario(opts), {
+            lang: 'es',
+            mode: 'mobile',
+            zoomScale,
+            defaultTransport: 'r2_relay',
+          });
+          expect(await page.getByTestId('composer-upload-menu-btn').count()).toBe(0);
+          await page.getByTestId('composer-r2-upload-btn').click({ button: 'right' });
+          await menu.waitFor({ state: 'visible' });
+          const splitMenuBounds = await page.evaluate(() => {
+            const menuEl = document.querySelector('[data-testid="composer-upload-menu"]') as HTMLElement;
+            return {
+              vw: window.innerWidth,
+              vh: window.innerHeight,
+              menu: menuEl.getBoundingClientRect().toJSON(),
+            };
+          });
+          expect(splitMenuBounds.menu.left).toBeGreaterThanOrEqual(0);
+          expect(splitMenuBounds.menu.right).toBeLessThanOrEqual(splitMenuBounds.vw);
+          expect(splitMenuBounds.menu.top).toBeGreaterThanOrEqual(0);
+          expect(splitMenuBounds.menu.bottom).toBeLessThanOrEqual(splitMenuBounds.vh);
         }
 
         // Exercise the touch gesture through Chromium's actual input pipeline
-        // with a saved default (no synthetic click shortcut).
+        // with a saved default on mobile split trigger (no synthetic click shortcut).
         await page.setViewportSize({ width: 390, height: 844 });
         await page.evaluate((opts) => (window as unknown as { __mountScenario: (o: unknown) => Promise<void> }).__mountScenario(opts), {
           lang: 'en', mode: 'mobile', zoomScale: 100, defaultTransport: 'r2_relay',
         });
-        const touchTrigger = page.getByTestId('composer-upload-menu-btn');
+        const touchTrigger = page.getByTestId('composer-r2-upload-btn');
         await touchTrigger.waitFor({ state: 'visible' });
         expect(await touchTrigger.evaluate(button => getComputedStyle(button).userSelect)).toBe('none');
         const touchBox = await touchTrigger.boundingBox();

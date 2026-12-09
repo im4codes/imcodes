@@ -2355,6 +2355,7 @@ html.native-ios-mac .chat-dl-btn {
 .controls-input.controls-input-with-trailing-1 { padding-right: 54px; }
 .controls-input.controls-input-with-trailing-2 { padding-right: 96px; }
 .controls-input.controls-input-with-trailing-3 { padding-right: 138px; }
+.controls-input.controls-input-with-trailing-4 { padding-right: 164px; }
 /* ── Desktop composer: one box, controls tucked underneath ────────────────
    The buttons live in the DOM as SIBLINGS of `.controls-composer`, not inside
    it, so this needs no markup change: letting `.controls` wrap and giving the
@@ -3743,6 +3744,55 @@ html.native-ios-mac .chat-dl-btn {
     color: #cbd5e1;
     flex-shrink: 0;
   }
+  .controls-composer-trailing-actions .composer-upload-split {
+    gap: 3px;
+    align-self: flex-end;
+    align-items: center;
+    min-height: 28px;
+  }
+  .controls-composer-trailing-actions .composer-upload-split > .btn-attachment-embedded {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    font-size: 12px;
+    line-height: 1;
+    align-self: center;
+  }
+  .controls-composer-trailing-actions .composer-upload-split .composer-upload-relay-icon,
+  .composer-mobile-side-actions .composer-upload-split .composer-upload-relay-icon {
+    width: 13px;
+    height: 13px;
+  }
+  .controls-composer-trailing-actions .composer-upload-split .composer-upload-default-dot,
+  .composer-mobile-side-actions .composer-upload-split .composer-upload-default-dot {
+    width: 5px;
+    height: 5px;
+    top: 2px;
+    right: 2px;
+  }
+  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-composer-trailing-actions .composer-upload-split {
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    align-self: flex-end;
+    min-height: 0;
+    gap: 2px;
+  }
+  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-composer-trailing-actions .composer-upload-split > .btn-attachment-embedded {
+    width: 20px;
+    height: 20px;
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0;
+    font-size: 10px;
+    line-height: 1;
+  }
+  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-composer-trailing-actions .composer-upload-split .composer-upload-relay-icon {
+    width: 11px;
+    height: 11px;
+  }
   .btn-voice.btn-voice-embedded-compact {
     width: 28px;
     height: 28px;
@@ -3776,17 +3826,26 @@ html.native-ios-mac .chat-dl-btn {
   .controls-composer-with-reserve-send .controls-input.controls-input-with-trailing-2 {
     padding-right: 118px;
   }
+  .controls-composer-with-reserve-send .controls-input.controls-input-with-trailing-3 {
+    padding-right: 132px;
+  }
   .controls-composer-with-send-compact .controls-input.controls-input-with-trailing-2 {
     padding-right: 74px;
   }
   .controls-composer-with-send-compact .controls-input.controls-input-with-trailing-3 {
     padding-right: 118px;
   }
+  .controls-composer-with-send-compact .controls-input.controls-input-with-trailing-4 {
+    padding-right: 132px;
+  }
   .controls-composer:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-2 {
     padding-right: 74px;
   }
   .controls-composer:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-3 {
     padding-right: 118px;
+  }
+  .controls-composer:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-4 {
+    padding-right: 132px;
   }
   .controls .btn-attachment-mobile-stacked {
     width: 38px;
@@ -3800,6 +3859,34 @@ html.native-ios-mac .chat-dl-btn {
     border: 1px solid rgba(125,211,252,0.18);
     color: #cbd5e1;
     touch-action: manipulation;
+  }
+  .controls .composer-mobile-side-actions:has(.composer-upload-split) {
+    gap: 3px;
+  }
+  .controls .composer-mobile-side-actions .composer-upload-split {
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+  }
+  .controls .composer-mobile-side-actions .composer-upload-split > .btn-attachment-mobile-stacked {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    border-radius: 999px;
+    font-size: 12px;
+    line-height: 1;
+  }
+  .controls .composer-mobile-side-actions:has(.composer-upload-split) > .composer-delivery-mode-mobile {
+    width: 24px;
+    height: 24px;
+    min-height: 24px;
+    border-radius: 999px;
+  }
+  .controls .composer-mobile-side-actions:has(.composer-upload-split) > .composer-delivery-mode-mobile .composer-delivery-mode-icon {
+    width: 13px;
+    height: 13px;
   }
   .controls-composer-mobile-expanded .controls-composer-trailing-actions {
     top: 10px;
@@ -3836,6 +3923,26 @@ html.native-ios-mac .chat-dl-btn {
     border-radius: 999px;
     align-self: center;
   }
+  .controls-composer-mobile-expanded .controls-composer-trailing-actions .composer-upload-split {
+    flex-direction: row;
+    align-items: center;
+    align-self: center;
+    min-height: 30px;
+    gap: 4px;
+  }
+  .controls-composer-mobile-expanded .controls-composer-trailing-actions .composer-upload-split > .btn-attachment-embedded {
+    width: 26px;
+    height: 26px;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    font-size: 13px;
+    align-self: center;
+  }
+  .controls-composer-mobile-expanded .controls-composer-trailing-actions .composer-upload-split .composer-upload-relay-icon {
+    width: 14px;
+    height: 14px;
+  }
   .controls-composer-mobile-expanded .btn-voice.btn-voice-embedded-compact {
     width: 30px;
     height: 30px;
@@ -3854,17 +3961,26 @@ html.native-ios-mac .chat-dl-btn {
   .controls-composer-mobile-expanded.controls-composer-with-reserve-send .controls-input.controls-input-with-trailing-2 {
     padding-right: 126px;
   }
+  .controls-composer-mobile-expanded.controls-composer-with-reserve-send .controls-input.controls-input-with-trailing-3 {
+    padding-right: 146px;
+  }
   .controls-composer-mobile-expanded.controls-composer-with-send-compact .controls-input.controls-input-with-trailing-2 {
     padding-right: 82px;
   }
   .controls-composer-mobile-expanded.controls-composer-with-send-compact .controls-input.controls-input-with-trailing-3 {
     padding-right: 126px;
   }
+  .controls-composer-mobile-expanded.controls-composer-with-send-compact .controls-input.controls-input-with-trailing-4 {
+    padding-right: 146px;
+  }
   .controls-composer-mobile-expanded:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-2 {
     padding-right: 82px;
   }
   .controls-composer-mobile-expanded:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-3 {
     padding-right: 126px;
+  }
+  .controls-composer-mobile-expanded:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-4 {
+    padding-right: 146px;
   }
   .controls-wrapper-mobile-expanded .btn-input-expand-floating {
     position: fixed;
@@ -34675,6 +34791,32 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
     background: var(--nd-glass);
     box-shadow: var(--nd-glass-edge);
     color: #e0e3e8;
+  }
+
+  .layout .controls .composer-mobile-side-actions:has(.composer-upload-split) {
+    gap: 3px;
+  }
+
+  .layout .controls .composer-mobile-side-actions .composer-upload-split {
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .layout .controls .composer-mobile-side-actions .composer-upload-split > .btn-attachment-mobile-stacked {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0;
+    border-radius: 999px;
+    font-size: 12px;
+    line-height: 1;
+  }
+
+  .layout .controls .composer-mobile-side-actions .composer-upload-split .composer-upload-relay-icon {
+    width: 13px;
+    height: 13px;
   }
 
   .layout .controls .btn-voice-embedded,

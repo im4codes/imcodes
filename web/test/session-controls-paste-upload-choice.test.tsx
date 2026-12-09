@@ -942,7 +942,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     const prevInnerWidth = window.innerWidth;
 
     try {
-      // Mobile still uses single + menu trigger with default click & right-click clear
+      // Mobile web uses split triggers with default dot & right-click clear menu
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
       const { rerender } = render(
         <SessionControls
@@ -953,13 +953,14 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
           serverId="srv-1"
         />,
       );
-      const mobileMenuBtn = screen.getByTestId('composer-upload-menu-btn');
-      expect(mobileMenuBtn.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+      const mobileR2Btn = screen.getByTestId('composer-r2-upload-btn');
+      expect(mobileR2Btn.getAttribute('data-default-transport')).toBe(FILE_RELAY_MODE.R2);
+      expect(screen.getByTestId('composer-upload-direct-btn').getAttribute('data-default-transport')).toBeNull();
       const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
       const r2ClickSpy = vi.spyOn(r2Input, 'click');
-      fireEvent.click(mobileMenuBtn);
+      fireEvent.click(mobileR2Btn);
       expect(r2ClickSpy).toHaveBeenCalledTimes(1);
-      mobileMenuBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      mobileR2Btn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
       await screen.findByTestId('composer-upload-menu');
       expect(screen.getByTestId('composer-upload-default-toggle').textContent).toContain('Default: Relay upload');
 
@@ -1035,7 +1036,12 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     try {
       const { container } = render(<SessionControls ws={makeWs() as never} connected={true} activeSession={makeSession('mobile-hold')}
         quickData={makeQuickData() as never} serverId="srv-1" />);
-      const trigger = screen.getByTestId('composer-upload-menu-btn');
+      const triggerTestId = platform === 'android'
+        ? 'composer-upload-menu-btn'
+        : mode === FILE_RELAY_MODE.DIRECT
+          ? 'composer-upload-direct-btn'
+          : 'composer-r2-upload-btn';
+      const trigger = screen.getByTestId(triggerTestId);
       const pickers = Array.from(container.querySelectorAll<HTMLInputElement>('input[type="file"]'))
         .map(input => vi.spyOn(input, 'click').mockImplementation(() => {}));
       uploadPointer(trigger, 'down');
@@ -1075,7 +1081,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     vi.useFakeTimers();
     try {
       const { rerender } = render(<SessionControls {...props('tap-and-drag')} />);
-      const trigger = screen.getByTestId('composer-upload-menu-btn');
+      const trigger = screen.getByTestId('composer-r2-upload-btn');
       const relayClick = vi.spyOn(screen.getByTestId('composer-r2-upload-input') as HTMLInputElement, 'click').mockImplementation(() => {});
 
       uploadPointer(trigger, 'down');
@@ -1151,7 +1157,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
             quickData={makeQuickData() as never} serverId={serverId} />
         );
         const { rerender, unmount } = render(renderControls());
-        const trigger = screen.getByTestId('composer-upload-menu-btn');
+        const trigger = screen.getByTestId('composer-r2-upload-btn');
         uploadPointer(trigger, 'down');
         await act(async () => vi.advanceTimersByTimeAsync(200));
         if (boundary === 'server') rerender(renderControls('srv-2'));
@@ -1162,14 +1168,14 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
         await act(async () => vi.advanceTimersByTimeAsync(500));
         expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
         if (boundary === 'disabled') {
-          const disabled = screen.getByTestId('composer-upload-menu-btn') as HTMLButtonElement;
+          const disabled = screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement;
           expect(disabled.disabled).toBe(true);
           uploadPointer(disabled, 'down', 20, 2);
           await act(async () => vi.advanceTimersByTimeAsync(450));
           expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
         } else if (boundary !== 'unmount') {
           // A fresh press in the replacement scope can still open its own menu.
-          const next = screen.getByTestId('composer-upload-menu-btn');
+          const next = screen.getByTestId('composer-r2-upload-btn');
           uploadPointer(next, 'down', 20, 2);
           await act(async () => vi.advanceTimersByTimeAsync(450));
           expect(screen.getByTestId('composer-upload-default-toggle')).toBeTruthy();

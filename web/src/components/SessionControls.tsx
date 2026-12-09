@@ -6825,7 +6825,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const hasEmbeddedVoice = VoiceInput.isAvailable();
     const compactInlineActive = hasEmbeddedVoice
       && (hasTextRef.current || composerFocusedRef.current || inlineVoiceActiveRef.current);
-    const singleLineTrailingCount = (serverId ? 1 : 0)
+    const singleLineAttachmentSlots = serverId
+      ? (isServerR2RelayEnabled() && !showAndroidMediaPickerRef.current ? 2 : 1)
+      : 0;
+    const singleLineTrailingCount = singleLineAttachmentSlots
       + (hasEmbeddedVoice ? 1 : 0)
       + (compactInlineActive ? 1 : 0);
     const html = root.innerHTML;
@@ -6856,12 +6859,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const desiredClass = `controls-input-with-trailing-${singleLineTrailingCount}`;
       const hasTrailing = root.classList.contains('controls-input-with-trailing');
       const hasDesired = root.classList.contains(desiredClass);
-      const hasOther = [1, 2, 3].some(
+      const hasOther = [1, 2, 3, 4].some(
         (n) => n !== singleLineTrailingCount && root.classList.contains(`controls-input-with-trailing-${n}`),
       );
       if (!hasTrailing || !hasDesired || hasOther) {
         const prevClassName = root.className;
-        root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2', 'controls-input-with-trailing-3');
+        root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2', 'controls-input-with-trailing-3', 'controls-input-with-trailing-4');
         root.classList.add('controls-input', 'controls-input-with-trailing', desiredClass);
         try {
           measuredScrollHeight = root.scrollHeight;
@@ -12627,8 +12630,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const showEmbeddedAttachmentButton = isMobileLayout
     && !!serverId
     && !showMobileStackedAttachmentButton;
+  const uploadActionLayout = showAndroidMediaPicker ? 'menu' : 'split';
+  const showEmbeddedSplitUpload = showEmbeddedAttachmentButton && uploadActionLayout === 'split' && r2RelayAvailable;
+  const embeddedAttachmentColumnCount = showEmbeddedAttachmentButton
+    ? (showEmbeddedSplitUpload && !(mobileComposerMultiline && !mobileComposerExpanded) ? 2 : 1)
+    : 0;
   const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
-    + Number(showEmbeddedAttachmentButton)
+    + embeddedAttachmentColumnCount
     + Number(showEmbeddedMobileSendButton);
   const uploadDisabled = inputDisabled || uploading;
   const activePendingUploadChoice = (
@@ -12750,10 +12758,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     clearPendingUploadChoice();
   }, [serverId, activeSession?.name, currentRelayUserId, closeUploadMenu, clearPendingUploadChoice]);
   useEffect(() => {
-    if ((!r2RelayAvailable && !showAndroidMediaPicker) || uploadDisabled || !serverId || (!isMobileLayout && !showAndroidMediaPicker && !effectiveDefaultUploadTransport)) {
+    if ((!r2RelayAvailable && !showAndroidMediaPicker) || uploadDisabled || !serverId || (uploadActionLayout === 'split' && !effectiveDefaultUploadTransport)) {
       closeUploadMenu();
     }
-  }, [r2RelayAvailable, showAndroidMediaPicker, uploadDisabled, serverId, isMobileLayout, effectiveDefaultUploadTransport, closeUploadMenu]);
+  }, [r2RelayAvailable, showAndroidMediaPicker, uploadActionLayout, uploadDisabled, serverId, effectiveDefaultUploadTransport, closeUploadMenu]);
   useEffect(() => {
     if (!r2RelayAvailable || inputDisabled || !serverId) {
       clearPendingUploadChoice();
@@ -12954,7 +12962,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     syncMobileComposerMetrics();
-  }, [hasText, isMobileLayout, mobileComposerExpanded, isTransport, serverId, syncMobileComposerMetrics]);
+  }, [hasText, isMobileLayout, mobileComposerExpanded, isTransport, serverId, r2RelayAvailable, showAndroidMediaPicker, syncMobileComposerMetrics]);
 
   useEffect(() => {
     if (voiceHoldReady) {
@@ -16026,6 +16034,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onSend={handleSend}
             embeddedAttachmentNode={showEmbeddedAttachmentButton ? (
               <ComposerUploadAction
+                layout={uploadActionLayout}
                 buttonClass="btn btn-voice btn-attachment-embedded"
                 {...sharedUploadActionProps}
                 uploadingGlyph="…"
@@ -16039,6 +16048,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           <div class="composer-mobile-side-actions">
             {showMobileStackedAttachmentButton && (
               <ComposerUploadAction
+                layout={uploadActionLayout}
                 buttonClass="btn btn-voice btn-attachment-mobile-stacked"
                 {...sharedUploadActionProps}
                 uploadingGlyph="…"
@@ -16116,7 +16126,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             )}
             {!isMobileLayout && (
               <ComposerUploadAction
-                layout={showAndroidMediaPicker ? 'menu' : 'split'}
+                layout={uploadActionLayout}
                 buttonClass="btn btn-voice"
                 {...sharedUploadActionProps}
                 showMediaActions={showAndroidMediaPicker}

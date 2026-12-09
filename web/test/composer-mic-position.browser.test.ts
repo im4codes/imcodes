@@ -175,4 +175,180 @@ describe('Composer mic stationary geometry in real Chromium', () => {
       await browser.close();
     }
   });
+
+  it('automatically stacks vertically and shrinks mobile split upload buttons on multiline across Developer and Non-Developer (.layout) modes in real Chromium', { timeout: 30000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    if (!existsSync(chromium.executablePath())) {
+      return;
+    }
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+
+    const browser = await chromium.launch({ headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+
+      for (const theme of ['dev', 'layout'] as const) {
+        await page.setContent(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body>
+  <div id="app">
+    <div class="${theme === 'layout' ? 'layout' : 'legacy-shell'}" data-testid="shell">
+      <main class="main">
+        <div class="controls-wrapper">
+          <div class="controls" data-testid="controls">
+            <div class="controls-composer controls-composer-with-trailing controls-composer-with-send-compact" data-testid="composer">
+              <div class="controls-input controls-input-with-trailing controls-input-with-trailing-4" data-testid="input" contenteditable="true" role="textbox">one line</div>
+              <div class="controls-composer-trailing-actions" data-testid="trailing">
+                <button type="button" class="btn btn-voice btn-voice-embedded btn-voice-embedded-compact" data-testid="mob-mic">M</button>
+                <div class="composer-upload-menu-anchor composer-upload-split" data-testid="embedded-split">
+                  <button type="button" class="btn btn-voice btn-attachment-embedded composer-upload-trigger" data-testid="split-direct">📎</button>
+                  <button type="button" class="btn btn-voice btn-attachment-embedded composer-upload-trigger" data-testid="split-relay"><svg class="composer-upload-relay-icon" viewBox="0 0 20 20"></svg></button>
+                </div>
+                <button type="button" class="btn btn-primary btn-send-embedded-compact" data-testid="mob-send">↑</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>`);
+        await page.addStyleTag({ content: css });
+
+        // 1. Single-line embedded split: horizontal compact row, zero overlap, padding-right clears trailing box
+        const singleMetrics = await page.evaluate(() => {
+          const split = document.querySelector('[data-testid="embedded-split"]') as HTMLElement;
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          const mic = document.querySelector('[data-testid="mob-mic"]')!.getBoundingClientRect();
+          const direct = document.querySelector('[data-testid="split-direct"]')!.getBoundingClientRect();
+          const relay = document.querySelector('[data-testid="split-relay"]')!.getBoundingClientRect();
+          const send = document.querySelector('[data-testid="mob-send"]')!.getBoundingClientRect();
+          const inputRect = input.getBoundingClientRect();
+          const trailingRect = trailing.getBoundingClientRect();
+          return {
+            flexDirection: getComputedStyle(split).flexDirection,
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: inputRect.right - trailingRect.left,
+            mic, direct, relay, send,
+          };
+        });
+        expect(singleMetrics.flexDirection).toBe('row');
+        expect(singleMetrics.direct.width).toBe(24);
+        expect(singleMetrics.direct.height).toBe(24);
+        expect(singleMetrics.relay.width).toBe(24);
+        expect(singleMetrics.relay.height).toBe(24);
+        expect(singleMetrics.mic.right).toBeLessThanOrEqual(singleMetrics.direct.left + 0.5);
+        expect(singleMetrics.direct.right).toBeLessThanOrEqual(singleMetrics.relay.left + 0.5);
+        expect(singleMetrics.relay.right).toBeLessThanOrEqual(singleMetrics.send.left + 0.5);
+        expect(singleMetrics.paddingRight).toBeGreaterThanOrEqual(singleMetrics.neededRight);
+
+        // 2. Multiline non-transport (process): embedded split stacks vertically & shrinks to 20x20 without overlapping mic/send
+        const procMetrics = await page.evaluate(() => {
+          const controls = document.querySelector('[data-testid="controls"]') as HTMLElement;
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          controls.classList.add('controls-mobile-multiline');
+          input.classList.remove('controls-input-with-trailing-4');
+          input.classList.add('controls-input-with-trailing-3');
+          input.textContent = 'line one\nline two\nline three';
+          const split = document.querySelector('[data-testid="embedded-split"]') as HTMLElement;
+          const mic = document.querySelector('[data-testid="mob-mic"]')!.getBoundingClientRect();
+          const direct = document.querySelector('[data-testid="split-direct"]')!.getBoundingClientRect();
+          const relay = document.querySelector('[data-testid="split-relay"]')!.getBoundingClientRect();
+          const send = document.querySelector('[data-testid="mob-send"]')!.getBoundingClientRect();
+          const inputRect = input.getBoundingClientRect();
+          const trailingRect = trailing.getBoundingClientRect();
+          return {
+            flexDirection: getComputedStyle(split).flexDirection,
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: inputRect.right - trailingRect.left,
+            mic, direct, relay, send,
+            inputHeight: inputRect.height,
+          };
+        });
+        expect(procMetrics.flexDirection).toBe('column');
+        expect(procMetrics.direct.width).toBe(20);
+        expect(procMetrics.direct.height).toBe(20);
+        expect(procMetrics.relay.width).toBe(20);
+        expect(procMetrics.relay.height).toBe(20);
+        expect(procMetrics.direct.bottom).toBeLessThanOrEqual(procMetrics.relay.top + 0.5);
+        expect(procMetrics.mic.right).toBeLessThanOrEqual(procMetrics.direct.left + 0.5);
+        expect(procMetrics.direct.right).toBeLessThanOrEqual(procMetrics.send.left + 0.5);
+        expect(procMetrics.paddingRight).toBeGreaterThanOrEqual(procMetrics.neededRight);
+
+        // 3. Expanded mobile composer keeps embedded split horizontal (26x26 row)
+        const expandedMetrics = await page.evaluate(() => {
+          const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          composer.classList.add('controls-composer-mobile-expanded');
+          input.classList.remove('controls-input-with-trailing-3');
+          input.classList.add('controls-input-with-trailing-4');
+          const split = document.querySelector('[data-testid="embedded-split"]') as HTMLElement;
+          return {
+            flexDirection: getComputedStyle(split).flexDirection,
+            direct: document.querySelector('[data-testid="split-direct"]')!.getBoundingClientRect(),
+            relay: document.querySelector('[data-testid="split-relay"]')!.getBoundingClientRect(),
+          };
+        });
+        expect(expandedMetrics.flexDirection).toBe('row');
+        expect(expandedMetrics.direct.width).toBe(26);
+        expect(expandedMetrics.direct.height).toBe(26);
+        expect(expandedMetrics.relay.width).toBe(26);
+        expect(expandedMetrics.relay.height).toBe(26);
+        expect(expandedMetrics.direct.right).toBeLessThanOrEqual(expandedMetrics.relay.left + 0.5);
+
+        // 4. Multiline transport stacked side-actions: vertical column shrunk to 24x24 (total height <= 80px)
+        const stackedMetrics = await page.evaluate((modeName) => {
+          const controls = document.querySelector('[data-testid="controls"]') as HTMLElement;
+          const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+          composer.classList.remove('controls-composer-mobile-expanded');
+          document.querySelector('[data-testid="embedded-split"]')?.remove();
+
+          const sideActions = document.createElement('div');
+          sideActions.className = 'composer-mobile-side-actions';
+          sideActions.setAttribute('data-testid', 'side-actions');
+          sideActions.innerHTML = `
+            <div class="composer-upload-menu-anchor composer-upload-split" data-testid="stacked-split">
+              <button type="button" class="btn btn-voice btn-attachment-mobile-stacked composer-upload-trigger" data-testid="stacked-direct">📎</button>
+              <button type="button" class="btn btn-voice btn-attachment-mobile-stacked composer-upload-trigger" data-testid="stacked-relay"><svg class="composer-upload-relay-icon" viewBox="0 0 20 20"></svg></button>
+            </div>
+            ${modeName === 'dev' ? '<button type="button" class="composer-delivery-mode composer-delivery-mode-mobile is-queue" data-testid="stacked-delivery"><svg class="composer-delivery-mode-icon" viewBox="0 0 20 20"></svg></button>' : ''}
+          `;
+          controls.appendChild(sideActions);
+
+          const split = document.querySelector('[data-testid="stacked-split"]') as HTMLElement;
+          const direct = document.querySelector('[data-testid="stacked-direct"]')!.getBoundingClientRect();
+          const relay = document.querySelector('[data-testid="stacked-relay"]')!.getBoundingClientRect();
+          const deliveryEl = document.querySelector('[data-testid="stacked-delivery"]') as HTMLElement | null;
+          return {
+            flexDirection: getComputedStyle(split).flexDirection,
+            sideHeight: sideActions.getBoundingClientRect().height,
+            direct,
+            relay,
+            delivery: deliveryEl ? deliveryEl.getBoundingClientRect() : null,
+          };
+        }, theme);
+        expect(stackedMetrics.flexDirection).toBe('column');
+        expect(stackedMetrics.direct.width).toBe(24);
+        expect(stackedMetrics.direct.height).toBe(24);
+        expect(stackedMetrics.relay.width).toBe(24);
+        expect(stackedMetrics.relay.height).toBe(24);
+        expect(stackedMetrics.direct.bottom).toBeLessThanOrEqual(stackedMetrics.relay.top + 0.5);
+        expect(stackedMetrics.sideHeight).toBeLessThanOrEqual(80);
+        if (stackedMetrics.delivery) {
+          expect(stackedMetrics.delivery.width).toBe(24);
+          expect(stackedMetrics.delivery.height).toBe(24);
+          expect(stackedMetrics.relay.bottom).toBeLessThanOrEqual(stackedMetrics.delivery.top + 0.5);
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 });

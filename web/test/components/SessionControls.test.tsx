@@ -13433,7 +13433,7 @@ afterEach(() => {
     }
   });
 
-  it('renders a single + upload trigger in mobile embedded and multiline stacked modes without stacked R2 text', async () => {
+  it('renders split Direct and Relay upload triggers on mobile when R2 is enabled, stacks them vertically on multiline transport, keeps single column on multiline process, and preserves single trigger when R2 is disabled', async () => {
     const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
@@ -13444,24 +13444,43 @@ afterEach(() => {
 
     try {
       setServerR2RelayEnabled(true);
-      const { container } = render(
+      const ws = makeWs();
+      const { container, rerender } = render(
         <SessionControls
-          ws={makeWs() as any}
+          ws={ws as any}
           serverId="srv-mob"
           activeSession={makeSession({ name: 'mob-r2', runtimeType: 'transport' })}
           quickData={makeQuickData() as any}
         />,
       );
 
-      // Embedded mode: voice + single + menu anchor (only 2 trailing items, never 3; no R2↑ text)
+      // Single-line embedded unfocused: voice + split(direct, relay) => 3 trailing slots
+      const input = screen.getByRole('textbox') as HTMLDivElement;
       const trailing = container.querySelector('.controls-composer-trailing-actions');
       expect(trailing).toBeTruthy();
-      expect(trailing!.children).toHaveLength(2);
-      expect(screen.getAllByTestId('composer-upload-menu-btn')).toHaveLength(1);
+      expect(trailing!.querySelector('.composer-upload-split')).toBeTruthy();
+      expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
+      expect(screen.getByTestId('composer-upload-direct-btn')).toBeTruthy();
+      expect(screen.getByTestId('composer-r2-upload-btn')).toBeTruthy();
+      expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
       expect(container.textContent ?? '').not.toContain('R2↑');
 
-      // Multiline stacked mode: single stacked + menu anchor + delivery toggle (2 items, never 3)
-      const input = screen.getByRole('textbox') as HTMLDivElement;
+      // Focusing single-line composer adds compact Send => 4 trailing slots
+      fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
+      expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
+
+      // Direct & Relay single-line clicks route to their respective file inputs cleanly
+      const directInput = container.querySelector('input[type="file"]:not([data-testid])') as HTMLInputElement;
+      const directClickSpy = vi.spyOn(directInput, 'click').mockImplementation(() => {});
+      fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      expect(directClickSpy).toHaveBeenCalledTimes(1);
+
+      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      const r2ClickSpy = vi.spyOn(r2Input, 'click').mockImplementation(() => {});
+      fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      expect(r2ClickSpy).toHaveBeenCalledTimes(1);
+
+      // Multiline stacked mode (transport): moves .composer-upload-split into .composer-mobile-side-actions with stacked buttons
       Object.defineProperty(input, 'clientHeight', { configurable: true, value: 32 });
       Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 44 });
       input.textContent = 'multiline text';
@@ -13470,26 +13489,77 @@ afterEach(() => {
       expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
       const sideActions = container.querySelector('.composer-mobile-side-actions');
       expect(sideActions).toBeTruthy();
-      expect(sideActions!.children).toHaveLength(2);
-      expect(screen.getAllByTestId('composer-upload-menu-btn')).toHaveLength(1);
-      expect(container.querySelector('.composer-mobile-side-actions .btn-attachment-mobile-stacked.composer-upload-trigger')).toBeTruthy();
+      expect(sideActions!.querySelector('.composer-upload-split')).toBeTruthy();
+      expect(sideActions!.querySelector('.composer-upload-split [data-testid="composer-upload-direct-btn"]')?.className).toContain('btn-attachment-mobile-stacked');
+      expect(sideActions!.querySelector('.composer-upload-split [data-testid="composer-r2-upload-btn"]')?.className).toContain('btn-attachment-mobile-stacked');
+      expect(sideActions!.querySelector('.composer-delivery-mode-mobile')).toBeTruthy();
+      expect(container.querySelector('.controls-composer-trailing-actions .composer-upload-split')).toBeNull();
 
-      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
-      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
-      const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
-      const r2ClickSpy = vi.spyOn(r2Input, 'click');
+      // Clicking stacked Relay button selects file with preferRelay: true; Direct omits preferRelay
       fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
-      expect(r2ClickSpy).toHaveBeenCalledTimes(1);
-      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+      expect(r2ClickSpy).toHaveBeenCalledTimes(2);
+      Object.defineProperty(r2Input, 'files', { configurable: true, value: [new File(['relay'], 'relay.txt')] });
+      await act(async () => {
+        fireEvent(r2Input, new Event('change', { bubbles: true }));
+      });
+      await waitFor(() => {
+        expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
+          expect.objectContaining({ preferRelay: true }),
+        );
+      });
+
+      fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      expect(directClickSpy).toHaveBeenCalledTimes(2);
+      Object.defineProperty(directInput, 'files', { configurable: true, value: [new File(['direct'], 'direct.txt')] });
+      await act(async () => {
+        fireEvent(directInput, new Event('change', { bubbles: true }));
+      });
+      await waitFor(() => {
+        expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
+      });
+
+      // Multiline process session: keeps .composer-upload-split inside trailing actions with vertical single-column slot count (3 with send)
+      rerender(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-mob"
+          activeSession={makeSession({ name: 'mob-r2-proc', runtimeType: 'process' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
+      expect(container.querySelector('.composer-mobile-side-actions')).toBeNull();
+      expect(container.querySelector('.controls-composer-trailing-actions .composer-upload-split')).toBeTruthy();
+      expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
+
+      // Expanded mobile composer restores horizontal slot count (4 with voice + split + send)
+      fireEvent.click(container.querySelector('.btn-input-expand-floating') as HTMLElement);
+      expect(container.querySelector('.controls-composer-mobile-expanded .composer-upload-split')).toBeTruthy();
+      expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
+
+      // When r2RelayAvailable is false, mobile falls back cleanly to a single direct upload trigger
+      setServerR2RelayEnabled(false);
+      rerender(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-mob"
+          activeSession={makeSession({ name: 'mob-no-r2', runtimeType: 'process' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-r2-upload-btn')).toBeNull();
+      expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
+      expect(container.querySelector('.btn-attachment-embedded')).toBeTruthy();
     } finally {
       directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
       setServerR2RelayEnabled(false);
     }
   });
 
-  it('closes the open upload menu when switching activeSession or serverId across upload-capable scopes (mobile + menu and desktop default menu)', async () => {
+  it('closes the open upload menu when switching activeSession or serverId across upload-capable scopes (Android mobile menu, mobile split default menu, and desktop default menu)', async () => {
     const { setServerR2RelayEnabled, setFileRelayUser, saveServerDefaultUploadTransport } = await import('../../src/r2-relay-preference.js');
     const prevInnerWidth = window.innerWidth;
+    const prevCapacitor = (globalThis as Record<string, unknown>).Capacitor;
     directFileTransferMocks.useUploadFileWithDirectFallbackMock = true;
     directFileTransferMocks.uploadFileWithDirectFallback.mockResolvedValue({
       ok: true,
@@ -13497,8 +13567,12 @@ afterEach(() => {
     });
 
     try {
-      // Mobile + menu closes on session/server switches and reopens cleanly on the new scope.
+      // Android mobile menu closes on session/server switches and reopens cleanly on the new scope.
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      (globalThis as Record<string, unknown>).Capacitor = {
+        isNativePlatform: () => true,
+        getPlatform: () => 'android',
+      };
       setServerR2RelayEnabled(true);
       const { rerender } = render(
         <SessionControls
@@ -13553,6 +13627,31 @@ afterEach(() => {
         }));
       });
 
+      // Mobile non-Android split default context menu closes on scope switch and updates default dots.
+      delete (globalThis as Record<string, unknown>).Capacitor;
+      setFileRelayUser('user-switch');
+      saveServerDefaultUploadTransport('user-switch', 'srv-a', 'r2_relay');
+      saveServerDefaultUploadTransport('user-switch', 'srv-b', null);
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-a"
+          activeSession={makeSession({ name: 'session-a' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      fireEvent.contextMenu(screen.getByTestId('composer-r2-upload-btn'));
+      expect(screen.getByTestId('composer-upload-menu')).toBeTruthy();
+      rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-b"
+          activeSession={makeSession({ name: 'session-a' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
+
       // Desktop split default context menu also closes on scope switch and updates default dots synchronously.
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
       setFileRelayUser('user-switch');
@@ -13583,6 +13682,8 @@ afterEach(() => {
       expect(screen.getByTestId('composer-r2-upload-btn').getAttribute('data-default-transport')).toBeNull();
       expect(screen.getByTestId('composer-upload-direct-btn').getAttribute('data-default-transport')).toBeNull();
     } finally {
+      if (prevCapacitor === undefined) delete (globalThis as Record<string, unknown>).Capacitor;
+      else (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
       directFileTransferMocks.useUploadFileWithDirectFallbackMock = false;
       setServerR2RelayEnabled(false);
@@ -13692,7 +13793,7 @@ afterEach(() => {
   });
 
   it('converts available viewport width by getActiveCssZoom() before writing CSS maxWidth and comparing against 168px minWidth', async () => {
-    const { setServerR2RelayEnabled } = await import('../../src/r2-relay-preference.js');
+    const { setServerR2RelayEnabled, setFileRelayUser, saveServerDefaultUploadTransport } = await import('../../src/r2-relay-preference.js');
     const prevInnerWidth = window.innerWidth;
     const prevInnerHeight = window.innerHeight;
     Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 360 });
@@ -13713,6 +13814,8 @@ afterEach(() => {
 
     try {
       setServerR2RelayEnabled(true);
+      setFileRelayUser('user-zoom');
+      saveServerDefaultUploadTransport('user-zoom', 'srv-zoom', 'r2_relay');
       applyUiScale(150);
 
       const { unmount } = render(
@@ -13724,7 +13827,7 @@ afterEach(() => {
         />,
       );
 
-      fireEvent.click(screen.getByTestId('composer-upload-menu-btn'));
+      fireEvent.contextMenu(screen.getByTestId('composer-r2-upload-btn'));
       const menu = screen.getByTestId('composer-upload-menu');
       // Available viewport width = 344px leftward; at 150% zoom -> 344 / 1.5 = 229.33 CSS px -> floor - 4 = 225px CSS maxWidth.
       expect(menu.style.maxWidth).toBe('225px');
@@ -13740,6 +13843,7 @@ afterEach(() => {
       unmount();
     } finally {
       applyUiScale(100);
+      saveServerDefaultUploadTransport('user-zoom', 'srv-zoom', null);
       rectSpy.mockRestore();
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: prevInnerWidth });
       Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: prevInnerHeight });
