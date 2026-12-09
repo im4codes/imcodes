@@ -14633,5 +14633,106 @@ afterEach(() => {
       fireEvent.click(inputNull, { button: 0, clientX: 20, clientY: 20 });
       expect(screen.getByTestId('auto-dictate-prompt')).toBeTruthy();
     });
+
+    it('consumes pending auto-dictate intent once on shifted outside compat click when pointerup focus failed, while ignoring fresh outside interactions and non-tap fallbacks', async () => {
+      const dispatchTouchPointer = (el: Element, type: string, clientX: number, clientY: number, pointerId: number) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        Object.assign(ev, { clientX, clientY, pointerId, pointerType: 'touch', isPrimary: true, button: 0 });
+        fireEvent(el, ev);
+      };
+
+      // 1. pref === true: genuine short tap where pointerup focus fails and layout shift sends paired click to outside .chat-view
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      getUserPrefMock.mockImplementation(async (key: unknown) => (
+        key === PREF_KEY_AUTO_DICTATE_ON_FOCUS ? true : null
+      ));
+      const view1 = render(
+        <div>
+          <div class="chat-view" data-testid="outside-chat-view" tabIndex={-1}>messages</div>
+          <SessionControls ws={makeWs() as any} serverId="srv-compat-true" activeSession={makeSession()} quickData={makeQuickData() as any} />
+        </div>,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const chatView1 = screen.getByTestId('outside-chat-view');
+      const input1 = screen.getByRole('textbox') as HTMLDivElement;
+      const origFocus1 = input1.focus.bind(input1);
+      let failOnce1 = true;
+      vi.spyOn(input1, 'focus').mockImplementation((opts?: FocusOptions) => {
+        if (failOnce1) {
+          failOnce1 = false;
+          return;
+        }
+        origFocus1(opts);
+      });
+
+      dispatchTouchPointer(input1, 'pointerdown', 20, 20, 31);
+      dispatchTouchPointer(input1, 'pointerup', 20, 20, 31);
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+
+      // Shifted paired compat click lands on .chat-view -> shield confirms focus and triggers auto-dictate ONCE
+      fireEvent.click(chatView1, { button: 0 });
+      expect(document.activeElement).toBe(input1);
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+
+      // Fresh outside interaction clears any stale state and never triggers auto-dictate
+      fireEvent.click(document.querySelector('.btn-voice-inline-active') as HTMLButtonElement);
+      act(() => input1.blur());
+      failOnce1 = true;
+      dispatchTouchPointer(input1, 'pointerdown', 20, 20, 32);
+      dispatchTouchPointer(input1, 'pointerup', 20, 20, 32);
+      dispatchTouchPointer(chatView1, 'pointerdown', 10, 10, 33);
+      fireEvent.click(chatView1, { button: 0 });
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+      view1.unmount();
+
+      // 2. pref === null: genuine short tap where pointerup focus fails and paired compat click lands on .chat-view -> shows prompt once; non-tap pointercancel + compat click does not
+      __resetPrefCacheForTests();
+      voiceOverlayMock.startListening?.mockClear();
+      getUserPrefMock.mockResolvedValue(null);
+      render(
+        <div>
+          <div class="chat-view" data-testid="outside-chat-view-null" tabIndex={-1}>messages</div>
+          <SessionControls ws={makeWs() as any} serverId="srv-compat-null" activeSession={makeSession()} quickData={makeQuickData() as any} />
+        </div>,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const chatView2 = screen.getByTestId('outside-chat-view-null');
+      const input2 = screen.getByRole('textbox') as HTMLDivElement;
+      const origFocus2 = input2.focus.bind(input2);
+      let failOnce2 = true;
+      vi.spyOn(input2, 'focus').mockImplementation((opts?: FocusOptions) => {
+        if (failOnce2) {
+          failOnce2 = false;
+          return;
+        }
+        origFocus2(opts);
+      });
+
+      // Non-tap pointercancel fallback -> outside compat click focuses without showing prompt
+      dispatchTouchPointer(input2, 'pointerdown', 20, 20, 41);
+      dispatchTouchPointer(input2, 'pointercancel', 20, 20, 41);
+      fireEvent.click(chatView2, { button: 0 });
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+
+      // Genuine short tap -> pointerup focus fails -> outside compat click confirms focus and shows prompt once
+      act(() => input2.blur());
+      failOnce2 = true;
+      dispatchTouchPointer(input2, 'pointerdown', 20, 20, 42);
+      dispatchTouchPointer(input2, 'pointerup', 20, 20, 42);
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+      fireEvent.click(chatView2, { button: 0 });
+      expect(document.activeElement).toBe(input2);
+      expect(screen.getByTestId('auto-dictate-prompt')).toBeTruthy();
+    });
   });
 });

@@ -9887,6 +9887,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     touchTapCompatShieldCleanupRef.current = null;
   }, []);
 
+  const confirmPendingTouchFocusAndAutoDictate = useCallback((): boolean => {
+    const pendingAutoDictateFromTap = Boolean(pendingTouchClickFocusConfirmRef.current?.pendingAutoDictateActivation);
+    const confirmed = confirmPendingTouchFocus(true);
+    if (confirmed && pendingAutoDictateFromTap) {
+      maybeTriggerAutoDictateOnComposerActivation(true);
+    }
+    return confirmed;
+  }, [confirmPendingTouchFocus, maybeTriggerAutoDictateOnComposerActivation]);
+
   /**
    * Focusing the composer synchronously on a short touch `pointerup` or failed-hold
    * click fallback (or initial mobile tap focus) can trigger `.input-focused` /
@@ -9916,6 +9925,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     };
     const onNewInteraction = () => {
+      pendingTouchClickFocusConfirmRef.current = null;
       cleanup();
     };
     const onCompatMouseDown = (ev: MouseEvent) => {
@@ -9937,7 +9947,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ev.preventDefault();
         ev.stopPropagation();
         ev.stopImmediatePropagation?.();
-        confirmPendingTouchFocus(true);
+        confirmPendingTouchFocusAndAutoDictate();
       } else if (el && target instanceof Node && !el.contains(target)) {
         pendingTouchClickFocusConfirmRef.current = null;
       }
@@ -9950,7 +9960,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     document.addEventListener('click', onCompatClick, true);
     timer = setTimeout(cleanup, 500);
     touchTapCompatShieldCleanupRef.current = cleanup;
-  }, [confirmPendingTouchFocus, disarmTouchTapCompatMouseShield]);
+  }, [confirmPendingTouchFocusAndAutoDictate, disarmTouchTapCompatMouseShield]);
 
   /** Restore editability and focus the composer on any short tap or failed hold. */
   const fallbackToComposerClick = useCallback((
@@ -15714,12 +15724,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 pendingTouchClickFocusConfirmRef.current = null;
                 return;
               }
-              const pendingAutoDictateFromTap = Boolean(pendingTouchClickFocusConfirmRef.current?.pendingAutoDictateActivation);
-              if (confirmPendingTouchFocus(true)) {
+              if (confirmPendingTouchFocusAndAutoDictate()) {
                 pendingMobileInitialEndFocusRef.current = null;
-                if (pendingAutoDictateFromTap) {
-                  maybeTriggerAutoDictateOnComposerActivation(true);
-                }
                 return;
               }
               const shouldMoveInitialMobileToEnd = pendingMobileInitialEndFocusRef.current !== null;
