@@ -5715,6 +5715,7 @@
     "panel_count_audit": "감사 중 {{count}}",
     "panel_count_queued": "대기 {{count}}",
     "panel_rework_count": "재작업 {{count}}회",
+    "panel_rework_badge_label": "재작업 횟수: {{count}}",
     "panel_icon_working": "실행 중",
     "panel_icon_audit": "감사 중",
     "panel_icon_queued": "대기 중",

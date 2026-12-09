@@ -5715,6 +5715,7 @@
     "panel_count_audit": "Auditing {{count}}",
     "panel_count_queued": "Queued {{count}}",
     "panel_rework_count": "Rework {{count}}",
+    "panel_rework_badge_label": "Rework count: {{count}}",
     "panel_icon_working": "Running tasks",
     "panel_icon_audit": "In audit",
     "panel_icon_queued": "Queued tasks",

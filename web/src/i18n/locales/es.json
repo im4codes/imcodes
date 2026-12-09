@@ -5715,6 +5715,7 @@
     "panel_count_audit": "En auditoría {{count}}",
     "panel_count_queued": "En cola {{count}}",
     "panel_rework_count": "Revisión {{count}}",
+    "panel_rework_badge_label": "Veces en revisión: {{count}}",
     "panel_icon_working": "En ejecución",
     "panel_icon_audit": "En auditoría",
     "panel_icon_queued": "En cola",

@@ -82,6 +82,25 @@ import { UI_SCALE_EVENT } from '../ui-scale.js';
 /** Kept for callers and tests: the server-wide flag's key (see task-pair-panel-state.ts). */
 export const collapsedStorageKey = serverWideStorageKey;
 
+/**
+ * Resolve total rework count (`R<n>`) for a Task Pairs row by combining
+ * timeline `REWORK` events with snapshot round/delivery metadata.
+ */
+export function resolveTaskPairReworkCount(input: {
+  eventsCount: number;
+  status: string;
+  auditRound: number;
+  deliveryRound: number;
+}): number {
+  const eventsCount = Math.max(0, Number.isFinite(input.eventsCount) ? input.eventsCount : 0);
+  const auditRound = Math.max(0, Number.isFinite(input.auditRound) ? input.auditRound : 0);
+  const deliveryRound = Math.max(1, Number.isFinite(input.deliveryRound) ? input.deliveryRound : 1);
+  const inferred = input.status === 'rework'
+    ? Math.max(1, auditRound - Math.max(0, deliveryRound - 1))
+    : Math.max(0, auditRound - deliveryRound);
+  return Math.max(eventsCount, inferred, input.status === 'rework' ? 1 : 0);
+}
+
 type SnapshotScopeMeta = {
   authorityScopeKey?: string;
   scopeKey?: string;
@@ -928,8 +947,8 @@ export function TaskPairStatusPanel({
     {!collapsed && <div key="expanded-body" class="task-pair-status-body"><div class="task-pair-status-rows" data-testid="task-pair-status-rows">
       {(() => { let sequence = 0; return groups.map((group) => {
         const heading = <h4>{TASK_PAIR_WAIT_KINDS.includes(group.key as typeof TASK_PAIR_WAIT_KINDS[number]) ? t(`taskPair.status.${group.key}`) : group.key === 'awaiting_brain_decision' ? t('taskPair.status.awaiting_brain_decision') : t(`taskPair.panel_group_${group.key}`)} <small>({group.rows.length})</small></h4>;
-        const content = group.rows.map((row, index) => { const payload = row.payload; const taskIdStr = String(payload.taskId); const sequenceNumber = ++sequence; const queued = group.key === 'queued'; const terminal = TASK_PAIR_TERMINAL_STATUSES.includes(payload.toStatus as TaskPairStatus); const duration = formatTaskDuration({ startedAt: row.startedAt, finishedAt: payload.finishedAt, endedAt: payload.endedAt, updatedAt: row.updatedAt, now, durationMs: payload.durationMs, terminal }, durationUnits); const title = taskPairDisplayTitle(payload.title, taskIdStr, payload.brief) ?? t('taskPair.panel_untitled'); const taskStatus = String(payload.toStatus); const reworkCount = Math.max(1, reworkCounts.get(taskIdStr) ?? 0); const auditRound = Number(payload.round ?? 0); const deliveryRound = Math.max(1, Number(payload.deliveryRound ?? 1)); const canOpenMenu = (canCloseTasks && Boolean(serverId)) || (!isMobile && isTaskPairSplittable(payload) && activeSplitTaskId !== taskIdStr); return <div class={`task-pair-status-row task-pair-chip--${taskStatus}`} data-status={taskStatus} data-task-id={taskIdStr} key={taskIdStr} onContextMenu={(e) => { if (!canOpenMenu) return; e.preventDefault(); e.stopPropagation(); const pos = clampContextMenuPosition(e.clientX, e.clientY, 210, 130); setRowContextMenu({ taskId: taskIdStr, title, status: taskStatus, terminal, payload, x: pos.x, y: pos.y }); }}>
-          <span class="task-pair-status-sequence" aria-label={`#${sequenceNumber}`}>{sequenceNumber}</span>
+        const content = group.rows.map((row, index) => { const payload = row.payload; const taskIdStr = String(payload.taskId); const sequenceNumber = ++sequence; const queued = group.key === 'queued'; const terminal = TASK_PAIR_TERMINAL_STATUSES.includes(payload.toStatus as TaskPairStatus); const duration = formatTaskDuration({ startedAt: row.startedAt, finishedAt: payload.finishedAt, endedAt: payload.endedAt, updatedAt: row.updatedAt, now, durationMs: payload.durationMs, terminal }, durationUnits); const title = taskPairDisplayTitle(payload.title, taskIdStr, payload.brief) ?? t('taskPair.panel_untitled'); const taskStatus = String(payload.toStatus); const auditRound = Number(payload.round ?? 0); const deliveryRound = Math.max(1, Number(payload.deliveryRound ?? 1)); const reworkCount = resolveTaskPairReworkCount({ eventsCount: reworkCounts.get(taskIdStr) ?? 0, status: taskStatus, auditRound, deliveryRound }); const reworkBadgeLabel = t('taskPair.panel_rework_badge_label', { count: reworkCount }); const canOpenMenu = (canCloseTasks && Boolean(serverId)) || (!isMobile && isTaskPairSplittable(payload) && activeSplitTaskId !== taskIdStr); return <div class={`task-pair-status-row task-pair-chip--${taskStatus}`} data-status={taskStatus} data-task-id={taskIdStr} key={taskIdStr} onContextMenu={(e) => { if (!canOpenMenu) return; e.preventDefault(); e.stopPropagation(); const pos = clampContextMenuPosition(e.clientX, e.clientY, 210, 130); setRowContextMenu({ taskId: taskIdStr, title, status: taskStatus, terminal, payload, x: pos.x, y: pos.y }); }}>
+          <span class={`task-pair-status-sequence${reworkCount > 0 ? ' is-reworked' : ''}`} title={reworkBadgeLabel} aria-label={reworkBadgeLabel}>{`R${reworkCount}`}</span>
           <div class="task-pair-status-row-head">
             <span class={`task-pair-status-badge task-pair-chip--${taskStatus}`}>
               <span class="task-pair-status-badge-dot" aria-hidden="true" />

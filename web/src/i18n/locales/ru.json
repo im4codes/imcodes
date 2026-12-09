@@ -5715,6 +5715,7 @@
     "panel_count_audit": "Аудит {{count}}",
     "panel_count_queued": "В очереди {{count}}",
     "panel_rework_count": "Доработок: {{count}}",
+    "panel_rework_badge_label": "Количество доработок: {{count}}",
     "panel_icon_working": "Выполняются",
     "panel_icon_audit": "На аудите",
     "panel_icon_queued": "В очереди",

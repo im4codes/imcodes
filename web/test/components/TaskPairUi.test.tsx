@@ -14,7 +14,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { TaskPairEventChip } from '../../src/components/TaskPairEventChip.js';
-import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey } from '../../src/components/TaskPairStatusPanel.js';
+import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey, resolveTaskPairReworkCount } from '../../src/components/TaskPairStatusPanel.js';
 import { resolveOrderedTaskPairRows } from '../../src/task-pair-panel-order.js';
 import { SubSessionTaskTitle } from '../../src/components/SubSessionTaskTitle.js';
 import { SupervisionTaskPairSnapshotBridge, taskConsoleStateToPairSnapshot } from '../../src/components/SupervisionTaskConsole.js';
@@ -730,8 +730,8 @@ describe('TaskPairStatusPanel', () => {
     expect(rows).toBeTruthy();
     expect(rows?.className).toContain('task-pair-status-rows');
     expect(view.container.querySelectorAll('.task-pair-status-row')).toHaveLength(30);
-    expect(view.container.querySelector('.task-pair-status-row .task-pair-status-sequence')?.textContent).toBe('1');
-    expect(view.container.querySelectorAll('.task-pair-status-sequence')[29]?.textContent).toBe('30');
+    expect(view.container.querySelector('.task-pair-status-row .task-pair-status-sequence')?.textContent).toBe('R0');
+    expect(view.container.querySelectorAll('.task-pair-status-sequence')[29]?.textContent).toBe('R0');
     expect(screen.getByText('Scrollable task 30')).toBeTruthy();
   });
   it('does not mount responsive panel effects for an ordinary chat, then activates on pair snapshot data', async () => {
@@ -1707,7 +1707,8 @@ describe('TaskPairStatusPanel', () => {
 
       const { container } = render(<TaskPairStatusPanel events={[]} serverId="s1" />);
       const rows = [...container.querySelectorAll('.task-pair-status-row')];
-      expect(rows.map((row) => row.querySelector('.task-pair-status-sequence')?.textContent)).toEqual(['1', '2', '3', '4']);
+      expect(rows.map((row) => row.querySelector('.task-pair-status-sequence')?.textContent)).toEqual(['R0', 'R0', 'R0', 'R0']);
+      expect(rows.every((row) => !row.querySelector('.task-pair-status-sequence')?.classList.contains('is-reworked'))).toBe(true);
       expect(rows.map((row) => row.querySelector('.task-pair-status-row-title')?.textContent)).toEqual([
         'No auditor task',
         'Working task',
@@ -1725,12 +1726,85 @@ describe('TaskPairStatusPanel', () => {
     }
   });
 
-  it('has panel_open_split and panel_close_split i18n keys across all seven locales', () => {
+  it('has panel_open_split, panel_close_split, and panel_rework_badge_label i18n keys across all seven locales', () => {
     const WEB = process.cwd().endsWith('/web') ? process.cwd() : join(process.cwd(), 'web');
     for (const locale of ['en', 'zh-CN', 'zh-TW', 'es', 'ru', 'ja', 'ko']) {
       const taskPair = (JSON.parse(readFileSync(join(WEB, 'src/i18n/locales', `${locale}.json`), 'utf8')) as { taskPair: Record<string, string> }).taskPair;
       expect(taskPair.panel_open_split, `${locale}.panel_open_split`).toBeTruthy();
       expect(taskPair.panel_close_split, `${locale}.panel_close_split`).toBeTruthy();
+      expect(taskPair.panel_rework_badge_label, `${locale}.panel_rework_badge_label`).toContain('{{count}}');
+    }
+  });
+
+  it('computes R<n> rework count for corner badges across events and snapshot rounds', () => {
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'queued', auditRound: 0, deliveryRound: 1 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 0, deliveryRound: 1 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'in_audit', auditRound: 1, deliveryRound: 1 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'passed', auditRound: 1, deliveryRound: 1 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'rework', auditRound: 1, deliveryRound: 1 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'in_audit', auditRound: 2, deliveryRound: 1 })).toBe(1);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'rework', auditRound: 2, deliveryRound: 1 })).toBe(2);
+    expect(resolveTaskPairReworkCount({ eventsCount: 0, status: 'working', auditRound: 1, deliveryRound: 2 })).toBe(0);
+    expect(resolveTaskPairReworkCount({ eventsCount: 2, status: 'working', auditRound: 0, deliveryRound: 1 })).toBe(2);
+
+    try {
+      (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+        authoritative: true,
+        serverId: 's-rework',
+        tasks: [
+          { taskId: 't-r0', title: 'Fresh work', status: 'working', updatedAt: 40, pair: { status: 'working', round: 0, deliveryRound: 1, executor: 'e0', auditor: 'a0' } },
+          { taskId: 't-r0-multi', title: 'Round 2 clean', status: 'working', updatedAt: 30, pair: { status: 'working', round: 1, deliveryRound: 2, executor: 'e1', auditor: 'a1' } },
+          { taskId: 't-r1-snap', title: 'Audited after 1 rework', status: 'in_audit', updatedAt: 20, pair: { status: 'in_audit', round: 2, deliveryRound: 1, executor: 'e2', auditor: 'a2' } },
+          { taskId: 't-r2-ev', title: 'Reworked twice via events', status: 'rework', updatedAt: 10, pair: { status: 'rework', round: 1, deliveryRound: 1, executor: 'e3', auditor: 'a3' } },
+        ],
+      };
+      const events = [
+        {
+          eventId: 'ev-rw-1',
+          sessionId: 's-rework',
+          ts: 1,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-r2-ev', verb: TASK_PAIR_VERBS.REWORK },
+        },
+        {
+          eventId: 'ev-rw-2',
+          sessionId: 's-rework',
+          ts: 2,
+          seq: 2,
+          epoch: 1,
+          source: 'daemon' as const,
+          confidence: 'high' as const,
+          type: TASK_PAIR_TIMELINE_EVENT,
+          payload: { taskId: 't-r2-ev', verb: TASK_PAIR_VERBS.REWORK },
+        },
+      ];
+      const { container } = render(<TaskPairStatusPanel events={events} serverId="s-rework" />);
+      const rowByTask = (id: string) => container.querySelector(`.task-pair-status-row[data-task-id="${id}"]`);
+
+      const r0Badge = rowByTask('t-r0')?.querySelector('.task-pair-status-sequence');
+      expect(r0Badge?.textContent).toBe('R0');
+      expect(r0Badge?.classList.contains('is-reworked')).toBe(false);
+
+      const r0MultiBadge = rowByTask('t-r0-multi')?.querySelector('.task-pair-status-sequence');
+      expect(r0MultiBadge?.textContent).toBe('R0');
+      expect(r0MultiBadge?.classList.contains('is-reworked')).toBe(false);
+
+      const r1Badge = rowByTask('t-r1-snap')?.querySelector('.task-pair-status-sequence');
+      expect(r1Badge?.textContent).toBe('R1');
+      expect(r1Badge?.classList.contains('is-reworked')).toBe(true);
+      expect(r1Badge?.getAttribute('aria-label')).toContain('1');
+
+      const r2Row = rowByTask('t-r2-ev');
+      const r2Badge = r2Row?.querySelector('.task-pair-status-sequence');
+      expect(r2Badge?.textContent).toBe('R2');
+      expect(r2Badge?.classList.contains('is-reworked')).toBe(true);
+      expect(r2Row?.querySelector('.task-pair-status-badge')?.textContent).toContain('2');
+    } finally {
+      delete (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot;
     }
   });
 });
