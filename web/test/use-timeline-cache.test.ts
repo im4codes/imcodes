@@ -5604,4 +5604,118 @@ describe('useTimeline window-isolated cache bounds', () => {
       else document.documentElement.setAttribute('data-native-platform', prevPlatform);
     }
   });
+
+  it('retains stale older-page invalidation across intervening forceRefresh and rejects late structured older pages across sibling same-session hooks', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue(makeEvents('deck_shared_older', 200));
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const sendTimelinePageRequest = vi.fn().mockReturnValue('req-shared-older-pretrim');
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-shared-forward-refresh');
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineRequest: vi.fn().mockReturnValue('req-hist-shared'),
+      sendTimelineHistoryRequest,
+      sendTimelinePageRequest,
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    let hookA: ReturnType<typeof useTimeline> | null = null;
+    let hookB: ReturnType<typeof useTimeline> | null = null;
+    function DualHarness() {
+      hookA = useTimeline('deck_shared_older', ws, 'srv', { isActiveSession: true, isVisible: true });
+      hookB = useTimeline('deck_shared_older', ws, 'srv', { isActiveSession: false, isVisible: true, subscriptionMode: 'summary' });
+      return null;
+    }
+
+    const view = render(h(DualHarness, null));
+    try {
+      await waitFor(() => {
+        expect(hookA?.events).toHaveLength(200);
+        expect(hookB?.events).toHaveLength(200);
+      });
+
+      // 1. Only Hook A initiates older pagination before compaction
+      act(() => {
+        hookA?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_shared_older',
+        expect.objectContaining({ beforeTs: 0 }),
+        expect.any(Number),
+      );
+
+      // 2. Memory warning compacts 0..199 -> 80..199 on both presentations
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      });
+      await waitFor(() => {
+        expect(hookA?.events).toHaveLength(120);
+        expect(hookB?.events).toHaveLength(120);
+      });
+
+      // 3. Intervening normal forceRefresh (sendForwardHistoryRequest with non-NEWER cursor) MUST NOT clear stale older tombstone
+      act(() => {
+        hookA?.forceRefresh();
+      });
+      expect(sendTimelineHistoryRequest).toHaveBeenCalledWith('deck_shared_older', expect.any(Number));
+
+      // 4. Late structured older page for pre-trim req-shared-older-pretrim broadcasts to BOTH Hook A and Hook B:
+      //    neither Hook A nor sibling Hook B may fall through to forward sync, overwrite olderCursorRef, or merge disjoint rows!
+      const ancientEvent = {
+        eventId: 'deck_shared_older-ancient-1',
+        sessionId: 'deck_shared_older',
+        ts: -25,
+        epoch: 1,
+        seq: 0,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: 'ancient-shared' },
+      };
+      putEventsSpy.mockClear();
+      await act(async () => {
+        for (const fn of [...messageListeners]) {
+          fn({
+            type: TIMELINE_MESSAGES.PAGE,
+            sessionName: 'deck_shared_older',
+            requestId: 'req-shared-older-pretrim',
+            epoch: 1,
+            events: [ancientEvent],
+            hasMore: true,
+            nextCursor: { direction: TIMELINE_CURSOR_DIRECTIONS.OLDER, beforeTs: -25 },
+          } as unknown as ServerMessage);
+        }
+      });
+      expect(putEventsSpy).toHaveBeenCalledWith([expect.objectContaining({ eventId: 'deck_shared_older-ancient-1' })]);
+      expect(hookA?.events).toHaveLength(120);
+      expect(hookB?.events).toHaveLength(120);
+      expect(hookA?.events[0]?.eventId).toBe('deck_shared_older-80');
+      expect(hookB?.events[0]?.eventId).toBe('deck_shared_older-80');
+
+      // 5. Next loadOlderEvents() on BOTH Hook A and sibling Hook B still uses compacted oldest row (beforeTs=80)
+      sendTimelinePageRequest.mockClear();
+      sendTimelinePageRequest.mockReturnValueOnce('req-shared-older-b');
+      act(() => {
+        hookB?.loadOlderEvents();
+      });
+      expect(sendTimelinePageRequest).toHaveBeenCalledWith(
+        'deck_shared_older',
+        expect.objectContaining({ beforeTs: 80 }),
+        expect.any(Number),
+      );
+    } finally {
+      view.unmount();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
 });

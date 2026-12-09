@@ -1023,6 +1023,55 @@ let prewarmGeneration = 0;
 const prewarmInFlightByKey = new Map<string, Promise<boolean>>();
 const prewarmSettledEmptyKeys = new Set<string>();
 const DEFAULT_PREWARM_TARGET_LIMIT = 32;
+const MAX_STALE_COMPACTED_OLDER_IDS_PER_KEY = 16;
+const STALE_COMPACTED_OLDER_TTL_MS = 60_000;
+const staleCompactedOlderRequestIdsByCacheKey = new Map<string, Map<string, number>>();
+
+function pruneStaleCompactedOlderMap(entries: Map<string, number>, now: number): void {
+  for (const [id, recordedAt] of entries) {
+    if (now - recordedAt > STALE_COMPACTED_OLDER_TTL_MS) {
+      entries.delete(id);
+    }
+  }
+}
+
+function markCompactedOlderRequestStale(cacheKey: string | null | undefined, requestId: string): void {
+  if (!cacheKey || !requestId) return;
+  const now = Date.now();
+  let entries = staleCompactedOlderRequestIdsByCacheKey.get(cacheKey);
+  if (!entries) {
+    entries = new Map();
+    staleCompactedOlderRequestIdsByCacheKey.set(cacheKey, entries);
+  }
+  pruneStaleCompactedOlderMap(entries, now);
+  entries.delete(requestId);
+  entries.set(requestId, now);
+  while (entries.size > MAX_STALE_COMPACTED_OLDER_IDS_PER_KEY) {
+    const oldest = entries.keys().next().value;
+    if (oldest === undefined) break;
+    entries.delete(oldest);
+  }
+}
+
+function clearCompactedOlderRequestStale(cacheKey: string | null | undefined, requestId: string): void {
+  if (!cacheKey || !requestId) return;
+  const entries = staleCompactedOlderRequestIdsByCacheKey.get(cacheKey);
+  if (!entries) return;
+  entries.delete(requestId);
+  if (entries.size === 0) staleCompactedOlderRequestIdsByCacheKey.delete(cacheKey);
+}
+
+function isCompactedOlderRequestStale(cacheKey: string | null | undefined, requestId: string | undefined): boolean {
+  if (!cacheKey || !requestId) return false;
+  const entries = staleCompactedOlderRequestIdsByCacheKey.get(cacheKey);
+  if (!entries) return false;
+  pruneStaleCompactedOlderMap(entries, Date.now());
+  if (entries.size === 0) {
+    staleCompactedOlderRequestIdsByCacheKey.delete(cacheKey);
+    return false;
+  }
+  return entries.has(requestId);
+}
 
 /** Normalize text for echo comparison: strip prompt prefixes, collapse whitespace. */
 function normalizeForEcho(text: string): string {
@@ -1039,6 +1088,7 @@ function clearEvictedCacheKeyState(cacheKey: string): void {
   lastWrittenTimelineSnapshotTails.delete(cacheKey);
   verifiedCursorByCacheKey.delete(cacheKey);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
+  staleCompactedOlderRequestIdsByCacheKey.delete(cacheKey);
   prewarmSettledEmptyKeys.delete(cacheKey);
   evictTimelineStoreIfIdle(cacheKey);
 }
@@ -1102,6 +1152,7 @@ export function pruneIdleTimelineCaches(activeKeys?: ReadonlySet<string>): strin
     ...pendingTimelineCacheIngests.keys(),
     ...verifiedCursorByCacheKey.keys(),
     ...unverifiedLiveEventIdsByCacheKey.keys(),
+    ...staleCompactedOlderRequestIdsByCacheKey.keys(),
   ]);
   const evicted: string[] = [];
   for (const key of candidateKeys) {
@@ -1260,6 +1311,7 @@ function resetTransientTimelineState(cacheKey: string): void {
   eventsCache.delete(cacheKey);
   verifiedCursorByCacheKey.delete(cacheKey);
   unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
+  staleCompactedOlderRequestIdsByCacheKey.delete(cacheKey);
   getTimelineStore(cacheKey).reset();
 }
 
@@ -2577,6 +2629,7 @@ export function __resetTimelineCacheForTests(): void {
   eventsCache.clear();
   verifiedCursorByCacheKey.clear();
   unverifiedLiveEventIdsByCacheKey.clear();
+  staleCompactedOlderRequestIdsByCacheKey.clear();
   incognitoCacheState.clear();
   clearIncognitoTimelineRegistry();
   cacheListeners.clear();
@@ -3623,7 +3676,6 @@ export function useTimeline(
   const replayRequestIdRef = useRef<string | null>(null);
   const historyRequestIdRef = useRef<string | null>(null);
   const olderRequestIdRef = useRef<string | null>(null);
-  const staleOlderRequestIdsRef = useRef<Set<string>>(new Set());
   const olderCursorRef = useRef<TimelineCursor | null>(null);
   // Tracks the last newer cursor put on the wire.  A filtered summary page
   // can contain no events while still reporting hasMore; repeating its cursor
@@ -3782,7 +3834,6 @@ export function useTimeline(
     } else {
       // A fresh tail/bootstrap starts a new paging chain.
       newerCursorKeyRef.current = null;
-    staleOlderRequestIdsRef.current.clear();
     }
     // Keep every daemon history/page request on the shared 200-event wire
     // budget, even legacy callers that still pass MAX_MEMORY_EVENTS (300).
@@ -4032,11 +4083,7 @@ export function useTimeline(
       eventsRef.current = compactedEvents;
       setEvents(compactedEvents);
       if (olderRequestIdRef.current) {
-        staleOlderRequestIdsRef.current.add(olderRequestIdRef.current);
-        if (staleOlderRequestIdsRef.current.size > 16) {
-          const oldest = staleOlderRequestIdsRef.current.values().next().value;
-          if (oldest !== undefined) staleOlderRequestIdsRef.current.delete(oldest);
-        }
+        markCompactedOlderRequestStale(cacheKey, olderRequestIdRef.current);
         resetOlderState();
         updateHistoryStep('older', 'done', 'older');
       }
@@ -4059,7 +4106,6 @@ export function useTimeline(
     // seed effect has no work to do (for example a cold cache or disabled
     // history branch).
     newerCursorKeyRef.current = null;
-    staleOlderRequestIdsRef.current.clear();
     if (!sessionId) {
       scopeGenerationRef.current += 1;
       setLoading(false);
@@ -5368,7 +5414,7 @@ export function useTimeline(
     });
     setLoadingOlder(true);
     const reqId = ws.sendTimelinePageRequest(sessionId, cursor, MAX_MEMORY_EVENTS);
-    if (reqId) staleOlderRequestIdsRef.current.delete(reqId);
+    if (reqId) clearCompactedOlderRequestStale(cacheKeyRef.current, reqId);
     olderRequestIdRef.current = reqId;
     // Timeout: if response never arrives (packet loss, disconnect), reset after 10s
     if (olderTimeoutRef.current) clearTimeout(olderTimeoutRef.current);
@@ -7230,10 +7276,10 @@ export function useTimeline(
           || responseState === 'deferred'
           || responseState === 'canceled';
 
-        // Ignore late older-pagination responses invalidated by RAM compaction so they
-        // cannot overwrite the compacted cursor/hasOlderHistory or fall through to forward sync.
-        if (msg.requestId && staleOlderRequestIdsRef.current.has(msg.requestId)) {
-          staleOlderRequestIdsRef.current.delete(msg.requestId);
+        // Ignore late older-pagination responses invalidated by RAM compaction across
+        // ALL mounted presentations sharing this cacheKey (do NOT delete on first read),
+        // persisting arrived rows to IDB without leaving a RAM hole or falling through to forward sync.
+        if (isCompactedOlderRequestStale(cacheKeyRef.current, msg.requestId)) {
           if (acceptedEvents.length > 0) idbPutEvents(acceptedEvents);
           return;
         }
