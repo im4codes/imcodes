@@ -107,9 +107,15 @@ describe('implementation-activity per-event cost on a production-shaped supervis
     // createAssignment changed membership: the answer flips immediately.
     expect(registry.hasActiveImplementerAssignment(LIVE_WORKER)).toBe(true);
 
+    // Warm SQLite statement cache and V8 JIT before steady-state measurement.
+    for (let i = 0; i < 10; i += 1) {
+      registry.listTasksWithActiveImplementerAssignments({
+        projectName: PROJECT, sessionName: LIVE_WORKER,
+      });
+    }
     const times = measure(() => registry.listTasksWithActiveImplementerAssignments({
       projectName: PROJECT, sessionName: LIVE_WORKER,
-    }), 400);
+    }), 2000);
     const result = registry.listTasksWithActiveImplementerAssignments({ projectName: PROJECT, sessionName: LIVE_WORKER });
     expect(result.map((entry) => entry.taskId)).toEqual(['tsk_perflive0001']);
     expect(result[0]!.assignments.map((entry) => entry.assignmentId)).toEqual(['asg_perflive0001']);
