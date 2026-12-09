@@ -2015,6 +2015,110 @@ describe('pure in-memory server-stateful opaque tree turn grants', () => {
         sessionName: cliSession,
       });
       expect(raceEligibility).toEqual({ ok: false, reason: 'participant_turn_forbidden' });
+
+      // 9. Personal-shared host (server_shares -> personalSharesPresent=true) WITH cli_control_enabled = TRUE
+      //    MUST recover via absent_owner across pods/restarts when no participant turn is active,
+      //    and STILL fail closed when participant grant is active or cli_control_enabled = FALSE.
+      const personalShareId = `sh-cli-personal-${tag}`;
+      try {
+        await createOrUpdateShare(db, {
+          id: personalShareId,
+          target: { kind: 'server', serverId: M_CLI_TEAM },
+          targetUserId: PART_P1,
+          role: 'participant',
+          createdBy: OWNER_O,
+          now: Date.now(),
+        });
+        const cliPersonalRes = await app.request(`/api/server/${M_CLI_TEAM}/cli-control/daemon`, { headers: daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM) });
+        expect(cliPersonalRes.status).toBe(200);
+        await expect(cliPersonalRes.json()).resolves.toEqual({
+          ok: true,
+          serverId: M_CLI_TEAM,
+          enabled: true,
+          sharedHost: true,
+          personalSharesPresent: true,
+        });
+
+        clearTurnAuthorityGrantsForTests();
+        const ownerTokWithPersonalShare = await issueOwnerMachineAuthorityForSession(db, {
+          actorUserId: OWNER_O,
+          sourceServerId: M_CLI_TEAM,
+          sessionName: cliSession,
+          projectName: `pcli_${tag}`,
+          actionId: 'owner-cli-personal-share',
+        });
+        expect(ownerTokWithPersonalShare).toBeTruthy();
+        clearTurnAuthorityGrantsForTests();
+
+        const reqCliPersonal = `req-clipers-${randomHex(4)}`;
+        dCliTeam.emit('message', Buffer.from(JSON.stringify({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+          requestId: reqCliPersonal,
+          sessionName: cliSession,
+          rootSessionName: cliSession,
+          staleTokenHash: sha256(ownerTokWithPersonalShare!),
+        })), false);
+        expect(await waitForAck(dCliTeam, reqCliPersonal)).toEqual({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId: reqCliPersonal,
+          ok: true,
+          mode: 'absent_owner',
+        });
+        clearTurnAuthorityGrantsForTests();
+        expect((await pfApp.request('/api/machines', { headers: daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM) })).status).toBe(200);
+        expect((await pfApp.request(`/api/machine/computer-use?serverId=${CTL_TEAM_NODE.id}`, {
+          method: 'POST',
+          headers: { ...daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM), 'content-type': 'application/json' },
+          body: JSON.stringify({ tool: 'list_apps' }),
+        })).status).toBe(200);
+        expect((await pfApp.request(`/api/machine/exec?serverId=${CTL_TEAM_NODE.id}`, {
+          method: 'POST',
+          headers: { ...daemonHeaders(M_CLI_TEAM, TOK_CLI_TEAM), 'content-type': 'application/json' },
+          body: JSON.stringify({ command: 'echo ok' }),
+        })).status).toBe(200);
+
+        const partOnCli = await issueSharedMachineAuthorityForSession(db, {
+          actorUserId: PART_P1,
+          sourceServerId: M_CLI_TEAM,
+          sessionName: cliSession,
+          shareTarget: { kind: 'server', serverId: M_CLI_TEAM },
+          actionId: 'part-on-cli-personal',
+        });
+        expect(partOnCli).toBeTruthy();
+        const reqCliPart = `req-clipart-${randomHex(4)}`;
+        dCliTeam.emit('message', Buffer.from(JSON.stringify({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+          requestId: reqCliPart,
+          sessionName: cliSession,
+          rootSessionName: cliSession,
+          staleTokenHash: sha256(partOnCli!),
+        })), false);
+        expect(await waitForAck(dCliTeam, reqCliPart)).toEqual({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId: reqCliPart,
+          ok: false,
+          reason: 'participant_turn_forbidden',
+        });
+
+        clearTurnAuthorityGrantsForTests();
+        await db.execute(`UPDATE servers SET cli_control_enabled = FALSE WHERE id = $1`, [M_CLI_TEAM]);
+        const reqCliPersDis = `req-clipersdis-${randomHex(4)}`;
+        dCliTeam.emit('message', Buffer.from(JSON.stringify({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH,
+          requestId: reqCliPersDis,
+          sessionName: cliSession,
+          rootSessionName: cliSession,
+          staleTokenHash: sha256(ownerTokWithPersonalShare!),
+        })), false);
+        expect(await waitForAck(dCliTeam, reqCliPersDis)).toEqual({
+          type: DAEMON_MSG.TURN_AUTHORITY_REFRESH_ACK,
+          requestId: reqCliPersDis,
+          ok: false,
+          reason: 'shared_tree_turn_unverified',
+        });
+      } finally {
+        await db.execute(`DELETE FROM server_shares WHERE id = $1`, [personalShareId]);
+      }
     } finally {
       dShared.close();
       dPriv.close();

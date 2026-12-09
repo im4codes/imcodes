@@ -591,10 +591,7 @@ export async function resolveOwnerRefreshEligibility(
   if (!Array.isArray(shareRows) || shareRows.length === 0 || typeof shareRows[0]?.shared !== 'boolean') {
     return { ok: false, reason: 'unavailable' };
   }
-  if (shareRows[0].shared) {
-    return { ok: false, reason: 'shared_tree_turn_unverified' };
-  }
-  const hostExposed = await isSharedOrContributedServer(db, input.serverId, now);
+  const hostExposed = shareRows[0].shared || await isSharedOrContributedServer(db, input.serverId, now);
   if (hostExposed) {
     const cliPolicy = await resolveHostCliControlPolicy(db, {
       sourceServerId: input.serverId,
