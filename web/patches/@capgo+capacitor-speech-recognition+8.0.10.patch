@@ -168,7 +168,7 @@ index 51823fa..b920374 100644
 +                self.activeCall = nil
 +                pendingCall.reject("Speech recognition stopped.")
 +            }
-+            self.cleanupRecognitionOnMain(notifyStop: true)
++            self.cleanupRecognitionOnMain(notifyStop: true, stopReason: "user_stop")
 +            call.resolve()
 +        }
      }
@@ -274,7 +274,7 @@ index 51823fa..b920374 100644
 -                if result.isFinal {
 -                    self.cleanupRecognition(notifyStop: true)
 +                    if isFinal {
-+                        self.cleanupRecognitionOnMain(notifyStop: true)
++                        self.cleanupRecognitionOnMain(notifyStop: true, stopReason: "final")
 +                    }
                  }
              }
@@ -341,14 +341,14 @@ index 51823fa..b920374 100644
  
 -    private func cleanupRecognition(notifyStop: Bool) {
 -        DispatchQueue.main.async {
-+    private func cleanupRecognitionOnMain(notifyStop: Bool) {
++    private func cleanupRecognitionOnMain(notifyStop: Bool, stopReason: String? = nil) {
 +        performOnMain {
              CAPLog.print("[SpeechRecognition] Cleaning up recognition resources")
 +            self.activeSessionToken = nil
              if self.audioEngine.isRunning {
                  self.audioEngine.stop()
              }
-@@ -234,17 +329,32 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -234,17 +329,36 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
              self.currentOptions = nil
              self.activeCall = nil
  
@@ -358,7 +358,12 @@ index 51823fa..b920374 100644
 +            }
 +
              if notifyStop {
-                 self.notifyListeners("listeningState", data: ["status": "stopped"])
+-                self.notifyListeners("listeningState", data: ["status": "stopped"])
++                var data: [String: Any] = ["status": "stopped"]
++                if let stopReason {
++                    data["reason"] = stopReason
++                }
++                self.notifyListeners("listeningState", data: data)
              }
          }
      }
@@ -381,7 +386,7 @@ index 51823fa..b920374 100644
 +            } else {
 +                self.notifyListeners("recognitionError", data: ["message": error.localizedDescription])
 +            }
-+            self.notifyListeners("listeningState", data: ["status": "stopped"])
++            self.notifyListeners("listeningState", data: ["status": "stopped", "reason": "error"])
          }
      }
  

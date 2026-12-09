@@ -480,5 +480,9 @@ describe('shared native voice bridge', () => {
     // Both permission denied & granted callbacks validate activeSessionToken == sessionToken before mutating/cleaning
     expect(patch).toContain('guard self.activeSessionToken == sessionToken else');
     expect(patch).toContain('guard self.activeSessionToken == sessionToken, !self.isStoppingManually else');
+    // Normal final / manual stop emit explicit reason markers so JS can distinguish unexpected silent crashes
+    expect(patch).toContain('stopReason: "user_stop"');
+    expect(patch).toContain('stopReason: "final"');
+    expect(patch).toContain('"reason": "error"');
   });
 });

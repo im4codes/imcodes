@@ -1695,7 +1695,7 @@ describe('Web Mobile final drain', () => {
       expect(sessionARemoveCount).toBe(4);
 
       // 1. Real native stopped event starts an ordinary stop drain that hangs.
-      listeners.listeningState?.({ status: 'stopped' });
+      listeners.listeningState?.({ status: 'stopped', reason: 'final' });
       expect(speechApi.stop).toHaveBeenCalledTimes(1);
 
       // 2. Abort retires session A and detaches session A listener handles immediately even while oldStop is still hung.

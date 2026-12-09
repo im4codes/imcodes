@@ -491,23 +491,30 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
     const startOrder = bridges.platform.start.mock.invocationCallOrder[0]!;
     expect(releaseOrder).toBeLessThan(startOrder);
 
-    // 2. Async recognitionError after start() already resolved surfaces error in VoiceOverlay (not silent reset!)
+    // 2. Async recognitionError after start() already resolved surfaces error in VoiceOverlay (not silent reset!) & deduplicates following stopped
     bridges.platform.listeners.recognitionError?.({ message: 'Recognizer crashed offline' });
-    bridges.platform.listeners.listeningState?.({ status: 'stopped' });
+    bridges.platform.listeners.listeningState?.({ status: 'stopped', reason: 'error' });
     await waitFor(() => expect(screen.getByText(/Recognizer crashed offline/)).toBeTruthy());
 
-    // 3. Normal spontaneous OS stop without recognitionError resets cleanly without spurious error alert
+    // 3. Unexpected stopped AFTER capture started without recognitionError/reason and zero transcript (legacy unpatched shell) MUST surface error instead of silent idle reset
     fireEvent.click(mic(), { detail: 1 });
     await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
     bridges.platform.listeners.listeningState?.({ status: 'stopped' });
+    await waitFor(() => expect(screen.getByText(/Speech recognition stopped unexpectedly/)).toBeTruthy());
+
+    // 4. Clean natural completion with explicit reason ('final') & empty text resets cleanly without spurious error alert
+    fireEvent.click(mic(), { detail: 1 });
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
+    bridges.platform.listeners.listeningState?.({ status: 'stopped', reason: 'final' });
     await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
     expect(document.querySelector('.voice-overlay-error')).toBeNull();
 
-    // 4. Intentional user stop on @capgo with no speech MUST NOT trigger a spurious error message
+    // 5. Intentional user stop on @capgo with no speech MUST NOT trigger a spurious error message
     bridges.platform.stop.mockClear();
     fireEvent.click(mic(), { detail: 1 });
-    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(bridges.platform.start).toHaveBeenCalledTimes(4));
     await waitFor(() => expect(VoiceInput.isListening()).toBe(true));
     fireEvent.click(mic(), { detail: 1 }); // user intentionally taps stop
     await waitFor(() => expect(bridges.platform.stop).toHaveBeenCalledTimes(1));

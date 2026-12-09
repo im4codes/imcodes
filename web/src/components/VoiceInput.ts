@@ -1676,7 +1676,7 @@ async function attachSessionListeners(
       recordOwnerAudioLevel(session.owner, level);
       _onLevel?.(level);
     }],
-    ['listeningState', (data: { status?: string; variant?: string }) => {
+    ['listeningState', (data: { status?: string; variant?: string; reason?: string }) => {
       if (!isSessionLive() || generation !== _generation) return;
       if (data.status === 'loading') {
         const variant = typeof data.variant === 'string' ? data.variant : undefined;
@@ -1705,6 +1705,7 @@ async function attachSessionListeners(
         return;
       }
       setModelLoadingState(false);
+      const isExplicitCleanStop = data.reason === 'final' || data.reason === 'user_stop';
       if (session.primed) {
         const hadCapture = session.captureStarted || session.text !== null;
         const bufferedText = session.text;
@@ -1714,6 +1715,7 @@ async function attachSessionListeners(
           && !session.stopStarted
           && !session.aborted
           && !session.owner.normalStopRequested
+          && !isExplicitCleanStop
           && (!bufferedText || !bufferedText.trim()),
         );
         const primedError = session.recognitionError ?? _lastError;
@@ -1748,6 +1750,21 @@ async function attachSessionListeners(
         setOwnerListening(session.owner, false);
         retireOwner(session.owner);
         return;
+      }
+      if (
+        recognition === getPlatformFallbackSpeechRecognition()
+        && session.captureStarted
+        && !session.stopStarted
+        && !session.owner.normalStopRequested
+        && !session.aborted
+        && !session.errorReported
+        && !_lastError
+        && !isExplicitCleanStop
+        && (!session.text || !session.text.trim())
+      ) {
+        session.errorReported = true;
+        session.recognitionError = 'Speech recognition stopped unexpectedly';
+        reportOwnerError(session.owner, 'Speech recognition stopped unexpectedly');
       }
       // Serialize cleanup with the next start; a late stopped event from this
       // recognizer cannot tear down a new language session.
