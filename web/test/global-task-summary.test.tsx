@@ -1216,4 +1216,239 @@ describe('GlobalTaskModeView smart summaries', () => {
       rectSpy.mockRestore();
     }
   });
+
+  it('aborts queued cards and queued overview on same-tick IO scroll before passive cleanup, and re-measures on delayed Pro unlock slot mount', async () => {
+    const pendingByTask = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const summarizeTaskSummary = vi.fn(async ({ taskId }: { taskId: string }) => new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+      pendingByTask.set(taskId, resolve);
+    }));
+    const pendingOverviews: Array<{
+      items: Array<{ taskId?: string; state: string; stage?: string }>;
+      resolve: (v: { summary?: string; summarized?: boolean }) => void;
+    }> = [];
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ taskId?: string; state: string; stage?: string }> }) => (
+      new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        pendingOverviews.push({ items, resolve });
+      })
+    ));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: false, verified: true, isTrialEligible: true })),
+        },
+      },
+    });
+
+    type Obs = { callback: IntersectionObserverCallback; disconnected: boolean };
+    const observers: Obs[] = [];
+    class MockIO implements IntersectionObserver {
+      readonly root = null;
+      readonly rootMargin = '0px';
+      readonly thresholds = [0.01];
+      private readonly rec: Obs;
+      constructor(cb: IntersectionObserverCallback) {
+        this.rec = { callback: cb, disconnected: false };
+        observers.push(this.rec);
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn(() => {
+        this.rec.disconnected = true;
+      });
+      takeRecords = vi.fn(() => []);
+    }
+    vi.stubGlobal('IntersectionObserver', MockIO);
+
+    let mode: 'same-tick' | 'pro-slot' = 'same-tick';
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (mode === 'same-tick') {
+        if (this.classList.contains('global-task-mode-body')) {
+          return { top: 0, bottom: 320, height: 320, left: 0, right: 360, width: 360, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+        }
+        const key = this.getAttribute('data-task-summary-key');
+        if (key) {
+          const m = /(\d+)$/.exec(key);
+          const idx = m ? Number(m[1]) : 0;
+          const top = idx * 110;
+          return { top, bottom: top + 96, height: 96, left: 0, right: 360, width: 360, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+        }
+        return { top: 0, bottom: 0, height: 0, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+
+      // 'pro-slot': delayed Pro unlock mounts 58px overview slot above body, pushing edge card 2 from 300 -> 358 (>320)!
+      const slotMounted = Boolean(document.querySelector('[data-testid="task-mode-live-overview-slot"]'));
+      const shift = slotMounted ? 58 : 0;
+      if (this.classList.contains('global-task-mode-body')) {
+        return { top: shift, bottom: 320, height: 320 - shift, left: 0, right: 360, width: 360, x: 0, y: shift, toJSON: () => ({}) } as DOMRect;
+      }
+      const key = this.getAttribute('data-task-summary-key');
+      if (key) {
+        const m = /(\d+)$/.exec(key);
+        const idx = m ? Number(m[1]) : 0;
+        const baseTop = idx === 2 ? 300 : idx * 110;
+        const top = baseTop + shift;
+        return { top, bottom: top + 96, height: 96, left: 0, right: 360, width: 360, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      }
+      return { top: 0, bottom: 0, height: 0, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+
+    try {
+      const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+      const syncTasks = Array.from({ length: 6 }, (_, idx) => ({
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: `deck_sync_${idx}`,
+        brainLabel: `S${idx}`,
+        taskId: `tsk_sync_${idx}`,
+        title: `Sync task ${idx}`,
+        status: 'working',
+        flags: [] as string[],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: `Sync live ${idx}`,
+        createdAt: 100 + idx,
+        updatedAt: 900 - idx,
+        isTerminal: false,
+        needsAttention: false,
+      }));
+      globalTaskModeStore.setState({
+        loading: false,
+        connected: true,
+        connecting: false,
+        servers: [{ id: 'srv-1', name: 'M3', online: true }],
+        brains: [],
+        tasks: syncTasks,
+      });
+
+      const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+      await waitFor(() => {
+        expect(pendingByTask.has('tsk_sync_0')).toBe(true);
+        expect(pendingByTask.has('tsk_sync_1')).toBe(true);
+        expect(pendingOverviews).toHaveLength(1);
+      });
+
+      // Saturate overview concurrency (max=2) with a second distinct subset via scroll so #3 is queued, then scroll again SAME TICK
+      const obs1 = observers[observers.length - 1]!;
+      const syncEl = (idx: number) => document.querySelector(`[data-testid="task-mode-card-tsk_sync_${idx}"]`)!;
+      await act(async () => {
+        obs1.callback(
+          [
+            { target: syncEl(0), isIntersecting: false } as unknown as IntersectionObserverEntry,
+            { target: syncEl(3), isIntersecting: true } as unknown as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+      });
+      await waitFor(() => expect(pendingOverviews).toHaveLength(2));
+
+      // Queue a 3rd overview subset [2, 3, 4] in liveOverviewScope.waitQueue while slots 1 & 2 are still busy
+      await act(async () => {
+        obs1.callback(
+          [
+            { target: syncEl(1), isIntersecting: false } as unknown as IntersectionObserverEntry,
+            { target: syncEl(4), isIntersecting: true } as unknown as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+      });
+      // Still only 2 native overview calls started ([0,1,2] & [1,2,3]); [2,3,4] is sitting in waitQueue
+      expect(pendingOverviews).toHaveLength(2);
+
+      // Now trigger IO callback to [3, 4, 5] WITHOUT act() flush and resolve 0, 1, and both overview calls in the SAME tick!
+      obs1.callback(
+        [
+          { target: syncEl(2), isIntersecting: false } as unknown as IntersectionObserverEntry,
+          { target: syncEl(5), isIntersecting: true } as unknown as IntersectionObserverEntry,
+        ],
+        {} as IntersectionObserver,
+      );
+      pendingByTask.get('tsk_sync_0')!({ summary: 'AI 0', summarized: true });
+      pendingByTask.get('tsk_sync_1')!({ summary: 'AI 1', summarized: true });
+      pendingOverviews[0]!.resolve({ summary: 'Old ov 0', summarized: true });
+      pendingOverviews[1]!.resolve({ summary: 'Old ov 1', summarized: true });
+
+      await waitFor(() => {
+        expect(pendingByTask.has('tsk_sync_3')).toBe(true);
+        expect(pendingByTask.has('tsk_sync_4')).toBe(true);
+      });
+      pendingByTask.get('tsk_sync_3')!({ summary: 'AI 3', summarized: true });
+      pendingByTask.get('tsk_sync_4')!({ summary: 'AI 4', summarized: true });
+      await waitFor(() => expect(pendingByTask.has('tsk_sync_5')).toBe(true));
+      pendingByTask.get('tsk_sync_5')!({ summary: 'AI 5', summarized: true });
+
+      // Stale queued tsk_sync_2 MUST NEVER have invoked summarizeTaskSummary!
+      expect(summarizeTaskSummary.mock.calls.map(([a]) => (a as { taskId: string }).taskId)).not.toContain('tsk_sync_2');
+      // Overview banner settles on latest subset [3, 4, 5], not stale [0..2] or [1, 2, 3]
+      await waitFor(() => expect(pendingOverviews.length).toBeGreaterThanOrEqual(3));
+      const latestOv = pendingOverviews[pendingOverviews.length - 1]!;
+      expect(latestOv.items.map((i) => i.taskId)).toEqual(['tsk_sync_3', 'tsk_sync_4', 'tsk_sync_5']);
+      await act(async () => {
+        latestOv.resolve({ summary: 'Latest 3-5', summarized: true });
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Latest 3-5');
+      });
+
+      // Part B: delayed Pro unlock mounts overview slot, pushing edge card tsk_slot_2 out of viewport BEFORE IO callback
+      mode = 'pro-slot';
+      summarizeTaskSummary.mockClear();
+      pendingByTask.clear();
+      pendingOverviews.length = 0;
+
+      const slotTasks = [0, 1, 2].map((idx) => ({
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: `deck_slot_${idx}`,
+        brainLabel: `L${idx}`,
+        taskId: `tsk_slot_${idx}`,
+        title: `Slot task ${idx}`,
+        status: 'working',
+        flags: [] as string[],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: `Slot live ${idx}`,
+        createdAt: 100 + idx,
+        updatedAt: 900 - idx,
+        isTerminal: false,
+        needsAttention: false,
+      }));
+
+      await act(async () => {
+        globalTaskModeStore.setState({ tasks: slotTasks });
+        view.rerender(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked={false} />);
+      });
+      expect(summarizeTaskSummary).not.toHaveBeenCalled();
+
+      // Delayed Pro unlock -> mounts 58px overview slot -> must re-measure BEFORE firing summaries -> only tsk_slot_0 and 1 run!
+      await act(async () => {
+        view.rerender(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+      });
+      await waitFor(() => {
+        expect(pendingByTask.has('tsk_slot_0')).toBe(true);
+        expect(pendingByTask.has('tsk_slot_1')).toBe(true);
+        expect(pendingOverviews).toHaveLength(1);
+      });
+      expect(summarizeTaskSummary.mock.calls.map(([a]) => (a as { taskId: string }).taskId)).toEqual([
+        'tsk_slot_0',
+        'tsk_slot_1',
+      ]);
+      expect(pendingOverviews[0]!.items.map((i) => i.taskId)).toEqual(['tsk_slot_0', 'tsk_slot_1']);
+
+      // Disconnected old observer callback must NOT overwrite current measurement or launch tsk_slot_2
+      const slotEl2 = document.querySelector('[data-testid="task-mode-card-tsk_slot_2"]')!;
+      obs1.callback([{ target: slotEl2, isIntersecting: true } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+      await Promise.resolve();
+      expect(summarizeTaskSummary.mock.calls.some(([a]) => (a as { taskId: string }).taskId === 'tsk_slot_2')).toBe(false);
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
 });

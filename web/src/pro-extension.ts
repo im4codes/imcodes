@@ -864,6 +864,7 @@ export function getCachedNativeProLiveOverview(
 export async function summarizeLiveOverviewViaNativePro(
   items: ReadonlyArray<NativeProLiveActivityItem | NativeProLiveOverviewItemInput>,
   locale?: string,
+  options?: NativeProTaskSummaryCallOptions,
 ): Promise<NativeProTaskSummaryResult> {
   if (!Array.isArray(items) || items.length === 0) {
     return { summary: '', summarized: false };
@@ -879,7 +880,7 @@ export async function summarizeLiveOverviewViaNativePro(
   return runCachedNativeProSummary(scope, key, '', () => overviewFn({
     items: [...items],
     ...(cleanLocale ? { locale: cleanLocale } : {}),
-  }));
+  }), options);
 }
 
 export async function updateNativeProLiveActivity(
