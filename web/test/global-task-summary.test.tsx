@@ -1,5 +1,5 @@
 /** @vitest-environment jsdom */
-import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanGlobalTaskCardSummary } from '../../shared/global-task-mode.js';
 import en from '../src/i18n/locales/en.json';
@@ -64,6 +64,7 @@ describe('cleanGlobalTaskCardSummary', () => {
 
 describe('GlobalTaskModeView smart summaries', () => {
   beforeEach(() => {
+    sessionStorage.clear();
     clearGlobalTaskModeSessionState();
     resetNativeProTaskSummaryCacheForTesting();
     vi.unstubAllGlobals();
@@ -72,6 +73,7 @@ describe('GlobalTaskModeView smart summaries', () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+    sessionStorage.clear();
     clearGlobalTaskModeSessionState();
     resetNativeProTaskSummaryCacheForTesting();
     vi.unstubAllGlobals();
@@ -1450,5 +1452,134 @@ describe('GlobalTaskModeView smart summaries', () => {
     } finally {
       rectSpy.mockRestore();
     }
+  });
+
+  it('shows icon-only Crown AI badges solely on genuinely AI-summarized surfaces and manages Task Mode Pro guide lifecycle', async () => {
+    const openPaywall = vi.fn(async () => ({ unlocked: false }));
+    const openSettings = vi.fn(async () => ({ opened: true }));
+    const summarizeTaskSummary = vi.fn(async ({ rawText }: { rawText: string }) => {
+      if (rawText.includes('Audit raw')) return { summary: 'Concise AI audit verdict', summarized: true };
+      if (rawText.includes('Brain raw')) return { summary: 'Concise AI brain update', summarized: true };
+      return { summarized: false };
+    });
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Concise live overview summary', summarized: true }));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          openPaywall,
+          openSettings,
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      latestBrainTexts: {
+        [brainKey('srv-1', 'deck_cd_brain')]: {
+          serverId: 'srv-1',
+          sessionName: 'deck_cd_brain',
+          text: 'Brain raw update text',
+          eventId: 'evt-1',
+          updatedAt: 500,
+        },
+      },
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_crown_1',
+          title: 'Crown task',
+          status: 'blocked',
+          flags: ['blocked'],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Fallback deterministic live note',
+          lastAudit: {
+            verb: 'REWORK',
+            round: 1,
+            counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+            blocking: ['P0'],
+            blockingCount: 1,
+            findingsCount: 1,
+            summary: 'Audit raw finding details',
+          },
+          createdAt: 100,
+          updatedAt: 900,
+          isTerminal: false,
+          needsAttention: true,
+        },
+      ],
+    });
+
+    // 1. Locked Pro on native plugin -> non-blocking guide + header button, NO fake AI Crown badges
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked={false} />);
+    const headerProBtn = await screen.findByTestId('task-mode-pro-btn');
+    expect(headerProBtn.className).toContain('is-pro-locked');
+    expect(headerProBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
+    const guide = screen.getByTestId('task-mode-pro-guide');
+    expect(guide).toBeTruthy();
+
+    fireEvent.click(headerProBtn);
+    await waitFor(() => expect(openPaywall).toHaveBeenCalledWith({ reason: 'task_mode_header' }));
+
+    fireEvent.click(screen.getByTestId('task-mode-pro-guide-cta'));
+    await waitFor(() => expect(openPaywall).toHaveBeenCalledWith({ reason: 'task_mode_overview' }));
+
+    expect(screen.queryByTestId('task-mode-audit-ai-badge-tsk_crown_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-live-ai-badge-tsk_crown_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-brain-ai-badge-tsk_crown_1')).toBeNull();
+    expect(screen.queryByTestId('task-mode-overview-ai-badge')).toBeNull();
+
+    // Dismissing guide hides it cleanly
+    fireEvent.click(screen.getByTestId('task-mode-pro-guide-dismiss'));
+    expect(screen.queryByTestId('task-mode-pro-guide')).toBeNull();
+
+    // 2. Unlock Pro -> AI audit, AI brain preview, AI overview show icon-only Crown badge; non-AI liveSummary shows NO Crown badge
+    view.rerender(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await waitFor(() => {
+      expect(screen.getByTestId('task-mode-audit-ai-badge-tsk_crown_1')).toBeTruthy();
+      expect(screen.getByTestId('task-mode-brain-ai-badge-tsk_crown_1')).toBeTruthy();
+      expect(screen.getByTestId('task-mode-overview-ai-badge')).toBeTruthy();
+    });
+    expect(screen.queryByTestId('task-mode-live-ai-badge-tsk_crown_1')).toBeNull();
+
+    for (const id of [
+      'task-mode-audit-ai-badge-tsk_crown_1',
+      'task-mode-brain-ai-badge-tsk_crown_1',
+      'task-mode-overview-ai-badge',
+    ]) {
+      const badge = screen.getByTestId(id);
+      expect(badge.textContent).toBe('');
+      expect(badge.querySelector('.pro-crown-glyph')).not.toBeNull();
+    }
+    const overviewEl = screen.getByTestId('task-mode-live-overview');
+    expect(overviewEl.textContent).toBe('Concise live overview summary');
+    expect(overviewEl.textContent).not.toContain('[');
+    expect(overviewEl.textContent).not.toContain(']');
+    expect(overviewEl.textContent).not.toContain('AI');
+    expect(screen.getByTestId('task-mode-pro-btn').className).toContain('is-pro-unlocked');
+
+    fireEvent.click(screen.getByTestId('task-mode-pro-btn'));
+    await waitFor(() => expect(openSettings).toHaveBeenCalledTimes(1));
+
+    // 3. Plain non-native browser -> header Pro upsell and teaser guide stay hidden
+    vi.unstubAllGlobals();
+    sessionStorage.clear();
+    view.rerender(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked={false} />);
+    expect(screen.queryByTestId('task-mode-pro-btn')).toBeNull();
+    expect(screen.queryByTestId('task-mode-pro-guide')).toBeNull();
   });
 });

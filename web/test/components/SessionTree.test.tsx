@@ -499,6 +499,12 @@ describe('SessionTree', () => {
     expect(mainSummary.textContent).toContain('Investigating build failure in CI shard 2');
     expect(mainSummary.getAttribute('title')).toBe('Investigating build failure in CI shard 2');
     expect(mainSummary.querySelector('.session-tree-summary-ai-icon')).not.toBeNull();
+    const aiBadge = screen.getByTestId('session-tree-summary-ai-deck_main_brain');
+    expect(aiBadge.className).toContain('pro-ai-summary-badge');
+    expect(aiBadge.textContent).toBe('');
+    expect(mainSummary.textContent).toBe('Investigating build failure in CI shard 2');
+    expect(mainSummary.textContent).not.toContain('[');
+    expect(mainSummary.textContent).not.toContain(']');
     expect(mainSummary.closest('button')?.className).toContain('session-tree-node--has-summary');
     expect(screen.getByText('3').className).toContain('sidebar-unread-badge');
 
@@ -507,6 +513,7 @@ describe('SessionTree', () => {
     const subSummary = screen.getByTestId('session-tree-summary-deck_sub_1');
     expect(subSummary.textContent).toContain('Plain deterministic fallback preview');
     expect(subSummary.querySelector('.session-tree-summary-ai-icon')).toBeNull();
+    expect(screen.queryByTestId('session-tree-summary-ai-deck_sub_1')).toBeNull();
 
     // Empty / cleared summaries remove summary row and has-summary class cleanly
     rerender(
@@ -525,5 +532,67 @@ describe('SessionTree', () => {
     );
     expect(screen.queryByTestId('session-tree-summary-deck_main_brain')).toBeNull();
     expect(screen.getByText('main').closest('button')?.className).not.toContain('session-tree-node--has-summary');
+  });
+
+  it('renders Pro / Try Pro Crown header guide only on native Pro-capable runtimes and keeps web clean', () => {
+    const onOpenPro = vi.fn();
+    const { rerender } = render(
+      <SessionTree
+        serverId="srv-1"
+        sessions={sessions}
+        subSessions={subSessions}
+        activeSession="deck_main_brain"
+        unreadCounts={new Map()}
+        onSelectSession={vi.fn()}
+        onSelectSubSession={vi.fn()}
+        nativeProSupported={false}
+        proUnlocked={false}
+        onOpenPro={onOpenPro}
+      />,
+    );
+
+    expect(screen.queryByTestId('session-tree-pro-badge')).toBeNull();
+    expect(screen.queryByTestId('session-tree-pro-guide')).toBeNull();
+
+    rerender(
+      <SessionTree
+        serverId="srv-1"
+        sessions={sessions}
+        subSessions={subSessions}
+        activeSession="deck_main_brain"
+        unreadCounts={new Map()}
+        onSelectSession={vi.fn()}
+        onSelectSubSession={vi.fn()}
+        nativeProSupported={true}
+        proUnlocked={false}
+        onOpenPro={onOpenPro}
+      />,
+    );
+    const guideBtn = screen.getByTestId('session-tree-pro-guide');
+    expect(guideBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
+    expect(guideBtn.className).toContain('is-pro-locked');
+    fireEvent.click(guideBtn);
+    expect(onOpenPro).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SessionTree
+        serverId="srv-1"
+        sessions={sessions}
+        subSessions={subSessions}
+        activeSession="deck_main_brain"
+        unreadCounts={new Map()}
+        onSelectSession={vi.fn()}
+        onSelectSubSession={vi.fn()}
+        nativeProSupported={true}
+        proUnlocked={true}
+        onOpenPro={onOpenPro}
+      />,
+    );
+    expect(screen.queryByTestId('session-tree-pro-guide')).toBeNull();
+    const badgeBtn = screen.getByTestId('session-tree-pro-badge');
+    expect(badgeBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
+    expect(badgeBtn.className).toContain('is-pro-unlocked');
+    fireEvent.click(badgeBtn);
+    expect(onOpenPro).toHaveBeenCalledTimes(2);
   });
 });

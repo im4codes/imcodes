@@ -6473,5 +6473,13 @@
     "supervision_off": "自動連携: オフ",
     "supervision_toggle_hint": "自動バックグラウンド監督のオン/オフ",
     "stop_active_automation": "実行中の処理を停止"
+  },
+  "pro": {
+    "ai_summary_badge": "IM.codes Pro AI による要約",
+    "try_pro": "Pro を試す",
+    "badge_label": "Pro",
+    "task_mode_guide_text": "IM.codes Pro でオンデバイス AI タスク要約とライブ概要を解放",
+    "workspace_guide_hint": "IM.codes Pro でワークスペース AI 要約と特別体験を解放",
+    "live_overview_ai": "IM.codes Pro AI ライブ概要"
   }
 }

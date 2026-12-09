@@ -8,6 +8,9 @@ import { VoiceLanguageSwitcher } from '../components/VoiceLanguageSwitcher.js';
 import { PasskeyManager } from '../components/PasskeyManager.js';
 import { DeleteAccount } from '../components/DeleteAccount.js';
 import { SharedEntriesPanel } from '../components/SharedEntriesPanel.js';
+import { ProPrestigeButton } from '../components/ProBadge.js';
+import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
+import { hasNativeProPlugin, openNativeProPaywall, openNativeProSettings } from '../pro-extension.js';
 import {
   apiFetch,
   getServerCliControl,
@@ -36,6 +39,9 @@ interface Props {
   onOpenSharedEntry: (entry: SharedEntrySummary) => void;
   onRefreshSharedEntries: () => void;
   onTogglePrivateDeviceBlock?: (serverId: string, blockPrivateDevices: boolean) => Promise<void> | void;
+  proUnlocked?: boolean;
+  nativeProSupported?: boolean;
+  onOpenPro?: () => void;
 }
 
 interface ServerInfo {
@@ -82,8 +88,14 @@ export function DashboardPage({
   onOpenSharedEntry,
   onRefreshSharedEntries,
   onTogglePrivateDeviceBlock,
+  proUnlocked: proUnlockedProp,
+  nativeProSupported: nativeProSupportedProp,
+  onOpenPro,
 }: Props) {
   const { t } = useTranslation();
+  const resolvedProUnlocked = useNativeProUnlocked(proUnlockedProp);
+  const resolvedNativeProSupported = nativeProSupportedProp ?? hasNativeProPlugin();
+  const showDashboardProBtn = resolvedNativeProSupported || resolvedProUnlocked;
   const [servers, setServers] = useState<ServerInfo[]>(externalServers ?? []);
   const [cliControlStateByServer, setCliControlStateByServer] = useState<Record<string, ServerCliControlViewState>>({});
   const [keys, setKeys] = useState<KeyInfo[]>([]);
@@ -351,6 +363,22 @@ export function DashboardPage({
           <p class="dashboard-subtitle">{t('dashboard.subtitle')}</p>
         </div>
         <div class="dashboard-header-actions">
+          {showDashboardProBtn && (
+            <ProPrestigeButton
+              proUnlocked={resolvedProUnlocked}
+              className="dashboard-pro-btn"
+              testId="dashboard-pro-btn"
+              title={resolvedProUnlocked ? t('settings.pro_extension_manage') : t('pro.workspace_guide_hint', 'Unlock IM.codes Pro for AI workspace summaries & golden voice robot')}
+              onClick={() => {
+                if (onOpenPro) {
+                  onOpenPro();
+                  return;
+                }
+                if (resolvedProUnlocked) void openNativeProSettings();
+                else void openNativeProPaywall('dashboard');
+              }}
+            />
+          )}
           <button type="button" class="btn btn-secondary dashboard-header-btn" onClick={onOpenUsageSummary}>
             {t('usageSummary.title')}
           </button>

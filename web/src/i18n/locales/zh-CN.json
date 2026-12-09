@@ -6473,5 +6473,13 @@
     "supervision_off": "后台协同: 关",
     "supervision_toggle_hint": "一键开关自动后台监督协同",
     "stop_active_automation": "停止运行中的任务"
+  },
+  "pro": {
+    "ai_summary_badge": "IM.codes Pro AI 智能摘要",
+    "try_pro": "体验 Pro",
+    "badge_label": "Pro",
+    "task_mode_guide_text": "开通 IM.codes Pro，享端侧 AI 任务摘要与实时全局总览",
+    "workspace_guide_hint": "开通 IM.codes Pro，享工作区 AI 摘要与专属尊贵体验",
+    "live_overview_ai": "IM.codes Pro AI 实时总览"
   }
 }

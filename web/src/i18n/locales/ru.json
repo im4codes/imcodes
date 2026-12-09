@@ -6473,5 +6473,13 @@
     "supervision_off": "Контроль: Выкл",
     "supervision_toggle_hint": "Переключить автоматический фоновый контроль",
     "stop_active_automation": "Остановить активный процесс"
+  },
+  "pro": {
+    "ai_summary_badge": "Сводка IM.codes Pro AI",
+    "try_pro": "Попробовать Pro",
+    "badge_label": "Pro",
+    "task_mode_guide_text": "Откройте IM.codes Pro для локальных ИИ-сводок задач и живого обзора",
+    "workspace_guide_hint": "Откройте IM.codes Pro для ИИ-сводок рабочей области и преимуществ Pro",
+    "live_overview_ai": "Живой обзор IM.codes Pro AI"
   }
 }

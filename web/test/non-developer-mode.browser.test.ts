@@ -1431,4 +1431,103 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       await browser.close();
     }
   });
+
+  it('keeps mobile-server-bar single-row without overflow or collapsing server name at 320px and 390px with mobile-topbar-pro-btn', async () => {
+    const executablePath = findChromiumExecutable();
+    if (!executablePath) return;
+
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8');
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      for (const width of [320, 390]) {
+        const page = await browser.newPage({
+          ...devices['iPhone 13 mini'],
+          viewport: { width, height: 640 },
+        });
+        try {
+          await page.setContent(`<!doctype html>
+            <html>
+              <head><style>${css}</style></head>
+              <body style="margin:0;background:#080b10;color:#f1f4f7;">
+                <div class="layout layout-mobile" data-non-developer-mode="true" style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
+                  <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;">
+                    <div class="mobile-server-bar">
+                      <button class="mobile-sidebar-toggle" type="button">≡</button>
+                      <div class="mobile-server-switcher-wrap">
+                        <button type="button" class="mobile-server-btn">
+                          <span class="mobile-server-btn-icon">☁</span>
+                          <span class="mobile-server-btn-name">Production Primary Long Server Name</span>
+                          <span class="mobile-server-latency">48ms</span>
+                          <span class="mobile-server-btn-chevron">▾</span>
+                        </button>
+                      </div>
+                      <button type="button" class="pro-prestige-btn is-pro-unlocked is-icon-only mobile-topbar-pro-btn" data-testid="mobile-topbar-pro-btn">
+                        <svg class="pro-crown-glyph" viewBox="0 0 24 24" width="12" height="12"><path d="M3 17L2 8l5 4 5-7 5 7 5-4-1 9H3Z" fill="currentColor"/></svg>
+                      </button>
+                      <div class="mobile-server-actions">
+                        <div class="mobile-remote-desktop-group">
+                          <button type="button" class="view-toggle daemon-remote-desktop-btn">🖥</button>
+                          <button type="button" class="controlled-nodes-quick-trigger">▾</button>
+                        </div>
+                        <button type="button" class="view-toggle">📁</button>
+                        <button type="button" class="view-toggle">🌐</button>
+                        <button type="button" class="view-toggle mobile-task-mode-btn">⚡</button>
+                        <button type="button" class="view-toggle mobile-cloud-docs-marquee-btn">📄</button>
+                        <button type="button" class="view-toggle">⌨</button>
+                      </div>
+                    </div>
+                  </main>
+                </div>
+              </body>
+            </html>`);
+
+          const metrics = await page.evaluate(() => {
+            const vw = window.innerWidth;
+            const header = document.querySelector('.mobile-server-bar') as HTMLElement;
+            const actions = document.querySelector('.mobile-server-actions') as HTMLElement;
+            const proBtn = document.querySelector('[data-testid="mobile-topbar-pro-btn"]') as HTMLElement;
+            const serverName = document.querySelector('.mobile-server-btn-name') as HTMLElement;
+            const buttons = Array.from(header.querySelectorAll('button')).map((el) => {
+              const r = el.getBoundingClientRect();
+              return { id: el.getAttribute('data-testid') || el.className, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width };
+            });
+            const overlaps: string[] = [];
+            for (let i = 0; i < buttons.length; i += 1) {
+              for (let j = i + 1; j < buttons.length; j += 1) {
+                const a = buttons[i]!;
+                const b = buttons[j]!;
+                if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 0.5 && Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 0.5) {
+                  overlaps.push(`${a.id}<->${b.id}`);
+                }
+              }
+            }
+            return {
+              vw,
+              docOverflow: document.documentElement.scrollWidth > vw,
+              headerFlexWrap: getComputedStyle(header).flexWrap,
+              headerHeight: header.getBoundingClientRect().height,
+              actionsRight: Math.round(actions.getBoundingClientRect().right),
+              proBtnWidth: proBtn.getBoundingClientRect().width,
+              proBtnHeight: proBtn.getBoundingClientRect().height,
+              serverNameWidth: serverName.getBoundingClientRect().width,
+              overlaps,
+            };
+          });
+
+          expect(metrics.docOverflow, `vw=${width} docOverflow`).toBe(false);
+          expect(metrics.headerFlexWrap).toBe('nowrap');
+          expect(metrics.headerHeight, `vw=${width} height`).toBeLessThanOrEqual(46);
+          expect(metrics.actionsRight).toBeLessThanOrEqual(metrics.vw + 1);
+          expect(metrics.proBtnWidth, `vw=${width} proBtnWidth`).toBeGreaterThanOrEqual(21.5);
+          expect(metrics.proBtnHeight, `vw=${width} proBtnHeight`).toBeGreaterThanOrEqual(21.5);
+          expect(metrics.serverNameWidth, `vw=${width} serverNameWidth`).toBeGreaterThanOrEqual(20);
+          expect(metrics.overlaps).toEqual([]);
+        } finally {
+          await page.close();
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  });
 });

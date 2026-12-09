@@ -6473,5 +6473,13 @@
     "supervision_off": "백그라운드 협업: 꺼짐",
     "supervision_toggle_hint": "자동 백그라운드 감독 켜기/끄기",
     "stop_active_automation": "실행 중인 작업 중지"
+  },
+  "pro": {
+    "ai_summary_badge": "IM.codes Pro AI 요약",
+    "try_pro": "Pro 체험",
+    "badge_label": "Pro",
+    "task_mode_guide_text": "IM.codes Pro로 온디바이스 AI 작업 요약과 실시간 전체 보기를 사용하세요",
+    "workspace_guide_hint": "IM.codes Pro로 워크스페이스 AI 요약과 전용 프리미엄 경험을 이용하세요",
+    "live_overview_ai": "IM.codes Pro AI 실시간 요약"
   }
 }

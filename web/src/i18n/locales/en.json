@@ -6473,5 +6473,13 @@
     "supervision_off": "Co-pilot: Off",
     "supervision_toggle_hint": "Toggle automatic background supervision",
     "stop_active_automation": "Stop running workflow"
+  },
+  "pro": {
+    "ai_summary_badge": "Summarized by IM.codes Pro AI",
+    "try_pro": "Try Pro",
+    "badge_label": "Pro",
+    "task_mode_guide_text": "Unlock IM.codes Pro for on-device AI task summaries & live overview",
+    "workspace_guide_hint": "Unlock IM.codes Pro for AI workspace summaries & golden voice robot",
+    "live_overview_ai": "IM.codes Pro AI Live Overview"
   }
 }

@@ -30,6 +30,8 @@ import { useVerticalResize } from '../hooks/useVerticalResize.js';
 import { isWorkingSessionState } from '@shared/session-activity-types.js';
 import { onExecutionCloneGroupReveal } from '../execution-clone-ui.js';
 import { resizeHandleHoverEvents } from './window-resize.js';
+import { ProAiSummaryBadge, ProPrestigeButton } from './ProBadge.js';
+import { openNativeProPaywall, openNativeProSettings } from '../pro-extension.js';
 
 interface Props {
   serverId?: string | null;
@@ -47,6 +49,12 @@ interface Props {
   p2pSessionLabels?: Set<string>;
   /** Compact 1-line summary previews keyed by sessionName. */
   sessionSummaries?: ReadonlyMap<string, { text: string; isAi?: boolean }>;
+  /** Whether Pro features are unlocked for workspace badge state. */
+  proUnlocked?: boolean;
+  /** Whether native Pro plugin is supported in this runtime. */
+  nativeProSupported?: boolean;
+  /** Handler when user clicks workspace Pro / Try Pro badge. */
+  onOpenPro?: () => void;
   onSelectSession: (sessionName: string) => void;
   onSelectSubSession: (sub: SubSession) => void;
   /** Open new session dialog. */
@@ -201,9 +209,11 @@ function SessionNode({
       {summaryText && (
         <span class="session-tree-summary" data-testid={`session-tree-summary-${sessionKey}`} title={summaryText}>
           {summary?.isAi && (
-            <svg class="session-tree-summary-ai-icon" viewBox="0 0 24 24" width="10" height="10" fill="currentColor" aria-hidden="true">
-              <path d="M12 2l2.1 5.9L20 10l-5.9 2.1L12 18l-2.1-5.9L4 10l5.9-2.1L12 2zm7 12l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z" />
-            </svg>
+            <ProAiSummaryBadge
+              size={10}
+              iconClassName="session-tree-summary-ai-icon"
+              testId={`session-tree-summary-ai-${sessionKey}`}
+            />
           )}
           <span class="session-tree-summary-text">{summaryText}</span>
         </span>
@@ -245,6 +255,9 @@ function SessionTreeInner({
   sharedSubSessionStates,
   p2pSessionLabels,
   sessionSummaries,
+  proUnlocked = false,
+  nativeProSupported = false,
+  onOpenPro,
   onSelectSession,
   onSelectSubSession,
   onNewSession,
@@ -335,6 +348,7 @@ function SessionTreeInner({
   }, [directSubIdSet, subSessions]);
   // Check if any session has subs
   const hasSubs = subSessions.length > 0 || directSubs.length > 0;
+  const showProHeaderBtn = nativeProSupported || proUnlocked;
 
   if (sessions.length === 0 && directSubs.length === 0) {
     return (
@@ -351,7 +365,7 @@ function SessionTreeInner({
       aria-label={t('sidebar.sessionTree', 'Session tree')}
       style={resizable ? { height: liveHeight } : undefined}
     >
-      {/* Header: collapse toggle + new session button */}
+      {/* Header: collapse toggle + Pro prestige badge + new session button */}
       <div class="session-tree-header">
         {hasSubs && (
           <button
@@ -363,8 +377,30 @@ function SessionTreeInner({
             {allCollapsed ? '▸' : '▾'} {allCollapsed ? t('sidebar.expand_all', 'Expand all') : t('sidebar.collapse_all', 'Collapse all')}
           </button>
         )}
-        {onNewSession && (
-          <button type="button" class="session-tree-add-btn" data-onboarding="new-main-session" onClick={onNewSession} title={t('session.new_session', 'New session')}>+</button>
+        {(showProHeaderBtn || onNewSession) && (
+          <div class="session-tree-header-actions">
+            {showProHeaderBtn && (
+              <ProPrestigeButton
+                proUnlocked={proUnlocked}
+                label={proUnlocked ? t('pro.badge_label', 'Pro') : t('pro.try_pro', 'Try Pro')}
+                size={10}
+                className="session-tree-pro-btn"
+                testId={proUnlocked ? 'session-tree-pro-badge' : 'session-tree-pro-guide'}
+                title={proUnlocked ? t('settings.pro_extension_manage') : t('pro.workspace_guide_hint', 'Unlock IM.codes Pro for AI workspace summaries & golden voice robot')}
+                onClick={() => {
+                  if (onOpenPro) {
+                    onOpenPro();
+                    return;
+                  }
+                  if (proUnlocked) void openNativeProSettings();
+                  else void openNativeProPaywall('session_tree');
+                }}
+              />
+            )}
+            {onNewSession && (
+              <button type="button" class="session-tree-add-btn" data-onboarding="new-main-session" onClick={onNewSession} title={t('session.new_session', 'New session')}>+</button>
+            )}
+          </div>
         )}
       </div>
 

@@ -6473,5 +6473,13 @@
     "supervision_off": "背景協同: 關",
     "supervision_toggle_hint": "一鍵開關自動背景監督協同",
     "stop_active_automation": "停止執行中的任務"
+  },
+  "pro": {
+    "ai_summary_badge": "IM.codes Pro AI 智慧摘要",
+    "try_pro": "體驗 Pro",
+    "badge_label": "Pro",
+    "task_mode_guide_text": "開通 IM.codes Pro，享端側 AI 任務摘要與即時全域總覽",
+    "workspace_guide_hint": "開通 IM.codes Pro，享工作區 AI 摘要與專屬尊貴體驗",
+    "live_overview_ai": "IM.codes Pro AI 即時總覽"
   }
 }

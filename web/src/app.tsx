@@ -348,6 +348,7 @@ import { PushStatusBadge } from './components/PushStatusBadge.js';
 import { NewDevicePushPrompt, type NewDevicePushPromptServer } from './components/NewDevicePushPrompt.js';
 import { Sidebar, loadSidebarCollapsed, saveSidebarCollapsed } from './components/Sidebar.js';
 import { SessionTree } from './components/SessionTree.js';
+import { ProCrownGlyph, ProPrestigeButton } from './components/ProBadge.js';
 import { P2pRingProgress } from './components/P2pRingProgress.js';
 import { useUnreadCounts } from './hooks/useUnreadCounts.js';
 import { useCronJobCount } from './hooks/useCronJobCount.js';
@@ -592,6 +593,7 @@ import {
   getNativeProLiveActivityPreferences,
   hasNativeProPlugin,
   noteNativeProLiveActivityPreferenceConfirmed,
+  openNativeProPaywall,
   openNativeProSettings,
   resolveAppPreferredLiveActivityLocale,
   resolveProSessionLabelTarget,
@@ -15477,6 +15479,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ),
   })), [detectedModels, subSessions, subUsages]));
   const nativeProUnlocked = useNativeProUnlocked();
+  const handleOpenWorkspacePro = useCallback(() => {
+    if (nativeProUnlocked) void openNativeProSettings();
+    else void openNativeProPaywall('session_tree');
+  }, [nativeProUnlocked]);
+  const handleOpenMobileDrawerPro = useCallback(() => {
+    if (nativeProUnlocked) void openNativeProSettings();
+    else void openNativeProPaywall('session_tree');
+    closeSidebar();
+  }, [closeSidebar, nativeProUnlocked]);
   const [sessionSummaries, setSessionSummaries] = useState<ReadonlyMap<string, WatchSessionSummaryEntry>>(
     () => watchProjectionStore.getSessionSummaries?.() ?? new Map(),
   );
@@ -16503,13 +16514,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               {hasNativeProPlugin() && (
                 <button
                   type="button"
-                  class="btn desktop-pro-settings-btn"
+                  class={`btn desktop-pro-settings-btn ${nativeProUnlocked ? 'is-pro-unlocked' : 'is-pro-locked'}`}
                   data-testid="desktop-pro-settings-btn"
                   onClick={() => { void openNativeProSettings(); }}
                   title={trans('settings.pro_extension_manage')}
                   aria-label={trans('settings.pro_extension_manage')}
                 >
-                  Pro
+                  <ProCrownGlyph size={11} />
+                  <span>Pro</span>
                 </button>
               )}
               <button
@@ -16633,6 +16645,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               idleFlashTokens={idleFlashTokens}
               p2pSessionLabels={p2pSessionLabels}
               sessionSummaries={sessionSummaries}
+              proUnlocked={nativeProUnlocked}
+              nativeProSupported={hasNativeProPlugin()}
+              onOpenPro={handleOpenWorkspacePro}
               onSelectSession={(name) => {
                 selectMainSessionTab(name);
               }}
@@ -16687,12 +16702,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             {hasNativeProPlugin() && (
               <button
                 type="button"
-                class="mobile-sidebar-hdr-btn mobile-sidebar-pro-btn"
+                class={`mobile-sidebar-hdr-btn mobile-sidebar-pro-btn ${nativeProUnlocked ? 'is-pro-unlocked' : 'is-pro-locked'}`}
                 data-testid="sidebar-pro-settings-btn"
                 onClick={() => { void openNativeProSettings(); }}
                 title={trans('settings.pro_extension_manage')}
                 aria-label={trans('settings.pro_extension_manage')}
-              >Pro</button>
+              >
+                <ProCrownGlyph size={10} />
+                <span>Pro</span>
+              </button>
             )}
             {isAdmin && (
               <button
@@ -16836,6 +16854,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onOpenSharedEntry={(entry) => void handleOpenSharedEntry(entry)}
                 onRefreshSharedEntries={() => void refreshSharedEntries()}
                 onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
+                proUnlocked={nativeProUnlocked}
+                nativeProSupported={hasNativeProPlugin()}
               />
             </Suspense>
           </div>
@@ -16941,6 +16961,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 >
                   ←
                 </button>
+              )}
+              {hasNativeProPlugin() && (
+                <ProPrestigeButton
+                  proUnlocked={nativeProUnlocked}
+                  iconOnly
+                  size={12}
+                  className="mobile-topbar-pro-btn"
+                  testId="mobile-topbar-pro-btn"
+                  title={nativeProUnlocked ? trans('settings.pro_extension_manage') : trans('pro.workspace_guide_hint', 'Unlock IM.codes Pro for AI workspace summaries & golden voice robot')}
+                  ariaLabel={nativeProUnlocked ? trans('settings.pro_extension_manage') : trans('pro.try_pro', 'Try Pro')}
+                  onClick={() => {
+                    if (nativeProUnlocked) void openNativeProSettings();
+                    else void openNativeProPaywall('mobile_topbar');
+                  }}
+                />
               )}
               <div class="mobile-server-actions">
                 {/* Left of the file-manager button, on purpose: remote-desktop
@@ -17641,7 +17676,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 {hasNativeProPlugin() && (
                   <button
                     type="button"
-                    class="mobile-sidebar-hdr-btn mobile-sidebar-pro-btn"
+                    class={`mobile-sidebar-hdr-btn mobile-sidebar-pro-btn ${nativeProUnlocked ? 'is-pro-unlocked' : 'is-pro-locked'}`}
                     data-testid="mobile-pro-settings-btn"
                     onClick={() => {
                       void openNativeProSettings();
@@ -17649,7 +17684,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                     }}
                     title={trans('settings.pro_extension_manage')}
                     aria-label={trans('settings.pro_extension_manage')}
-                  >Pro</button>
+                  >
+                    <ProCrownGlyph size={10} />
+                    <span>Pro</span>
+                  </button>
                 )}
                 <button
                   class="mobile-sidebar-hdr-btn"
@@ -17765,6 +17803,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 idleFlashTokens={idleFlashTokens}
                 p2pSessionLabels={p2pSessionLabels}
                 sessionSummaries={sessionSummaries}
+                proUnlocked={nativeProUnlocked}
+                nativeProSupported={hasNativeProPlugin()}
+                onOpenPro={handleOpenMobileDrawerPro}
                 onSelectSession={(name) => {
                   selectMainSessionTab(name);
                   closeSidebar();

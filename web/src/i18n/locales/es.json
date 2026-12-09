@@ -6473,5 +6473,13 @@
     "supervision_off": "Asistencia: Inactiva",
     "supervision_toggle_hint": "Activar o desactivar la supervisión automática en segundo plano",
     "stop_active_automation": "Detener flujo activo"
+  },
+  "pro": {
+    "ai_summary_badge": "Resumido por IM.codes Pro AI",
+    "try_pro": "Probar Pro",
+    "badge_label": "Pro",
+    "task_mode_guide_text": "Desbloquea IM.codes Pro para resúmenes de tareas IA locales y vista en vivo",
+    "workspace_guide_hint": "Desbloquea IM.codes Pro para resúmenes IA del espacio de trabajo y funciones Pro",
+    "live_overview_ai": "Vista en vivo IA de IM.codes Pro"
   }
 }

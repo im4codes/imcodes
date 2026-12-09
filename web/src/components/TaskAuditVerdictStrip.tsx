@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { cleanGlobalTaskCardSummary, type GlobalTaskAuditSummary } from '@shared/global-task-mode.js';
+import { ProAiSummaryBadge } from './ProBadge.js';
 
 export interface TaskAuditVerdictStripProps {
   audit: GlobalTaskAuditSummary;
@@ -9,6 +10,7 @@ export interface TaskAuditVerdictStripProps {
   onOpenDetails?: () => void;
   className?: string;
   displaySummary?: string;
+  isAiSummary?: boolean;
 }
 
 const AUDIT_SEVERITY_LEVELS = ['P0', 'P1', 'P2', 'P3', 'P4'] as const;
@@ -26,6 +28,7 @@ export function TaskAuditVerdictStrip({
   onOpenDetails,
   className,
   displaySummary,
+  isAiSummary = false,
 }: TaskAuditVerdictStripProps) {
   const { t } = useTranslation();
   const isRework = audit.verb === 'REWORK';
@@ -55,7 +58,9 @@ export function TaskAuditVerdictStrip({
   const canOpen = Boolean(interactive && onOpenDetails);
   const stripClass = `global-task-audit-strip ${isRework ? 'is-rework' : 'is-pass'}${canOpen ? '' : ' is-readonly'}${className ? ` ${className}` : ''}`;
 
-  const shownSummary = displaySummary?.trim()
+  const trimmedDisplaySummary = displaySummary?.trim();
+  const showAiBadge = Boolean(isAiSummary && trimmedDisplaySummary);
+  const shownSummary = trimmedDisplaySummary
     || (audit.summary ? cleanGlobalTaskCardSummary(audit.summary) : '');
 
   const body = (
@@ -84,7 +89,12 @@ export function TaskAuditVerdictStrip({
         )}
       </div>
       {audit.summary && (
-        <div class="global-task-audit-strip-summary" title={audit.summary}>{shownSummary}</div>
+        <div class="global-task-audit-strip-summary" title={audit.summary}>
+          {showAiBadge && (
+            <ProAiSummaryBadge size={10} testId={`${testIdPrefix}-audit-ai-badge-${taskId}`} />
+          )}
+          {shownSummary}
+        </div>
       )}
     </>
   );

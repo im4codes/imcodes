@@ -23154,6 +23154,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(screen.queryByTestId('desktop-pro-settings-btn')).toBeNull();
       expect(screen.queryByTestId('sidebar-pro-settings-btn')).toBeNull();
       expect(screen.queryByTestId('mobile-pro-settings-btn')).toBeNull();
+      expect(screen.queryByTestId('mobile-topbar-pro-btn')).toBeNull();
     } finally {
       view.unmount();
     }
@@ -23163,6 +23164,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     nativeState.value = true;
     getServerUrlMock.mockResolvedValue('http://localhost');
     const openSettingsMock = vi.fn(async () => ({ opened: true }));
+    const openPaywallMock = vi.fn(async () => ({ unlocked: false }));
     const prevHost = (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__;
     const prevUA = navigator.userAgent;
     const prevMaxTouch = navigator.maxTouchPoints;
@@ -23173,6 +23175,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Plugins: {
         ImcodesPro: {
           openSettings: openSettingsMock,
+          openPaywall: openPaywallMock,
+          getProStatus: vi.fn(async () => ({ unlocked: false, active: false })),
           addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
           syncCustomServers: vi.fn(async () => undefined),
           updateLiveActivity: vi.fn(async () => undefined),
@@ -23195,14 +23199,30 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       try {
         await screen.findByTestId('session-pane-deck_alpha_brain', {}, { timeout: 5000 });
 
-        // 1. Mobile / fallback sidebar top headers show Pro buttons first.
+        // 1. Mobile / fallback sidebar top headers show Crown + Pro buttons first, and mobile topbar shows Crown trigger.
         const sidebarProBtn = await screen.findByTestId('sidebar-pro-settings-btn');
         expect(sidebarProBtn.textContent?.trim()).toBe('Pro');
+        expect(sidebarProBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
         fireEvent.click(sidebarProBtn);
         await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(1));
 
+        const mobileTopbarProBtn = await screen.findByTestId('mobile-topbar-pro-btn');
+        expect(mobileTopbarProBtn.closest('.mobile-server-bar')).not.toBeNull();
+        expect(mobileTopbarProBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
+        expect(mobileTopbarProBtn.className).toContain('is-pro-locked');
+        fireEvent.click(mobileTopbarProBtn);
+        await waitFor(() => expect(openPaywallMock).toHaveBeenCalledWith({ reason: 'mobile_topbar' }));
+
+        await act(async () => {
+          window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: { unlocked: true, active: true } }));
+        });
+        await waitFor(() => expect(mobileTopbarProBtn.className).toContain('is-pro-unlocked'));
+        fireEvent.click(mobileTopbarProBtn);
+        await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(2));
+
         const mobileProBtn = await screen.findByTestId('mobile-pro-settings-btn');
         expect(mobileProBtn.textContent?.trim()).toBe('Pro');
+        expect(mobileProBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
         const header = mobileProBtn.closest('.mobile-sidebar-header');
         expect(header).not.toBeNull();
         expect(header?.querySelectorAll('button')[0]).toBe(mobileProBtn);
@@ -23214,7 +23234,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         await waitFor(() => expect(overlay?.classList.contains('open')).toBe(true));
 
         fireEvent.click(mobileProBtn);
-        await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(3));
         await waitFor(() => expect(overlay?.classList.contains('open')).toBe(false));
 
         // 2. Native desktop (iOS-on-Mac) <Sidebar> top row shows desktop-pro-settings-btn.
@@ -23228,8 +23248,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
         const desktopProBtn = await screen.findByTestId('desktop-pro-settings-btn', {}, { timeout: 5000 });
         expect(desktopProBtn.textContent?.trim()).toBe('Pro');
+        expect(desktopProBtn.querySelector('.pro-crown-glyph')).not.toBeNull();
         fireEvent.click(desktopProBtn);
-        await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(3));
+        await waitFor(() => expect(openSettingsMock).toHaveBeenCalledTimes(4));
       } finally {
         view.unmount();
       }

@@ -26,13 +26,17 @@ import {
   buildTaskSummaryFingerprint,
   getCachedNativeProLiveOverview,
   getCachedNativeProTaskSummary,
+  hasNativeProPlugin,
   isNativeProLiveOverviewSupported,
   isNativeProTaskSummarySupported,
+  openNativeProPaywall,
+  openNativeProSettings,
   summarizeLiveOverviewViaNativePro,
   summarizeTaskSummaryViaNativePro,
   type NativeProLiveOverviewItemInput,
   type NativeProTaskSummaryArgs,
 } from '../pro-extension.js';
+import { ProAiSummaryBadge, ProCrownGlyph, ProPrestigeButton } from './ProBadge.js';
 import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
 import { isInternalSessionDisplayValue, pickReadableSessionDisplay } from '@shared/session-display.js';
 import {
@@ -135,6 +139,7 @@ const SWIPE_REVEAL_OFFSET_PX = -84;
 const SWIPE_MIN_OFFSET_PX = -112;
 const SWIPE_REVEAL_THRESHOLD_PX = 40;
 const SWIPE_CONFIRM_THRESHOLD_PX = 88;
+const TASK_MODE_PRO_GUIDE_DISMISSED_KEY = 'imcodes_task_mode_pro_guide_dismissed';
 
 export const GLOBAL_TASK_TTS_MAX_AGE_MS = 2 * 60 * 1000;
 export const GLOBAL_TASK_TTS_CLOCK_SKEW_MS = 30 * 1000;
@@ -523,17 +528,22 @@ function collectDisplayedTaskSummaryRequests(
   return items;
 }
 
+interface ResolvedTaskCardSummary {
+  text: string;
+  isAi: boolean;
+}
+
 function resolveTaskCardSummaryDisplay(
   args: NativeProTaskSummaryArgs,
   proSummaries: Readonly<Record<string, string>>,
   proUnlocked = true,
-): string {
+): ResolvedTaskCardSummary {
   if (proUnlocked) {
     const key = buildTaskSummaryFingerprint(args);
     const aiText = getCachedNativeProTaskSummary(args) ?? proSummaries[key];
-    if (aiText) return aiText;
+    if (aiText) return { text: aiText, isAi: true };
   }
-  return cleanGlobalTaskCardSummary(args.rawText);
+  return { text: cleanGlobalTaskCardSummary(args.rawText), isAi: false };
 }
 
 function syncVisibleTaskSummaries(
@@ -640,6 +650,15 @@ export function GlobalTaskModeView({
   const proUnlocked = useNativeProUnlocked(proUnlockedProp);
   const proUnlockedRef = useRef(proUnlocked);
   proUnlockedRef.current = proUnlocked;
+  const nativeProSupported = hasNativeProPlugin();
+  const showProHeaderBtn = nativeProSupported || proUnlocked;
+  const [proGuideDismissed, setProGuideDismissed] = useState<boolean>(() => {
+    try {
+      return typeof sessionStorage !== 'undefined' && sessionStorage.getItem(TASK_MODE_PRO_GUIDE_DISMISSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
 
   const [state, setState] = useState<GlobalTaskModeState>(() => globalTaskModeStore.getState());
   const [statusFilter, setStatusFilter] = useState<GlobalTaskStatusFilter>('all');
@@ -2407,69 +2426,90 @@ export function GlobalTaskModeView({
               <div class="global-task-timing-row">{timingEl}</div>
             )}
 
-            {task.lastAudit && (
-              <TaskAuditVerdictStrip
-                audit={task.lastAudit}
-                taskId={task.taskId}
-                testIdPrefix="task-mode"
-                displaySummary={task.lastAudit.summary
-                  ? resolveTaskCardSummaryDisplay({
-                      taskId: task.taskId,
-                      title: task.title,
-                      rawText: task.lastAudit.summary,
-                      status: task.status,
-                      round: task.lastAudit.round ?? task.round,
-                      locale,
-                    }, proSummaries, proUnlocked)
-                  : undefined}
-                onOpenDetails={() => openBriefModal(task, 'audit')}
-              />
-            )}
+            {(() => {
+              if (!task.lastAudit) return null;
+              const auditDisplay = task.lastAudit.summary
+                ? resolveTaskCardSummaryDisplay({
+                    taskId: task.taskId,
+                    title: task.title,
+                    rawText: task.lastAudit.summary,
+                    status: task.status,
+                    round: task.lastAudit.round ?? task.round,
+                    locale,
+                  }, proSummaries, proUnlocked)
+                : undefined;
+              return (
+                <TaskAuditVerdictStrip
+                  audit={task.lastAudit}
+                  taskId={task.taskId}
+                  testIdPrefix="task-mode"
+                  displaySummary={auditDisplay?.text}
+                  isAiSummary={auditDisplay?.isAi}
+                  onOpenDetails={() => openBriefModal(task, 'audit')}
+                />
+              );
+            })()}
 
-            {task.liveSummary && (!task.lastAudit || (
-              (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
-              && task.liveSummary !== task.lastAudit.summary
-            )) && (
-              <div class="global-task-live-summary" title={task.liveSummary}>
-                {resolveTaskCardSummaryDisplay({
-                  taskId: task.taskId,
-                  title: task.title,
-                  rawText: task.liveSummary,
-                  status: task.status,
-                  round: task.round,
-                  locale,
-                }, proSummaries, proUnlocked)}
-              </div>
-            )}
+            {(() => {
+              const showLive = Boolean(task.liveSummary) && (!task.lastAudit || (
+                (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
+                && task.liveSummary !== task.lastAudit.summary
+              ));
+              if (!showLive || !task.liveSummary) return null;
+              const liveDisplay = resolveTaskCardSummaryDisplay({
+                taskId: task.taskId,
+                title: task.title,
+                rawText: task.liveSummary,
+                status: task.status,
+                round: task.round,
+                locale,
+              }, proSummaries, proUnlocked);
+              return (
+                <div class="global-task-live-summary" title={task.liveSummary}>
+                  {liveDisplay.isAi && liveDisplay.text.trim() && (
+                    <ProAiSummaryBadge size={10} testId={`task-mode-live-ai-badge-${task.taskId}`} />
+                  )}
+                  {liveDisplay.text}
+                </div>
+              );
+            })()}
 
-            {latestBrainEvent && (
-              <div
-                class="global-task-brain-preview"
-                data-testid={`task-mode-brain-preview-${task.taskId}`}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <span class="global-task-brain-preview-text" title={latestBrainEvent.text}>
-                  {resolveTaskCardSummaryDisplay(
-                    buildBrainPreviewSummaryArgs(task, latestBrainEvent.text, locale),
-                    proSummaries,
-                    proUnlocked,
-                  ) || latestBrainEvent.text}
-                </span>
-                <button
-                  type="button"
-                  class={`global-task-speak-btn${isSpeakingThisCard ? ' is-speaking' : ''}`}
-                  data-testid={`task-mode-speak-${task.taskId}`}
-                  title={isSpeakingThisCard ? t('taskMode.stop_speak', 'Stop speaking') : t('taskMode.speak_reply', 'Read aloud')}
-                  aria-label={isSpeakingThisCard ? t('taskMode.stop_speak', 'Stop speaking') : t('taskMode.speak_reply', 'Read aloud')}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleToggleManualSpeak(task, latestBrainEvent.text, latestBrainEvent.eventId);
-                  }}
+            {(() => {
+              if (!latestBrainEvent) return null;
+              const brainDisplay = resolveTaskCardSummaryDisplay(
+                buildBrainPreviewSummaryArgs(task, latestBrainEvent.text, locale),
+                proSummaries,
+                proUnlocked,
+              );
+              const shownBrainText = brainDisplay.text || latestBrainEvent.text;
+              return (
+                <div
+                  class="global-task-brain-preview"
+                  data-testid={`task-mode-brain-preview-${task.taskId}`}
+                  onClick={(e) => e.stopPropagation()}
                 >
-                  <SpeakerGlyph active={!isSpeakingThisCard} size={13} />
-                </button>
-              </div>
-            )}
+                  <span class="global-task-brain-preview-text" title={latestBrainEvent.text}>
+                    {brainDisplay.isAi && brainDisplay.text.trim() && (
+                      <ProAiSummaryBadge size={10} testId={`task-mode-brain-ai-badge-${task.taskId}`} />
+                    )}
+                    {shownBrainText}
+                  </span>
+                  <button
+                    type="button"
+                    class={`global-task-speak-btn${isSpeakingThisCard ? ' is-speaking' : ''}`}
+                    data-testid={`task-mode-speak-${task.taskId}`}
+                    title={isSpeakingThisCard ? t('taskMode.stop_speak', 'Stop speaking') : t('taskMode.speak_reply', 'Read aloud')}
+                    aria-label={isSpeakingThisCard ? t('taskMode.stop_speak', 'Stop speaking') : t('taskMode.speak_reply', 'Read aloud')}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleToggleManualSpeak(task, latestBrainEvent.text, latestBrainEvent.eventId);
+                    }}
+                  >
+                    <SpeakerGlyph active={!isSpeakingThisCard} size={13} />
+                  </button>
+                </div>
+              );
+            })()}
 
             {!task.isTerminal && !expanded && (
               <div class="global-task-desktop-running-meta" data-testid={`task-mode-running-meta-${task.taskId}`}>
@@ -2590,6 +2630,21 @@ export function GlobalTaskModeView({
         </div>
 
         <div class="global-task-mode-topbar-right">
+          {showProHeaderBtn && (
+            <ProPrestigeButton
+              proUnlocked={proUnlocked}
+              size={11}
+              className="global-task-pro-btn"
+              testId="task-mode-pro-btn"
+              title={proUnlocked
+                ? t('settings.pro_extension_manage')
+                : t('pro.task_mode_guide_text', 'Unlock IM.codes Pro for on-device AI task summaries & live overview')}
+              onClick={() => {
+                if (proUnlocked) void openNativeProSettings();
+                else void openNativeProPaywall('task_mode_header');
+              }}
+            />
+          )}
           <div
             class={`global-task-mode-sync-badge${state.connected ? ' is-connected' : state.error ? ' is-error' : ' is-connecting'}`}
             data-testid="task-mode-sync-badge"
@@ -2820,11 +2875,12 @@ export function GlobalTaskModeView({
               aria-label={t('taskMode.live_overview', 'Live overview')}
               title={liveOverview.summary}
             >
-              <span class="global-task-overview-banner-icon" aria-hidden="true">
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
-                  <path d="M12 2l2.1 5.9L20 10l-5.9 2.1L12 18l-2.1-5.9L4 10l5.9-2.1L12 2zm7 12l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z" />
-                </svg>
-              </span>
+              <ProAiSummaryBadge
+                size={13}
+                className="global-task-overview-banner-icon"
+                testId="task-mode-overview-ai-badge"
+                title={t('pro.live_overview_ai', 'IM.codes Pro AI Live Overview')}
+              />
               <span class="global-task-overview-banner-text">{liveOverview.summary}</span>
             </section>
           )}
@@ -2833,6 +2889,45 @@ export function GlobalTaskModeView({
 
       {/* Scrollable Body */}
       <div class="global-task-mode-body" ref={boardBodyRef}>
+
+        {/* Non-blocking Pro Teaser Guide (visible only on Pro-capable native builds before unlock) */}
+        {!proUnlocked && nativeProSupported && activeTasks.length > 0 && !proGuideDismissed && (
+          <section class="global-task-pro-guide" data-testid="task-mode-pro-guide" aria-label={t('pro.try_pro', 'Try Pro')}>
+            <span class="global-task-pro-guide-icon" aria-hidden="true">
+              <ProCrownGlyph size={14} />
+            </span>
+            <span class="global-task-pro-guide-text">
+              {t('pro.task_mode_guide_text', 'Unlock IM.codes Pro for on-device AI task summaries & live overview')}
+            </span>
+            <ProPrestigeButton
+              proUnlocked={false}
+              label={t('pro.try_pro', 'Try Pro')}
+              size={11}
+              className="global-task-pro-guide-cta"
+              testId="task-mode-pro-guide-cta"
+              onClick={() => { void openNativeProPaywall('task_mode_overview'); }}
+            />
+            <button
+              type="button"
+              class="global-task-pro-guide-dismiss"
+              data-testid="task-mode-pro-guide-dismiss"
+              aria-label={t('common.close', 'Close')}
+              title={t('common.close', 'Close')}
+              onClick={() => {
+                setProGuideDismissed(true);
+                try {
+                  if (typeof sessionStorage !== 'undefined') {
+                    sessionStorage.setItem(TASK_MODE_PRO_GUIDE_DISMISSED_KEY, '1');
+                  }
+                } catch {
+                  // Ignore restricted storage.
+                }
+              }}
+            >
+              ×
+            </button>
+          </section>
+        )}
 
         {/* Quick Dispatch Brain Bar */}
         <section class="global-task-quickbar" data-testid="task-mode-quickbar">
