@@ -2055,6 +2055,128 @@ describe('SubSessionBar', () => {
     expect(onRename).not.toHaveBeenCalled();
   });
 
+  it('renders unified icons and plain labels across all sub-session context menu items and handles pin/unpin/dismissal/clamping', () => {
+    const en = JSON.parse(readFileSync(join(LOCALE_DIR, 'en.json'), 'utf8')) as {
+      common: { close: string };
+      session: { rename_plain: string; pin_plain: string; unpin_plain: string; restart_plain: string };
+    };
+    i18nOverrides['common.close'] = en.common.close;
+    i18nOverrides['session.rename_plain'] = en.session.rename_plain;
+    i18nOverrides['session.pin_plain'] = en.session.pin_plain;
+    i18nOverrides['session.unpin_plain'] = en.session.unpin_plain;
+    i18nOverrides['session.restart_plain'] = en.session.restart_plain;
+
+    const onRestart = vi.fn();
+    const onClose = vi.fn();
+    const onTogglePin = vi.fn();
+    const sub1 = makeSubSession({ id: 'sub-1', sessionName: 'deck_sub_sub-1', label: 'worker-1' });
+    const sub2 = makeSubSession({ id: 'sub-2', sessionName: 'deck_sub_sub-2', label: 'worker-2' });
+
+    const view = render(
+      <SubSessionBar
+        subSessions={[sub1, sub2]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={onRestart}
+        onRenameSubSession={vi.fn()}
+        onToggleSubSessionPin={onTogglePin}
+        pinnedSubSessionIds={new Set(['deck_sub_sub-2'])}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    // Unpinned sub-1: all 4 items render with matching SessionActionMenuIcon + label and restart_plain (no ↺)
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 9999, clientY: 9999 });
+    const menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+    expect(menu).not.toBeNull();
+    expect(Number.parseFloat(menu.style.left)).toBeLessThanOrEqual(window.innerWidth - 220 - 8);
+    expect(Number.parseFloat(menu.style.top)).toBeLessThanOrEqual(window.innerHeight - 180 - 8);
+
+    const expected: Array<[string, string, string]> = [
+      ['subsession-context-rename', 'session-action-menu-icon-rename', en.session.rename_plain],
+      ['subsession-context-pin', 'session-action-menu-icon-pin', en.session.pin_plain],
+      ['subsession-context-restart', 'session-action-menu-icon-restart', en.session.restart_plain],
+      ['subsession-context-close', 'session-action-menu-icon-close', en.common.close],
+    ];
+    for (const [testId, iconClass, label] of expected) {
+      const btn = menu.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement;
+      expect(btn).not.toBeNull();
+      expect(btn.classList.contains('session-action-menu-item')).toBe(true);
+      expect(btn.querySelector(`.${iconClass} svg`)).not.toBeNull();
+      expect(btn.querySelector('.session-action-menu-label')?.textContent).toBe(label);
+      expect(btn.textContent).toBe(label);
+    }
+    const restartBtn = menu.querySelector('[data-testid="subsession-context-restart"]') as HTMLButtonElement;
+    expect(restartBtn.textContent).not.toContain('↺');
+    expect(menu.querySelector('[data-testid="subsession-context-close"]')?.classList.contains('subsession-context-menu-danger')).toBe(true);
+
+    fireEvent.click(restartBtn);
+    expect(onRestart).toHaveBeenCalledWith('sub-1');
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+
+    // Pinned by sessionName (sub-2) renders unpin icon and Escape dismisses
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-2"]') as HTMLButtonElement, { clientX: 0, clientY: 0 });
+    const clampedMenu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+    expect(clampedMenu.style.left).toBe('8px');
+    expect(clampedMenu.style.top).toBe('8px');
+    const unpinBtn = clampedMenu.querySelector('[data-testid="subsession-context-pin"]') as HTMLButtonElement;
+    expect(unpinBtn.querySelector('.session-action-menu-icon-unpin svg')).not.toBeNull();
+    expect(unpinBtn.querySelector('.session-action-menu-label')?.textContent).toBe(en.session.unpin_plain);
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+
+    // Pinned by sub.id and dismissed on outside mousedown
+    view.rerender(
+      <SubSessionBar
+        subSessions={[sub1]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={onRestart}
+        onRenameSubSession={vi.fn()}
+        onToggleSubSessionPin={onTogglePin}
+        pinnedSubSessionIds={new Set(['sub-1'])}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 40, clientY: 40 });
+    expect(document.body.querySelector('[data-testid="subsession-context-pin"] .session-action-menu-icon-unpin svg')).not.toBeNull();
+    fireEvent.mouseDown(document.body);
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+
+    // Without onToggleSubSessionPin, only 3 items render and stay aligned
+    view.rerender(
+      <SubSessionBar
+        subSessions={[sub1]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={onRestart}
+        onRenameSubSession={vi.fn()}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 40, clientY: 40 });
+    const menuWithoutPin = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+    expect(menuWithoutPin.querySelector('[data-testid="subsession-context-pin"]')).toBeNull();
+    const visibleButtons = Array.from(menuWithoutPin.querySelectorAll('button[role="menuitem"]'));
+    expect(visibleButtons).toHaveLength(3);
+    expect(visibleButtons.every((btn) => btn.classList.contains('session-action-menu-item'))).toBe(true);
+  });
+
   it('uses saved codex preference as legacy fallback for collapsed model-less codex-sdk sessions', () => {
     localStorage.setItem('imcodes-codex-model:deck_sub_sub-1', 'gpt-5.5');
     const view = render(

@@ -1,4 +1,4 @@
-export type SessionActionIconKind = 'pin' | 'unpin' | 'restart' | 'new' | 'rename' | 'settings' | 'clone' | 'share' | 'stop';
+export type SessionActionIconKind = 'pin' | 'unpin' | 'restart' | 'new' | 'rename' | 'settings' | 'clone' | 'share' | 'stop' | 'close';
 
 export function SessionActionMenuIcon({ kind }: { kind: SessionActionIconKind }) {
   const common = {
@@ -67,6 +67,12 @@ export function SessionActionMenuIcon({ kind }: { kind: SessionActionIconKind })
       {kind === 'stop' && (
         <svg {...common}>
           <rect width="14" height="14" x="5" y="5" rx="2" />
+        </svg>
+      )}
+      {kind === 'close' && (
+        <svg {...common}>
+          <path d="M18 6 6 18" />
+          <path d="m6 6 12 12" />
         </svg>
       )}
       {kind === 'share' && (

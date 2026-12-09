@@ -25,6 +25,7 @@ import type { JSX } from 'preact';
 import { createPortal, memo } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
 import { SubSessionCard } from './SubSessionCard.js';
+import { SessionActionMenuIcon } from './SessionActionMenuIcon.js';
 import type { SubSession } from '../hooks/useSubSessions.js';
 import type { WsClient } from '../ws-client.js';
 import type { TerminalDiff } from '../types.js';
@@ -1377,7 +1378,7 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
 
   const openSubSessionContextMenuAt = useCallback((id: string, clientX: number, clientY: number) => {
     suppressEntryClickRef.current = true;
-    const menuWidth = 190;
+    const menuWidth = 220;
     const menuHeight = 180;
     const x = Math.max(8, Math.min(clientX, window.innerWidth - menuWidth - 8));
     const y = Math.max(8, Math.min(clientY, window.innerHeight - menuHeight - 8));
@@ -2540,43 +2541,71 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
           t={t}
         />
       )}
-      {subSessionContextMenu && contextSubSession && createPortal(
-        <div
-          ref={contextMenuRef}
-          class="subsession-context-menu"
-          data-testid="subsession-context-menu"
-          role="menu"
-          style={{ position: 'fixed', left: subSessionContextMenu.x, top: subSessionContextMenu.y, zIndex: 20000 }}
-          onMouseDown={(event) => event.stopPropagation()}
-          onContextMenu={(event) => event.preventDefault()}
-        >
-          <button type="button" role="menuitem" data-testid="subsession-context-rename" onClick={renameFromContextMenu}>
-            {t('session.rename_plain', 'Rename')}
-          </button>
-          {onToggleSubSessionPin && (
+      {subSessionContextMenu && contextSubSession && (() => {
+        const isContextPinned = Boolean(
+          pinnedSubSessionIds?.has(contextSubSession.id) || pinnedSubSessionIds?.has(contextSubSession.sessionName),
+        );
+        return createPortal(
+          <div
+            ref={contextMenuRef}
+            class="subsession-context-menu"
+            data-testid="subsession-context-menu"
+            role="menu"
+            style={{ position: 'fixed', left: subSessionContextMenu.x, top: subSessionContextMenu.y, zIndex: 20000 }}
+            onMouseDown={(event) => event.stopPropagation()}
+            onContextMenu={(event) => event.preventDefault()}
+          >
             <button
               type="button"
               role="menuitem"
-              data-testid="subsession-context-pin"
-              onClick={() => {
-                onToggleSubSessionPin(contextSubSession.id);
-                closeSubSessionContextMenu();
-              }}
+              class="session-action-menu-item"
+              data-testid="subsession-context-rename"
+              onClick={renameFromContextMenu}
             >
-              {pinnedSubSessionIds?.has(contextSubSession.id) || pinnedSubSessionIds?.has(contextSubSession.sessionName)
-                ? t('session.unpin_plain', 'Unpin')
-                : t('session.pin_plain', 'Pin')}
+              <SessionActionMenuIcon kind="rename" />
+              <span class="session-action-menu-label">{t('session.rename_plain', 'Rename')}</span>
             </button>
-          )}
-          <button type="button" role="menuitem" onClick={() => { closeSubSessionContextMenu(); onRestart(contextSubSession.id); }}>
-            {t('session.restart', 'Restart')}
-          </button>
-          <button type="button" role="menuitem" data-testid="subsession-context-close" onClick={() => { closeSubSessionContextMenu(); onClose(contextSubSession.id); }}>
-            {t('common.close')}
-          </button>
-        </div>,
-        document.body,
-      )}
+            {onToggleSubSessionPin && (
+              <button
+                type="button"
+                role="menuitem"
+                class="session-action-menu-item"
+                data-testid="subsession-context-pin"
+                onClick={() => {
+                  onToggleSubSessionPin(contextSubSession.id);
+                  closeSubSessionContextMenu();
+                }}
+              >
+                <SessionActionMenuIcon kind={isContextPinned ? 'unpin' : 'pin'} />
+                <span class="session-action-menu-label">
+                  {isContextPinned ? t('session.unpin_plain', 'Unpin') : t('session.pin_plain', 'Pin')}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              class="session-action-menu-item"
+              data-testid="subsession-context-restart"
+              onClick={() => { closeSubSessionContextMenu(); onRestart(contextSubSession.id); }}
+            >
+              <SessionActionMenuIcon kind="restart" />
+              <span class="session-action-menu-label">{t('session.restart_plain', 'Restart')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="session-action-menu-item subsession-context-menu-danger"
+              data-testid="subsession-context-close"
+              onClick={() => { closeSubSessionContextMenu(); onClose(contextSubSession.id); }}
+            >
+              <SessionActionMenuIcon kind="close" />
+              <span class="session-action-menu-label">{t('common.close')}</span>
+            </button>
+          </div>,
+          document.body,
+        );
+      })()}
       {renameTarget && (
         <SubSessionRenameDialog
           targetId={renameTarget.id}
