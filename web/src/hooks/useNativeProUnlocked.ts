@@ -32,12 +32,13 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
     }
 
     let cancelled = false;
-    const runStatusRead = (preserveUnlockedUnlessVerified = false, expectedUnlocked = false) => {
+    const runStatusRead = (preserveUnlockedUnlessMatched = false, expectedUnlocked = false) => {
       const requestGen = ++generationRef.current;
       void getNativeProStatus().then((status) => {
         if (cancelled || requestGen !== generationRef.current) return;
         const verified = status.verified === true;
-        if (preserveUnlockedUnlessVerified && !verified) {
+        const nextUnlocked = status.unlocked === true;
+        if (preserveUnlockedUnlessMatched && (!verified || nextUnlocked !== expectedUnlocked)) {
           setDetectedEntitlement({
             unlocked: expectedUnlocked,
             verified: false,
@@ -45,7 +46,7 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
           return;
         }
         setDetectedEntitlement({
-          unlocked: status.unlocked === true,
+          unlocked: nextUnlocked,
           verified,
         });
       });

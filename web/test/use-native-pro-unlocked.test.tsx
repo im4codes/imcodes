@@ -166,4 +166,57 @@ describe('useNativeProUnlocked', () => {
     expect(screen.getByTestId('entitlement').textContent).toBe('true:true');
     expect(getProStatus).toHaveBeenCalledTimes(4);
   });
+
+  it('preserves event-driven unlocked state when StoreKit probe returns mismatched verified status until a matching verified status arrives', async () => {
+    let statusResponse = { unlocked: false, verified: true, isTrialEligible: false };
+    const getProStatus = vi.fn(async () => statusResponse);
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { getProStatus } },
+    });
+
+    function CombinedHarness() {
+      const { unlocked, verified } = useNativeProEntitlement();
+      const flag = useNativeProUnlocked();
+      return (
+        <div>
+          <span data-testid="entitlement-state">{`${unlocked}:${verified}`}</span>
+          <span data-testid="unlocked-flag">{String(flag)}</span>
+        </div>
+      );
+    }
+
+    render(<CombinedHarness />);
+    await waitFor(() => expect(getProStatus).toHaveBeenCalledTimes(2));
+    expect(screen.getByTestId('entitlement-state').textContent).toBe('false:true');
+    expect(screen.getByTestId('unlocked-flag').textContent).toBe('false');
+
+    // Event omitting `verified` announces unlock while probe still reports { unlocked: false, verified: true }.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: true, active: true } }),
+      );
+    });
+    await waitFor(() => expect(getProStatus).toHaveBeenCalledTimes(4));
+    expect(screen.getByTestId('entitlement-state').textContent).toBe('true:false');
+    expect(screen.getByTestId('unlocked-flag').textContent).toBe('true');
+
+    // Once native status later confirms { unlocked: true, verified: true }, promote verified to true.
+    statusResponse = { unlocked: true, verified: true, isTrialEligible: false };
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: {} }));
+    });
+    await waitFor(() => expect(screen.getByTestId('entitlement-state').textContent).toBe('true:true'));
+    expect(screen.getByTestId('unlocked-flag').textContent).toBe('true');
+
+    // Symmetric boundary: revoke event omitting `verified` preserves unlocked=false even if probe lags with true:true.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, { detail: { unlocked: false, active: false } }),
+      );
+    });
+    await waitFor(() => expect(getProStatus).toHaveBeenCalledTimes(8));
+    expect(screen.getByTestId('entitlement-state').textContent).toBe('false:false');
+    expect(screen.getByTestId('unlocked-flag').textContent).toBe('false');
+  });
 });
