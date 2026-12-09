@@ -1417,6 +1417,14 @@ exec dbus-launch --exit-with-session bash -c '
           local style_prop="\${ws_base}/image-style"
           local cur=""
           local cur_style=""
+          if grep -Fqx "\$style_prop" <<< "\$LIST_OUTPUT"; then
+            if ! cur_style="\$(xfconf-query -c xfce4-desktop -p "\$style_prop" 2>/dev/null)"; then
+              return 0
+            fi
+            if [[ "\$cur_style" == "0" ]]; then
+              return 0
+            fi
+          fi
           if grep -Fqx "\$last_prop" <<< "\$LIST_OUTPUT"; then
             if ! cur="\$(xfconf-query -c xfce4-desktop -p "\$last_prop" 2>/dev/null)"; then
               return 0
@@ -1425,13 +1433,6 @@ exec dbus-launch --exit-with-session bash -c '
               ""|/usr/share/backgrounds/*|/usr/share/xfce4/backdrops/*|/usr/share/images/desktop-base/*|/usr/share/wallpapers/*|/usr/local/share/imcodes/imcodes-wallpaper.*) ;;
               *) return 0 ;;
             esac
-          elif grep -Fqx "\$style_prop" <<< "\$LIST_OUTPUT"; then
-            if ! cur_style="\$(xfconf-query -c xfce4-desktop -p "\$style_prop" 2>/dev/null)"; then
-              return 0
-            fi
-            if [[ "\$cur_style" == "0" ]]; then
-              return 0
-            fi
           fi
           xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -n -t int -s 0 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/color-style" -s 0 2>/dev/null || true
           xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -n -t int -s 5 2>/dev/null || xfconf-query -c xfce4-desktop -p "\${ws_base}/image-style" -s 5 2>/dev/null || true

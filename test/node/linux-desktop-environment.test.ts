@@ -747,7 +747,12 @@ if [[ "$*" == *" -l"* ]]; then
     exit 1
   fi
   echo "/backdrop/screen0/monitorscreen/workspace0/last-image"
+  echo "/backdrop/screen0/monitorscreen/workspace0/image-style"
   echo "/backdrop/screen0/monitorCustom/workspace0/last-image"
+  echo "/backdrop/screen0/monitorDisabledNone/workspace0/last-image"
+  echo "/backdrop/screen0/monitorDisabledNone/workspace0/image-style"
+  echo "/backdrop/screen0/monitorStyleReadFail/workspace0/last-image"
+  echo "/backdrop/screen0/monitorStyleReadFail/workspace0/image-style"
   exit 0
 fi
 if [[ "$*" == *" -s "* ]]; then
@@ -756,12 +761,17 @@ if [[ "$*" == *" -s "* ]]; then
 fi
 case "$*" in
   *"/monitorscreen/workspace0/last-image"*) echo "${join(fixture.root, 'usr/share/backgrounds/xfce/xfce-stripes.jpg')}" ;;
+  *"/monitorscreen/workspace0/image-style"*) echo "5" ;;
   *"/monitorCustom/workspace0/last-image"*)
     if [[ "${opts.failReadCustom ? '1' : '0'}" -eq 1 ]]; then
       exit 1
     fi
     echo "/home/ai/Pictures/mine.png"
     ;;
+  *"/monitorDisabledNone/workspace0/last-image"*) echo "${join(fixture.root, 'usr/local/share/imcodes/imcodes-wallpaper.svg')}" ;;
+  *"/monitorDisabledNone/workspace0/image-style"*) echo "0" ;;
+  *"/monitorStyleReadFail/workspace0/last-image"*) echo "${join(fixture.root, 'usr/local/share/imcodes/imcodes-wallpaper.svg')}" ;;
+  *"/monitorStyleReadFail/workspace0/image-style"*) exit 1 ;;
   *) exit 1 ;;
 esac
 `, { mode: 0o755 });
@@ -776,11 +786,14 @@ esac
       return existsSync(xfLog) ? await readFile(xfLog, 'utf8') : '';
     };
 
-    // 1. Pre-seeded IM.codes config updates stock / discovered monitors, never touches monitorCustom
+    // 1. Pre-seeded IM.codes config updates stock / discovered monitors, never touches monitorCustom,
+    // monitorDisabledNone (image-style=0 even with branded last-image), or monitorStyleReadFail (style read failure)
     const managedLog = await runSessionSnippet(join(fixture.root, 'home'));
     expect(managedLog).toContain('/backdrop/screen0/monitorscreen/workspace0/last-image');
     expect(managedLog).toContain('/backdrop/screen0/monitorVirtual-1/workspace0/last-image');
     expect(managedLog).not.toContain('monitorCustom');
+    expect(managedLog).not.toContain('monitorDisabledNone');
+    expect(managedLog).not.toContain('monitorStyleReadFail');
 
     // 2. Counterexample: read failure on an existing property (while writes succeed) MUST NOT treat failure as unset
     const readFailLog = await runSessionSnippet(join(fixture.root, 'home'), { failReadCustom: true });
