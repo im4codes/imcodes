@@ -3375,15 +3375,14 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
     isMobileLayout,
   });
   const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
-  const showEmbeddedMobileSendButton = isMobileLayout && useCompactInlineVoiceButton;
-  const reserveMobileSendSlot = showEmbeddedVoiceButton && !showEmbeddedMobileSendButton;
+  const showEmbeddedMobileSendButton = isMobileLayout;
   const inlineReady = inlineVoiceActive || focused || hasText || inlineDesktopVoice;
   const voiceVisualMode: VoiceMicVisualMode = inlineVoiceActive
     ? 'active'
     : (inlineReady ? 'inline' : 'overlay');
   if (!showEmbeddedVoiceButton && !embeddedAttachmentNode && !showEmbeddedMobileSendButton) return null;
   return (
-    <div class={`controls-composer-trailing-actions${reserveMobileSendSlot ? ' controls-composer-trailing-reserve-send' : ''}`}>
+    <div class="controls-composer-trailing-actions">
       {showEmbeddedVoiceButton && (
         <button
           ref={embeddedVoiceButtonRef}
@@ -6823,14 +6822,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     const hasEmbeddedVoice = VoiceInput.isAvailable();
-    const compactInlineActive = hasEmbeddedVoice
-      && (hasTextRef.current || composerFocusedRef.current || inlineVoiceActiveRef.current);
     const singleLineAttachmentSlots = serverId
       ? (isServerR2RelayEnabled() && !showAndroidMediaPickerRef.current ? 2 : 1)
       : 0;
     const singleLineTrailingCount = singleLineAttachmentSlots
       + (hasEmbeddedVoice ? 1 : 0)
-      + (compactInlineActive ? 1 : 0);
+      + 1;
     const html = root.innerHTML;
     const clientWidth = root.clientWidth;
     responsiveComposerWidthRef.current = clientWidth;
@@ -12611,17 +12608,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return () => window.removeEventListener('focus', onWindowFocus);
   }, [showPcVoiceMicSelect, refreshPcVoiceInputDevices]);
   const voiceAvailable = VoiceInput.isAvailable();
-  const useCompactInlineVoiceButton = computeUseCompactInlineVoiceButton({
-    voiceAvailable,
-    hasText,
-    focused: isMobileLayout ? composerFocused : composerFocusedRef.current,
-    inlineVoiceActive,
-    inlineDesktopVoice,
-    isMobileLayout,
-  });
   const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
-  const showEmbeddedMobileSendButton = isMobileLayout && useCompactInlineVoiceButton;
-  const reserveMobileSendSlot = showEmbeddedVoiceButton && !showEmbeddedMobileSendButton;
+  const showEmbeddedMobileSendButton = isMobileLayout;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
     && !!serverId
@@ -15659,7 +15647,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           transcriptRef={voiceHoldTranscriptRef}
           onClose={retireOrphanedVoiceHold}
         />
-        <div ref={composerRef} class={`controls-composer${embeddedComposerActionCount > 0 ? ' controls-composer-with-trailing' : ''}${showEmbeddedMobileSendButton ? ' controls-composer-with-send-compact' : ''}${reserveMobileSendSlot ? ' controls-composer-with-reserve-send' : ''}${mobileComposerExpanded ? ' controls-composer-mobile-expanded' : ''}${voiceHoldReady ? ' controls-composer-voice-ready' : ''}${voiceHoldPendingRef.current ? ' controls-composer-voice-pending' : ''}${voiceHoldActive ? ' controls-composer-voice-holding' : ''}${voiceHoldHudActive && voiceHoldPhase === 'dropping' ? ' controls-composer-voice-dropping' : ''}`}>
+        <div ref={composerRef} class={`controls-composer${embeddedComposerActionCount > 0 ? ' controls-composer-with-trailing' : ''}${showEmbeddedMobileSendButton ? ' controls-composer-with-send-compact' : ''}${mobileComposerExpanded ? ' controls-composer-mobile-expanded' : ''}${voiceHoldReady ? ' controls-composer-voice-ready' : ''}${voiceHoldPendingRef.current ? ' controls-composer-voice-pending' : ''}${voiceHoldActive ? ' controls-composer-voice-holding' : ''}${voiceHoldHudActive && voiceHoldPhase === 'dropping' ? ' controls-composer-voice-dropping' : ''}`}>
           {!isMobileLayout && !compact && (
             <>
               <div

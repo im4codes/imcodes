@@ -1278,11 +1278,14 @@ afterEach(() => {
     expect(document.querySelector('.controls-input')?.getAttribute('data-placeholder')).toBe('Send to my-project…\n/ commands · # phrases · @ files/agents · ; aliases · ^ nodes · % tasks · paste or drag files');
   });
 
-  it('hides the send button on mobile and shows the embedded voice button when empty', () => {
+  it('shows embedded voice and disabled compact send button flush right on mobile when empty', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     render(<SessionControls ws={makeWs() as any} activeSession={makeSession({ name: 'my-session' })} quickData={makeQuickData() as any} />);
-    expect(screen.queryByRole('button', { name: /send/i })).toBeNull();
+    const sendBtn = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
+    expect(sendBtn).toBeTruthy();
+    expect(sendBtn!.disabled).toBe(true);
     expect(document.querySelector('.btn-voice-embedded')).toBeTruthy();
+    expect(document.querySelector('.controls-composer-trailing-reserve-send')).toBeNull();
     expect(screen.getByTitle('voice_input')).toBeDefined();
   });
 
@@ -1304,10 +1307,13 @@ afterEach(() => {
 
     const trailing = container.querySelector('.controls-composer-trailing-actions');
     expect(trailing).toBeTruthy();
+    expect(trailing!.classList.contains('controls-composer-trailing-reserve-send')).toBe(false);
     expect(Array.from(trailing!.children).map((node) => (node as HTMLElement).className)).toEqual([
       expect.stringContaining('btn-voice-embedded'),
       expect.stringContaining('btn-attachment-embedded'),
+      expect.stringContaining('btn-send-embedded-compact'),
     ]);
+    expect((trailing!.querySelector('.btn-send-embedded-compact') as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getAllByTitle('upload_file')).toHaveLength(1);
   });
 
@@ -1661,11 +1667,23 @@ afterEach(() => {
     );
     const input = screen.getByRole('textbox') as HTMLDivElement;
 
-    // 1. Idle unfocused empty mobile composer: NO compact send button
-    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
-    expect(screen.queryByRole('button', { name: /send/i })).toBeNull();
+    // 1. Idle unfocused empty mobile composer: all 3 embedded buttons shown by default ([mic, +, send(disabled)]), flush right
+    const trailingIdle = view.container.querySelector('.controls-composer-trailing-actions')!;
+    expect(trailingIdle.classList.contains('controls-composer-trailing-reserve-send')).toBe(false);
+    expect(view.container.querySelector('.controls-composer-with-reserve-send')).toBeNull();
+    expect(view.container.querySelector('.controls-composer-with-send-compact')).toBeTruthy();
+    expect(Array.from(trailingIdle.children).map((node) => (node as HTMLElement).className)).toEqual([
+      expect.stringContaining('btn-voice-embedded'),
+      expect.stringContaining('btn-attachment-embedded'),
+      expect.stringContaining('btn-send-embedded-compact'),
+    ]);
+    expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
+    const sendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(sendBtn).toBeTruthy();
+    expect(sendBtn.getAttribute('data-composer-send')).toBe('mobile-compact');
+    expect(sendBtn.disabled).toBe(true);
 
-    // 2. Focusing empty mobile composer: shows [compact mic, +, compact send(disabled)]
+    // 2. Focusing empty mobile composer keeps [compact mic, +, compact send(disabled)] in place
     fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
     const trailingFocused = view.container.querySelector('.controls-composer-trailing-actions')!;
     expect(Array.from(trailingFocused.children).map((node) => (node as HTMLElement).className)).toEqual([
@@ -1674,9 +1692,7 @@ afterEach(() => {
       expect.stringContaining('btn-send-embedded-compact'),
     ]);
     expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
-    const sendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
-    expect(sendBtn).toBeTruthy();
-    expect(sendBtn.getAttribute('data-composer-send')).toBe('mobile-compact');
+    expect(view.container.querySelector('.btn-send-embedded-compact')).toBe(sendBtn);
     expect(sendBtn.disabled).toBe(true);
 
     // 3. Dictating into empty composer enables Send; pointerdown prevents blur, and tapping Send stops active dictation & sends
@@ -1730,7 +1746,9 @@ afterEach(() => {
     expect(dismissedSendBtn.disabled).toBe(false);
     fireEvent.click(dismissedSendBtn);
     expectSendPayload(ws, { sessionName: 'transport-mob-send', text: 'send without keyboard' });
-    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
+    const postSendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
+    expect(postSendBtn).toBeTruthy();
+    expect(postSendBtn!.disabled).toBe(true);
     expect(view.container.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
 
     // 5. Attachment-only while focused on mobile enables compact Send and sends cleanly
@@ -1747,7 +1765,22 @@ afterEach(() => {
     fireEvent.click(attSendBtn);
     expect(gatherSendCalls(ws).some((p) => /\/tmp\/att\.txt/.test(String(p.text ?? '')))).toBe(true);
 
-    // 6. Desktop (1280px) never renders .btn-send-embedded-compact when idle, focused, or typing
+    // 6. Send-only boundary when voice is unavailable and no serverId on mobile -> trailing-1 with Send visible
+    cleanup();
+    voiceOverlayMock.inputAvailable = false;
+    try {
+      const sendOnly = render(
+        <SessionControls ws={makeWs() as any} activeSession={makeSession({ name: 'mob-send-only' })} quickData={makeQuickData() as any} />,
+      );
+      const sendOnlyInput = screen.getByRole('textbox') as HTMLDivElement;
+      expect(sendOnly.container.querySelector('.btn-voice-embedded')).toBeNull();
+      expect(sendOnly.container.querySelector('.btn-send-embedded-compact')).toBeTruthy();
+      expect(sendOnlyInput.classList.contains('controls-input-with-trailing-1')).toBe(true);
+    } finally {
+      voiceOverlayMock.inputAvailable = true;
+    }
+
+    // 7. Desktop (1280px) never renders .btn-send-embedded-compact when idle, focused, or typing
     cleanup();
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
     const desktop = render(
@@ -13454,18 +13487,20 @@ afterEach(() => {
         />,
       );
 
-      // Single-line embedded unfocused: voice + split(direct, relay) => 3 trailing slots
+      // Single-line embedded unfocused: voice + split(direct, relay) + always-visible compact Send => 4 trailing slots
       const input = screen.getByRole('textbox') as HTMLDivElement;
       const trailing = container.querySelector('.controls-composer-trailing-actions');
       expect(trailing).toBeTruthy();
+      expect(trailing!.classList.contains('controls-composer-trailing-reserve-send')).toBe(false);
       expect(trailing!.querySelector('.composer-upload-split')).toBeTruthy();
+      expect(trailing!.querySelector('.btn-send-embedded-compact')).toBeTruthy();
       expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
       expect(screen.getByTestId('composer-upload-direct-btn')).toBeTruthy();
       expect(screen.getByTestId('composer-r2-upload-btn')).toBeTruthy();
-      expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
+      expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
       expect(container.textContent ?? '').not.toContain('R2↑');
 
-      // Focusing single-line composer adds compact Send => 4 trailing slots
+      // Focusing single-line composer keeps 4 trailing slots
       fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
       expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
 

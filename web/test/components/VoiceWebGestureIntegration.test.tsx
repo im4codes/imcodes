@@ -1669,9 +1669,11 @@ describe('Mobile Web Speech real integration (SessionControls + VoiceOverlay + V
     });
     await vi.advanceTimersByTimeAsync(0);
     expect(input.textContent).toBe('');
-    // Blurring empty composer reverts both compact mic and compact send button back to idle
+    // Blurring empty composer reverts compact mic visual mode back to idle while keeping Send visible & disabled
     fireEvent(input, new FocusEvent('focusout', { bubbles: true }));
-    expect(document.querySelector('.btn-send-embedded-compact')).toBeNull();
+    const postBlurSend = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
+    expect(postBlurSend).not.toBeNull();
+    expect(postBlurSend!.disabled).toBe(true);
     expect(document.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
   });
 

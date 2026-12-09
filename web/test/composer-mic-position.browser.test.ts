@@ -114,12 +114,11 @@ describe('Composer mic stationary geometry in real Chromium', () => {
         }
       }
 
-      // 2. Mobile (390x844) with fixed 64px composer: unfocused -> focused (+compact +send) -> typing -> active
+      // 2. Mobile (390x844) with fixed 64px composer: all 3 buttons (mic + upload + send) present by default and aligned flush right (no blank gap)
       await page.setViewportSize({ width: 390, height: 844 });
       await page.setContent(MIC_GEOMETRY_HTML);
       await page.addStyleTag({ content: css });
       await page.evaluate(() => {
-        // Hide desktop toolbar buttons as mobile JSX does, fix composer height to 64px, reserve send slot when unfocused
         for (const sel of ['[data-testid="upload"]', '[data-testid="desktop-mic"]', '[data-testid="send"]']) {
           document.querySelector(sel)?.remove();
         }
@@ -128,34 +127,52 @@ describe('Composer mic stationary geometry in real Chromium', () => {
         const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
         composer.style.height = '64px';
         input.style.height = '64px';
-        composer.classList.add('controls-composer-with-trailing', 'controls-composer-with-reserve-send');
-        input.classList.add('controls-input-with-trailing', 'controls-input-with-trailing-2');
-        trailing.classList.add('controls-composer-trailing-reserve-send');
-      });
-
-      const mobBase = await measureMicRect('[data-testid="mob-mic"]', '[data-testid="composer"]');
-      expect(mobBase.width).toBe(28);
-      expect(mobBase.height).toBe(28);
-
-      // Focus + add Send button + switch mic to compact inline-ready
-      await page.evaluate(() => {
-        const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
-        const input = document.querySelector('[data-testid="input"]') as HTMLElement;
-        const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
-        const mic = document.querySelector('[data-testid="mob-mic"]') as HTMLElement;
-        composer.classList.remove('controls-composer-with-reserve-send');
-        composer.classList.add('controls-composer-with-send-compact');
-        input.classList.remove('controls-input-with-trailing-2');
-        input.classList.add('controls-input-with-trailing-3');
-        trailing.classList.remove('controls-composer-trailing-reserve-send');
-        mic.classList.add('btn-voice-embedded-compact', 'btn-voice-inline-ready');
+        composer.classList.add('controls-composer-with-trailing', 'controls-composer-with-send-compact');
+        input.classList.add('controls-input-with-trailing', 'controls-input-with-trailing-3');
         const send = document.createElement('button');
         send.type = 'button';
         send.className = 'btn btn-primary btn-send-embedded-compact';
+        send.setAttribute('data-testid', 'mob-send');
+        send.disabled = true;
         send.textContent = '↑';
         trailing.appendChild(send);
       });
+
+      const mobBase = await measureMicRect('[data-testid="mob-mic"]', '[data-testid="composer"]');
+      const mobSendBase = await measureMicRect('[data-testid="mob-send"]', '[data-testid="composer"]');
+      expect(mobBase.width).toBe(28);
+      expect(mobBase.height).toBe(28);
+
+      const defaultFlushMetrics = await page.evaluate(() => {
+        const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+        const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+        const send = document.querySelector('[data-testid="mob-send"]') as HTMLElement;
+        const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+        const composerRect = composer.getBoundingClientRect();
+        const trailingRect = trailing.getBoundingClientRect();
+        const sendRect = send.getBoundingClientRect();
+        return {
+          trailingPaddingRight: getComputedStyle(trailing).paddingRight,
+          trailingRightInset: composerRect.right - trailingRect.right,
+          sendGapToTrailingRight: trailingRect.right - sendRect.right,
+          inputPaddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+          neededRight: input.getBoundingClientRect().right - trailingRect.left,
+        };
+      });
+      expect(defaultFlushMetrics.trailingPaddingRight).toBe('0px');
+      expect(Math.abs(defaultFlushMetrics.trailingRightInset - 5)).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(defaultFlushMetrics.sendGapToTrailingRight)).toBeLessThanOrEqual(0.5);
+      expect(defaultFlushMetrics.inputPaddingRight).toBeGreaterThanOrEqual(defaultFlushMetrics.neededRight);
+
+      // Focus -> switch mic to compact inline-ready (both mic & send remain stationary)
+      await page.evaluate(() => {
+        const mic = document.querySelector('[data-testid="mob-mic"]') as HTMLElement;
+        const send = document.querySelector('[data-testid="mob-send"]') as HTMLButtonElement;
+        mic.classList.add('btn-voice-embedded-compact', 'btn-voice-inline-ready');
+        send.disabled = false;
+      });
       const mobFocused = await measureMicRect('[data-testid="mob-mic"]', '[data-testid="composer"]');
+      const mobSendFocused = await measureMicRect('[data-testid="mob-send"]', '[data-testid="composer"]');
 
       // Active recording state
       await page.evaluate(() => {
@@ -171,6 +188,40 @@ describe('Composer mic stationary geometry in real Chromium', () => {
         expect(Math.abs(next.width - mobBase.width)).toBeLessThanOrEqual(0.5);
         expect(Math.abs(next.height - mobBase.height)).toBeLessThanOrEqual(0.5);
       }
+      expect(Math.abs(mobSendFocused.cx - mobSendBase.cx)).toBeLessThanOrEqual(0.5);
+      expect(Math.abs(mobSendFocused.cy - mobSendBase.cy)).toBeLessThanOrEqual(0.5);
+
+      // Verify send-only (trailing-1, no voice / no upload) and expanded mobile remain flush right & clear text
+      const edgeMetrics = await page.evaluate(() => {
+        const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+        const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+        const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+        const send = document.querySelector('[data-testid="mob-send"]') as HTMLElement;
+        composer.classList.add('controls-composer-mobile-expanded');
+        const expandedBorderRight = Number.parseFloat(getComputedStyle(composer).borderRightWidth || '0');
+        const expandedComputedRight = getComputedStyle(trailing).right;
+        const expandedRightInset = composer.getBoundingClientRect().right - trailing.getBoundingClientRect().right;
+        const expandedPaddingRight = getComputedStyle(trailing).paddingRight;
+        composer.classList.remove('controls-composer-mobile-expanded');
+        document.querySelector('[data-testid="mob-mic"]')?.remove();
+        document.querySelector('[data-testid="mob-attach"]')?.remove();
+        input.classList.remove('controls-input-with-trailing-3');
+        input.classList.add('controls-input-with-trailing-1');
+        const sendOnlyInputPadding = Number.parseFloat(getComputedStyle(input).paddingRight || '0');
+        const sendOnlyNeeded = input.getBoundingClientRect().right - send.getBoundingClientRect().left;
+        return {
+          expandedBorderRight,
+          expandedComputedRight,
+          expandedRightInset,
+          expandedPaddingRight,
+          sendOnlyInputPadding,
+          sendOnlyNeeded,
+        };
+      });
+      expect(edgeMetrics.expandedPaddingRight).toBe('0px');
+      expect(edgeMetrics.expandedComputedRight).toBe('10px');
+      expect(Math.abs(edgeMetrics.expandedRightInset - (10 + edgeMetrics.expandedBorderRight))).toBeLessThanOrEqual(0.5);
+      expect(edgeMetrics.sendOnlyInputPadding).toBeGreaterThanOrEqual(edgeMetrics.sendOnlyNeeded);
     } finally {
       await browser.close();
     }

@@ -5761,6 +5761,25 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         await page.evaluate(() => { (window as any).__sentCommands = []; });
         await page.addScriptTag({ content: bundleCode });
         await page.waitForSelector('.btn-voice-embedded');
+        await page.waitForSelector('.btn-send-embedded-compact');
+        const initialDefaultMetrics = await page.evaluate(() => {
+          const composer = document.querySelector('.controls-composer')!.getBoundingClientRect();
+          const trailing = document.querySelector('.controls-composer-trailing-actions')!.getBoundingClientRect();
+          const send = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+          const sendRect = send.getBoundingClientRect();
+          return {
+            hasReserveClass: !!document.querySelector('.controls-composer-trailing-reserve-send, .controls-composer-with-reserve-send'),
+            trailingPaddingRight: getComputedStyle(document.querySelector('.controls-composer-trailing-actions')!).paddingRight,
+            sendDisabled: send.disabled,
+            sendRightmost: Math.abs(sendRect.right - trailing.right) <= 1,
+            trailingRightInset: composer.right - trailing.right,
+          };
+        });
+        expect(initialDefaultMetrics.hasReserveClass).toBe(false);
+        expect(initialDefaultMetrics.trailingPaddingRight).toBe('0px');
+        expect(initialDefaultMetrics.sendDisabled).toBe(true);
+        expect(initialDefaultMetrics.sendRightmost).toBe(true);
+        expect(Math.abs(initialDefaultMetrics.trailingRightInset - 5)).toBeLessThanOrEqual(1);
 
         // Focus empty composer (single-line with [+]): [mic][+][send]
         await page.evaluate(() => {
@@ -5869,15 +5888,20 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           sendDisabled: false,
         });
         await page.click('.btn-send-embedded-compact');
-        await page.waitForFunction(() => !document.querySelector('.btn-send-embedded-compact'));
+        await page.waitForFunction(() => {
+          const send = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
+          return !document.querySelector('.btn-voice-embedded-compact') && !!send && send.disabled;
+        });
         const sentState = await page.evaluate(() => ({
           sent: (window as any).__sentCommands,
           sendExists: !!document.querySelector('.btn-send-embedded-compact'),
+          sendDisabled: (document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null)?.disabled ?? null,
           micCompact: !!document.querySelector('.btn-voice-embedded-compact'),
         }));
         expect(sentState).toEqual({
           sent: [expect.objectContaining({ cmd: 'send', payload: expect.objectContaining({ text: 'first line\nsecond line' }) })],
-          sendExists: false,
+          sendExists: true,
+          sendDisabled: true,
           micCompact: false,
         });
         await context.close();
