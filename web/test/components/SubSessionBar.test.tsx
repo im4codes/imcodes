@@ -7,14 +7,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h, type ComponentProps } from 'preact';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
 
-const { probeDirectConnectivityMock, directFileStatusListeners } = vi.hoisted(() => ({
+const { probeDirectConnectivityMock, directFileStatusListeners, i18nOverrides } = vi.hoisted(() => ({
   probeDirectConnectivityMock: vi.fn(),
   directFileStatusListeners: new Set<(status: 'none' | 'direct' | 'relay') => void>(),
+  i18nOverrides: {} as Record<string, string>,
 }));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
     t: (key: string, vars?: Record<string, unknown>) => {
+      if (Object.prototype.hasOwnProperty.call(i18nOverrides, key)) return i18nOverrides[key];
       if (key === 'subsessionBar.subs_count') return `Subs (${vars?.count ?? 0})`;
       if (key === 'subsessionBar.add_sub_session_short') return '+ sub-session';
       if (key === 'subsessionBar.p2p_discussions') return 'Team discussions';
@@ -311,6 +313,8 @@ describe('SubSessionBar', () => {
   });
 
   afterEach(() => {
+    for (const k of Object.keys(i18nOverrides)) delete i18nOverrides[k];
+    vi.unstubAllGlobals();
     cleanup();
     vi.useRealTimers();
   });
@@ -1862,15 +1866,20 @@ describe('SubSessionBar', () => {
     expect(onTogglePin).toHaveBeenCalledWith('sub-1');
   });
 
-  it('renders pinned compact sessions before unpinned sessions and supports rename', () => {
+  it('renders pinned compact sessions before unpinned sessions and supports in-app rename dialog without window.prompt', () => {
     const onRename = vi.fn();
-    vi.stubGlobal('prompt', vi.fn(() => 'renamed'));
+    const onOpen = vi.fn();
+    const promptSpy = vi.fn();
+    vi.stubGlobal('prompt', promptSpy);
     const view = render(
       <SubSessionBar
-        subSessions={[makeSubSession({ id: 'sub-a', sessionName: 'deck_sub_a' }), makeSubSession({ id: 'sub-b', sessionName: 'deck_sub_b' })]}
+        subSessions={[
+          makeSubSession({ id: 'sub-a', sessionName: 'deck_sub_a', label: 'alpha' }),
+          makeSubSession({ id: 'sub-b', sessionName: 'deck_sub_b', label: 'beta' }),
+        ]}
         openIds={new Set()}
         collapsed
-        onOpen={vi.fn()}
+        onOpen={onOpen}
         onClose={vi.fn()}
         onRestart={vi.fn()}
         onRenameSubSession={onRename}
@@ -1884,8 +1893,166 @@ describe('SubSessionBar', () => {
     expect(Array.from(view.container.querySelectorAll('[data-sub-id]')).map((node) => (node as HTMLElement).dataset.subId)).toEqual(['sub-b', 'sub-a']);
     fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-b"]') as HTMLButtonElement, { clientX: 20, clientY: 20 });
     fireEvent.click(document.body.querySelector('[data-testid="subsession-context-rename"]') as HTMLButtonElement);
+
+    expect(promptSpy).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[data-testid="subsession-context-menu"]')).toBeNull();
+    const overlay = document.body.querySelector('.ask-dialog-overlay') as HTMLDivElement | null;
+    const dialog = document.body.querySelector('form.ask-dialog[data-testid="subsession-rename-dialog"]') as HTMLFormElement | null;
+    const input = document.body.querySelector('input.ask-custom-input[data-testid="subsession-rename-input"]') as HTMLInputElement | null;
+    expect(overlay).not.toBeNull();
+    expect(dialog).not.toBeNull();
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe('beta');
+    expect(document.activeElement).toBe(input);
+    expect(input!.selectionStart).toBe(0);
+    expect(input!.selectionEnd).toBe('beta'.length);
+
+    fireEvent.input(input!, { target: { value: '  renamed  ' } });
+    fireEvent.keyDown(input!, { key: 'Enter' });
+
     expect(onRename).toHaveBeenCalledWith('sub-b', 'renamed');
-    vi.unstubAllGlobals();
+    expect(onOpen).not.toHaveBeenCalled();
+    expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+  });
+
+  it('trims whitespace-only sub-session rename submission to null, guards IME Enter, and dismisses cleanly on Cancel, Escape, and backdrop', () => {
+    const onRename = vi.fn();
+    const onOpen = vi.fn();
+    const outerKeyDown = vi.fn();
+    const promptSpy = vi.fn();
+    vi.stubGlobal('prompt', promptSpy);
+    document.addEventListener('keydown', outerKeyDown);
+
+    try {
+      const view = render(
+        <SubSessionBar
+          subSessions={[makeSubSession({ id: 'sub-1', label: 'worker' })]}
+          openIds={new Set()}
+          collapsed
+          onOpen={onOpen}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRenameSubSession={onRename}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+        />,
+      );
+
+      const openRenameDialog = () => {
+        fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 20, clientY: 20 });
+        fireEvent.click(document.body.querySelector('[data-testid="subsession-context-rename"]') as HTMLButtonElement);
+      };
+
+      // 1. IME composing Enter (isComposing / keyCode 229) must NOT submit or close
+      openRenameDialog();
+      let input = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement;
+      fireEvent.input(input, { target: { value: '中文' } });
+      fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+      fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+      expect(onRename).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).not.toBeNull();
+
+      // 2. Clicking inside dialog stops propagation and whitespace-only Save clears label to null
+      fireEvent.mouseDown(input);
+      fireEvent.click(input);
+      expect(onOpen).not.toHaveBeenCalled();
+      fireEvent.input(input, { target: { value: '   ' } });
+      fireEvent.click(document.body.querySelector('[data-testid="subsession-rename-submit"]') as HTMLButtonElement);
+      expect(onRename).toHaveBeenCalledWith('sub-1', null);
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+      // 3. Cancel button dismisses without renaming
+      openRenameDialog();
+      input = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement;
+      fireEvent.input(input, { target: { value: 'temp' } });
+      fireEvent.click(document.body.querySelector('[data-testid="subsession-rename-cancel"]') as HTMLButtonElement);
+      expect(onRename).toHaveBeenCalledTimes(1);
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+      // 4. Escape dismisses and stops propagation
+      openRenameDialog();
+      input = document.body.querySelector('[data-testid="subsession-rename-input"]') as HTMLInputElement;
+      outerKeyDown.mockClear();
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(onRename).toHaveBeenCalledTimes(1);
+      expect(outerKeyDown).not.toHaveBeenCalled();
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+
+      // 5. Backdrop click dismisses without renaming
+      openRenameDialog();
+      const overlay = document.body.querySelector('[data-testid="subsession-rename-overlay"]') as HTMLDivElement;
+      fireEvent.click(overlay);
+      expect(onRename).toHaveBeenCalledTimes(1);
+      expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+      expect(promptSpy).not.toHaveBeenCalled();
+    } finally {
+      document.removeEventListener('keydown', outerKeyDown);
+    }
+  });
+
+  it('closes the rename dialog safely if the target sub-session disappears and localizes context menu Close via common.close', () => {
+    const zhCn = JSON.parse(readFileSync(join(LOCALE_DIR, 'zh-CN.json'), 'utf8')) as {
+      common: { close: string; cancel: string; save: string };
+      session: { rename_plain: string };
+    };
+    i18nOverrides['common.close'] = zhCn.common.close;
+    i18nOverrides['common.cancel'] = zhCn.common.cancel;
+    i18nOverrides['common.save'] = zhCn.common.save;
+    i18nOverrides['session.rename_plain'] = zhCn.session.rename_plain;
+
+    const onClose = vi.fn();
+    const onRename = vi.fn();
+    const view = render(
+      <SubSessionBar
+        subSessions={[makeSubSession({ id: 'sub-1', label: 'worker' })]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={vi.fn()}
+        onRenameSubSession={onRename}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    // Localized context menu Close item in zh-CN ("关闭")
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 20, clientY: 20 });
+    const closeBtn = document.body.querySelector('[data-testid="subsession-context-close"]') as HTMLButtonElement;
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn.textContent).toBe('关闭');
+    fireEvent.click(closeBtn);
+    expect(onClose).toHaveBeenCalledWith('sub-1');
+
+    // Open rename dialog, then remove target sub-session remotely -> dialog closes cleanly
+    fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 20, clientY: 20 });
+    fireEvent.click(document.body.querySelector('[data-testid="subsession-context-rename"]') as HTMLButtonElement);
+    expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).not.toBeNull();
+    expect(document.body.querySelector('#subsession-rename-dialog-title')?.textContent).toBe(zhCn.session.rename_plain);
+    expect(document.body.querySelector('[data-testid="subsession-rename-cancel"]')?.textContent).toBe(zhCn.common.cancel);
+    expect(document.body.querySelector('[data-testid="subsession-rename-submit"]')?.textContent).toBe(zhCn.common.save);
+
+    view.rerender(
+      <SubSessionBar
+        subSessions={[]}
+        openIds={new Set()}
+        collapsed
+        onOpen={vi.fn()}
+        onClose={onClose}
+        onRestart={vi.fn()}
+        onRenameSubSession={onRename}
+        ws={null}
+        connected
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(document.body.querySelector('[data-testid="subsession-rename-dialog"]')).toBeNull();
+    expect(onRename).not.toHaveBeenCalled();
   });
 
   it('uses saved codex preference as legacy fallback for collapsed model-less codex-sdk sessions', () => {
