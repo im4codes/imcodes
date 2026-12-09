@@ -1041,7 +1041,7 @@ function flushAndEvictCacheKeyResources(cacheKey: string): void {
       const cached = eventsCache.get(cacheKey);
       const existing = cached !== undefined
         ? cached
-        : (isCacheKeyIncognito(cacheKey) ? [] : loadPersistedTimelineSnapshotWithFallback(cacheKey));
+        : (isCacheKeyIncognito(cacheKey) ? [] : loadPersistedTimelineSnapshotWithFallback(cacheKey, undefined));
       const merged = mergeTimelineEventsForWindow(existing, incoming, retainedTimelineMergeLimit(existing));
       if (merged !== existing && !isCacheKeyIncognito(cacheKey)) {
         const tail = getPersistableTimelineTail(merged);
