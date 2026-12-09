@@ -345,5 +345,34 @@ describe('resolveTaskPairMergedReworkCount', () => {
     expect(resolveTaskPairMergedReworkCount([
       entry('nr-2', { verb: 'NEXT_ROUND', toStatus: 'working', round: 2, deliveryRound: 2 }),
     ])).toBe(1);
+
+    // Text-only REWORK parsed via parseTaskPairNotification counts as R1 when unmatched by structured events
+    const textRework = parseTaskPairNotification('[IM.codes task tsk_a "A"]\nREWORK round=1');
+    const textWorking = parseTaskPairNotification('[IM.codes task tsk_a "A"]\nWORKING status=working');
+    expect(textRework).toBeDefined();
+    expect(textWorking).toBeDefined();
+    expect(resolveTaskPairMergedReworkCount([{ eventId: 'text-1', payload: textRework!.payload }])).toBe(1);
+    expect(resolveTaskPairMergedReworkCount([
+      { eventId: 'text-1', payload: textRework!.payload },
+      { eventId: 'text-2', payload: textWorking!.payload },
+    ])).toBe(1);
+
+    // Same round text echo + structured held verdict stays R0; same round text echo + structured applied counts once (R1)
+    expect(resolveTaskPairMergedReworkCount([
+      { eventId: 'text-1', payload: textRework!.payload },
+      entry('held-1', { verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1 }),
+    ])).toBe(0);
+    expect(resolveTaskPairMergedReworkCount([
+      entry('held-1', { verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1 }),
+      { eventId: 'text-1', payload: textRework!.payload },
+    ])).toBe(0);
+    expect(resolveTaskPairMergedReworkCount([
+      { eventId: 'text-1', payload: textRework!.payload },
+      entry('app-1', { verb: 'REWORK', effect: 'verdict', verdictJudgement: 'consistent', toStatus: 'rework', round: 1 }),
+    ])).toBe(1);
+    // Structured recorded/unusual REWORK without rawText stays R0
+    expect(resolveTaskPairMergedReworkCount([
+      entry('rec-1', { verb: 'REWORK', effect: 'recorded', toStatus: 'rework', unusual: true }),
+    ])).toBe(0);
   });
 });

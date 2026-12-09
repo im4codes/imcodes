@@ -908,6 +908,42 @@ describe('ChatView render capability contract', () => {
     expect(updatedNode.classList.contains('is-expanded')).toBe(true);
     expect(updatedNode.querySelector('.task-pair-card-merge-badge')).toBeNull();
     expect(updatedNode.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+
+    // Text-only REWORK notification renders R1, preserves R1 across subsequent text WORKING,
+    // and ignores same-round text echo when a structured verdict_held event rejects it (R0).
+    const textOnlyReworkView = render(
+      <ChatView
+        events={[
+          { ...ev('assistant.text'), eventId: 'tx-rw-1', ts: t0, payload: { text: '[IM.codes task tsk_txt "Text rework"]\nREWORK round=1' } },
+        ] as unknown as TimelineEvent[]}
+        loading={false}
+        ws={{} as never}
+        workdir="/repo"
+        sessionId="session-a"
+      />,
+    );
+    const txtCard = textOnlyReworkView.container.querySelector('.task-pair-event-card[data-task-id="tsk_txt"]') as HTMLElement;
+    expect(txtCard.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+    expect(txtCard.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(true);
+
+    textOnlyReworkView.rerender(
+      <ChatView
+        events={[
+          { ...ev('assistant.text'), eventId: 'tx-rw-1', ts: t0, payload: { text: '[IM.codes task tsk_txt "Text rework"]\nREWORK round=1' } },
+          { ...ev('assistant.text'), eventId: 'tx-wk-2', ts: t0 + 5_000, payload: { text: '[IM.codes task tsk_txt "Text rework"]\nWORKING status=working' } },
+          { ...ev('assistant.text'), eventId: 'tx-held-echo', ts: t0 + 10_000, payload: { text: '[IM.codes task tsk_held_mix "Held mix"]\nREWORK round=1' } },
+          { ...ev('task_pair.event'), eventId: 'st-held-mix', ts: t0 + 11_000, payload: { taskId: 'tsk_held_mix', title: 'Held mix', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1 } },
+        ] as unknown as TimelineEvent[]}
+        loading={false}
+        ws={{} as never}
+        workdir="/repo"
+        sessionId="session-a"
+      />,
+    );
+    expect(textOnlyReworkView.container.querySelector('.task-pair-event-card[data-task-id="tsk_txt"] .task-pair-card-rework-badge')?.textContent).toBe('R1');
+    const heldMixBadge = textOnlyReworkView.container.querySelector('.task-pair-event-card[data-task-id="tsk_held_mix"] .task-pair-card-rework-badge');
+    expect(heldMixBadge?.textContent).toBe('R0');
+    expect(heldMixBadge?.classList.contains('is-reworked')).toBe(false);
   });
 
   it('keeps interleaved replay winners and scheduling boundaries (WORKING->PAUSE->RESUME->WORKING) strictly chronological with newest primary event and distinct action notes', () => {

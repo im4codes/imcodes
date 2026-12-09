@@ -2,6 +2,20 @@ import { TASK_PAIR_STATUSES, type TaskPairStatus } from '@shared/task-pair.js';
 import { normalizeTaskPairEventVerb } from './task-pair-event-action.js';
 import type { TaskPairMergedEventEntry } from './task-pair-progression.js';
 
+const ATTEMPT_RESET_VERBS = new Set([
+  'QUEUE',
+  'DISPATCH',
+  'STARTED',
+  'WORKING',
+  'READY_FOR_AUDIT',
+  'PASS',
+  'DONE',
+  'NEXT_ROUND',
+  'CANCEL',
+  'BLOCKED',
+  'NEEDS_INPUT',
+]);
+
 function isValidTaskPairStatus(value: unknown): value is TaskPairStatus {
   return typeof value === 'string' && (TASK_PAIR_STATUSES as readonly string[]).includes(value);
 }
@@ -13,6 +27,28 @@ function readFiniteRound(value: unknown): number | undefined {
     return Number.isFinite(parsed) ? parsed : undefined;
   }
   return undefined;
+}
+
+function isTextNotificationPayload(payload: Record<string, unknown>): boolean {
+  return typeof payload.rawText === 'string' && payload.rawText.trim().length > 0;
+}
+
+function isEligibleTextReworkEvent(payload: Record<string, unknown>): boolean {
+  if (!isTextNotificationPayload(payload)) return false;
+  if (normalizeTaskPairEventVerb(payload.verb) !== 'REWORK') return false;
+  if (payload.unusual === true) return false;
+  const judgement = typeof payload.verdictJudgement === 'string'
+    ? payload.verdictJudgement.trim()
+    : '';
+  if (judgement === 'inconsistent' || judgement === 'missing_severity') return false;
+  const toStatus = typeof payload.toStatus === 'string'
+    ? payload.toStatus.trim()
+    : '';
+  if (toStatus && toStatus !== 'rework') return false;
+  const effect = typeof payload.effect === 'string'
+    ? payload.effect.trim().toLowerCase()
+    : '';
+  return !effect || effect === 'recorded' || effect === 'verdict' || effect === 'reopened';
 }
 
 /**
@@ -69,48 +105,95 @@ export function isAppliedReworkTimelineEvent(eventPayload: Record<string, unknow
 
 /**
  * Compute `R<n>` rework count across one or more merged timeline event entries
- * for a task-pair notification card, matching `TaskPairStatusPanel` semantics.
+ * for a task-pair notification card, matching `TaskPairStatusPanel` semantics
+ * while supporting legacy text-parsed notifications when no structured verdict
+ * exists for the same round/attempt.
  */
 export function resolveTaskPairMergedReworkCount(
   entries: readonly Pick<TaskPairMergedEventEntry, 'eventId' | 'payload'>[],
 ): number {
-  let eventsCount = 0;
-  let status = '';
-  let auditRound = 0;
-  let deliveryRound = 1;
-  let foundStatus = false;
-  let foundAuditRound = false;
-  let foundDeliveryRound = false;
+  const uniqueEntries: Pick<TaskPairMergedEventEntry, 'eventId' | 'payload'>[] = [];
   const seenEventIds = new Set<string>();
-
   for (const entry of entries) {
     const id = typeof entry.eventId === 'string' ? entry.eventId.trim() : '';
     if (id) {
       if (seenEventIds.has(id)) continue;
       seenEventIds.add(id);
     }
-    if (isAppliedReworkTimelineEvent(entry.payload)) {
+    uniqueEntries.push(entry);
+  }
+
+  let runningDeliveryRound = 1;
+  let attempt = 0;
+  const entryMeta = uniqueEntries.map((entry) => {
+    const payload = entry.payload;
+    const explicitDelivery = readFiniteRound(payload.deliveryRound);
+    if (explicitDelivery !== undefined) {
+      runningDeliveryRound = Math.max(1, explicitDelivery);
+    }
+    const verb = normalizeTaskPairEventVerb(payload.verb) ?? '';
+    if (verb !== 'REWORK' && ATTEMPT_RESET_VERBS.has(verb)) {
+      attempt += 1;
+    }
+    const round = readFiniteRound(payload.round);
+    return {
+      payload,
+      verb,
+      isText: isTextNotificationPayload(payload),
+      deliveryRound: runningDeliveryRound,
+      round: round !== undefined ? Math.max(0, round) : undefined,
+      attempt,
+    };
+  });
+
+  // When a structured REWORK event (applied OR held/rejected) exists for the same
+  // round/attempt, it is authoritative over parser-emitted text echoes (`effect: 'recorded'`).
+  const structuredReworks = entryMeta.filter((m) => !m.isText && m.verb === 'REWORK');
+  const isSupersededTextRework = (m: (typeof entryMeta)[number]): boolean => {
+    if (!m.isText || m.verb !== 'REWORK') return false;
+    return structuredReworks.some((s) => {
+      if (s.deliveryRound !== m.deliveryRound) return false;
+      if (m.round !== undefined && s.round !== undefined) return m.round === s.round;
+      return s.attempt === m.attempt;
+    });
+  };
+
+  let eventsCount = 0;
+  for (const m of entryMeta) {
+    if (m.isText) {
+      if (isEligibleTextReworkEvent(m.payload) && !isSupersededTextRework(m)) {
+        eventsCount += 1;
+      }
+    } else if (isAppliedReworkTimelineEvent(m.payload)) {
       eventsCount += 1;
     }
   }
 
-  for (let idx = entries.length - 1; idx >= 0; idx -= 1) {
-    const payload = entries[idx]!.payload;
-    const isUnappliedRework = normalizeTaskPairEventVerb(payload.verb) === 'REWORK'
-      && !isAppliedReworkTimelineEvent(payload);
+  let status = '';
+  let auditRound = 0;
+  let deliveryRound = 1;
+  let foundStatus = false;
+  let foundAuditRound = false;
+  let foundDeliveryRound = false;
+
+  for (let idx = entryMeta.length - 1; idx >= 0; idx -= 1) {
+    const m = entryMeta[idx]!;
+    const payload = m.payload;
+    const isSupersededOrUnappliedRework = m.verb === 'REWORK' && (
+      isSupersededTextRework(m)
+      || (!m.isText && !isAppliedReworkTimelineEvent(payload))
+      || (m.isText && !isEligibleTextReworkEvent(payload))
+    );
 
     if (!foundStatus && isValidTaskPairStatus(payload.toStatus)) {
-      if (!(isUnappliedRework && payload.toStatus === 'rework')) {
+      if (!(isSupersededOrUnappliedRework && payload.toStatus === 'rework')) {
         status = payload.toStatus;
         foundStatus = true;
       }
     }
-    if (!foundAuditRound) {
-      const round = readFiniteRound(payload.round);
-      if (round !== undefined) {
-        auditRound = Math.max(0, round);
-        foundAuditRound = true;
-      }
+    if (!foundAuditRound && m.round !== undefined && !isSupersededTextRework(m)) {
+      auditRound = m.round;
+      foundAuditRound = true;
     }
     if (!foundDeliveryRound) {
       const delivery = readFiniteRound(payload.deliveryRound);

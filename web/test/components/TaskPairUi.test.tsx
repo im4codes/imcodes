@@ -17,6 +17,7 @@ import { TaskPairEventChip } from '../../src/components/TaskPairEventChip.js';
 import { TaskPairBrief } from '../../src/components/TaskPairBrief.js';
 import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey, isAppliedReworkTimelineEvent, resolveTaskPairReworkCount } from '../../src/components/TaskPairStatusPanel.js';
 import { resolveOrderedTaskPairRows } from '../../src/task-pair-panel-order.js';
+import { parseTaskPairNotification } from '@shared/task-pair-notification.js';
 import { SubSessionTaskTitle } from '../../src/components/SubSessionTaskTitle.js';
 import { SupervisionTaskPairSnapshotBridge, taskConsoleStateToPairSnapshot } from '../../src/components/SupervisionTaskConsole.js';
 import { formatElapsedDuration } from '../../src/util/tool-duration.js';
@@ -2107,6 +2108,39 @@ describe('TaskPairEventChip status colours', () => {
       />,
     );
     expect(nextRoundReworked.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+
+    // Text-parsed REWORK via parseTaskPairNotification: single card -> R1, followed by WORKING -> R1, held mixed -> R0
+    const parsedTextRework = parseTaskPairNotification('[IM.codes task tsk_parsed_rw "Parsed rework"]\nREWORK round=1')!;
+    const parsedTextWorking = parseTaskPairNotification('[IM.codes task tsk_parsed_rw "Parsed rework"]\nWORKING status=working')!;
+    const singleParsedChip = render(
+      <TaskPairEventChip eventId="parsed-1" timestamp={t0} payload={parsedTextRework.payload} />,
+    );
+    expect(singleParsedChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+    expect(singleParsedChip.container.querySelector('.task-pair-card-rework-badge')?.classList.contains('is-reworked')).toBe(true);
+    const mergedParsedChip = render(
+      <TaskPairEventChip
+        eventId="parsed-2"
+        timestamp={t0 + 1_000}
+        payload={parsedTextWorking.payload}
+        mergedEvents={[
+          { eventId: 'parsed-1', ts: t0, payload: parsedTextRework.payload },
+          { eventId: 'parsed-2', ts: t0 + 1_000, payload: parsedTextWorking.payload },
+        ]}
+      />,
+    );
+    expect(mergedParsedChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R1');
+    const mixedHeldParsedChip = render(
+      <TaskPairEventChip
+        eventId="parsed-held"
+        timestamp={t0 + 2_000}
+        payload={{ taskId: 'tsk_parsed_rw', title: 'Parsed rework', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1 }}
+        mergedEvents={[
+          { eventId: 'parsed-1', ts: t0, payload: parsedTextRework.payload },
+          { eventId: 'parsed-held', ts: t0 + 2_000, payload: { taskId: 'tsk_parsed_rw', title: 'Parsed rework', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 1 } },
+        ]}
+      />,
+    );
+    expect(mixedHeldParsedChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
 
     // Aggregate cards omit .task-pair-card-rework-badge
     const aggFlag = render(
