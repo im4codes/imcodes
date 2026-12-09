@@ -1277,7 +1277,15 @@ export class TaskPairStore {
     if (hasParticipant) {
       const allParticipant = entries.every((entry): entry is Extract<TaskPairPrivateAuthority, { kind: 'participant' }> => entry?.kind === 'participant');
       if (!allParticipant) {
-        return { kind: 'participant', actorUserId: 'participant', authority: null, updatedAt: Date.now() };
+        const hasHumanParticipant = entries.some(
+          (entry) => entry?.kind === 'participant' && entry.actorUserId !== IMCODES_EXTERNAL_CLI_SENDER,
+        );
+        return {
+          kind: 'participant',
+          actorUserId: hasHumanParticipant ? 'participant' : IMCODES_EXTERNAL_CLI_SENDER,
+          authority: null,
+          updatedAt: Date.now(),
+        };
       }
       const actors = new Set(entries.map((entry) => entry.actorUserId));
       const singleActor = actors.size === 1 ? [...actors][0]! : 'participant';

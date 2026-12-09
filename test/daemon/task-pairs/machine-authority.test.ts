@@ -1288,4 +1288,112 @@ describe('task-pairs machine authority capture, private persistence, and deliver
       authority: null,
     });
   });
+
+  it('keeps aggregate notices spanning external-CLI and owner/unstamped pairs non-human while failing closed on real humans', async () => {
+    const { IMCODES_EXTERNAL_CLI_SENDER } = await import('../../../shared/imcodes-send.js');
+    clearProcessSharedMachineAuthoritiesForTests();
+    mocks.sessions.set(BRAIN, sessionRecord(BRAIN, 'brain', { state: 'running' }));
+    mocks.runtimes.set(BRAIN, makeMockTransportRuntime(BRAIN, capturedSends));
+    const store = getTaskPairStore();
+    for (const taskId of ['tsk_agg_ext', 'tsk_agg_owner', 'tsk_agg_unstamped', 'tsk_agg_human']) {
+      store.savePair(PROJECT, {
+        taskId,
+        title: `Pair ${taskId}`,
+        brain: BRAIN,
+        executor: EXEC,
+        auditor: 'none',
+        status: 'working',
+        round: 1,
+        flags: [],
+        flagSides: {},
+        blocking: [],
+        previousAuditors: [],
+        capCounts: {},
+        resourceClaims: [],
+        createdAt: 102,
+        updatedAt: 102,
+      });
+    }
+    store.recordPrivateAuthority(PROJECT, 'tsk_agg_ext', {
+      kind: 'participant',
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+      updatedAt: 102,
+    });
+    store.recordPrivateAuthority(PROJECT, 'tsk_agg_owner', {
+      kind: 'owner',
+      authority: 'owner-jwt-agg',
+      updatedAt: 103,
+    });
+
+    // External-CLI + owner + unstamped (e.g. main-checkout-guard) must preserve IMCODES_EXTERNAL_CLI_SENDER and strip owner JWT.
+    expect(store.getPrivateAuthorityForDelivery(
+      BRAIN,
+      '__main-checkout__',
+      undefined,
+      [
+        { project: PROJECT, taskId: 'tsk_agg_ext' },
+        { project: PROJECT, taskId: 'tsk_agg_owner' },
+        { project: PROJECT, taskId: 'tsk_agg_unstamped' },
+      ],
+    )).toMatchObject({
+      kind: 'participant',
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+      authority: null,
+    });
+
+    capturedSends.length = 0;
+    await sendTaskPairMessage(
+      BRAIN,
+      '__main-checkout__',
+      'main-checkout-guard',
+      'Main checkout changed outside the pair workspace',
+      undefined,
+      undefined,
+      [
+        { project: PROJECT, taskId: 'tsk_agg_ext' },
+        { project: PROJECT, taskId: 'tsk_agg_unstamped' },
+      ],
+    );
+    expect(capturedSends[0]?.metadata.ownerMachineAuthority).toBeUndefined();
+    expect(capturedSends[0]?.metadata.sharedMachineAuthority).toBeUndefined();
+    expect(capturedSends[0]?.metadata.sharedActor).toMatchObject({
+      effectiveActorRole: 'participant',
+      actorUserId: IMCODES_EXTERNAL_CLI_SENDER,
+    });
+
+    // Contrast: mixing any real human participant with external-CLI or owner/unstamped must stay fail-closed as 'participant'.
+    store.recordPrivateAuthority(PROJECT, 'tsk_agg_human', {
+      kind: 'participant',
+      actorUserId: 'human-agg-1',
+      authority: 'part-jwt-agg',
+      updatedAt: 104,
+    });
+    expect(store.getPrivateAuthorityForDelivery(
+      BRAIN,
+      '__main-checkout__',
+      undefined,
+      [
+        { project: PROJECT, taskId: 'tsk_agg_ext' },
+        { project: PROJECT, taskId: 'tsk_agg_human' },
+      ],
+    )).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'participant',
+      authority: null,
+    });
+    expect(store.getPrivateAuthorityForDelivery(
+      BRAIN,
+      '__main-checkout__',
+      undefined,
+      [
+        { project: PROJECT, taskId: 'tsk_agg_human' },
+        { project: PROJECT, taskId: 'tsk_agg_unstamped' },
+      ],
+    )).toMatchObject({
+      kind: 'participant',
+      actorUserId: 'participant',
+      authority: null,
+    });
+  });
 });
