@@ -1,4 +1,9 @@
 import { useCallback, useEffect, useState } from 'preact/hooks';
+import {
+  formatMachineComposerReference,
+  nfc,
+  parseMachineReferenceTag,
+} from '@shared/machine-reference.js';
 import type { MachineListItem } from './api/machines.js';
 
 /**
@@ -156,6 +161,73 @@ export function formatOtherGroupBadge(
   return cleaned.length > 0
     ? cleaned.join(' · ')
     : t('controlled_nodes.other_group_badge');
+}
+
+/**
+ * Match a controlled machine against a search query, supporting NFC substring
+ * matching across core and caller-provided fields as well as copied
+ * `^^(<id>)-(<name>)` / `^^(<id>)` composer reference tags and partial `^^(` prefixes.
+ */
+export function matchesMachineQuery(
+  machine: MachineListItem,
+  query?: string,
+  extraFields?: readonly (string | null | undefined)[],
+): boolean {
+  const trimmed = nfc((query ?? '').trim());
+  if (!trimmed) return true;
+
+  const needle = trimmed.toLocaleLowerCase();
+  const nodeId = nfc(machine.nodeId ?? '').toLocaleLowerCase();
+  const refName = nfc(machine.refName ?? '').toLocaleLowerCase();
+  const displayName = nfc(machine.displayName ?? '').toLocaleLowerCase();
+  const remark = nfc(machine.remark ?? '').toLocaleLowerCase();
+
+  const matchesIdentityExact = (idLower: string): boolean => (
+    Boolean(idLower) && ((Boolean(nodeId) && nodeId === idLower) || (Boolean(refName) && refName === idLower))
+  );
+
+  // Complete composer reference token `^^(<id>)` or `^^(<id>)-(<name>)`,
+  // including balanced-parenthesis display names.
+  const parsedTag = parseMachineReferenceTag(trimmed);
+  if (parsedTag) {
+    const idNeedle = parsedTag.targetId.toLocaleLowerCase();
+    if (matchesIdentityExact(idNeedle)) return true;
+    return false;
+  }
+
+  // Partial `^^(` prefix while typing/pasting (e.g. `^^(`, `^^(8163`, `^^(8163270574)-`, `^^(id)-(partial`).
+  if (trimmed.startsWith('^^(')) {
+    const rest = trimmed.slice(3);
+    const closeIdx = rest.indexOf(')');
+    if (closeIdx === -1) {
+      const partialId = rest.toLocaleLowerCase();
+      if (!partialId) return Boolean(nodeId || refName);
+      return (Boolean(nodeId) && nodeId.includes(partialId))
+        || (Boolean(refName) && refName.includes(partialId));
+    }
+    const rawId = rest.slice(0, closeIdx).toLocaleLowerCase();
+    const after = rest.slice(closeIdx + 1);
+    if (rawId && (after === '' || after === '-' || after.startsWith('-('))) {
+      return matchesIdentityExact(rawId);
+    }
+  }
+
+  const formattedRefs = [
+    machine.nodeId ? formatMachineComposerReference(machine.nodeId, machine.displayName) : '',
+    machine.refName ? formatMachineComposerReference(machine.refName, machine.displayName) : '',
+  ]
+    .filter(Boolean)
+    .map((ref) => nfc(ref));
+
+  const fields = [
+    nodeId,
+    refName,
+    displayName,
+    remark,
+    ...formattedRefs,
+    ...(extraFields ?? []).map((v) => nfc(v ?? '')),
+  ];
+  return fields.some((field) => field.toLocaleLowerCase().includes(needle));
 }
 
 /** One filter tab: which group, and how many machines are behind it. */

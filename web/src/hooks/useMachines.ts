@@ -10,9 +10,11 @@
  * name, keeping keystroke filtering instant against the already-loaded list.
  */
 import { useMemo } from 'preact/hooks';
-import { nfc } from '@shared/machine-reference.js';
+import { matchesMachineQuery } from '../machine-grouping.js';
 import { createSharedResource } from '../stores/shared-resource.js';
 import { listControllableMachines, type MachineListItem } from '../api/machines.js';
+
+export { matchesMachineQuery } from '../machine-grouping.js';
 
 // Does NOT swallow errors — the send path blocks a marker-bearing send when the
 // machine list is not successfully loaded (fail-closed), so a rejected fetch
@@ -21,17 +23,11 @@ const machineResource = createSharedResource<MachineListItem[]>({
   fetcher: (): Promise<MachineListItem[]> => listControllableMachines(),
 });
 
-function matchesQuery(m: MachineListItem, needle: string): boolean {
-  if (!needle) return true;
-  const haystack = `${nfc(m.nodeId ?? '')}\n${nfc(m.refName)}\n${nfc(m.displayName)}\n${nfc(m.remark ?? '')}`.toLocaleLowerCase();
-  return haystack.includes(needle);
-}
-
-/** Filter a machine list in memory by an NFC, case-insensitive substring over refName + displayName. */
+/** Filter a machine list in memory by NFC, case-insensitive query or copied `^^(id)-(name)` tag. */
 export function filterMachines(list: readonly MachineListItem[], q?: string): MachineListItem[] {
-  const needle = nfc((q ?? '').trim()).toLocaleLowerCase();
-  if (!needle) return [...list];
-  return list.filter((m) => matchesQuery(m, needle));
+  const trimmed = (q ?? '').trim();
+  if (!trimmed) return [...list];
+  return list.filter((m) => matchesMachineQuery(m, trimmed));
 }
 
 export interface UseMachinesResult {

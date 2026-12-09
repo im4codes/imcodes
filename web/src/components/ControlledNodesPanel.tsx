@@ -108,6 +108,7 @@ import {
   machineGroupsOf,
   machineIsInGroup,
   machinesInGroup,
+  matchesMachineQuery,
   resolveMachineGroup,
   searchMachinesAcrossGroups,
   useRememberedMachineGroup,
@@ -1582,21 +1583,15 @@ export function ControlledNodesPanel({
   const visibleMachines = machinesInGroup(machines, machineGroup);
   const trimmedSearchQuery = searchQuery.trim();
   const filteredMachines = useMemo(() => {
-    const filterPanelMachines = (list: readonly MachineListItem[], q: string): MachineListItem[] => {
-      const needle = q.trim().toLowerCase();
-      return list.filter((machine) => {
-        if (onlineOnly && !machine.online) return false;
-        if (!needle) return true;
-        return (
-          machine.displayName.toLowerCase().includes(needle)
-          || (machine.remark ?? '').toLowerCase().includes(needle)
-          || (machine.nodeId ?? '').toLowerCase().includes(needle)
-          || (machine.os ?? '').toLowerCase().includes(needle)
-          || (machine.daemonVersion ?? '').toLowerCase().includes(needle)
-          || (machine.teamNames ?? []).some((name) => name.toLowerCase().includes(needle))
-        );
-      });
-    };
+    const filterPanelMachines = (list: readonly MachineListItem[], q: string): MachineListItem[] =>
+      list.filter((machine) => (
+        (!onlineOnly || machine.online)
+        && matchesMachineQuery(machine, q, [
+          machine.os,
+          machine.daemonVersion,
+          ...(machine.teamNames ?? []),
+        ])
+      ));
     const grouped = searchMachinesAcrossGroups(
       machines,
       machineGroup,

@@ -4801,4 +4801,63 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       revokeControlledNodeRemoteInstallLink.mockReset();
     }
   });
+
+  it('finds matching controlled nodes across groups when searching with copied ^^(nodeId)-(displayName) references', async () => {
+    machines = [
+      machine({
+        serverId: 'srv-edge',
+        nodeId: '8163270574',
+        displayName: 'X-XRVD8EAFF3DB35E2-EDGE-NODE',
+        os: 'win',
+        accessRole: 'viewer',
+        teamIds: ['team-edge'],
+        teamNames: ['Edge Group'],
+      }),
+      machine({
+        serverId: 'srv-paren',
+        nodeId: '8435862698',
+        displayName: '临平移动机房 (win)',
+        os: 'win',
+        accessRole: 'owner',
+        teamIds: ['team-idc'],
+        teamNames: ['IDC Group'],
+      }),
+      machine({
+        serverId: 'srv-other',
+        nodeId: '9000000001',
+        displayName: 'Unrelated Node',
+        os: 'linux',
+        accessRole: 'owner',
+      }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.querySelector('.controlled-nodes-search-input')).not.toBeNull());
+    const search = container.querySelector('.controlled-nodes-search-input') as HTMLInputElement;
+
+    // Paste exact copied ^^(nodeId)-(displayName) of an out-of-group team machine while on Direct tab.
+    fireEvent.input(search, { target: { value: '^^(8163270574)-(X-XRVD8EAFF3DB35E2-EDGE-NODE)' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('X-XRVD8EAFF3DB35E2-EDGE-NODE');
+    expect(container.querySelector('[data-testid="controlled-node-other-group-srv-edge"]')?.textContent).toBe('Edge Group');
+
+    // Matches renamed/outdated suffix when canonical nodeId matches.
+    fireEvent.input(search, { target: { value: '^^(8163270574)-(Renamed-Old-Label)' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('8163270574');
+
+    // Supports balanced parentheses inside display name.
+    fireEvent.input(search, { target: { value: '^^(8435862698)-(临平移动机房 (win))' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('临平移动机房 (win)');
+
+    // Partial ^^( prefix still filters live.
+    fireEvent.input(search, { target: { value: '^^(8163' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
+    expect(container.textContent).toContain('8163270574');
+
+    // Non-matching ^^(id)-(name) returns 0 rows cleanly.
+    fireEvent.input(search, { target: { value: '^^(9999999999)-(NONEXISTENT)' } });
+    expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
+    expect(container.querySelector('.controlled-nodes-empty-filtered')?.textContent).toContain('controlled_nodes.no_matching_machines');
+  });
 });
