@@ -453,6 +453,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     }
 
     private struct PendingPostDeleteStart {
+        let id: UUID
         let forceRetry: Bool
         let allowCellular: Bool
         let onStart: ((IosSpeechStartDownloadResult) -> Void)?
@@ -464,6 +465,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     private var activeAllowCellular = false
     private var downloadGeneration = 0
     private var activeDeleteCount = 0
+    private var isReplayingPostDeleteStarts = false
     private var lastNotifiedProgress: Double = -1
     private var lastFailureAt: Date?
     private var preferredMirrorOrder: [Int]
@@ -1035,24 +1037,55 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     private func beginDownloadIfAllowed(
         forceRetry: Bool,
         allowCellular: Bool,
+        replayRequestId: UUID? = nil,
         onStart: ((IosSpeechStartDownloadResult) -> Void)?,
         onFinish: ((Bool) -> Void)?
     ) {
         lock.lock()
         if activeDeleteCount > 0 {
-            pendingPostDeleteStarts.append(PendingPostDeleteStart(
-                forceRetry: forceRetry,
-                allowCellular: allowCellular,
-                onStart: onStart,
-                onFinish: onFinish
-            ))
+            if replayRequestId == nil {
+                pendingPostDeleteStarts.append(PendingPostDeleteStart(
+                    id: UUID(),
+                    forceRetry: forceRetry,
+                    allowCellular: allowCellular,
+                    onStart: onStart,
+                    onFinish: onFinish
+                ))
+            }
+            lock.unlock()
+            return
+        }
+        if let replayRequestId, !pendingPostDeleteStarts.contains(where: { $0.id == replayRequestId }) {
             lock.unlock()
             return
         }
         lock.unlock()
 
         if hasVerifiedLocalModels {
-            let snapshot = statusSnapshot()
+            let net = currentNetworkStatus()
+            lock.lock()
+            if activeDeleteCount > 0 {
+                if replayRequestId == nil {
+                    pendingPostDeleteStarts.append(PendingPostDeleteStart(
+                        id: UUID(),
+                        forceRetry: forceRetry,
+                        allowCellular: allowCellular,
+                        onStart: onStart,
+                        onFinish: onFinish
+                    ))
+                }
+                lock.unlock()
+                return
+            }
+            if let replayRequestId {
+                guard let idx = pendingPostDeleteStarts.firstIndex(where: { $0.id == replayRequestId }) else {
+                    lock.unlock()
+                    return
+                }
+                pendingPostDeleteStarts.remove(at: idx)
+            }
+            let snapshot = buildStatusSnapshotLocked(networkStatus: net)
+            lock.unlock()
             onStart?(IosSpeechStartDownloadResult(started: false, requiresCellularConfirmation: false, snapshot: snapshot))
             onFinish?(true)
             return
@@ -1060,16 +1093,27 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
 
         lock.lock()
         if activeDeleteCount > 0 {
-            pendingPostDeleteStarts.append(PendingPostDeleteStart(
-                forceRetry: forceRetry,
-                allowCellular: allowCellular,
-                onStart: onStart,
-                onFinish: onFinish
-            ))
+            if replayRequestId == nil {
+                pendingPostDeleteStarts.append(PendingPostDeleteStart(
+                    id: UUID(),
+                    forceRetry: forceRetry,
+                    allowCellular: allowCellular,
+                    onStart: onStart,
+                    onFinish: onFinish
+                ))
+            }
+            lock.unlock()
+            return
+        }
+        if let replayRequestId, !pendingPostDeleteStarts.contains(where: { $0.id == replayRequestId }) {
             lock.unlock()
             return
         }
         if inFlight {
+            if let replayRequestId,
+               let idx = pendingPostDeleteStarts.firstIndex(where: { $0.id == replayRequestId }) {
+                pendingPostDeleteStarts.remove(at: idx)
+            }
             if let onFinish { pendingCompletions.append(onFinish) }
             lock.unlock()
             let snapshot = statusSnapshot()
@@ -1080,6 +1124,10 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
            case .failed = _status,
            let lastFailureAt,
            Date().timeIntervalSince(lastFailureAt) < retryCooldownSeconds {
+            if let replayRequestId,
+               let idx = pendingPostDeleteStarts.firstIndex(where: { $0.id == replayRequestId }) {
+                pendingPostDeleteStarts.remove(at: idx)
+            }
             lock.unlock()
             let snapshot = statusSnapshot()
             onStart?(IosSpeechStartDownloadResult(started: false, requiresCellularConfirmation: false, snapshot: snapshot))
@@ -1093,16 +1141,30 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
 
         lock.lock()
         if activeDeleteCount > 0 {
-            pendingPostDeleteStarts.append(PendingPostDeleteStart(
-                forceRetry: forceRetry,
-                allowCellular: allowCellular,
-                onStart: onStart,
-                onFinish: onFinish
-            ))
+            if replayRequestId == nil {
+                pendingPostDeleteStarts.append(PendingPostDeleteStart(
+                    id: UUID(),
+                    forceRetry: forceRetry,
+                    allowCellular: allowCellular,
+                    onStart: onStart,
+                    onFinish: onFinish
+                ))
+            }
             lock.unlock()
             return
         }
+        let replayIdx: Int?
+        if let replayRequestId {
+            guard let foundIdx = pendingPostDeleteStarts.firstIndex(where: { $0.id == replayRequestId }) else {
+                lock.unlock()
+                return
+            }
+            replayIdx = foundIdx
+        } else {
+            replayIdx = nil
+        }
         if _status == .ready {
+            if let replayIdx { pendingPostDeleteStarts.remove(at: replayIdx) }
             let snapshot = buildStatusSnapshotLocked(networkStatus: net)
             lock.unlock()
             onStart?(IosSpeechStartDownloadResult(started: false, requiresCellularConfirmation: false, snapshot: snapshot))
@@ -1110,6 +1172,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             return
         }
         if inFlight {
+            if let replayIdx { pendingPostDeleteStarts.remove(at: replayIdx) }
             if let onFinish { pendingCompletions.append(onFinish) }
             let snapshot = buildStatusSnapshotLocked(networkStatus: net)
             lock.unlock()
@@ -1117,6 +1180,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             return
         }
         if net.networkType == .offline {
+            if let replayIdx { pendingPostDeleteStarts.remove(at: replayIdx) }
             _status = .failed(DownloadError.offline.localizedDescription)
             lastFailureAt = Date()
             activeAllowCellular = false
@@ -1128,6 +1192,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             return
         }
         if !allowCellular && net.requiresCellularConfirmation {
+            if let replayIdx { pendingPostDeleteStarts.remove(at: replayIdx) }
             let snapshot = buildStatusSnapshotLocked(networkStatus: net)
             lock.unlock()
             onStart?(IosSpeechStartDownloadResult(started: false, requiresCellularConfirmation: true, snapshot: snapshot))
@@ -1135,6 +1200,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             return
         }
 
+        if let replayIdx { pendingPostDeleteStarts.remove(at: replayIdx) }
         downloadGeneration &+= 1
         let generation = downloadGeneration
         inFlight = true
@@ -1185,22 +1251,45 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             activeDeleteCount -= 1
         }
         let allDeletesFinished = (activeDeleteCount == 0)
-        let deferredStarts = allDeletesFinished ? drainPendingPostDeleteStartsLocked() : []
-        let cachedNet = latestObservedNetworkStatus ?? IosSpeechNetworkStatus(networkType: .unknown)
-        let snapshot = buildStatusSnapshotLocked(networkStatus: cachedNet)
+        let myGen = downloadGeneration
+        let canNotifyIdle = allDeletesFinished && !inFlight && _status == .idle
         lock.unlock()
 
-        if allDeletesFinished {
-            notifyStatusObservers(snapshot)
+        if canNotifyIdle {
+            let net = currentNetworkStatus()
+            lock.lock()
+            let stillIdle = (activeDeleteCount == 0 && downloadGeneration == myGen && !inFlight && _status == .idle)
+            let snapshot = stillIdle ? buildStatusSnapshotLocked(networkStatus: net) : nil
+            lock.unlock()
+            if let snapshot {
+                notifyStatusObservers(snapshot)
+            }
         }
         completion?()
-        for req in deferredStarts {
+
+        lock.lock()
+        guard activeDeleteCount == 0, !isReplayingPostDeleteStarts else {
+            lock.unlock()
+            return
+        }
+        isReplayingPostDeleteStarts = true
+        while true {
+            guard activeDeleteCount == 0, let nextReq = pendingPostDeleteStarts.first else {
+                isReplayingPostDeleteStarts = false
+                lock.unlock()
+                break
+            }
+            lock.unlock()
+
             beginDownloadIfAllowed(
-                forceRetry: req.forceRetry,
-                allowCellular: req.allowCellular,
-                onStart: req.onStart,
-                onFinish: req.onFinish
+                forceRetry: nextReq.forceRetry,
+                allowCellular: nextReq.allowCellular,
+                replayRequestId: nextReq.id,
+                onStart: nextReq.onStart,
+                onFinish: nextReq.onFinish
             )
+
+            lock.lock()
         }
     }
 
@@ -1209,6 +1298,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         lock.lock()
         let wasInFlight = inFlight
         downloadGeneration &+= 1
+        let cancelGen = downloadGeneration
         inFlight = false
         activeAllowCellular = false
         lastNotifiedProgress = -1
@@ -1223,17 +1313,24 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         let completions = pendingCompletions
         pendingCompletions.removeAll()
         let cancelledDeferred = drainPendingPostDeleteStartsLocked()
-        let cachedNet = latestObservedNetworkStatus ?? IosSpeechNetworkStatus(networkType: .unknown)
-        let snapshot = buildStatusSnapshotLocked(networkStatus: cachedNet)
         lock.unlock()
 
         assetPackCancel?()
         finalizeCancelledTasks(cancelledTasks)
+
+        let net = currentNetworkStatus()
+        lock.lock()
+        let stillCancelGen = (downloadGeneration == cancelGen)
+        let snapshot = buildStatusSnapshotLocked(networkStatus: net)
+        lock.unlock()
+
+        if stillCancelGen {
+            notifyStatusObservers(snapshot)
+        }
         cancelDeferredPostDeleteStarts(cancelledDeferred, snapshot: snapshot)
         for cb in completions {
             cb(false)
         }
-        notifyStatusObservers(snapshot)
         workQueue.async { [weak self] in
             self?.removeStalePartFiles()
         }
@@ -1257,8 +1354,6 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         let completions = pendingCompletions
         pendingCompletions.removeAll()
         let cancelledDeferred = drainPendingPostDeleteStartsLocked()
-        let cachedNet = latestObservedNetworkStatus ?? IosSpeechNetworkStatus(networkType: .unknown)
-        let snapshot = buildStatusSnapshotLocked(networkStatus: cachedNet)
         lock.unlock()
 
         assetPackCancel?()
@@ -1289,7 +1384,10 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             }
         }
 
-        cancelDeferredPostDeleteStarts(cancelledDeferred, snapshot: snapshot)
+        if !cancelledDeferred.isEmpty {
+            let deferredSnapshot = statusSnapshot()
+            cancelDeferredPostDeleteStarts(cancelledDeferred, snapshot: deferredSnapshot)
+        }
         for cb in completions {
             cb(false)
         }
@@ -1440,15 +1538,15 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         let completions = pendingCompletions
         pendingCompletions.removeAll()
         let cancelledDeferred = drainPendingPostDeleteStartsLocked()
-        let cachedNet = latestObservedNetworkStatus ?? IosSpeechNetworkStatus(networkType: .unknown)
-        let snapshot = buildStatusSnapshotLocked(networkStatus: cachedNet)
         let invalidateWifi = hasCreatedWifiSession
         let invalidateCellular = hasCreatedCellularSession
         lock.unlock()
 
         assetPackCancel?()
         finalizeCancelledTasks(cancelledTasks)
-        cancelDeferredPostDeleteStarts(cancelledDeferred, snapshot: snapshot)
+        if !cancelledDeferred.isEmpty {
+            cancelDeferredPostDeleteStarts(cancelledDeferred, snapshot: statusSnapshot())
+        }
         for cb in completions {
             cb(false)
         }
