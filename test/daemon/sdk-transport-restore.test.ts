@@ -874,7 +874,6 @@ describe('sdk transport session restore', () => {
     const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;enteredCreate.resolve();return gate.promise;});
     try {
       const launch=launchTransportSession({name,projectName:'sdk-ag-init',role:'brain',agentType:'agy-sdk',projectDir:tempDir});
-      const rejected=expect(launch).rejects.toMatchObject({code:PROVIDER_ERROR_CODES.CANCELLED});
       await awaitCreateSessionEntry(enteredCreate.promise, launch, `launchTransportSession(${action})`);
       expect(config).toBeDefined();
       if(action==='stop')await stopTransportRuntimeSession(name);
@@ -882,7 +881,8 @@ describe('sdk transport session restore', () => {
       else if(action==='recreate')mocks.store.set(name,{...saved,sessionInstanceId:'new-owner',providerResumeId:'good-native'});
       else mocks.store.set(name,{...saved,providerSessionId:'new-route',providerResumeId:'good-native'});
       const after=mocks.store.get(name);
-      gate.resolve(config.sessionKey);await rejected;
+      gate.resolve(config.sessionKey);
+      await expect(launch).rejects.toMatchObject({code:PROVIDER_ERROR_CODES.CANCELLED});
       expect(getTransportRuntime(name)).toBeUndefined();expect(mocks.store.get(name)).toEqual(after);
     } finally {createSpy.mockRestore();}
   });
@@ -916,6 +916,35 @@ describe('sdk transport session restore', () => {
       expect(config).toBeDefined();gate.resolve(config.sessionKey);await Promise.all([first,second]);
       expect(createSpy).toHaveBeenCalledTimes(1);expect(getTransportRuntime(name)?.providerSessionId).toBe(config.sessionKey);
     } finally {createSpy.mockRestore();}
+  });
+
+  it('awaitCreateSessionEntry fails fast on early reject or resolve without unhandled derivative rejections', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const entered1 = deferred<void>();
+      const earlyReject = Promise.reject(new Error('early fixture failure'));
+      await expect(awaitCreateSessionEntry(entered1.promise, earlyReject, 'early-reject')).rejects.toThrow('early fixture failure');
+
+      const entered2 = deferred<void>();
+      const earlyResolve = Promise.resolve('unexpected');
+      await expect(awaitCreateSessionEntry(entered2.promise, earlyResolve, 'early-resolve')).rejects.toThrow(
+        'early-resolve: settled before entering createSession',
+      );
+
+      const entered3 = deferred<void>();
+      const lateCancelled = deferred<void>();
+      entered3.resolve();
+      await awaitCreateSessionEntry(entered3.promise, lateCancelled.promise, 'normal-entry');
+      lateCancelled.reject(new Error('CANCELLED'));
+      await expect(lateCancelled.promise).rejects.toThrow('CANCELLED');
+
+      await new Promise((r) => setTimeout(r, 0));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
   });
 
   it.each(['brain','w1'])('keeps a trusted AG native binding through a skipStore %s relaunch', async role => {
