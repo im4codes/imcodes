@@ -431,6 +431,7 @@ describe('controlled node enrollment and runtime', () => {
       discoverLocalDaemons,
       cleanupLegacyUpgradeRescue: async () => {},
       installMacosRemoteDesktopComponents: async () => false,
+      pruneMacosRemoteDesktopReleases: async () => undefined,
     });
     const reports = () => socket.sent
       .map((frame) => JSON.parse(frame) as Record<string, unknown>)
@@ -541,7 +542,11 @@ describe('controlled node enrollment and runtime', () => {
       const runtime = createControlledNodeRuntime({
         serverUrl: 'https://im.example', serverId: 'fallback-1', token: 'secret', nodeRole: NODE_ROLE.CONTROLLED,
       }, (url) => { urls.push(url); const socket = new MockSocket(); sockets.push(socket); return socket; }, {
-        platform: 'linux', arch: 'x64', endpoints, installMacosRemoteDesktopComponents: async () => false,
+        platform: 'linux',
+        arch: 'x64',
+        endpoints,
+        installMacosRemoteDesktopComponents: async () => false,
+        pruneMacosRemoteDesktopReleases: async () => undefined,
       });
       runtime.start();
       // three connection timeouts on the enrolled address (20 s each plus the retry delay)
@@ -576,7 +581,13 @@ describe('controlled node enrollment and runtime', () => {
       const runtime = createControlledNodeRuntime({
         serverUrl: 'https://im.example', serverId: 'mismatch-1', token: 'secret', nodeRole: NODE_ROLE.CONTROLLED,
       }, (url) => { urls.push(url); const socket = new MockSocket(); sockets.push(socket); return socket; }, {
-        platform: 'linux', arch: 'x64', endpoints, onAuthenticated, onHeartbeatAck, installMacosRemoteDesktopComponents: async () => false,
+        platform: 'linux',
+        arch: 'x64',
+        endpoints,
+        onAuthenticated,
+        onHeartbeatAck,
+        installMacosRemoteDesktopComponents: async () => false,
+        pruneMacosRemoteDesktopReleases: async () => undefined,
       });
       runtime.start();
       for (let guard = 0; guard < 40 && urls.length < 4; guard += 1) await vi.advanceTimersByTimeAsync(5_000);
@@ -612,6 +623,7 @@ describe('controlled node enrollment and runtime', () => {
       onHeartbeatAck,
       cleanupLegacyUpgradeRescue,
       installMacosRemoteDesktopComponents: async () => false,
+      pruneMacosRemoteDesktopReleases: async () => undefined,
     });
     runtime.start();
     socket.open();
@@ -2748,6 +2760,7 @@ describe('controlled node enrollment and runtime', () => {
       nodeRole: NODE_ROLE.CONTROLLED,
     }, () => socket, {
       installMacosRemoteDesktopComponents: async () => false,
+      pruneMacosRemoteDesktopReleases: async () => undefined,
       onAuthenticationError,
       onAuthenticated: () => markServiceHealthy(journalPath, 7, {
         isStableRuntime: () => true,
@@ -2863,6 +2876,7 @@ describe('controlled node enrollment and runtime', () => {
       onAuthenticated: persistHealthy,
       onAuthenticationError,
       installMacosRemoteDesktopComponents: async () => false,
+      pruneMacosRemoteDesktopReleases: async () => undefined,
     });
     runtime.start();
     firstSocket.open();
@@ -2917,7 +2931,12 @@ describe('recovered upgrade failure reporting', () => {
     const readPreviousUpgradeFailure = vi.fn(async () => ({ targetVersion: '2026.9.4544-dev.5197' }));
     const runtime = createControlledNodeRuntime({
       serverUrl: 'https://im.example', serverId: 'controlled-1', token: 'secret', nodeRole: NODE_ROLE.CONTROLLED,
-    }, () => socket, { platform, readPreviousUpgradeFailure, installMacosRemoteDesktopComponents: async () => false });
+    }, () => socket, {
+      platform,
+      readPreviousUpgradeFailure,
+      installMacosRemoteDesktopComponents: async () => false,
+      pruneMacosRemoteDesktopReleases: async () => undefined,
+    });
     runtime.start();
     socket.open();
     socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
@@ -2927,6 +2946,38 @@ describe('recovered upgrade failure reporting', () => {
       targetVersion: '2026.9.4544-dev.5197',
     }));
     runtime.stop();
+  });
+
+  it('intercepts both macOS install and release-store prune hooks on darwin heartbeat_ack', async () => {
+    const socket = new MockSocket();
+    const installMacosRemoteDesktopComponents = vi.fn(async () => false);
+    const pruneMacosRemoteDesktopReleases = vi.fn(async () => ({ removed: 0 }));
+    const runtime = createControlledNodeRuntime({
+      serverUrl: 'https://im.example',
+      serverId: 'controlled-1',
+      token: 'secret',
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }, () => socket, {
+      platform: 'darwin',
+      arch: 'arm64',
+      installMacosRemoteDesktopComponents,
+      pruneMacosRemoteDesktopReleases,
+      cleanupLegacyUpgradeRescue: async () => {},
+    });
+    try {
+      runtime.start();
+      socket.open();
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await vi.waitFor(() => {
+        expect(installMacosRemoteDesktopComponents).toHaveBeenCalledTimes(1);
+        expect(pruneMacosRemoteDesktopReleases).toHaveBeenCalledTimes(1);
+      });
+      socket.emit('message', JSON.stringify({ type: 'heartbeat_ack' }));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(pruneMacosRemoteDesktopReleases).toHaveBeenCalledTimes(1);
+    } finally {
+      runtime.stop();
+    }
   });
 
   it.each([
