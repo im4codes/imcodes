@@ -1885,6 +1885,31 @@ exit 0
         const drManifestSha = shaHex(drManifestBytes);
         manifestFiles.push({ path: drManifestRel, sha256: drManifestSha });
 
+        const installerSpec = t.target === 'linux-x64'
+          ? { kind: 'deb', fileName: `imcodes-desktop-${version}-linux-amd64.deb` }
+          : t.target === 'win32-x64'
+            ? { kind: 'exe', fileName: `imcodes-desktop-${version}-win32-x64.exe` }
+            : { kind: 'pkg', fileName: `imcodes-desktop-${version}-${t.target}.pkg` };
+        const installerPath = join(srcDir, 'installers', installerSpec.fileName);
+        const installerBytes = Buffer.from(`installer-payload-${t.target}`);
+        writeFileSync(installerPath, installerBytes);
+        const installerManifestName = `${installerSpec.fileName}.manifest.json`;
+        const installerManifestRel = `installers/${installerManifestName}`;
+        const installerManifestPath = join(srcDir, installerManifestRel);
+        writeFileSync(installerManifestPath, `${JSON.stringify({
+          schemaVersion: 1,
+          artifact: {
+            kind: installerSpec.kind,
+            fileName: installerSpec.fileName,
+            os: t.os,
+            arch: t.arch,
+            size: installerBytes.length,
+            sha256: shaHex(installerBytes),
+          },
+          build: { commit, version },
+        }, null, 2)}\n`);
+        manifestFiles.push({ path: installerManifestRel, sha256: shaHex(readFileSync(installerManifestPath)) });
+
         const targetBundle = {
           target: t.target,
           os: t.os,
@@ -1902,6 +1927,17 @@ exit 0
               compat: { os: t.os, arch: t.arch, nodeVersion: 'v24.16.0' },
             },
           },
+          installers: [
+            {
+              kind: installerSpec.kind,
+              fileName: installerSpec.fileName,
+              relativePath: `installers/${installerSpec.fileName}`,
+              sha256: shaHex(installerBytes),
+              sizeBytes: installerBytes.length,
+              version,
+              manifestFileName: installerManifestName,
+            },
+          ],
         };
         desktopTargets[t.target] = targetBundle;
 
@@ -1976,7 +2012,6 @@ exit 0
         generatedAt: '2026-12-09T00:00:00.000Z',
         artifacts: raArtifacts,
       }, null, 2)}\n`);
-      writeFileSync(join(srcDir, 'installers', 'desktop.pkg'), 'installer-payload');
 
       const bundleFile = join(tmpRoot, 'controlled-node-image-bundle.tar.gz');
       const packaged = packageControlledNodeImageBundle({ artifactsDir: srcDir, outFile: bundleFile });
@@ -2069,6 +2104,49 @@ exit 0
         expectedCommit: commit,
       })).rejects.toThrow(/daemon-runtime entry mismatch/);
       writeFileSync(tamperedRaPath, origRa);
+
+      // Corrupting a non-excluded manifest fails provenance checksum verification
+      const restoredNodeManifestPath = join(outDir, 'imcodes-node-linux.manifest.json');
+      const origNodeManifest = readFileSync(restoredNodeManifestPath, 'utf8');
+      writeFileSync(restoredNodeManifestPath, `${origNodeManifest} `);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/provenance_manifest_sha256_mismatch/);
+      writeFileSync(restoredNodeManifestPath, origNodeManifest);
+
+      // Deleting a non-excluded manifest fails missing_provenance_manifest
+      rmSync(restoredNodeManifestPath);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/missing_provenance_manifest/);
+      writeFileSync(restoredNodeManifestPath, origNodeManifest);
+
+      // Adding an unexpected unrecorded manifest on disk fails unrecorded_provenance_manifest
+      const extraManifestPath = join(outDir, 'unexpected.manifest.json');
+      writeFileSync(extraManifestPath, '{}\n');
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/unrecorded_provenance_manifest/);
+      rmSync(extraManifestPath);
+
+      // Malformed excluded installer path in provenance fails closed
+      const provPath = join(outDir, 'release-provenance.json');
+      const origProv = readFileSync(provPath, 'utf8');
+      const badProv = JSON.parse(origProv);
+      badProv.manifestFiles.push({ path: 'installers/../escape.manifest.json', sha256: 'a'.repeat(64) });
+      writeFileSync(provPath, `${JSON.stringify(badProv, null, 2)}\n`);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/invalid_provenance_manifest_entry/);
+      writeFileSync(provPath, origProv);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

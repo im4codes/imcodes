@@ -189,6 +189,10 @@ function isSafeRelativeManifestPath(relPath) {
   return parts.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..') && relPath.endsWith('.manifest.json');
 }
 
+function isSlimExcludedProvenanceManifestPath(relPath) {
+  return relPath.startsWith('installers/');
+}
+
 function collectManifestPathsSync(rootDir) {
   const results = [];
   const visit = (dir) => {
@@ -250,6 +254,7 @@ export async function verifyRestoredControlledNodeBundle({
     throw new Error('cached release-provenance manifestFiles missing or incomplete');
   }
   const provMap = new Map();
+  let retainedManifestCount = 0;
   for (const item of prov.manifestFiles) {
     if (!item || typeof item !== 'object' || !isSafeRelativeManifestPath(item.path)
       || typeof item.sha256 !== 'string' || !SHA256_RE.test(item.sha256)) {
@@ -257,6 +262,12 @@ export async function verifyRestoredControlledNodeBundle({
     }
     if (provMap.has(item.path)) {
       throw new Error(`duplicate_provenance_manifest_entry:${item.path}`);
+    }
+    if (isSlimExcludedProvenanceManifestPath(item.path)) {
+      // Slim image bundles intentionally exclude `installers/`; keep provenance
+      // shape/safety validation without requiring excluded sidecar files on disk.
+      provMap.set(item.path, item.sha256.toLowerCase());
+      continue;
     }
     const targetPath = join(absDir, ...item.path.split('/'));
     if (!existsSync(targetPath)) {
@@ -271,6 +282,10 @@ export async function verifyRestoredControlledNodeBundle({
       throw new Error(`provenance_manifest_sha256_mismatch:${item.path}`);
     }
     provMap.set(item.path, actualSha);
+    retainedManifestCount += 1;
+  }
+  if (retainedManifestCount < 5) {
+    throw new Error('cached release-provenance retained manifestFiles missing or incomplete');
   }
   for (const diskRelPath of collectManifestPathsSync(absDir)) {
     if (diskRelPath === 'desktop-release.manifest.json') continue;
