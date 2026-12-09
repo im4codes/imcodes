@@ -2142,6 +2142,35 @@ describe('TaskPairEventChip status colours', () => {
     );
     expect(mixedHeldParsedChip.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
 
+    // Truncated deliveryRound=2 window: text REWORK round=2 (before/after, or without round) + structured held round=2 deliveryRound=2 -> R0
+    const parsedTextReworkR2 = parseTaskPairNotification('[IM.codes task tsk_parsed_rw2 "Parsed r2"]\nREWORK round=2')!;
+    const parsedTextReworkNoRound = parseTaskPairNotification('[IM.codes task tsk_parsed_rw2 "Parsed r2"]\nREWORK')!;
+    const heldR2Payload = { taskId: 'tsk_parsed_rw2', title: 'Parsed r2', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 2, deliveryRound: 2 };
+    const heldDelivery2Before = render(
+      <TaskPairEventChip
+        eventId="parsed-held-r2"
+        timestamp={t0 + 3_000}
+        payload={heldR2Payload}
+        mergedEvents={[
+          { eventId: 'parsed-r2-text', ts: t0, payload: parsedTextReworkR2.payload },
+          { eventId: 'parsed-held-r2', ts: t0 + 3_000, payload: heldR2Payload },
+        ]}
+      />,
+    );
+    expect(heldDelivery2Before.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+    const heldDelivery2After = render(
+      <TaskPairEventChip
+        eventId="parsed-r2-text-after"
+        timestamp={t0 + 4_000}
+        payload={parsedTextReworkNoRound.payload}
+        mergedEvents={[
+          { eventId: 'parsed-held-r2', ts: t0 + 3_000, payload: heldR2Payload },
+          { eventId: 'parsed-r2-text-after', ts: t0 + 4_000, payload: parsedTextReworkNoRound.payload },
+        ]}
+      />,
+    );
+    expect(heldDelivery2After.container.querySelector('.task-pair-card-rework-badge')?.textContent).toBe('R0');
+
     // Aggregate cards omit .task-pair-card-rework-badge
     const aggFlag = render(
       <TaskPairEventChip

@@ -123,14 +123,11 @@ export function resolveTaskPairMergedReworkCount(
     uniqueEntries.push(entry);
   }
 
-  let runningDeliveryRound = 1;
   let attempt = 0;
   const entryMeta = uniqueEntries.map((entry) => {
     const payload = entry.payload;
-    const explicitDelivery = readFiniteRound(payload.deliveryRound);
-    if (explicitDelivery !== undefined) {
-      runningDeliveryRound = Math.max(1, explicitDelivery);
-    }
+    const rawDelivery = readFiniteRound(payload.deliveryRound);
+    const explicitDeliveryRound = rawDelivery !== undefined ? Math.max(1, rawDelivery) : undefined;
     const verb = normalizeTaskPairEventVerb(payload.verb) ?? '';
     if (verb !== 'REWORK' && ATTEMPT_RESET_VERBS.has(verb)) {
       attempt += 1;
@@ -140,19 +137,27 @@ export function resolveTaskPairMergedReworkCount(
       payload,
       verb,
       isText: isTextNotificationPayload(payload),
-      deliveryRound: runningDeliveryRound,
+      explicitDeliveryRound,
       round: round !== undefined ? Math.max(0, round) : undefined,
       attempt,
     };
   });
 
   // When a structured REWORK event (applied OR held/rejected) exists for the same
-  // round/attempt, it is authoritative over parser-emitted text echoes (`effect: 'recorded'`).
+  // audit round (or same attempt when round is omitted), it is authoritative over
+  // parser-emitted text echoes (`effect: 'recorded'`) even if the text echo omits
+  // `deliveryRound` at the start of a truncated deliveryRound > 1 timeline window.
   const structuredReworks = entryMeta.filter((m) => !m.isText && m.verb === 'REWORK');
   const isSupersededTextRework = (m: (typeof entryMeta)[number]): boolean => {
     if (!m.isText || m.verb !== 'REWORK') return false;
     return structuredReworks.some((s) => {
-      if (s.deliveryRound !== m.deliveryRound) return false;
+      if (
+        m.explicitDeliveryRound !== undefined
+        && s.explicitDeliveryRound !== undefined
+        && m.explicitDeliveryRound !== s.explicitDeliveryRound
+      ) {
+        return false;
+      }
       if (m.round !== undefined && s.round !== undefined) return m.round === s.round;
       return s.attempt === m.attempt;
     });

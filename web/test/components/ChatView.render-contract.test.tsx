@@ -944,6 +944,23 @@ describe('ChatView render capability contract', () => {
     const heldMixBadge = textOnlyReworkView.container.querySelector('.task-pair-event-card[data-task-id="tsk_held_mix"] .task-pair-card-rework-badge');
     expect(heldMixBadge?.textContent).toBe('R0');
     expect(heldMixBadge?.classList.contains('is-reworked')).toBe(false);
+
+    // Truncated deliveryRound=2 timeline window in ChatView: text REWORK round=2 + structured verdict_held round=2 deliveryRound=2 -> R0
+    const d2View = render(
+      <ChatView
+        events={[
+          { ...ev('assistant.text'), eventId: 'tx-d2-held', ts: t0, payload: { text: '[IM.codes task tsk_d2_held "D2 held"]\nREWORK round=2' } },
+          { ...ev('task_pair.event'), eventId: 'st-d2-held', ts: t0 + 1_000, payload: { taskId: 'tsk_d2_held', title: 'D2 held', verb: 'REWORK', effect: 'verdict_held', verdictJudgement: 'missing_severity', toStatus: 'in_audit', round: 2, deliveryRound: 2 } },
+        ] as unknown as TimelineEvent[]}
+        loading={false}
+        ws={{} as never}
+        workdir="/repo"
+        sessionId="session-a"
+      />,
+    );
+    const d2Badge = d2View.container.querySelector('.task-pair-event-card[data-task-id="tsk_d2_held"] .task-pair-card-rework-badge');
+    expect(d2Badge?.textContent).toBe('R0');
+    expect(d2Badge?.classList.contains('is-reworked')).toBe(false);
   });
 
   it('keeps interleaved replay winners and scheduling boundaries (WORKING->PAUSE->RESUME->WORKING) strictly chronological with newest primary event and distinct action notes', () => {

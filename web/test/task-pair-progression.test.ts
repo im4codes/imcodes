@@ -374,5 +374,39 @@ describe('resolveTaskPairMergedReworkCount', () => {
     expect(resolveTaskPairMergedReworkCount([
       entry('rec-1', { verb: 'REWORK', effect: 'recorded', toStatus: 'rework', unusual: true }),
     ])).toBe(0);
+
+    // Truncated deliveryRound > 1 window: text REWORK omits deliveryRound, structured held REWORK has deliveryRound=2 & round=2
+    const textReworkR2 = parseTaskPairNotification('[IM.codes task tsk_a "A"]\nREWORK round=2')!;
+    const textReworkNoRound = parseTaskPairNotification('[IM.codes task tsk_a "A"]\nREWORK')!;
+    const heldR2 = entry('held-r2', {
+      verb: 'REWORK',
+      effect: 'verdict_held',
+      verdictJudgement: 'missing_severity',
+      toStatus: 'in_audit',
+      round: 2,
+      deliveryRound: 2,
+    });
+    expect(resolveTaskPairMergedReworkCount([{ eventId: 't-r2-1', payload: textReworkR2.payload }, heldR2])).toBe(0);
+    expect(resolveTaskPairMergedReworkCount([heldR2, { eventId: 't-r2-2', payload: textReworkR2.payload }])).toBe(0);
+    expect(resolveTaskPairMergedReworkCount([{ eventId: 't-nr-1', payload: textReworkNoRound.payload }, heldR2])).toBe(0);
+    expect(resolveTaskPairMergedReworkCount([heldR2, { eventId: 't-nr-2', payload: textReworkNoRound.payload }])).toBe(0);
+
+    // Applied echo at deliveryRound=2 counts once (R1), and independent round 1 + round 2 reworks both count (R2)
+    const appliedR2 = entry('app-r2', {
+      verb: 'REWORK',
+      effect: 'verdict',
+      verdictJudgement: 'consistent',
+      toStatus: 'rework',
+      round: 2,
+      deliveryRound: 2,
+    });
+    expect(resolveTaskPairMergedReworkCount([{ eventId: 't-r2-3', payload: textReworkR2.payload }, appliedR2])).toBe(1);
+    expect(resolveTaskPairMergedReworkCount([
+      entry('app-r1', { verb: 'REWORK', effect: 'verdict', verdictJudgement: 'consistent', toStatus: 'rework', round: 1, deliveryRound: 1 }),
+      entry('wk-1', { verb: 'WORKING', toStatus: 'working', round: 1, deliveryRound: 1 }),
+      entry('nr-2', { verb: 'NEXT_ROUND', toStatus: 'working', round: 1, deliveryRound: 2 }),
+      { eventId: 't-r2-4', payload: textReworkR2.payload },
+      appliedR2,
+    ])).toBe(2);
   });
 });
