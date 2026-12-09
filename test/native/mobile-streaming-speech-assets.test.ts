@@ -2922,7 +2922,7 @@ it.skipIf(!swiftCompiler)('executes the actual Swift TtsVoiceSelector priority, 
   await setup();
   const plugin = await readFile(new URL('../../web/plugins/streaming-speech/ios/Sources/StreamingSpeechPlugin/StreamingSpeechPlugin.swift', import.meta.url), 'utf8');
   const start = plugin.indexOf('struct TtsVoiceCandidate: Equatable {');
-  const end = plugin.indexOf('/// Thread-safe foreground gate');
+  const end = plugin.indexOf('// MARK: - Raw PCM Capture Lifecycle Policy & Start Controller');
   expect(start).toBeGreaterThan(0);
   expect(end).toBeGreaterThan(start);
   const voiceSelectorSlice = plugin.slice(start, end);

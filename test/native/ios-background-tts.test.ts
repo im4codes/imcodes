@@ -44,6 +44,16 @@ describe('iOS background & lock-screen TTS contract', () => {
     expect(source).toContain('(audioPlayer?.isPlaying ?? false)');
     expect(source).toContain('call.getString("playbackId")');
     expect(source).toContain('ttsInterruptionGuard.admitStart');
+
+    const policyStart = source.indexOf('struct RawPcmEncodedChunk: Equatable {');
+    const policyEnd = source.indexOf('/// Thread-safe foreground gate');
+    expect(policyStart).toBeGreaterThan(0);
+    expect(policyEnd).toBeGreaterThan(policyStart);
+    const policySlice = source.slice(policyStart, policyEnd);
+    expect(policySlice).toContain('final class RawPcmChunkEncoder');
+    expect(policySlice).toContain('RawPcmCaptureStream');
+    expect(policySlice).toContain('TtsBackgroundLifecyclePolicy');
+    expect(policySlice).not.toMatch(/\b(import\s+UIKit|import\s+AVFoundation|import\s+Capacitor|CAPPlugin)\b/);
   });
 
   it.skipIf(process.platform !== 'darwin')(
@@ -54,7 +64,7 @@ describe('iOS background & lock-screen TTS contract', () => {
         import.meta.url,
       );
       const source = await readFile(swiftUrl, 'utf8');
-      const start = source.indexOf('enum RawPcmCaptureLifecyclePolicy {');
+      const start = source.indexOf('struct RawPcmEncodedChunk: Equatable {');
       const end = source.indexOf('/// Thread-safe foreground gate');
       expect(start).toBeGreaterThan(0);
       expect(end).toBeGreaterThan(start);
