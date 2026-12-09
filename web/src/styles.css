@@ -34420,7 +34420,7 @@ html .layout .subsession-bar,
 html .layout .subcard-bar-mobile .subsession-bar {
   margin: 1px 12px calc(4px + env(safe-area-inset-bottom, 0px));
   padding: 8px 8px 7px;
-  gap: 6px;
+  gap: 8px;
   border: 0;
   border-top: 0;
   border-radius: 14px;
@@ -34439,8 +34439,8 @@ html .layout .subsession-card:not(.subsession-card-rail).focused {
   align-items: center;
   justify-content: center;
   gap: 0;
-  min-height: 31px;
-  padding: 7px 3px 6px;
+  min-height: 32px;
+  padding: 8px 6px 6px;
   border: 0;
   border-top: 0;
   border-radius: 9px;
@@ -34495,11 +34495,11 @@ html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-icon {
   top: -6px;
   left: 50%;
   transform: translateX(-50%);
-  padding: 1px 3px;
+  padding: 1px 2.5px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.94);
   border: 1px solid rgba(255, 255, 255, 0.16);
-  font-size: 7.5px;
+  font-size: 6.5px;
   line-height: 1;
   opacity: 0.95;
   z-index: 3;
@@ -34509,11 +34509,18 @@ html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-icon {
 html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-pin {
   position: absolute;
   top: -6px;
-  left: -2px;
-  font-size: 8px;
+  left: -3px;
+  right: auto;
+  font-size: 7px;
   line-height: 1;
   z-index: 4;
   pointer-events: none;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail) > .share-state-indicator {
+  top: -7px;
+  right: -3px;
+  left: auto;
 }
 
 html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-model {
@@ -34535,48 +34542,52 @@ html .layout .subsession-card:not(.subsession-card-rail).focused .subsession-car
   color: #cbd5e1;
 }
 
-html .layout .subsession-card:not(.subsession-card-rail) .subcard-running,
-html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-badge,
 html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-custom-api {
   position: absolute;
-  top: -6px;
-  right: -2px;
+  top: 11px;
+  left: -2px;
+  right: auto;
   margin: 0;
-  font-size: 7.5px;
+  font-size: 7px;
   line-height: 1;
   z-index: 3;
   pointer-events: none;
 }
 
+html .layout .subsession-card:not(.subsession-card-rail) .subcard-running,
 html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-badge {
-  font-size: 8.5px;
+  position: absolute;
+  top: -6px;
+  right: 0;
+  left: auto;
+  margin: 0;
+  font-size: 6.5px;
+  line-height: 1;
+  z-index: 3;
+  pointer-events: none;
 }
 
 html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):not(:has(> .subsession-card-pin)) .subcard-running,
-html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):not(:has(> .subsession-card-pin)) .subsession-card-badge,
-html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):not(:has(> .subsession-card-pin)) .subsession-card-custom-api {
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):not(:has(> .subsession-card-pin)) .subsession-card-badge {
+  left: 0;
   right: auto;
-  left: -2px;
+}
+
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin):has(> .subcard-running, > .subsession-card-badge) .subsession-card-icon {
+  left: 16.5px;
 }
 
 html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin) .subcard-running,
-html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin) .subsession-card-badge,
-html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin) .subsession-card-custom-api {
-  top: 9px;
-  right: -5px;
-}
-
-html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-custom-api:has(~ .subcard-running),
-html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-custom-api:has(~ .subsession-card-badge) {
-  top: 9px;
-  right: auto;
-  left: -5px;
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin) .subsession-card-badge {
+  top: -6px;
+  right: 11.5px;
+  left: auto;
 }
 
 html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-seq {
   position: absolute;
   bottom: -6px;
-  left: -2px;
+  left: 0;
   padding: 1px 3px;
   border-radius: 999px;
   font-size: 7.5px;
@@ -34590,7 +34601,7 @@ html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-seq {
 html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-team {
   position: absolute;
   bottom: -6px;
-  right: -2px;
+  right: 0;
   border-radius: 999px;
   padding: 1px 3px;
   font-size: 7.5px;
@@ -34614,7 +34625,7 @@ html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-ctx {
 
 html .layout .subsession-card:not(.subsession-card-rail).has-seq .subsession-card-ctx,
 html .layout .subsession-card:not(.subsession-card-rail):has(> .subsession-card-seq) .subsession-card-ctx {
-  left: 17px;
+  left: 19px;
 }
 
 html .layout .subsession-card:not(.subsession-card-rail):has(> .subsession-card-team) .subsession-card-ctx {

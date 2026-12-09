@@ -822,12 +822,13 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                   <div class="subsession-bar">
                     <button type="button" class="subsession-card has-seq mobile open focused subcard-running-pulse">
                       <sup class="subsession-card-seq">10</sup>
-                      <span class="subsession-card-pin">📌</span>
                       <span class="subsession-card-icon">ag</span>
                       <span class="subsession-card-label">ArchitectureReview</span>
                       <sub class="subsession-card-team">T</sub>
                       <span class="subsession-card-model">claude-sonnet-4-6</span>
+                      <span class="subsession-card-custom-api">◉</span>
                       <span class="subcard-running">●</span>
+                      <span class="subsession-card-pin">📌</span>
                       <span class="share-state-indicator share-state-indicator-icon-only"><span class="share-state-icon">⇄</span></span>
                       <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:65%"></span></span>
                     </button>
@@ -838,7 +839,9 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                       <sub class="subsession-card-team">T</sub>
                       <span class="subsession-card-model">gpt-5.3-codex</span>
                       <span class="subsession-card-custom-api">◉</span>
-                      <span class="subsession-card-badge">…</span>
+                      <span class="subsession-card-badge">⚠️</span>
+                      <span class="subsession-card-pin">📌</span>
+                      <span class="share-state-indicator share-state-indicator-icon-only"><span class="share-state-icon">⇄</span></span>
                       <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:40%"></span></span>
                     </button>
                     <button type="button" class="subsession-card has-seq mobile">
@@ -847,7 +850,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                       <span class="subsession-card-label">GeminiWorker</span>
                       <sub class="subsession-card-team">T</sub>
                       <span class="subsession-card-model">gemini-2.5-pro</span>
-                      <span class="subsession-card-badge">⚠️</span>
+                      <span class="subsession-card-badge">…</span>
+                      <span class="subsession-card-pin">📌</span>
                       <span class="share-state-indicator share-state-indicator-icon-only"><span class="share-state-icon">⇄</span></span>
                       <span class="subsession-card-ctx"><span class="subsession-card-ctx-fill" style="width:85%"></span></span>
                     </button>
@@ -948,14 +952,29 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                 clippedTop: minTop < barRect.top - 0.5,
                 clippedBottom: maxBottom > barRect.bottom + 0.5,
                 childOverlaps,
+                parts,
               };
             });
+            const crossCardOverlaps: string[] = [];
+            for (let i = 0; i + 1 < cardReports.length; i += 1) {
+              const aParts = cardReports[i]!.parts;
+              const bParts = cardReports[i + 1]!.parts;
+              for (const a of aParts) {
+                for (const b of bParts) {
+                  if (Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left) > 0.1
+                    && Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top) > 0.1) {
+                    crossCardOverlaps.push(`c${i}:${a.sel}<->c${i + 1}:${b.sel}`);
+                  }
+                }
+              }
+            }
             return {
               vw,
               docOverflow: document.documentElement.scrollWidth > vw,
               barHeight: barRect.height,
               barRadius: getComputedStyle(bar).borderRadius,
               barScrollable: bar.scrollWidth > bar.clientWidth,
+              crossCardOverlaps,
               cardReports,
             };
           });
@@ -964,6 +983,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           expect(report.docOverflow, tag).toBe(false);
           expect(report.barRadius, tag).toBe('14px');
           expect(report.barHeight, `${tag} compressed bar height`).toBeLessThanOrEqual(50);
+          expect(report.crossCardOverlaps, `${tag} cross-card badge overlaps`).toEqual([]);
           if (viewport.width <= 430 && !cfg.androidNarrow) {
             expect(report.barScrollable, tag).toBe(true);
           }
