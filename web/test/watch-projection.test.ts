@@ -1788,4 +1788,226 @@ describe('watch projection store', () => {
     expect(finalSnap.aiSummaryEnabled).toBe(false);
     expect(finalSnap.tasks?.every((t) => t.isAiSummary === undefined)).toBe(true);
   });
+
+  it('continues draining current-epoch AI requests after older-locale or older-entitlement slots finish freeing', async () => {
+    const aiCache = new Map<string, string>();
+    const makeCacheKey = (args: { taskId: string; rawText: string; status?: string; round?: number; locale?: string }) =>
+      `${args.taskId}|${args.status ?? ''}|${args.round ?? ''}|${args.locale ?? ''}|${args.rawText}`;
+
+    let activeInFlight = 0;
+    let maxObservedInFlight = 0;
+    const pending: Array<{ locale?: string; resolve: (res: { summary: string; summarized: boolean }) => void }> = [];
+
+    const summarizeTaskSummary = vi.fn((args: { taskId: string; locale?: string }) => {
+      activeInFlight += 1;
+      maxObservedInFlight = Math.max(maxObservedInFlight, activeInFlight);
+      return new Promise<{ summary: string; summarized: boolean }>((resolve) => {
+        pending.push({
+          locale: args.locale,
+          resolve: (res) => {
+            activeInFlight -= 1;
+            resolve(res);
+          },
+        });
+      });
+    });
+
+    const store = createWatchProjectionStore({
+      now: () => 90_000,
+      debounceMs: 10,
+      syncSnapshot: async () => {},
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: (args) => aiCache.get(makeCacheKey(args)) ?? null,
+      summarizeTaskSummary: async (args) => {
+        const res = await summarizeTaskSummary(args);
+        if (res.summarized && res.summary) {
+          aiCache.set(makeCacheKey(args), res.summary);
+        }
+        return res;
+      },
+    });
+
+    const tasks = Array.from({ length: 10 }, (_, idx) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_cd_brain',
+      brainLabel: 'Main',
+      taskId: `tsk_ep_${idx + 1}`,
+      title: `Task ${idx + 1}`,
+      status: 'working' as const,
+      flags: [],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary: `Task ${idx + 1} source`,
+      createdAt: 1000,
+      updatedAt: 90_000 - idx,
+      isTerminal: false,
+      needsAttention: false,
+    }));
+
+    // Fill all 10 slots under locale 'en'
+    store.setProUnlocked(true, 'en');
+    store.setGlobalTasks(tasks);
+    expect(pending).toHaveLength(10);
+    expect(maxObservedInFlight).toBe(10);
+
+    // Switch locale to 'zh-CN' while all 10 'en' slots are busy; remaining budget is 0 so zh-CN waits
+    store.setLocale('zh-CN');
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(10);
+
+    // Release 2 'en' slots -> current 'zh-CN' epoch MUST immediately pick up and drain!
+    pending.shift()!.resolve({ summary: 'EN stale 1', summarized: true });
+    pending.shift()!.resolve({ summary: 'EN stale 2', summarized: true });
+
+    await vi.waitFor(() => {
+      expect(summarizeTaskSummary).toHaveBeenCalledTimes(12);
+    });
+    expect(maxObservedInFlight).toBe(10);
+    expect(pending.slice(-2).every((item) => item.locale === 'zh-CN')).toBe(true);
+
+    // Also test lock -> re-unlock while old slots still occupied: freeing old slots drains current unlocked generation
+    store.setProUnlocked(false, 'zh-CN');
+    store.setProUnlocked(true, 'ja');
+    while (pending.length > 0) {
+      const item = pending.shift()!;
+      item.resolve({ summary: `${item.locale ?? 'unknown'} summary`, summarized: true });
+    }
+    await vi.waitFor(() => {
+      const snap = store.getSnapshot();
+      expect(snap.tasks?.every((t) => t.isAiSummary === true && t.liveSummary === 'ja summary')).toBe(true);
+    });
+    expect(maxObservedInFlight).toBe(10);
+  });
+
+  it('anchors Watch durable preview/AI source timestamp to event.ts even when local now/idle lags > 2s', async () => {
+    let wallNow = 90_000;
+    const store = createWatchProjectionStore({
+      now: () => wallNow,
+      debounceMs: 10,
+      syncSnapshot: async () => {},
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: () => 'AI concise summary',
+      summarizeTaskSummary: async () => ({ summary: 'AI concise summary', summarized: true }),
+    });
+
+    store.setProUnlocked(true, 'en');
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-1', name: 'M3', baseUrl: 'https://m3.example' },
+      [{ name: 'deck_lag_main', project: 'Lag', role: 'brain', agentType: 'claude-code', state: 'working' }],
+      [],
+    );
+
+    // Assistant text event has event.ts = 50_000 (40s behind local wall clock 90_000)
+    store.handleTimelineEvent({
+      eventId: 'evt-lag-final',
+      sessionId: 'deck_lag_main',
+      ts: 50_000,
+      seq: 1,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Completed database index migration cleanly.', streaming: false },
+    });
+
+    const snapAfterFinal = store.getSnapshot();
+    const finalRow = snapAfterFinal.sessions.find((s) => s.sessionName === 'deck_lag_main');
+    expect(finalRow?.previewUpdatedAt).toBe(50_000);
+    expect(finalRow?.aiSummarySourceUpdatedAt).toBe(50_000);
+
+    // Later session idle at 95_000 with unchanged text MUST NOT rewrite previewUpdatedAt/aiSummarySourceUpdatedAt
+    wallNow = 95_000;
+    store.onSessionIdle('deck_lag_main', 95_000);
+    const snapAfterIdle = store.getSnapshot();
+    const idleRow = snapAfterIdle.sessions.find((s) => s.sessionName === 'deck_lag_main');
+    expect(idleRow?.previewUpdatedAt).toBe(50_000);
+    expect(idleRow?.aiSummarySourceUpdatedAt).toBe(50_000);
+
+    // Streaming-only -> idle fallback anchors to the streaming event.ts (60_000), not idle's 99_000
+    wallNow = 99_000;
+    store.handleTimelineEvent({
+      eventId: 'evt-lag-stream',
+      sessionId: 'deck_lag_main',
+      ts: 60_000,
+      seq: 2,
+      epoch: 1,
+      type: 'assistant.text',
+      payload: { text: 'Fresh streaming reply that becomes final on idle.', streaming: true },
+    });
+    store.onSessionIdle('deck_lag_main', 99_000);
+    const snapStreamIdle = store.getSnapshot();
+    const streamIdleRow = snapStreamIdle.sessions.find((s) => s.sessionName === 'deck_lag_main');
+    expect(streamIdleRow?.previewUpdatedAt).toBe(60_000);
+    expect(streamIdleRow?.aiSummarySourceUpdatedAt).toBe(60_000);
+  });
+
+  it('resetAccountState atomically clears globalTasks, brainTexts, and pending AI state without pushing stale tasks', async () => {
+    const pushed: WatchApplicationContext[] = [];
+    let resolveAi: ((res: { summary: string; summarized: boolean }) => void) | null = null;
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async (snapshot) => {
+        pushed.push(snapshot);
+      },
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: () => null,
+      summarizeTaskSummary: () => new Promise((resolve) => {
+        resolveAi = resolve;
+      }),
+    });
+
+    store.setApiKey('user-a-key');
+    store.setProUnlocked(true, 'en');
+    store.setServers([{ id: 'srv-a', name: 'Server A', baseUrl: 'https://a.example', isPinned: true }]);
+    store.setCurrentServerId('srv-a');
+    store.updateFromSessionListWithSubs(
+      { id: 'srv-a', name: 'Server A', baseUrl: 'https://a.example' },
+      [{ name: 'deck_a_brain', project: 'UserA', role: 'brain', agentType: 'claude-code', state: 'working' }],
+      [],
+    );
+    store.setGlobalTasks([
+      {
+        serverId: 'srv-a',
+        serverName: 'Server A',
+        serverOnline: true,
+        projectName: 'UserA',
+        brainSession: 'deck_a_brain',
+        brainLabel: 'A',
+        taskId: 'tsk_user_a',
+        title: 'Secret User A Task',
+        status: 'working',
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 0, audited: 0 },
+        liveSummary: 'User A secret task progress',
+        createdAt: 1000,
+        updatedAt: 50_000,
+        isTerminal: false,
+        needsAttention: false,
+      },
+    ]);
+
+    expect(store.getSnapshot().tasks).toHaveLength(1);
+    pushed.length = 0;
+
+    // Sign out / reset account
+    store.resetAccountState();
+
+    await vi.waitFor(() => expect(pushed.length).toBeGreaterThanOrEqual(1));
+    const resetSnap = pushed[pushed.length - 1]!;
+    expect(resetSnap.apiKey).toBeNull();
+    expect(resetSnap.currentServerId).toBeNull();
+    expect(resetSnap.servers).toEqual([]);
+    expect(resetSnap.sessions).toEqual([]);
+    expect(resetSnap.tasks).toBeUndefined();
+
+    // Resolving prior-account in-flight AI request must NOT resurrect old tasks or push anything
+    const countAfterReset = pushed.length;
+    resolveAi?.({ summary: 'Leaked User A AI summary', summarized: true });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(pushed.length).toBe(countAfterReset);
+    expect(store.getSnapshot().tasks).toBeUndefined();
+  });
 });

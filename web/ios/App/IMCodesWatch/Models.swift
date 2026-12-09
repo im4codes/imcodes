@@ -672,6 +672,14 @@ struct WatchApplicationContext: Codable, Equatable {
         snapshotStatus: .stale,
         apiKey: nil
     )
+
+    var isAccountResetContext: Bool {
+        apiKey == nil
+            && currentServerId == nil
+            && servers.isEmpty
+            && sessions.isEmpty
+            && (tasks?.isEmpty ?? true)
+    }
 }
 
 struct WatchRoute: Codable, Equatable, Hashable, Identifiable {

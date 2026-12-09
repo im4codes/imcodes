@@ -798,6 +798,10 @@ final class WatchSessionManager: NSObject, ObservableObject {
     }
 
     private func bootstrapFromContext(_ context: WatchApplicationContext, triggerReload: Bool) {
+        if context.isAccountResetContext {
+            clearProjectionOnAccountReset()
+            return
+        }
         if selectedServerId == nil {
             if let saved = UserDefaults.standard.string(forKey: Self.selectedServerIdKey),
                !saved.isEmpty,
@@ -887,6 +891,34 @@ final class WatchSessionManager: NSObject, ObservableObject {
         }
         if triggerReload && canUseDirectApi {
             Task { await self.refresh() }
+        }
+    }
+
+    private func clearProjectionOnAccountReset() {
+        allPinnedBatchToken &+= 1
+        isLoadingAllPinnedSessions = false
+        isHydratingAllPinnedSessions = false
+        let cachedServerIds = Set(sessionsByServerId.keys).union(displayServers.map(\.id))
+        servers = []
+        sessionsByServerId = [:]
+        sessionRows = []
+        loadedSessionsServerId = nil
+        networkLoadedSessionServers.removeAll()
+        globalTasks = []
+        selectedServerId = nil
+        activeRoute = nil
+        pendingRoute = nil
+        cancelRouteTimeout()
+        Task.detached(priority: .utility) {
+            if let encodedEmptyTasks = try? JSONEncoder().encode([WatchGlobalTaskRow]()) {
+                Self.writeCacheData(encodedEmptyTasks, named: Self.cachedGlobalTasksFileName)
+            }
+            let emptySessions: [WatchSessionRow] = []
+            if let encodedEmptySessions = try? JSONEncoder().encode(emptySessions) {
+                for id in cachedServerIds {
+                    Self.writeCacheData(encodedEmptySessions, named: Self.cachedSessionsFileName(for: id))
+                }
+            }
         }
     }
 

@@ -378,6 +378,23 @@ struct WatchIOSSmoke {
         let strippedTasks = WatchGlobalTaskRow.strippingAiSummaries(mergedAnchoredTasks, fallbackRawRows: revokedContext.tasks ?? [])
         assertCondition(strippedTasks[0].liveSummary == "Raw task restored" && strippedTasks[0].isAiSummary == nil && strippedTasks[0].aiSummarySourceUpdatedAt == nil, "revocation must clear AI task flag/sourceTs and restore raw summary")
 
+        // Account reset context detection
+        let accountResetPayload = """
+        {
+          "v": 1,
+          "snapshotStatus": "stale",
+          "generatedAt": 0,
+          "currentServerId": null,
+          "servers": [],
+          "sessions": [],
+          "aiSummaryEnabled": false,
+          "apiKey": null
+        }
+        """.data(using: .utf8)!
+        let accountResetContext = try decoder.decode(WatchApplicationContext.self, from: accountResetPayload)
+        assertCondition(accountResetContext.isAccountResetContext, "signed-out empty context must match isAccountResetContext")
+        assertCondition(!aiContext.isAccountResetContext, "active context with tasks/sessions must NOT match isAccountResetContext")
+
         print("watch-ios-smoke ok")
     }
 }

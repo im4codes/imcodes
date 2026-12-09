@@ -2195,7 +2195,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [remarkServerTarget, setRemarkServerTarget] = useState<ServerInfo | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<ServerInfo | null>(null);
 
+  const prevWatchAuthScopeRef = useRef<string | null>(null);
+
   useEffect(() => {
+    const nextAuthScope = auth ? `${auth.baseUrl}\u0000${auth.userId}` : null;
+    const prevAuthScope = prevWatchAuthScopeRef.current;
+    prevWatchAuthScopeRef.current = nextAuthScope;
+
     if (!auth) {
       setServersLoaded(false);
       setServersSynced(false);
@@ -2204,12 +2210,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       controlledMachineServerIdsRef.current = [];
       setControlledMachineServerIds([]);
       setNewDevicePushPrompts([]);
-      watchProjectionStore.setApiKey(null);
-      watchProjectionStore.setSnapshotStatus('switching');
-      watchProjectionStore.setServers([]);
-      watchProjectionStore.setCurrentServerId(null);
-      watchProjectionStore.setSnapshotStatus('stale');
+      watchProjectionStore.resetAccountState?.();
       return;
+    }
+
+    if (prevAuthScope !== null && prevAuthScope !== nextAuthScope) {
+      watchProjectionStore.resetAccountState?.();
     }
 
     let cancelled = false;
@@ -15474,8 +15480,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     watchProjectionStore.setProUnlocked?.(nativeProUnlocked, appLocale);
   }, [appLocale, nativeProUnlocked]);
   useEffect(() => {
+    if (!auth) {
+      watchProjectionStore.setGlobalTasks?.([], {});
+      return;
+    }
     watchProjectionStore.setGlobalTasks?.(globalTaskSnapshot.activeTasks, globalTaskSnapshot.latestBrainTexts);
-  }, [globalTaskSnapshot.activeTasks, globalTaskSnapshot.latestBrainTexts]);
+  }, [auth, globalTaskSnapshot.activeTasks, globalTaskSnapshot.latestBrainTexts]);
   const [watchLiveActivityHintVersion, setWatchLiveActivityHintVersion] = useState(0);
   useEffect(() => watchProjectionStore.subscribeLiveActivityHints?.(() => {
     setWatchLiveActivityHintVersion((prev) => prev + 1);

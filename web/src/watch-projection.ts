@@ -530,7 +530,7 @@ export class WatchProjectionStore {
   private latestBrainTexts: Record<string, GlobalTaskBrainTextEvent> = {};
   private sessionsByName = new Map<string, WatchSessionRow>();
   private parentSessionByName = new Map<string, string | null>();
-  private assistantTextBySession = new Map<string, string>();
+  private assistantTextBySession = new Map<string, { text: string; ts: number }>();
   private openToolCountBySession = new Map<string, number>();
   private openToolKeysBySession = new Map<string, Set<string>>();
   private pendingUserCancelStopBySession = new Set<string>();
@@ -743,24 +743,7 @@ export class WatchProjectionStore {
     if (this.snapshotStatus === status && status !== 'switching') return;
     this.snapshotStatus = status;
     if (status === 'switching') {
-      this.sessionsByName.clear();
-      this.parentSessionByName.clear();
-      this.assistantTextBySession.clear();
-      this.openToolCountBySession.clear();
-      this.openToolKeysBySession.clear();
-      this.pendingUserCancelStopBySession.clear();
-      this.activityGenerationBySession.clear();
-      this.previewBySession.clear();
-      this.baseStateBySession.clear();
-      this.queueStateBySession.clear();
-      this.queueWorkingBySession.clear();
-      this.commandReceiptsBySession.clear();
-      this.incognitoSessions.clear();
-      this.liveActivityStartedAtBySession.clear();
-      this.liveActivityDetailBySession.clear();
-      this.liveActivityStreamingDetailBySession.clear();
-      this.liveActivityLastStreamingNotifyAtBySession.clear();
-      this.liveActivityLastTerminalTsBySession.clear();
+      this.clearSessionProjectionMaps();
       this.generatedAt = 0;
       this.notifyLiveActivityHints();
       this.refreshSessionSummariesAndNotify();
@@ -768,6 +751,48 @@ export class WatchProjectionStore {
       return;
     }
     this.maybePush();
+  }
+
+  /**
+   * Atomically clears all user/account-scoped Watch projection state (sessions,
+   * servers, globalTasks, brain texts, and pending AI extraction epoch) and pushes
+   * a clean reset snapshot immediately without leaking prior account tasks.
+   */
+  resetAccountState(): void {
+    this.apiKeyOverride = null;
+    this.servers = [];
+    this.currentServerId = null;
+    this.globalTasks = [];
+    this.latestBrainTexts = {};
+    this.proUnlockEpoch += 1;
+    this.aiSummaryCooldownAt.clear();
+    this.clearSessionProjectionMaps();
+    this.snapshotStatus = 'stale';
+    this.generatedAt = 0;
+    this.notifyLiveActivityHints();
+    this.refreshSessionSummariesAndNotify();
+    this.maybePush(true);
+  }
+
+  private clearSessionProjectionMaps(): void {
+    this.sessionsByName.clear();
+    this.parentSessionByName.clear();
+    this.assistantTextBySession.clear();
+    this.openToolCountBySession.clear();
+    this.openToolKeysBySession.clear();
+    this.pendingUserCancelStopBySession.clear();
+    this.activityGenerationBySession.clear();
+    this.previewBySession.clear();
+    this.baseStateBySession.clear();
+    this.queueStateBySession.clear();
+    this.queueWorkingBySession.clear();
+    this.commandReceiptsBySession.clear();
+    this.incognitoSessions.clear();
+    this.liveActivityStartedAtBySession.clear();
+    this.liveActivityDetailBySession.clear();
+    this.liveActivityStreamingDetailBySession.clear();
+    this.liveActivityLastStreamingNotifyAtBySession.clear();
+    this.liveActivityLastTerminalTsBySession.clear();
   }
 
   beginServerSwitch(serverId: string): void {
@@ -879,24 +904,30 @@ export class WatchProjectionStore {
     return true;
   }
 
-  trackAssistantText(sessionName: string, text: string): boolean {
+  trackAssistantText(sessionName: string, text: string, timestamp = this.now()): boolean {
     const preview = extractPreviewText(text);
     if (!preview) {
       this.assistantTextBySession.delete(sessionName);
       return false;
     }
-    this.assistantTextBySession.set(sessionName, text);
+    this.assistantTextBySession.set(sessionName, { text, ts: timestamp });
 
     const row = this.sessionsByName.get(sessionName);
     const existingPreview = this.previewBySession.get(sessionName);
-    if (row && (preview !== existingPreview?.previewText || text !== existingPreview?.rawSourceText)) {
-      const ts = this.now();
+    if (
+      row
+      && (
+        preview !== existingPreview?.previewText
+        || text !== existingPreview?.rawSourceText
+        || timestamp > (existingPreview?.previewUpdatedAt ?? -Infinity)
+      )
+    ) {
       this.previewBySession.set(sessionName, {
         previewText: preview,
         rawSourceText: text,
-        previewUpdatedAt: ts,
+        previewUpdatedAt: timestamp,
       });
-      this.sessionsByName.set(sessionName, { ...row, previewText: preview, previewUpdatedAt: ts });
+      this.sessionsByName.set(sessionName, { ...row, previewText: preview, previewUpdatedAt: timestamp });
       this.refreshSessionSummariesAndNotify();
       this.enqueueAiSummaryEnrichment();
       this.maybePush();
@@ -912,8 +943,8 @@ export class WatchProjectionStore {
     this.openToolCountBySession.delete(sessionName);
     const hasOpenToolKey = (this.openToolKeysBySession.get(sessionName)?.size ?? 0) > 0;
     const clearedTransient = !hasOpenToolKey && this.syncLiveActivityStartedAt(sessionName, 'idle', timestamp);
-    const cachedText = this.assistantTextBySession.get(sessionName);
-    const derivedPreview = cachedText ? extractPreviewText(cachedText) : null;
+    const cached = this.assistantTextBySession.get(sessionName);
+    const derivedPreview = cached ? extractPreviewText(cached.text) : null;
     if (clearedTransient) this.notifyLiveActivityHints();
 
     const row = this.sessionsByName.get(sessionName);
@@ -929,15 +960,23 @@ export class WatchProjectionStore {
 
     const nextRow: WatchSessionRow = { ...row, state: 'idle' };
 
-    if (derivedPreview && cachedText) {
-      const preview = {
-        previewText: derivedPreview,
-        rawSourceText: cachedText,
-        previewUpdatedAt: timestamp,
-      };
-      this.previewBySession.set(sessionName, preview);
-      nextRow.previewText = derivedPreview;
-      nextRow.previewUpdatedAt = timestamp;
+    if (derivedPreview && cached) {
+      const existingPreview = this.previewBySession.get(sessionName);
+      const sameSourceAlreadyCaptured =
+        existingPreview !== undefined
+        && existingPreview.previewText === derivedPreview
+        && existingPreview.rawSourceText === cached.text;
+      if (!sameSourceAlreadyCaptured) {
+        const sourceTs = cached.ts;
+        const preview = {
+          previewText: derivedPreview,
+          rawSourceText: cached.text,
+          previewUpdatedAt: sourceTs,
+        };
+        this.previewBySession.set(sessionName, preview);
+        nextRow.previewText = derivedPreview;
+        nextRow.previewUpdatedAt = sourceTs;
+      }
     }
 
     this.sessionsByName.set(sessionName, nextRow);
@@ -1084,7 +1123,7 @@ export class WatchProjectionStore {
     }
     const text = typeof event.payload.text === 'string' ? event.payload.text : '';
     if (isStreaming) {
-      if (!isPrivate && text) this.assistantTextBySession.set(event.sessionId, text);
+      if (!isPrivate && text) this.assistantTextBySession.set(event.sessionId, { text, ts: eventTs });
       if (!isPrivate && !isAutomation && !beforeTerminalFence) {
         const row = this.sessionsByName.get(event.sessionId);
         const isActive = this.liveActivityStartedAtBySession.has(event.sessionId)
@@ -1142,7 +1181,7 @@ export class WatchProjectionStore {
       }
     }
     if (liveHintChanged) this.notifyLiveActivityHints();
-    return isPrivate ? changed : (this.trackAssistantText(event.sessionId, text) || changed);
+    return isPrivate ? changed : (this.trackAssistantText(event.sessionId, text, eventTs) || changed);
   }
 
   async pushDurableEvent(event: WatchDurableEvent): Promise<void> {
@@ -1579,7 +1618,7 @@ export class WatchProjectionStore {
         })
         .finally(() => {
           this.aiSummaryInFlight.delete(fingerprint);
-          if (this.proUnlocked && epoch === this.proUnlockEpoch) {
+          if (this.proUnlocked) {
             this.enqueueAiSummaryEnrichment();
           }
         });
