@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
   OTA_UPDATE_READY_EVENT,
+  applyAppUpdateRequiredNotice,
+  applyNativeOtaReadyNotice,
   fetchCurrentAppBuildInfo,
   isAppBuildMismatch,
   isChunkLoadFailure,
@@ -132,5 +134,49 @@ describe('app update detection', () => {
     expect(appSource).toContain('if (isNative() && appUpdateNotice?.otaReady)');
     expect(appSource).toContain('if (await applyPendingOtaUpdate())');
     expect(appSource).toContain("trans('pc_app_update.restart_and_update'");
+  });
+
+  it('clears OTA-only notice and blocking promotion on null invalidation, preserves independent blockers, and scopes dismissal by origin+version', () => {
+    const readyA = applyNativeOtaReadyNotice(null, { version: 10, origin: 'https://a.example' }, 'b1');
+    expect(readyA?.required).toBe(true);
+    expect(readyA?.otaReady).toBe(true);
+    expect(readyA?.otaOrigin).toBe('https://a.example');
+
+    // Dismissing (10, a) stays dismissed for (10, a), but resets for (10, b) and (11, a)
+    const dismissedA = { ...readyA!, dismissed: true };
+    expect(applyNativeOtaReadyNotice(dismissedA, { version: 10, origin: 'https://a.example' }, 'b1')?.dismissed).toBe(true);
+    expect(applyNativeOtaReadyNotice(dismissedA, { version: 10, origin: 'https://b.example' }, 'b1')?.dismissed).toBe(false);
+    expect(applyNativeOtaReadyNotice(dismissedA, { version: 11, origin: 'https://a.example' }, 'b1')?.dismissed).toBe(false);
+
+    // Promoting an OTA-only notice via showAppUpdateBlocker clears completely on null invalidation
+    const promotedFromOta = applyAppUpdateRequiredNotice(
+      readyA,
+      { reason: 'version_sensitive_feature', featureLabel: 'Files', blocking: true },
+      'b1',
+      { promoteExistingOnly: true },
+    );
+    expect(promotedFromOta.blocking).toBe(true);
+    expect(promotedFromOta.nonOtaRequired).toBe(false);
+    expect(applyNativeOtaReadyNotice(promotedFromOta, null, 'b1')).toBeNull();
+
+    // Independent chunk_load_failed blocker survives null OTA invalidation with otaReady stripped
+    const chunkBlocker = applyAppUpdateRequiredNotice(
+      null,
+      { reason: 'chunk_load_failed', loadedBuildId: 'b1', blocking: true },
+      'b1',
+    );
+    const combined = applyNativeOtaReadyNotice(chunkBlocker, { version: 12, origin: 'https://b.example' }, 'b1');
+    expect(combined?.otaReady).toBe(true);
+    expect(combined?.blocking).toBe(true);
+    expect(combined?.reason).toBe('chunk_load_failed');
+
+    const afterCancel = applyNativeOtaReadyNotice(combined, null, 'b1');
+    expect(afterCancel).not.toBeNull();
+    expect(afterCancel?.required).toBe(true);
+    expect(afterCancel?.blocking).toBe(true);
+    expect(afterCancel?.reason).toBe('chunk_load_failed');
+    expect(afterCancel?.otaReady).toBe(false);
+    expect(afterCancel?.otaVersion).toBeUndefined();
+    expect(afterCancel?.otaOrigin).toBeUndefined();
   });
 });

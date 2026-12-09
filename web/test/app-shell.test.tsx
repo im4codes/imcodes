@@ -23908,4 +23908,82 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
     }
   }, 20_000);
+
+  it('clears OTA Ready banner and required blocker state on null invalidation without dropping real blockers, and keys dismissal by origin+version', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://srv-a.example' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://srv-a.example');
+    getAuthKeyMock.mockResolvedValue('secret-key');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+
+      // 1. Dispatch OTA_UPDATE_READY_EVENT for (v10, srv-a) -> banner shows Restart & Update
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 10, origin: 'https://srv-a.example' },
+        }));
+      });
+      expect(await screen.findByText('pc_app_update.restart_and_update')).toBeTruthy();
+
+      // Dismiss (v10, srv-a); same (v10, srv-a) stays dismissed
+      fireEvent.click(screen.getByText('appUpdate.later'));
+      await waitFor(() => expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull());
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 10, origin: 'https://srv-a.example' },
+        }));
+      });
+      expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull();
+
+      // Same version 10 on DIFFERENT origin srv-b MUST reset dismissal and display banner again
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 10, origin: 'https://srv-b.example' },
+        }));
+      });
+      expect(await screen.findByText('pc_app_update.restart_and_update')).toBeTruthy();
+
+      // While OTA ready is active, clicking Files button triggers blocking dialog (from OTA advisory)
+      fireEvent.click(screen.getByTitle('picker.files'));
+      expect(await screen.findByRole('alertdialog')).toBeTruthy();
+
+      // 2. Dispatch null invalidation (e.g. origin switch cancel) -> banner AND OTA-only blocker clear cleanly!
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', { detail: null }));
+      });
+      await waitFor(() => expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull());
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+
+      // Clicking Files now proceeds without being blocked by stale appUpdateRequiredRef!
+      fireEvent.click(screen.getByTitle('picker.files'));
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+
+      // 3. Independent real chunk_load_failed + OTA ready -> null invalidation strips otaReady while preserving real blocker!
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:app-update-required', {
+          detail: { reason: 'chunk_load_failed', loadedBuildId: 'b1', blocking: true },
+        }));
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', {
+          detail: { version: 11, origin: 'https://srv-b.example' },
+        }));
+      });
+      expect(await screen.findByText('pc_app_update.restart_and_update')).toBeTruthy();
+      expect(screen.getByText('appUpdate.chunk_title')).toBeTruthy();
+
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:ota-update-ready', { detail: null }));
+      });
+      expect(screen.getByText('appUpdate.chunk_title')).toBeTruthy();
+      expect(screen.queryByText('pc_app_update.restart_and_update')).toBeNull();
+      expect(screen.getByText('appUpdate.refresh_continue')).toBeTruthy();
+    } finally {
+      view.unmount();
+    }
+  }, 20_000);
 });

@@ -3192,4 +3192,262 @@ describe('update manager', () => {
     expect(storedByKey.get('deck_ota_next_owner')).toBe('');
     expect(downloadMock).not.toHaveBeenCalled();
   });
+
+  it('publishes OTA_UPDATE_READY_EVENT via dedup sync when concurrent same-origin resume supersedes awaiting next() or cold promotion fails owner write', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://origin-concurrent.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+
+    let simNext: { id: string } | null = null;
+    let pausedInNext = false;
+    let releaseNext!: () => void;
+    getNextBundleMock.mockImplementation(async () => simNext);
+    nextBundleMock.mockImplementationOnce(async ({ id }: { id: string }) => {
+      pausedInNext = true;
+      await new Promise<void>((resolve) => {
+        releaseNext = resolve;
+      });
+      simNext = id === 'builtin' ? null : { id };
+    });
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-conc-15' });
+
+    let manifestFetchCount = 0;
+    let releaseSecondManifest!: () => void;
+    let secondManifestStarted = false;
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      manifestFetchCount += 1;
+      if (manifestFetchCount === 2) {
+        secondManifestStarted = true;
+        await new Promise<void>((resolve) => {
+          releaseSecondManifest = resolve;
+        });
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 15,
+          sha256: 'd'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: '2026-12-06T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      OTA_UPDATE_READY_EVENT,
+      getPendingOtaUpdateReady,
+      applyPendingOtaUpdate,
+    } = await import('../src/update-manager.js');
+
+    const readyDetails: Array<{ version: number; origin: string } | null> = [];
+    const listener = (ev: Event) => {
+      readyDetails.push((ev as CustomEvent<{ version: number; origin: string } | null>).detail);
+    };
+    window.addEventListener(OTA_UPDATE_READY_EVENT, listener);
+
+    try {
+      const initPromise = initUpdateManager();
+      await waitFor(() => expect(pausedInNext).toBe(true));
+
+      // Same-origin resume fires while A awaits next() -> increments generation
+      const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+      resume({ isActive: true });
+      await waitFor(() => expect(secondManifestStarted).toBe(true));
+
+      // A's next() resolves AFTER generation incremented -> A does not publish ready, does not rollback
+      releaseNext();
+      await initPromise;
+      expect(getPendingOtaUpdateReady()).toBeNull();
+      expect(readyDetails).toEqual([]);
+
+      // Resume B finishes manifest fetch -> hits dedup against A's nextOwner/nativeNext -> STILL publishes ready!
+      releaseSecondManifest();
+      await waitFor(() => expect(getPendingOtaUpdateReady()?.version).toBe(15));
+      expect(downloadMock).toHaveBeenCalledTimes(1);
+      expect(readyDetails).toEqual([
+        { version: 15, buildTime: '2026-12-06T00:00:00.000Z', origin: 'https://origin-concurrent.example.com' },
+      ]);
+      expect(await applyPendingOtaUpdate()).toBe(true);
+      expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-conc-15' });
+      expect(readyDetails).toEqual([
+        { version: 15, buildTime: '2026-12-06T00:00:00.000Z', origin: 'https://origin-concurrent.example.com' },
+        null,
+      ]);
+
+      // Part 2: Cold start compatible next fails ACTIVE_OWNER_SLOT write -> re-arms kill delay -> publishes ready!
+      vi.resetModules();
+      readyDetails.length = 0;
+      storedByKey.clear();
+      setBundleMock.mockClear();
+      setMultiDelayMock.mockClear();
+      downloadMock.mockClear();
+      simNext = { id: 'bundle-retry-owner-16' };
+      storedByKey.set('deck_ota_next_owner', JSON.stringify({
+        origin: 'https://origin-concurrent.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 16,
+        bundleId: 'bundle-retry-owner-16',
+      }));
+      storedByKey.set('deck_ota_bundle_meta:bundle-retry-owner-16', JSON.stringify({
+        origin: 'https://origin-concurrent.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 16,
+        buildTime: '2026-12-07T00:00:00.000Z',
+      }));
+      preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+        if (key === 'deck_ota_active_owner') {
+          throw new Error('transient owner write error');
+        }
+        storedByKey.set(key, value);
+      });
+      manifestFetchCount = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/app-build.json') {
+          return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            version: 16,
+            sha256: 'e'.repeat(64),
+            url: '/api/updates/bundle.zip',
+            buildTime: '2026-12-07T00:00:00.000Z',
+            edition: 'public',
+          }),
+        };
+      }));
+
+      const {
+        initUpdateManager: initOwnerFail,
+        getPendingOtaUpdateReady: getReadyOwnerFail,
+      } = await import('../src/update-manager.js');
+      await initOwnerFail();
+
+      expect(setBundleMock).not.toHaveBeenCalled();
+      expect(setMultiDelayMock).toHaveBeenCalledWith({ delayConditions: [{ kind: 'kill' }] });
+      expect(downloadMock).not.toHaveBeenCalled();
+      expect(getReadyOwnerFail()?.version).toBe(16);
+      expect(readyDetails).toEqual([
+        { version: 16, buildTime: '2026-12-07T00:00:00.000Z', origin: 'https://origin-concurrent.example.com' },
+      ]);
+    } finally {
+      window.removeEventListener(OTA_UPDATE_READY_EVENT, listener);
+    }
+  });
+
+  it('dispatches null invalidation on server switch even if native next cancel fails, and enforces generation guard in applyPendingOtaUpdate on same origin', async () => {
+    const storedByKey = new Map<string, string>();
+    let pausedOnActiveWrite = false;
+    let releaseOwnerWrite!: () => void;
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      if (key === 'deck_ota_active_owner' && value.includes('bundle-same-v10') && !pausedOnActiveWrite) {
+        pausedOnActiveWrite = true;
+        await new Promise<void>((resolve) => {
+          releaseOwnerWrite = resolve;
+        });
+      }
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin',
+      buildTime: '2026-11-30T00:00:00.000Z',
+      edition: 'public',
+    };
+    getServerUrlMock.mockResolvedValue('https://same-gen.example.com');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' }, native: '1.5' });
+
+    let remoteVer = 10;
+    let simNext: { id: string } | null = null;
+    getNextBundleMock.mockImplementation(async () => simNext);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      simNext = id === 'builtin' ? null : { id };
+    });
+    downloadMock
+      .mockResolvedValueOnce({ id: 'bundle-same-v10' })
+      .mockResolvedValueOnce({ id: 'bundle-same-v11' });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return { ok: true, json: async () => ({ buildId: 'builtin', buildTime: '2026-11-30T00:00:00.000Z', edition: 'public' }) };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: remoteVer,
+          sha256: remoteVer === 10 ? 'a'.repeat(64) : 'b'.repeat(64),
+          url: '/api/updates/bundle.zip',
+          buildTime: remoteVer === 10 ? '2026-12-01T00:00:00.000Z' : '2026-12-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      OTA_UPDATE_READY_EVENT,
+      getPendingOtaUpdateReady,
+      applyPendingOtaUpdate,
+    } = await import('../src/update-manager.js');
+
+    const events: Array<{ version: number; origin: string } | null> = [];
+    const listener = (ev: Event) => {
+      events.push((ev as CustomEvent<{ version: number; origin: string } | null>).detail);
+    };
+    window.addEventListener(OTA_UPDATE_READY_EVENT, listener);
+
+    try {
+      await initUpdateManager();
+      await waitFor(() => expect(getPendingOtaUpdateReady()?.version).toBe(10));
+
+      // Pause applyPendingOtaUpdate while waiting on ACTIVE_OWNER_SLOT write, then trigger a SAME-ORIGIN check for v11
+      const applyPromise = applyPendingOtaUpdate();
+      await waitFor(() => expect(pausedOnActiveWrite).toBe(true));
+
+      remoteVer = 11;
+      const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+      resume({ isActive: true });
+
+      releaseOwnerWrite();
+      expect(await applyPromise).toBe(false);
+      expect(setBundleMock).not.toHaveBeenCalled();
+      expect(storedByKey.get('deck_ota_active_owner')).toBe('');
+      expect(storedByKey.get('deck_ota_rejected_version:public:https://same-gen.example.com')).toBeUndefined();
+
+      // Newer check stages v11 cleanly and dispatches ready for v11
+      await waitFor(() => expect(getPendingOtaUpdateReady()?.version).toBe(11));
+      expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).bundleId).toBe('bundle-same-v11');
+
+      // Switch origin to B while native next() fails to cancel -> MUST still dispatch detail: null to clear UI ready state!
+      getServerUrlMock.mockResolvedValue('https://other-gen.example.com');
+      nextBundleMock.mockRejectedValueOnce(new Error('native cancel failed'));
+      resume({ isActive: true });
+      await waitFor(() => expect(getPendingOtaUpdateReady()).toBeNull());
+      expect(events.at(-1)).toBeNull();
+    } finally {
+      window.removeEventListener(OTA_UPDATE_READY_EVENT, listener);
+    }
+  });
 });

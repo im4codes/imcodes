@@ -9,6 +9,111 @@ export interface OtaUpdateReadyDetail {
   origin: string;
 }
 
+export interface AppUpdateNoticeState {
+  required: boolean;
+  blocking: boolean;
+  reason: AppUpdateReason;
+  currentBuildId?: string;
+  loadedBuildId: string;
+  featureLabel?: string;
+  dismissed?: boolean;
+  otaReady?: boolean;
+  otaVersion?: number;
+  otaOrigin?: string;
+  nonOtaRequired?: boolean;
+  nonOtaReason?: AppUpdateReason;
+  nonOtaCurrentBuildId?: string;
+}
+
+export function applyAppUpdateRequiredNotice(
+  prev: AppUpdateNoticeState | null,
+  detail: AppUpdateRequiredDetail,
+  defaultLoadedBuildId: string,
+  options?: { promoteExistingOnly?: boolean },
+): AppUpdateNoticeState {
+  const promotedOnlyFromOta = Boolean(options?.promoteExistingOnly && !prev?.nonOtaRequired && prev?.otaReady);
+  if (promotedOnlyFromOta && prev) {
+    return {
+      ...prev,
+      required: true,
+      blocking: Boolean(detail.blocking) || prev.blocking,
+      reason: detail.reason,
+      loadedBuildId: detail.loadedBuildId ?? prev.loadedBuildId ?? defaultLoadedBuildId,
+      featureLabel: detail.featureLabel ?? prev.featureLabel,
+      dismissed: detail.blocking ? false : prev.dismissed,
+      nonOtaRequired: false,
+    };
+  }
+
+  const nextReason: AppUpdateReason = detail.reason === 'chunk_load_failed' || prev?.reason !== 'chunk_load_failed'
+    ? detail.reason
+    : prev.reason;
+  const nextNonOtaReason: AppUpdateReason = prev?.nonOtaReason === 'chunk_load_failed'
+    ? 'chunk_load_failed'
+    : nextReason;
+
+  return {
+    required: true,
+    blocking: Boolean(detail.blocking) || prev?.blocking === true,
+    reason: nextReason,
+    currentBuildId: detail.currentBuildId ?? prev?.currentBuildId,
+    loadedBuildId: detail.loadedBuildId ?? prev?.loadedBuildId ?? defaultLoadedBuildId,
+    featureLabel: detail.featureLabel ?? prev?.featureLabel,
+    dismissed: detail.blocking ? false : prev?.dismissed,
+    otaReady: prev?.otaReady,
+    otaVersion: prev?.otaVersion,
+    otaOrigin: prev?.otaOrigin,
+    nonOtaRequired: true,
+    nonOtaReason: nextNonOtaReason,
+    nonOtaCurrentBuildId: detail.currentBuildId ?? prev?.nonOtaCurrentBuildId,
+  };
+}
+
+export function applyNativeOtaReadyNotice(
+  prev: AppUpdateNoticeState | null,
+  detail: OtaUpdateReadyDetail | null,
+  loadedBuildId: string,
+): AppUpdateNoticeState | null {
+  if (detail === null) {
+    if (!prev?.nonOtaRequired) {
+      return null;
+    }
+    return {
+      ...prev,
+      reason: prev.nonOtaReason ?? prev.reason,
+      currentBuildId: prev.nonOtaCurrentBuildId,
+      otaReady: false,
+      otaVersion: undefined,
+      otaOrigin: undefined,
+    };
+  }
+
+  const sameOtaIdentity = Boolean(
+    prev?.otaReady
+    && prev?.otaVersion === detail.version
+    && prev?.otaOrigin === detail.origin,
+  );
+  return {
+    required: true,
+    blocking: prev?.blocking === true,
+    reason: prev?.nonOtaRequired
+      ? (prev.nonOtaReason ?? prev.reason)
+      : (prev?.blocking ? prev.reason : 'build_mismatch'),
+    currentBuildId: prev?.nonOtaRequired
+      ? (prev.nonOtaCurrentBuildId ?? prev.currentBuildId)
+      : String(detail.version),
+    loadedBuildId: prev?.loadedBuildId ?? loadedBuildId,
+    featureLabel: prev?.featureLabel,
+    dismissed: sameOtaIdentity ? prev?.dismissed : false,
+    otaReady: true,
+    otaVersion: detail.version,
+    otaOrigin: detail.origin,
+    nonOtaRequired: prev?.nonOtaRequired,
+    nonOtaReason: prev?.nonOtaReason,
+    nonOtaCurrentBuildId: prev?.nonOtaCurrentBuildId,
+  };
+}
+
 export type AppUpdateReason =
   | 'build_mismatch'
   | 'chunk_load_failed'

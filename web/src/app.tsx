@@ -698,12 +698,15 @@ import { openCloudDocsWindow, subscribeCloudDocQuotes } from './cloud-docs-windo
 import {
   APP_UPDATE_REQUIRED_EVENT,
   OTA_UPDATE_READY_EVENT,
+  applyAppUpdateRequiredNotice,
+  applyNativeOtaReadyNotice,
   fetchCurrentAppBuildInfo,
   getLoadedWebBuildId,
   isAppBuildMismatch,
   isChunkLoadFailure,
   lazyImportWithAppUpdateNotice,
   resolvePcAppWebBundleUpdateCheck,
+  type AppUpdateNoticeState,
   type AppUpdateReason,
   type AppUpdateRequiredDetail,
   type OtaUpdateReadyDetail,
@@ -940,17 +943,7 @@ function markHandledNewDevicePushId(auth: { userId?: string; baseUrl?: string } 
   }
 }
 
-type AppUpdateNotice = {
-  required: boolean;
-  blocking: boolean;
-  reason: AppUpdateReason;
-  currentBuildId?: string;
-  loadedBuildId: string;
-  featureLabel?: string;
-  dismissed?: boolean;
-  otaReady?: boolean;
-  otaVersion?: number;
-};
+type AppUpdateNotice = AppUpdateNoticeState;
 
 const DAEMON_ONLINE_WS_RECOVERY_INITIAL_MS = 5_000;
 const DAEMON_ONLINE_WS_RECOVERY_INTERVAL_MS = 5_000;
@@ -3171,8 +3164,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     import('./update-manager.js').then(async ({ initUpdateManager, getPendingOtaUpdateReady }) => {
       await initUpdateManager();
       const ready = getPendingOtaUpdateReady();
-      if (ready && typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent<OtaUpdateReadyDetail>(OTA_UPDATE_READY_EVENT, { detail: ready }));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent<OtaUpdateReadyDetail | null>(OTA_UPDATE_READY_EVENT, { detail: ready }));
       }
     }).catch(() => {});
     (async () => {
@@ -4515,35 +4508,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const loadedWebBuildId = useMemo(() => getLoadedWebBuildId(), []);
   const [appUpdateNotice, setAppUpdateNotice] = useState<AppUpdateNotice | null>(null);
   const appUpdateRequiredRef = useRef(false);
+  const nonOtaRequiredRef = useRef(false);
   const appBuildCheckRef = useRef<{ inFlight: Promise<boolean> | null }>({ inFlight: null });
   const pcWebBundleStatusRef = useRef<PcAppWebBundleStatus | null>(null);
-  const markAppUpdateRequired = useCallback((detail: AppUpdateRequiredDetail) => {
-    appUpdateRequiredRef.current = true;
-    setAppUpdateNotice((prev) => ({
-      required: true,
-      blocking: Boolean(detail.blocking) || prev?.blocking === true,
-      reason: detail.reason,
-      currentBuildId: detail.currentBuildId ?? prev?.currentBuildId,
-      loadedBuildId: detail.loadedBuildId ?? prev?.loadedBuildId ?? loadedWebBuildId,
-      featureLabel: detail.featureLabel ?? prev?.featureLabel,
-      dismissed: detail.blocking ? false : prev?.dismissed,
-      otaReady: prev?.otaReady,
-      otaVersion: prev?.otaVersion,
-    }));
+  const markAppUpdateRequired = useCallback((
+    detail: AppUpdateRequiredDetail,
+    options?: { promoteExistingOnly?: boolean },
+  ) => {
+    setAppUpdateNotice((prev) => {
+      const next = applyAppUpdateRequiredNotice(prev, detail, loadedWebBuildId, options);
+      nonOtaRequiredRef.current = Boolean(next.nonOtaRequired);
+      appUpdateRequiredRef.current = next.required;
+      return next;
+    });
   }, [loadedWebBuildId]);
-  const markNativeOtaReady = useCallback((detail: OtaUpdateReadyDetail) => {
-    appUpdateRequiredRef.current = true;
-    setAppUpdateNotice((prev) => ({
-      required: true,
-      blocking: prev?.blocking === true,
-      reason: prev?.blocking ? prev.reason : 'build_mismatch',
-      currentBuildId: String(detail.version),
-      loadedBuildId: prev?.loadedBuildId ?? loadedWebBuildId,
-      featureLabel: prev?.featureLabel,
-      dismissed: prev?.otaReady && prev?.otaVersion === detail.version ? prev?.dismissed : false,
-      otaReady: true,
-      otaVersion: detail.version,
-    }));
+  const markNativeOtaReady = useCallback((detail: OtaUpdateReadyDetail | null) => {
+    setAppUpdateNotice((prev) => {
+      const next = applyNativeOtaReadyNotice(prev, detail, loadedWebBuildId);
+      nonOtaRequiredRef.current = Boolean(next?.nonOtaRequired);
+      appUpdateRequiredRef.current = Boolean(next?.required);
+      return next;
+    });
   }, [loadedWebBuildId]);
   const checkForAppUpdate = useCallback(async (options?: { blocking?: boolean; featureLabel?: string }) => {
     // On native Capacitor shells, never show premature non-blocking "Refresh" prompts from
@@ -4599,7 +4584,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       loadedBuildId: loadedWebBuildId,
       blocking: true,
       featureLabel,
-    });
+    }, { promoteExistingOnly: !nonOtaRequiredRef.current });
   }, [loadedWebBuildId, markAppUpdateRequired]);
   const runVersionSensitiveAction = useCallback((featureLabel: string, action: () => void) => {
     if (appUpdateRequiredRef.current) {
@@ -4714,12 +4699,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         });
       }
     };
+    let disposed = false;
     const handleOtaReady = (event: Event) => {
-      const detail = (event as CustomEvent<OtaUpdateReadyDetail>).detail;
+      const detail = (event as CustomEvent<OtaUpdateReadyDetail | null>).detail ?? null;
       if (detail && typeof detail.version === 'number') {
         markNativeOtaReady(detail);
+      } else {
+        markNativeOtaReady(null);
       }
     };
+    if (isNative()) {
+      import('./update-manager.js').then(({ getPendingOtaUpdateReady }) => {
+        if (disposed) return;
+        markNativeOtaReady(getPendingOtaUpdateReady());
+      }).catch(() => {});
+    }
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleFocus);
     window.addEventListener(APP_UPDATE_REQUIRED_EVENT, handleUpdateRequired);
@@ -4727,6 +4721,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     window.addEventListener('error', handleError);
     window.addEventListener('unhandledrejection', handleUnhandledRejection);
     return () => {
+      disposed = true;
       cancelDeferred();
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleFocus);

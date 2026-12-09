@@ -60,10 +60,21 @@ let updateCheckGeneration = 0;
 let otaCommitChain: Promise<void> = Promise.resolve();
 let pendingOtaUpdateReady: OtaUpdateReadyDetail | null = null;
 
+function isSameReadyIdentity(a: OtaUpdateReadyDetail | null, b: OtaUpdateReadyDetail | null): boolean {
+  if (a === null && b === null) return true;
+  if (a === null || b === null) return false;
+  return a.origin === b.origin
+    && a.version === b.version
+    && (a.buildTime ?? '') === (b.buildTime ?? '');
+}
+
 function setPendingOtaUpdateReady(detail: OtaUpdateReadyDetail | null): void {
+  if (isSameReadyIdentity(pendingOtaUpdateReady, detail)) {
+    return;
+  }
   pendingOtaUpdateReady = detail;
-  if (detail !== null && typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent<OtaUpdateReadyDetail>(OTA_UPDATE_READY_EVENT, { detail }));
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent<OtaUpdateReadyDetail | null>(OTA_UPDATE_READY_EVENT, { detail }));
   }
 }
 
@@ -675,6 +686,7 @@ async function cancelNativePendingNext(
   }
 
   if (!clearedInNative) {
+    setPendingOtaUpdateReady(null);
     await armKillDelayBestEffort(CapacitorUpdater);
     return false;
   }
@@ -820,6 +832,75 @@ async function evaluatePendingNextBundle(
   return { status: 'valid', meta: nextMeta, version: nextVersion, versionSource: nextVersionSource };
 }
 
+async function syncPendingOtaReadyStateInsideLock(
+  CapacitorUpdater: any,
+  Preferences: {
+    get: (opts: { key: string }) => Promise<{ value: string | null }>;
+    set: (opts: { key: string; value: string }) => Promise<void>;
+  },
+  params: {
+    expectedOrigin: string;
+    expectedGeneration: number;
+  },
+): Promise<void> {
+  const { expectedOrigin, expectedGeneration } = params;
+  if (!expectedOrigin || !(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration))) {
+    return;
+  }
+
+  const activeId = await readCurrentBundleId(CapacitorUpdater);
+  const nextOwner = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
+  const nativeNextState = await readNativeNextState(CapacitorUpdater);
+
+  if (!(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration))) {
+    return;
+  }
+
+  const candidateId = nativeNextState.status === 'known'
+    ? (hasPendingNativeOtaBundle(nativeNextState.bundleId) && nativeNextState.bundleId !== activeId ? nativeNextState.bundleId : '')
+    : (nextOwner && hasPendingNativeOtaBundle(nextOwner.bundleId) && nextOwner.bundleId !== activeId ? nextOwner.bundleId : '');
+
+  if (!candidateId) {
+    setPendingOtaUpdateReady(null);
+    return;
+  }
+
+  const isBuiltin = !activeId || activeId === 'builtin';
+  const activeMeta = !isBuiltin ? await readBundleProvenance(activeId, Preferences) : null;
+  const localBuildResult = await readLocalBuildInfoResult();
+  const activeBuild = localBuildResult.status === 'valid' ? localBuildResult.info : null;
+  const activeMs = parseBuildTimeMs(activeBuild);
+  const storedBuiltin = readStoredBuiltinBuildInfo();
+  const builtinMs = parseBuildTimeMs(storedBuiltin);
+  const builtinEdition = normalizeEnterpriseEdition(storedBuiltin?.edition) ?? 'public';
+
+  const evaluation = await evaluatePendingNextBundle(Preferences, {
+    isBuiltin,
+    activeMeta,
+    activeBuild,
+    activeMs,
+    builtinMs,
+    builtinEdition,
+    currentOrigin: expectedOrigin,
+    candidateId,
+    nextOwner,
+  });
+
+  if (!(await isCurrentSelectionAndGeneration(expectedOrigin, expectedGeneration))) {
+    return;
+  }
+
+  if (evaluation.status === 'valid') {
+    setPendingOtaUpdateReady({
+      version: evaluation.version,
+      ...(evaluation.meta.buildTime ? { buildTime: evaluation.meta.buildTime } : {}),
+      origin: evaluation.meta.origin,
+    });
+  } else {
+    setPendingOtaUpdateReady(null);
+  }
+}
+
 async function promotePendingBundleInsideLock(
   CapacitorUpdater: any,
   Preferences: {
@@ -833,11 +914,21 @@ async function promotePendingBundleInsideLock(
     nextMeta: OtaBundleProvenance;
     nextVersion: number;
     nextVersionSource: OtaVersionSource;
+    expectedGeneration?: number;
   },
 ): Promise<boolean> {
-  const { candidateId, fallbackNextId, nextOwner, nextMeta, nextVersion, nextVersionSource } = params;
+  const {
+    candidateId,
+    fallbackNextId,
+    nextOwner,
+    nextMeta,
+    nextVersion,
+    nextVersionSource,
+    expectedGeneration,
+  } = params;
   const latestOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-  if (!latestOrigin || latestOrigin !== nextMeta.origin) {
+  const generationMatchesBeforeOwner = expectedGeneration === undefined || expectedGeneration === updateCheckGeneration;
+  if (!generationMatchesBeforeOwner || !latestOrigin || latestOrigin !== nextMeta.origin) {
     if (latestOrigin && latestOrigin !== nextMeta.origin) {
       await clearInstalledOtaVersion(nextMeta.origin, nextMeta.edition, Preferences, nextVersionSource);
       await cancelNativePendingNext(CapacitorUpdater, Preferences, fallbackNextId, candidateId, nextOwner);
@@ -861,9 +952,10 @@ async function promotePendingBundleInsideLock(
     return false;
   }
 
-  // Final origin check immediately before CapacitorUpdater.set() (zero awaits after this check)
+  // Final origin + generation check immediately before CapacitorUpdater.set() (zero awaits after this check)
   const originBeforeSet = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
-  if (originBeforeSet !== nextMeta.origin) {
+  const generationMatchesBeforeSet = expectedGeneration === undefined || expectedGeneration === updateCheckGeneration;
+  if (!generationMatchesBeforeSet || originBeforeSet !== nextMeta.origin) {
     if (previousActiveOwner && previousActiveOwner.bundleId !== candidateId) {
       await writeOtaOwner(ACTIVE_OWNER_SLOT, previousActiveOwner, Preferences);
     } else {
@@ -987,6 +1079,7 @@ async function reconcilePendingNextBundleOnColdStart(
 
   // Valid queued bundle for currentOrigin: apply immediately via set() inside commit lock on this cold start.
   // Any non-promoted exit must leave the native queue either canceled or re-guarded under { kind: 'kill' }.
+  const reconcileGeneration = updateCheckGeneration;
   let promoted = false;
   try {
     await withOtaCommitLock(async () => {
@@ -997,6 +1090,7 @@ async function reconcilePendingNextBundleOnColdStart(
         nextMeta: evaluation.meta,
         nextVersion: evaluation.version,
         nextVersionSource: evaluation.versionSource,
+        expectedGeneration: reconcileGeneration,
       });
     });
   } finally {
@@ -1007,6 +1101,12 @@ async function reconcilePendingNextBundleOnColdStart(
         || (hasPendingNativeOtaBundle(remaining.bundleId) && remaining.bundleId !== activeId)
       ) {
         await armKillDelayBestEffort(CapacitorUpdater);
+        if (reconcileGeneration === updateCheckGeneration && currentOrigin) {
+          await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
+            expectedOrigin: currentOrigin,
+            expectedGeneration: reconcileGeneration,
+          }));
+        }
       }
     }
   }
@@ -1025,7 +1125,13 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
     return false;
   }
 
+  const applyGeneration = updateCheckGeneration;
+
   return withOtaCommitLock(async () => {
+    if (applyGeneration !== updateCheckGeneration) {
+      return false;
+    }
+
     const { CapacitorUpdater } = await import('@capgo/capacitor-updater');
     const { Preferences } = await import('@capacitor/preferences');
     if (typeof CapacitorUpdater?.set !== 'function') {
@@ -1038,6 +1144,10 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
     const fallbackNextId = isBuiltin ? 'builtin' : activeId;
     const nextOwner = await readOtaOwner(NEXT_OWNER_SLOT, Preferences);
     const nativeNextState = await readNativeNextState(CapacitorUpdater);
+
+    if (applyGeneration !== updateCheckGeneration) {
+      return false;
+    }
 
     let candidateId = '';
     if (nativeNextState.status === 'known') {
@@ -1066,6 +1176,10 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
     const builtinEdition = normalizeEnterpriseEdition(storedBuiltin?.edition) ?? 'public';
     const currentOrigin = normalizeServerOrigin((await getServerUrl().catch(() => '')) || '');
 
+    if (applyGeneration !== updateCheckGeneration) {
+      return false;
+    }
+
     const evaluation = await evaluatePendingNextBundle(Preferences, {
       isBuiltin,
       activeMeta,
@@ -1077,6 +1191,10 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
       candidateId,
       nextOwner,
     });
+
+    if (applyGeneration !== updateCheckGeneration) {
+      return false;
+    }
 
     if (evaluation.status === 'origin_mismatch') {
       await clearInstalledOtaVersion(evaluation.origin, evaluation.edition, Preferences, evaluation.versionSource);
@@ -1108,12 +1226,17 @@ export async function applyPendingOtaUpdate(): Promise<boolean> {
       nextMeta: evaluation.meta,
       nextVersion: evaluation.version,
       nextVersionSource: evaluation.versionSource,
+      expectedGeneration: applyGeneration,
     });
 
-    setPendingOtaUpdateReady(null);
     if (!promoted) {
+      if (applyGeneration === updateCheckGeneration) {
+        setPendingOtaUpdateReady(null);
+      }
       return false;
     }
+
+    setPendingOtaUpdateReady(null);
 
     await clearOtaOwnerIfBundleMatches(NEXT_OWNER_SLOT, candidateId, Preferences);
     try {
@@ -1526,7 +1649,12 @@ async function rollbackMismatchedOtaOnServerSwitch(
       });
     }
 
-    if (!bundleToReset && !nextBundleToCancel && originsToClear.length === 0) return;
+    if (!bundleToReset && !nextBundleToCancel && originsToClear.length === 0) {
+      if (pendingOtaUpdateReady && pendingOtaUpdateReady.origin !== targetOrigin) {
+        setPendingOtaUpdateReady(null);
+      }
+      return;
+    }
     if (!(await isCurrentSelectionAndGeneration(targetOrigin, generation))) return;
 
     // Perform Preferences version-cache cleanup BEFORE native reset()/cancel.
@@ -1710,6 +1838,12 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
 
   if ((activeMatchesSameSequence || nextMatchesSameSequence) && manifestVersion <= effectiveInstalledVersion) {
     await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+    if (!applyNow && (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
+      await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
+        expectedOrigin: normalizedServerOrigin,
+        expectedGeneration: generation,
+      }));
+    }
     return;
   }
 
@@ -1719,6 +1853,12 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const rejectedVersion = parseRejectedOtaVersion(rejectedStr);
   if (manifestVersion <= rejectedVersion) {
     await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+    if (!applyNow && (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
+      await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
+        expectedOrigin: normalizedServerOrigin,
+        expectedGeneration: generation,
+      }));
+    }
     return;
   }
 
@@ -1751,6 +1891,12 @@ async function checkForUpdate(applyNow: boolean): Promise<void> {
   const remoteMs = manifestBuildTime ? Date.parse(manifestBuildTime) : Number.NaN;
   if (Number.isNaN(remoteMs) || (!Number.isNaN(baselineMs) && remoteMs <= baselineMs)) {
     await rollbackMismatchedOtaOnServerSwitch(CapacitorUpdater, Preferences, normalizedServerOrigin, remoteEdition, generation, activeId);
+    if (!applyNow && (await isCurrentSelectionAndGeneration(normalizedServerOrigin, generation))) {
+      await withOtaCommitLock(() => syncPendingOtaReadyStateInsideLock(CapacitorUpdater, Preferences, {
+        expectedOrigin: normalizedServerOrigin,
+        expectedGeneration: generation,
+      }));
+    }
     return;
   }
 
