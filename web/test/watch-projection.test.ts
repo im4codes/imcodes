@@ -1870,15 +1870,11 @@ describe('watch projection store', () => {
     // Also test lock -> re-unlock while old slots still occupied: freeing old slots drains current unlocked generation
     store.setProUnlocked(false, 'zh-CN');
     store.setProUnlocked(true, 'ja');
-    for (let round = 0; round < 5 && pending.length > 0; round += 1) {
+    await vi.waitFor(() => {
       while (pending.length > 0) {
         const item = pending.shift()!;
         item.resolve({ summary: `${item.locale ?? 'unknown'} summary`, summarized: true });
       }
-      await Promise.resolve();
-      await Promise.resolve();
-    }
-    await vi.waitFor(() => {
       const snap = store.getSnapshot();
       expect(snap.tasks?.every((t) => t.isAiSummary === true && t.liveSummary === 'ja summary')).toBe(true);
     });
