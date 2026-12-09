@@ -23,9 +23,16 @@ export interface TimelineStore {
   reset: () => void;
 }
 
-const stores = new Map<string, TimelineStore>();
+export const MAX_TIMELINE_STORES = 24;
 
-function createStore(): TimelineStore {
+interface TimelineStoreEntry {
+  store: TimelineStore;
+  hasListeners: () => boolean;
+}
+
+const stores = new Map<string, TimelineStoreEntry>();
+
+function createStore(): TimelineStoreEntry {
   let snapshot: TimelineStoreSnapshot = { events: [], epoch: 0, seq: 0 };
   const listeners = new Set<() => void>();
   const publish = (next: TimelineStoreSnapshot): void => {
@@ -47,40 +54,87 @@ function createStore(): TimelineStore {
     return true;
   };
   return {
-    getSnapshot: () => snapshot,
-    subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
-    ingest: (event, maxEvents = 300) => merge([event], maxEvents),
-    merge,
-    replace: (events, epoch = 0, seq = 0, maxEvents = 300) => {
-      const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
-      const bounded = events.length > maxEvents ? events.slice(-maxEvents) : events;
-      if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
-      const nextEpoch = events.reduce((max, event) => Math.max(max, event.epoch), epoch);
-      const nextSeq = events.reduce((max, event) => Math.max(max, event.seq), seq);
-      publish({ events: bounded, epoch: nextEpoch, seq: nextSeq });
+    hasListeners: () => listeners.size > 0,
+    store: {
+      getSnapshot: () => snapshot,
+      subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); },
+      ingest: (event, maxEvents = 300) => merge([event], maxEvents),
+      merge,
+      replace: (events, epoch = 0, seq = 0, maxEvents = 300) => {
+        const wasCanonical = isTimelineHistoryCanonicalOrdered(events);
+        const bounded = events.length > maxEvents ? events.slice(-maxEvents) : events;
+        if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
+        const nextEpoch = events.reduce((max, event) => Math.max(max, event.epoch), epoch);
+        const nextSeq = events.reduce((max, event) => Math.max(max, event.seq), seq);
+        publish({ events: bounded, epoch: nextEpoch, seq: nextSeq });
+      },
+      remove: (eventId) => {
+        const wasCanonical = isTimelineHistoryCanonicalOrdered(snapshot.events);
+        const next = snapshot.events.filter((event) => event.eventId !== eventId);
+        if (next.length !== snapshot.events.length) {
+          publish({ ...snapshot, events: markTimelineHistoryReset(next, wasCanonical) });
+        }
+      },
+      reset: () => publish({ events: markTimelineHistoryReset([]), epoch: 0, seq: 0 }),
     },
-    remove: (eventId) => {
-      const wasCanonical = isTimelineHistoryCanonicalOrdered(snapshot.events);
-      const next = snapshot.events.filter((event) => event.eventId !== eventId);
-      if (next.length !== snapshot.events.length) {
-        publish({ ...snapshot, events: markTimelineHistoryReset(next, wasCanonical) });
-      }
-    },
-    reset: () => publish({ events: markTimelineHistoryReset([]), epoch: 0, seq: 0 }),
   };
 }
 
-export function getTimelineStore(cacheKey: string): TimelineStore {
-  let store = stores.get(cacheKey);
-  if (!store) {
-    store = createStore();
-    stores.set(cacheKey, store);
+function touchStoreEntry(cacheKey: string, entry: TimelineStoreEntry): void {
+  stores.delete(cacheKey);
+  stores.set(cacheKey, entry);
+}
+
+function evictOverflowIdleStores(): void {
+  if (stores.size <= MAX_TIMELINE_STORES) return;
+  for (const [key, entry] of stores) {
+    if (stores.size <= MAX_TIMELINE_STORES) break;
+    if (!entry.hasListeners()) {
+      stores.delete(key);
+    }
   }
-  return store;
+}
+
+export function getTimelineStore(cacheKey: string): TimelineStore {
+  let entry = stores.get(cacheKey);
+  if (!entry) {
+    entry = createStore();
+    stores.set(cacheKey, entry);
+    evictOverflowIdleStores();
+  } else {
+    touchStoreEntry(cacheKey, entry);
+  }
+  return entry.store;
 }
 
 export function peekTimelineStore(cacheKey: string | null | undefined): TimelineStoreSnapshot | null {
-  return cacheKey ? getTimelineStore(cacheKey).getSnapshot() : null;
+  if (!cacheKey) return null;
+  const entry = stores.get(cacheKey);
+  return entry ? entry.store.getSnapshot() : EMPTY_SNAPSHOT;
+}
+
+export function hasTimelineStoreSubscribers(cacheKey: string): boolean {
+  return stores.get(cacheKey)?.hasListeners() ?? false;
+}
+
+export function getTimelineStoreKeys(): string[] {
+  return [...stores.keys()];
+}
+
+export function pruneIdleTimelineStores(activeKeys?: ReadonlySet<string>): string[] {
+  const evicted: string[] = [];
+  for (const [key, entry] of stores) {
+    if (activeKeys?.has(key) || entry.hasListeners()) continue;
+    stores.delete(key);
+    evicted.push(key);
+  }
+  return evicted;
+}
+
+export function evictTimelineStoreIfIdle(cacheKey: string): boolean {
+  const entry = stores.get(cacheKey);
+  if (!entry || entry.hasListeners()) return false;
+  return stores.delete(cacheKey);
 }
 
 export function useTimelineStore(cacheKey: string | null | undefined): TimelineStoreSnapshot {

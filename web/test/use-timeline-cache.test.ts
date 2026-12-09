@@ -28,9 +28,12 @@ import {
   __setStaleWindowPeekMinAgeMsForTests,
   __setTimelineCacheForTests,
   __shouldRequestNewerTimelineCursorForTests,
+  getCachedTimelineEvents,
   ingestTimelineEventForCache,
+  pruneIdleTimelineCaches,
   useTimeline,
 } from '../src/hooks/useTimeline.js';
+import { getTimelineStore, getTimelineStoreKeys, peekTimelineStore } from '../src/stores/timeline-store.js';
 
 function makeEvents(sessionId: string, count: number): TimelineEvent[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -5031,6 +5034,74 @@ describe('useTimeline window-isolated cache bounds', () => {
     } finally {
       __clearPersistedTimelineSnapshotsForTests();
       vi.useRealTimers();
+    }
+  });
+
+  it('evicts oldest unsubscribed sessions past MAX_CACHED_SESSIONS (24), refreshes MRU on read, and preserves active subscribers', () => {
+    const subscribedKey = 'srv:deck_lru_subscribed';
+    const unsubscribe = getTimelineStore(subscribedKey).subscribe(() => {});
+    try {
+      __setTimelineCacheForTests(subscribedKey, makeEvents('deck_lru_subscribed', 2));
+
+      for (let i = 0; i < 25; i += 1) {
+        const key = `srv:deck_lru_${i}`;
+        __setTimelineCacheForTests(key, makeEvents(`deck_lru_${i}`, 2));
+        if (i === 2) {
+          // Read session 0 after writing sessions 1 & 2 so 0 moves to MRU and 1, 2 become oldest idle keys.
+          expect(getCachedTimelineEvents('srv', 'deck_lru_0')).toHaveLength(2);
+        }
+      }
+
+      const cachedKeys = __getTimelineCacheKeysForTests();
+      expect(cachedKeys.length).toBeLessThanOrEqual(24);
+      expect(cachedKeys).toContain(subscribedKey);
+      expect(cachedKeys).toContain('srv:deck_lru_0');
+      expect(__getTimelineCacheForTests(subscribedKey)).toHaveLength(2);
+      // Oldest unsubscribed idle keys (1 and 2) were evicted while read-refreshed 0 and newer keys stay bounded.
+      expect(cachedKeys).not.toContain('srv:deck_lru_1');
+      expect(cachedKeys).not.toContain('srv:deck_lru_2');
+      expect(__getTimelineSnapshotBookkeepingKeysForTests()).not.toContain('srv:deck_lru_1');
+      expect(getTimelineStoreKeys()).not.toContain('srv:deck_lru_1');
+      expect(peekTimelineStore('srv:deck_lru_not_allocated')?.events).toEqual([]);
+      expect(getTimelineStoreKeys()).not.toContain('srv:deck_lru_not_allocated');
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('prunes idle caches on imcodes:memory-warning and native iOS pagehide while leaving non-iOS pagehide intact', () => {
+    const activeKey = 'srv:deck_mem_active';
+    const idleKey = 'srv:deck_mem_idle';
+    const unsubscribe = getTimelineStore(activeKey).subscribe(() => {});
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    try {
+      __setTimelineCacheForTests(activeKey, makeEvents('deck_mem_active', 2));
+      __setTimelineCacheForTests(idleKey, makeEvents('deck_mem_idle', 2));
+
+      // Non-iOS pagehide flushes without dropping idle caches.
+      document.documentElement.removeAttribute('data-native-platform');
+      window.dispatchEvent(new Event('pagehide'));
+      expect(__getTimelineCacheForTests(idleKey)).toHaveLength(2);
+
+      // Native iOS pagehide prunes idle entries while retaining active subscribers.
+      document.documentElement.setAttribute('data-native-platform', 'ios');
+      window.dispatchEvent(new Event('pagehide'));
+      expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
+      expect(__getTimelineCacheForTests(activeKey)).toHaveLength(2);
+
+      // Re-seed idle key and verify imcodes:memory-warning clears it regardless of active keys helper.
+      __setTimelineCacheForTests(idleKey, makeEvents('deck_mem_idle', 2));
+      window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
+      expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
+      expect(__getTimelineCacheForTests(activeKey)).toHaveLength(2);
+      expect(pruneIdleTimelineCaches(new Set([activeKey]))).toEqual([]);
+    } finally {
+      unsubscribe();
+      if (prevPlatform === null) {
+        document.documentElement.removeAttribute('data-native-platform');
+      } else {
+        document.documentElement.setAttribute('data-native-platform', prevPlatform);
+      }
     }
   });
 });

@@ -181,6 +181,12 @@ describe('native platform detection and uniform UI scaling', () => {
     expect(appDelegate).toContain('"native-1x"');
     expect(appDelegate).toContain('"designed-for-ipad"');
     expect(appDelegate).toContain('"none"');
+    expect(appDelegate).toContain('applicationDidReceiveMemoryWarning');
+    expect(appDelegate).toContain('WKWebsiteDataTypeMemoryCache');
+    expect(appDelegate).toContain("CustomEvent('imcodes:memory-warning')");
+    expect(appDelegate).toContain('WebContentNavigationProxy');
+    expect(appDelegate).toContain('webViewWebContentProcessDidTerminate');
+    expect(appDelegate).toContain('WebContentTerminationTracker');
 
     const otaStart = appDelegate.indexOf('private static let nativeBundledBuildIdKey');
     expect(otaStart).toBeGreaterThan(0);

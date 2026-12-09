@@ -29196,8 +29196,8 @@ html[data-native-platform="ios"] .pinch-task-mode-hint,
 html[data-native-platform="ios"] .pinch-task-mode-indicator,
 html[data-native-platform="ios"] .task-mode-swipe-scrim,
 html[data-native-platform="ios"] .task-mode-swipe-scrim.is-exit {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 html[data-native-platform="ios"] .shared-context-shell-tech *,
@@ -33768,6 +33768,18 @@ html.native-ios-mac .global-task-mode-entry-btn {
   .cc-preset-row-btn {
     transition: none;
   }
+}
+
+html[data-native-platform="ios"] .pinch-task-mode-hint,
+html[data-native-platform="ios"] .client-downloads-overlay,
+html[data-native-platform="ios"] .pc-app-update-banner,
+html[data-native-platform="ios"] .cc-preset-manager-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .pinch-task-mode-hint,
+:is(html.native-ios-mac, html.native-mac-desktop) .client-downloads-overlay,
+:is(html.native-ios-mac, html.native-mac-desktop) .pc-app-update-banner,
+:is(html.native-ios-mac, html.native-mac-desktop) .cc-preset-manager-overlay {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 /* ── Global Apple Liquid Glass Shell ────────────────────────────────────────── */

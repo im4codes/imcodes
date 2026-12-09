@@ -19,8 +19,13 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
+const terminalViewMountSpy = vi.fn();
+
 vi.mock('../../src/components/TerminalView.js', () => ({
-  TerminalView: () => null,
+  TerminalView: (props: any) => {
+    terminalViewMountSpy(props);
+    return <div data-testid="terminal-view-stub" data-session={props.sessionName} />;
+  },
 }));
 
 vi.mock('../../src/components/FileBrowser.js', () => ({
@@ -2684,5 +2689,69 @@ describe('SDK window startup budget', () => {
     expect(onConsumed).toHaveBeenCalledWith(11);
     expect(sessionControlsSpy.mock.calls.at(-1)?.[0]?.taskQuote).toBe('[Regarding task "Task B"]');
     expect(sessionControlsSpy.mock.calls.at(-1)?.[0]?.quotes).toEqual(['[Regarding task "Task A"]']);
+  });
+
+  it('does not mount TerminalView in chat mode and mounts it only when visible in terminal mode', async () => {
+    terminalViewMountSpy.mockClear();
+    const sub = makeSubSession({
+      id: 'lazy-term-1',
+      sessionName: 'deck_sub_lazy-term-1',
+      type: 'codex',
+      runtimeType: 'process',
+    });
+
+    const view = render(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={true}
+        visible={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    expect(document.querySelector('[data-testid="terminal-view-stub"]')).toBeNull();
+    expect(terminalViewMountSpy).not.toHaveBeenCalled();
+
+    const modeBtn = document.querySelector('.subsession-mode-btn') as HTMLButtonElement;
+    expect(modeBtn).toBeTruthy();
+    fireEvent.click(modeBtn);
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="terminal-view-stub"]')).not.toBeNull();
+    });
+
+    // Hiding the window unmounts TerminalView to release xterm/canvas memory.
+    view.rerender(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={false}
+        visible={false}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="terminal-view-stub"]')).toBeNull();
+    });
   });
 });

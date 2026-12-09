@@ -1279,7 +1279,7 @@ export function SubSessionWindow({
       {/* Content */}
       <div class="subsession-content">
         <div style={{ display: viewMode === 'terminal' ? 'flex' : 'none', flex: 1, overflow: 'hidden' }}>
-          {visible && (() => {
+          {visible && viewMode === 'terminal' && (() => {
             const isShareScoped = !!sharedState && sharedState.outgoing !== true;
             const terminalReadOnly = isShareScoped && sharedState?.effectiveRole !== 'participant';
             return (

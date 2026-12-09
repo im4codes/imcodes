@@ -20,6 +20,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private var shouldResetOtaBasePathOnAttach = false
     private var didRegisterLocalPlugins = false
     private var configuredWebViewId: ObjectIdentifier?
+    private var webContentNavigationProxy: WebContentNavigationProxy?
+    private let webContentCrashTracker = WebContentTerminationTracker()
     private var keyboardObserverTokens: [NSObjectProtocol] = []
     private var windowBoundsObservation: NSKeyValueObservation?
     private var observedWindowId: ObjectIdentifier?
@@ -316,6 +318,24 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         // Called when the application is about to terminate. Save data if appropriate. See also applicationDidEnterBackground:.
     }
 
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        handleMemoryWarning()
+    }
+
+    private func handleMemoryWarning() {
+        URLCache.shared.removeAllCachedResponses()
+        WKWebsiteDataStore.default().removeData(
+            ofTypes: [WKWebsiteDataTypeMemoryCache],
+            modifiedSince: .distantPast
+        ) {}
+        guard let vc = window?.rootViewController as? CAPBridgeViewController,
+              let webView = vc.bridge?.webView else { return }
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));",
+            completionHandler: nil
+        )
+    }
+
     // ── Push Notifications ──────────────────────────────────────────────────
     func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
         NotificationCenter.default.post(name: .capacitorDidRegisterForRemoteNotifications, object: deviceToken)
@@ -416,7 +436,23 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             } else {
                 refreshMacHostSignal(webView)
             }
+            ensureWebContentNavigationProxy(for: webView)
         }
+    }
+
+    private func ensureWebContentNavigationProxy(for webView: WKWebView) {
+        if let proxy = webContentNavigationProxy, webView.navigationDelegate === proxy {
+            return
+        }
+        let existingDelegate: WKNavigationDelegate?
+        if let existingProxy = webView.navigationDelegate as? WebContentNavigationProxy {
+            existingDelegate = existingProxy.wrappedDelegate
+        } else {
+            existingDelegate = webView.navigationDelegate
+        }
+        let proxy = WebContentNavigationProxy(wrapping: existingDelegate, tracker: webContentCrashTracker)
+        webContentNavigationProxy = proxy
+        webView.navigationDelegate = proxy
     }
 
     private func configureProLifecycleCallbacks() {
@@ -975,6 +1011,68 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         forwardNativeModifierPresses(presses, phase: "cancel")
         super.pressesCancelled(presses, with: event)
+    }
+
+    final class WebContentTerminationTracker {
+        private var timestamps: [TimeInterval] = []
+        private let windowSeconds: TimeInterval
+        private let maxReloadsInWindow: Int
+
+        init(windowSeconds: TimeInterval = 10.0, maxReloadsInWindow: Int = 2) {
+            self.windowSeconds = windowSeconds
+            self.maxReloadsInWindow = maxReloadsInWindow
+        }
+
+        func shouldReloadAfterTermination(at now: TimeInterval = Date().timeIntervalSince1970) -> Bool {
+            timestamps = timestamps.filter { now - $0 <= windowSeconds }
+            timestamps.append(now)
+            return timestamps.count <= maxReloadsInWindow
+        }
+    }
+
+    private final class WebContentNavigationProxy: NSObject, WKNavigationDelegate {
+        weak var wrappedDelegate: WKNavigationDelegate?
+        private let tracker: WebContentTerminationTracker
+
+        init(wrapping delegate: WKNavigationDelegate?, tracker: WebContentTerminationTracker) {
+            self.wrappedDelegate = delegate
+            self.tracker = tracker
+            super.init()
+        }
+
+        override func responds(to aSelector: Selector!) -> Bool {
+            if aSelector == #selector(WKNavigationDelegate.webViewWebContentProcessDidTerminate(_:)) {
+                return true
+            }
+            if super.responds(to: aSelector) {
+                return true
+            }
+            return wrappedDelegate?.responds(to: aSelector) ?? false
+        }
+
+        override func forwardingTarget(for aSelector: Selector!) -> Any? {
+            if let wrappedDelegate, wrappedDelegate.responds(to: aSelector) {
+                return wrappedDelegate
+            }
+            return super.forwardingTarget(for: aSelector)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            WKWebsiteDataStore.default().removeData(
+                ofTypes: [WKWebsiteDataTypeMemoryCache],
+                modifiedSince: .distantPast
+            ) {}
+            guard tracker.shouldReloadAfterTermination() else {
+                os_log("WKWebContent terminated repeatedly; skipping auto-reload to avoid crash loop", type: .error)
+                return
+            }
+            if let wrappedDelegate,
+               wrappedDelegate.responds(to: #selector(WKNavigationDelegate.webViewWebContentProcessDidTerminate(_:))) {
+                wrappedDelegate.webViewWebContentProcessDidTerminate?(webView)
+            } else {
+                webView.reload()
+            }
+        }
     }
 
     private static let nativeBundledBuildIdKey = "imcodes_native_bundled_build_id"

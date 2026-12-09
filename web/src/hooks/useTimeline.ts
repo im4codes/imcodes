@@ -110,7 +110,13 @@ function localizedDelegationAckError(error: unknown): string | undefined {
 import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'preact/hooks';
 import type { WsClient, TimelineEvent, ServerMessage } from '../ws-client.js';
 import { TimelineDB, type DrainCursor } from '../timeline-db.js';
-import { getTimelineStore, __resetTimelineStoresForTests } from '../stores/timeline-store.js';
+import {
+  evictTimelineStoreIfIdle,
+  getTimelineStore,
+  hasTimelineStoreSubscribers,
+  pruneIdleTimelineStores,
+  __resetTimelineStoresForTests,
+} from '../stores/timeline-store.js';
 import {
   getTimelineHistoryMeta,
   isTimelineHistoryCanonicalOrdered,
@@ -230,6 +236,7 @@ sharedDb.open().catch(() => {});
 // session (e.g. SubSessionWindow opening while SubSessionCard is running) can
 // render immediately from in-memory state without waiting for IDB or network.
 // Canonical per-session stores prevent duplicate merge/cache work across panes.
+const MAX_CACHED_SESSIONS = 24;
 const eventsCache = new Map<string, TimelineEvent[]>();
 interface VerifiedTimelineCursor {
   epoch: number;
@@ -1008,8 +1015,59 @@ function normalizeForEcho(text: string): string {
     .replace(/\s+/g, ' ');
 }
 
+function evictCacheKeyResources(cacheKey: string): void {
+  eventsCache.delete(cacheKey);
+  pendingTimelineCacheIngests.delete(cacheKey);
+  discardPendingTimelineSnapshotPersist(cacheKey);
+  lastWrittenTimelineSnapshotTails.delete(cacheKey);
+  verifiedCursorByCacheKey.delete(cacheKey);
+  unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
+  prewarmSettledEmptyKeys.delete(cacheKey);
+  evictTimelineStoreIfIdle(cacheKey);
+}
+
+function enforceEventsCacheLimit(protectedKey?: string): void {
+  if (eventsCache.size <= MAX_CACHED_SESSIONS) return;
+  for (const key of eventsCache.keys()) {
+    if (eventsCache.size <= MAX_CACHED_SESSIONS) break;
+    if (key === protectedKey || hasTimelineStoreSubscribers(key)) continue;
+    evictCacheKeyResources(key);
+  }
+}
+
+function setEventsCacheEntry(cacheKey: string, events: TimelineEvent[]): void {
+  eventsCache.delete(cacheKey);
+  eventsCache.set(cacheKey, events);
+  enforceEventsCacheLimit(cacheKey);
+}
+
+export function pruneIdleTimelineCaches(activeKeys?: ReadonlySet<string>): string[] {
+  const candidateKeys = new Set<string>([
+    ...eventsCache.keys(),
+    ...lastWrittenTimelineSnapshotTails.keys(),
+    ...pendingTimelineSnapshotTails.keys(),
+    ...pendingTimelineSnapshotTimers.keys(),
+    ...pendingTimelineCacheIngests.keys(),
+    ...verifiedCursorByCacheKey.keys(),
+    ...unverifiedLiveEventIdsByCacheKey.keys(),
+  ]);
+  const evicted: string[] = [];
+  for (const key of candidateKeys) {
+    if (activeKeys?.has(key) || hasTimelineStoreSubscribers(key)) continue;
+    evictCacheKeyResources(key);
+    evicted.push(key);
+  }
+  pruneIdleTimelineStores(activeKeys);
+  return evicted;
+}
+
 function getCachedEvents(cacheKey: string): TimelineEvent[] | undefined {
-  return eventsCache.get(cacheKey);
+  const cached = eventsCache.get(cacheKey);
+  if (cached !== undefined) {
+    eventsCache.delete(cacheKey);
+    eventsCache.set(cacheKey, cached);
+  }
+  return cached;
 }
 
 function boundCachedEvents(events: TimelineEvent[]): TimelineEvent[] {
@@ -1027,7 +1085,7 @@ function setCachedEventsLocal(cacheKey: string, events: TimelineEvent[]): void {
   const bounded = boundCachedEvents(events);
   if (bounded.length > 0) prewarmSettledEmptyKeys.delete(cacheKey);
   if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
-  eventsCache.set(cacheKey, bounded);
+  setEventsCacheEntry(cacheKey, bounded);
   scheduleTimelineSnapshotPersist(cacheKey, bounded);
 }
 
@@ -1042,7 +1100,7 @@ function setCachedEvents(
   if (bounded.length > 0) prewarmSettledEmptyKeys.delete(cacheKey);
   if (bounded !== events || !getTimelineHistoryMeta(bounded)) markTimelineHistoryReset(bounded, wasCanonical);
   getTimelineStore(cacheKey).replace(bounded, undefined, undefined, MAX_WINDOW_CACHED_EVENTS);
-  eventsCache.set(cacheKey, bounded);
+  setEventsCacheEntry(cacheKey, bounded);
   if (opts?.persistSnapshot !== false) {
     scheduleTimelineSnapshotPersist(cacheKey, bounded);
   }
@@ -1522,8 +1580,8 @@ function loadPersistedTimelineSnapshotWithFallback(
 
 function promoteBareCacheEntryToScoped(cacheKey: string, rawSessionId: string, events: TimelineEvent[]): TimelineEvent[] {
   discardPendingTimelineSnapshotPersist(rawSessionId);
-  eventsCache.set(cacheKey, events);
-  eventsCache.delete(rawSessionId);
+  setEventsCacheEntry(cacheKey, events);
+  evictCacheKeyResources(rawSessionId);
   scheduleTimelineSnapshotPersist(cacheKey, events);
   return events;
 }
@@ -1789,12 +1847,22 @@ function scheduleTimelineSnapshotPersist(cacheKey: string, events: TimelineEvent
   }, TIMELINE_SNAPSHOT_WRITE_DELAY_MS));
 }
 
+function handleTimelinePageHide(): void {
+  flushTimelineSnapshotsBeforeFreeze();
+  if (typeof document !== 'undefined' && document.documentElement?.getAttribute('data-native-platform') === 'ios') {
+    pruneIdleTimelineCaches();
+  }
+}
+
 if (typeof document !== 'undefined' && typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushTimelineSnapshotsBeforeFreeze();
   });
-  window.addEventListener('pagehide', flushTimelineSnapshotsBeforeFreeze);
+  window.addEventListener('pagehide', handleTimelinePageHide);
   window.addEventListener('beforeunload', flushTimelineSnapshotsBeforeFreeze);
+  window.addEventListener('imcodes:memory-warning', () => {
+    pruneIdleTimelineCaches();
+  });
 }
 
 function isProvisionalTransportHistoryEvent(event: TimelineEvent): boolean {

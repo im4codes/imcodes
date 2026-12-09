@@ -1830,6 +1830,14 @@ describe('styles.css regression contracts', () => {
     expect(cssWithoutComments).toMatch(
       /html\[data-native-platform="ios"\]\s+\.controls-composer-voice-pending\s+\.controls-input\s*\{[^}]*box-shadow:/,
     );
+
+    // Late blur rules added after the primary block must also be overridden after their last definition.
+    const lastBlurIdx = cssWithoutComments.lastIndexOf('backdrop-filter: blur(');
+    const lateDisableTail = cssWithoutComments.slice(lastBlurIdx);
+    for (const sel of ['.pinch-task-mode-hint', '.client-downloads-overlay', '.pc-app-update-banner', '.cc-preset-manager-overlay']) {
+      expect(lateDisableTail).toContain(`html[data-native-platform="ios"] ${sel}`);
+      expect(lateDisableTail).toContain(`:is(html.native-ios-mac, html.native-mac-desktop) ${sel}`);
+    }
   });
 
   it('keeps desktop Cloud Docs / ONLYOFFICE chrome intact and compacts <=767px mobile chrome while hiding redundant editor role pill', () => {
