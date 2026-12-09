@@ -214,6 +214,14 @@ jobs:
           ORT_ROOT="$(cygpath -u "${RUNNER_TEMP}")/onnxruntime-win"
           ORT_DIR="${ORT_ROOT}/ort-${ORT_VER}"
           DML_DIR="${ORT_ROOT}/dml-${DML_VER}"
+          extract_nupkg() {
+            local archive_win dest_win
+            archive_win="$(cygpath -w "$1")"
+            dest_win="$(cygpath -w "$2")"
+            ARCHIVE_WIN="${archive_win}" DEST_WIN="${dest_win}" \
+              powershell.exe -NoProfile -NonInteractive -Command \
+              'Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:ARCHIVE_WIN, $env:DEST_WIN)'
+          }
           if [ ! -f "${ORT_DIR}/build/native/include/onnxruntime_cxx_api.h" ] || [ ! -f "${ORT_DIR}/build/native/include/dml_provider_factory.h" ] || [ ! -f "${ORT_DIR}/runtimes/win-x64/native/onnxruntime.dll" ] || [ ! -f "${ORT_DIR}/runtimes/win-x64/native/DirectML.dll" ]; then
             rm -rf "${ORT_ROOT}"
             mkdir -p "${ORT_DIR}" "${DML_DIR}"
@@ -221,10 +229,10 @@ jobs:
             DML_NUPKG="${ORT_ROOT}/${DML_PKG}.${DML_VER}.nupkg"
             curl -fsSL -o "${ORT_NUPKG}" "${ORT_URL}"
             echo "${ORT_SHA256}  ${ORT_NUPKG}" | sha256sum -c -
-            unzip -q -o "${ORT_NUPKG}" -d "${ORT_DIR}"
+            extract_nupkg "${ORT_NUPKG}" "${ORT_DIR}"
             curl -fsSL -o "${DML_NUPKG}" "${DML_URL}"
             echo "${DML_SHA256}  ${DML_NUPKG}" | sha256sum -c -
-            unzip -q -o "${DML_NUPKG}" -d "${DML_DIR}"
+            extract_nupkg "${DML_NUPKG}" "${DML_DIR}"
             cp -f "${DML_DIR}/bin/x64-win/DirectML.dll" "${ORT_DIR}/runtimes/win-x64/native/DirectML.dll"
             rm -f "${ORT_NUPKG}" "${DML_NUPKG}"
           fi

@@ -1857,5 +1857,11 @@ exit 0
     expect(wfYml).toContain('Microsoft.ML.OnnxRuntime.DirectML');
     expect(wfYml).toContain('Microsoft.AI.DirectML');
     expect(wfYml).toContain('--require-win-asr');
+    expect(wfYml).not.toMatch(/\bunzip\b/);
+    expect(wfYml).toContain('[System.IO.Compression.ZipFile]::ExtractToDirectory');
+    const parsedWf = parseYaml(wfYml) as { jobs: { 'build-windows': { steps: Array<{ name?: string; run?: string }> } } };
+    const winOrtStep = parsedWf.jobs['build-windows'].steps.find((s) => s.name === 'Download and verify ONNX Runtime DirectML Windows x64 SDK');
+    expect(winOrtStep?.run).toContain('extract_nupkg "${ORT_NUPKG}" "${ORT_DIR}"');
+    expect(winOrtStep?.run).toContain('extract_nupkg "${DML_NUPKG}" "${DML_DIR}"');
   });
 });
