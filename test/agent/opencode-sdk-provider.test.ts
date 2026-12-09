@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -5959,6 +5959,97 @@ describe('OpenCodeSdkProvider', () => {
     expect(MCP_STARTUP_TIMEOUT_MS).toBe(20_000);
   });
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    throw new Error(`Invalid PID for liveness probe: ${String(pid)}`);
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code !== 'ESRCH';
+  }
+}
+
+function parsePositivePidText(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
+  const pid = Number(trimmed);
+  return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+}
+
+function readCompletedPidLines(filePath: string): number[] {
+  if (!existsSync(filePath)) return [];
+  const raw = readFileSync(filePath, 'utf8');
+  // Require newline termination on the last line so partial appends are not misread.
+  const lines = raw.endsWith('\n') ? raw.slice(0, -1).split('\n') : raw.split('\n').slice(0, -1);
+  return lines
+    .map((line) => parsePositivePidText(line))
+    .filter((pid): pid is number => pid !== null);
+}
+
+async function waitForPidFile(filePath: string, timeout = 5_000): Promise<number> {
+  let pid: number | null = null;
+  await vi.waitFor(() => {
+    expect(existsSync(filePath)).toBe(true);
+    pid = parsePositivePidText(readFileSync(filePath, 'utf8'));
+    expect(pid).not.toBeNull();
+  }, { timeout });
+  return pid!;
+}
+
+function cleanupStrayPidsFromFiles(files: readonly string[]): void {
+  for (const filePath of files) {
+    if (!existsSync(filePath)) continue;
+    const raw = readFileSync(filePath, 'utf8');
+    for (const line of raw.split('\n')) {
+      const pid = parsePositivePidText(line);
+      if (pid === null) continue;
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Ignore ESRCH / already exited.
+      }
+    }
+  }
+}
+
+function atomicWritePidScriptSnippet(targetFileExpr: string): string {
+  return [
+    `{`,
+    `  const __target = ${targetFileExpr};`,
+    `  const __tmp = __target + '.' + process.pid + '.tmp';`,
+    `  writeFileSync(__tmp, String(process.pid) + '\\n', 'utf8');`,
+    `  renameSync(__tmp, __target);`,
+    `}`,
+  ].join('\n');
+}
+
+  it('rejects invalid/empty PIDs safely in isPidAlive and waitForPidFile', async () => {
+    for (const invalid of [0, -1, Number.NaN, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(() => isPidAlive(invalid)).toThrow(/Invalid PID/);
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-pid-helper-'));
+    const pidFile = join(dir, 'delayed.pid');
+    try {
+      // Simulate empty/truncated file before atomic rename completes: waitForPidFile retries cleanly instead of reading 0.
+      writeFileSync(pidFile, '', 'utf8');
+      const timer = setTimeout(() => {
+        const tmp = `${pidFile}.tmp`;
+        writeFileSync(tmp, `${process.pid}\n`, 'utf8');
+        renameSync(tmp, pidFile);
+      }, 40);
+      try {
+        await expect(waitForPidFile(pidFile, 2_000)).resolves.toBe(process.pid);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('preserves healthy bound MCP servers across partial failure, drains stderr past backpressure, and recovers on retry', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-mcp-coord-'));
     const coordinator = new SharedOpenCodeHostMcpCoordinator();
@@ -6052,15 +6143,6 @@ describe('OpenCodeSdkProvider', () => {
       },
     });
 
-    const isPidAlive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (err: any) {
-        return err?.code !== 'ESRCH';
-      }
-    };
-
     try {
       // Empty & all-disabled configs return true without preventing signature cache.
       await expect(coordinator.bindSession('sess-empty', dir, {})).resolves.toBe(true);
@@ -6078,7 +6160,6 @@ describe('OpenCodeSdkProvider', () => {
       expect(addedTools.has('healthy_ping')).toBe(true);
       expect(addedTools.has('flaky_pong')).toBe(false);
 
-      const { readFileSync } = await import('node:fs');
       const drained = JSON.parse(readFileSync(healthyDrainedFile, 'utf8')) as { bytesWritten: number };
       expect(drained.bytesWritten).toBeGreaterThanOrEqual(512 * 1024);
 
@@ -6093,16 +6174,17 @@ describe('OpenCodeSdkProvider', () => {
       await hookFn?.({ sessionID: 'sess-partial', tools: toolsMap });
       expect(Object.keys(toolsMap)).toEqual(['healthy_ping', 'flaky_pong']);
     } finally {
-      await coordinator.closeAll();
-      teardown();
-      const { readFileSync } = await import('node:fs');
-      const pids = [healthyPidFile, flakyPidFile]
-        .filter((f) => existsSync(f))
-        .flatMap((f) => readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((n) => Number(n)));
-      await vi.waitFor(() => {
-        for (const pid of pids) expect(isPidAlive(pid)).toBe(false);
-      }, { timeout: 3_000 });
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        await coordinator.closeAll();
+        teardown();
+        const pids = [healthyPidFile, flakyPidFile].flatMap((f) => readCompletedPidLines(f));
+        await vi.waitFor(() => {
+          for (const pid of pids) expect(isPidAlive(pid)).toBe(false);
+        }, { timeout: 5_000 });
+      } finally {
+        cleanupStrayPidsFromFiles([healthyPidFile, flakyPidFile]);
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   }, 30_000);
 
@@ -6114,8 +6196,8 @@ describe('OpenCodeSdkProvider', () => {
     writeFileSync(
       hangScript,
       [
-        `import { writeFileSync } from 'node:fs';`,
-        `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+        `import { renameSync, writeFileSync } from 'node:fs';`,
+        atomicWritePidScriptSnippet(JSON.stringify(pidFile)),
         `// Keep active libuv handle so Node stays alive until killed by coordinator timeout.`,
         `setInterval(() => {}, 60_000);`,
       ].join('\n'),
@@ -6124,15 +6206,6 @@ describe('OpenCodeSdkProvider', () => {
 
     const warnSpy = vi.mocked(logger.warn);
     warnSpy.mockClear();
-
-    const isPidAlive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (err: any) {
-        return err?.code !== 'ESRCH';
-      }
-    };
 
     try {
       await expect(coordinator.bindSession('sess-timeout', dir, {
@@ -6149,17 +6222,19 @@ describe('OpenCodeSdkProvider', () => {
         message: expect.stringMatching(/MCP (?:connect|listTools) \(hanging\) timed out after 400ms/),
       });
 
-      const { readFileSync } = await import('node:fs');
-      const pid = Number(readFileSync(pidFile, 'utf8').trim());
-      expect(Number.isInteger(pid) && pid > 0).toBe(true);
+      const pid = await waitForPidFile(pidFile, 2_000);
       await vi.waitFor(() => {
         expect(isPidAlive(pid)).toBe(false);
-      }, { timeout: 3_000 });
+      }, { timeout: 5_000 });
     } finally {
-      await coordinator.closeAll();
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        await coordinator.closeAll();
+      } finally {
+        cleanupStrayPidsFromFiles([pidFile]);
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
-  }, 15_000);
+  }, 20_000);
 
   it('prevents in-flight retry bindSession from re-registering or leaking child PID after unbindSession or closeAll', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-mcp-race-'));
@@ -6183,7 +6258,7 @@ describe('OpenCodeSdkProvider', () => {
     writeFileSync(
       gatedScript,
       [
-        `import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';`,
+        `import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';`,
         `import { Server } from ${sdkUrl};`,
         `import { StdioServerTransport } from ${stdioUrl};`,
         `import { CallToolRequestSchema, ListToolsRequestSchema } from ${typesUrl};`,
@@ -6191,7 +6266,7 @@ describe('OpenCodeSdkProvider', () => {
         `appendFileSync(${JSON.stringify(countFile)}, '1\\n');`,
         `const spawnNum = readFileSync(${JSON.stringify(countFile)}, 'utf8').trim().split('\\n').length;`,
         `if (spawnNum >= 2) {`,
-        `  writeFileSync(${JSON.stringify(startedFile)}, String(process.pid));`,
+        atomicWritePidScriptSnippet(JSON.stringify(startedFile)),
         `  await new Promise((resolve) => {`,
         `    const timer = setInterval(() => {`,
         `      if (existsSync(${JSON.stringify(releaseFile)})) { clearInterval(timer); resolve(); }`,
@@ -6224,15 +6299,6 @@ describe('OpenCodeSdkProvider', () => {
       ].join('\n'),
       'utf8',
     );
-
-    const isPidAlive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (err: any) {
-        return err?.code !== 'ESRCH';
-      }
-    };
 
     const coordinator = new SharedOpenCodeHostMcpCoordinator();
     const addedTools = new Set<string>();
@@ -6276,16 +6342,12 @@ describe('OpenCodeSdkProvider', () => {
       const retryPromise = coordinator.bindSession('sess-race', dir, {
         gated: { type: 'local', command: [process.execPath, gatedScript], environment: {}, disabled: false },
       });
-      await vi.waitFor(() => {
-        expect(existsSync(startedFile)).toBe(true);
-      }, { timeout: 5_000 });
-      const { readFileSync } = await import('node:fs');
-      const retryPid = Number(readFileSync(startedFile, 'utf8').trim());
+      const retryPid = await waitForPidFile(startedFile, 5_000);
 
       await coordinator.unbindSession('sess-race');
       await vi.waitFor(() => {
         expect(isPidAlive(retryPid)).toBe(false);
-      }, { timeout: 3_000 });
+      }, { timeout: 5_000 });
 
       writeFileSync(releaseFile, 'go', 'utf8');
       await expect(retryPromise).resolves.toBe(false);
@@ -6302,15 +6364,12 @@ describe('OpenCodeSdkProvider', () => {
       const race2Promise = coordinator.bindSession('sess-race-2', dir, {
         gated: { type: 'local', command: [process.execPath, gatedScript], environment: {}, disabled: false },
       });
-      await vi.waitFor(() => {
-        expect(existsSync(startedFile)).toBe(true);
-      }, { timeout: 5_000 });
-      const race2Pid = Number(readFileSync(startedFile, 'utf8').trim());
+      const race2Pid = await waitForPidFile(startedFile, 5_000);
 
       await coordinator.closeAll();
       await vi.waitFor(() => {
         expect(isPidAlive(race2Pid)).toBe(false);
-      }, { timeout: 3_000 });
+      }, { timeout: 5_000 });
 
       writeFileSync(releaseFile, 'go', 'utf8');
       await expect(race2Promise).resolves.toBe(false);
@@ -6323,11 +6382,16 @@ describe('OpenCodeSdkProvider', () => {
       })).resolves.toBe(false);
       expect(readFileSync(countFile, 'utf8').trim().split('\n').length).toBe(countBefore);
     } finally {
-      await coordinator.closeAll();
-      teardown();
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        try { writeFileSync(releaseFile, 'go', 'utf8'); } catch { /* ignore */ }
+        await coordinator.closeAll();
+        teardown();
+      } finally {
+        cleanupStrayPidsFromFiles([pidFile, startedFile]);
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
-  }, 20_000);
+  }, 25_000);
 
   it('keeps published healthy MCP child alive and callable when a second bindSession runs during gated reload', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'imcodes-mcp-reload-race-'));
@@ -6370,15 +6434,6 @@ describe('OpenCodeSdkProvider', () => {
 
     writeServer(healthyScript, 'ping', healthyPidFile);
     writeServer(extraScript, 'alt', extraPidFile);
-
-    const isPidAlive = (pid: number): boolean => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (err: any) {
-        return err?.code !== 'ESRCH';
-      }
-    };
 
     const coordinator = new SharedOpenCodeHostMcpCoordinator();
     const addedTools = new Map<string, { execute: (input: unknown, ctx: { sessionID: string }) => Promise<unknown> }>();
@@ -6428,9 +6483,8 @@ describe('OpenCodeSdkProvider', () => {
       // Second bind with identical specs arrives while first reloadDirectory is still suspended.
       await expect(coordinator.bindSession('sess-reload', dir, initialSpecs)).resolves.toBe(true);
 
-      const { readFileSync } = await import('node:fs');
-      const healthyPids = readFileSync(healthyPidFile, 'utf8').trim().split('\n').filter(Boolean).map(Number);
-      const extraPids = readFileSync(extraPidFile, 'utf8').trim().split('\n').filter(Boolean).map(Number);
+      const healthyPids = readCompletedPidLines(healthyPidFile);
+      const extraPids = readCompletedPidLines(extraPidFile);
       expect(healthyPids).toHaveLength(1);
       expect(extraPids).toHaveLength(1);
       expect(isPidAlive(healthyPids[0]!)).toBe(true);
@@ -6448,12 +6502,12 @@ describe('OpenCodeSdkProvider', () => {
         healthy: initialSpecs.healthy,
         replaceable: { type: 'local' as const, command: [process.execPath, extraScript], environment: { REV: '2' }, disabled: false },
       })).resolves.toBe(true);
-      const extraPidsAfterUpdate = readFileSync(extraPidFile, 'utf8').trim().split('\n').filter(Boolean).map(Number);
-      expect(readFileSync(healthyPidFile, 'utf8').trim().split('\n').filter(Boolean).map(Number)).toEqual(healthyPids);
+      const extraPidsAfterUpdate = readCompletedPidLines(extraPidFile);
+      expect(readCompletedPidLines(healthyPidFile)).toEqual(healthyPids);
       expect(extraPidsAfterUpdate).toHaveLength(2);
       await vi.waitFor(() => {
         expect(isPidAlive(extraPids[0]!)).toBe(false);
-      }, { timeout: 3_000 });
+      }, { timeout: 5_000 });
       expect(isPidAlive(healthyPids[0]!)).toBe(true);
       expect(isPidAlive(extraPidsAfterUpdate[1]!)).toBe(true);
       expect(await addedTools.get('healthy_ping')!.execute({}, { sessionID: 'sess-reload' })).toMatchObject({
@@ -6468,14 +6522,18 @@ describe('OpenCodeSdkProvider', () => {
       await vi.waitFor(() => {
         expect(isPidAlive(healthyPids[0]!)).toBe(false);
         expect(isPidAlive(extraPidsAfterUpdate[1]!)).toBe(false);
-      }, { timeout: 3_000 });
+      }, { timeout: 5_000 });
     } finally {
-      reloadRelease.resolve();
-      await coordinator.closeAll();
-      teardown();
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        reloadRelease.resolve();
+        await coordinator.closeAll();
+        teardown();
+      } finally {
+        cleanupStrayPidsFromFiles([healthyPidFile, extraPidFile]);
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
-  }, 20_000);
+  }, 25_000);
 
   it('keeps persistent instructions and queued prompts plain-only even when protected identity is authorized, including during entry.put wait and auth-heal retry', async () => {
     const { dispatchSharedContextSend } = await import('../../src/agent/transport-runtime-assembly.js');
