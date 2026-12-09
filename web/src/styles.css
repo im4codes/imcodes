@@ -15301,10 +15301,30 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   justify-content: space-between;
   gap: 4px;
 }
-.chat-local-image-preview-error-label {
+.chat-local-image-preview-error-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   padding: 6px 8px;
+}
+.chat-local-image-preview-error-label {
   font-size: 11px;
   color: #fca5a5;
+}
+.chat-local-image-preview-retry-btn {
+  appearance: none;
+  border: 1px solid rgba(252, 165, 165, 0.35);
+  border-radius: 5px;
+  background: rgba(30, 41, 59, 0.72);
+  color: #e2e8f0;
+  font-size: 11px;
+  line-height: 1.2;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+.chat-local-image-preview-retry-btn:hover {
+  background: rgba(51, 65, 85, 0.9);
+  border-color: rgba(252, 165, 165, 0.6);
 }
 @keyframes chatImagePreviewPulse { 0% { background-position: 100% 0; } 100% { background-position: -100% 0; } }
 .chat-external-link { color: #60a5fa; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }

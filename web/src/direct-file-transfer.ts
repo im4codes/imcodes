@@ -239,6 +239,9 @@ type Lease = {
    *  daemon restart the far side is gone and reusing it would hang every new
    *  channel. */
   peerDaemonGeneration: number | null;
+  /** Timestamp (epoch ms) of the last proven data-plane activity (bootstrap open,
+   *  health pong, or operation data frame) on `peer`. */
+  lastDataProofAt: number;
   /** Marked when control/WS resumed while active attempts existed; prevents reuse
    *  once those attempts drain and forces a clean peer on the next attempt. */
   peerStale: boolean;
@@ -685,6 +688,7 @@ function getBroker(ws: WsClient, serverId: string): Lease {
     iceRestartedGeneration: null,
     peerCreating: null,
     peerDaemonGeneration: null,
+    lastDataProofAt: 0,
     peerStale: false,
     leaseSignalRequestId: null,
     controlEpoch: 0,
@@ -1367,6 +1371,7 @@ function closePeer(lease: Lease): void {
   lease.peer = null;
   lease.peerState = null;
   lease.peerDaemonGeneration = null;
+  lease.lastDataProofAt = 0;
   lease.peerStale = false;
   lease.browserCandidateTypes.clear();
   lease.daemonCandidateTypes.clear();
@@ -1484,9 +1489,13 @@ function leaseSignalMatches(
  * lease binding and SDP/ICE, never a path, preview handle, session name, or
  * file authority.
  */
+const IDLE_REUSE_PROBE_THRESHOLD_MS = 10_000;
+const IDLE_REUSE_PROBE_TIMEOUT_MS = 1_000;
+
 async function ensureLeasePeer(
   lease: Lease,
   onDiagnostics?: (diagnostics: DirectConnectivityProbeDiagnostics) => void,
+  onReusedPeerEvicted?: () => void,
 ): Promise<void> {
   if (!hasLeaseBinding(lease)) throw directError(DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED);
   // A second caller must join the negotiation already in flight. The cold
@@ -1513,13 +1522,19 @@ async function ensureLeasePeer(
   const generationMatches = lease.peerDaemonGeneration === null
     || lease.peerDaemonGeneration === lease.daemonGeneration;
   const bootstrapCanCarryData = lease.bootstrapChannel?.readyState === 'open';
-  if (lease.peer
+  const peerReusable = Boolean(
+    lease.peer
     && !lease.peerStale
     && generationMatches
     && bootstrapCanCarryData
     && lease.peer.connectionState !== 'failed'
     && lease.peer.connectionState !== 'disconnected'
-    && lease.peer.connectionState !== 'closed') {
+    && lease.peer.connectionState !== 'closed',
+  );
+  const needsIdleProbe = peerReusable
+    && lease.active.size <= 1
+    && (lease.lastDataProofAt === 0 || Date.now() - lease.lastDataProofAt >= IDLE_REUSE_PROBE_THRESHOLD_MS);
+  if (peerReusable && !needsIdleProbe) {
     if (lease.peerDaemonGeneration === null) lease.peerDaemonGeneration = lease.daemonGeneration;
     recordDirectFileTransferMetric(DIRECT_FILE_TRANSFER_CLIENT_METRIC.PEER, {
       reason: DIRECT_FILE_TRANSFER_PEER_REASON.REUSED,
@@ -1527,7 +1542,7 @@ async function ensureLeasePeer(
     reportProbeStage(onDiagnostics, DIRECT_CONNECTIVITY_PROBE_STAGE.DATA_CHANNEL_OPEN, lease);
     return;
   }
-  if (lease.peer && (lease.peerStale
+  if (!peerReusable && lease.peer && (lease.peerStale
     || !generationMatches
     || (lease.peer.connectionState !== 'failed'
       && lease.peer.connectionState !== 'disconnected'
@@ -1538,8 +1553,8 @@ async function ensureLeasePeer(
     // spend a retry on the known-stale peer.
     closePeer(lease);
   }
-  const peerNeedsIceRestart = lease.peer?.connectionState === 'failed'
-    || lease.peer?.connectionState === 'disconnected';
+  const peerNeedsIceRestart = !needsIdleProbe
+    && (lease.peer?.connectionState === 'failed' || lease.peer?.connectionState === 'disconnected');
   if (peerNeedsIceRestart && lease.iceRestartedGeneration === lease.leaseGeneration) {
     recordDirectFileTransferMetric(DIRECT_FILE_TRANSFER_CLIENT_METRIC.PEER, {
       reason: DIRECT_FILE_TRANSFER_PEER_REASON.LEASE_REINIT,
@@ -1558,6 +1573,29 @@ async function ensureLeasePeer(
   peerCreating = (async () => {
     assertCurrentControl(lease, epoch);
     if (!hasLeaseBinding(lease)) throw directError(DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED);
+    if (needsIdleProbe && lease.bootstrapChannel?.readyState === 'open' && lease.peer) {
+      let idleAlive = false;
+      try {
+        await sendBootstrapHealthProbe(lease, lease.bootstrapChannel, signal, IDLE_REUSE_PROBE_TIMEOUT_MS);
+        idleAlive = true;
+      } catch (error) {
+        assertCurrentControl(lease, epoch);
+        if (!hasLeaseBinding(lease)) throw error;
+        idleAlive = false;
+      }
+      if (idleAlive && lease.peer && !lease.peerStale && lease.bootstrapChannel?.readyState === 'open') {
+        if (lease.peerDaemonGeneration === null) lease.peerDaemonGeneration = lease.daemonGeneration;
+        recordDirectFileTransferMetric(DIRECT_FILE_TRANSFER_CLIENT_METRIC.PEER, {
+          reason: DIRECT_FILE_TRANSFER_PEER_REASON.REUSED,
+        });
+        reportProbeStage(onDiagnostics, DIRECT_CONNECTIVITY_PROBE_STAGE.DATA_CHANNEL_OPEN, lease);
+        return;
+      }
+      // Idle warm transport silently went stale over NAT/UDP while JS still
+      // reported connected/open; drop it immediately and negotiate a cold peer.
+      closePeer(lease);
+      onReusedPeerEvicted?.();
+    }
     const restarting = lease.peer?.connectionState === 'failed'
       || lease.peer?.connectionState === 'disconnected';
     let peer = lease.peer;
@@ -1710,6 +1748,7 @@ async function ensureLeasePeer(
       // prewarm resolved here while SCTP was still connecting, so uploads
       // appeared "prewarmed" but paid the full channel-open timeout anyway.
       await waitForChannelOpen(bootstrap, leasePeer, signal);
+      lease.lastDataProofAt = Date.now();
       reportProbeStage(onDiagnostics, DIRECT_CONNECTIVITY_PROBE_STAGE.DATA_CHANNEL_OPEN, lease);
     } catch (error) {
       if (lease.controlEpoch === epoch) {
@@ -2064,7 +2103,12 @@ async function pumpUpload(
   });
 }
 
-async function runAttempt(lease: Lease, op: DirectAttempt, attempt: number): Promise<OperationSuccess> {
+async function runAttempt(
+  lease: Lease,
+  op: DirectAttempt,
+  attempt: number,
+  onReusedPeerEvicted?: () => void,
+): Promise<OperationSuccess> {
   // Lease creation used to ignore the upload AbortSignal. A user could press
   // Stop during negotiation, but the composer row survived until the shared
   // setup's full timeout elapsed.
@@ -2174,7 +2218,7 @@ async function runAttempt(lease: Lease, op: DirectAttempt, attempt: number): Pro
       elapsedMs: Date.now() - attemptStartedAt,
     });
     const peerStartedAt = Date.now();
-    await waitForCaller(ensureLeasePeer(lease), op.signal);
+    await waitForCaller(ensureLeasePeer(lease, undefined, onReusedPeerEvicted), op.signal);
     const peer = lease.peer;
     if (!peer) throw directError(DIRECT_FILE_TRANSFER_ERROR.CONNECTION_FAILED);
     recordDirectFileTransferMetric(DIRECT_FILE_TRANSFER_CLIENT_METRIC.STAGE, {
@@ -2332,6 +2376,7 @@ async function runAttempt(lease: Lease, op: DirectAttempt, attempt: number): Pro
             received += bytes.byteLength;
             downloadCommittedBytes = received;
             op.onProgress?.({ loadedBytes: received, totalBytes: expected });
+            lease.lastDataProofAt = Date.now();
             arm();
             sendData(channel, {
               type: DIRECT_FILE_TRANSFER_DATA_MSG.CREDIT,
@@ -2355,6 +2400,7 @@ async function runAttempt(lease: Lease, op: DirectAttempt, attempt: number): Pro
         if (!expectedBinding
           || !directFileTransferAttemptBindingMatches(expectedBinding, data as unknown as Record<string, unknown>)) return;
         lease.peerStale = false;
+        lease.lastDataProofAt = Date.now();
         // Once the upload source is finished, a late/duplicate CREDIT echo for
         // bytes already sent is not new progress toward the still-missing
         // commit acknowledgement. Re-arming with the long default deadline
@@ -2652,6 +2698,7 @@ async function retryDirect<T>(
   createOperation: (attempt: number) => Promise<DirectAttempt> | DirectAttempt,
   signal?: AbortSignal,
   initial?: { resumeFromBytes: number; expectedDownloadBytes: number },
+  onReusedPeerEvicted?: () => void,
 ): Promise<T> {
   let last: unknown = directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR);
   // Carried between attempts of the SAME operation: how far the receiver was
@@ -2666,13 +2713,14 @@ async function retryDirect<T>(
     skipNextBackoff = false;
     const attemptControlEpoch = lease.controlEpoch;
     const attemptBackgroundEpoch = getUploadBackgroundEpoch();
+    const attemptHadExistingPeer = Boolean(lease.peer);
     const operation = await createOperation(attempt);
     if (resumeFromBytes > 0) operation.resumeFromBytes = resumeFromBytes;
     if (operation.kind === 'download' && expectedDownloadBytes !== undefined) {
       operation.expectedTotalBytes = expectedDownloadBytes;
     }
     try {
-      return await runAttempt(lease, operation, attempt) as T;
+      return await runAttempt(lease, operation, attempt, onReusedPeerEvicted) as T;
     } catch (error) {
       if ((operation.resumeFromBytes ?? 0) > resumeFromBytes) {
         resumeFromBytes = operation.resumeFromBytes ?? 0;
@@ -2697,6 +2745,9 @@ async function retryDirect<T>(
         // Note: lease.peerStale covers the case where invalidateLeaseControl
         // incremented lease.controlEpoch while this attempt was active.
         closePeer(lease);
+        if (attemptHadExistingPeer && disposition === DIRECT_FILE_TRANSFER_FAILURE_DISPOSITION.RETRY_DIRECT) {
+          onReusedPeerEvicted?.();
+        }
       }
       if (disposition !== DIRECT_FILE_TRANSFER_FAILURE_DISPOSITION.TERMINAL && operation.kind === 'upload') {
         const recovery = await recoverUploadFromLifecycleIfNeeded(attemptBackgroundEpoch, lifecycleState, signal);
@@ -2731,13 +2782,14 @@ export async function uploadFileDirect(
   serverId?: string,
   destinationDirectory?: string,
   onMode?: (mode: FileUploadTransportMode) => void,
+  onReusedPeerEvicted?: () => void,
 ): Promise<{ ok: true; attachment: AttachmentRefResponse }> {
   if (!serverId || !supportsUpload(ws)) throw directError(DIRECT_FILE_TRANSFER_ERROR.CAPABILITY_UNAVAILABLE, false);
   const { lease, release } = acquireLease(ws, serverId);
   try {
     const result = await retryDirect<OperationSuccess>(lease, () => ({
       kind: 'upload', file, operationId: clientUploadId, sessionName, destinationDirectory, onProgress, onConnected, onMode, signal,
-    }), signal);
+    }), signal, undefined, onReusedPeerEvicted);
     if (result.kind !== 'upload') throw directError(DIRECT_FILE_TRANSFER_ERROR.INTERNAL_ERROR, false);
     // Route classification is diagnostics-only (a metric plus an advisory
     // connection-status update); getStats() must never be allowed to block
@@ -2857,6 +2909,7 @@ export function uploadFileWithDirectFallback(options: {
           directAbort.abort();
         }, uploadDirectConnectFallbackMs(options.file.size));
       };
+      let reusedConnectResetUsed = false;
       armConnectTimer();
       try {
         const direct = await uploadFileDirect(
@@ -2877,6 +2930,16 @@ export function uploadFileWithDirectFallback(options: {
           options.serverId,
           options.destinationDirectory,
           options.onMode,
+          () => {
+            // If an idle reused peer turned out to be dead and was evicted
+            // before establishing direct traffic, grant the cold replacement
+            // one clean connect deadline instead of letting the earlier stall
+            // abort attempt 2 mid-handshake.
+            if (!directConnected && !reusedConnectResetUsed && !directAbort.signal.aborted) {
+              reusedConnectResetUsed = true;
+              armConnectTimer();
+            }
+          },
         );
         clearResumableUploadIdentity(storageKey, clientUploadId);
         return direct;
@@ -3556,6 +3619,70 @@ export function isDirectFileTransferStaleHandleError(error: unknown): boolean {
       || error.code === DIRECT_FILE_TRANSFER_ERROR.OPERATION_NOT_FOUND);
 }
 
+function sendBootstrapHealthProbe(
+  lease: Lease,
+  channel: RTCDataChannel,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<DirectConnectivityProbeResult> {
+  if (!lease.leaseId || !lease.leaseGeneration || !lease.daemonGeneration) {
+    return Promise.reject(directError(DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED));
+  }
+  const nonce = crypto.randomUUID();
+  const started = performance.now();
+  return new Promise<DirectConnectivityProbeResult>((resolve, reject) => {
+    // Only `waitForChannelOpen` above used to observe cancellation. Once the
+    // channel was open this wait could settle on a pong or on timeoutMs
+    // and nothing else -- so a worker recycle DURING the probe left the peer
+    // dead while this promise kept `lease.warming` owned for the full 8s, long
+    // past the window LEASE_LOST exists to close. The peer is gone; there is
+    // nothing to wait for.
+    if (signal.aborted) return reject(directError(DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED));
+    let settled = false;
+    const timer = setTimeout(() => done(directError(DIRECT_FILE_TRANSFER_ERROR.NO_PROGRESS_TIMEOUT)), timeoutMs);
+    const onAbort = () => done(directError(DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED));
+    const onClosed = () => done(directError(DIRECT_FILE_TRANSFER_ERROR.CHANNEL_CLOSED));
+    const done = (error?: unknown, value?: DirectConnectivityProbeResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      channel.removeEventListener('message', onMessage);
+      channel.removeEventListener('close', onClosed);
+      channel.removeEventListener('error', onClosed);
+      signal.removeEventListener('abort', onAbort);
+      if (error) reject(error); else resolve(value!);
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (typeof event.data !== 'string') return;
+      let raw: unknown;
+      try { raw = JSON.parse(event.data); } catch { raw = null; }
+      const parsed = validateDirectFileTransferDataMessage(raw);
+      if (!parsed.ok || parsed.value.type !== DIRECT_FILE_TRANSFER_DATA_MSG.HEALTH_PONG || parsed.value.nonce !== nonce) return;
+      lease.lastDataProofAt = Date.now();
+      done(undefined, {
+        route: classifyDirectConnectivityRoute(parsed.value.localCandidate, parsed.value.remoteCandidate),
+        rttMs: Math.max(0, performance.now() - started),
+        localCandidate: parsed.value.localCandidate,
+        remoteCandidate: parsed.value.remoteCandidate,
+      });
+    };
+    channel.addEventListener('message', onMessage);
+    channel.addEventListener('close', onClosed);
+    channel.addEventListener('error', onClosed);
+    signal.addEventListener('abort', onAbort, { once: true });
+    sendData(channel, {
+      type: DIRECT_FILE_TRANSFER_DATA_MSG.HEALTH_PROBE,
+      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
+      serverId: lease.serverId,
+      browserTabId: lease.browserTabId,
+      leaseId: lease.leaseId!,
+      leaseGeneration: lease.leaseGeneration!,
+      daemonGeneration: lease.daemonGeneration!,
+      nonce,
+    });
+  });
+}
+
 async function probeLeasePeer(
   lease: Lease,
   onDiagnostics?: (diagnostics: DirectConnectivityProbeDiagnostics) => void,
@@ -3578,58 +3705,7 @@ async function probeLeasePeer(
   // this probe's own cancellation.
   const signal = lease.controlAbort.signal;
   await waitForChannelOpen(channel, peer, signal);
-  const nonce = crypto.randomUUID();
-  const started = performance.now();
-  return new Promise<DirectConnectivityProbeResult>((resolve, reject) => {
-    // Only `waitForChannelOpen` above used to observe cancellation. Once the
-    // channel was open this wait could settle on a pong or on PROBE_TIMEOUT_MS
-    // and nothing else -- so a worker recycle DURING the probe left the peer
-    // dead while this promise kept `lease.warming` owned for the full 8s, long
-    // past the window LEASE_LOST exists to close. The peer is gone; there is
-    // nothing to wait for.
-    if (signal.aborted) return reject(directError(DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED));
-    let settled = false;
-    const timer = setTimeout(() => done(directError(DIRECT_FILE_TRANSFER_ERROR.NO_PROGRESS_TIMEOUT)), DIRECT_FILE_TRANSFER_LIMITS.PROBE_TIMEOUT_MS);
-    const onAbort = () => done(directError(DIRECT_FILE_TRANSFER_ERROR.LEASE_EXPIRED));
-    const onClosed = () => done(directError(DIRECT_FILE_TRANSFER_ERROR.CHANNEL_CLOSED));
-    const done = (error?: unknown, value?: DirectConnectivityProbeResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      channel.removeEventListener('message', onMessage);
-      channel.removeEventListener('close', onClosed);
-      channel.removeEventListener('error', onClosed);
-      signal.removeEventListener('abort', onAbort);
-      if (error) reject(error); else resolve(value!);
-    };
-    const onMessage = (event: MessageEvent) => {
-      if (typeof event.data !== 'string') return;
-      let raw: unknown;
-      try { raw = JSON.parse(event.data); } catch { raw = null; }
-      const parsed = validateDirectFileTransferDataMessage(raw);
-      if (!parsed.ok || parsed.value.type !== DIRECT_FILE_TRANSFER_DATA_MSG.HEALTH_PONG || parsed.value.nonce !== nonce) return;
-      done(undefined, {
-        route: classifyDirectConnectivityRoute(parsed.value.localCandidate, parsed.value.remoteCandidate),
-        rttMs: Math.max(0, performance.now() - started),
-        localCandidate: parsed.value.localCandidate,
-        remoteCandidate: parsed.value.remoteCandidate,
-      });
-    };
-    channel.addEventListener('message', onMessage);
-    channel.addEventListener('close', onClosed);
-    channel.addEventListener('error', onClosed);
-    signal.addEventListener('abort', onAbort, { once: true });
-    sendData(channel, {
-      type: DIRECT_FILE_TRANSFER_DATA_MSG.HEALTH_PROBE,
-      protocolVersion: DIRECT_FILE_TRANSFER_PROTOCOL_VERSION,
-      serverId: lease.serverId,
-      browserTabId: lease.browserTabId,
-      leaseId: lease.leaseId,
-      leaseGeneration: lease.leaseGeneration,
-      daemonGeneration: lease.daemonGeneration,
-      nonce,
-    });
-  });
+  return sendBootstrapHealthProbe(lease, channel, signal, DIRECT_FILE_TRANSFER_LIMITS.PROBE_TIMEOUT_MS);
 }
 
 /**

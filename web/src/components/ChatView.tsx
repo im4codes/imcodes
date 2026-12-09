@@ -42,6 +42,7 @@ import {
 } from '../util/haptics.js';
 import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
 import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
+import { forgetAttachmentPreview, getAttachmentPreview } from '../attachment-preview-cache.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
@@ -4144,11 +4145,22 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
   // working. There is now one shared loader, so a contract change cannot fix one
   // surface and silently break the other.
   const handleImagePreview = useCallback<ChatLocalImagePreviewLoader>((path: string) => {
+    const cacheScope = serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`;
+    const cacheKey = `${cacheScope}\0${path}`;
+    const localPreviewUrl = getAttachmentPreview(path);
+    if (localPreviewUrl) {
+      return Promise.resolve({
+        dataUrl: localPreviewUrl,
+        alt: path.split(/[/\\]/).pop() || path,
+        onLoadFailed: () => {
+          forgetAttachmentPreview(path);
+          invalidateChatLocalImagePreview(cacheKey);
+        },
+      });
+    }
     if (!ws || typeof ws.fsReadFile !== 'function' || typeof ws.onMessage !== 'function') {
       return Promise.reject(new Error(t('file_browser.preview_error')));
     }
-    const cacheScope = serverId ? `server:${serverId}` : `session:${sessionId ?? 'unknown'}`;
-    const cacheKey = `${cacheScope}\0${path}`;
     return getCachedChatLocalImagePreview(cacheKey, () => loadFsLocalImagePreview(ws, path, {
       sessionName: fileScopeSessionName,
       serverId: serverId ?? undefined,
@@ -9183,7 +9195,16 @@ const ChatEvent = memo(function ChatEvent({
       const attachments = event.payload.attachments as Array<{ id?: string; originalName?: string; mime?: string; size?: number; daemonPath?: string }> | undefined;
       // Move the original reference to the badge's copy text when the badge
       // replaces it in the visible message.
-      const attachmentBadges = serverId ? attachments?.map((att) => {
+      const attachmentBadges = serverId ? attachments?.flatMap((att) => {
+        if (att.daemonPath && onImagePreview && isLocalChatPath(att.daemonPath) && isImagePreviewPath(att.daemonPath)) {
+          const path = escapeRegExp(att.daemonPath);
+          if (new RegExp(`#\\d+:\\(${path}\\)`).test(userText)) {
+            // Leave tagged image references in userText so UserMessageText
+            // hoists them as ChatLocalImagePreview thumbnails instead of a
+            // text-only AttachmentDownloadButton.
+            return [];
+          }
+        }
         const refs = new Set<string>();
         if (att.daemonPath) {
           const path = escapeRegExp(att.daemonPath);
@@ -9192,7 +9213,7 @@ const ChatEvent = memo(function ChatEvent({
             return '';
           }).trim();
         }
-        return { att, copyReference: Array.from(refs).join(' ') };
+        return [{ att, copyReference: Array.from(refs).join(' ') }];
       }) : undefined;
       const isPending = !!event.payload.pending;
       const isFailed = !!event.payload.failed;

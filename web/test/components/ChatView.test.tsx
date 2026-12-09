@@ -5123,4 +5123,85 @@ describe('ChatView', () => {
       remDocSpy.mockRestore();
     }
   });
+
+  it('keeps tagged image attachments rendered as ChatLocalImagePreview using cached local preview first and falling back to fsReadFile on retry', async () => {
+    const { rememberAttachmentPreview, forgetAttachmentPreview } = await import('../../src/attachment-preview-cache.js');
+    const daemonPath = '/Users/dev/.imcodes/uploads/1a122e1e/shot.png';
+    const origCreateObjectURL = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+    const origRevokeObjectURL = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, writable: true, value: vi.fn(() => 'blob:local-shot') });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, writable: true, value: vi.fn() });
+    const fsReadFile = vi.fn().mockReturnValue('req-preview-1');
+    let onMessageCb: ((msg: unknown) => void) | null = null;
+    const ws = {
+      fsReadFile,
+      onMessage: vi.fn((cb: (msg: unknown) => void) => {
+        onMessageCb = cb;
+        return () => {
+          if (onMessageCb === cb) onMessageCb = null;
+        };
+      }),
+    };
+
+    try {
+      rememberAttachmentPreview(daemonPath, new File(['png'], 'shot.png', { type: 'image/png' }));
+
+      const { container } = render(
+        <ChatView
+          events={[
+            {
+              eventId: 'u-img-att',
+              type: 'user.message',
+              ts: 10_000,
+              payload: {
+                text: `#1:(${daemonPath}) 检查一下`,
+                attachments: [
+                  {
+                    id: 'att-img-1',
+                    originalName: 'shot.png',
+                    mime: 'image/png',
+                    size: 1234,
+                    daemonPath,
+                  },
+                ],
+              },
+            },
+          ] as any}
+          loading={false}
+          serverId="srv-img"
+          sessionId="deck_img_test"
+          ws={ws as any}
+        />,
+      );
+
+      // Must NOT strip #1:(daemonPath) into a text-only .chat-user-attachments badge;
+      // ChatLocalImagePreview should render immediately from the cached blob URL without fsReadFile.
+      expect(container.querySelector('.chat-user-attachments')).toBeNull();
+      await waitFor(() => expect(container.querySelector('.chat-local-image-preview-img')).not.toBeNull());
+      const img = container.querySelector('.chat-local-image-preview-img') as HTMLImageElement;
+      expect(img.getAttribute('src')).toBe('blob:local-shot');
+      expect(fsReadFile).not.toHaveBeenCalled();
+
+      // If the cached blob URL fails and user retries, it forgets the local URL and reads via fsReadFile.
+      fireEvent.error(img);
+      await waitFor(() => expect(container.querySelector('.chat-local-image-preview-retry-btn')).not.toBeNull());
+      fireEvent.click(container.querySelector('.chat-local-image-preview-retry-btn') as HTMLButtonElement);
+      await waitFor(() => expect(fsReadFile).toHaveBeenCalledTimes(1));
+      onMessageCb?.({
+        type: 'fs.read_response',
+        requestId: 'req-preview-1',
+        status: 'ok',
+        encoding: 'base64',
+        mimeType: 'image/png',
+        content: 'AAAA',
+      });
+      await waitFor(() => expect(container.querySelector('.chat-local-image-preview-img')?.getAttribute('src')).toBe('data:image/png;base64,AAAA'));
+    } finally {
+      forgetAttachmentPreview(daemonPath);
+      if (origCreateObjectURL) Object.defineProperty(URL, 'createObjectURL', origCreateObjectURL);
+      else delete (URL as unknown as Record<string, unknown>).createObjectURL;
+      if (origRevokeObjectURL) Object.defineProperty(URL, 'revokeObjectURL', origRevokeObjectURL);
+      else delete (URL as unknown as Record<string, unknown>).revokeObjectURL;
+    }
+  });
 });

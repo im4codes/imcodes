@@ -3980,6 +3980,49 @@ describe('direct file transfer v2 browser broker', () => {
     ).toBe(leaseInitsAfterProbe);
   });
 
+  it('evicts an idle reused peer whose bootstrap health probe stalls and recovers direct upload on a cold peer within the connect budget', async () => {
+    vi.useFakeTimers();
+    try {
+      const { uploadFileWithDirectFallback } = await import('../src/direct-file-transfer.js');
+      const { ws } = createWs(directCapabilities);
+
+      await uploadFileWithDirectFallback({
+        ws,
+        serverId: 'server-1',
+        file: createUploadFile('first.png', 'first-image'),
+      });
+      expect(FakePeerConnection.instances).toHaveLength(1);
+      const stalePeer = FakePeerConnection.instances[0];
+      const bootstrapChannel = stalePeer.channels[0];
+      expect(bootstrapChannel).toBeTruthy();
+
+      // Simulate silent NAT/UDP death after 12s idle: JS still reports connected/open,
+      // but HEALTH_PROBE frames on bootstrapChannel never receive HEALTH_PONG.
+      bootstrapChannel.onSend = (value) => {
+        if (typeof value === 'string' && JSON.parse(value).type === DIRECT_FILE_TRANSFER_DATA_MSG.HEALTH_PROBE) {
+          return;
+        }
+      };
+
+      await vi.advanceTimersByTimeAsync(12_000);
+
+      const upload2 = uploadFileWithDirectFallback({
+        ws,
+        serverId: 'server-1',
+        file: createUploadFile('image.png', 'second-image'),
+      });
+
+      // After the bounded 1s idle health-probe timeout, the stale peer is evicted
+      // and a fresh cold peer is built to deliver the upload directly without relay fallback.
+      await vi.advanceTimersByTimeAsync(1_100);
+      await expect(upload2).resolves.toMatchObject({ ok: true, attachment: { id: 'direct-attachment' } });
+      expect(FakePeerConnection.instances.length).toBeGreaterThanOrEqual(2);
+      expect(apiMocks.uploadFile).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   describe('session identity over the lease (phase 2: chunked reuse)', () => {
     // jsdom's Blob (File extends Blob) does not implement arrayBuffer() --
     // real browsers do; this polyfill (via the FileReader jsdom DOES fully
