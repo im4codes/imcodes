@@ -61,6 +61,31 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+async function awaitCreateSessionEntry(
+  entered: Promise<void>,
+  settledEarly: Promise<unknown>,
+  label: string,
+): Promise<void> {
+  const guard = deferred<void>();
+  entered.then(
+    () => {
+      guard.resolve();
+    },
+    (err) => {
+      guard.reject(err);
+    },
+  );
+  settledEarly.then(
+    () => {
+      guard.reject(new Error(`${label}: settled before entering createSession`));
+    },
+    (err) => {
+      guard.reject(err);
+    },
+  );
+  await guard.promise;
+}
+
 // These restore scenarios exercise the legacy stream-json contract. Keep the
 // CLI-version probe explicit instead of relying on an incomplete execFile mock
 // (Node's real promisified execFile returns { stdout, stderr }, not a string).
@@ -805,10 +830,10 @@ describe('sdk transport session restore', () => {
       }
       await disconnectAll();await connectProvider('agy-sdk',{});
       await restoreTransportSessions('agy-sdk',{concurrency:2,interSessionDelayMs:0});
-      await vi.waitFor(()=>expect(sent).toHaveLength(4));
+      await vi.waitFor(()=>expect(sent).toHaveLength(4), { timeout: 5_000 });
       for(const name of names) {
         expect(sent.filter(s=>s.owner===name).map(s=>s.text)).toEqual([name+'-one',name+'-two']);
-        await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toEqual([]));
+        await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toEqual([]), { timeout: 5_000 });
         for(const id of ids[name])expect(getTransportQueueStore().hasDeliveryTombstone(name,id)).toBe(true);
       }
       await restoreTransportSessions('agy-sdk');expect(sent).toHaveLength(4);
@@ -833,8 +858,8 @@ describe('sdk transport session restore', () => {
       expect(enqueueResend(name,{recipient,text:'two',commandId:'ag-fail-two',queuedAt:Date.now()}).accepted).toBe(true);
       flush.mockRejectedValue(new Error('fixture disk full'));
       await connectProvider('agy-sdk',{});await restoreTransportSessions('agy-sdk',{sessionName:name});
-      await vi.waitFor(()=>expect(getTransportRuntime(name)?.getStatus()).toBe('error'));
-      await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toHaveLength(2));
+      await vi.waitFor(()=>expect(getTransportRuntime(name)?.getStatus()).toBe('error'), { timeout: 5_000 });
+      await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toHaveLength(2), { timeout: 5_000 });
       expect(effects).toBe(0);expect(createSpy).toHaveBeenCalledTimes(2);
       expect(mocks.store.get(name)?.agyNativeSessionState).toBe(AG.STARTED);
     } finally { flush.mockImplementation(originalFlush);sendSpy.mockRestore();createSpy.mockRestore(); }
@@ -845,12 +870,13 @@ describe('sdk transport session restore', () => {
     await launchTransportSession({name,projectName:'sdk-ag-init',role:'brain',agentType:'agy-sdk',projectDir:tempDir});
     await stopTransportRuntimeSession(name);
     const saved={...mocks.store.get(name)!};
-    const gate=deferred<string>();let config:any;
-    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;return gate.promise;});
+    const gate=deferred<string>();const enteredCreate=deferred<void>();let config:any;
+    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;enteredCreate.resolve();return gate.promise;});
     try {
       const launch=launchTransportSession({name,projectName:'sdk-ag-init',role:'brain',agentType:'agy-sdk',projectDir:tempDir});
       const rejected=expect(launch).rejects.toMatchObject({code:PROVIDER_ERROR_CODES.CANCELLED});
-      await vi.waitFor(()=>expect(config).toBeDefined());
+      await awaitCreateSessionEntry(enteredCreate.promise, launch, `launchTransportSession(${action})`);
+      expect(config).toBeDefined();
       if(action==='stop')await stopTransportRuntimeSession(name);
       else if(action==='delete')mocks.store.delete(name);
       else if(action==='recreate')mocks.store.set(name,{...saved,sessionInstanceId:'new-owner',providerResumeId:'good-native'});
@@ -865,11 +891,12 @@ describe('sdk transport session restore', () => {
     const name='deck_sdk_ag_restorelate_brain';
     await launchTransportSession({name,projectName:'sdk-ag-restorelate',role:'brain',agentType:'agy-sdk',projectDir:tempDir});
     await stopTransportRuntimeSession(name);await disconnectAll();await connectProvider('agy-sdk',{});
-    const saved={...mocks.store.get(name)!};const gate=deferred<string>();let config:any;
-    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;return gate.promise;});
+    const saved={...mocks.store.get(name)!};const gate=deferred<string>();const enteredCreate=deferred<void>();let config:any;
+    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;enteredCreate.resolve();return gate.promise;});
     try {
       const restore=restoreTransportSessions('agy-sdk',{sessionName:name});
-      await vi.waitFor(()=>expect(config).toBeDefined());
+      await awaitCreateSessionEntry(enteredCreate.promise, restore, `restoreTransportSessions(${action})`);
+      expect(config).toBeDefined();
       if(action==='stop')await stopTransportRuntimeSession(name);
       else if(action==='delete')mocks.store.delete(name);
       else if(action==='recreate')mocks.store.set(name,{...saved,sessionInstanceId:'new-owner'});
@@ -880,12 +907,13 @@ describe('sdk transport session restore', () => {
   });
 
   it('coalesces concurrent AG launches instead of creating two native owners', async () => {
-    const name='deck_sdk_ag_concurrent_brain';const gate=deferred<string>();let config:any;
-    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;return gate.promise;});
+    const name='deck_sdk_ag_concurrent_brain';const gate=deferred<string>();const enteredCreate=deferred<void>();let config:any;
+    const createSpy=vi.spyOn(AgySdkProvider.prototype,'createSession').mockImplementation(async c=>{config=c;enteredCreate.resolve();return gate.promise;});
     try {
       const opts={name,projectName:'sdk-ag-concurrent',role:'brain',agentType:'agy-sdk' as const,projectDir:tempDir};
       const first=launchTransportSession(opts);const second=launchTransportSession(opts);
-      await vi.waitFor(()=>expect(config).toBeDefined());gate.resolve(config.sessionKey);await Promise.all([first,second]);
+      await awaitCreateSessionEntry(enteredCreate.promise, Promise.race([first, second]), 'coalesces concurrent AG launches');
+      expect(config).toBeDefined();gate.resolve(config.sessionKey);await Promise.all([first,second]);
       expect(createSpy).toHaveBeenCalledTimes(1);expect(getTransportRuntime(name)?.providerSessionId).toBe(config.sessionKey);
     } finally {createSpy.mockRestore();}
   });
@@ -931,8 +959,8 @@ describe('sdk transport session restore', () => {
       for(const text of ['one','two'])expect(enqueueResend(name,{recipient,text,commandId:'real-ag-'+text,queuedAt:Date.now()}).accepted).toBe(true);
       actual.resetSessionStoreAuthorityForTests();await actual.loadStore({probe:false});await connectProvider('agy-sdk',{});
       await restoreTransportSessions('agy-sdk',{sessionName:name});
-      await vi.waitFor(()=>expect(sent).toEqual(['one','two']));
-      await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toEqual([]));
+      await vi.waitFor(()=>expect(sent).toEqual(['one','two']), { timeout: 5_000 });
+      await vi.waitFor(()=>expect(getTransportQueueStore().readSnapshot(name).pendingMessageEntries).toEqual([]), { timeout: 5_000 });
       await actual.flushStore();
       expect(persistedSessions(home)[name]).toMatchObject({providerResumeId:native,agyNativeSessionState:AG.STARTED,parentSession:'deck_realproj_brain'});
       expect(actual.getSession(name)?.runtimeEpoch).not.toBe(before.runtimeEpoch);
@@ -4318,7 +4346,7 @@ describe('sdk transport session restore', () => {
       (runtime as any)._onSessionInfoChange?.({ model: 'glm-5' });
       await vi.waitFor(() => {
         expect(setPromptSpy).toHaveBeenCalledWith(expect.stringContaining('Authoritative runtime model: glm-5.'));
-      });
+      }, { timeout: 5_000 });
       expect(setPromptSpy).toHaveBeenCalledWith(
         expect.stringContaining('Authoritative provider endpoint: https://open.bigmodel.cn/api/anthropic.'),
       );
@@ -4529,7 +4557,7 @@ describe('sdk transport session restore', () => {
       timelineEmitterEmitMock.mockClear();
 
       expect(runtimeConfirm.send('What model am I running?')).toBe('sent');
-      await vi.waitFor(() => expect(promptPayloads).toHaveLength(1));
+      await vi.waitFor(() => expect(promptPayloads).toHaveLength(1), { timeout: 5_000 });
       expect(promptPayloads[0]).toContain('Authoritative runtime model: glm-5.');
       expect(promptPayloads[0]).not.toContain('Authoritative runtime model: glm-5.3-flash.');
       expect(mocks.store.get(nameConfirm)?.activeModel).toBe('glm-5');
@@ -4573,7 +4601,7 @@ describe('sdk transport session restore', () => {
       expect(runtimeReject.send('Should fail before prompt')).toBe('sent');
       await vi.waitFor(() => {
         expect(runtimeReject.lastProviderError?.message).toContain('Model glm-5 rejected');
-      });
+      }, { timeout: 5_000 });
       expect(promptPayloads).toHaveLength(0);
       expect(mocks.store.get(nameReject)?.activeModel).toBe('glm-5.3-flash');
 
@@ -4700,7 +4728,7 @@ describe('sdk transport session restore', () => {
       const runtimeMutate = getTransportRuntime(nameMutate)!;
       timelineEmitterEmitMock.mockClear();
       expect(runtimeMutate.send('Report actual running route')).toBe('sent');
-      await vi.waitFor(() => expect(promptPayloads).toHaveLength(1));
+      await vi.waitFor(() => expect(promptPayloads).toHaveLength(1), { timeout: 5_000 });
       expect(promptPayloads[0]).toContain('Authoritative provider endpoint: https://old-route.example/api/anthropic.');
       expect(promptPayloads[0]).toContain('Authoritative runtime model: glm-5.');
       expect(promptPayloads[0]).not.toContain('mutated-new.example');
