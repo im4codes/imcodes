@@ -14,6 +14,7 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { TaskPairEventChip } from '../../src/components/TaskPairEventChip.js';
+import { TaskPairBrief } from '../../src/components/TaskPairBrief.js';
 import { TaskPairStatusPanel, TaskPairStatusPanelHost, collapsedStorageKey, isAppliedReworkTimelineEvent, resolveTaskPairReworkCount } from '../../src/components/TaskPairStatusPanel.js';
 import { resolveOrderedTaskPairRows } from '../../src/task-pair-panel-order.js';
 import { SubSessionTaskTitle } from '../../src/components/SubSessionTaskTitle.js';
@@ -4129,5 +4130,56 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     expect(mobile640Match?.[0]).toContain('.task-pair-card-heading { order: 1; }');
     expect(mobile640Match?.[0]).toContain('.task-pair-card-meta { order: 2; }');
     expect(mobile640Match?.[0]).toMatch(/\.task-pair-card-progression\s*\{[^}]*order:\s*3;[^}]*flex:\s*1 0 100%;/);
+  });
+
+  it('renders bottom-left collapse buttons only when expanded and collapses TaskPairEventChip and TaskPairBrief cleanly', () => {
+    // 1. TaskPairEventChip bottom collapse button
+    const { container: chipContainer } = render(
+      <TaskPairEventChip
+        eventId="ev-bottom-collapse"
+        payload={{
+          taskId: 'tsk_bottom_chip',
+          title: 'Bottom collapse chip',
+          writer: 'brain',
+          verb: 'DISPATCH',
+          toStatus: 'working',
+          noticeText: 'Expanded detail body',
+        }}
+      />,
+    );
+    expect(chipContainer.querySelector('.task-pair-card-collapse-bottom')).toBeNull();
+    const topToggle = chipContainer.querySelector('.task-pair-card-toggle') as HTMLButtonElement;
+    fireEvent.click(topToggle);
+    expect(chipContainer.querySelector('.task-pair-card-body')).not.toBeNull();
+    const chipBottomCollapse = chipContainer.querySelector('.task-pair-card-collapse-bottom') as HTMLButtonElement;
+    expect(chipBottomCollapse).not.toBeNull();
+    expect(chipBottomCollapse.textContent).toContain('taskPair.card_collapse');
+    expect(chipBottomCollapse.closest('.task-pair-card-bottom-actions')).not.toBeNull();
+    fireEvent.click(chipBottomCollapse);
+    expect(chipContainer.querySelector('.task-pair-card-body')).toBeNull();
+    expect(chipContainer.querySelector('.task-pair-card-collapse-bottom')).toBeNull();
+
+    // 2. TaskPairBrief bottom collapse button (stops propagation to outer wrapper)
+    const parentClicks = vi.fn();
+    const { container: briefContainer } = render(
+      <div onClick={parentClicks}>
+        <TaskPairBrief
+          taskId="tsk_bottom_brief"
+          brief={'Goal:\nVerify bottom collapse\n\n- [ ][ ] 1. Check collapse'}
+        />
+      </div>,
+    );
+    expect(briefContainer.querySelector('.task-pair-brief-collapse-bottom')).toBeNull();
+    const briefToggle = briefContainer.querySelector('.task-pair-brief-toggle') as HTMLButtonElement;
+    fireEvent.click(briefToggle);
+    expect(briefContainer.querySelector('.task-pair-brief-content')).not.toBeNull();
+    const briefBottomCollapse = briefContainer.querySelector('.task-pair-brief-collapse-bottom') as HTMLButtonElement;
+    expect(briefBottomCollapse).not.toBeNull();
+    expect(briefBottomCollapse.textContent).toContain('taskPair.brief_collapse');
+    parentClicks.mockClear();
+    fireEvent.click(briefBottomCollapse);
+    expect(parentClicks).not.toHaveBeenCalled();
+    expect(briefContainer.querySelector('.task-pair-brief-content')).toBeNull();
+    expect(briefToggle.getAttribute('aria-expanded')).toBe('false');
   });
 });

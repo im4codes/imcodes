@@ -262,17 +262,22 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
           const detailActions = card.querySelector('.global-task-detail-actions') as HTMLElement | null;
           const detailBrief = card.querySelector(`[data-testid="task-mode-detail-brief-${id}"]`) as HTMLElement | null;
           const detailJump = card.querySelector(`[data-testid="task-mode-jump-${id}"]`) as HTMLElement | null;
+          const collapseBtn = card.querySelector(`[data-testid="task-mode-collapse-${id}"]`) as HTMLElement | null;
           return {
+            cardRect: card.getBoundingClientRect().toJSON(),
             cardWidth: card.getBoundingClientRect().width,
             cardHeight: card.getBoundingClientRect().height,
+            cardScrollOverflow: card.scrollWidth > card.clientWidth + 1,
             metaHeight: meta.getBoundingClientRect().height,
             progressHeight: progress.getBoundingClientRect().height,
             replyRect: replyBtn ? replyBtn.getBoundingClientRect().toJSON() : null,
             briefRect: briefBtn ? briefBtn.getBoundingClientRect().toJSON() : null,
             progressBtnRect: progressBtn ? progressBtn.getBoundingClientRect().toJSON() : null,
             detailActionsHeight: detailActions ? detailActions.getBoundingClientRect().height : null,
+            detailBriefRect: detailBrief ? detailBrief.getBoundingClientRect().toJSON() : null,
             detailBriefTop: detailBrief ? detailBrief.getBoundingClientRect().top : null,
             detailJumpTop: detailJump ? detailJump.getBoundingClientRect().top : null,
+            collapseBtnRect: collapseBtn ? collapseBtn.getBoundingClientRect().toJSON() : null,
           };
         }, taskId);
       };
@@ -298,7 +303,12 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
             const headM = await measure(headBundle, headCss, s.viewport, s.cardWidthPx, s.tasks, expand);
             expect(headM.progressHeight, `${s.name} expand=${expand} progressHeight`).toBe(baseM.progressHeight);
             expect(headM.metaHeight, `${s.name} expand=${expand} metaHeight`).toBe(baseM.metaHeight);
-            expect(headM.cardHeight, `${s.name} expand=${expand} cardHeight`).toBe(baseM.cardHeight);
+            if (expand && s.cardWidthPx < 400) {
+              // Narrow mobile cards wrap the new bottom-left collapse button cleanly above/with detail actions without clipping.
+              expect(headM.cardHeight, `${s.name} expand=${expand} cardHeight`).toBeGreaterThanOrEqual(baseM.cardHeight);
+            } else {
+              expect(headM.cardHeight, `${s.name} expand=${expand} cardHeight`).toBe(baseM.cardHeight);
+            }
             expect(headM.briefRect).not.toBeNull();
             expect(headM.replyRect).not.toBeNull();
             expect(Math.abs(headM.briefRect!.top - headM.replyRect!.top), `${s.name} expand=${expand} brief/reply top parity`).toBeLessThanOrEqual(1);
@@ -307,6 +317,15 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
               expect(headM.detailBriefTop).not.toBeNull();
               expect(headM.detailJumpTop).not.toBeNull();
               expect(Math.abs(headM.detailBriefTop! - headM.detailJumpTop!)).toBeLessThanOrEqual(1);
+              expect(headM.cardScrollOverflow, `${s.name} expand=true horizontal overflow`).toBe(false);
+              expect(headM.collapseBtnRect).not.toBeNull();
+              expect(headM.collapseBtnRect!.left).toBeGreaterThanOrEqual(headM.cardRect.left - 0.5);
+              expect(headM.collapseBtnRect!.right).toBeLessThanOrEqual(headM.cardRect.right + 0.5);
+              if (Math.abs(headM.collapseBtnRect!.top - headM.detailBriefTop!) <= 2) {
+                expect(headM.collapseBtnRect!.right).toBeLessThanOrEqual(headM.detailBriefRect!.left + 0.5);
+              }
+            } else {
+              expect(headM.collapseBtnRect).toBeNull();
             }
           }
         }

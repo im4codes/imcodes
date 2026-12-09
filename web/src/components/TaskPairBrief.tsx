@@ -149,6 +149,23 @@ function TaskPairBriefView(props: TaskPairBriefProps) {
       {open && <div id={contentId} class="task-pair-brief-content" role="region" aria-label={t('taskPair.brief_content')} aria-busy={!available && loading} tabIndex={0}>
         {!available && <span class="task-pair-brief-status">{loading ? t('taskPair.brief_loading') : t('taskPair.brief_unavailable')}</span>}
         {markdown && <ChatMarkdown text={markdown} cacheKey={`task-pair-brief:${props.taskId}`} />}
+        {available && markdown && (
+          <div class="task-pair-brief-bottom-actions">
+            <button
+              type="button"
+              class="task-pair-brief-collapse-bottom"
+              onClick={(event) => {
+                event.stopPropagation();
+                setOpen(false);
+              }}
+              aria-label={t('taskPair.brief_collapse')}
+              title={t('taskPair.brief_collapse')}
+            >
+              <span aria-hidden="true">▲</span>
+              <span>{t('taskPair.brief_collapse')}</span>
+            </button>
+          </div>
+        )}
       </div>}
     </section>
   );

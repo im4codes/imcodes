@@ -119,6 +119,12 @@
   align-items: center;
 }
 
+@media (max-width: 340px) {
+  .global-task-card .global-task-detail-actions {
+    flex-wrap: wrap;
+  }
+}
+
 .global-task-card .global-task-brief-detail-btn {
   display: inline-flex;
   align-items: center;

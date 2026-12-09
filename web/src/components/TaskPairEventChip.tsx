@@ -624,6 +624,23 @@ export function TaskPairEventChip({
           <summary class="task-pair-card-payload-label" data-copy-ignore="true">{t('taskPair.card_payload')}</summary>
           <pre>{payloadJson}</pre>
         </details>
+        <div class="task-pair-card-bottom-actions">
+          <button
+            type="button"
+            class="task-pair-card-collapse-bottom"
+            data-copy-ignore="true"
+            onClick={(event) => {
+              event.stopPropagation();
+              closeHoverPreview();
+              setExpanded(false);
+            }}
+            aria-label={t('taskPair.card_collapse')}
+            title={t('taskPair.card_collapse')}
+          >
+            <span aria-hidden="true">▲</span>
+            <span>{t('taskPair.card_collapse')}</span>
+          </button>
+        </div>
       </>}
       {renderHoverPreview()}
     </section>

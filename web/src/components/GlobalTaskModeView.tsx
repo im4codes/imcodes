@@ -2543,8 +2543,24 @@ export function GlobalTaskModeView({
               {task.updatedAt > 0 && <span>{formatUpdatedRelative(task.updatedAt, locale)}</span>}
             </div>
             {flagChipsEl}
-            <div class="global-task-detail-actions">
-              {renderCardActionButtons('detail')}
+            <div class="global-task-detail-footer">
+              <button
+                type="button"
+                class="global-task-card-collapse-btn"
+                data-testid={`task-mode-collapse-${task.taskId}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggleExpandTask(key);
+                }}
+                aria-label={t('taskPair.card_collapse')}
+                title={t('taskPair.card_collapse')}
+              >
+                <span aria-hidden="true">▲</span>
+                <span>{t('taskPair.card_collapse')}</span>
+              </button>
+              <div class="global-task-detail-actions">
+                {renderCardActionButtons('detail')}
+              </div>
             </div>
           </div>
         )}

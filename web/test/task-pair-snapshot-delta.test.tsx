@@ -400,8 +400,12 @@ describe('TaskPairBrief (lazy)', () => {
     fireEvent.click(screen.getByRole('button', { name: /^taskPair\.checklist_toggle/ }));
     expect(view.container.querySelector('.task-pair-brief-checklist-panel')?.textContent).toContain('Implement t1');
     expect(view.container.querySelectorAll('.task-pair-brief-checklist-row')).toHaveLength(2);
-    // Collapse/expand again: served from cache, no second request.
-    fireEvent.click(screen.getByRole('button', { name: 'taskPair.brief_collapse' }));
+    // Collapse/expand again: served from cache, no second request (both top & bottom collapse buttons work).
+    expect(screen.getAllByRole('button', { name: 'taskPair.brief_collapse' })).toHaveLength(2);
+    fireEvent.click(screen.getAllByRole('button', { name: 'taskPair.brief_collapse' })[0]!);
+    fireEvent.click(screen.getByRole('button', { name: 'taskPair.brief_expand' }));
+    fireEvent.click(screen.getAllByRole('button', { name: 'taskPair.brief_collapse' })[1]!);
+    expect(view.container.querySelector('[aria-label="taskPair.brief_content"]')).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'taskPair.brief_expand' }));
     expect(requests).toEqual(['t1']);
   });

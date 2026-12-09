@@ -5112,5 +5112,20 @@ describe('GlobalTaskModeView', () => {
     expect(screen.queryByTestId('task-mode-ctx-reply-tsk_org_full_new')).toBeNull();
     expect(screen.queryByTestId('task-mode-ctx-cancel-tsk_org_full_new')).toBeNull();
     expect(screen.queryByTestId('task-mode-ctx-done-tsk_org_full_new')).toBeNull();
+
+    // Expanding shows bottom-left collapse button alongside .global-task-detail-actions and clicking it collapses cleanly
+    expect(screen.queryByTestId('task-mode-collapse-tsk_org_full_new')).toBeNull();
+    fireEvent.click(screen.getByTestId('task-mode-card-tsk_org_full_new'));
+    const details = screen.getByTestId('task-mode-details-tsk_org_full_new');
+    const bottomCollapse = screen.getByTestId('task-mode-collapse-tsk_org_full_new');
+    expect(bottomCollapse).toBeTruthy();
+    const footer = bottomCollapse.closest('.global-task-detail-footer');
+    expect(footer).not.toBeNull();
+    expect(footer?.querySelector('.global-task-detail-actions')).not.toBeNull();
+    expect(footer?.firstElementChild).toBe(bottomCollapse);
+    expect(details.contains(bottomCollapse)).toBe(true);
+    fireEvent.click(bottomCollapse);
+    expect(screen.queryByTestId('task-mode-details-tsk_org_full_new')).toBeNull();
+    expect(screen.queryByTestId('task-mode-collapse-tsk_org_full_new')).toBeNull();
   });
 });
