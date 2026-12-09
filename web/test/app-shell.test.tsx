@@ -23277,6 +23277,73 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 20000);
 
+  it('synchronizes imcodes_pro_theme_unlocked in localStorage and html.pro-unlocked across Pro transitions and preserves localStorage on unmount', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: false, active: false, verified: true })),
+          addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
+          syncCustomServers: vi.fn(async () => undefined),
+          updateLiveActivity: vi.fn(async () => undefined),
+        },
+      },
+    });
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    localStorage.setItem('imcodes_pro_theme_unlocked', '1');
+
+    try {
+      const { App } = await importApp();
+      const view = render(<App />);
+      try {
+        await screen.findByTestId('session-pane-deck_alpha_brain', {}, { timeout: 5000 });
+
+        await waitFor(() => {
+          expect(document.documentElement.classList.contains('pro-unlocked')).toBe(false);
+          expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('0');
+        });
+
+        await act(async () => {
+          window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: { unlocked: true, active: true, verified: true } }));
+        });
+        await waitFor(() => {
+          expect(document.documentElement.classList.contains('pro-unlocked')).toBe(true);
+          expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('1');
+        });
+
+        await act(async () => {
+          window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: { unlocked: false, active: false, verified: true } }));
+        });
+        await waitFor(() => {
+          expect(document.documentElement.classList.contains('pro-unlocked')).toBe(false);
+          expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('0');
+        });
+
+        await act(async () => {
+          window.dispatchEvent(new CustomEvent('imcodes:pro-entitlement-changed', { detail: { unlocked: true, active: true, verified: true } }));
+        });
+        await waitFor(() => {
+          expect(document.documentElement.classList.contains('pro-unlocked')).toBe(true);
+          expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('1');
+        });
+      } finally {
+        view.unmount();
+      }
+      expect(document.documentElement.classList.contains('pro-unlocked')).toBe(false);
+      expect(localStorage.getItem('imcodes_pro_theme_unlocked')).toBe('1');
+    } finally {
+      localStorage.removeItem('imcodes_pro_theme_unlocked');
+      document.documentElement.classList.remove('pro-unlocked');
+      nativeState.value = false;
+      vi.unstubAllGlobals();
+    }
+  }, 20000);
+
   it('forwards real-time latestBrainTexts detail onto running main sessions (excluding incognito) and prioritizes imcodes_lang', async () => {
     nativeState.value = true;
     getServerUrlMock.mockResolvedValue('http://localhost');

@@ -718,10 +718,15 @@ describe('LoginPage completionMode', () => {
 
   it('renders the Obsidian HUD brand logo above the login heading', () => {
     const { container } = render(<LoginPage serverUrl="https://app.im.codes" onLogin={vi.fn()} />);
-    const logo = container.querySelector('img.login-brand-logo') as HTMLImageElement | null;
+    const wrap = container.querySelector('.login-brand-logo-wrap');
+    const logo = container.querySelector('.login-brand-logo-wrap img.login-brand-logo') as HTMLImageElement | null;
+    const crown = container.querySelector('.login-brand-logo-wrap svg.login-brand-pro-crown');
+    expect(wrap).toBeTruthy();
     expect(logo).toBeTruthy();
     expect(logo?.getAttribute('src')).toBe('/imcodes-brand-logo.png');
     expect(logo?.getAttribute('aria-hidden')).toBe('true');
+    expect(crown).toBeTruthy();
+    expect(crown?.getAttribute('aria-hidden')).toBe('true');
     expect(screen.getByRole('heading', { name: 'IM.codes' })).toBeTruthy();
   });
 

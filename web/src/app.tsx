@@ -1367,6 +1367,12 @@ export function App() {
     detectExternalDocShareRouteToken(),
   );
 
+  useEffect(() => () => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.remove('pro-unlocked');
+    }
+  }, []);
+
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const syncExternalDocShareRoute = () => {
@@ -15627,9 +15633,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (typeof document === 'undefined') return;
     const root = document.documentElement;
     root.classList.toggle('pro-unlocked', proThemeUnlocked);
-    return () => {
-      root.classList.remove('pro-unlocked');
-    };
+    try {
+      window.localStorage.setItem('imcodes_pro_theme_unlocked', proThemeUnlocked ? '1' : '0');
+    } catch {
+      // Ignore storage access failures in restricted environments
+    }
   }, [proThemeUnlocked]);
   const handleOpenWorkspacePro = useCallback(() => {
     if (nativeProUnlocked) void openNativeProSettings();

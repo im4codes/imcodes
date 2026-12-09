@@ -967,13 +967,34 @@ export function LoginPage({
     <div class="login-page">
       <div class="login-card">
         <div class="login-brand">
-          <img
-            class="login-brand-logo"
-            src="/imcodes-brand-logo.png"
-            alt=""
-            aria-hidden="true"
-            draggable={false}
-          />
+          <div class="login-brand-logo-wrap">
+            <svg
+              class="login-brand-pro-crown"
+              viewBox="0 0 32 22"
+              fill="none"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path
+                d="M5.5 16.5L3.2 7l6.8 4.4L16 3.8l6 7.6L28.8 7l-2.3 9.5H5.5Z"
+                fill="#f5c451"
+                stroke="#fde68a"
+                stroke-width="1.2"
+                stroke-linejoin="round"
+              />
+              <rect x="6" y="17.8" width="20" height="2.4" rx="1.2" fill="#fbbf24" />
+              <circle cx="3.2" cy="6.4" r="1.3" fill="#fef3c7" />
+              <circle cx="16" cy="3.1" r="1.6" fill="#fef3c7" />
+              <circle cx="28.8" cy="6.4" r="1.3" fill="#fef3c7" />
+            </svg>
+            <img
+              class="login-brand-logo"
+              src="/imcodes-brand-logo.png"
+              alt=""
+              aria-hidden="true"
+              draggable={false}
+            />
+          </div>
           <h1>IM.codes</h1>
           <p class="login-subtitle">
             {addAccountMode ? t('account.add_account_subtitle') : t('login.subtitle')}

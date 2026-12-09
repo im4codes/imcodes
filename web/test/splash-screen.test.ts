@@ -124,4 +124,62 @@ describe('startup splash screen contract', () => {
     expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*backgroundColor:\s*'#0a0e1a'/s);
     expect(capacitorConfig).toMatch(/ios:\s*\{[^}]*backgroundColor:\s*'#0a0e1a'/s);
   });
+
+  it('applies Pro Crown + Obsidian-Gold splash styling synchronously only when imcodes_pro_theme_unlocked is 1', () => {
+    const scriptMatch = indexHtml.match(/<script>\s*([\s\S]*?)<\/script>\s*<\/head>/);
+    const bootstrapCode = scriptMatch?.[1] ?? '';
+    expect(bootstrapCode).toContain('imcodes_pro_theme_unlocked');
+    expect(indexHtml.indexOf('imcodes_pro_theme_unlocked')).toBeLessThan(indexHtml.indexOf('<div id="splash">'));
+
+    const runBootstrap = (stored: string | null) => {
+      const classes = new Set<string>();
+      const metaAttrs: Record<string, string> = { content: '#0a0e1a' };
+      const fakeDocument = {
+        documentElement: {
+          classList: {
+            add: (name: string) => classes.add(name),
+            contains: (name: string) => classes.has(name),
+          },
+        },
+        querySelector: (selector: string) => (
+          selector === 'meta[name="theme-color"]'
+            ? { setAttribute: (k: string, v: string) => { metaAttrs[k] = v; } }
+            : null
+        ),
+      };
+      const fakeWindow = {
+        localStorage: {
+          getItem: (key: string) => (key === 'imcodes_pro_theme_unlocked' ? stored : null),
+        },
+      };
+      new Function('window', 'document', bootstrapCode)(fakeWindow, fakeDocument);
+      return { classes, themeColor: metaAttrs.content };
+    };
+
+    const absentRes = runBootstrap(null);
+    expect(absentRes.classes.has('pro-unlocked')).toBe(false);
+    expect(absentRes.themeColor).toBe('#0a0e1a');
+
+    const zeroRes = runBootstrap('0');
+    expect(zeroRes.classes.has('pro-unlocked')).toBe(false);
+    expect(zeroRes.themeColor).toBe('#0a0e1a');
+
+    const proRes = runBootstrap('1');
+    expect(proRes.classes.has('pro-unlocked')).toBe(true);
+    expect(proRes.themeColor).toBe('#080b10');
+
+    expect(indexHtml).toContain('class="splash-avatar-wrap"');
+    expect(indexHtml).toContain('class="splash-pro-crown"');
+    expect(indexHtml).toContain('class="splash-pro-pill"');
+    expect(indexHtml).toMatch(/\.splash-pro-crown\s*\{[^}]*display:\s*none;/);
+    expect(indexHtml).toMatch(/\.splash-pro-pill\s*\{[^}]*display:\s*none;/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-pro-crown\s*\{[^}]*display:\s*block;/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-pro-pill\s*\{[^}]*display:\s*inline-flex;/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+#splash\s*\{[^}]*#080b10/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-dot\s*\{[^}]*color:\s*#f5c451/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-im\s*\{[^}]*color:\s*#fef3c7/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-beam::after\s*\{[^}]*#f5c451/);
+    expect(indexHtml).toMatch(/html\.pro-unlocked\s+\.splash-scan\s*\{[^}]*rgba\(245,\s*196,\s*81/);
+    expect(appSource).toContain("window.localStorage.setItem('imcodes_pro_theme_unlocked', proThemeUnlocked ? '1' : '0')");
+  });
 });

@@ -3097,4 +3097,13 @@ describe('styles.css regression contracts', () => {
     expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+[\s\S]*?\.mobile-server-menu\b[\s\S]*?border-color:\s*var\(--pro-gold-border\)/);
     expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+[\s\S]*?\.mobile-server-menu-server\.active:not\(\.pinned\)[\s\S]*?border-color:\s*var\(--pro-gold-border-strong\)/);
   });
+
+  it('gates login brand Pro crown and Obsidian-Gold logo overrides strictly behind html.pro-unlocked', () => {
+    const css = readFileSync(resolve(__dirname, '../src/styles.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(css).toMatch(/\.login-brand-pro-crown\s*\{[^}]*display:\s*none;/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.login-brand-pro-crown\s*\{[^}]*display:\s*block;/);
+    expect(css).toMatch(/html\.pro-unlocked\s+\.login-brand-logo\s*\{[^}]*border-color:\s*rgba\(245,\s*196,\s*81/);
+    const defaultLogoRule = css.match(/\.login-brand-logo\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(defaultLogoRule).not.toContain('245, 196, 81');
+  });
 });

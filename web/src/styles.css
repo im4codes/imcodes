@@ -5925,7 +5925,15 @@ html.pro-unlocked .voice-mic-auto-glyph {
   text-align: center;
   margin-bottom: 20px;
 }
+.login-brand-logo-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 12px;
+}
 .login-brand-logo {
+  display: block;
   width: 64px;
   height: 64px;
   border-radius: 22.37%;
@@ -5935,8 +5943,31 @@ html.pro-unlocked .voice-mic-auto-glyph {
   box-shadow:
     0 8px 22px rgba(0, 0, 0, 0.56),
     inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  margin-bottom: 12px;
   user-select: none;
+}
+.login-brand-pro-crown {
+  display: none;
+  position: absolute;
+  top: -12px;
+  left: 50%;
+  width: 28px;
+  height: 19px;
+  transform: translateX(-50%) rotate(-6deg);
+  pointer-events: none;
+  z-index: 2;
+  filter:
+    drop-shadow(0 2px 5px rgba(0, 0, 0, 0.72))
+    drop-shadow(0 0 10px rgba(245, 196, 81, 0.55));
+}
+html.pro-unlocked .login-brand-pro-crown {
+  display: block;
+}
+html.pro-unlocked .login-brand-logo {
+  border-color: rgba(245, 196, 81, 0.72);
+  box-shadow:
+    0 8px 24px rgba(0, 0, 0, 0.62),
+    0 0 18px rgba(245, 196, 81, 0.24),
+    inset 0 1px 0 rgba(254, 243, 199, 0.26);
 }
 .login-brand h1 { margin: 0 0 6px; }
 .login-subtitle { margin: 0; color: #94a3b8; font-size: 14px; text-align: center; }
