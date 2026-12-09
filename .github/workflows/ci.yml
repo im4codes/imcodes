@@ -1055,15 +1055,27 @@ jobs:
     outputs:
       app_version: ${{ steps.version.outputs.app_version }}
       controlled_node_matrix: ${{ steps.version.outputs.controlled_node_matrix }}
+      controlled_node_changed: ${{ steps.version.outputs.controlled_node_changed }}
+      controlled_node_version: ${{ steps.version.outputs.controlled_node_version }}
+      controlled_node_commit: ${{ steps.version.outputs.controlled_node_commit }}
+      controlled_node_input_hash: ${{ steps.version.outputs.controlled_node_input_hash }}
+      controlled_node_bundle_url: ${{ steps.version.outputs.controlled_node_bundle_url }}
+      controlled_node_bundle_sha256: ${{ steps.version.outputs.controlled_node_bundle_sha256 }}
       android_changed: ${{ steps.version.outputs.android_changed }}
+      android_input_hash: ${{ steps.version.outputs.android_input_hash }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION_PRIMARY }}
       - name: Resolve one version for server and all native node artifacts
         id: version
         env:
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          CONTROLLED_NODE_ARTIFACT_R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          IMCODES_LOCALE_DEFAULT_SERVERS: ${{ vars.IMCODES_LOCALE_DEFAULT_SERVERS || secrets.IMCODES_LOCALE_DEFAULT_SERVERS }}
         run: |
           set -euo pipefail
           COMMIT_COUNT=$(( $(git rev-list --count HEAD) + 5133 ))
@@ -1072,35 +1084,75 @@ jobs:
           else
             APP_VERSION="$(date -u +%Y.%-m).${COMMIT_COUNT}"
           fi
-          ANDROID_CHANGED="true"
-          if [ "${GITHUB_REF}" = "refs/heads/dev" ] && [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; then
-            BEFORE_SHA="${GITHUB_EVENT_BEFORE:-}"
-            HEAD_SHA="${GITHUB_SHA:-HEAD}"
-            if [[ "$BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]] \
-              && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] \
-              && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              CHANGED_FILES="$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA" 2>/dev/null || true)"
-              if [ -n "$CHANGED_FILES" ]; then
-                if printf '%s\n' "$CHANGED_FILES" | grep -Eq '^(web/|shared/|package(-lock)?\.json$|\.github/workflows/ci\.yml$)'; then
-                  ANDROID_CHANGED="true"
-                else
-                  ANDROID_CHANGED="false"
-                fi
+
+          R2_BASE_URL="${CONTROLLED_NODE_ARTIFACT_R2_BASE_URL:-https://dl.im.codes}"
+          R2_BASE_URL="${R2_BASE_URL%/}"
+          R2_PREFIX_CLEAN="${CONTROLLED_NODE_ARTIFACT_R2_PREFIX:-}"
+          R2_PREFIX_CLEAN="${R2_PREFIX_CLEAN#/}"
+          R2_PREFIX_CLEAN="${R2_PREFIX_CLEAN%/}"
+
+          CONTROLLED_NODE_COMPARE_URL="${CONTROLLED_NODE_COMPARE_URL_OVERRIDE:-}"
+          ANDROID_COMPARE_URL="${ANDROID_COMPARE_URL_OVERRIDE:-}"
+          if [ "${GITHUB_EVENT_NAME:-}" != "workflow_dispatch" ]; then
+            if [ "${GITHUB_REF:-}" = "refs/heads/dev" ] || [ "${GITHUB_REF:-}" = "refs/heads/master" ]; then
+              if [ "${GITHUB_REF:-}" = "refs/heads/dev" ]; then
+                R2_CHANNEL="dev"
+              else
+                R2_CHANNEL="master"
+              fi
+              if [ -z "$CONTROLLED_NODE_COMPARE_URL" ] && [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+                CONTROLLED_NODE_COMPARE_URL="${R2_BASE_URL}${R2_PREFIX_CLEAN:+/${R2_PREFIX_CLEAN}}/${R2_CHANNEL}/meta/controlled-node-meta.json"
+              fi
+              if [ -z "$ANDROID_COMPARE_URL" ] && [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+                ANDROID_COMPARE_URL="${R2_BASE_URL}${R2_PREFIX_CLEAN:+/${R2_PREFIX_CLEAN}}/${R2_CHANNEL}/android/latest.json"
               fi
             fi
           fi
+
+          CTRL_COMPARE_JSON="$(node scripts/controlled-node-inputs-hash.mjs --compare-url "$CONTROLLED_NODE_COMPARE_URL")"
+          ANDROID_COMPARE_JSON="$(node scripts/android-inputs-hash.mjs --extra-seed "${IMCODES_LOCALE_DEFAULT_SERVERS:-}" --compare-url "$ANDROID_COMPARE_URL")"
+          echo "Controlled-node hash comparison (${GITHUB_REF:-unknown}): $CTRL_COMPARE_JSON"
+          echo "Android hash comparison (${GITHUB_REF:-unknown}): $ANDROID_COMPARE_JSON"
+
           # Windows 2025 no longer includes the WDK/Inf2Cat tool required to
           # produce the signed IddCx catalog. Keep the release toolchain on
           # the current GitHub image that publishes WDK 10.1.26100.4202.
           CONTROLLED_NODE_MATRIX='[{"key":"linux","runner":"ubuntu-latest","artifact":"imcodes-node-linux"},{"key":"macos","runner":"macos-15-intel","artifact":"imcodes-node-macos"},{"key":"windows","runner":"windows-2022","artifact":"imcodes-node.exe"}]'
-          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
-          echo "controlled_node_matrix=${CONTROLLED_NODE_MATRIX}" >> "$GITHUB_OUTPUT"
-          echo "android_changed=${ANDROID_CHANGED}" >> "$GITHUB_OUTPUT"
+
+          APP_VERSION="$APP_VERSION" \
+          CONTROLLED_NODE_MATRIX="$CONTROLLED_NODE_MATRIX" \
+          CTRL_COMPARE_JSON="$CTRL_COMPARE_JSON" \
+          ANDROID_COMPARE_JSON="$ANDROID_COMPARE_JSON" \
+          node -e '
+            const fs = require("node:fs");
+            const ctrl = JSON.parse(process.env.CTRL_COMPARE_JSON);
+            const andr = JSON.parse(process.env.ANDROID_COMPARE_JSON);
+            const force = process.env.GITHUB_EVENT_NAME === "workflow_dispatch"
+              || (process.env.GITHUB_REF !== "refs/heads/dev" && process.env.GITHUB_REF !== "refs/heads/master");
+            let ctrlChanged = force ? true : Boolean(ctrl.changed);
+            if (!ctrlChanged && (!ctrl.remoteVersion || !ctrl.remoteSourceCommit || !ctrl.remoteBundleUrl || !ctrl.remoteBundleSha256)) {
+              ctrlChanged = true;
+            }
+            const andrChanged = force ? true : Boolean(andr.changed);
+            const lines = [
+              `app_version=${process.env.APP_VERSION}`,
+              `controlled_node_matrix=${process.env.CONTROLLED_NODE_MATRIX}`,
+              `controlled_node_changed=${String(ctrlChanged)}`,
+              `controlled_node_version=${ctrlChanged ? process.env.APP_VERSION : ctrl.remoteVersion}`,
+              `controlled_node_commit=${ctrlChanged ? (process.env.GITHUB_SHA || "") : ctrl.remoteSourceCommit}`,
+              `controlled_node_input_hash=${ctrl.localHash || ""}`,
+              `controlled_node_bundle_url=${ctrlChanged ? "" : ctrl.remoteBundleUrl}`,
+              `controlled_node_bundle_sha256=${ctrlChanged ? "" : ctrl.remoteBundleSha256}`,
+              `android_changed=${String(andrChanged)}`,
+              `android_input_hash=${andr.localHash || ""}`,
+            ];
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);
+          '
 
   controlled-node-executables:
     name: Controlled Node Executable (${{ matrix.key }})
     needs: [release_version, macos-unit-tests]
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
     runs-on: ${{ matrix.runner }}
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-8 min; the Windows leg may wait up to 250 min for the SDK producer (--wait-seconds 15000), then builds for up to 30).
     timeout-minutes: 330
@@ -1872,7 +1924,7 @@ jobs:
   controlled-node-compat-executable:
     name: Controlled Node Executable (Linux x64 glibc 2.17, headless)
     needs: [release_version]
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -1902,7 +1954,7 @@ jobs:
   controlled-node-edge-executables:
     name: Edge Controlled-Node Executables (${{ matrix.target }})
     needs: [release_version, macos-unit-tests]
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    if: (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && needs.release_version.outputs.controlled_node_changed == 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     env:
@@ -2054,7 +2106,27 @@ jobs:
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 4 min (2 runs seen); an image build + push).
     timeout-minutes: 45
     needs: [lint, typecheck, secret-scan, unit-tests, macos-unit-tests, windows-unit-tests, windows-conpty-tests, web-tests-unit, web-tests-components, web-chat-perf, server-tests, server-db-tests, e2e-tests, edge-node-tests, release_version, controlled-node-executables, controlled-node-compat-executable, controlled-node-edge-executables]
-    if: github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev'
+    if: >-
+      !cancelled()
+      && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      && needs.lint.result == 'success'
+      && needs.typecheck.result == 'success'
+      && needs.secret-scan.result == 'success'
+      && needs.unit-tests.result == 'success'
+      && needs.macos-unit-tests.result == 'success'
+      && needs.windows-unit-tests.result == 'success'
+      && needs.windows-conpty-tests.result == 'success'
+      && needs.web-tests-unit.result == 'success'
+      && needs.web-tests-components.result == 'success'
+      && needs.web-chat-perf.result == 'success'
+      && needs.server-tests.result == 'success'
+      && needs.server-db-tests.result == 'success'
+      && needs.e2e-tests.result == 'success'
+      && needs.edge-node-tests.result == 'success'
+      && needs.release_version.result == 'success'
+      && (needs.controlled-node-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-executables.result == 'skipped'))
+      && (needs.controlled-node-compat-executable.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-compat-executable.result == 'skipped'))
+      && (needs.controlled-node-edge-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-edge-executables.result == 'skipped'))
     outputs:
       npm_version: ${{ needs.release_version.outputs.app_version }}
     permissions:
@@ -2069,6 +2141,7 @@ jobs:
           fetch-depth: 0   # full history needed for git rev-list --count
 
       - name: Download controlled-node executables
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         uses: actions/download-artifact@v4
         with:
           pattern: controlled-node-*
@@ -2087,6 +2160,7 @@ jobs:
       # Windows node that runs it, but not on this Linux runner, and giving
       # it +x here is harmless either way).
       - name: Restore executable bits actions/download-artifact drops
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         run: |
           set -euo pipefail
           find server/controlled-node-artifacts -type f \
@@ -2096,6 +2170,7 @@ jobs:
             -exec chmod +x {} +
 
       - name: Verify controlled-node executable set
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
         run: |
@@ -2104,6 +2179,7 @@ jobs:
             imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
 
       - name: Verify native artifacts came from this exact source revision
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           RELEASE_COMMIT: ${{ github.sha }}
           RELEASE_VERSION: ${{ needs.release_version.outputs.app_version }}
@@ -2156,6 +2232,7 @@ jobs:
       # `remote_desktop_worker_not_built` to a macOS node that upgraded itself
       # expecting to find one.
       - name: Verify remote-desktop worker artifacts for every target
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
         run: |
@@ -2178,6 +2255,7 @@ jobs:
             server/controlled-node-artifacts "$IMCODES_BUILD_VERSION" linux x64
 
       - name: Verify daemon-runtime bundles for every desktop target
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
         run: |
@@ -2190,6 +2268,7 @@ jobs:
           done
 
       - name: Generate controlled-node release artifacts manifest and stage flat release assets
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
         env:
           IMCODES_BUILD_VERSION: ${{ needs.release_version.outputs.app_version }}
         run: |
@@ -2214,6 +2293,140 @@ jobs:
             test -s "dist-controlled-node-release/$f"
           done
           test -s "server/controlled-node-artifacts/desktop-release.manifest.json"
+
+      - name: Package slim controlled-node image bundle
+        id: slim_bundle
+        if: needs.release_version.outputs.controlled_node_changed == 'true'
+        run: |
+          set -euo pipefail
+          BUNDLE_JSON="$(node scripts/controlled-node-image-bundle.mjs package \
+            --artifacts-dir server/controlled-node-artifacts \
+            --out controlled-node-image-bundle.tar.gz)"
+          echo "Packaged slim bundle: $BUNDLE_JSON"
+          BUNDLE_JSON="$BUNDLE_JSON" node -e '
+            const fs = require("node:fs");
+            const data = JSON.parse(process.env.BUNDLE_JSON);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              `bundle_path=${data.bundlePath}`,
+              `bundle_sha256=${data.sha256}`,
+              `bundle_size_bytes=${data.sizeBytes}`,
+            ].join("\n") + "\n");
+          '
+
+      - name: Restore and verify cached controlled-node image bundle
+        if: needs.release_version.outputs.controlled_node_changed == 'false'
+        env:
+          CONTROLLED_NODE_VERSION: ${{ needs.release_version.outputs.controlled_node_version }}
+          CONTROLLED_NODE_COMMIT: ${{ needs.release_version.outputs.controlled_node_commit }}
+          CONTROLLED_NODE_BUNDLE_URL: ${{ needs.release_version.outputs.controlled_node_bundle_url }}
+          CONTROLLED_NODE_BUNDLE_SHA256: ${{ needs.release_version.outputs.controlled_node_bundle_sha256 }}
+          R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+        run: |
+          set -euo pipefail
+          test -n "${CONTROLLED_NODE_VERSION:-}"
+          test -n "${CONTROLLED_NODE_COMMIT:-}"
+          test -n "${CONTROLLED_NODE_BUNDLE_URL:-}"
+          test -n "${CONTROLLED_NODE_BUNDLE_SHA256:-}"
+          bundle_tmp="$(mktemp)"
+          trap 'rm -f "$bundle_tmp"' EXIT
+
+          downloaded=0
+          for attempt in 1 2 3; do
+            if curl -fsSL --max-time 120 "$CONTROLLED_NODE_BUNDLE_URL" -o "$bundle_tmp"; then
+              downloaded=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep "$((attempt * 5))"
+            fi
+          done
+
+          if [ "$downloaded" -ne 1 ] \
+            && [ -n "${R2_ACCOUNT_ID:-}" ] && [ -n "${R2_BUCKET:-}" ] \
+            && [ -n "${R2_ACCESS_KEY_ID:-}" ] && [ -n "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            prefix="${R2_PREFIX#/}"
+            prefix="${prefix%/}"
+            if [ "${GITHUB_REF:-}" = "refs/heads/dev" ]; then
+              r2_channel="dev"
+            else
+              r2_channel="master"
+            fi
+            s3_uri="s3://${R2_BUCKET}${prefix:+/${prefix}}/${r2_channel}/meta/controlled-node-image-bundle.tar.gz"
+            for attempt in 1 2 3; do
+              if AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+                AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+                AWS_DEFAULT_REGION="auto" \
+                aws s3 cp "$s3_uri" "$bundle_tmp" \
+                  --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com" \
+                  --no-progress; then
+                downloaded=1
+                break
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$((attempt * 5))"
+              fi
+            done
+          fi
+
+          if [ "$downloaded" -ne 1 ]; then
+            echo "::error::Failed to download cached controlled-node-image-bundle.tar.gz" >&2
+            exit 1
+          fi
+
+          node scripts/controlled-node-image-bundle.mjs restore \
+            --bundle "$bundle_tmp" \
+            --expected-sha256 "$CONTROLLED_NODE_BUNDLE_SHA256" \
+            --artifacts-dir server/controlled-node-artifacts
+
+          IMCODES_BUILD_VERSION="$CONTROLLED_NODE_VERSION" \
+            node scripts/node-exe-artifacts.mjs verify-set server/controlled-node-artifacts \
+            imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
+
+          node scripts/remote-desktop-worker-artifacts.mjs verify \
+            server/controlled-node-artifacts "$CONTROLLED_NODE_VERSION" win32 x64
+          node scripts/aidesk-ui-artifact.mjs verify \
+            server/controlled-node-artifacts/aidesk-local-ui/win32-x64 win32 x64 "$CONTROLLED_NODE_VERSION"
+          test -s server/controlled-node-artifacts/aidesk-local-ui/win32-x64/THIRD-PARTY-NOTICES.txt
+          for arch in arm64 x64; do
+            node scripts/remote-desktop-worker-artifacts.mjs verify \
+              server/controlled-node-artifacts "$CONTROLLED_NODE_VERSION" darwin "$arch"
+          done
+          node scripts/remote-desktop-worker-artifacts.mjs verify \
+            server/controlled-node-artifacts "$CONTROLLED_NODE_VERSION" linux x64
+
+          targets=(linux-x64 darwin-arm64 darwin-x64 win32-x64)
+          for target in "${targets[@]}"; do
+            node scripts/daemon-runtime-artifacts.mjs verify \
+              "server/controlled-node-artifacts/daemon-runtime/daemon-runtime-${target}.manifest.json" \
+              --expected-version "$CONTROLLED_NODE_VERSION"
+          done
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const root = "server/controlled-node-artifacts";
+            const expectedVer = process.env.CONTROLLED_NODE_VERSION;
+            const expectedCommit = process.env.CONTROLLED_NODE_COMMIT;
+            const prov = JSON.parse(fs.readFileSync(path.join(root, "release-provenance.json"), "utf8"));
+            if (prov.sourceCommit !== expectedCommit || prov.appVersion !== expectedVer) {
+              throw new Error(`cached release-provenance mismatch: got ${prov.sourceCommit}@${prov.appVersion}`);
+            }
+            const merged = JSON.parse(fs.readFileSync(path.join(root, "desktop-release.manifest.json"), "utf8"));
+            if (merged.releaseVersion !== expectedVer || merged.gitSha !== expectedCommit) {
+              throw new Error(`cached desktop-release.manifest.json mismatch: got ${merged.gitSha}@${merged.releaseVersion}`);
+            }
+            const releaseArtifacts = JSON.parse(fs.readFileSync(path.join(root, "release-artifacts-manifest.json"), "utf8"));
+            if (releaseArtifacts.version !== expectedVer) {
+              throw new Error(`cached release-artifacts-manifest.json version mismatch: got ${releaseArtifacts.version}`);
+            }
+            if (fs.existsSync(path.join(root, "installers"))) {
+              throw new Error("cached bundle must not include installers directory");
+            }
+          '
 
       - name: Get build timestamp
         id: ts
@@ -2342,30 +2555,30 @@ jobs:
             imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
           docker run --rm --entrypoint test imcodes-smoke:test -s /app/controlled-node-executables/release-artifacts-manifest.json
           docker run --rm --entrypoint node imcodes-smoke:test -e \
-            "const fs=require('node:fs'); const p=JSON.parse(fs.readFileSync('/app/controlled-node-executables/release-provenance.json','utf8')); if(p.sourceCommit!=='${{ github.sha }}'||p.appVersion!=='${{ needs.release_version.outputs.app_version }}') throw new Error('release provenance mismatch'); console.log('release provenance verified:',p.sourceCommit,p.appVersion)"
+            "const fs=require('node:fs'); const p=JSON.parse(fs.readFileSync('/app/controlled-node-executables/release-provenance.json','utf8')); if(p.sourceCommit!=='${{ needs.release_version.outputs.controlled_node_commit }}'||p.appVersion!=='${{ needs.release_version.outputs.controlled_node_version }}') throw new Error('release provenance mismatch'); console.log('release provenance verified:',p.sourceCommit,p.appVersion)"
           # Every target, named. This verifier defaults to the WINDOWS target
           # when none is given, so this final gate -- the last check before the
           # image ships -- passed on an image containing no macOS component set
           # at all.
           docker run --rm --entrypoint node imcodes-smoke:test \
             scripts/remote-desktop-worker-artifacts.mjs verify \
-            /app/controlled-node-executables "${{ needs.release_version.outputs.app_version }}" win32 x64
+            /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" win32 x64
           for f in aidesk-local-ui.exe aidesk-local-ui.manifest.json THIRD-PARTY-NOTICES.txt; do
             docker run --rm --entrypoint test imcodes-smoke:test -s "/app/controlled-node-executables/aidesk-local-ui/win32-x64/$f"
           done
           for arch in arm64 x64; do
             docker run --rm --entrypoint node imcodes-smoke:test \
               scripts/remote-desktop-worker-artifacts.mjs verify \
-              /app/controlled-node-executables "${{ needs.release_version.outputs.app_version }}" darwin "$arch"
+              /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" darwin "$arch"
           done
           # Linux: worker + manifest, exact entries, executable bit, strict manifest, size, sha256 and release version.
           docker run --rm --entrypoint node imcodes-smoke:test \
             scripts/remote-desktop-worker-artifacts.mjs verify \
-            /app/controlled-node-executables "${{ needs.release_version.outputs.app_version }}" linux x64
+            /app/controlled-node-executables "${{ needs.release_version.outputs.controlled_node_version }}" linux x64
           # Verify desktop release manifests & daemon-runtime manifests are shipped in image, while full installers & daemon-runtime archives are excluded.
           docker run --rm \
-            -e IMCODES_BUILD_VERSION="${{ needs.release_version.outputs.app_version }}" \
-            -e SOURCE_COMMIT="${{ github.sha }}" \
+            -e IMCODES_BUILD_VERSION="${{ needs.release_version.outputs.controlled_node_version }}" \
+            -e SOURCE_COMMIT="${{ needs.release_version.outputs.controlled_node_commit }}" \
             --entrypoint node imcodes-smoke:test -e "
             const fs = require('node:fs');
             const path = require('node:path');
@@ -2495,6 +2708,7 @@ jobs:
 
       - name: Sync controlled-node artifacts to R2 (optional)
         id: controlled_node_r2
+        if: ${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' }}
         env:
           R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
@@ -2525,10 +2739,104 @@ jobs:
           aws configure set default.s3.max_concurrent_requests 4
           R2_CHANNEL="$r2_channel" DIST_DIR="dist-controlled-node-release" node scripts/publish-controlled-node-r2.mjs
 
+      - name: Upload controlled-node slim image bundle and metadata to R2 (optional)
+        id: controlled_node_meta_r2
+        if: ${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_SECRET_ACCESS_KEY }}
+          R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
+          INPUT_HASH: ${{ needs.release_version.outputs.controlled_node_input_hash }}
+          RELEASE_VERSION: ${{ needs.release_version.outputs.app_version }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          BUNDLE_PATH: ${{ steps.slim_bundle.outputs.bundle_path }}
+          BUNDLE_SHA256: ${{ steps.slim_bundle.outputs.bundle_sha256 }}
+          BUNDLE_SIZE_BYTES: ${{ steps.slim_bundle.outputs.bundle_size_bytes }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_ACCOUNT_ID:-}" ] || [ -z "${R2_BUCKET:-}" ] || [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ]; then
+            echo "Optional R2 secrets not configured; skipping controlled-node meta R2 upload."
+            exit 0
+          fi
+          prefix="${R2_PREFIX#/}"
+          prefix="${prefix%/}"
+          if [ "${GITHUB_REF:-}" = "refs/heads/dev" ]; then
+            r2_channel="dev"
+          else
+            r2_channel="master"
+          fi
+          meta_file="$(mktemp)"
+          aws_config_file="$(mktemp)"
+          trap 'rm -f "$meta_file" "$aws_config_file"' EXIT
+          R2_CHANNEL="$r2_channel" META_FILE="$meta_file" node -e '
+            const fs = require("node:fs");
+            const meta = {
+              schemaVersion: 1,
+              channel: process.env.R2_CHANNEL,
+              inputHash: process.env.INPUT_HASH,
+              version: process.env.RELEASE_VERSION,
+              sourceCommit: process.env.SOURCE_COMMIT,
+              bundleFilename: "controlled-node-image-bundle.tar.gz",
+              bundleSha256: process.env.BUNDLE_SHA256,
+              bundleSizeBytes: Number(process.env.BUNDLE_SIZE_BYTES),
+              updatedAt: new Date().toISOString(),
+            };
+            fs.writeFileSync(process.env.META_FILE, JSON.stringify(meta, null, 2) + "\n");
+          '
+          export AWS_REQUEST_CHECKSUM_CALCULATION="when_required"
+          export AWS_RESPONSE_CHECKSUM_VALIDATION="when_required"
+          export AWS_CONFIG_FILE="$aws_config_file"
+          aws configure set default.s3.multipart_threshold 100MB
+          aws configure set default.s3.multipart_chunksize 64MB
+          aws configure set default.s3.max_concurrent_requests 4
+          endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          meta_prefix="${prefix:+${prefix}/}${r2_channel}/meta"
+          for pair in "${BUNDLE_PATH}:${meta_prefix}/controlled-node-image-bundle.tar.gz" "${meta_file}:${meta_prefix}/controlled-node-meta.json"; do
+            local_file="${pair%%:*}"
+            remote_key="${pair#*:}"
+            s3_uri="s3://${R2_BUCKET}/${remote_key}"
+            uploaded=0
+            for attempt in 1 2 3; do
+              if AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+                AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+                AWS_DEFAULT_REGION="auto" \
+                aws s3 cp "$local_file" "$s3_uri" \
+                  --cache-control "no-cache, max-age=0, must-revalidate" \
+                  --endpoint-url "$endpoint" \
+                  --no-progress; then
+                uploaded=1
+                break
+              fi
+              if [ "$attempt" -lt 3 ]; then
+                sleep "$((attempt * ${R2_SYNC_RETRY_DELAY_SECONDS:-5}))"
+              fi
+            done
+            if [ "$uploaded" -ne 1 ]; then
+              echo "Failed to upload ${remote_key} after 3 attempts" >&2
+              exit 1
+            fi
+            expected_size="$(wc -c < "$local_file" | tr -d '[:space:]')"
+            actual_size="$(AWS_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID" \
+              AWS_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY" \
+              AWS_DEFAULT_REGION="auto" \
+              aws s3api head-object \
+                --bucket "$R2_BUCKET" \
+                --key "$remote_key" \
+                --endpoint-url "$endpoint" \
+                --query ContentLength \
+                --output text)"
+            if [ "$actual_size" != "$expected_size" ]; then
+              echo "R2 head-object size mismatch for ${remote_key}: expected=${expected_size} actual=${actual_size}" >&2
+              exit 1
+            fi
+          done
+
       # A failure in either publishing destination should not block the other.
       - name: Publish controlled-node artifacts GitHub Release
         id: controlled_node_release
-        if: ${{ !cancelled() && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}
+        if: ${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.CONTROLLED_NODE_RELEASE_TAG }}
@@ -2590,7 +2898,7 @@ jobs:
     needs: [lint, typecheck, secret-scan, unit-tests, web-tests-unit, web-tests-components, server-tests, e2e-tests, release_version]
     if: >-
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/dev')
-      && (github.ref == 'refs/heads/master' || github.event_name == 'workflow_dispatch' || needs.release_version.outputs.android_changed == 'true')
+      && (github.event_name == 'workflow_dispatch' || needs.release_version.outputs.android_changed == 'true')
     permissions:
       contents: write
     env:
@@ -2817,6 +3125,7 @@ jobs:
           R2_PREFIX: ${{ vars.CONTROLLED_NODE_ARTIFACT_R2_PREFIX }}
           ANDROID_TAG: ${{ steps.version.outputs.tag }}
           ANDROID_BRANCH: ${{ github.ref_name }}
+          ANDROID_INPUT_HASH: ${{ needs.release_version.outputs.android_input_hash }}
         run: |
           set -euo pipefail
           if [ -z "${R2_ACCOUNT_ID:-}" ] || [ -z "${R2_BUCKET:-}" ] || [ -z "${R2_ACCESS_KEY_ID:-}" ] || [ -z "${R2_SECRET_ACCESS_KEY:-}" ]; then
@@ -2846,11 +3155,14 @@ jobs:
               .split("\n").find((l) => /\bversionCode\s+\d+/.test(l)) || "";
             const codeMatch = versionCodeLine.match(/\bversionCode\s+(\d+)/);
             const parsedVersionCode = codeMatch ? Number(codeMatch[1]) : undefined;
+            const rawInputHash = (process.env.ANDROID_INPUT_HASH || "").trim();
+            const resolvedInputHash = /^[0-9a-f]{64}$/i.test(rawInputHash) ? rawInputHash.toLowerCase() : undefined;
             const manifest = {
               schemaVersion: 1,
               tag: process.env.ANDROID_TAG,
               version: m ? m[1] : process.env.ANDROID_TAG,
               ...(Number.isSafeInteger(parsedVersionCode) && parsedVersionCode > 0 ? { versionCode: parsedVersionCode } : {}),
+              ...(resolvedInputHash ? { inputHash: resolvedInputHash } : {}),
               branch: process.env.ANDROID_BRANCH,
               updatedAt: new Date().toISOString(),
               files: {

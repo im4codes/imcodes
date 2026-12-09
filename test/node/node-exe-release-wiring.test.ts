@@ -1,10 +1,22 @@
 import { createHash } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile as execFileCb, execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 import { describe, expect, it } from 'vitest';
+const execFile = promisify(execFileCb);
+// @ts-expect-error ESM script module
+import { computeAndroidInputsHash } from '../../scripts/android-inputs-hash.mjs';
+// @ts-expect-error ESM script module
+import {
+  packageControlledNodeImageBundle,
+  restoreControlledNodeImageBundle,
+} from '../../scripts/controlled-node-image-bundle.mjs';
+// @ts-expect-error ESM script module
+import { computeControlledNodeInputsHash } from '../../scripts/controlled-node-inputs-hash.mjs';
 // @ts-expect-error ESM script module
 import { generateControlledNodeReleaseManifest } from '../../scripts/generate-controlled-node-manifest.mjs';
 // @ts-expect-error ESM script module
@@ -321,8 +333,8 @@ describe('controlled-node executable release wiring', () => {
     const smoke = workflow.indexOf('/app/controlled-node-executables');
     expect(smoke).toBeGreaterThan(-1);
     const smokeStep = workflow.slice(smoke, workflow.indexOf('\n      - name:', smoke));
-    expect(smokeStep).toContain('"${{ needs.release_version.outputs.app_version }}" win32 x64');
-    expect(smokeStep).toContain('"${{ needs.release_version.outputs.app_version }}" darwin "$arch"');
+    expect(smokeStep).toContain('"${{ needs.release_version.outputs.controlled_node_version }}" win32 x64');
+    expect(smokeStep).toContain('"${{ needs.release_version.outputs.controlled_node_version }}" darwin "$arch"');
 
     // The upload has to carry them, or the Docker job downloads a set that
     // never left the build runner.
@@ -964,7 +976,8 @@ describe('headless compatibility release wiring', () => {
     expect(dockerSteps.indexOf(ghReleaseStep!)).toBeLessThan(dockerSteps.indexOf(assetStep!));
     expect(r2Step?.id).toBe('controlled_node_r2');
     expect(ghReleaseStep?.id).toBe('controlled_node_release');
-    expect(ghReleaseStep?.if).toBe("${{ !cancelled() && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}");
+    expect(ghReleaseStep?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}");
+    expect(r2Step?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
     expect(assetStep?.if).toBe("${{ !cancelled() && steps.controlled_node_release.outcome == 'success' }}");
     expect(assetStep?.env).toEqual({
       GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}',
@@ -1471,5 +1484,271 @@ exit 0
     expect(edgeIntegration).toContain("hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY");
     const portForwardInterop = readFileSync('test/node/port-forward-edge-interop.integration.test.ts', 'utf8');
     expect(portForwardInterop).toContain("hostKey === 'macos' && !process.env.IMCODES_MACOS_SIGNING_IDENTITY");
+  });
+
+  it('skips unchanged controlled-node and Android APK builds safely via deterministic hash compare while guarding Docker', async () => {
+    const workflow = parseYaml(readFileSync('.github/workflows/ci.yml', 'utf8')) as {
+      jobs: {
+        release_version: {
+          outputs: Record<string, string>;
+          steps: Array<{ id?: string; run?: string }>;
+        };
+        'controlled-node-executables': { if?: string };
+        'controlled-node-compat-executable': { if?: string };
+        'controlled-node-edge-executables': { if?: string };
+        docker: {
+          if?: string;
+          steps: Array<{ name?: string; id?: string; if?: string; run?: string }>;
+        };
+        'android-release': {
+          if?: string;
+          steps: Array<{ name?: string; run?: string }>;
+        };
+      };
+    };
+
+    for (const key of [
+      'app_version',
+      'controlled_node_matrix',
+      'controlled_node_changed',
+      'controlled_node_version',
+      'controlled_node_commit',
+      'controlled_node_input_hash',
+      'controlled_node_bundle_url',
+      'controlled_node_bundle_sha256',
+      'android_changed',
+      'android_input_hash',
+    ]) {
+      expect(workflow.jobs.release_version.outputs[key]).toBe(`\${{ steps.version.outputs.${key} }}`);
+    }
+
+    for (const nativeJob of [
+      'controlled-node-executables',
+      'controlled-node-compat-executable',
+      'controlled-node-edge-executables',
+    ] as const) {
+      expect(workflow.jobs[nativeJob].if).toContain("needs.release_version.outputs.controlled_node_changed == 'true'");
+    }
+
+    const dockerIf = workflow.jobs.docker.if ?? '';
+    expect(dockerIf).toContain('!cancelled()');
+    for (const reqJob of [
+      'lint',
+      'typecheck',
+      'secret-scan',
+      'unit-tests',
+      'macos-unit-tests',
+      'windows-unit-tests',
+      'windows-conpty-tests',
+      'web-tests-unit',
+      'web-tests-components',
+      'web-chat-perf',
+      'server-tests',
+      'server-db-tests',
+      'e2e-tests',
+      'edge-node-tests',
+      'release_version',
+    ]) {
+      expect(dockerIf).toContain(`needs.${reqJob}.result == 'success'`);
+    }
+    for (const optJob of [
+      'controlled-node-executables',
+      'controlled-node-compat-executable',
+      'controlled-node-edge-executables',
+    ]) {
+      expect(dockerIf).toContain(
+        `(needs.${optJob}.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.${optJob}.result == 'skipped'))`,
+      );
+    }
+
+    const androidIf = workflow.jobs['android-release'].if ?? '';
+    expect(androidIf).toContain("github.event_name == 'workflow_dispatch'");
+    expect(androidIf).toContain("needs.release_version.outputs.android_changed == 'true'");
+    expect(androidIf).not.toMatch(/github\.ref == 'refs\/heads\/master'\s*\|\|\s*github\.event_name/);
+
+    const dockerSteps = workflow.jobs.docker.steps;
+    expect(dockerSteps.find((s) => s.name === 'Package slim controlled-node image bundle')?.if)
+      .toBe("needs.release_version.outputs.controlled_node_changed == 'true'");
+    const restoreStep = dockerSteps.find((s) => s.name === 'Restore and verify cached controlled-node image bundle');
+    expect(restoreStep?.if).toBe("needs.release_version.outputs.controlled_node_changed == 'false'");
+    expect(restoreStep?.run).toContain('node scripts/controlled-node-image-bundle.mjs restore');
+    expect(restoreStep?.run).toContain('node scripts/node-exe-artifacts.mjs verify-set server/controlled-node-artifacts');
+    expect(restoreStep?.run).toContain('node scripts/remote-desktop-worker-artifacts.mjs verify');
+    expect(restoreStep?.run).toContain('node scripts/daemon-runtime-artifacts.mjs verify');
+
+    const metaUploadStep = dockerSteps.find((s) => s.name === 'Upload controlled-node slim image bundle and metadata to R2 (optional)');
+    expect(metaUploadStep?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}");
+    expect(metaUploadStep?.run).toContain('controlled-node-image-bundle.tar.gz');
+    expect(metaUploadStep?.run).toContain('controlled-node-meta.json');
+
+    const smokeStep = dockerSteps.find((s) => s.name === 'Container startup smoke test');
+    expect(smokeStep?.run).toContain('needs.release_version.outputs.controlled_node_version');
+    expect(smokeStep?.run).toContain('needs.release_version.outputs.controlled_node_commit');
+
+    const versionStep = workflow.jobs.release_version.steps.find((s) => s.id === 'version');
+    expect(versionStep?.run).toBeTruthy();
+
+    const localCtrlHash = computeControlledNodeInputsHash();
+    const localAndroidHash = computeAndroidInputsHash();
+    const remoteVersion = '2026.12.9123-dev.55';
+    const remoteCommit = 'd'.repeat(40);
+    const remoteBundleSha = 'e'.repeat(64);
+
+    const server = createServer((req, res) => {
+      if (req.url === '/dev/meta/controlled-node-meta.json' || req.url === '/master/meta/controlled-node-meta.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          schemaVersion: 1,
+          inputHash: localCtrlHash,
+          version: req.url.startsWith('/dev/') ? remoteVersion : '2026.12.9123',
+          sourceCommit: remoteCommit,
+          bundleFilename: 'controlled-node-image-bundle.tar.gz',
+          bundleSha256: remoteBundleSha,
+          bundleSizeBytes: 98765,
+        }));
+        return;
+      }
+      if (req.url === '/dev/android/latest.json' || req.url === '/master/android/latest.json') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-v1.0.0',
+          version: '1.0.0',
+          inputHash: localAndroidHash,
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise()));
+    const addr = server.address();
+    const baseUrl = typeof addr === 'object' && addr ? `http://127.0.0.1:${addr.port}` : '';
+
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-ci-hash-step-'));
+    try {
+      const runVersion = async (extraEnv: Record<string, string>) => {
+        const outFile = join(tmpRoot, `out-${Math.random().toString(36).slice(2)}.txt`);
+        writeFileSync(outFile, '');
+        await execFile('bash', ['--noprofile', '--norc', '-c', versionStep!.run!], {
+          env: {
+            ...process.env,
+            GITHUB_RUN_NUMBER: '77',
+            GITHUB_SHA: 'a'.repeat(40),
+            GITHUB_OUTPUT: outFile,
+            ...extraEnv,
+          },
+        });
+        const entries: Record<string, string> = {};
+        for (const line of readFileSync(outFile, 'utf8').trim().split('\n')) {
+          const eq = line.indexOf('=');
+          if (eq > 0) entries[line.slice(0, eq)] = line.slice(eq + 1);
+        }
+        return entries;
+      };
+
+      // Matching remote hashes on both dev and master yield changed=false + remote version/commit reuse
+      for (const [ref, ch] of [['refs/heads/dev', 'dev'], ['refs/heads/master', 'master']] as const) {
+        const res = await runVersion({
+          GITHUB_REF: ref,
+          GITHUB_EVENT_NAME: 'push',
+          CONTROLLED_NODE_COMPARE_URL_OVERRIDE: `${baseUrl}/${ch}/meta/controlled-node-meta.json`,
+          ANDROID_COMPARE_URL_OVERRIDE: `${baseUrl}/${ch}/android/latest.json`,
+        });
+        expect(res.controlled_node_changed).toBe('false');
+        expect(res.controlled_node_version).toBe(ch === 'dev' ? remoteVersion : '2026.12.9123');
+        expect(res.controlled_node_commit).toBe(remoteCommit);
+        expect(res.controlled_node_bundle_url).toBe(`${baseUrl}/${ch}/meta/controlled-node-image-bundle.tar.gz`);
+        expect(res.controlled_node_bundle_sha256).toBe(remoteBundleSha);
+        expect(res.controlled_node_input_hash).toBe(localCtrlHash);
+        expect(res.android_changed).toBe('false');
+        expect(res.android_input_hash).toBe(localAndroidHash);
+      }
+
+      // workflow_dispatch and refs/heads/main force rebuild even if remote hashes match
+      for (const [ref, eventName] of [['refs/heads/master', 'workflow_dispatch'], ['refs/heads/main', 'push']] as const) {
+        const res = await runVersion({
+          GITHUB_REF: ref,
+          GITHUB_EVENT_NAME: eventName,
+          CONTROLLED_NODE_COMPARE_URL_OVERRIDE: `${baseUrl}/master/meta/controlled-node-meta.json`,
+          ANDROID_COMPARE_URL_OVERRIDE: `${baseUrl}/master/android/latest.json`,
+        });
+        expect(res.controlled_node_changed).toBe('true');
+        expect(res.controlled_node_version).toBe(res.app_version);
+        expect(res.controlled_node_commit).toBe('a'.repeat(40));
+        expect(res.android_changed).toBe('true');
+      }
+
+      // Sync Android APKs step includes inputHash in latest.json when ANDROID_INPUT_HASH is set
+      const androidRun = workflow.jobs['android-release'].steps.find((s) => s.name === 'Sync Android APKs to R2 (optional)')?.run;
+      expect(androidRun).toContain('ANDROID_INPUT_HASH');
+      expect(androidRun).toContain('inputHash');
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+      await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+    }
+  });
+
+  it('packages, verifies SHA-256 + safe entries, restores +x bits, and blocks tampered/unsafe tarballs in controlled-node-image-bundle', () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-bundle-test-'));
+    try {
+      const srcDir = join(tmpRoot, 'src-artifacts');
+      const outDir = join(tmpRoot, 'restored-artifacts');
+      mkdirSync(join(srcDir, 'daemon-runtime'), { recursive: true });
+      mkdirSync(join(srcDir, 'installers'), { recursive: true });
+      const binPath = join(srcDir, 'imcodes-node-linux');
+      writeFileSync(binPath, '#!/bin/sh\necho hi\n');
+      chmodSync(binPath, 0o644);
+      writeFileSync(join(srcDir, 'release-provenance.json'), '{"schemaVersion":1}\n');
+      writeFileSync(join(srcDir, 'daemon-runtime', 'daemon-runtime-linux-x64.manifest.json'), '{}');
+      writeFileSync(join(srcDir, 'daemon-runtime', 'daemon-runtime-linux-x64.tar.gz'), 'huge-archive');
+      writeFileSync(join(srcDir, 'installers', 'desktop.pkg'), 'huge-installer');
+
+      const bundleFile = join(tmpRoot, 'controlled-node-image-bundle.tar.gz');
+      const packaged = packageControlledNodeImageBundle({ artifactsDir: srcDir, outFile: bundleFile });
+      expect(packaged.sizeBytes).toBeGreaterThan(0);
+      expect(packaged.sha256).toMatch(/^[0-9a-f]{64}$/);
+
+      // Valid restore succeeds, drops installers & daemon-runtime archives, and sets +x on binaries (not JSON)
+      restoreControlledNodeImageBundle({
+        bundlePath: bundleFile,
+        expectedSha256: packaged.sha256,
+        artifactsDir: outDir,
+      });
+      expect(existsSync(join(outDir, 'imcodes-node-linux'))).toBe(true);
+      expect(existsSync(join(outDir, 'daemon-runtime', 'daemon-runtime-linux-x64.manifest.json'))).toBe(true);
+      expect(existsSync(join(outDir, 'installers'))).toBe(false);
+      expect(existsSync(join(outDir, 'daemon-runtime', 'daemon-runtime-linux-x64.tar.gz'))).toBe(false);
+      expect(statSync(join(outDir, 'imcodes-node-linux')).mode & 0o111).not.toBe(0);
+      expect(statSync(join(outDir, 'release-provenance.json')).mode & 0o111).toBe(0);
+
+      // SHA-256 mismatch fails closed BEFORE extraction
+      expect(() =>
+        restoreControlledNodeImageBundle({
+          bundlePath: bundleFile,
+          expectedSha256: '0'.repeat(64),
+          artifactsDir: join(tmpRoot, 'never-created'),
+        }),
+      ).toThrow(/bundle_sha256_mismatch/);
+      expect(existsSync(join(tmpRoot, 'never-created'))).toBe(false);
+
+      // Symlink tar archive fails closed
+      const evilSrc = join(tmpRoot, 'evil-src');
+      mkdirSync(evilSrc, { recursive: true });
+      symlinkSync('/etc/passwd', join(evilSrc, 'leak'));
+      const evilTar = join(tmpRoot, 'evil-symlink.tar.gz');
+      execFileSync('tar', ['-czf', evilTar, '-C', evilSrc, '.']);
+      const evilSha = createHash('sha256').update(readFileSync(evilTar)).digest('hex');
+      expect(() =>
+        restoreControlledNodeImageBundle({
+          bundlePath: evilTar,
+          expectedSha256: evilSha,
+          artifactsDir: join(tmpRoot, 'never-evil'),
+        }),
+      ).toThrow(/unsafe_tar_entry_type/);
+      expect(existsSync(join(tmpRoot, 'never-evil'))).toBe(false);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
