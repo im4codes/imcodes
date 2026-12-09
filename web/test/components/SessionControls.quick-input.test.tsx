@@ -1099,7 +1099,7 @@ describe('inline ^ controlled-node paste filtering', () => {
       fireEvent.input(input1);
       expect(view1.container.querySelector('.controls-machine-picker')).toBeTruthy();
 
-      fireEvent.compositionStart(input1);
+      fireEvent(input1, new CompositionEvent('compositionstart', { bubbles: true }));
       fireEvent.paste(input1, makePasteEvent(' offline '));
       expect(insertedPayloads.at(-1)).toBe(' offline ');
       expect(input1.textContent).toBe('^ offline ');
@@ -1114,7 +1114,7 @@ describe('inline ^ controlled-node paste filtering', () => {
       fireEvent.input(input2);
       expect(view2.container.querySelector('.controls-machine-picker')).toBeTruthy();
 
-      fireEvent.compositionStart(input2);
+      fireEvent(input2, new CompositionEvent('compositionstart', { bubbles: true }));
       fireEvent.paste(input2, makePasteEvent(' offline '));
       expect(input2.textContent).toBe('^ offline ');
       expect(view2.container.querySelector('.controls-machine-picker')).toBeNull();
