@@ -751,6 +751,43 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             expect(metrics.tabBarRadius).toBe('14px');
             expect(metrics.subBarRadius).toBe('14px');
             expect(metrics.mainBg).toBe('rgb(8, 11, 16)');
+
+            // Regression check: opening MobileServerMenu inside .mobile-server-switcher-wrap must NOT be clipped
+            // by header/wrapper overflow and its items must remain visible and hit-testable below the header.
+            const menuMetrics = await page.evaluate(() => {
+              const wrap = document.querySelector('.mobile-server-switcher-wrap') as HTMLElement;
+              const header = document.querySelector('.mobile-server-bar') as HTMLElement;
+              const menu = document.createElement('div');
+              menu.className = 'mobile-server-menu';
+              menu.innerHTML = '<div class="mobile-server-menu-body"><button type="button" class="mobile-server-menu-item mobile-server-menu-server" data-testid="mobile-server-menu-option">Server Two</button></div>';
+              wrap.appendChild(menu);
+
+              const headerRect = header.getBoundingClientRect();
+              const menuRect = menu.getBoundingClientRect();
+              const item = menu.querySelector('[data-testid="mobile-server-menu-option"]') as HTMLElement;
+              const itemRect = item.getBoundingClientRect();
+              const cx = itemRect.left + itemRect.width / 2;
+              const cy = itemRect.top + itemRect.height / 2;
+              const hit = document.elementFromPoint(cx, cy);
+              return {
+                wrapOverflow: getComputedStyle(wrap).overflowY,
+                headerHeightAfterMenu: headerRect.height,
+                docOverflowAfterMenu: document.documentElement.scrollWidth > window.innerWidth,
+                menuHeight: menuRect.height,
+                itemTop: itemRect.top,
+                itemBottom: itemRect.bottom,
+                itemHeight: itemRect.height,
+                headerBottom: headerRect.bottom,
+                hitInsideItem: Boolean(hit && (hit === item || item.contains(hit))),
+              };
+            });
+            expect(menuMetrics.wrapOverflow).toBe('visible');
+            expect(menuMetrics.headerHeightAfterMenu).toBeLessThanOrEqual(46);
+            expect(menuMetrics.docOverflowAfterMenu).toBe(false);
+            expect(menuMetrics.menuHeight).toBeGreaterThan(20);
+            expect(menuMetrics.itemTop).toBeGreaterThanOrEqual(menuMetrics.headerBottom);
+            expect(menuMetrics.itemHeight).toBeGreaterThanOrEqual(28);
+            expect(menuMetrics.hitInsideItem, `${viewport.width}px shared=${withSharedReturn} server menu item clickable`).toBe(true);
           } finally {
             await page.close();
           }

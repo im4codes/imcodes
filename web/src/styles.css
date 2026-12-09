@@ -33640,7 +33640,6 @@ html.native-ios-mac .global-task-mode-entry-btn {
   justify-content: center;
   flex: 1 1 auto;
   min-width: 0;
-  overflow: hidden;
 }
 
 .layout[data-non-developer-mode="true"] .mobile-server-btn {
