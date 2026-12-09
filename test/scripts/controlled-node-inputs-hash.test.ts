@@ -32,8 +32,15 @@ function createFixtureRepo(): string {
     'Cargo.lock': '# lock\n',
     'package.json': '{"name":"imcodes","version":"0.1.2"}\n',
     'package-lock.json': '{"lockfileVersion":3}\n',
+    '.cargo/config.toml': '[target.x86_64-pc-windows-msvc]\nrustflags = []\n',
+    '.github/workflows/ci.yml': 'name: CI\nenv:\n  NODE_VERSION_PRIMARY: "24"\n',
     '.github/actions/build-aidesk-ui/action.yml': 'name: build-aidesk-ui\n',
+    'config/default.yaml': 'daemon:\n  pollInterval: 1000\n',
+    'bin/imcodes-launch.sh': '#!/bin/sh\n',
     'scripts/build-node-exe.mjs': 'export {};\n',
+    'scripts/ci-apt-hardening.sh': '#!/bin/bash\n',
+    'scripts/ci-npm-ci.sh': '#!/bin/bash\nnpm ci\n',
+    'scripts/ci-retry.sh': '#!/bin/bash\n',
     'scripts/controlled-node-image-bundle.mjs': 'export {};\n',
     // Must be excluded from controlled-node hash:
     'src/daemon/service.test.ts': 'test();\n',
@@ -68,14 +75,21 @@ describe('controlled-node-inputs-hash', () => {
     const root = createFixtureRepo();
     const collected = collectControlledNodeInputFiles(root);
     expect(collected).toEqual([
+      '.cargo/config.toml',
       '.github/actions/build-aidesk-ui/action.yml',
+      '.github/workflows/ci.yml',
       'Cargo.lock',
       'Cargo.toml',
+      'bin/imcodes-launch.sh',
+      'config/default.yaml',
       'crates/imcodes-edge/src/main.rs',
       'native/macos-node/imcodes-node.entitlements',
       'package-lock.json',
       'package.json',
       'scripts/build-node-exe.mjs',
+      'scripts/ci-apt-hardening.sh',
+      'scripts/ci-npm-ci.sh',
+      'scripts/ci-retry.sh',
       'scripts/controlled-node-image-bundle.mjs',
       'shared/controlled-node-abi.ts',
       'src/agent/session-manager.ts',
@@ -116,7 +130,24 @@ describe('controlled-node-inputs-hash', () => {
     expect(afterDaemon).not.toBe(afterRust);
 
     rmSync(join(root, 'src/util/daemon.ts'));
-    expect(computeControlledNodeInputsHash({ repoRoot: root })).not.toBe(afterDaemon);
+    const afterDelete = computeControlledNodeInputsHash({ repoRoot: root });
+    expect(afterDelete).not.toBe(afterDaemon);
+
+    // Modifying CI build recipes, Cargo config, dependency install scripts, or runtime config/bin changes hash
+    writeFileSync(join(root, '.github/workflows/ci.yml'), 'name: CI\nenv:\n  NODE_VERSION_PRIMARY: "25"\n', 'utf8');
+    const afterCi = computeControlledNodeInputsHash({ repoRoot: root });
+    expect(afterCi).not.toBe(afterDelete);
+
+    writeFileSync(join(root, 'scripts/ci-npm-ci.sh'), '#!/bin/bash\nnpm ci --offline\n', 'utf8');
+    const afterNpmCi = computeControlledNodeInputsHash({ repoRoot: root });
+    expect(afterNpmCi).not.toBe(afterCi);
+
+    writeFileSync(join(root, '.cargo/config.toml'), '[target.x86_64-pc-windows-msvc]\nrustflags = ["-C", "opt-level=3"]\n', 'utf8');
+    const afterCargo = computeControlledNodeInputsHash({ repoRoot: root });
+    expect(afterCargo).not.toBe(afterNpmCi);
+
+    writeFileSync(join(root, 'config/default.yaml'), 'daemon:\n  pollInterval: 2000\n', 'utf8');
+    expect(computeControlledNodeInputsHash({ repoRoot: root })).not.toBe(afterCargo);
   });
 
   it('compares local hash against remote controlled-node-meta.json and fails open on missing/invalid/malformed metadata', async () => {

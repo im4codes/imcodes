@@ -11,12 +11,16 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { dirname, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { verifyDaemonRuntimeManifest } from './daemon-runtime-artifacts.mjs';
+import { normalizeNodeExeBuildVersion } from './node-exe-artifacts.mjs';
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+const COMMIT_RE = /^[0-9a-f]{40}$/i;
+const DESKTOP_TARGETS = Object.freeze(['linux-x64', 'darwin-arm64', 'darwin-x64', 'win32-x64']);
 const DATA_EXTENSIONS = new Set(['.json', '.zip', '.dmg', '.dll', '.cat', '.deb', '.pkg', '.iss', '.ps1', '.cmd', '.txt']);
 
 function isDataFile(fileName) {
@@ -162,6 +166,206 @@ export function restoreControlledNodeImageBundle({
   return { artifactsDir: absDir, sha256: actualSha256 };
 }
 
+function readJsonRegularSync(filePath) {
+  if (!existsSync(filePath)) {
+    throw new Error(`missing_bundle_manifest:${filePath}`);
+  }
+  const st = lstatSync(filePath);
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`unsafe_bundle_manifest:${filePath}`);
+  }
+  return {
+    json: JSON.parse(readFileSync(filePath, 'utf8')),
+    sha256: sha256FileSync(filePath),
+    sizeBytes: st.size,
+  };
+}
+
+function isSafeRelativeManifestPath(relPath) {
+  if (typeof relPath !== 'string' || !relPath || relPath.startsWith('/') || relPath.includes('\\') || relPath.includes('\0')) {
+    return false;
+  }
+  const parts = relPath.split('/');
+  return parts.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..') && relPath.endsWith('.manifest.json');
+}
+
+function collectManifestPathsSync(rootDir) {
+  const results = [];
+  const visit = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isSymbolicLink()) {
+        throw new Error(`unsafe_bundle_symlink:${full}`);
+      }
+      if (entry.isDirectory()) {
+        visit(full);
+      } else if (entry.isFile() && entry.name.endsWith('.manifest.json')) {
+        results.push(relative(rootDir, full).replaceAll('\\', '/'));
+      }
+    }
+  };
+  visit(rootDir);
+  return results.sort();
+}
+
+/**
+ * Verify a restored slim controlled-node image bundle against expected release
+ * version/commit, `release-provenance.json`, `desktop-release*.manifest.json`,
+ * `release-artifacts-manifest.json`, and `daemon-runtime/*.manifest.json`
+ * (without requiring `installers/` or `daemon-runtime/*.tar.gz|*.zip`).
+ */
+export async function verifyRestoredControlledNodeBundle({
+  artifactsDir = 'server/controlled-node-artifacts',
+  expectedVersion,
+  expectedCommit,
+} = {}) {
+  const absDir = resolve(artifactsDir);
+  if (!existsSync(absDir) || !statSync(absDir).isDirectory()) {
+    throw new Error(`missing_artifacts_dir:${absDir}`);
+  }
+  const normalizedVersion = normalizeNodeExeBuildVersion(expectedVersion);
+  const normalizedCommit = typeof expectedCommit === 'string' ? expectedCommit.trim().toLowerCase() : '';
+  if (!COMMIT_RE.test(normalizedCommit)) {
+    throw new Error(`invalid_expected_commit:${expectedCommit}`);
+  }
+  if (existsSync(join(absDir, 'installers'))) {
+    throw new Error('cached bundle must not include installers directory');
+  }
+
+  const drDir = join(absDir, 'daemon-runtime');
+  if (!existsSync(drDir) || !statSync(drDir).isDirectory()) {
+    throw new Error(`missing_daemon_runtime_dir:${drDir}`);
+  }
+  for (const entry of readdirSync(drDir)) {
+    if (entry.endsWith('.tar.gz') || entry.endsWith('.zip')) {
+      throw new Error(`cached bundle must not include daemon-runtime archive: ${entry}`);
+    }
+  }
+
+  const { json: prov } = readJsonRegularSync(join(absDir, 'release-provenance.json'));
+  if (!prov || prov.schemaVersion !== 1 || prov.sourceCommit !== normalizedCommit || prov.appVersion !== normalizedVersion) {
+    throw new Error(`cached release-provenance mismatch: got ${prov?.sourceCommit}@${prov?.appVersion}`);
+  }
+  if (!Array.isArray(prov.manifestFiles) || prov.manifestFiles.length < 5) {
+    throw new Error('cached release-provenance manifestFiles missing or incomplete');
+  }
+  const provMap = new Map();
+  for (const item of prov.manifestFiles) {
+    if (!item || typeof item !== 'object' || !isSafeRelativeManifestPath(item.path)
+      || typeof item.sha256 !== 'string' || !SHA256_RE.test(item.sha256)) {
+      throw new Error(`invalid_provenance_manifest_entry:${item?.path}`);
+    }
+    if (provMap.has(item.path)) {
+      throw new Error(`duplicate_provenance_manifest_entry:${item.path}`);
+    }
+    const targetPath = join(absDir, ...item.path.split('/'));
+    if (!existsSync(targetPath)) {
+      throw new Error(`missing_provenance_manifest:${item.path}`);
+    }
+    const st = lstatSync(targetPath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      throw new Error(`unsafe_provenance_manifest:${item.path}`);
+    }
+    const actualSha = sha256FileSync(targetPath);
+    if (actualSha !== item.sha256.toLowerCase()) {
+      throw new Error(`provenance_manifest_sha256_mismatch:${item.path}`);
+    }
+    provMap.set(item.path, actualSha);
+  }
+  for (const diskRelPath of collectManifestPathsSync(absDir)) {
+    if (diskRelPath === 'desktop-release.manifest.json') continue;
+    if (!provMap.has(diskRelPath)) {
+      throw new Error(`unrecorded_provenance_manifest:${diskRelPath}`);
+    }
+  }
+
+  const {
+    json: merged,
+    sha256: mergedSha256,
+    sizeBytes: mergedSizeBytes,
+  } = readJsonRegularSync(join(absDir, 'desktop-release.manifest.json'));
+  if (!merged || merged.schemaVersion !== 1 || merged.releaseVersion !== normalizedVersion
+    || typeof merged.gitSha !== 'string' || merged.gitSha.toLowerCase() !== normalizedCommit
+    || !merged.targets || typeof merged.targets !== 'object') {
+    throw new Error(`cached desktop-release.manifest.json mismatch: got ${merged?.gitSha}@${merged?.releaseVersion}`);
+  }
+
+  const { json: releaseArtifacts } = readJsonRegularSync(join(absDir, 'release-artifacts-manifest.json'));
+  if (!releaseArtifacts || releaseArtifacts.schemaVersion !== 1 || releaseArtifacts.version !== normalizedVersion
+    || !releaseArtifacts.artifacts || typeof releaseArtifacts.artifacts !== 'object') {
+    throw new Error(`cached release-artifacts-manifest.json version mismatch: got ${releaseArtifacts?.version}`);
+  }
+  const raMerged = releaseArtifacts.artifacts['desktop-release-manifest'];
+  if (!raMerged || raMerged.version !== normalizedVersion || raMerged.assetFilename !== 'desktop-release.manifest.json'
+    || raMerged.sha256 !== mergedSha256 || raMerged.sizeBytes !== mergedSizeBytes) {
+    throw new Error('cached release-artifacts-manifest.json desktop-release-manifest mismatch');
+  }
+
+  for (const target of DESKTOP_TARGETS) {
+    const [os, arch] = target.split('-');
+    const normOs = os === 'win32' ? 'win' : os === 'darwin' ? 'mac' : os;
+    const targetFileName = `desktop-release-${target}.manifest.json`;
+    const {
+      json: perTarget,
+      sha256: perTargetSha256,
+      sizeBytes: perTargetSizeBytes,
+    } = readJsonRegularSync(join(absDir, targetFileName));
+    if (!perTarget || perTarget.schemaVersion !== 1 || perTarget.releaseVersion !== normalizedVersion
+      || typeof perTarget.gitSha !== 'string' || perTarget.gitSha.toLowerCase() !== normalizedCommit
+      || !perTarget.targets?.[target]) {
+      throw new Error(`cached ${targetFileName} mismatch`);
+    }
+    const mergedTarget = merged.targets[target];
+    if (!mergedTarget) {
+      throw new Error(`cached desktop-release.manifest.json missing target: ${target}`);
+    }
+
+    const drManifestName = `daemon-runtime-${target}.manifest.json`;
+    const drManifestPath = join(drDir, drManifestName);
+    const drManifest = await verifyDaemonRuntimeManifest(drManifestPath, {
+      expectedVersion: normalizedVersion,
+      expectedOs: os,
+      expectedArch: arch,
+      expectedCommit: normalizedCommit,
+    });
+    const drManifestSha256 = sha256FileSync(drManifestPath);
+    const drManifestSizeBytes = statSync(drManifestPath).size;
+
+    const drComp = perTarget.targets[target].components?.['daemon-runtime'];
+    const mergedDrComp = mergedTarget.components?.['daemon-runtime'];
+    for (const comp of [drComp, mergedDrComp]) {
+      if (!comp || comp.fileName !== drManifest.artifact.fileName || comp.sha256 !== drManifest.artifact.sha256
+        || comp.sizeBytes !== drManifest.artifact.size || comp.version !== drManifest.build.version
+        || comp.manifestFileName !== drManifestName || comp.manifestSha256 !== drManifestSha256) {
+        throw new Error(`cached daemon-runtime desktop manifest mismatch for ${target}`);
+      }
+    }
+
+    const raDr = releaseArtifacts.artifacts[`daemon-runtime:${normOs}:${arch}`];
+    if (!raDr || raDr.version !== normalizedVersion || raDr.assetFilename !== drManifest.artifact.fileName
+      || raDr.sha256 !== drManifest.artifact.sha256 || raDr.sizeBytes !== drManifest.artifact.size) {
+      throw new Error(`cached release-artifacts-manifest daemon-runtime entry mismatch for ${target}`);
+    }
+    const raDrMan = releaseArtifacts.artifacts[`daemon-runtime-manifest:${normOs}:${arch}`];
+    if (!raDrMan || raDrMan.version !== normalizedVersion || raDrMan.assetFilename !== drManifestName
+      || raDrMan.sha256 !== drManifestSha256 || raDrMan.sizeBytes !== drManifestSizeBytes) {
+      throw new Error(`cached release-artifacts-manifest daemon-runtime-manifest entry mismatch for ${target}`);
+    }
+    const raDesktopMan = releaseArtifacts.artifacts[`desktop-release-manifest:${normOs}:${arch}`];
+    if (!raDesktopMan || raDesktopMan.version !== normalizedVersion || raDesktopMan.assetFilename !== targetFileName
+      || raDesktopMan.sha256 !== perTargetSha256 || raDesktopMan.sizeBytes !== perTargetSizeBytes) {
+      throw new Error(`cached release-artifacts-manifest desktop-release-manifest entry mismatch for ${target}`);
+    }
+  }
+
+  return {
+    artifactsDir: absDir,
+    version: normalizedVersion,
+    commit: normalizedCommit,
+    targets: [...DESKTOP_TARGETS],
+  };
+}
+
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   const opts = {};
@@ -171,6 +375,8 @@ function parseArgs(argv) {
     else if (arg === '--out' && i + 1 < rest.length) opts.outFile = rest[++i];
     else if (arg === '--bundle' && i + 1 < rest.length) opts.bundlePath = rest[++i];
     else if (arg === '--expected-sha256' && i + 1 < rest.length) opts.expectedSha256 = rest[++i];
+    else if (arg === '--expected-version' && i + 1 < rest.length) opts.expectedVersion = rest[++i];
+    else if (arg === '--expected-commit' && i + 1 < rest.length) opts.expectedCommit = rest[++i];
     else throw new Error(`Unknown argument: ${arg}`);
   }
   return { command, opts };
@@ -185,6 +391,11 @@ async function main() {
   }
   if (command === 'restore') {
     const result = restoreControlledNodeImageBundle(opts);
+    process.stdout.write(`${JSON.stringify(result)}\n`);
+    return;
+  }
+  if (command === 'verify-restored') {
+    const result = await verifyRestoredControlledNodeBundle(opts);
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return;
   }

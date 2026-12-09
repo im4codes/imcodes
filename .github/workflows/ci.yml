@@ -2382,6 +2382,7 @@ jobs:
             --expected-sha256 "$CONTROLLED_NODE_BUNDLE_SHA256" \
             --artifacts-dir server/controlled-node-artifacts
 
+          GITHUB_SHA="$CONTROLLED_NODE_COMMIT" \
           IMCODES_BUILD_VERSION="$CONTROLLED_NODE_VERSION" \
             node scripts/node-exe-artifacts.mjs verify-set server/controlled-node-artifacts \
             imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
@@ -2400,33 +2401,21 @@ jobs:
 
           targets=(linux-x64 darwin-arm64 darwin-x64 win32-x64)
           for target in "${targets[@]}"; do
+            target_os="${target%-*}"
+            target_arch="${target#*-}"
             node scripts/daemon-runtime-artifacts.mjs verify \
               "server/controlled-node-artifacts/daemon-runtime/daemon-runtime-${target}.manifest.json" \
-              --expected-version "$CONTROLLED_NODE_VERSION"
+              --expected-version "$CONTROLLED_NODE_VERSION" \
+              --expected-commit "$CONTROLLED_NODE_COMMIT" \
+              --os "$target_os" \
+              --arch "$target_arch" \
+              --manifest-only
           done
 
-          node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const root = "server/controlled-node-artifacts";
-            const expectedVer = process.env.CONTROLLED_NODE_VERSION;
-            const expectedCommit = process.env.CONTROLLED_NODE_COMMIT;
-            const prov = JSON.parse(fs.readFileSync(path.join(root, "release-provenance.json"), "utf8"));
-            if (prov.sourceCommit !== expectedCommit || prov.appVersion !== expectedVer) {
-              throw new Error(`cached release-provenance mismatch: got ${prov.sourceCommit}@${prov.appVersion}`);
-            }
-            const merged = JSON.parse(fs.readFileSync(path.join(root, "desktop-release.manifest.json"), "utf8"));
-            if (merged.releaseVersion !== expectedVer || merged.gitSha !== expectedCommit) {
-              throw new Error(`cached desktop-release.manifest.json mismatch: got ${merged.gitSha}@${merged.releaseVersion}`);
-            }
-            const releaseArtifacts = JSON.parse(fs.readFileSync(path.join(root, "release-artifacts-manifest.json"), "utf8"));
-            if (releaseArtifacts.version !== expectedVer) {
-              throw new Error(`cached release-artifacts-manifest.json version mismatch: got ${releaseArtifacts.version}`);
-            }
-            if (fs.existsSync(path.join(root, "installers"))) {
-              throw new Error("cached bundle must not include installers directory");
-            }
-          '
+          node scripts/controlled-node-image-bundle.mjs verify-restored \
+            --artifacts-dir server/controlled-node-artifacts \
+            --expected-version "$CONTROLLED_NODE_VERSION" \
+            --expected-commit "$CONTROLLED_NODE_COMMIT"
 
       - name: Get build timestamp
         id: ts
@@ -2550,7 +2539,10 @@ jobs:
           # other top-level eval failure surfaces here, before the image ships.
           docker run --rm --entrypoint node imcodes-smoke:test \
             -e "import('./dist/server/src/index.js').then(() => { console.log('OK: image loads cleanly'); process.exit(0); }).catch(e => { console.error('FAIL:', e.message); console.error(e.stack); process.exit(1); })"
-          docker run --rm --entrypoint node imcodes-smoke:test \
+          docker run --rm \
+            -e GITHUB_SHA="${{ needs.release_version.outputs.controlled_node_commit }}" \
+            -e IMCODES_BUILD_VERSION="${{ needs.release_version.outputs.controlled_node_version }}" \
+            --entrypoint node imcodes-smoke:test \
             scripts/node-exe-artifacts.mjs verify-set /app/controlled-node-executables \
             imcodes-node-linux imcodes-node-macos imcodes-node.exe imcodes-node-linux-glibc217
           docker run --rm --entrypoint test imcodes-smoke:test -s /app/controlled-node-executables/release-artifacts-manifest.json
@@ -2708,7 +2700,7 @@ jobs:
 
       - name: Sync controlled-node artifacts to R2 (optional)
         id: controlled_node_r2
-        if: ${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' }}
+        if: ${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}
         env:
           R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}
@@ -2741,7 +2733,7 @@ jobs:
 
       - name: Upload controlled-node slim image bundle and metadata to R2 (optional)
         id: controlled_node_meta_r2
-        if: ${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}
+        if: ${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}
         env:
           R2_ACCOUNT_ID: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ secrets.CONTROLLED_NODE_ARTIFACT_R2_BUCKET }}

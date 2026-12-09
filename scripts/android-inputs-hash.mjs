@@ -50,6 +50,9 @@ export const ANDROID_INPUT_FILES = Object.freeze([
   'web/.npmrc',
   'package.json',
   'package-lock.json',
+  '.github/workflows/ci.yml',
+  'scripts/ci-npm-ci.sh',
+  'scripts/ci-retry.sh',
 ]);
 
 const IGNORED_DIR_NAMES = new Set([

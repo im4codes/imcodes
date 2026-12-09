@@ -34,6 +34,7 @@ import {
   sanitizeBundleRelativePath,
   shouldKeepPackageLockEntry,
   verifyDaemonRuntimeArchive,
+  verifyDaemonRuntimeManifest,
   verifyExtractedDaemonRuntime,
   writeDaemonRuntimeJson,
 } from '../../scripts/daemon-runtime-artifacts.mjs';
@@ -1071,5 +1072,89 @@ describe('Windows .cmd/.bat command invocation resolution', () => {
       expect(wfText).toContain('lipo "$bin" -verify_arch "$EXPECTED_MACHO"');
       expect(wfText).toContain('codesign --verify --strict --verbose=2 "$SMOKE_ROOT/bin/node"');
     }
+  });
+
+  it('supports explicit manifest-only verification for slim bundles while keeping missing-archive failures in full mode', async () => {
+    const root = tempDir('imcodes-dr-manifest-only-');
+    const bundleRoot = join(root, 'bundle');
+    const outDir = join(root, 'out');
+    mkdirSync(outDir, { recursive: true });
+    createFakeBundle(bundleRoot, 'linux');
+
+    const opts = {
+      bundleRoot,
+      os: 'linux',
+      arch: 'x64',
+      nodeVersion: 'v24.16.0',
+      nodeProvider: 'official-node',
+      nodeArchive: 'node-v24.16.0-linux-x64.tar.gz',
+      nodeArchiveSha256: sha256('official-node-archive'),
+      buildCommit: 'f'.repeat(40),
+      buildVersion: '2026.12.9001',
+    };
+    const filesDoc = await createDaemonRuntimeFilesDocument(opts);
+    await writeDaemonRuntimeJson(join(bundleRoot, DAEMON_RUNTIME_FILES_FILENAME), filesDoc);
+    const archivePath = join(outDir, 'daemon-runtime-linux-x64.tar.gz');
+    createArchiveFromDir(bundleRoot, archivePath, 'tar.gz');
+    const { manifest } = await createDaemonRuntimeManifest({ ...opts, archivePath });
+    const manifestPath = join(outDir, 'daemon-runtime-linux-x64.manifest.json');
+    await writeDaemonRuntimeJson(manifestPath, manifest);
+
+    // Drop the archive to simulate a restored slim image bundle.
+    rmSync(archivePath);
+
+    // Default full verification must still fail closed on missing archive.
+    await expect(verifyDaemonRuntimeArchive(manifestPath, {
+      expectedVersion: '2026.12.9001',
+      expectedOs: 'linux',
+      expectedArch: 'x64',
+    })).rejects.toThrow(/ENOENT/);
+
+    // Explicit manifest-only verification passes when version, commit, os, arch, and shape match.
+    const verified = await verifyDaemonRuntimeManifest(manifestPath, {
+      expectedVersion: '2026.12.9001',
+      expectedCommit: 'f'.repeat(40),
+      expectedOs: 'linux',
+      expectedArch: 'x64',
+    });
+    expect(verified.artifact.fileName).toBe('daemon-runtime-linux-x64.tar.gz');
+
+    // CLI `--manifest-only` passes on slim manifests and rejects mismatched version/commit/os/arch.
+    const cliScript = join(process.cwd(), 'scripts', 'daemon-runtime-artifacts.mjs');
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        cliScript,
+        'verify',
+        manifestPath,
+        '--expected-version',
+        '2026.12.9001',
+        '--expected-commit',
+        'f'.repeat(40),
+        '--os',
+        'linux',
+        '--arch',
+        'x64',
+        '--manifest-only',
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(stdout).toContain('verified manifest daemon-runtime-linux-x64.tar.gz');
+
+    await expect(verifyDaemonRuntimeManifest(manifestPath, {
+      expectedVersion: '2026.12.9999',
+    })).rejects.toThrow(/version mismatch/);
+
+    await expect(verifyDaemonRuntimeManifest(manifestPath, {
+      expectedCommit: '0'.repeat(40),
+    })).rejects.toThrow(/commit mismatch/);
+
+    await expect(verifyDaemonRuntimeManifest(manifestPath, {
+      expectedOs: 'darwin',
+    })).rejects.toThrow(/os mismatch/);
+
+    await expect(verifyDaemonRuntimeManifest(manifestPath, {
+      expectedArch: 'arm64',
+    })).rejects.toThrow(/arch mismatch/);
   });
 });

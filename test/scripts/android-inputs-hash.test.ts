@@ -33,6 +33,9 @@ function createFixtureRepo(): string {
     'shared/locale-default-servers.ts': 'export const locales = [];\n',
     'package.json': '{"name":"imcodes"}\n',
     'package-lock.json': '{"lockfileVersion":3}\n',
+    '.github/workflows/ci.yml': 'name: CI\nenv:\n  NODE_VERSION_PRIMARY: "24"\n',
+    'scripts/ci-npm-ci.sh': '#!/bin/bash\nnpm ci\n',
+    'scripts/ci-retry.sh': '#!/bin/bash\n',
     // Must be excluded from Android build hash:
     'web/test/app-shell.test.tsx': 'test();\n',
     'web/src/components/ChatView.test.tsx': 'test();\n',
@@ -69,8 +72,11 @@ describe('android-inputs-hash', () => {
     const root = createFixtureRepo();
     const collected = collectAndroidInputFiles(root);
     expect(collected).toEqual([
+      '.github/workflows/ci.yml',
       'package-lock.json',
       'package.json',
+      'scripts/ci-npm-ci.sh',
+      'scripts/ci-retry.sh',
       'shared/locale-default-servers.ts',
       'web/android/app/build.gradle',
       'web/android/build.gradle',
@@ -122,7 +128,20 @@ describe('android-inputs-hash', () => {
     expect(afterGradle).not.toBe(afterWebSrc);
 
     rmSync(join(root, 'web/patches/cap.patch'));
-    expect(computeAndroidInputsHash({ repoRoot: root })).not.toBe(afterGradle);
+    const afterDelete = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterDelete).not.toBe(afterGradle);
+
+    // Modifying CI build recipes or dependency/retry scripts changes Android hash
+    writeFileSync(join(root, '.github/workflows/ci.yml'), 'name: CI\nenv:\n  NODE_VERSION_PRIMARY: "25"\n', 'utf8');
+    const afterCi = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterCi).not.toBe(afterDelete);
+
+    writeFileSync(join(root, 'scripts/ci-npm-ci.sh'), '#!/bin/bash\nnpm ci --offline\n', 'utf8');
+    const afterNpmCi = computeAndroidInputsHash({ repoRoot: root });
+    expect(afterNpmCi).not.toBe(afterCi);
+
+    writeFileSync(join(root, 'scripts/ci-retry.sh'), '#!/bin/bash\nexit 0\n', 'utf8');
+    expect(computeAndroidInputsHash({ repoRoot: root })).not.toBe(afterNpmCi);
   });
 
   it('compares local hash against remote android/latest.json and fails open when inputHash is absent or unreachable', async () => {

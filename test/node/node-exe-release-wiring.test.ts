@@ -14,6 +14,7 @@ import { computeAndroidInputsHash } from '../../scripts/android-inputs-hash.mjs'
 import {
   packageControlledNodeImageBundle,
   restoreControlledNodeImageBundle,
+  verifyRestoredControlledNodeBundle,
 } from '../../scripts/controlled-node-image-bundle.mjs';
 // @ts-expect-error ESM script module
 import { computeControlledNodeInputsHash } from '../../scripts/controlled-node-inputs-hash.mjs';
@@ -977,7 +978,7 @@ describe('headless compatibility release wiring', () => {
     expect(r2Step?.id).toBe('controlled_node_r2');
     expect(ghReleaseStep?.id).toBe('controlled_node_release');
     expect(ghReleaseStep?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}");
-    expect(r2Step?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
+    expect(r2Step?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
     expect(assetStep?.if).toBe("${{ !cancelled() && steps.controlled_node_release.outcome == 'success' }}");
     expect(assetStep?.env).toEqual({
       GH_TOKEN: '${{ secrets.GITHUB_TOKEN }}',
@@ -1572,18 +1573,62 @@ exit 0
     const restoreStep = dockerSteps.find((s) => s.name === 'Restore and verify cached controlled-node image bundle');
     expect(restoreStep?.if).toBe("needs.release_version.outputs.controlled_node_changed == 'false'");
     expect(restoreStep?.run).toContain('node scripts/controlled-node-image-bundle.mjs restore');
+    expect(restoreStep?.run).toContain('GITHUB_SHA="$CONTROLLED_NODE_COMMIT"');
     expect(restoreStep?.run).toContain('node scripts/node-exe-artifacts.mjs verify-set server/controlled-node-artifacts');
     expect(restoreStep?.run).toContain('node scripts/remote-desktop-worker-artifacts.mjs verify');
     expect(restoreStep?.run).toContain('node scripts/daemon-runtime-artifacts.mjs verify');
+    expect(restoreStep?.run).toContain('--manifest-only');
+    expect(restoreStep?.run).toContain('node scripts/controlled-node-image-bundle.mjs verify-restored');
 
+    const r2UploadStep = dockerSteps.find((s) => s.name === 'Sync controlled-node artifacts to R2 (optional)');
+    expect(r2UploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
     const metaUploadStep = dockerSteps.find((s) => s.name === 'Upload controlled-node slim image bundle and metadata to R2 (optional)');
-    expect(metaUploadStep?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}");
+    expect(metaUploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}");
     expect(metaUploadStep?.run).toContain('controlled-node-image-bundle.tar.gz');
     expect(metaUploadStep?.run).toContain('controlled-node-meta.json');
+
+    const ghReleaseStep = dockerSteps.find((s) => s.name === 'Publish controlled-node artifacts GitHub Release');
+    const ghAssetStep = dockerSteps.find((s) => s.name === 'Upload and verify controlled-node GitHub Release assets');
+    const evaluatePublishPlan = (opts: {
+      cancelled: boolean;
+      upstreamSuccess: boolean;
+      changed: 'true' | 'false';
+      r2ExecutionOutcome?: 'success' | 'failure';
+      ghReleaseExecutionOutcome?: 'success' | 'failure';
+    }) => {
+      const r2Condition = !opts.cancelled && opts.upstreamSuccess && opts.changed === 'true';
+      expect(r2UploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' }}");
+      const r2Outcome = r2Condition ? (opts.r2ExecutionOutcome ?? 'success') : 'skipped';
+
+      const metaCondition = !opts.cancelled && opts.upstreamSuccess && r2Outcome !== 'failure' && opts.changed === 'true' && r2Outcome === 'success';
+      expect(metaUploadStep?.if).toBe("${{ success() && needs.release_version.outputs.controlled_node_changed == 'true' && steps.controlled_node_r2.outcome == 'success' }}");
+
+      const ghCondition = !opts.cancelled && opts.changed === 'true' && (r2Outcome === 'success' || r2Outcome === 'failure');
+      expect(ghReleaseStep?.if).toBe("${{ !cancelled() && needs.release_version.outputs.controlled_node_changed == 'true' && (steps.controlled_node_r2.outcome == 'success' || steps.controlled_node_r2.outcome == 'failure') }}");
+      const ghOutcome = ghCondition ? (opts.ghReleaseExecutionOutcome ?? 'success') : 'skipped';
+
+      const assetCondition = !opts.cancelled && ghOutcome === 'success';
+      expect(ghAssetStep?.if).toBe("${{ !cancelled() && steps.controlled_node_release.outcome == 'success' }}");
+      return { r2Runs: r2Condition, metaRuns: metaCondition, ghRuns: ghCondition, assetsRun: assetCondition };
+    };
+
+    // Upstream Docker smoke/push failure blocks R2, meta, and GitHub Release
+    expect(evaluatePublishPlan({ cancelled: false, upstreamSuccess: false, changed: 'true' }))
+      .toEqual({ r2Runs: false, metaRuns: false, ghRuns: false, assetsRun: false });
+    // Normal changed build publishes R2 -> meta -> GitHub Release
+    expect(evaluatePublishPlan({ cancelled: false, upstreamSuccess: true, changed: 'true', r2ExecutionOutcome: 'success' }))
+      .toEqual({ r2Runs: true, metaRuns: true, ghRuns: true, assetsRun: true });
+    // R2 failure skips meta upload but still attempts independent GitHub Release
+    expect(evaluatePublishPlan({ cancelled: false, upstreamSuccess: true, changed: 'true', r2ExecutionOutcome: 'failure' }))
+      .toEqual({ r2Runs: true, metaRuns: false, ghRuns: true, assetsRun: true });
+    // Unchanged controlled-node skips all publishing steps
+    expect(evaluatePublishPlan({ cancelled: false, upstreamSuccess: true, changed: 'false' }))
+      .toEqual({ r2Runs: false, metaRuns: false, ghRuns: false, assetsRun: false });
 
     const smokeStep = dockerSteps.find((s) => s.name === 'Container startup smoke test');
     expect(smokeStep?.run).toContain('needs.release_version.outputs.controlled_node_version');
     expect(smokeStep?.run).toContain('needs.release_version.outputs.controlled_node_commit');
+    expect(smokeStep?.run).toContain('-e GITHUB_SHA="${{ needs.release_version.outputs.controlled_node_commit }}"');
 
     const versionStep = workflow.jobs.release_version.steps.find((s) => s.id === 'version');
     expect(versionStep?.run).toBeTruthy();
@@ -1747,6 +1792,283 @@ exit 0
         }),
       ).toThrow(/unsafe_tar_entry_type/);
       expect(existsSync(join(tmpRoot, 'never-evil'))).toBe(false);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('round-trips a realistic slim bundle through package, restore, manifest-only daemon-runtime verify, and verify-restored', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-slim-reuse-e2e-'));
+    try {
+      const srcDir = join(tmpRoot, 'src-artifacts');
+      const outDir = join(tmpRoot, 'restored-artifacts');
+      mkdirSync(join(srcDir, 'daemon-runtime'), { recursive: true });
+      mkdirSync(join(srcDir, 'installers'), { recursive: true });
+
+      const version = '2026.12.9123-dev.4';
+      const commit = 'b'.repeat(40);
+      const runnerCommit = 'c'.repeat(40);
+      const shaHex = (v: string | Buffer) => createHash('sha256').update(v).digest('hex');
+
+      const targets = [
+        { target: 'linux-x64', os: 'linux', arch: 'x64', normOs: 'linux', ext: 'tar.gz', nodeRel: 'bin/node' },
+        { target: 'darwin-arm64', os: 'darwin', arch: 'arm64', normOs: 'mac', ext: 'tar.gz', nodeRel: 'bin/node' },
+        { target: 'darwin-x64', os: 'darwin', arch: 'x64', normOs: 'mac', ext: 'tar.gz', nodeRel: 'bin/node' },
+        { target: 'win32-x64', os: 'win32', arch: 'x64', normOs: 'win', ext: 'zip', nodeRel: 'node.exe' },
+      ] as const;
+
+      const desktopTargets: Record<string, unknown> = {};
+      const raArtifacts: Record<string, unknown> = {};
+      const manifestFiles: Array<{ path: string; sha256: string }> = [];
+
+      // Minimal valid controlled-node executable + manifest for verify-set with overridden GITHUB_SHA
+      const nodeBinPath = join(srcDir, 'imcodes-node-linux');
+      const nodeBytes = Buffer.from('#!/bin/sh\necho node\n');
+      writeFileSync(nodeBinPath, nodeBytes);
+      const helperPath = join(srcDir, 'computer-use-helper', 'linux-x64', 'open-computer-use');
+      mkdirSync(join(helperPath, '..'), { recursive: true });
+      writeFileSync(helperPath, 'helper-bin');
+      const nodeManifest = {
+        schemaVersion: 1,
+        artifact: { fileName: 'imcodes-node-linux', os: 'linux', arch: 'x64', size: nodeBytes.length, sha256: shaHex(nodeBytes) },
+        computerUseHelper: {
+          relativePath: 'computer-use-helper/linux-x64/open-computer-use',
+          size: Buffer.byteLength('helper-bin'),
+          sha256: shaHex('helper-bin'),
+        },
+        toolchain: {
+          nodeVersion: 'v24.16.0',
+          nodeArchive: 'node-v24.16.0-linux-x64.tar.gz',
+          nodeArchiveSha256: 'd'.repeat(64),
+          postjectVersion: '1.0.0-alpha.6',
+        },
+        build: { commit, version },
+      };
+      const nodeManifestPath = join(srcDir, 'imcodes-node-linux.manifest.json');
+      writeFileSync(nodeManifestPath, `${JSON.stringify(nodeManifest, null, 2)}\n`);
+      manifestFiles.push({ path: 'imcodes-node-linux.manifest.json', sha256: shaHex(readFileSync(nodeManifestPath)) });
+
+      for (const t of targets) {
+        const drArchiveName = `daemon-runtime-${t.target}.${t.ext}`;
+        const drArchiveBytes = Buffer.from(`fake-archive-${t.target}`);
+        writeFileSync(join(srcDir, 'daemon-runtime', drArchiveName), drArchiveBytes);
+
+        const drManifest = {
+          schemaVersion: 1,
+          artifact: {
+            fileName: drArchiveName,
+            format: t.ext,
+            os: t.os,
+            arch: t.arch,
+            size: drArchiveBytes.length,
+            sha256: shaHex(drArchiveBytes),
+          },
+          entrypoint: { node: t.nodeRel, script: 'package/dist/src/index.js' },
+          toolchain: {
+            nodeVersion: 'v24.16.0',
+            nodeProvider: 'official-node',
+            nodeArchive: `node-v24.16.0-${t.target}.${t.ext}`,
+            nodeArchiveSha256: 'a'.repeat(64),
+          },
+          build: { commit, version },
+          totalUncompressedBytes: 20,
+          fileCount: 2,
+          files: [
+            { path: t.nodeRel, size: 10, sha256: '1'.repeat(64), executable: true },
+            { path: 'package/dist/src/index.js', size: 10, sha256: '2'.repeat(64), executable: false },
+          ],
+        };
+        const drManifestRel = `daemon-runtime/daemon-runtime-${t.target}.manifest.json`;
+        const drManifestPath = join(srcDir, drManifestRel);
+        writeFileSync(drManifestPath, `${JSON.stringify(drManifest, null, 2)}\n`);
+        const drManifestBytes = readFileSync(drManifestPath);
+        const drManifestSha = shaHex(drManifestBytes);
+        manifestFiles.push({ path: drManifestRel, sha256: drManifestSha });
+
+        const targetBundle = {
+          target: t.target,
+          os: t.os,
+          arch: t.arch,
+          components: {
+            'daemon-runtime': {
+              component: 'daemon-runtime',
+              version,
+              fileName: drArchiveName,
+              relativePath: `daemon-runtime/${drArchiveName}`,
+              sha256: drManifest.artifact.sha256,
+              sizeBytes: drArchiveBytes.length,
+              manifestFileName: `daemon-runtime-${t.target}.manifest.json`,
+              manifestSha256: drManifestSha,
+              compat: { os: t.os, arch: t.arch, nodeVersion: 'v24.16.0' },
+            },
+          },
+        };
+        desktopTargets[t.target] = targetBundle;
+
+        const targetReleaseFile = `desktop-release-${t.target}.manifest.json`;
+        const targetReleasePath = join(srcDir, targetReleaseFile);
+        writeFileSync(targetReleasePath, `${JSON.stringify({
+          schemaVersion: 1,
+          releaseVersion: version,
+          gitSha: commit,
+          generatedAt: '2026-12-09T00:00:00.000Z',
+          targets: { [t.target]: targetBundle },
+        }, null, 2)}\n`);
+        const targetReleaseBytes = readFileSync(targetReleasePath);
+        manifestFiles.push({ path: targetReleaseFile, sha256: shaHex(targetReleaseBytes) });
+
+        raArtifacts[`daemon-runtime:${t.normOs}:${t.arch}`] = {
+          asset: 'daemon-runtime',
+          assetFilename: drArchiveName,
+          sha256: drManifest.artifact.sha256,
+          sizeBytes: drArchiveBytes.length,
+          version,
+          os: t.normOs,
+          arch: t.arch,
+        };
+        raArtifacts[`daemon-runtime-manifest:${t.normOs}:${t.arch}`] = {
+          asset: 'daemon-runtime-manifest',
+          assetFilename: `daemon-runtime-${t.target}.manifest.json`,
+          sha256: drManifestSha,
+          sizeBytes: drManifestBytes.length,
+          version,
+          os: t.normOs,
+          arch: t.arch,
+        };
+        raArtifacts[`desktop-release-manifest:${t.normOs}:${t.arch}`] = {
+          asset: 'desktop-release-manifest',
+          assetFilename: targetReleaseFile,
+          sha256: shaHex(targetReleaseBytes),
+          sizeBytes: targetReleaseBytes.length,
+          version,
+          os: t.normOs,
+          arch: t.arch,
+        };
+      }
+
+      manifestFiles.sort((a, b) => a.path.localeCompare(b.path));
+      writeFileSync(join(srcDir, 'release-provenance.json'), `${JSON.stringify({
+        schemaVersion: 1,
+        sourceCommit: commit,
+        appVersion: version,
+        manifestFiles,
+      }, null, 2)}\n`);
+
+      const mergedReleasePath = join(srcDir, 'desktop-release.manifest.json');
+      writeFileSync(mergedReleasePath, `${JSON.stringify({
+        schemaVersion: 1,
+        releaseVersion: version,
+        gitSha: commit,
+        generatedAt: '2026-12-09T00:00:00.000Z',
+        targets: desktopTargets,
+      }, null, 2)}\n`);
+      const mergedBytes = readFileSync(mergedReleasePath);
+      raArtifacts['desktop-release-manifest'] = {
+        asset: 'desktop-release-manifest',
+        assetFilename: 'desktop-release.manifest.json',
+        sha256: shaHex(mergedBytes),
+        sizeBytes: mergedBytes.length,
+        version,
+      };
+      writeFileSync(join(srcDir, 'release-artifacts-manifest.json'), `${JSON.stringify({
+        schemaVersion: 1,
+        version,
+        generatedAt: '2026-12-09T00:00:00.000Z',
+        artifacts: raArtifacts,
+      }, null, 2)}\n`);
+      writeFileSync(join(srcDir, 'installers', 'desktop.pkg'), 'installer-payload');
+
+      const bundleFile = join(tmpRoot, 'controlled-node-image-bundle.tar.gz');
+      const packaged = packageControlledNodeImageBundle({ artifactsDir: srcDir, outFile: bundleFile });
+      restoreControlledNodeImageBundle({ bundlePath: bundleFile, expectedSha256: packaged.sha256, artifactsDir: outDir });
+
+      // Archives & installers were excluded from the slim bundle
+      expect(existsSync(join(outDir, 'installers'))).toBe(false);
+      for (const t of targets) {
+        expect(existsSync(join(outDir, 'daemon-runtime', `daemon-runtime-${t.target}.${t.ext}`))).toBe(false);
+      }
+
+      // 1. node-exe verify-set succeeds when runner GITHUB_SHA is overridden to CONTROLLED_NODE_COMMIT (and fails otherwise)
+      expect(() =>
+        execFileSync(
+          process.execPath,
+          ['scripts/node-exe-artifacts.mjs', 'verify-set', outDir, 'imcodes-node-linux'],
+          { env: { ...process.env, GITHUB_SHA: runnerCommit, IMCODES_BUILD_VERSION: version }, stdio: 'pipe' },
+        ),
+      ).toThrow();
+      execFileSync(
+        process.execPath,
+        ['scripts/node-exe-artifacts.mjs', 'verify-set', outDir, 'imcodes-node-linux'],
+        { env: { ...process.env, GITHUB_SHA: commit, IMCODES_BUILD_VERSION: version }, stdio: 'pipe' },
+      );
+
+      // 2. daemon-runtime verify --manifest-only succeeds for all 4 slim manifests without archives
+      for (const t of targets) {
+        execFileSync(
+          process.execPath,
+          [
+            'scripts/daemon-runtime-artifacts.mjs',
+            'verify',
+            join(outDir, 'daemon-runtime', `daemon-runtime-${t.target}.manifest.json`),
+            '--expected-version',
+            version,
+            '--expected-commit',
+            commit,
+            '--os',
+            t.os,
+            '--arch',
+            t.arch,
+            '--manifest-only',
+          ],
+          { stdio: 'pipe' },
+        );
+      }
+
+      // 3. verify-restored CLI + API pass on valid restored slim bundle
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).resolves.toMatchObject({ version, commit });
+      execFileSync(
+        process.execPath,
+        [
+          'scripts/controlled-node-image-bundle.mjs',
+          'verify-restored',
+          '--artifacts-dir',
+          outDir,
+          '--expected-version',
+          version,
+          '--expected-commit',
+          commit,
+        ],
+        { stdio: 'pipe' },
+      );
+
+      // Mismatched version or commit fails closed
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: '2026.12.9999',
+        expectedCommit: commit,
+      })).rejects.toThrow(/mismatch/);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: runnerCommit,
+      })).rejects.toThrow(/mismatch/);
+
+      // Tampering a daemon-runtime manifest digest in release-artifacts-manifest fails closed
+      const tamperedRaPath = join(outDir, 'release-artifacts-manifest.json');
+      const origRa = readFileSync(tamperedRaPath, 'utf8');
+      const parsedRa = JSON.parse(origRa);
+      parsedRa.artifacts['daemon-runtime:linux:x64'].sha256 = '0'.repeat(64);
+      writeFileSync(tamperedRaPath, `${JSON.stringify(parsedRa, null, 2)}\n`);
+      await expect(verifyRestoredControlledNodeBundle({
+        artifactsDir: outDir,
+        expectedVersion: version,
+        expectedCommit: commit,
+      })).rejects.toThrow(/daemon-runtime entry mismatch/);
+      writeFileSync(tamperedRaPath, origRa);
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }
