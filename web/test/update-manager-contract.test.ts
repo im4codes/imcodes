@@ -3886,11 +3886,13 @@ describe('update manager', () => {
     expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-may2' });
     expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('4');
 
-    // 3. Cold-start reconciliation while still booted inside alpha May 3 promotes queued beta May 2 via set() instead of cancelling it
+    // 3. Cold-start reconciliation while booted inside legacy unprovenanced alpha May 3 promotes queued beta May 2 via set() instead of cancelling it
     vi.resetModules();
     setBundleMock.mockClear();
     nextBundleMock.mockClear();
     storedByKey.delete('deck_ota_version:public:https://beta.example.com');
+    storedByKey.delete('deck_ota_active_owner');
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'legacy-unprovenanced-alpha-v7', version: '7' }, native: '1.5' });
     storedByKey.set(
       'deck_ota_bundle_meta:bundle-beta-may2-cold',
       JSON.stringify({
