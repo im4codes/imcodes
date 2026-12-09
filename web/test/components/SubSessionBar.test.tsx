@@ -2094,7 +2094,7 @@ describe('SubSessionBar', () => {
     fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 9999, clientY: 9999 });
     const menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
     expect(menu).not.toBeNull();
-    expect(Number.parseFloat(menu.style.left)).toBeLessThanOrEqual(window.innerWidth - 220 - 8);
+    expect(Number.parseFloat(menu.style.left)).toBeLessThanOrEqual(window.innerWidth - 260 - 8);
     expect(Number.parseFloat(menu.style.top)).toBeLessThanOrEqual(window.innerHeight - 180 - 8);
 
     const expected: Array<[string, string, string]> = [
@@ -2175,6 +2175,108 @@ describe('SubSessionBar', () => {
     const visibleButtons = Array.from(menuWithoutPin.querySelectorAll('button[role="menuitem"]'));
     expect(visibleButtons).toHaveLength(3);
     expect(visibleButtons.every((btn) => btn.classList.contains('session-action-menu-item'))).toBe(true);
+  });
+
+  it('keeps long-label 3-item and 4-item context menus inside the viewport at bottom-right and narrow edges', () => {
+    i18nOverrides['session.rename_plain'] = 'Very long localized rename label that reaches max width';
+    i18nOverrides['session.pin_plain'] = 'Pin';
+    i18nOverrides['session.restart_plain'] = 'Restart';
+    i18nOverrides['common.close'] = 'Close';
+
+    const origInnerWidth = window.innerWidth;
+    const origInnerHeight = window.innerHeight;
+    const origGetBCR = HTMLElement.prototype.getBoundingClientRect;
+
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: 720 });
+      HTMLElement.prototype.getBoundingClientRect = function () {
+        if (this.dataset?.testid === 'subsession-context-menu') {
+          const itemCount = this.querySelectorAll('button[role="menuitem"]').length;
+          const width = Math.min(260, window.innerWidth - 16);
+          const height = itemCount === 4 ? 170 : 130;
+          return {
+            x: 0,
+            y: 0,
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+            width,
+            height,
+            toJSON: () => ({}),
+          } as DOMRect;
+        }
+        return origGetBCR.call(this);
+      };
+
+      const sub1 = makeSubSession({ id: 'sub-1', sessionName: 'deck_sub_sub-1', label: 'worker-1' });
+      const view = render(
+        <SubSessionBar
+          subSessions={[sub1]}
+          openIds={new Set()}
+          collapsed
+          onOpen={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRenameSubSession={vi.fn()}
+          onToggleSubSessionPin={vi.fn()}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+        />,
+      );
+
+      // 4-item long-label menu at bottom-right (1275, 715) stays within [8, vw - 8] x [8, vh - 8]
+      fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 1275, clientY: 715 });
+      let menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+      expect(menu.querySelectorAll('button[role="menuitem"]')).toHaveLength(4);
+      let left = Number.parseFloat(menu.style.left);
+      let top = Number.parseFloat(menu.style.top);
+      expect(left).toBe(1012);
+      expect(left + 260).toBeLessThanOrEqual(1280 - 8);
+      expect(top).toBe(542);
+      expect(top + 170).toBeLessThanOrEqual(720 - 8);
+
+      // 3-item long-label menu (without onToggleSubSessionPin) at bottom-right also fits cleanly
+      view.rerender(
+        <SubSessionBar
+          subSessions={[sub1]}
+          openIds={new Set()}
+          collapsed
+          onOpen={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRenameSubSession={vi.fn()}
+          ws={null}
+          connected
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+        />,
+      );
+      fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 1275, clientY: 715 });
+      menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+      expect(menu.querySelectorAll('button[role="menuitem"]')).toHaveLength(3);
+      left = Number.parseFloat(menu.style.left);
+      top = Number.parseFloat(menu.style.top);
+      expect(left).toBe(1012);
+      expect(left + 260).toBeLessThanOrEqual(1280 - 8);
+      expect(top).toBe(582);
+      expect(top + 130).toBeLessThanOrEqual(720 - 8);
+
+      // Narrow viewport (< 260px) clamps left to 8px and CSS max-width keeps right <= vw - 8
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 220 });
+      fireEvent.contextMenu(view.container.querySelector('[data-sub-id="sub-1"]') as HTMLButtonElement, { clientX: 210, clientY: 715 });
+      menu = document.body.querySelector('[data-testid="subsession-context-menu"]') as HTMLDivElement;
+      left = Number.parseFloat(menu.style.left);
+      expect(left).toBe(8);
+      expect(left + (220 - 16)).toBeLessThanOrEqual(220 - 8);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origGetBCR;
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
+    }
   });
 
   it('uses saved codex preference as legacy fallback for collapsed model-less codex-sdk sessions', () => {

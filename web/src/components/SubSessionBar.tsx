@@ -20,7 +20,7 @@ import {
   formatStatNumber,
   formatUptime,
 } from '../util/daemon-stats-format.js';
-import { useState, useEffect, useMemo, useRef, useCallback } from 'preact/hooks';
+import { useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback } from 'preact/hooks';
 import type { JSX } from 'preact';
 import { createPortal, memo } from 'preact/compat';
 import { useTranslation } from 'react-i18next';
@@ -106,6 +106,10 @@ import { SubSessionRenameDialog } from './SubSessionRenameDialog.js';
 
 const EDITABLE_CONTEXT_MENU_SELECTOR =
   'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+
+const SUBSESSION_CONTEXT_MENU_MAX_WIDTH = 260;
+const SUBSESSION_CONTEXT_MENU_ESTIMATED_HEIGHT = 180;
+const SUBSESSION_CONTEXT_MENU_VIEWPORT_MARGIN = 8;
 
 function cpuClass(cpu: number | null | undefined): string {
   const severity = cpuSeverity(cpu);
@@ -911,8 +915,16 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const [stats, setStats] = useState<DaemonStats | null>(null);
   const [directFileConnectionStatus, setDirectFileConnectionStatus] = useState<DirectFileConnectionStatus>(DIRECT_FILE_CONNECTION_STATUS.NONE);
   const [showDaemonDetails, setShowDaemonDetails] = useState(false);
-  const [subSessionContextMenu, setSubSessionContextMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [subSessionContextMenu, setSubSessionContextMenu] = useState<{
+    seq: number;
+    id: string;
+    rawX: number;
+    rawY: number;
+    x: number;
+    y: number;
+  } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const contextMenuSeqRef = useRef(0);
   const [renameTarget, setRenameTarget] = useState<{ id: string; label: string | null } | null>(null);
   const showMobileFooter = isMobile && !!daemonBadgeState;
   const localClockNow = useNowTicker(showMobileFooter || (!!stats && (desktopLayoutCapable || showDaemonDetails)));
@@ -1378,11 +1390,11 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
 
   const openSubSessionContextMenuAt = useCallback((id: string, clientX: number, clientY: number) => {
     suppressEntryClickRef.current = true;
-    const menuWidth = 220;
-    const menuHeight = 180;
-    const x = Math.max(8, Math.min(clientX, window.innerWidth - menuWidth - 8));
-    const y = Math.max(8, Math.min(clientY, window.innerHeight - menuHeight - 8));
-    setSubSessionContextMenu({ id, x, y });
+    const seq = ++contextMenuSeqRef.current;
+    const margin = SUBSESSION_CONTEXT_MENU_VIEWPORT_MARGIN;
+    const x = Math.max(margin, Math.min(clientX, window.innerWidth - SUBSESSION_CONTEXT_MENU_MAX_WIDTH - margin));
+    const y = Math.max(margin, Math.min(clientY, window.innerHeight - SUBSESSION_CONTEXT_MENU_ESTIMATED_HEIGHT - margin));
+    setSubSessionContextMenu({ seq, id, rawX: clientX, rawY: clientY, x, y });
   }, []);
 
   const handleSubSessionContextMenu = useCallback((id: string, event: JSX.TargetedMouseEvent<HTMLElement>) => {
@@ -1398,6 +1410,33 @@ export function SubSessionBar({ subSessions, openIds, maximizedIds, desktopLayou
   const contextSubSession = subSessionContextMenu
     ? subSessions.find((sub) => sub.id === subSessionContextMenu.id)
     : undefined;
+
+  const hasToggleSubSessionPin = Boolean(onToggleSubSessionPin);
+  useLayoutEffect(() => {
+    if (!subSessionContextMenu || !contextSubSession || !contextMenuRef.current) return;
+    const rect = contextMenuRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const margin = SUBSESSION_CONTEXT_MENU_VIEWPORT_MARGIN;
+    const clampedX = Math.floor(Math.max(
+      margin,
+      Math.min(subSessionContextMenu.rawX, Math.max(margin, window.innerWidth - Math.ceil(rect.width) - margin)),
+    ));
+    const clampedY = Math.floor(Math.max(
+      margin,
+      Math.min(subSessionContextMenu.rawY, Math.max(margin, window.innerHeight - Math.ceil(rect.height) - margin)),
+    ));
+    if (clampedX !== subSessionContextMenu.x || clampedY !== subSessionContextMenu.y) {
+      setSubSessionContextMenu((prev) => (
+        prev && prev.seq === subSessionContextMenu.seq
+          ? { ...prev, x: clampedX, y: clampedY }
+          : prev
+      ));
+    }
+  }, [
+    contextSubSession?.id,
+    hasToggleSubSessionPin,
+    subSessionContextMenu?.seq,
+  ]);
 
   const closeRenameDialog = useCallback(() => {
     setRenameTarget(null);
