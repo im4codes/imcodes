@@ -52,12 +52,22 @@ export function useNativeProEntitlement(explicitUnlocked?: boolean): NativeProEn
         event as CustomEvent<{ unlocked?: boolean; active?: boolean; verified?: boolean } | null | undefined>
       ).detail;
       if (detail && (typeof detail.unlocked === 'boolean' || typeof detail.active === 'boolean')) {
-        generationRef.current += 1;
         const nextUnlocked = resolveProUnlockedFromPayload(detail);
-        setDetectedEntitlement((prev) => ({
+        if (typeof detail.verified === 'boolean') {
+          generationRef.current += 1;
+          setDetectedEntitlement({
+            unlocked: nextUnlocked,
+            verified: detail.verified,
+          });
+          return;
+        }
+        // Apply live unlocked immediately, clear verification until refreshed, and
+        // query StoreKit so verified always corresponds to the current entitlement state.
+        setDetectedEntitlement({
           unlocked: nextUnlocked,
-          verified: typeof detail.verified === 'boolean' ? detail.verified : prev.verified,
-        }));
+          verified: false,
+        });
+        refreshStatus();
         return;
       }
       refreshStatus();
