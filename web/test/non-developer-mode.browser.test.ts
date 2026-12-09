@@ -971,7 +971,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             expect(c.childOverlaps, `${tag} card=${c.idx} overlaps`).toEqual([]);
           }
 
-          // Developer Mode baseline remains untouched when data-non-developer-mode is absent
+          // Developer Mode now shares the Global Apple Liquid Glass visual style when data-non-developer-mode is absent
           if (viewport.width === 375 && !cfg.androidNarrow) {
             await page.setContent(buildCardsHtml(false));
             const devOpenCard = await page.evaluate(() => {
@@ -980,12 +980,213 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               return { borderTopWidth: cs.borderTopWidth, transform: cs.transform, flexDirection: cs.flexDirection };
             });
             expect(devOpenCard.flexDirection).toBe('column');
-            expect(devOpenCard.borderTopWidth).toBe('3px');
-            expect(devOpenCard.transform).not.toBe('none');
+            expect(devOpenCard.borderTopWidth).toBe('0px');
+            expect(devOpenCard.transform).toBe('none');
           }
         } finally {
           await page.close();
         }
+      }
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('applies Global Apple Liquid Glass chrome to Developer Mode while hiding desktop composer scrollbar, keeping ChatView intact, and preserving desktop top-edge drag resize', { timeout: 30000 }, async () => {
+    const require = createRequire(import.meta.url);
+    const { chromium } = require('playwright') as typeof import('playwright');
+    const executablePath = resolveChromiumExecutable(chromium);
+    if (!executablePath) return;
+
+    const here = dirname(fileURLToPath(import.meta.url));
+    const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
+    const buildDesktopHtml = (nonDevMode: boolean) => `<!doctype html>
+      <html>
+        <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>${css}</style>
+        </head>
+        <body style="margin:0;background:#080b10;color:#f1f4f7;">
+          <div class="layout"${nonDevMode ? ' data-non-developer-mode="true"' : ''} style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
+            <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;">
+              <div class="tab-bar" role="tablist">
+                <div class="tab-wrap"><button class="tab brain active" role="tab">cd</button></div>
+                <button class="tab-add-btn" type="button">＋</button>
+              </div>
+              <div class="chat-view" style="flex:1;min-height:0;overflow:auto;">
+                <div class="chat-msg">
+                  <div class="chat-bubble">Hello world</div>
+                  <div class="chat-tool-card">Tool output</div>
+                </div>
+              </div>
+              <div class="session-usage-footer">
+                <div class="session-usage-stats">
+                  <span data-testid="dev-ctx-cost">ctx 18% · $0.12</span>
+                  <button type="button" class="shortcut-btn shortcut-btn-icon shortcut-btn-nondev-mode${nonDevMode ? ' is-on' : ''}">N</button>
+                </div>
+              </div>
+              <div class="controls-wrapper">
+                <div class="shortcuts-row">
+                  <button type="button" class="shortcut-btn shortcut-btn-tools">Tools</button>
+                </div>
+                <div class="controls">
+                  <div class="controls-composer">
+                    <div class="controls-composer-resize-edge resize-hover-surface" role="separator" tabindex="0"></div>
+                    <div class="controls-input" contenteditable="true" role="textbox" aria-multiline="true" style="height:100px;min-height:100px;max-height:100px;">${Array.from({ length: 24 }, (_, i) => `<div>Line ${i + 1} with long text content</div>`).join('')}</div>
+                  </div>
+                  <button type="button" class="btn btn-secondary">Attach</button>
+                  <button type="button" class="btn btn-primary">Send</button>
+                </div>
+              </div>
+              <div class="subcard-bar">
+                <div class="subcard-toolbar"><button type="button" class="subcard-add">+ New</button></div>
+                <div class="subsession-bar">
+                  <button type="button" class="subsession-card open"><span class="subsession-card-icon">cc</span><span class="subsession-card-label">Ag3</span><span class="subsession-card-model">opus</span></button>
+                </div>
+              </div>
+            </main>
+          </div>
+          <script>
+            const edge = document.querySelector('.controls-composer-resize-edge');
+            const input = document.querySelector('.controls-input');
+            let resizing = false;
+            let startY = 0;
+            let startH = 100;
+            edge.addEventListener('pointerdown', (e) => {
+              resizing = true;
+              startY = e.clientY;
+              startH = parseFloat(input.style.height) || input.getBoundingClientRect().height;
+              document.body.classList.add('composer-height-resizing', 'composer-height-resizing-top');
+            });
+            window.addEventListener('pointermove', (e) => {
+              if (!resizing) return;
+              const next = Math.max(56, Math.min(360, startH + (startY - e.clientY)));
+              input.style.height = next + 'px';
+              input.style.minHeight = next + 'px';
+              input.style.maxHeight = next + 'px';
+            });
+            window.addEventListener('pointerup', () => {
+              resizing = false;
+              document.body.classList.remove('composer-height-resizing', 'composer-height-resizing-top');
+            });
+          </script>
+        </body>
+      </html>`;
+
+    const browser = await chromium.launch({ executablePath, headless: true });
+    try {
+      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+      try {
+        await page.setContent(buildDesktopHtml(false));
+
+        const initial = await page.evaluate(() => {
+          const main = document.querySelector('.main') as HTMLElement;
+          const tabBar = document.querySelector('.tab-bar') as HTMLElement;
+          const controls = document.querySelector('.controls') as HTMLElement;
+          const input = document.querySelector('.controls-input') as HTMLElement;
+          const edge = document.querySelector('.controls-composer-resize-edge') as HTMLElement;
+          const subBar = document.querySelector('.subsession-bar') as HTMLElement;
+          const shortcuts = document.querySelector('.shortcuts-row') as HTMLElement;
+          const subToolbar = document.querySelector('.subcard-toolbar') as HTMLElement;
+          const stats = document.querySelector('[data-testid="dev-ctx-cost"]') as HTMLElement;
+          const chatBubble = document.querySelector('.chat-bubble') as HTMLElement;
+          const controlsCs = getComputedStyle(controls);
+          const inputCs = getComputedStyle(input);
+          const edgeRect = edge.getBoundingClientRect();
+          const controlsRect = controls.getBoundingClientRect();
+          const hit = document.elementFromPoint(edgeRect.left + edgeRect.width / 2, edgeRect.top + edgeRect.height / 2);
+          input.scrollTop = 120;
+          return {
+            mainBg: getComputedStyle(main).backgroundColor,
+            tabBarRadius: getComputedStyle(tabBar).borderRadius,
+            subBarRadius: getComputedStyle(subBar).borderRadius,
+            controlsRadius: controlsCs.borderRadius,
+            controlsFlexWrap: controlsCs.flexWrap,
+            controlsBorderTopWidth: controlsCs.borderTopWidth,
+            controlsBoxShadowIdle: controlsCs.boxShadow,
+            shortcutsVisible: getComputedStyle(shortcuts).display !== 'none',
+            subToolbarVisible: getComputedStyle(subToolbar).display !== 'none',
+            statsVisible: getComputedStyle(stats).display !== 'none',
+            chatBubbleBg: getComputedStyle(chatBubble).backgroundColor,
+            scrollbarWidth: inputCs.scrollbarWidth,
+            inputScrollable: input.scrollHeight > input.clientHeight,
+            inputScrollTop: input.scrollTop,
+            inputScrollbarGutterWidth:
+              input.offsetWidth
+              - input.clientWidth
+              - (parseFloat(inputCs.borderLeftWidth) || 0)
+              - (parseFloat(inputCs.borderRightWidth) || 0),
+            edgeCursor: getComputedStyle(edge).cursor,
+            edgeHit: Boolean(hit && (hit === edge || edge.contains(hit))),
+            edgeAfterLeft: getComputedStyle(edge, '::after').left,
+            edgeAfterRight: getComputedStyle(edge, '::after').right,
+            edgeAfterRadius: getComputedStyle(edge, '::after').borderRadius,
+            edgeRect: { x: edgeRect.left + edgeRect.width / 2, y: edgeRect.top + edgeRect.height / 2 },
+            controlsTop: controlsRect.top,
+            inputHeight: input.getBoundingClientRect().height,
+          };
+        });
+
+        expect(initial.mainBg).toBe('rgb(8, 11, 16)');
+        expect(initial.tabBarRadius).toBe('14px');
+        expect(initial.subBarRadius).toBe('14px');
+        expect(initial.controlsRadius).toBe('22px');
+        expect(initial.controlsFlexWrap).toBe('wrap');
+        expect(initial.controlsBorderTopWidth).toBe('0px');
+        expect(initial.shortcutsVisible).toBe(true);
+        expect(initial.subToolbarVisible).toBe(true);
+        expect(initial.statsVisible).toBe(true);
+        expect(initial.scrollbarWidth).toBe('none');
+        expect(initial.inputScrollable).toBe(true);
+        expect(initial.inputScrollTop).toBeGreaterThan(0);
+        expect(initial.inputScrollbarGutterWidth).toBe(0);
+        expect(initial.edgeCursor).toBe('ns-resize');
+        expect(initial.edgeHit).toBe(true);
+        expect(initial.edgeAfterLeft).toBe('16px');
+        expect(initial.edgeAfterRight).toBe('16px');
+        expect(initial.edgeAfterRadius).toBe('999px');
+        expect(initial.inputHeight).toBeCloseTo(100, 1);
+
+        // Hover top edge -> pill-inset highlight + .controls top inset highlight activates (wait past 0.14s CSS transition)
+        await page.mouse.move(initial.edgeRect.x, initial.edgeRect.y);
+        await expect.poll(async () => page.evaluate(() => {
+          const edge = document.querySelector('.controls-composer-resize-edge') as HTMLElement;
+          return parseFloat(getComputedStyle(edge, '::after').opacity);
+        }), { timeout: 2000 }).toBe(1);
+        const hovered = await page.evaluate(() => {
+          const controls = document.querySelector('.controls') as HTMLElement;
+          const edge = document.querySelector('.controls-composer-resize-edge') as HTMLElement;
+          return {
+            controlsBoxShadow: getComputedStyle(controls).boxShadow,
+            afterOpacity: getComputedStyle(edge, '::after').opacity,
+            afterBoxShadow: getComputedStyle(edge, '::after').boxShadow,
+          };
+        });
+        expect(parseFloat(hovered.afterOpacity)).toBeGreaterThanOrEqual(0.99);
+        expect(hovered.afterBoxShadow).not.toBe('none');
+        expect(hovered.controlsBoxShadow).not.toBe(initial.controlsBoxShadowIdle);
+
+        // Dragging top edge UP increases composer height; dragging DOWN decreases it
+        await page.mouse.down();
+        await page.mouse.move(initial.edgeRect.x, initial.edgeRect.y - 60);
+        const grown = await page.evaluate(() => ({
+          resizingClass: document.body.classList.contains('composer-height-resizing-top'),
+          height: (document.querySelector('.controls-input') as HTMLElement).getBoundingClientRect().height,
+        }));
+        expect(grown.resizingClass).toBe(true);
+        expect(grown.height).toBeCloseTo(160, 1);
+
+        await page.mouse.move(initial.edgeRect.x, initial.edgeRect.y + 20);
+        await page.mouse.up();
+        const shrunk = await page.evaluate(() => ({
+          resizingClass: document.body.classList.contains('composer-height-resizing-top'),
+          height: (document.querySelector('.controls-input') as HTMLElement).getBoundingClientRect().height,
+        }));
+        expect(shrunk.resizingClass).toBe(false);
+        expect(shrunk.height).toBeCloseTo(80, 1);
+      } finally {
+        await page.close();
       }
     } finally {
       await browser.close();

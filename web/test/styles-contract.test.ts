@@ -2813,13 +2813,18 @@ describe('styles.css regression contracts', () => {
     expect(reducedBlocks).toMatch(/\.global-task-mode-overlay[\s\S]*?\.global-task-mode-overlay\.is-swipe-exiting[\s\S]*?\.task-mode-swipe-scrim[\s\S]*?\.task-mode-swipe-scrim\.is-exit[\s\S]*?\.task-mode-swipe-preview[\s\S]*?\.pinch-task-mode-indicator[\s\S]*?animation:\s*none[\s\S]*?transition:\s*none/);
   });
 
-  it('strictly scopes the Non-Developer Mode Apple Liquid Glass CSS rules under [data-non-developer-mode="true"] without leaking or adding unguarded blur', () => {
-    const marker = '/* ── Non-Developer Mode: Isolated Apple Liquid Glass Shell';
+  it('promotes the Global Apple Liquid Glass CSS rules under .layout without unguarded blur, desktop wrap regressions, or ChatView item mutations', () => {
+    const marker = '/* ── Global Apple Liquid Glass Shell';
     const startIdx = css.indexOf(marker);
     expect(startIdx).toBeGreaterThan(-1);
 
-    const nonDevCss = css.slice(startIdx).replace(/\/\*[\s\S]*?\*\//g, '');
-    expect(nonDevCss).not.toMatch(/backdrop-filter:\s*blur\(/i);
+    const glassCss = css.slice(startIdx).replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(glassCss).not.toMatch(/backdrop-filter:\s*blur\(/i);
+
+    // ChatView message/timeline items, diffs, and tool-call cards must not be altered by the global shell section
+    for (const chatClass of ['.chat-msg', '.chat-bubble', '.chat-tool-card', '.chat-tool-body', '.chat-diff', '.chat-markdown']) {
+      expect(glassCss, `Global shell section must not style ${chatClass}`).not.toContain(chatClass);
+    }
 
     const collectSelectors = (source: string): string[] => {
       const selectors: string[] = [];
@@ -2840,24 +2845,31 @@ describe('styles.css regression contracts', () => {
       return selectors;
     };
 
-    const selectors = collectSelectors(nonDevCss);
+    const selectors = collectSelectors(glassCss);
     expect(selectors.length).toBeGreaterThanOrEqual(20);
     for (const selector of selectors) {
-      expect(selector, `Unscoped selector in Non-Developer CSS section: ${selector}`).toContain('[data-non-developer-mode="true"]');
+      expect(selector, `Unscoped selector in Global Apple Liquid Glass CSS section: ${selector}`).toContain('.layout');
     }
 
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] > .main');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .mobile-server-bar');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .mobile-server-actions');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .btn.desktop-cloud-docs-marquee-btn');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .tab-bar');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .session-usage-footer');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .shortcut-btn-nondev-mode.is-on');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .controls-wrapper');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .controls-composer');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .controls-composer-voice-ready');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .subsession-bar');
-    expect(nonDevCss).toContain('.layout[data-non-developer-mode="true"] .subsession-card');
+    expect(glassCss).toContain('.layout > .main');
+    expect(glassCss).toContain('.layout .mobile-server-bar');
+    expect(glassCss).toContain('.layout .mobile-server-actions');
+    expect(glassCss).toContain('.layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn');
+    expect(glassCss).toContain('.layout .btn.desktop-cloud-docs-marquee-btn');
+    expect(glassCss).toContain('.layout .tab-bar');
+    expect(glassCss).toContain('.layout .session-usage-footer');
+    expect(glassCss).toContain('.layout .shortcut-btn-nondev-mode.is-on');
+    expect(glassCss).toContain('.layout .controls-wrapper');
+    expect(glassCss).toContain('.layout .controls-composer');
+    expect(glassCss).toContain('.layout .controls-composer-voice-ready');
+    expect(glassCss).toContain('.layout .subsession-bar');
+    expect(glassCss).toContain('.layout .subsession-card');
+
+    // Desktop composer hides vertical scrollbar while preserving vertical overflow scrolling and desktop wrap
+    expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)[\s\S]*?\.controls-input\s*\{[\s\S]*?overflow-y:\s*auto[\s\S]*?scrollbar-width:\s*none/);
+    expect(css).toMatch(/\.controls-input::-webkit-scrollbar\s*\{\s*display:\s*none;\s*\}/);
+    expect(css).toMatch(/@media\s*\(\s*min-width:\s*641px\s*\)[\s\S]*?\.controls\s*\{[\s\S]*?flex-wrap:\s*wrap/);
+    expect(glassCss).not.toMatch(/\.layout\s+\.controls\s*\{[^}]*flex-wrap:\s*nowrap/);
+    expect(glassCss).toContain('.composer-height-resizing-top .layout .controls');
   });
 });
