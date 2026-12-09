@@ -2236,9 +2236,10 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       }
       return { summary: `Concise: ${rawText}`, summarized: true };
     });
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Unstarved overview', summarized: true }));
     vi.stubGlobal('Capacitor', {
       isNativePlatform: () => true,
-      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+      Plugins: { ImcodesPro: { summarizeTaskSummary, summarizeLiveOverview } },
     });
 
     expect(isNativeProTaskSummarySupported()).toBe(true);
@@ -2286,9 +2287,10 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       if (taskId === 'tsk_throw') throw new Error('model busy');
       return { summary: `AI:${rawText}`, summarized: true };
     });
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Unstarved overview', summarized: true }));
     vi.stubGlobal('Capacitor', {
       isNativePlatform: () => true,
-      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+      Plugins: { ImcodesPro: { summarizeTaskSummary, summarizeLiveOverview } },
     });
 
     const pending = [
@@ -2336,9 +2338,10 @@ describe('summarizeTaskSummaryViaNativePro', () => {
         pendingResolvers.push(resolve);
       });
     });
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Unstarved overview', summarized: true }));
     vi.stubGlobal('Capacitor', {
       isNativePlatform: () => true,
-      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+      Plugins: { ImcodesPro: { summarizeTaskSummary, summarizeLiveOverview } },
     });
 
     // 2 hung native calls + 1 queued call
@@ -2387,6 +2390,13 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(overflow).toEqual({ summary: 'Overflow text', summarized: false });
     expect(summarizeTaskSummary).toHaveBeenCalledTimes(5); // 3 earlier + 2 new hung
 
+    // Live overview has its own non-starvable lane and still runs immediately while card queue is saturated!
+    expect(await summarizeLiveOverviewViaNativePro([{ label: 'Active', state: 'working' }], 'en')).toEqual({
+      summary: 'Unstarved overview',
+      summarized: true,
+    });
+    expect(summarizeLiveOverview).toHaveBeenCalledTimes(1);
+
     // Reset scope while 2 old calls are unsettled and 16 are queued: queued resolve fail-open immediately without calling plugin.
     resetNativeProTaskSummaryCacheForTesting();
     expect(await Promise.all(queuedPromises)).toEqual(
@@ -2430,9 +2440,10 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       }
       return Promise.resolve({ summary: `AI:${taskId}`, summarized: true });
     });
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Unstarved overview', summarized: true }));
     vi.stubGlobal('Capacitor', {
       isNativePlatform: () => true,
-      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+      Plugins: { ImcodesPro: { summarizeTaskSummary, summarizeLiveOverview } },
     });
 
     const hungArgs = {

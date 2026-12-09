@@ -613,4 +613,392 @@ describe('GlobalTaskModeView smart summaries', () => {
     expect(summarizeLiveOverview).not.toHaveBeenCalled();
     expect(screen.queryByTestId('task-mode-live-overview')).toBeNull();
   });
+
+  it('caps Pro auto-summarization to MAX_NATIVE_PRO_ACTIVE_ITEMS (8) in unstyled DOM while keeping off-screen cards at Layer 1', async () => {
+    const { MAX_NATIVE_PRO_ACTIVE_ITEMS } = await import('../src/pro-extension.js');
+    const summarizeTaskSummary = vi.fn(async ({ taskId }: { taskId: string }) => ({
+      summary: `AI summary ${taskId}`,
+      summarized: true,
+    }));
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ taskId?: string }> }) => ({
+      summary: `Overview ${items.length}`,
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const tasks = Array.from({ length: 12 }, (_, idx) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_cd_brain',
+      brainLabel: 'Main',
+      taskId: `tsk_cap_${idx}`,
+      title: `Task ${idx}`,
+      status: idx < 8 ? 'working' : 'done',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: idx < 8 ? 0 : 1, audited: idx < 8 ? 0 : 1 },
+      liveSummary: idx < 8 ? `HEAD abc123def456 Working tree clean; Step detail ${idx}` : undefined,
+      lastAudit: idx >= 8 ? {
+        verb: 'PASS' as const,
+        round: 1,
+        counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+        blocking: ['P0'],
+        blockingCount: 0,
+        findingsCount: 0,
+        summary: `Round 1 HEAD abc123def456 Working tree clean; Done detail ${idx}`,
+      } : undefined,
+      createdAt: 100 + idx,
+      updatedAt: 1000 - idx,
+      isTerminal: idx >= 8,
+      needsAttention: false,
+    }));
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks,
+    });
+
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+
+    await waitFor(() => {
+      expect(summarizeTaskSummary).toHaveBeenCalledTimes(MAX_NATIVE_PRO_ACTIVE_ITEMS);
+      for (let i = 0; i < MAX_NATIVE_PRO_ACTIVE_ITEMS; i += 1) {
+        expect(
+          document.querySelector(`[data-testid="task-mode-card-tsk_cap_${i}"] .global-task-live-summary`)?.textContent,
+        ).toBe(`AI summary tsk_cap_${i}`);
+      }
+      expect(summarizeLiveOverview).toHaveBeenCalledTimes(1);
+    });
+    const summarizedIds = summarizeTaskSummary.mock.calls.map(([arg]) => (arg as { taskId: string }).taskId);
+    expect(summarizedIds).toEqual(Array.from({ length: MAX_NATIVE_PRO_ACTIVE_ITEMS }, (_, i) => `tsk_cap_${i}`));
+
+    for (let i = MAX_NATIVE_PRO_ACTIVE_ITEMS; i < 12; i += 1) {
+      const strip = document.querySelector(`[data-testid="task-mode-audit-strip-tsk_cap_${i}"] .global-task-audit-strip-summary`);
+      expect(strip?.textContent).toBe(`Done detail ${i}`);
+      expect(strip?.getAttribute('title')).toBe(`Round 1 HEAD abc123def456 Working tree clean; Done detail ${i}`);
+    }
+    expect((summarizeLiveOverview.mock.calls[0]?.[0] as { items: unknown[] }).items).toHaveLength(MAX_NATIVE_PRO_ACTIVE_ITEMS);
+  });
+
+  it('auto-summarizes ONLY viewport-visible cards via IntersectionObserver and updates cleanly on scroll and filter switch', async () => {
+    const summarizeTaskSummary = vi.fn(async ({ taskId }: { taskId: string }) => ({
+      summary: `AI viewport ${taskId}`,
+      summarized: true,
+    }));
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ taskId?: string }> }) => ({
+      summary: `Visible overview: ${items.map((i) => i.taskId).join(',')}`,
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    type ObserverRecord = {
+      callback: IntersectionObserverCallback;
+      options?: IntersectionObserverInit;
+      targets: Element[];
+    };
+    const observers: ObserverRecord[] = [];
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root: Element | Document | null;
+      readonly rootMargin: string;
+      readonly thresholds: ReadonlyArray<number>;
+      private readonly rec: ObserverRecord;
+      constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.root = options?.root ?? null;
+        this.rootMargin = options?.rootMargin ?? '0px';
+        this.thresholds = Array.isArray(options?.threshold) ? options.threshold : [options?.threshold ?? 0];
+        this.rec = { callback, options, targets: [] };
+        observers.push(this.rec);
+      }
+      observe = vi.fn((el: Element) => {
+        this.rec.targets.push(el);
+      });
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+      takeRecords = vi.fn(() => []);
+    }
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+
+    let activeFilterOffset = 0;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('global-task-mode-body')) {
+        return { top: 0, bottom: 320, height: 320, left: 0, right: 360, width: 360, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      }
+      const key = this.getAttribute('data-task-summary-key');
+      if (key) {
+        const idxMatch = /tsk_vp_(\d+)$/.exec(key);
+        const rawIdx = idxMatch ? Number(idxMatch[1]) : 0;
+        const visualIdx = Math.max(0, rawIdx - activeFilterOffset);
+        const top = visualIdx * 110;
+        return { top, bottom: top + 96, height: 96, left: 0, right: 360, width: 360, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      }
+      return { top: 0, bottom: 0, height: 0, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+
+    try {
+      const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+      const tasks = Array.from({ length: 10 }, (_, idx) => ({
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_cd_brain',
+        brainLabel: 'Main',
+        taskId: `tsk_vp_${idx}`,
+        title: `Viewport task ${idx}`,
+        status: idx < 6 ? 'working' : 'done',
+        flags: [] as string[],
+        round: 1,
+        checklist: { total: 1, implemented: idx < 6 ? 0 : 1, audited: idx < 6 ? 0 : 1 },
+        liveSummary: idx < 6 ? `HEAD 111122223333 Working tree clean; Active text ${idx}` : undefined,
+        lastAudit: idx >= 6 ? {
+          verb: 'PASS' as const,
+          round: 1,
+          counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+          blocking: ['P0'],
+          blockingCount: 0,
+          findingsCount: 0,
+          summary: `Round 1 HEAD 111122223333 Working tree clean; Done text ${idx}`,
+        } : undefined,
+        createdAt: 100 + idx,
+        updatedAt: 1000 - idx,
+        isTerminal: idx >= 6,
+        needsAttention: false,
+      }));
+
+      globalTaskModeStore.setState({
+        loading: false,
+        connected: true,
+        connecting: false,
+        servers: [{ id: 'srv-1', name: 'M3', online: true }],
+        brains: [],
+        tasks,
+      });
+
+      render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+
+      // Viewport [0..320] fits cards 0 (0..96), 1 (110..206), 2 (220..316); cards 3..9 are off-screen
+      await waitFor(() => {
+        expect(summarizeTaskSummary).toHaveBeenCalledTimes(3);
+      });
+      expect(summarizeTaskSummary.mock.calls.map(([arg]) => (arg as { taskId: string }).taskId)).toEqual([
+        'tsk_vp_0',
+        'tsk_vp_1',
+        'tsk_vp_2',
+      ]);
+      expect(observers.length).toBeGreaterThanOrEqual(1);
+      const activeObs = observers[observers.length - 1]!;
+      expect(activeObs.options?.threshold).toBe(0.01);
+      expect(activeObs.options?.rootMargin).toBe('0px');
+
+      // Off-screen cards keep cleaned Layer-1 fallback synchronously and never call native AI
+      for (let i = 3; i < 6; i += 1) {
+        expect(
+          document.querySelector(`[data-testid="task-mode-card-tsk_vp_${i}"] .global-task-live-summary`)?.textContent,
+        ).toBe(`Active text ${i}`);
+      }
+      for (let i = 6; i < 10; i += 1) {
+        expect(
+          document.querySelector(`[data-testid="task-mode-audit-strip-tsk_vp_${i}"] .global-task-audit-strip-summary`)?.textContent,
+        ).toBe(`Done text ${i}`);
+      }
+      await waitFor(() => {
+        expect(screen.getByTestId('task-mode-live-overview').textContent).toBe(
+          'Visible overview: tsk_vp_0,tsk_vp_1,tsk_vp_2',
+        );
+        expect(
+          document.querySelector('[data-testid="task-mode-card-tsk_vp_2"] .global-task-live-summary')?.textContent,
+        ).toBe('AI viewport tsk_vp_2');
+      });
+
+      // Simulate scrolling card 3 into view and card 0 out of view via IntersectionObserver
+      const card0El = document.querySelector('[data-testid="task-mode-card-tsk_vp_0"]')!;
+      const card3El = document.querySelector('[data-testid="task-mode-card-tsk_vp_3"]')!;
+      await act(async () => {
+        activeObs.callback(
+          [
+            { target: card0El, isIntersecting: false, intersectionRatio: 0 } as unknown as IntersectionObserverEntry,
+            { target: card3El, isIntersecting: true, intersectionRatio: 0.8 } as unknown as IntersectionObserverEntry,
+          ],
+          {} as IntersectionObserver,
+        );
+      });
+
+      await waitFor(() => {
+        expect(
+          document.querySelector('[data-testid="task-mode-card-tsk_vp_3"] .global-task-live-summary')?.textContent,
+        ).toBe('AI viewport tsk_vp_3');
+      });
+      expect(summarizeTaskSummary).toHaveBeenCalledTimes(4);
+      expect((summarizeTaskSummary.mock.calls[3]?.[0] as { taskId: string }).taskId).toBe('tsk_vp_3');
+
+      // Switch filter to 'done': only first-screen finished cards (6, 7, 8) get summarized; card 9 stays off-screen
+      activeFilterOffset = 6;
+      const doneBtn = document.querySelector('[data-testid="task-mode-filter-done"]') as HTMLButtonElement;
+      await act(async () => {
+        doneBtn.click();
+      });
+
+      await waitFor(() => {
+        expect(
+          document.querySelector('[data-testid="task-mode-audit-strip-tsk_vp_6"] .global-task-audit-strip-summary')?.textContent,
+        ).toBe('AI viewport tsk_vp_6');
+        expect(
+          document.querySelector('[data-testid="task-mode-audit-strip-tsk_vp_8"] .global-task-audit-strip-summary')?.textContent,
+        ).toBe('AI viewport tsk_vp_8');
+      });
+      expect(summarizeTaskSummary.mock.calls.some(([arg]) => (arg as { taskId: string }).taskId === 'tsk_vp_9')).toBe(false);
+      expect(
+        document.querySelector('[data-testid="task-mode-audit-strip-tsk_vp_9"] .global-task-audit-strip-summary')?.textContent,
+      ).toBe('Done text 9');
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it('deduplicates shared latestBrainEvent per Brain scope without task poisoning and keeps liveOverview unstarved', async () => {
+    const sharedBrainText = 'HEAD abc123def456 Working tree clean — Deployed iPhone 16 Pro build and awaiting user tap test.';
+    const callOrder: string[] = [];
+    const pendingTaskResolvers = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const summarizeTaskSummary = vi.fn(async (args: {
+      taskId: string;
+      title: string;
+      rawText: string;
+      status?: string;
+      round?: number;
+      locale?: string;
+    }) => {
+      callOrder.push(`card:${args.taskId}`);
+      if (args.taskId.startsWith('brain:')) {
+        return { summary: 'iPhone 16 Pro build deployed; ready to test', summarized: true };
+      }
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        pendingTaskResolvers.set(args.taskId, resolve);
+      });
+    });
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ taskId?: string }> }) => {
+      callOrder.push('liveOverview');
+      return { summary: `Overview ready (${items.length} active)`, summarized: true };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const sharedTasks = [1, 2, 3].map((n) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_cd_brain',
+      brainLabel: 'Main',
+      taskId: `tsk_shared_${n}`,
+      title: `Unrelated task title ${n}`,
+      status: 'working',
+      flags: [] as string[],
+      round: n,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary: `Task ${n} live progress`,
+      createdAt: 100 + n,
+      updatedAt: 500 - n,
+      isTerminal: false,
+      needsAttention: false,
+    }));
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      latestBrainTexts: {
+        [brainKey('srv-1', 'deck_cd_brain')]: {
+          serverId: 'srv-1',
+          sessionName: 'deck_cd_brain',
+          eventId: 'evt-shared-1',
+          ts: 500,
+          text: sharedBrainText,
+        },
+      },
+      tasks: sharedTasks,
+    });
+
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+
+    // Even while task concurrency (2 slots) is saturated on tsk_shared_1 + tsk_shared_2,
+    // both liveOverview and the single shared Brain summary resolve cleanly!
+    await waitFor(() => {
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview ready (3 active)');
+      expect(pendingTaskResolvers.has('tsk_shared_1')).toBe(true);
+      expect(pendingTaskResolvers.has('tsk_shared_2')).toBe(true);
+      for (const n of [1, 2, 3]) {
+        expect(
+          document.querySelector(`[data-testid="task-mode-brain-preview-tsk_shared_${n}"] .global-task-brain-preview-text`)?.textContent,
+        ).toBe('iPhone 16 Pro build deployed; ready to test');
+      }
+    });
+
+    // Release slots so tsk_shared_3 also runs and settles
+    pendingTaskResolvers.get('tsk_shared_1')!({ summary: 'AI task 1', summarized: true });
+    pendingTaskResolvers.get('tsk_shared_2')!({ summary: 'AI task 2', summarized: true });
+    await waitFor(() => expect(pendingTaskResolvers.has('tsk_shared_3')).toBe(true));
+    pendingTaskResolvers.get('tsk_shared_3')!({ summary: 'AI task 3', summarized: true });
+
+    // Shared latestBrainEvent is called ONCE using pure Brain scope (no taskId / task.title / task.round contamination)
+    const brainCalls = summarizeTaskSummary.mock.calls
+      .map(([arg]) => arg as { taskId: string; title: string; rawText: string; status?: string; round?: number })
+      .filter((arg) => arg.rawText === sharedBrainText);
+    expect(brainCalls).toHaveLength(1);
+    expect(brainCalls[0]).toEqual({
+      taskId: 'brain:srv-1:deck_cd_brain',
+      title: '',
+      rawText: sharedBrainText,
+      locale: 'en-US',
+    });
+
+    // Per-task liveSummary calls still pass true taskId, title, status, and round
+    const perTaskCalls = summarizeTaskSummary.mock.calls
+      .map(([arg]) => arg as { taskId: string; title: string; rawText: string; status?: string; round?: number })
+      .filter((arg) => !arg.taskId.startsWith('brain:'));
+    expect(perTaskCalls.map((c) => ({ taskId: c.taskId, title: c.title, round: c.round }))).toEqual([
+      { taskId: 'tsk_shared_1', title: 'Unrelated task title 1', round: 1 },
+      { taskId: 'tsk_shared_2', title: 'Unrelated task title 2', round: 2 },
+      { taskId: 'tsk_shared_3', title: 'Unrelated task title 3', round: 3 },
+    ]);
+
+    // liveOverview runs before card summaries and succeeds even while per-task summaries are pending
+    expect(callOrder[0]).toBe('liveOverview');
+  });
 });

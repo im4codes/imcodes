@@ -450,6 +450,7 @@ function createTaskSummaryScope(plugin: NativeProPluginContract | null = null): 
 }
 
 let taskSummaryScope: TaskSummaryScope = createTaskSummaryScope(null);
+let liveOverviewScope: TaskSummaryScope = createTaskSummaryScope(null);
 
 function fnv1aHex(text: string): string {
   let h1 = 0x811c9dc5;
@@ -483,14 +484,18 @@ function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSi
   map.set(key, value);
 }
 
-function clearTaskSummaryState(): void {
-  const previous = taskSummaryScope;
-  previous.disposed = true;
-  const queued = previous.waitQueue.splice(0, previous.waitQueue.length);
-  taskSummaryScope = createTaskSummaryScope(null);
+function disposeSummaryScope(scope: TaskSummaryScope): TaskSummaryScope {
+  scope.disposed = true;
+  const queued = scope.waitQueue.splice(0, scope.waitQueue.length);
   for (const waiter of queued) {
     waiter.onCancel();
   }
+  return createTaskSummaryScope(null);
+}
+
+function clearTaskSummaryState(): void {
+  taskSummaryScope = disposeSummaryScope(taskSummaryScope);
+  liveOverviewScope = disposeSummaryScope(liveOverviewScope);
 }
 
 export function resetNativeProTaskSummaryCacheForTesting(): void {
@@ -499,9 +504,16 @@ export function resetNativeProTaskSummaryCacheForTesting(): void {
 
 function ensureTaskSummaryPluginScope(plugin: NativeProPluginContract | null): TaskSummaryScope {
   if (plugin === taskSummaryScope.plugin) return taskSummaryScope;
-  clearTaskSummaryState();
+  taskSummaryScope = disposeSummaryScope(taskSummaryScope);
   taskSummaryScope.plugin = plugin;
   return taskSummaryScope;
+}
+
+function ensureLiveOverviewPluginScope(plugin: NativeProPluginContract | null): TaskSummaryScope {
+  if (plugin === liveOverviewScope.plugin) return liveOverviewScope;
+  liveOverviewScope = disposeSummaryScope(liveOverviewScope);
+  liveOverviewScope.plugin = plugin;
+  return liveOverviewScope;
 }
 
 function releaseTaskSummarySlot(scope: TaskSummaryScope): void {
@@ -742,7 +754,7 @@ export function getCachedNativeProLiveOverview(
   if (!Array.isArray(items) || items.length === 0) return null;
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.summarizeLiveOverview !== 'function') return null;
-  const scope = ensureTaskSummaryPluginScope(plugin);
+  const scope = ensureLiveOverviewPluginScope(plugin);
   const cleanLocale = normalizeOptionalLocale(locale);
   const key = buildLiveOverviewFingerprint(items, cleanLocale);
   const hit = scope.cache.get(key);
@@ -753,8 +765,8 @@ export function getCachedNativeProLiveOverview(
 
 /**
  * Summarize live active session/task overview items via the optional native Pro
- * on-device AI bridge, sharing bounded caching/concurrency/timeout protections
- * and failing open to `{ summary: '', summarized: false }`.
+ * on-device AI bridge on its own non-starvable queue/scope so card summary
+ * bursts cannot drop or starve the banner, failing open on errors/timeouts.
  */
 export async function summarizeLiveOverviewViaNativePro(
   items: ReadonlyArray<NativeProLiveActivityItem | NativeProLiveOverviewItemInput>,
@@ -767,7 +779,7 @@ export async function summarizeLiveOverviewViaNativePro(
   if (!plugin || typeof plugin.summarizeLiveOverview !== 'function') {
     return { summary: '', summarized: false };
   }
-  const scope = ensureTaskSummaryPluginScope(plugin);
+  const scope = ensureLiveOverviewPluginScope(plugin);
   const cleanLocale = normalizeOptionalLocale(locale);
   const key = buildLiveOverviewFingerprint(items, cleanLocale);
   const overviewFn = plugin.summarizeLiveOverview.bind(plugin);

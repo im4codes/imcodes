@@ -1,5 +1,5 @@
 import { Fragment } from 'preact';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { isSubSessionRecord } from '@shared/agent-types.js';
 import { parseAliasMarkers } from '@shared/alias-types.js';
@@ -446,6 +446,21 @@ interface DisplayedTaskSummaryRequest {
   args: NativeProTaskSummaryArgs;
 }
 
+function buildBrainPreviewSummaryArgs(
+  task: Pick<GlobalTaskSummaryRow, 'serverId' | 'brainSession'>,
+  rawText: string,
+  locale: string,
+): NativeProTaskSummaryArgs {
+  const cleanServerId = typeof task.serverId === 'string' ? task.serverId.trim() : '';
+  const cleanBrain = typeof task.brainSession === 'string' ? task.brainSession.trim() : '';
+  return {
+    taskId: `brain:${cleanServerId}:${cleanBrain}`,
+    title: '',
+    rawText,
+    locale,
+  };
+}
+
 function collectDisplayedTaskSummaryRequests(
   tasks: readonly GlobalTaskSummaryRow[],
   locale: string,
@@ -454,16 +469,8 @@ function collectDisplayedTaskSummaryRequests(
 ): DisplayedTaskSummaryRequest[] {
   const items: DisplayedTaskSummaryRequest[] = [];
   const seen = new Set<string>();
-  const pushReq = (task: GlobalTaskSummaryRow, rawText: string | undefined, round: number | undefined) => {
-    if (!rawText || !rawText.trim()) return;
-    const args: NativeProTaskSummaryArgs = {
-      taskId: task.taskId,
-      title: task.title,
-      rawText,
-      status: task.status,
-      round,
-      locale,
-    };
+  const pushArgs = (args: NativeProTaskSummaryArgs) => {
+    if (!args.rawText || !args.rawText.trim()) return;
     const key = buildTaskSummaryFingerprint(args);
     if (seen.has(key)) return;
     seen.add(key);
@@ -471,20 +478,34 @@ function collectDisplayedTaskSummaryRequests(
   };
   for (const task of tasks) {
     if (task.lastAudit?.summary) {
-      pushReq(task, task.lastAudit.summary, task.lastAudit.round ?? task.round);
+      pushArgs({
+        taskId: task.taskId,
+        title: task.title,
+        rawText: task.lastAudit.summary,
+        status: task.status,
+        round: task.lastAudit.round ?? task.round,
+        locale,
+      });
     }
     const showLiveSummary = Boolean(task.liveSummary) && (!task.lastAudit || (
       (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
       && task.liveSummary !== task.lastAudit.summary
     ));
-    if (showLiveSummary) {
-      pushReq(task, task.liveSummary, task.round);
+    if (showLiveSummary && task.liveSummary) {
+      pushArgs({
+        taskId: task.taskId,
+        title: task.title,
+        rawText: task.liveSummary,
+        status: task.status,
+        round: task.round,
+        locale,
+      });
     }
     const latestBrainEvent = task.brainSession && !mutedServerIds?.has(task.serverId)
       ? latestBrainTexts?.[brainKey(task.serverId, task.brainSession)]
       : undefined;
     if (latestBrainEvent?.text) {
-      pushReq(task, latestBrainEvent.text, task.round);
+      pushArgs(buildBrainPreviewSummaryArgs(task, latestBrainEvent.text, locale));
     }
   }
   return items;
@@ -617,6 +638,14 @@ export function GlobalTaskModeView({
   proSummariesRef.current = proSummaries;
   const activeSummaryKeysRef = useRef<Set<string>>(new Set());
   const settledSummaryKeysRef = useRef<Set<string>>(new Set());
+  const boardBodyRef = useRef<HTMLDivElement>(null);
+  const [summaryViewportState, setSummaryViewportState] = useState<{
+    mode: 'unmeasured' | 'fallback' | 'viewport';
+    visibleKeys: ReadonlySet<string>;
+  }>({
+    mode: 'unmeasured',
+    visibleKeys: new Set<string>(),
+  });
   const [expandedTaskKeys, setExpandedTaskKeys] = useState<Set<string>>(() => new Set());
   const [serverMenuOpen, setServerMenuOpen] = useState(false);
   const [expandedServerFilterIds, setExpandedServerFilterIds] = useState<Set<string>>(() => new Set());
@@ -1199,15 +1228,180 @@ export function GlobalTaskModeView({
     [filteredTasks],
   );
 
-  const summaryRequests = useMemo(() => {
-    const shown: GlobalTaskSummaryRow[] = [
-      ...(statusFilter !== 'done' ? activeTasks : []),
-      ...((statusFilter === 'done' || finishedExpanded) ? terminalTasks : []),
-    ];
-    return collectDisplayedTaskSummaryRequests(shown, locale, state.latestBrainTexts, mutedSet);
-  }, [activeTasks, finishedExpanded, locale, mutedSet, state.latestBrainTexts, statusFilter, terminalTasks]);
+  const displayedTasks = useMemo<GlobalTaskSummaryRow[]>(() => [
+    ...(statusFilter !== 'done' ? activeTasks : []),
+    ...((statusFilter === 'done' || finishedExpanded) ? terminalTasks : []),
+  ], [activeTasks, finishedExpanded, statusFilter, terminalTasks]);
+
+  const displayedTaskKeysSignature = useMemo(
+    () => displayedTasks.map((task) => taskKey(task.serverId, task.taskId)).join('\n'),
+    [displayedTasks],
+  );
+
+  // Scope Pro summarization strictly to cards visible in the scroll viewport (hard-capped at MAX_NATIVE_PRO_ACTIVE_ITEMS).
+  useLayoutEffect(() => {
+    const bodyEl = boardBodyRef.current;
+    if (!bodyEl || displayedTasks.length === 0) {
+      setSummaryViewportState((prev) => (
+        prev.mode === 'fallback' && prev.visibleKeys.size === 0
+          ? prev
+          : { mode: 'fallback', visibleKeys: new Set<string>() }
+      ));
+      return;
+    }
+
+    const cardEls = Array.from(bodyEl.querySelectorAll<HTMLElement>('[data-task-summary-key]'));
+    const bodyRect = bodyEl.getBoundingClientRect();
+    const hasLayout = typeof IntersectionObserver === 'function'
+      && bodyRect.height > 0
+      && cardEls.some((el) => el.getBoundingClientRect().height > 0);
+
+    if (!hasLayout) {
+      setSummaryViewportState((prev) => (
+        prev.mode === 'fallback' && prev.visibleKeys.size === 0
+          ? prev
+          : { mode: 'fallback', visibleKeys: new Set<string>() }
+      ));
+      return;
+    }
+
+    const orderedKeys: string[] = [];
+    const intersectingByKey = new Map<string, boolean>();
+    for (const el of cardEls) {
+      const k = el.getAttribute('data-task-summary-key');
+      if (!k) continue;
+      orderedKeys.push(k);
+      const rect = el.getBoundingClientRect();
+      const verticallyVisible = rect.height > 0 && rect.bottom > bodyRect.top && rect.top < bodyRect.bottom;
+      const horizontallyVisible = bodyRect.width <= 0 || rect.width <= 0 || (rect.right > bodyRect.left && rect.left < bodyRect.right);
+      intersectingByKey.set(k, verticallyVisible && horizontallyVisible);
+    }
+
+    const buildCappedVisibleSet = (): Set<string> => {
+      const next = new Set<string>();
+      for (const k of orderedKeys) {
+        if (intersectingByKey.get(k)) {
+          next.add(k);
+          if (next.size >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
+        }
+      }
+      return next;
+    };
+
+    const setsEqual = (a: ReadonlySet<string>, b: ReadonlySet<string>): boolean => (
+      a.size === b.size && Array.from(a).every((k) => b.has(k))
+    );
+
+    let observerDelivered = false;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        observerDelivered = true;
+        for (const entry of entries) {
+          const k = (entry.target as HTMLElement).getAttribute?.('data-task-summary-key');
+          if (!k) continue;
+          intersectingByKey.set(k, Boolean(entry.isIntersecting));
+        }
+        const nextKeys = buildCappedVisibleSet();
+        setSummaryViewportState((prev) => (
+          prev.mode === 'viewport' && setsEqual(prev.visibleKeys, nextKeys)
+            ? prev
+            : { mode: 'viewport', visibleKeys: nextKeys }
+        ));
+      },
+      { root: bodyEl, threshold: 0.01, rootMargin: '0px' },
+    );
+
+    for (const el of cardEls) {
+      observer.observe(el);
+    }
+
+    if (!observerDelivered) {
+      const initialKeys = buildCappedVisibleSet();
+      setSummaryViewportState((prev) => (
+        prev.mode === 'viewport' && setsEqual(prev.visibleKeys, initialKeys)
+          ? prev
+          : { mode: 'viewport', visibleKeys: initialKeys }
+      ));
+    }
+
+    return () => {
+      observer.disconnect();
+    };
+  }, [displayedTaskKeysSignature]);
+
+  const firstScreenSummaryTasks = useMemo<GlobalTaskSummaryRow[]>(() => {
+    if (summaryViewportState.mode === 'unmeasured') return [];
+    if (summaryViewportState.mode === 'fallback') {
+      return displayedTasks.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
+    }
+    return displayedTasks
+      .filter((task) => summaryViewportState.visibleKeys.has(taskKey(task.serverId, task.taskId)))
+      .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
+  }, [displayedTasks, summaryViewportState]);
+
+  const firstScreenActiveTasks = useMemo(
+    () => firstScreenSummaryTasks.filter((task) => !task.isTerminal).slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS),
+    [firstScreenSummaryTasks],
+  );
+
+  const liveOverviewItems = useMemo<NativeProLiveOverviewItemInput[]>(() => {
+    if (!proUnlocked || firstScreenActiveTasks.length === 0) return [];
+    return firstScreenActiveTasks.map((task) => {
+      const latestBrain = task.brainSession && !mutedSet.has(task.serverId)
+        ? state.latestBrainTexts[brainKey(task.serverId, task.brainSession)]?.text
+        : undefined;
+      const rawText = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || latestBrain?.trim() || '';
+      return {
+        key: taskKey(task.serverId, task.taskId),
+        taskId: task.taskId,
+        serverId: task.serverId,
+        serverName: task.serverName,
+        sessionName: task.brainSession,
+        label: task.title || task.brainLabel || task.projectName || task.taskId,
+        state: task.status,
+        stage: task.status,
+        round: task.round,
+        isAbnormal: task.needsAttention || task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'rework',
+        detail: task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '',
+        rawText,
+      };
+    });
+  }, [firstScreenActiveTasks, mutedSet, proUnlocked, state.latestBrainTexts]);
+
+  const liveOverviewKey = useMemo(
+    () => (liveOverviewItems.length > 0 ? buildLiveOverviewFingerprint(liveOverviewItems, locale) : ''),
+    [liveOverviewItems, locale],
+  );
+
+  // Schedule live overview BEFORE per-card summaries so the banner is always prioritized.
+  useEffect(() => {
+    if (!proUnlocked || !isNativeProLiveOverviewSupported() || liveOverviewItems.length === 0 || !liveOverviewKey) {
+      setLiveOverview(null);
+      return;
+    }
+    const cached = getCachedNativeProLiveOverview(liveOverviewItems, locale);
+    if (cached) {
+      setLiveOverview({ key: liveOverviewKey, summary: cached });
+      return;
+    }
+    let cancelled = false;
+    const reqKey = liveOverviewKey;
+    void summarizeLiveOverviewViaNativePro(liveOverviewItems, locale).then((res) => {
+      if (cancelled || !proUnlockedRef.current || !res.summarized || !res.summary) return;
+      setLiveOverview({ key: reqKey, summary: res.summary });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [liveOverviewItems, liveOverviewKey, locale, proUnlocked]);
+
+  const summaryRequests = useMemo(
+    () => collectDisplayedTaskSummaryRequests(firstScreenSummaryTasks, locale, state.latestBrainTexts, mutedSet),
+    [firstScreenSummaryTasks, locale, mutedSet, state.latestBrainTexts],
+  );
 
   useEffect(() => {
+    if (summaryViewportState.mode === 'unmeasured') return;
     const activeKeys = new Set(summaryRequests.map((item) => item.key));
     activeSummaryKeysRef.current = activeKeys;
     for (const k of settledSummaryKeysRef.current) {
@@ -1241,57 +1435,7 @@ export function GlobalTaskModeView({
     return () => {
       cancelled = true;
     };
-  }, [proUnlocked, summaryRequests]);
-
-  const liveOverviewItems = useMemo<NativeProLiveOverviewItemInput[]>(() => {
-    if (!proUnlocked || activeTasks.length === 0) return [];
-    return activeTasks.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS).map((task) => {
-      const latestBrain = task.brainSession && !mutedSet.has(task.serverId)
-        ? state.latestBrainTexts[brainKey(task.serverId, task.brainSession)]?.text
-        : undefined;
-      const rawText = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || latestBrain?.trim() || '';
-      return {
-        key: taskKey(task.serverId, task.taskId),
-        taskId: task.taskId,
-        serverId: task.serverId,
-        serverName: task.serverName,
-        sessionName: task.brainSession,
-        label: task.title || task.brainLabel || task.projectName || task.taskId,
-        state: task.status,
-        stage: task.status,
-        round: task.round,
-        isAbnormal: task.needsAttention || task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'rework',
-        detail: task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '',
-        rawText,
-      };
-    });
-  }, [activeTasks, mutedSet, proUnlocked, state.latestBrainTexts]);
-
-  const liveOverviewKey = useMemo(
-    () => (liveOverviewItems.length > 0 ? buildLiveOverviewFingerprint(liveOverviewItems, locale) : ''),
-    [liveOverviewItems, locale],
-  );
-
-  useEffect(() => {
-    if (!proUnlocked || !isNativeProLiveOverviewSupported() || liveOverviewItems.length === 0 || !liveOverviewKey) {
-      setLiveOverview(null);
-      return;
-    }
-    const cached = getCachedNativeProLiveOverview(liveOverviewItems, locale);
-    if (cached) {
-      setLiveOverview({ key: liveOverviewKey, summary: cached });
-      return;
-    }
-    let cancelled = false;
-    const reqKey = liveOverviewKey;
-    void summarizeLiveOverviewViaNativePro(liveOverviewItems, locale).then((res) => {
-      if (cancelled || !proUnlockedRef.current || !res.summarized || !res.summary) return;
-      setLiveOverview({ key: reqKey, summary: res.summary });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [liveOverviewItems, liveOverviewKey, locale, proUnlocked]);
+  }, [proUnlocked, summaryRequests, summaryViewportState.mode]);
 
   const tasksByServer = useMemo(() => {
     const byServer = new Map<string, Map<string, GlobalTaskSummaryRow>>();
@@ -1967,6 +2111,7 @@ export function GlobalTaskModeView({
         key={key}
         class={`global-task-card is-${tone}${task.isTerminal ? ' is-terminal' : ''}${expanded ? ' is-expanded' : ''}${swipeOffset < 0 ? ' is-swiped' : ''}`}
         data-testid={`task-mode-card-${task.taskId}`}
+        data-task-summary-key={key}
         data-task-card-swipeable={!task.isTerminal && canCloseTask ? 'true' : undefined}
         onClick={() => {
           if (suppressCardClickKeyRef.current === key) {
@@ -2225,14 +2370,11 @@ export function GlobalTaskModeView({
                 onClick={(e) => e.stopPropagation()}
               >
                 <span class="global-task-brain-preview-text" title={latestBrainEvent.text}>
-                  {resolveTaskCardSummaryDisplay({
-                    taskId: task.taskId,
-                    title: task.title,
-                    rawText: latestBrainEvent.text,
-                    status: task.status,
-                    round: task.round,
-                    locale,
-                  }, proSummaries, proUnlocked) || latestBrainEvent.text}
+                  {resolveTaskCardSummaryDisplay(
+                    buildBrainPreviewSummaryArgs(task, latestBrainEvent.text, locale),
+                    proSummaries,
+                    proUnlocked,
+                  ) || latestBrainEvent.text}
                 </span>
                 <button
                   type="button"
@@ -2590,7 +2732,7 @@ export function GlobalTaskModeView({
       </header>
 
       {/* Scrollable Body */}
-      <div class="global-task-mode-body">
+      <div class="global-task-mode-body" ref={boardBodyRef}>
         {proUnlocked && activeTasks.length > 0 && liveOverview && liveOverview.key === liveOverviewKey && liveOverview.summary && (
           <section
             class="global-task-overview-banner"
