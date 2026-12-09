@@ -11358,6 +11358,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowTaskMode(false);
     clearTaskModeOpenPersistence();
     clearGlobalTaskModeSessionState();
+    setGlobalTaskSnapshot({
+      activeTasks: [],
+      brains: [],
+      servers: [],
+      latestBrainTexts: {},
+      stats: null,
+    });
+    watchProjectionStore.resetAccountState?.();
     setManualDashboard(false);
     setAutoEnteringRecent(false);
     setRemoteDesktopWallOpen(false);

@@ -1631,6 +1631,10 @@ export class WatchProjectionStore {
         .finally(() => {
           this.aiSummaryInFlight.delete(fingerprint);
           if (this.proUnlocked) {
+            if (epoch !== this.proUnlockEpoch) {
+              this.refreshSessionSummariesAndNotify();
+              this.maybePush();
+            }
             this.enqueueAiSummaryEnrichment();
           }
         });

@@ -531,16 +531,21 @@ vi.mock('../src/watch-projection.js', () => ({
     addSubSession: vi.fn(),
     beginServerSwitch: vi.fn(),
     getLiveActivityMainSessionHint: vi.fn(() => null),
+    getSessionSummaries: vi.fn(() => new Map()),
     getSnapshot: vi.fn(() => ({ sessions: [] })),
     handleTimelineEvent: vi.fn(),
     onSessionIdle: vi.fn(),
     pushDurableEvent: vi.fn(),
     removeSubSession: vi.fn(),
+    resetAccountState: vi.fn(),
     setApiKey: vi.fn(),
     setCurrentServerId: vi.fn(),
+    setGlobalTasks: vi.fn(),
+    setProUnlocked: vi.fn(),
     setServers: vi.fn(),
     setSnapshotStatus: vi.fn(),
     subscribeLiveActivityHints: vi.fn(() => vi.fn()),
+    subscribeSessionSummaries: vi.fn(() => vi.fn()),
     updateFromSessionListWithSubs: vi.fn(),
     updateSessionState: vi.fn(),
   },
@@ -23802,4 +23807,84 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
     }
   }, 15000);
+
+  it('calls watchProjectionStore.resetAccountState before configuring next native account key and remounting root', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('https://native.example');
+    getAuthKeyMock.mockResolvedValue('key-user-a');
+    getAuthKeyIdMock.mockResolvedValue('kid-a');
+
+    const { storeAccountCredentials } = await import('../src/biometric-auth-v3.js');
+    await storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+      makeActive: true,
+    });
+    await storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-b',
+      username: 'bob',
+      displayName: 'Bob',
+      apiKey: 'key-user-b',
+      keyId: 'kid-b',
+      makeActive: false,
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: 'https://native.example' }));
+    let activeUser = 'user-a';
+    fetchMeMock.mockImplementation(async () => ({
+      id: activeUser,
+      username: activeUser === 'user-b' ? 'bob' : 'alice',
+      display_name: activeUser === 'user-b' ? 'Bob' : 'Alice',
+      is_admin: false,
+      has_password: true,
+    }));
+    apiFetchMock.mockImplementation(async (path: string, opts?: { bearerToken?: string }) => {
+      if (path === '/api/auth/user/me') {
+        return opts?.bearerToken === 'key-user-b'
+          ? { id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false }
+          : { id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false };
+      }
+      if (path === '/api/server') return { servers: [] };
+      return {};
+    });
+
+    const { watchProjectionStore } = await import('../src/watch-projection.js');
+    const resetMock = vi.mocked(watchProjectionStore.resetAccountState);
+    resetMock.mockClear();
+    configureApiKeyMock.mockClear();
+
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await screen.findAllByText('account.switch_count_hint');
+      const triggers = await screen.findAllByTestId('account-switcher-trigger');
+      fireEvent.click(triggers[0]!);
+      const switchUserB = (await screen.findAllByTestId('switch-account-user-b'))[0]!;
+
+      resetMock.mockClear();
+      configureApiKeyMock.mockClear();
+      activeUser = 'user-b';
+      fireEvent.click(switchUserB);
+
+      await waitFor(() => {
+        expect(JSON.parse(localStorage.getItem('rcc_auth') ?? '{}').userId).toBe('user-b');
+      });
+
+      expect(resetMock).toHaveBeenCalledTimes(1);
+      expect(configureApiKeyMock).toHaveBeenCalledWith('key-user-b');
+      const resetOrder = resetMock.mock.invocationCallOrder[0]!;
+      const keyUserBCallIndex = configureApiKeyMock.mock.calls.findIndex((args) => args[0] === 'key-user-b');
+      expect(keyUserBCallIndex).toBeGreaterThanOrEqual(0);
+      const configureOrder = configureApiKeyMock.mock.invocationCallOrder[keyUserBCallIndex]!;
+      expect(resetOrder).toBeLessThan(configureOrder);
+    } finally {
+      view.unmount();
+    }
+  }, 20_000);
 });

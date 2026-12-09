@@ -2010,4 +2010,126 @@ describe('watch projection store', () => {
     expect(pushed.length).toBe(countAfterReset);
     expect(store.getSnapshot().tasks).toBeUndefined();
   });
+
+  it('reconciles same-locale cached summaries and Watch push when entitlement revokes and re-unlocks mid-flight without duplicate AI call', async () => {
+    const pushed: WatchApplicationContext[] = [];
+    let summaryNotifyCount = 0;
+    const cache = new Map<string, string>();
+    let aiCalls = 0;
+    const resolvers = new Map<string, (summary: string) => void>();
+
+    const store = createWatchProjectionStore({
+      now: () => 50_000,
+      debounceMs: 10,
+      syncSnapshot: async (snapshot) => {
+        pushed.push(snapshot);
+      },
+      isTaskSummarySupported: () => true,
+      getCachedTaskSummary: (args) => cache.get(`${args.taskId}:${args.locale}:${args.rawText}`) ?? null,
+      summarizeTaskSummary: (args) => {
+        aiCalls += 1;
+        const key = `${args.taskId}:${args.locale}:${args.rawText}`;
+        return new Promise((resolve) => {
+          resolvers.set(key, (summary: string) => {
+            cache.set(key, summary);
+            resolve({ summary, summarized: true });
+          });
+        });
+      },
+    });
+
+    const unsub = store.subscribeSessionSummaries(() => {
+      summaryNotifyCount += 1;
+    });
+
+    try {
+      store.setApiKey('k-same-locale');
+      store.setProUnlocked(true, 'en');
+      store.setServers([{ id: 'srv-1', name: 'Server 1', baseUrl: 'https://s1.example', isPinned: true }]);
+      store.setCurrentServerId('srv-1');
+      store.updateFromSessionListWithSubs(
+        { id: 'srv-1', name: 'Server 1', baseUrl: 'https://s1.example' },
+        [{
+          name: 'deck_sl_brain',
+          project: 'SameLocale',
+          role: 'brain',
+          agentType: 'claude-code',
+          state: 'working',
+        }],
+        [],
+      );
+      store.handleTimelineEvent({
+        eventId: 'evt-sl-1',
+        sessionId: 'deck_sl_brain',
+        ts: 50_000,
+        seq: 1,
+        epoch: 1,
+        type: 'assistant.text',
+        payload: { text: 'Investigating same locale cache handoff across rapid unlock toggle.', streaming: false },
+      });
+      store.setGlobalTasks([
+        {
+          serverId: 'srv-1',
+          serverName: 'Server 1',
+          serverOnline: true,
+          projectName: 'SameLocale',
+          brainSession: 'deck_sl_brain',
+          brainLabel: 'SL',
+          taskId: 'tsk_same_locale',
+          title: 'Same Locale Task',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Task progress under same locale toggle.',
+          createdAt: 1000,
+          updatedAt: 50_000,
+        },
+      ]);
+
+      await vi.waitFor(() => expect(aiCalls).toBe(2));
+      const initialCalls = aiCalls;
+
+      // Revoke and immediately re-unlock in the SAME locale while epoch-1 requests are still pending
+      store.setProUnlocked(false, 'en');
+      store.setProUnlocked(true, 'en');
+      await vi.waitFor(() => expect(pushed.length).toBeGreaterThanOrEqual(1));
+      const preSettleSession = store.getSessionSummaries().get('deck_sl_brain');
+      expect(preSettleSession?.isAi).toBeUndefined();
+
+      pushed.length = 0;
+      summaryNotifyCount = 0;
+
+      // Old-epoch requests settle and populate shared cache
+      for (const [key, resolve] of resolvers.entries()) {
+        if (key.startsWith('tsk_')) {
+          resolve('AI Task: Same Locale Ready');
+        } else {
+          resolve('AI Session: Same Locale Ready');
+        }
+      }
+
+      await vi.waitFor(() => {
+        const latestSession = store.getSessionSummaries().get('deck_sl_brain');
+        expect(latestSession?.isAi).toBe(true);
+        expect(latestSession?.text).toBe('AI Session: Same Locale Ready');
+        expect(summaryNotifyCount).toBeGreaterThanOrEqual(1);
+        expect(pushed.length).toBeGreaterThanOrEqual(1);
+      });
+
+      const finalSnap = pushed[pushed.length - 1]!;
+      expect(finalSnap.tasks?.[0]?.liveSummary).toBe('AI Task: Same Locale Ready');
+      expect(finalSnap.tasks?.[0]?.isAiSummary).toBe(true);
+      expect(finalSnap.sessions.find((s) => s.sessionName === 'deck_sl_brain')?.previewText).toBe('AI Session: Same Locale Ready');
+      expect(finalSnap.sessions.find((s) => s.sessionName === 'deck_sl_brain')?.isAiSummary).toBe(true);
+      // Reconciled directly from shared cache without spawning duplicate AI requests
+      expect(aiCalls).toBe(initialCalls);
+
+      // Verify negative branch: revoking drops back to raw summary cleanly
+      store.setProUnlocked(false, 'en');
+      expect(store.getSessionSummaries().get('deck_sl_brain')?.isAi).toBeUndefined();
+    } finally {
+      unsub();
+    }
+  });
 });
