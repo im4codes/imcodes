@@ -3038,4 +3038,63 @@ describe('styles.css regression contracts', () => {
     expect(css).toMatch(/\.controls-auto-dictate-toast\.is-disabled/);
     expect(css).toMatch(/html\.pro-unlocked\s+\.controls-auto-dictate-toast\.is-enabled/);
   });
+
+  it('themes the mobile server dropdown menu and cards with frosted Liquid Glass under .layout and harmonizes html.pro-unlocked', () => {
+    const preShell = cssWithoutComments.slice(0, cssWithoutComments.indexOf('/* ── Global Apple Liquid Glass Shell'));
+    const globalGlassSection = css.slice(css.indexOf('/* ── Global Apple Liquid Glass Shell')).replace(/\/\*[\s\S]*?\*\//g, '');
+
+    // Frosted blur & specular inner top highlight on dropdown container and bottom footer bar
+    const menuGlassMatch = preShell.match(/\.layout\s+\.mobile-server-menu\s*\{([^}]*)\}/);
+    expect(menuGlassMatch).not.toBeNull();
+    expect(menuGlassMatch![1]).toMatch(/rgba\(/);
+    expect(menuGlassMatch![1]).not.toMatch(/#1a1e25|#12161c/);
+    expect(menuGlassMatch![1]).toMatch(/-webkit-backdrop-filter:\s*blur\(/);
+    expect(menuGlassMatch![1]).toMatch(/backdrop-filter:\s*blur\(/);
+    expect(menuGlassMatch![1]).toMatch(/border-radius:\s*16px/);
+    expect(menuGlassMatch![1]).toMatch(/inset 0 1px 0 rgba\(/);
+
+    const footerGlassMatch = preShell.match(/\.layout\s+\.mobile-server-menu-language\s*\{([^}]*)\}/);
+    expect(footerGlassMatch).not.toBeNull();
+    expect(footerGlassMatch![1]).toMatch(/rgba\(/);
+    expect(footerGlassMatch![1]).not.toMatch(/#14181f/);
+    expect(footerGlassMatch![1]).toMatch(/-webkit-backdrop-filter:\s*blur\(/);
+    expect(footerGlassMatch![1]).toMatch(/backdrop-filter:\s*blur\(/);
+    expect(footerGlassMatch![1]).toMatch(/inset 0 1px 0 rgba\(/);
+
+    // Native iOS / Mac compositor disable rules + translucent contrast fallback
+    expect(preShell).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.mobile-server-menu/);
+    expect(preShell).toMatch(/:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.layout\s+\.mobile-server-menu/);
+
+    // Global Apple Liquid Glass section (no blur(), strictly .layout-scoped) styles cards, states & badges
+    expect(globalGlassSection).toMatch(/\.layout\s+\.mobile-server-menu-body\s*\{[^}]*gap:\s*7px 6px;[^}]*padding:\s*8px/);
+    expect(globalGlassSection).toMatch(/\.layout\s+\.mobile-server-menu-folded\s*\{[^}]*border-radius:\s*12px/);
+
+    const cardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-server\s*\{([^}]*)\}/);
+    expect(cardRule).not.toBeNull();
+    expect(cardRule![1]).toMatch(/border-radius:\s*10px/);
+    expect(cardRule![1]).toMatch(/rgba\(/);
+    expect(cardRule![1]).toMatch(/inset 0 1px 0 rgba\(/);
+
+    expect(globalGlassSection).toMatch(/\.layout\s+\.mobile-server-menu-server:nth-of-type\(3n\)\s*\{[^}]*border-right-color:\s*rgba\(255,\s*255,\s*255,\s*0\.12\)/);
+    expect(globalGlassSection).toMatch(/\.layout\s+\.mobile-server-menu-server\.pinned::after\s*\{[^}]*display:\s*none/);
+
+    const activeCardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-server\.active\s*\{([^}]*)\}/);
+    expect(activeCardRule).not.toBeNull();
+    expect(activeCardRule![1]).not.toMatch(/#4a4e55|#343940/);
+    expect(activeCardRule![1]).toMatch(/rgba\(/);
+
+    const badgeRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-badges\s*\{([^}]*)\}/);
+    expect(badgeRule).not.toBeNull();
+    expect(badgeRule![1]).not.toMatch(/#181c22/);
+    expect(badgeRule![1]).toMatch(/border-radius:\s*999px/);
+
+    const sharedCardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-shared\s+\.shared-entry-row\s*\{([^}]*)\}/);
+    expect(sharedCardRule).not.toBeNull();
+    expect(sharedCardRule![1]).toMatch(/border-radius:\s*10px/);
+    expect(sharedCardRule![1]).toMatch(/rgba\(/);
+
+    // Pro Obsidian-Gold harmony
+    expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+[\s\S]*?\.mobile-server-menu\b[\s\S]*?border-color:\s*var\(--pro-gold-border\)/);
+    expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+[\s\S]*?\.mobile-server-menu-server\.active:not\(\.pinned\)[\s\S]*?border-color:\s*var\(--pro-gold-border-strong\)/);
+  });
 });

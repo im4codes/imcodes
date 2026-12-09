@@ -29193,6 +29193,31 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
   }
 }
 
+/* Liquid Glass frosted dropdown chrome for mobile server selector */
+.layout .mobile-server-menu {
+  background: linear-gradient(168deg, rgba(32, 39, 51, 0.72), rgba(14, 18, 25, 0.84));
+  -webkit-backdrop-filter: blur(26px) saturate(165%);
+  backdrop-filter: blur(26px) saturate(165%);
+  border-color: rgba(255, 255, 255, 0.22);
+  border-radius: 16px;
+  box-shadow:
+    0 20px 48px rgba(0, 0, 0, 0.56),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+}
+
+.layout .mobile-server-menu-language {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.075), rgba(16, 20, 28, 0.62));
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+  border-top-color: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
 /* Native macOS Designed-for-iPad / Mac desktop host: align root chrome background with the
    #080d16 native window/WKWebView backdrop and eliminate expensive backdrop-filter blur layers
    that force WebKit compositor re-rasterization hitches on macOS Space switches.
@@ -29251,6 +29276,8 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 :is(html.native-ios-mac, html.native-mac-desktop) .fb-context-menu,
 :is(html.native-ios-mac, html.native-mac-desktop) .cloud-docs-popover-menu,
 :is(html.native-ios-mac, html.native-mac-desktop) .cloud-docs-context-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu-language,
 html[data-native-platform="ios"] .queue-append-success-toast,
 html[data-native-platform="ios"] .session-file-drop-overlay,
 html[data-native-platform="ios"] .agent-todos,
@@ -29297,7 +29324,9 @@ html[data-native-platform="ios"] .task-mode-swipe-scrim.is-exit,
 html[data-native-platform="ios"] .fb-overlay,
 html[data-native-platform="ios"] .fb-context-menu,
 html[data-native-platform="ios"] .cloud-docs-popover-menu,
-html[data-native-platform="ios"] .cloud-docs-context-menu {
+html[data-native-platform="ios"] .cloud-docs-context-menu,
+html[data-native-platform="ios"] .layout .mobile-server-menu,
+html[data-native-platform="ios"] .layout .mobile-server-menu-language {
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
@@ -29352,6 +29381,11 @@ html[data-native-platform="ios"] .cloud-docs-modal-backdrop,
 html[data-native-platform="ios"] .chat-sel-menu,
 :is(html.native-ios-mac, html.native-mac-desktop) .chat-sel-menu {
   background: rgba(20, 24, 31, 0.96);
+}
+
+html[data-native-platform="ios"] .layout .mobile-server-menu,
+:is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu {
+  background: linear-gradient(168deg, rgba(28, 35, 48, 0.84), rgba(14, 18, 25, 0.91));
 }
 
 html[data-native-platform="ios"] .voice-overlay-backdrop,
@@ -34698,6 +34732,201 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   box-shadow: 0 0 0 1px #272c34;
 }
 
+/* Mobile server dropdown menu: rounded Liquid Glass tiles, rows, badges & footer controls */
+.layout .mobile-server-menu-body {
+  gap: 7px 6px;
+  padding: 8px;
+}
+
+.layout .mobile-server-menu-top-row {
+  gap: 6px;
+  padding: 0 0 6px;
+  border-bottom-color: rgba(255, 255, 255, 0.10);
+}
+
+.layout .mobile-server-menu-home,
+.layout .mobile-server-menu-change {
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.layout .mobile-server-menu-home:hover,
+.layout .mobile-server-menu-home:active,
+.layout .mobile-server-menu-change:hover,
+.layout .mobile-server-menu-change:active {
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.layout .mobile-server-menu-desk-row {
+  padding: 5px 6px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.045);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.layout .mobile-server-menu-controlled-nodes {
+  border-radius: 8px;
+}
+
+.layout .mobile-server-menu-controlled-nodes:hover,
+.layout .mobile-server-menu-controlled-nodes:active {
+  background: rgba(255, 255, 255, 0.11);
+}
+
+.layout .mobile-server-menu-tabs {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+  border-radius: 9px;
+}
+
+.layout .mobile-server-menu-tab-servers.active,
+.layout .mobile-server-menu-tab-remote.active {
+  color: #ffffff;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.09));
+  border-color: rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+}
+
+.layout .mobile-server-menu-folded {
+  gap: 7px 6px;
+  padding: 8px 6px 6px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.layout .mobile-server-menu-server {
+  height: auto;
+  min-height: 36px;
+  padding: 5px 7px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03));
+  color: #dbe3ed;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s, color 0.15s;
+}
+
+.layout .mobile-server-menu-server:nth-of-type(3n) {
+  border-right-color: rgba(255, 255, 255, 0.12);
+}
+
+.layout .mobile-server-menu-server.has-remark {
+  min-height: 40px;
+  padding: 5px 7px;
+}
+
+.layout .mobile-server-menu-server:hover,
+.layout .mobile-server-menu-server:active {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.06));
+  border-color: rgba(255, 255, 255, 0.26);
+  color: #ffffff;
+}
+
+.layout .mobile-server-menu-server.pinned {
+  color: #d1fae5;
+  background: linear-gradient(145deg, rgba(52, 211, 153, 0.18), rgba(255, 255, 255, 0.04));
+  border-color: rgba(74, 222, 128, 0.42);
+  box-shadow:
+    inset 0 1px 0 rgba(167, 243, 208, 0.24),
+    inset 0 0 12px rgba(34, 197, 94, 0.10);
+}
+
+.layout .mobile-server-menu-server.pinned::after {
+  display: none;
+}
+
+.layout .mobile-server-menu-server.active {
+  color: #ffffff;
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0.10));
+  border-color: rgba(255, 255, 255, 0.46);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.30),
+    0 4px 12px rgba(0, 0, 0, 0.24);
+}
+
+.layout .mobile-server-menu-server.pinned.active {
+  color: #ffffff;
+  background: linear-gradient(155deg, rgba(74, 222, 128, 0.26), rgba(255, 255, 255, 0.12));
+  border-color: rgba(134, 239, 172, 0.68);
+  box-shadow:
+    inset 0 1px 0 rgba(220, 252, 231, 0.34),
+    0 4px 12px rgba(16, 185, 129, 0.18);
+}
+
+.layout .mobile-server-menu-badges {
+  top: -6px;
+  left: 6px;
+  height: 12px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: rgba(22, 28, 38, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
+}
+
+.layout .mobile-server-menu-badges-right {
+  left: auto;
+  right: 6px;
+}
+
+.layout .mobile-server-menu-shared {
+  padding: 8px 0 2px;
+  border-top-color: rgba(255, 255, 255, 0.12);
+}
+
+.layout .mobile-server-menu-shared .shared-entries-list {
+  gap: 6px;
+}
+
+.layout .mobile-server-menu-shared .shared-entry-row {
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+.layout .mobile-server-menu-shared .shared-entry-row:hover {
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.06));
+  border-color: rgba(255, 255, 255, 0.26);
+}
+
+.layout .mobile-server-menu-remote-panel {
+  padding: 4px 0 2px;
+}
+
+.layout .mobile-server-menu-remote-btn {
+  border-radius: 10px;
+  border-color: rgba(255, 255, 255, 0.12);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
+
+.layout .mobile-server-menu-remote-btn:hover:not(.is-disabled),
+.layout .mobile-server-menu-remote-btn:active:not(.is-disabled) {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: linear-gradient(155deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.06));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.layout .mobile-server-menu-language .lang-switcher {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.18);
+  border-radius: 8px;
+  color: #e2e8f0;
+  padding: 4px 8px;
+}
+
+.layout .mobile-server-menu-language .lang-switcher option {
+  background: #14181f;
+  color: #f8fafc;
+}
+
 .layout .mobile-topbar-pro-btn {
   flex: 0 0 auto;
   width: 26px;
@@ -36190,7 +36419,10 @@ html.pro-unlocked .layout .desktop-view-toggle,
 html.pro-unlocked .layout .tab-bar,
 html.pro-unlocked .layout .session-usage-footer,
 html.pro-unlocked .layout .controls-wrapper,
-html.pro-unlocked .layout .mobile-server-bar {
+html.pro-unlocked .layout .mobile-server-bar,
+html.pro-unlocked .layout .mobile-server-menu-desk-row,
+html.pro-unlocked .layout .mobile-server-menu-folded,
+html.pro-unlocked .layout .mobile-server-menu-language {
   border-color: var(--pro-gold-border-soft);
 }
 
@@ -36206,6 +36438,7 @@ html.pro-unlocked .layout .task-pair-status-panel,
 html.pro-unlocked .layout .shared-context-floating-panel,
 html.pro-unlocked .layout .floating-panel-titlebar,
 html.pro-unlocked .layout .composer-upload-menu,
+html.pro-unlocked .layout .mobile-server-menu,
 html.pro-unlocked .layout .subcard:not(.subcard-open):not(.subcard-focused):not(:hover),
 html.pro-unlocked .layout .subsession-window:not(.subsession-window-active):not(:focus-within) {
   border-color: var(--pro-gold-border);
@@ -36220,7 +36453,10 @@ html.pro-unlocked .layout .subcard-input-area {
 html.pro-unlocked .layout .server-icon-active,
 html.pro-unlocked .layout .server-icon-active:hover,
 html.pro-unlocked .layout .tab.active,
-html.pro-unlocked .layout .session-tree-node--active {
+html.pro-unlocked .layout .session-tree-node--active,
+html.pro-unlocked .layout .mobile-server-menu-server.active:not(.pinned),
+html.pro-unlocked .layout .mobile-server-menu-tab-servers.active,
+html.pro-unlocked .layout .mobile-server-menu-tab-remote.active {
   border-color: var(--pro-gold-border-strong);
   box-shadow: inset 0 1px 0 rgba(254, 243, 199, 0.14), 0 0 0 1px var(--pro-gold-ring);
 }
