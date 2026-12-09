@@ -615,4 +615,65 @@ describe('Live Activity PostgreSQL integration (Real PG18)', () => {
     registerLiveActivityBridgeProvider(null);
     await deleteUser(db, userId);
   });
+
+  it('orders legacy same-millisecond push_tokens deterministically (created_at DESC NULLS LAST, token ASC) across jsonb_agg and dispatchPush in PG18', async () => {
+    const tag = randomHex(4);
+    const userId = `la-tiebreak-${tag}`;
+    const serverId = `srv-tie-${tag}`;
+    await createUser(db, userId, userId);
+    await createServer(db, serverId, userId, 'Tie Server', randomHex(16));
+    await db.execute(
+      `UPDATE users SET push_enabled_server_ids = $1, push_notification_types = NULL WHERE id = $2`,
+      [[serverId], userId],
+    );
+
+    const sameTs = Date.now();
+    // Insert 'tok-z-sub' (with subsession + LA subsession) BEFORE 'tok-a-default' (default) with exact same created_at.
+    await db.execute(
+      `INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at)
+       VALUES ($1, $2, $3, $4, $5), ($1, $6, $3, $7, $5)`,
+      [
+        userId,
+        'tok-z-sub',
+        PUSH_PLATFORM_IOS,
+        [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+        sameTs,
+        'tok-a-default',
+        DEFAULT_PUSH_NOTIFICATION_TYPES,
+      ],
+    );
+    await db.execute(
+      `INSERT INTO live_activity_tokens (user_id, token, token_kind, bundle_id, locale, updated_at, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $6)`,
+      [userId, 'd'.repeat(64), LIVE_ACTIVITY_TOKEN_KIND_UPDATE, 'com.im.codes', 'en', sameTs],
+    );
+
+    resetLiveActivityPushForTesting();
+    registerLiveActivityBridgeProvider({
+      getUserServerSnapshots: () => [{
+        serverId,
+        mainSessions: [{ name: `deck_main_${tag}`, label: 'Main', agentType: 'claude-code-sdk', state: 'idle' }],
+        subSessions: [{ sessionName: `deck_sub_${tag}`, label: 'Sub', type: 'codex-sdk', state: 'running', parentSession: `deck_main_${tag}` }],
+        pendingQuestions: [{ serverId, sessionName: `deck_sub_${tag}`, questions: [{ question: 'Allow sub?' }] }],
+      }],
+      hasActiveMobileSocketForUser: () => false,
+    });
+
+    const sentLa: Array<Record<string, unknown>> = [];
+    const laRes = await dispatchLiveActivityForUser(db, { DB: db } as any, {
+      userId,
+      transport: {
+        sendApnsLiveActivity: async (_tok, _bundle, payload) => { sentLa.push(payload as unknown as Record<string, unknown>); },
+        relayLiveActivityPush: async (_url, _tok, _bundle, payload) => { sentLa.push(payload as unknown as Record<string, unknown>); },
+      },
+    });
+    expect(laRes.alertDelivered).toBe(false);
+    expect(sentLa).toHaveLength(1);
+    const aps = sentLa[0]!.aps as Record<string, any>;
+    expect(aps.event).toBe('end');
+    expect(aps.alert).toBeUndefined();
+
+    registerLiveActivityBridgeProvider(null);
+    await deleteUser(db, userId);
+  });
 });

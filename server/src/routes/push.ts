@@ -93,6 +93,16 @@ export const pushRoutes = new Hono<{
 
 const APNS_DEVICE_TOKEN_RE = /^[0-9a-fA-F]{64,200}$/;
 const PUSH_UNREGISTER_JWT_TYPE = 'push-unregister';
+const PUSH_TOKEN_LATEST_ORDER_SQL = 'created_at DESC NULLS LAST, token ASC';
+
+function resolveEffectiveUserPushTypes(
+  userTypes: readonly string[] | null | undefined,
+  newestTokenTypes: readonly string[] | null | undefined,
+): readonly string[] {
+  if (Array.isArray(userTypes)) return userTypes;
+  if (Array.isArray(newestTokenTypes)) return newestTokenTypes;
+  return DEFAULT_PUSH_NOTIFICATION_TYPES;
+}
 const PUSH_UNREGISTER_TOKEN_TTL_SECS = 365 * 24 * 3600;
 const PUSH_REPLY_BINDING_TTL_MS = 7 * 24 * 3600 * 1000;
 const MAX_TRACKED_REPLY_INVALIDATIONS = 10_000;
@@ -437,9 +447,21 @@ pushRoutes.post('/register', async (c) => {
       } catch {
         userRow = null;
       }
-      const seededTypes = Array.isArray(userRow?.push_notification_types)
-        ? userRow.push_notification_types.filter(isPushNotificationType)
-        : DEFAULT_PUSH_NOTIFICATION_TYPES;
+      let newestTokenRow: { notification_types?: string[] | null } | null = null;
+      if (!Array.isArray(userRow?.push_notification_types)) {
+        try {
+          newestTokenRow = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
+            `SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY ${PUSH_TOKEN_LATEST_ORDER_SQL} LIMIT 1`,
+            [userId],
+          );
+        } catch {
+          newestTokenRow = null;
+        }
+      }
+      const seededTypes = resolveEffectiveUserPushTypes(
+        userRow?.push_notification_types,
+        newestTokenRow?.notification_types,
+      ).filter(isPushNotificationType);
       await c.env.DB.execute(
         `INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at)
          VALUES ($1, $2, $3, $4, $5)
@@ -471,7 +493,7 @@ pushRoutes.post('/register', async (c) => {
 pushRoutes.get('/preferences', async (c) => {
   const userId = c.get('userId' as never) as string;
   const row = await c.env.DB.queryOne<{ notification_types?: string[] | null }>(
-    'SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+    `SELECT notification_types FROM push_tokens WHERE user_id = $1 ORDER BY ${PUSH_TOKEN_LATEST_ORDER_SQL} LIMIT 1`,
     [userId],
   );
   const userRow = await c.env.DB.queryOne<{
@@ -481,11 +503,7 @@ pushRoutes.get('/preferences', async (c) => {
     'SELECT push_enabled_server_ids, push_notification_types FROM users WHERE id = $1 LIMIT 1',
     [userId],
   );
-  const types = Array.isArray(userRow?.push_notification_types)
-    ? userRow.push_notification_types
-    : (row && Array.isArray(row.notification_types))
-      ? row.notification_types
-      : DEFAULT_PUSH_NOTIFICATION_TYPES;
+  const types = resolveEffectiveUserPushTypes(userRow?.push_notification_types, row?.notification_types);
   const enabledServerIds = Array.isArray(userRow?.push_enabled_server_ids)
     ? sanitizePushEnabledServerIds(userRow.push_enabled_server_ids)
     : null;
@@ -536,7 +554,7 @@ pushRoutes.post('/preferences', async (c) => {
                   SELECT pt.notification_types
                     FROM push_tokens pt
                    WHERE pt.user_id = u.id
-                   ORDER BY pt.created_at DESC NULLS LAST
+                   ORDER BY pt.created_at DESC NULLS LAST, pt.token ASC
                    LIMIT 1
                 ) AS newest_token_notification_types,
                 EXISTS(SELECT 1 FROM live_activity_tokens la WHERE la.user_id = u.id) AS has_la_tokens
@@ -550,11 +568,10 @@ pushRoutes.post('/preferences', async (c) => {
         if (!hasLaTokens && prevRow.has_la_tokens !== undefined) {
           shouldRefreshLiveActivity = false;
         } else {
-          const effectivePrevTypes = Array.isArray(prevRow.push_notification_types)
-            ? prevRow.push_notification_types
-            : (Array.isArray(prevRow.newest_token_notification_types)
-                ? prevRow.newest_token_notification_types
-                : DEFAULT_PUSH_NOTIFICATION_TYPES);
+          const effectivePrevTypes = resolveEffectiveUserPushTypes(
+            prevRow.push_notification_types,
+            prevRow.newest_token_notification_types,
+          );
           const nextLaSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
           const nextSub = sanitizedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION);
           const prevLaSub = effectivePrevTypes.includes(PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION);
@@ -1180,7 +1197,7 @@ export async function dispatchPush(
          FROM users usr
          LEFT JOIN push_tokens t ON t.user_id = usr.id
         WHERE usr.id = $1 AND usr.status = '${USER_STATUS.ACTIVE}'
-        ORDER BY t.created_at DESC NULLS LAST`,
+        ORDER BY t.created_at DESC NULLS LAST, t.token ASC`,
       [payload.userId],
     );
   } catch (err) {
@@ -1204,11 +1221,10 @@ export async function dispatchPush(
   );
 
   const rawEnabledServerIds = rows[0].push_enabled_server_ids;
-  const effectiveGlobalTypes: readonly string[] = Array.isArray(rows[0].push_notification_types)
-    ? rows[0].push_notification_types
-    : (tokens.length > 0 && Array.isArray(tokens[0].notification_types)
-        ? tokens[0].notification_types
-        : DEFAULT_PUSH_NOTIFICATION_TYPES);
+  const effectiveGlobalTypes = resolveEffectiveUserPushTypes(
+    rows[0].push_notification_types,
+    tokens[0]?.notification_types,
+  );
 
   const globalAllowed = isPushTypeAllowedForPayload(effectiveGlobalTypes, payload);
   const matchingTokens = globalAllowed ? tokens : [];

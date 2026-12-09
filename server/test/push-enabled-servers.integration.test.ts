@@ -16,7 +16,9 @@ import { createUser, createServer } from '../src/db/queries.js';
 import { sha256Hex, randomHex } from '../src/security/crypto.js';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
   PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE,
   PUSH_PLATFORM_ANDROID_JPUSH,
@@ -88,7 +90,7 @@ beforeEach(async () => {
   await db.execute('DELETE FROM team_members WHERE user_id = $1', [singleUserId]);
   await db.execute('DELETE FROM machine_groups WHERE server_id = $1', [sharedServer]);
   await db.execute(
-    "UPDATE users SET push_enabled_server_ids = NULL, badge_count = 0, status = 'active' WHERE id IN ($1, $2)",
+    "UPDATE users SET push_enabled_server_ids = NULL, push_notification_types = NULL, badge_count = 0, status = 'active' WHERE id IN ($1, $2)",
     [userId, singleUserId],
   );
 });
@@ -337,7 +339,7 @@ describe('per-server push notification allowlist (PostgreSQL)', () => {
     }
   });
 
-  it('bypasses per-server mute for remote_desktop unless globally disabled in push_tokens.notification_types', async () => {
+  it('bypasses per-server mute for remote_desktop unless globally disabled in users.push_notification_types', async () => {
     await db.execute(
       'INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at) VALUES ($1, $2, $3, $4, $5)',
       [userId, 'jpush-rd-int', PUSH_PLATFORM_ANDROID_JPUSH, DEFAULT_PUSH_NOTIFICATION_TYPES, Date.now()],
@@ -381,6 +383,130 @@ describe('per-server push notification allowlist (PostgreSQL)', () => {
         data: { serverId: serverB, type: 'auto_unlock_succeeded' },
       }, env);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('preserves legacy null user effective types ([] and subsession opt-in) across re-register and new device register in PostgreSQL', async () => {
+    await db.execute('UPDATE users SET push_enabled_server_ids = $1 WHERE id = $2', [[serverA], userId]);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ sendno: '1', msg_id: '123' }), { status: 200 }),
+    );
+    const env = { DB: db, JPUSH_APP_KEY: 'k', JPUSH_MASTER_SECRET: 's' } as never;
+
+    try {
+      // 1. Legacy null user with existing token saved as [] -> re-register same token AND register new token preserve []
+      const now = Date.now();
+      await db.execute(
+        'INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at) VALUES ($1, $2, $3, $4, $5)',
+        [userId, 'legacy-empty-tok', PUSH_PLATFORM_ANDROID_JPUSH, [], now],
+      );
+      await app.request('/api/push/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'legacy-empty-tok', platform: PUSH_PLATFORM_ANDROID_JPUSH }),
+      });
+      await app.request('/api/push/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'legacy-second-tok', platform: PUSH_PLATFORM_ANDROID_JPUSH }),
+      });
+
+      const getEmpty = await app.request('/api/push/preferences');
+      expect((await getEmpty.json()).types).toEqual([]);
+      await dispatchPush({
+        userId,
+        serverId: serverA,
+        title: 'Muted empty',
+        body: 'Must stay silent',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: serverA, session: 'deck_proj_brain' },
+      }, env);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // 2. Legacy null user whose newest token has subsession opt-in -> re-register AND new token keep subsession opt-in
+      await db.execute('DELETE FROM push_tokens WHERE user_id = $1', [userId]);
+      const optInTypes = [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION];
+      await db.execute(
+        'INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at) VALUES ($1, $2, $3, $4, $5)',
+        [userId, 'legacy-sub-tok', PUSH_PLATFORM_ANDROID_JPUSH, optInTypes, now + 100],
+      );
+      await app.request('/api/push/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'legacy-sub-tok', platform: PUSH_PLATFORM_ANDROID_JPUSH }),
+      });
+      await app.request('/api/push/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'legacy-sub-new-tok', platform: PUSH_PLATFORM_ANDROID_JPUSH }),
+      });
+
+      const getOptIn = await app.request('/api/push/preferences');
+      expect((await getOptIn.json()).types).toEqual(optInTypes);
+      await dispatchPush({
+        userId,
+        serverId: serverA,
+        title: 'Sub opt-in',
+        body: 'Allowed for legacy opt-in',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: serverA, session: 'deck_sub_worker1', type: 'session.idle' },
+      }, env);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('uses deterministic token ASC tie-break when two legacy push_tokens share the same created_at millisecond in PostgreSQL', async () => {
+    await db.execute('UPDATE users SET push_enabled_server_ids = $1 WHERE id = $2', [[serverA], userId]);
+    const sameTs = Date.now();
+    // Insert lexicographically larger 'tok-z-sub' (with subsession) FIRST, and 'tok-a-default' (without subsession) SECOND at exact same timestamp.
+    await db.execute(
+      `INSERT INTO push_tokens (user_id, token, platform, notification_types, created_at)
+       VALUES ($1, $2, $3, $4, $5), ($1, $6, $3, $7, $5)`,
+      [
+        userId,
+        'tok-z-sub',
+        PUSH_PLATFORM_ANDROID_JPUSH,
+        [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION, PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION],
+        sameTs,
+        'tok-a-default',
+        DEFAULT_PUSH_NOTIFICATION_TYPES,
+      ],
+    );
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ sendno: '1', msg_id: '123' }), { status: 200 }),
+    );
+    const env = { DB: db, JPUSH_APP_KEY: 'k', JPUSH_MASTER_SECRET: 's' } as never;
+
+    try {
+      const getPref = await app.request('/api/push/preferences?token=tok-z-sub');
+      expect((await getPref.json()).types).toEqual(DEFAULT_PUSH_NOTIFICATION_TYPES);
+
+      // Registering another token without explicit types also picks deterministic 'tok-a-default' winner
+      await app.request('/api/push/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: 'tok-m-new', platform: PUSH_PLATFORM_ANDROID_JPUSH }),
+      });
+      const seededRow = await db.queryOne<{ notification_types: string[] }>(
+        'SELECT notification_types FROM push_tokens WHERE user_id = $1 AND token = $2',
+        [userId, 'tok-m-new'],
+      );
+      expect(seededRow?.notification_types).toEqual(DEFAULT_PUSH_NOTIFICATION_TYPES);
+
+      await dispatchPush({
+        userId,
+        serverId: serverA,
+        title: 'Sub tie-break',
+        body: 'Must stay suppressed across all tokens',
+        type: PUSH_NOTIFICATION_TYPE_TASK_COMPLETE,
+        data: { serverId: serverA, session: 'deck_sub_worker1', type: 'session.idle' },
+      }, env);
+      expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
       fetchSpy.mockRestore();
     }

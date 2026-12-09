@@ -129,7 +129,7 @@ describe('push preferences and registration routes', () => {
       expect(json.enabledServerIds).toEqual(['srv-token-shared']);
     });
 
-    it('falls back to newest token ORDER BY created_at DESC LIMIT 1 when users.push_notification_types is null', async () => {
+    it('falls back to newest token ORDER BY created_at DESC NULLS LAST, token ASC LIMIT 1 when users.push_notification_types is null', async () => {
       mockDb.queryOne
         .mockResolvedValueOnce({
           notification_types: DEFAULT_PUSH_NOTIFICATION_TYPES,
@@ -146,7 +146,7 @@ describe('push preferences and registration routes', () => {
       const json = await res.json();
       expect(json.types).toEqual(DEFAULT_PUSH_NOTIFICATION_TYPES);
       expect(mockDb.queryOne).toHaveBeenCalledWith(
-        expect.stringContaining('ORDER BY created_at DESC LIMIT 1'),
+        expect.stringContaining('ORDER BY created_at DESC NULLS LAST, token ASC LIMIT 1'),
         ['user-123'],
       );
     });
@@ -365,6 +365,32 @@ describe('push preferences and registration routes', () => {
         expect.stringContaining('DO UPDATE SET platform = excluded.platform, notification_types = excluded.notification_types'),
         expect.arrayContaining(['user-123', 'ios-device-token-2', PUSH_PLATFORM_IOS, DEFAULT_PUSH_NOTIFICATION_TYPES]),
       );
+    });
+
+    it('preserves legacy null user newest-token preference ([] or subsession opt-in) on re-register and new device register without explicit notificationTypes', async () => {
+      for (const legacyTypes of [[], [...DEFAULT_PUSH_NOTIFICATION_TYPES, PUSH_NOTIFICATION_TYPE_SUBSESSION]]) {
+        mockDb.queryOne
+          .mockResolvedValueOnce({ push_notification_types: null })
+          .mockResolvedValueOnce({ notification_types: legacyTypes });
+        mockDb.execute.mockResolvedValueOnce({ rowCount: 1 });
+
+        const res = await app.request('/api/push/register', {
+          method: 'POST',
+          headers: {
+            Authorization: 'Bearer valid-user-token',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            token: 'ios-new-or-reregistered-token',
+            platform: PUSH_PLATFORM_IOS,
+          }),
+        });
+        expect(res.status).toBe(200);
+        expect(mockDb.execute).toHaveBeenLastCalledWith(
+          expect.stringContaining('DO UPDATE SET platform = excluded.platform, notification_types = excluded.notification_types'),
+          expect.arrayContaining(['user-123', 'ios-new-or-reregistered-token', PUSH_PLATFORM_IOS, legacyTypes]),
+        );
+      }
     });
 
     it('defaults notificationTypes to DEFAULT_PUSH_NOTIFICATION_TYPES when omitted', async () => {
