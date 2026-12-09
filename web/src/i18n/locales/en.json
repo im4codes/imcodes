@@ -1900,7 +1900,11 @@
     "remote_fallback_notice": "Primary shared voice server is unavailable — using local recognition for now (will switch back when online).",
     "engine_web": "Browser Speech",
     "service_fallback_tag": "Fallback",
-    "network_error_stopped": "Voice input stopped due to a network error — dictated text has been kept."
+    "network_error_stopped": "Voice input stopped due to a network error — dictated text has been kept.",
+    "inline_dictate_ready": "Dictate inline in message box",
+    "auto_dictate_prompt_title": "Auto-dictate when tapping the input box?",
+    "auto_dictate_enable": "Enable",
+    "auto_dictate_decline": "No thanks"
   },
   "p2p": {
     "final_original_request_reminder": "After synthesizing the discussion, directly address and fulfill the user's original request instead of stopping at a discussion summary.\nThe original user request is: \"{{request}}\"",
@@ -2896,7 +2900,10 @@
     "voice_hotwords_count": "{{count}} / {{max}} terms",
     "voice_hotwords_share_toggle": "Send keywords to voice devices shared by others",
     "voice_hotwords_share_desc": "Off by default for privacy. Your own devices and server ASR always receive keywords.",
-    "accounts_heading": "Signed-in Accounts"
+    "accounts_heading": "Signed-in Accounts",
+    "voice_input_title": "Voice Input",
+    "auto_dictate_on_focus": "Auto-dictate when focusing input",
+    "auto_dictate_on_focus_desc": "Automatically start inline voice dictation when you tap or click the message input box."
   },
   "capabilities": {
     "eyebrow": "Portable AI capabilities",

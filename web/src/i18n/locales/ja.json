@@ -1900,7 +1900,11 @@
     "remote_fallback_notice": "プライマリ共有音声サーバーが利用できないため、ローカル認識に切り替えました（オンライン復帰時に自動で戻ります）。",
     "engine_web": "ブラウザ音声",
     "service_fallback_tag": "フォールバック",
-    "network_error_stopped": "ネットワークエラーにより音声入力を自動停止しました。認識済みのテキストは保持されています。"
+    "network_error_stopped": "ネットワークエラーにより音声入力を自動停止しました。認識済みのテキストは保持されています。",
+    "inline_dictate_ready": "入力欄に直接音声入力",
+    "auto_dictate_prompt_title": "入力欄をタップしたときに自動音声入力を開始しますか？",
+    "auto_dictate_enable": "有効にする",
+    "auto_dictate_decline": "不要"
   },
   "p2p": {
     "final_original_request_reminder": "議論の要約だけで終わらせず、議論を統合した後は必ず元のユーザー依頼に直接対応してください。\n元のユーザー依頼: \"{{request}}\"",
@@ -2896,7 +2900,10 @@
     "voice_hotwords_count": "{{count}} / {{max}} 語",
     "voice_hotwords_share_toggle": "他人が共有する音声デバイスにキーワードを送信",
     "voice_hotwords_share_desc": "プライバシー保護のためデフォルトは無効です。自身の端末およびサーバーASRには常に送信されます。",
-    "accounts_heading": "サインイン中のアカウント"
+    "accounts_heading": "サインイン中のアカウント",
+    "voice_input_title": "音声入力",
+    "auto_dictate_on_focus": "入力欄にフォーカス時に自動音声入力",
+    "auto_dictate_on_focus_desc": "メッセージ入力欄をタップまたはクリックすると、インライン音声入力を自動的に開始します。"
   },
   "capabilities": {
     "eyebrow": "ポータブル AI 機能",

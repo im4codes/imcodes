@@ -56,3 +56,14 @@ export const PREF_KEY_NON_DEV_SUPERVISION_DISABLED = 'non_dev_supervision_disabl
  * account across browsers through `usePref`.
  */
 export const PREF_KEY_MESSAGE_PIN_PREVIEW_MODE = 'message_pin_preview_mode';
+
+/**
+ * Global user preference controlling whether clicking/tapping/focusing the
+ * message composer automatically starts inline voice dictation.
+ *
+ * Tri-state semantics:
+ *   - `null`  -> undecided; first composer activation surfaces a non-blocking opt-in prompt.
+ *   - `true`  -> tapping/clicking the composer starts inline dictation immediately.
+ *   - `false` -> composer activation focuses for typing only.
+ */
+export const PREF_KEY_AUTO_DICTATE_ON_FOCUS = 'auto_dictate_on_focus';

@@ -1900,7 +1900,11 @@
     "remote_fallback_notice": "El servidor de voz compartido principal no está disponible; usando reconocimiento local por ahora (volverá automáticamente al reconectarse).",
     "engine_web": "Voz del navegador",
     "service_fallback_tag": "Respaldo",
-    "network_error_stopped": "La entrada de voz se detuvo por un error de red; se conservó el texto dictado."
+    "network_error_stopped": "La entrada de voz se detuvo por un error de red; se conservó el texto dictado.",
+    "inline_dictate_ready": "Dictar directamente en el cuadro de texto",
+    "auto_dictate_prompt_title": "¿Dictar automáticamente al tocar el cuadro de entrada?",
+    "auto_dictate_enable": "Activar",
+    "auto_dictate_decline": "Ahora no"
   },
   "p2p": {
     "final_original_request_reminder": "No te quedes solo en el resumen de la discusión. Después de sintetizarla, asegúrate de responder y ejecutar directamente la solicitud original del usuario.\nLa solicitud original del usuario es: \"{{request}}\"",
@@ -2896,7 +2900,10 @@
     "voice_hotwords_count": "{{count}} / {{max}} términos",
     "voice_hotwords_share_toggle": "Enviar palabras clave a dispositivos de voz compartidos por otros",
     "voice_hotwords_share_desc": "Desactivado por defecto por privacidad. Tus propios dispositivos y el ASR del servidor siempre las reciben.",
-    "accounts_heading": "Cuentas iniciadas"
+    "accounts_heading": "Cuentas iniciadas",
+    "voice_input_title": "Entrada de voz",
+    "auto_dictate_on_focus": "Dictar automáticamente al enfocar el cuadro",
+    "auto_dictate_on_focus_desc": "Inicia automáticamente el dictado integrado al tocar o hacer clic en el cuadro de mensajes."
   },
   "capabilities": {
     "eyebrow": "Capacidades de IA portátiles",

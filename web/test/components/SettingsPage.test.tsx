@@ -27,6 +27,8 @@ const passkeyRegisterBeginMock = vi.fn();
 const passkeyRegisterCompleteMock = vi.fn();
 const authSessionStartMock = vi.fn();
 const getAuthKeyMock = vi.fn();
+const getUserPrefMock = vi.fn();
+const saveUserPrefMock = vi.fn();
 const nativeState = vi.hoisted(() => ({ value: false }));
 const { MockApiError } = vi.hoisted(() => {
   class MockApiError extends Error {
@@ -51,6 +53,9 @@ vi.mock('../../src/api.js', () => ({
   deletePasskey: (...args: unknown[]) => deletePasskeyMock(...args),
   passkeyRegisterBegin: (...args: unknown[]) => passkeyRegisterBeginMock(...args),
   passkeyRegisterComplete: (...args: unknown[]) => passkeyRegisterCompleteMock(...args),
+  getUserPref: (...args: unknown[]) => getUserPrefMock(...args),
+  saveUserPref: (...args: unknown[]) => saveUserPrefMock(...args),
+  onUserPrefChanged: vi.fn(() => () => {}),
 }));
 
 vi.mock('../../src/native.js', () => ({
@@ -65,15 +70,21 @@ vi.mock('../../src/biometric-auth.js', () => ({
 }));
 
 import { SettingsPage } from '../../src/pages/SettingsPage.js';
+import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
+import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 
 describe('SettingsPage', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    __resetPrefCacheForTests();
+    getUserPrefMock.mockResolvedValue(null);
+    saveUserPrefMock.mockResolvedValue(undefined);
     nativeState.value = false;
     listPasskeysMock.mockResolvedValue({ credentials: [] });
   });
 
   afterEach(() => {
+    __resetPrefCacheForTests();
     cleanup();
   });
 
@@ -444,5 +455,35 @@ describe('SettingsPage', () => {
       nativeState.value = false;
       vi.unstubAllGlobals();
     }
+  });
+
+  it('renders Voice Input auto-dictate preference switch and persists user toggles globally', async () => {
+    getUserPrefMock.mockImplementation(async (key: unknown) => (
+      key === PREF_KEY_AUTO_DICTATE_ON_FOCUS ? true : null
+    ));
+    render(
+      <SettingsPage
+        displayName="Alice"
+        username="alice"
+        hasPassword
+        initialTab="profile"
+        onBack={vi.fn()}
+        onDisplayNameChanged={vi.fn()}
+        onUserAuthUpdated={vi.fn()}
+      />,
+    );
+
+    const card = screen.getByTestId('settings-voice-input-card');
+    expect(card).toBeTruthy();
+    const toggle = screen.getByTestId('settings-auto-dictate-toggle');
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('true'));
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, false));
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true));
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
   });
 });

@@ -167,7 +167,8 @@ import { parseBooleanish, usePref } from '../hooks/usePref.js';
 import { useSupervisorDefaults } from '../hooks/useSupervisorDefaults.js';
 import { useNonDeveloperMode, useNonDevSupervisionDisabledSessions } from '../hooks/useNonDeveloperMode.js';
 import { SUPERVISION_AUTO_RESOLVE_ERROR } from '@shared/supervision-auto-resolve.js';
-import { PREF_KEY_P2P_COMBO_CONFIRM_SKIP, PREF_KEY_P2P_DROPDOWN_TAB, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../constants/prefs.js';
+import { PREF_KEY_AUTO_DICTATE_ON_FOCUS, PREF_KEY_P2P_COMBO_CONFIRM_SKIP, PREF_KEY_P2P_DROPDOWN_TAB, p2pSessionConfigLegacyPrefKeys, p2pSessionConfigPrefKey } from '../constants/prefs.js';
+import { VoiceMicIcon, type VoiceMicVisualMode } from './ActionIcons.js';
 import { parseP2pSavedConfig, serializeP2pSavedConfig } from '../preferences/p2p-config-pref.js';
 import { cancelSessionViaHttp, deleteAttachment, listCloudDocsApi } from '../api.js';
 import { dispatchSessionSend } from '../session-send-transport.js';
@@ -3270,7 +3271,6 @@ function computeUseCompactInlineVoiceButton({
   hasText,
   focused,
   inlineVoiceActive,
-  inlineDesktopVoice,
   isMobileLayout,
 }: {
   voiceAvailable: boolean;
@@ -3280,9 +3280,11 @@ function computeUseCompactInlineVoiceButton({
   inlineDesktopVoice: boolean;
   isMobileLayout: boolean;
 }): boolean {
+  // Compact embedded actions inside `.controls-composer` are strictly mobile-only so
+  // Desktop / iPad Safari keep `ComposerDesktopVoiceTrigger` stationary in the utility bar.
   return voiceAvailable
-    && (hasText || focused || inlineVoiceActive)
-    && (!inlineDesktopVoice || isMobileLayout);
+    && isMobileLayout
+    && (hasText || focused || inlineVoiceActive);
 }
 
 interface ComposerTargetBubbleProps {
@@ -3372,15 +3374,19 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
     inlineDesktopVoice,
     isMobileLayout,
   });
-  const showEmbeddedVoiceButton = voiceAvailable && (isMobileLayout || useCompactInlineVoiceButton);
+  const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
   const showEmbeddedMobileSendButton = isMobileLayout && useCompactInlineVoiceButton;
+  const inlineReady = inlineVoiceActive || focused || hasText || inlineDesktopVoice;
+  const voiceVisualMode: VoiceMicVisualMode = inlineVoiceActive
+    ? 'active'
+    : (inlineReady ? 'inline' : 'overlay');
   if (!showEmbeddedVoiceButton && !embeddedAttachmentNode && !showEmbeddedMobileSendButton) return null;
   return (
     <div class="controls-composer-trailing-actions">
       {showEmbeddedVoiceButton && (
         <button
           ref={embeddedVoiceButtonRef}
-          class={`btn btn-voice btn-voice-embedded${useCompactInlineVoiceButton ? ' btn-voice-embedded-compact' : ''}${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
+          class={`btn btn-voice btn-voice-embedded${useCompactInlineVoiceButton ? ' btn-voice-embedded-compact' : ''}${voiceVisualMode === 'active' ? ' btn-voice-inline-active' : (voiceVisualMode === 'inline' ? ' btn-voice-inline-ready' : '')}`}
           // Open on pointerdown (fires synchronously at touch-start) so the
           // tap is never lost to the ~300ms click delay or to a re-render
           // unmounting this conditionally-rendered button mid-gesture, and
@@ -3388,15 +3394,16 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
           onPointerDown={onPointerDownVoice}
           onClick={onClickVoice}
           disabled={inputDisabled}
-          aria-pressed={inlineDesktopVoice || useCompactInlineVoiceButton ? inlineVoiceActive : undefined}
+          aria-pressed={voiceVisualMode !== 'overlay' ? inlineVoiceActive : undefined}
           data-voice-trigger="embedded"
+          data-voice-intent={voiceVisualMode === 'overlay' ? 'overlay' : 'inline'}
           data-voice-mode={useCompactInlineVoiceButton ? 'inline-compact' : undefined}
           data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
           data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
-          title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input'))}
+          title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : (inlineReady ? t('voice.inline_dictate_ready') : t('voice.voice_input')))}
           aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
         >
-          🎙
+          <VoiceMicIcon mode={voiceVisualMode} size={useCompactInlineVoiceButton ? 14 : 16} />
         </button>
       )}
       {embeddedAttachmentNode}
@@ -3455,16 +3462,12 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
 }: ComposerDesktopVoiceTriggerProps) {
   const { t } = useTranslation();
   const focused = useComposerFocusSubscription(composerFocusedRef, subscribeFocus);
-  const useCompactInlineVoiceButton = computeUseCompactInlineVoiceButton({
-    voiceAvailable,
-    hasText,
-    focused,
-    inlineVoiceActive,
-    inlineDesktopVoice,
-    isMobileLayout,
-  });
+  const inlineReady = inlineVoiceActive || focused || hasText || inlineDesktopVoice;
+  const voiceVisualMode: VoiceMicVisualMode = inlineVoiceActive
+    ? 'active'
+    : (inlineReady ? 'inline' : 'overlay');
   useLayoutEffect(() => {
-    if (isMobileLayout || !voiceAvailable || useCompactInlineVoiceButton || inputDisabled) {
+    if (isMobileLayout || !voiceAvailable || inputDisabled) {
       pendingDesktopVoiceFocusRef.current = false;
       return;
     }
@@ -3480,27 +3483,27 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   }, [
     isMobileLayout,
     voiceAvailable,
-    useCompactInlineVoiceButton,
     inputDisabled,
     pendingDesktopVoiceFocusRef,
     desktopVoiceButtonRef,
   ]);
-  if (isMobileLayout || !voiceAvailable || useCompactInlineVoiceButton) return null;
+  if (isMobileLayout || !voiceAvailable) return null;
   return (
     <button
       ref={desktopVoiceButtonRef}
-      class={`btn btn-voice${inlineVoiceActive ? ' btn-voice-inline-active' : ''}`}
+      class={`btn btn-voice${voiceVisualMode === 'active' ? ' btn-voice-inline-active' : (voiceVisualMode === 'inline' ? ' btn-voice-inline-ready' : '')}`}
       onPointerDown={(e) => e.preventDefault()}
       onClick={onActivate}
       disabled={inputDisabled}
-      aria-pressed={inlineDesktopVoice ? inlineVoiceActive : undefined}
+      aria-pressed={voiceVisualMode !== 'overlay' ? inlineVoiceActive : undefined}
       data-voice-trigger="desktop"
+      data-voice-intent={voiceVisualMode === 'overlay' ? 'overlay' : 'inline'}
       data-inline-voice-active={inlineVoiceActive ? 'true' : undefined}
       data-notepad-draft={hasVoiceNotepadDraft ? 'true' : undefined}
-      title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : t('voice.voice_input'))}
+      title={inlineVoiceActive ? t('voice.stop_voice') : (hasVoiceNotepadDraft ? t('voice.notepad_draft_indicator') : (inlineReady ? t('voice.inline_dictate_ready') : t('voice.voice_input')))}
       aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
     >
-      🎙
+      <VoiceMicIcon mode={voiceVisualMode} size={15} />
     </button>
   );
 });
@@ -3828,6 +3831,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const suppressComposerClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressNextVoiceButtonClickRef = useRef(false);
   const suppressNextVoiceButtonClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const suppressAutoDictateUntilBlurRef = useRef(false);
   const voiceOpenRef = useRef(voiceOpen);
   voiceOpenRef.current = voiceOpen;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -4811,40 +4815,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     composerRef.current?.classList.toggle('controls-composer-voice-pending', pending);
   }, []);
 
-  const syncDesktopTrailingClasses = useCallback((focused: boolean) => {
-    if (mobileLayoutRef.current || !VoiceInput.isAvailable() || inlineDesktopVoiceRef.current) return;
-    if (hasTextRef.current || inlineVoiceActiveRef.current) return;
-    composerRef.current?.classList.toggle('controls-composer-with-trailing', focused);
-    const inputEl = divRef.current;
-    if (!inputEl) return;
-    inputEl.classList.toggle('controls-input-with-trailing', focused);
-    inputEl.classList.toggle('controls-input-with-trailing-1', focused);
-  }, []);
-
   const updateComposerFocused = useCallback((focused: boolean) => {
     composerFocusedRef.current = focused;
     for (const listener of composerFocusListenersRef.current) {
       listener(focused);
     }
-    syncDesktopTrailingClasses(focused);
     if (mobileLayoutRef.current || voiceHoldReadyRef.current) {
       setComposerFocused((prev) => (prev === focused ? prev : focused));
     }
-  }, [syncDesktopTrailingClasses]);
+  }, []);
 
   const handleComposerBlur = useCallback((relatedTarget: EventTarget | null) => {
-    const embeddedBtn = embeddedVoiceButtonRef.current;
-    const shouldHandoffDesktopVoiceFocus = !mobileLayoutRef.current
-      && VoiceInput.isAvailable()
-      && !inlineDesktopVoiceRef.current
-      && !hasTextRef.current
-      && !inlineVoiceActiveRef.current
-      && !!embeddedBtn
-      && relatedTarget === embeddedBtn
-      && embeddedBtn.getAttribute('data-voice-mode') === 'inline-compact';
-    if (shouldHandoffDesktopVoiceFocus) {
-      pendingDesktopVoiceFocusRef.current = true;
-    } else if (relatedTarget !== desktopVoiceButtonRef.current) {
+    if (relatedTarget !== desktopVoiceButtonRef.current) {
       pendingDesktopVoiceFocusRef.current = false;
     }
     updateComposerFocused(false);
@@ -5708,6 +5690,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (comboSkipPref.value === true) setSkipComboSendConfirm(true);
   }, [comboSkipPref.value]);
+
+  const autoDictatePref = usePref<boolean>(PREF_KEY_AUTO_DICTATE_ON_FOCUS, { parse: parseBooleanish });
+  const autoDictatePrefRef = useRef(autoDictatePref);
+  autoDictatePrefRef.current = autoDictatePref;
+  const [autoDictatePromptVisible, setAutoDictatePromptVisible] = useState(false);
 
   useEffect(() => {
     onQuickOpenChange?.(quickOpen);
@@ -9088,6 +9075,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       inlineVoiceRecognizingTimerRef.current = null;
     }
     inlineVoiceActiveRef.current = false;
+    if (
+      composerFocusedRef.current
+      || (typeof document !== 'undefined' && !!divRef.current && document.activeElement === divRef.current)
+    ) {
+      suppressAutoDictateUntilBlurRef.current = true;
+    }
     if (!options?.skipStateUpdate) {
       setInlineVoiceActive(false);
       setInlineVoiceRecognizing(false);
@@ -9181,6 +9174,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const handleSend = useCallback(() => {
     inlineVoicePolishTokenRef.current += 1;
+    suppressAutoDictateUntilBlurRef.current = false;
     if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) {
       stopInlineVoice({ abort: true, restoreCaret: false });
     }
@@ -9378,6 +9372,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       inlineVoiceRecognizingTimerRef.current = null;
     }
     inlineVoiceActiveRef.current = false;
+    if (
+      composerFocusedRef.current
+      || (typeof document !== 'undefined' && !!divRef.current && document.activeElement === divRef.current)
+    ) {
+      suppressAutoDictateUntilBlurRef.current = true;
+    }
     setInlineVoiceActive(false);
     setInlineVoiceRecognizing(false);
     setInlineVoiceLevel(0);
@@ -9564,6 +9564,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     stopInlineVoice,
     t,
   ]);
+
+  const maybeTriggerAutoDictateOnComposerActivation = useCallback((userInitiated: boolean) => {
+    if (!userInitiated || inputDisabledRef.current || !VoiceInput.isAvailable()) return;
+    if (voiceHoldPendingRef.current || voiceHoldActiveRef.current || inlineVoiceActiveRef.current) return;
+    const pref = autoDictatePrefRef.current;
+    if (!pref.loaded) return;
+    if (pref.value === null) {
+      setAutoDictatePromptVisible(true);
+      return;
+    }
+    if (pref.value === true && !suppressAutoDictateUntilBlurRef.current) {
+      if (startInlineVoice()) {
+        suppressAutoDictateUntilBlurRef.current = true;
+      }
+    }
+  }, [startInlineVoice]);
 
   const handleQuickGrantVoicePermission = useCallback(async () => {
     const bridge = getPcAppBridge();
@@ -9938,6 +9954,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const fallbackToComposerClick = useCallback((
     pointerType?: string,
     tapCoords?: { x: number; y: number; preFocusCaret?: { node: Node; offset: number } | null } | null,
+    options?: { triggerAutoDictate?: boolean },
   ) => {
     pendingMobileInitialEndFocusRef.current = null;
     skipZoomCaretOnNextClickRef.current = true;
@@ -9990,7 +10007,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (el && resolvedTapCaret && el.getAttribute('contenteditable') === 'true') {
       applyContentEditableCaretTarget(el, resolvedTapCaret);
     }
-  }, [armTouchTapCompatMouseShield, clearDeferredPrimeCancel, focusComposerForTyping]);
+    maybeTriggerAutoDictateOnComposerActivation(options?.triggerAutoDictate !== false);
+  }, [armTouchTapCompatMouseShield, clearDeferredPrimeCancel, focusComposerForTyping, maybeTriggerAutoDictateOnComposerActivation]);
 
   const updateVoiceHoldZoneFromDx = useCallback((
     tx: NonNullable<typeof voiceHoldTxRef.current>,
@@ -11017,7 +11035,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const tapCoords = !cancelled
         ? { x: tapX, y: tapY, preFocusCaret }
         : null;
-      fallbackToComposerClick(resolvedPointerType, tapCoords);
+      fallbackToComposerClick(resolvedPointerType, tapCoords, { triggerAutoDictate: !cancelled });
       return;
     }
 
@@ -11466,6 +11484,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     pendingMobileInitialEndFocusRef.current = null;
     composerTapStateRef.current = null;
     skipZoomCaretOnNextClickRef.current = false;
+    suppressAutoDictateUntilBlurRef.current = false;
     handleComposerBlur(event.relatedTarget);
     closeQuickSuggestions();
   };
@@ -12578,7 +12597,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     inlineDesktopVoice,
     isMobileLayout,
   });
-  const showEmbeddedVoiceButton = voiceAvailable && (isMobileLayout || useCompactInlineVoiceButton);
+  const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
   const showEmbeddedMobileSendButton = isMobileLayout && useCompactInlineVoiceButton;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
@@ -14739,6 +14758,47 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         </div>
       )}
 
+      {autoDictatePromptVisible && autoDictatePref.loaded && autoDictatePref.value === null && !inputDisabled && voiceAvailable && !inlineVoiceActive && (
+        <div
+          data-testid="auto-dictate-prompt"
+          class="auto-dictate-prompt"
+          role="region"
+          aria-label={t('voice.auto_dictate_prompt_title')}
+        >
+          <span class="auto-dictate-prompt-text">{t('voice.auto_dictate_prompt_title')}</span>
+          <span class="auto-dictate-prompt-actions">
+            <button
+              type="button"
+              data-testid="auto-dictate-enable-btn"
+              class="btn btn-primary auto-dictate-prompt-btn"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setAutoDictatePromptVisible(false);
+                void autoDictatePref.save(true);
+                suppressAutoDictateUntilBlurRef.current = false;
+                if (startInlineVoice()) {
+                  suppressAutoDictateUntilBlurRef.current = true;
+                }
+              }}
+            >
+              {t('voice.auto_dictate_enable')}
+            </button>
+            <button
+              type="button"
+              data-testid="auto-dictate-decline-btn"
+              class="btn btn-secondary auto-dictate-prompt-btn"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={() => {
+                setAutoDictatePromptVisible(false);
+                void autoDictatePref.save(false);
+              }}
+            >
+              {t('voice.auto_dictate_decline')}
+            </button>
+          </span>
+        </div>
+      )}
+
       {/* Delegation target chip — separate from Team/P2P routing tokens. */}
       {pendingDelegateTarget && (
         <div class="attachment-badges">
@@ -15571,7 +15631,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           transcriptRef={voiceHoldTranscriptRef}
           onClose={retireOrphanedVoiceHold}
         />
-        <div ref={composerRef} class={`controls-composer${embeddedComposerActionCount > 0 ? ' controls-composer-with-trailing' : ''}${mobileComposerExpanded ? ' controls-composer-mobile-expanded' : ''}${voiceHoldReady ? ' controls-composer-voice-ready' : ''}${voiceHoldPendingRef.current ? ' controls-composer-voice-pending' : ''}${voiceHoldActive ? ' controls-composer-voice-holding' : ''}${voiceHoldHudActive && voiceHoldPhase === 'dropping' ? ' controls-composer-voice-dropping' : ''}`}>
+        <div ref={composerRef} class={`controls-composer${embeddedComposerActionCount > 0 ? ' controls-composer-with-trailing' : ''}${showEmbeddedMobileSendButton ? ' controls-composer-with-send-compact' : ''}${mobileComposerExpanded ? ' controls-composer-mobile-expanded' : ''}${voiceHoldReady ? ' controls-composer-voice-ready' : ''}${voiceHoldPendingRef.current ? ' controls-composer-voice-pending' : ''}${voiceHoldActive ? ' controls-composer-voice-holding' : ''}${voiceHoldHudActive && voiceHoldPhase === 'dropping' ? ' controls-composer-voice-dropping' : ''}`}>
           {!isMobileLayout && !compact && (
             <>
               <div
@@ -15681,6 +15741,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   placeContentEditableCaretAtPoint(el, clickX, clickY);
                 }
               }
+              maybeTriggerAutoDictateOnComposerActivation(!tapState?.moved);
             }}
             onPointerDown={handleComposerVoicePointerDown}
             onPointerMove={handleComposerVoicePointerMove}

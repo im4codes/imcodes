@@ -80,6 +80,8 @@ import { KeyboardShortcutsSection } from '../components/KeyboardShortcutsSection
 import { SharedVoiceSection } from '../components/SharedVoiceSection.js';
 import { OfflineVoiceModelSection } from '../components/OfflineVoiceModelSection.js';
 import { VoiceHotwordsSection } from '../components/VoiceHotwordsSection.js';
+import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../constants/prefs.js';
+import { parseBooleanish, usePref } from '../hooks/usePref.js';
 import type { VoiceHotwordProjectInput } from '../voice-hotwords.js';
 import type { KeyboardShortcutOverrides } from '../keyboard-shortcuts.js';
 import {
@@ -216,6 +218,8 @@ export function SettingsPage({
   const currentLang = i18n?.language;
   const [globalFontDelta, setGlobalFontDelta] = useGlobalFontDelta();
   const [uiScale, setUiScale, defaultUiScale] = useUiScale();
+  const autoDictatePref = usePref<boolean>(PREF_KEY_AUTO_DICTATE_ON_FOCUS, { parse: parseBooleanish });
+  const autoDictateEnabled = autoDictatePref.value === true;
   const [ttsAutoRead, setTtsAutoRead] = useState<boolean>(() => getTtsAutoReadEnabled());
   const [ttsRate, setTtsRate] = useState<number>(() => getTtsSpeechRate());
   const [ttsMode, setLocalTtsMode] = useState<TtsEngineMode>(() => getTtsMode());
@@ -1182,6 +1186,36 @@ export function SettingsPage({
                         </button>
                       )}
                     </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="settings-card" data-testid="settings-voice-input-card">
+                <h2 class="settings-card-heading">
+                  {t('settings.voice_input_title')}
+                </h2>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+                    <div style={{ minWidth: 0, flex: '1 1 180px' }}>
+                      <div style={inlineLabelStyle}>{t('settings.auto_dictate_on_focus')}</div>
+                      <div style={{ color: '#94a3b8', fontSize: '12px', lineHeight: 1.45 }}>
+                        {t('settings.auto_dictate_on_focus_desc')}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={autoDictateEnabled}
+                      aria-label={t('settings.auto_dictate_on_focus')}
+                      data-testid="settings-auto-dictate-toggle"
+                      class={autoDictateEnabled ? 'settings-btn-primary' : 'settings-btn-secondary'}
+                      style={{ minWidth: 64, padding: '6px 12px', fontSize: '12px' }}
+                      onClick={() => {
+                        void autoDictatePref.save(!autoDictateEnabled);
+                      }}
+                    >
+                      {autoDictateEnabled ? t('common.on', { defaultValue: 'On' }) : t('common.off', { defaultValue: 'Off' })}
+                    </button>
                   </div>
                 </div>
               </div>

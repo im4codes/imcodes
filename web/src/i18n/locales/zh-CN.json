@@ -1900,7 +1900,11 @@
     "remote_fallback_notice": "主共享语音服务器暂不可用，已自动回退为本机识别（恢复在线后将自动切回）。",
     "engine_web": "浏览器语音",
     "service_fallback_tag": "回退",
-    "network_error_stopped": "网络异常，语音输入已自动停止，已识别文字已保留。"
+    "network_error_stopped": "网络异常，语音输入已自动停止，已识别文字已保留。",
+    "inline_dictate_ready": "直接在输入框听写",
+    "auto_dictate_prompt_title": "点击输入框时自动开始语音听写？",
+    "auto_dictate_enable": "开启",
+    "auto_dictate_decline": "不用了"
   },
   "p2p": {
     "final_original_request_reminder": "在完成讨论综合后，务必直接落实并完整回应用户的原始请求，不要只停留在讨论总结。\n用户的原始请求是：\"{{request}}\"",
@@ -2896,7 +2900,10 @@
     "voice_hotwords_count": "{{count}} / {{max}} 词",
     "voice_hotwords_share_toggle": "向他人共享的语音设备发送项目热词",
     "voice_hotwords_share_desc": "为保护项目词汇隐私默认关闭；本机、自己账号的共享设备与服务端 ASR 默认发送。",
-    "accounts_heading": "已登录账号"
+    "accounts_heading": "已登录账号",
+    "voice_input_title": "语音输入",
+    "auto_dictate_on_focus": "点击输入框时自动听写",
+    "auto_dictate_on_focus_desc": "点击或轻触消息输入框时，自动直接开始行内语音听写。"
   },
   "capabilities": {
     "eyebrow": "跨 Agent 的 AI 能力",

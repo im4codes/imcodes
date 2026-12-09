@@ -17,6 +17,8 @@ import * as haptics from '../../src/util/haptics.js';
 import { resolve } from 'node:path';
 import { SUPPORTED_LOCALES } from '../../src/i18n/locales/index.js';
 import { applyUiScale } from '../../src/ui-scale.js';
+import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
+import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
 
 const DEFAULT_INNER_WIDTH = 1280;
 const { mockI18n, directFileTransferMocks, voiceOverlayMock } = vi.hoisted(() => ({
@@ -1417,18 +1419,22 @@ afterEach(() => {
     fireEvent.click(compactMic);
   });
 
-  it('replaces desktop external mic with compact embedded inline mic once text is typed, stays visible while active if cleared, and restores external mic when cleared & stopped', () => {
+  it('keeps desktop external mic stationary in utility bar across focus, typing, and active inline dictation while switching SVG visual states cleanly', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
     const { container } = render(
       <SessionControls ws={makeWs() as any} serverId="srv-desktop" activeSession={makeSession()} quickData={makeQuickData() as any} />,
     );
     const input = screen.getByRole('textbox') as HTMLDivElement;
 
-    // Empty desktop normal web shows external desktop mic (opens VoiceOverlay)
-    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeTruthy();
+    // Empty unfocused desktop normal web shows stationary desktop mic in overlay state
+    const desktopMic = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    expect(desktopMic).toBeTruthy();
+    expect(desktopMic.getAttribute('data-voice-intent')).toBe('overlay');
+    expect(desktopMic.querySelector('[data-voice-icon="overlay"]')).toBeTruthy();
+    expect(desktopMic.classList.contains('btn-voice-inline-ready')).toBe(false);
     expect(container.querySelector('.btn-voice-embedded')).toBeNull();
 
-    // Typing swaps external desktop mic -> compact embedded inline mic inside .controls-composer
+    // Typing keeps desktop mic stationary in utility bar (NEVER moves into .controls-composer) and switches to inline-ready icon
     input.focus();
     input.textContent = 'hello';
     const sel = window.getSelection()!;
@@ -1439,35 +1445,43 @@ afterEach(() => {
     sel.addRange(r);
     fireEvent.input(input);
 
-    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeNull();
-    const compactMic = container.querySelector('.controls-composer .btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
-    expect(compactMic).toBeTruthy();
-    expect(input.classList.contains('controls-input-with-trailing-1')).toBe(true);
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBe(desktopMic);
+    expect(container.querySelector('.controls-composer .btn-voice-embedded')).toBeNull();
+    expect(desktopMic.getAttribute('data-voice-intent')).toBe('inline');
+    expect(desktopMic.querySelector('[data-voice-icon="inline"]')).toBeTruthy();
+    expect(desktopMic.classList.contains('btn-voice-inline-ready')).toBe(true);
+    expect(input.classList.contains('controls-input-with-trailing-1')).toBe(false);
 
-    // Clicking compact mic starts inline dictation at cursor without opening VoiceOverlay
-    fireEvent.click(compactMic);
+    // Clicking stationary desktop mic starts inline dictation at cursor without opening VoiceOverlay
+    fireEvent.click(desktopMic);
     expect(screen.queryByText('voice-overlay-send')).toBeNull();
     expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
-    expect(compactMic.getAttribute('aria-pressed')).toBe('true');
+    expect(desktopMic.getAttribute('aria-pressed')).toBe('true');
+    expect(desktopMic.classList.contains('btn-voice-inline-active')).toBe(true);
+    expect(desktopMic.querySelector('[data-voice-icon="active"]')).toBeTruthy();
 
-    // Even if partial is empty so text hasn't updated yet, compact mic remains rendered while inlineVoiceActive is true
+    // Even if partial is empty so text hasn't updated yet, stationary mic stays active
     voiceOverlayMock.onResult?.('', true);
-    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBe(desktopMic);
 
-    // Append spoken phrase, stop, then clear text manually while still focused -> compact mic remains until blurred
+    // Append spoken phrase, stop, then clear text manually while still focused -> inline-ready icon stays until blurred
     voiceOverlayMock.onResult?.('world', false);
     expect(input.textContent).toBe('hello world');
-    fireEvent.click(compactMic);
+    fireEvent.click(desktopMic);
     expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
-    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')?.getAttribute('aria-pressed')).toBe('false');
+    expect(desktopMic.getAttribute('aria-pressed')).toBe('false');
+    expect(desktopMic.classList.contains('btn-voice-inline-ready')).toBe(true);
+    expect(desktopMic.querySelector('[data-voice-icon="inline"]')).toBeTruthy();
 
     input.textContent = '';
     fireEvent.input(input);
-    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+    expect(desktopMic.getAttribute('data-voice-intent')).toBe('inline');
 
     act(() => input.blur());
-    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeTruthy();
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBe(desktopMic);
     expect(container.querySelector('.btn-voice-embedded')).toBeNull();
+    expect(desktopMic.getAttribute('data-voice-intent')).toBe('overlay');
+    expect(desktopMic.querySelector('[data-voice-icon="overlay"]')).toBeTruthy();
   });
 
   it('switches mobile empty composer mic to compact inline mode immediately upon focus without typing, dictates inline, and reverts on blur', () => {
@@ -1480,6 +1494,8 @@ afterEach(() => {
     expect(unfocusedMic).toBeTruthy();
     expect(unfocusedMic.classList.contains('btn-voice-embedded-compact')).toBe(false);
     expect(unfocusedMic.getAttribute('data-voice-mode')).toBeNull();
+    expect(unfocusedMic.getAttribute('data-voice-intent')).toBe('overlay');
+    expect(unfocusedMic.querySelector('[data-voice-icon="overlay"]')).toBeTruthy();
     fireEvent.click(unfocusedMic);
     expect(screen.getByText('voice-overlay-send')).toBeTruthy();
     fireEvent.click(screen.getByText('voice-overlay-close'));
@@ -1489,7 +1505,11 @@ afterEach(() => {
     const compactMic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
     expect(compactMic).toBeTruthy();
     expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+    expect(compactMic.getAttribute('data-voice-intent')).toBe('inline');
+    expect(compactMic.classList.contains('btn-voice-inline-ready')).toBe(true);
+    expect(compactMic.querySelector('[data-voice-icon="inline"]')).toBeTruthy();
     expect(compactMic.getAttribute('aria-pressed')).toBe('false');
+    expect(document.querySelector('.controls-composer')?.classList.contains('controls-composer-with-send-compact')).toBe(true);
 
     // Tapping compact mic starts inline dictation in empty composer (never opens VoiceOverlay)
     fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
@@ -1497,6 +1517,8 @@ afterEach(() => {
     expect(screen.queryByText('voice-overlay-send')).toBeNull();
     expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
     expect(compactMic.getAttribute('aria-pressed')).toBe('true');
+    expect(compactMic.classList.contains('btn-voice-inline-active')).toBe(true);
+    expect(compactMic.querySelector('[data-voice-icon="active"]')).toBeTruthy();
 
     // Blurring while inline dictation is active keeps compact mic stoppable
     act(() => input.blur());
@@ -1509,13 +1531,15 @@ afterEach(() => {
     const revertedMic = document.querySelector('.btn-voice-embedded') as HTMLButtonElement;
     expect(revertedMic).toBeTruthy();
     expect(revertedMic.classList.contains('btn-voice-embedded-compact')).toBe(false);
+    expect(revertedMic.getAttribute('data-voice-intent')).toBe('overlay');
+    expect(revertedMic.querySelector('[data-voice-icon="overlay"]')).toBeTruthy();
 
     // Tapping reverted unfocused empty mic opens VoiceOverlay again
     fireEvent.click(revertedMic);
     expect(screen.getByText('voice-overlay-send')).toBeTruthy();
   });
 
-  it('switches desktop web empty composer from external mic to compact embedded inline mic immediately upon focus without typing', () => {
+  it('keeps desktop web mic stationary on focus and switches icon intent immediately without typing', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
     const { container } = render(
       <SessionControls ws={makeWs() as any} serverId="srv-desktop-focus" activeSession={makeSession()} quickData={makeQuickData() as any} />,
@@ -1525,76 +1549,76 @@ afterEach(() => {
     // Unfocused empty desktop web keeps external mic and opens VoiceOverlay
     const externalMic = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
     expect(externalMic).toBeTruthy();
+    expect(externalMic.getAttribute('data-voice-intent')).toBe('overlay');
+    expect(externalMic.querySelector('[data-voice-icon="overlay"]')).toBeTruthy();
     expect(container.querySelector('.btn-voice-embedded')).toBeNull();
     fireEvent.click(externalMic);
     expect(screen.getByText('voice-overlay-send')).toBeTruthy();
     fireEvent.click(screen.getByText('voice-overlay-close'));
 
-    // Focusing empty composer (no typing) swaps external mic -> compact embedded inline mic
+    // Focusing empty composer (no typing) keeps stationary desktop mic and switches visual intent to inline
     act(() => input.focus());
-    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeNull();
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBe(externalMic);
+    expect(container.querySelector('.btn-voice-embedded')).toBeNull();
     expect(container.querySelector('[data-composer-send="mobile-compact"]')).toBeNull();
-    expect(input.classList.contains('controls-input-with-trailing-1')).toBe(true);
-    const compactMic = container.querySelector('.controls-composer .btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
-    expect(compactMic).toBeTruthy();
-    expect(compactMic.getAttribute('data-voice-mode')).toBe('inline-compact');
+    expect(input.classList.contains('controls-input-with-trailing-1')).toBe(false);
+    expect(externalMic.getAttribute('data-voice-intent')).toBe('inline');
+    expect(externalMic.classList.contains('btn-voice-inline-ready')).toBe(true);
+    expect(externalMic.querySelector('[data-voice-icon="inline"]')).toBeTruthy();
 
-    // Clicking compact mic starts inline dictation into empty composer without opening VoiceOverlay
-    fireEvent.click(compactMic);
+    // Clicking stationary desktop mic starts inline dictation into empty composer without opening VoiceOverlay
+    fireEvent.click(externalMic);
     expect(screen.queryByText('voice-overlay-send')).toBeNull();
     expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
-    expect(compactMic.getAttribute('aria-pressed')).toBe('true');
+    expect(externalMic.getAttribute('aria-pressed')).toBe('true');
+    expect(externalMic.classList.contains('btn-voice-inline-active')).toBe(true);
+    expect(externalMic.querySelector('[data-voice-icon="active"]')).toBeTruthy();
 
     voiceOverlayMock.onResult?.('dictated phrase', false);
     expect(input.textContent).toBe('dictated phrase');
 
-    // Stop, clear, stay focused -> still compact; blur while empty -> restores external desktop mic
-    fireEvent.click(compactMic);
+    // Stop, clear, stay focused -> still inline-ready; blur while empty -> restores overlay visual state
+    fireEvent.click(externalMic);
     expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
     input.textContent = '';
     fireEvent.input(input);
-    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
+    expect(externalMic.classList.contains('btn-voice-inline-ready')).toBe(true);
 
     act(() => input.blur());
-    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBeTruthy();
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBe(externalMic);
     expect(container.querySelector('.btn-voice-embedded')).toBeNull();
+    expect(externalMic.getAttribute('data-voice-intent')).toBe('overlay');
+    expect(externalMic.querySelector('[data-voice-icon="overlay"]')).toBeTruthy();
     expect(input.classList.contains('controls-input-with-trailing-1')).toBe(false);
   });
 
-  it('hands keyboard focus from unmounting compact inline mic to replacement desktop external mic on Tab blur without stealing unrelated blurs', () => {
+  it('keeps stationary desktop mic mounted cleanly across Tab blur and outside blur without moving inside composer', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
     const { container } = render(
       <SessionControls ws={makeWs() as any} serverId="srv-desktop-tab" activeSession={makeSession()} quickData={makeQuickData() as any} />,
     );
     const input = screen.getByRole('textbox') as HTMLDivElement;
 
-    // Focus empty desktop composer -> transient compact inline mic mounts
     act(() => input.focus());
-    const compactMic = container.querySelector('.controls-composer .btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
-    expect(compactMic).toBeTruthy();
-
-    // Tabbing from empty composer blurs input with relatedTarget === compactMic ->
-    // focus hands off to replacement desktop external mic (never dropped to document.body)
-    fireEvent(input, new FocusEvent('blur', { relatedTarget: compactMic }));
-    fireEvent(input, new FocusEvent('focusout', { bubbles: true, relatedTarget: compactMic }));
-    const externalMic = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
-    expect(externalMic).toBeTruthy();
+    const desktopMic = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    expect(desktopMic).toBeTruthy();
     expect(container.querySelector('.btn-voice-embedded')).toBeNull();
-    expect(document.activeElement).toBe(externalMic);
+    expect(desktopMic.getAttribute('data-voice-intent')).toBe('inline');
 
-    // Activating the focused desktop mic opens VoiceOverlay
-    fireEvent.click(externalMic);
+    act(() => desktopMic.focus());
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBe(desktopMic);
+    expect(desktopMic.getAttribute('data-voice-intent')).toBe('overlay');
+
+    fireEvent.click(desktopMic);
     expect(screen.getByText('voice-overlay-send')).toBeTruthy();
     fireEvent.click(screen.getByText('voice-overlay-close'));
 
-    // Normal blur without relatedTarget (e.g. clicking outside) does NOT focus the external mic
     act(() => input.focus());
-    expect(container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact')).toBeTruthy();
-    fireEvent(input, new FocusEvent('blur', { relatedTarget: null }));
-    fireEvent(input, new FocusEvent('focusout', { bubbles: true, relatedTarget: null }));
-    const externalMicAfterBlur = container.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
-    expect(externalMicAfterBlur).toBeTruthy();
-    expect(document.activeElement).not.toBe(externalMicAfterBlur);
+    expect(desktopMic.getAttribute('data-voice-intent')).toBe('inline');
+    act(() => input.blur());
+    expect(container.querySelector('button[data-voice-trigger="desktop"]')).toBe(desktopMic);
+    expect(desktopMic.getAttribute('data-voice-intent')).toBe('overlay');
+    expect(document.activeElement).not.toBe(desktopMic);
   });
 
   it('keeps the compact inline mic inside mobile composer alongside stacked multiline attachment', () => {
@@ -13874,7 +13898,7 @@ afterEach(() => {
       Object.defineProperty(input, 'clientHeight', { configurable: true, get: () => 240 });
 
       act(() => input.focus());
-      const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+      const mic = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
       expect(mic).toBeTruthy();
       fireEvent.click(mic);
       expect(mic.classList.contains('btn-voice-inline-active')).toBe(true);
@@ -13936,7 +13960,7 @@ afterEach(() => {
       Object.defineProperty(input, 'clientHeight', { configurable: true, get: () => 160 });
 
       act(() => input.focus());
-      const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+      const mic = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
       expect(mic).toBeTruthy();
       fireEvent.click(mic);
       expect(input.classList.contains('controls-input-inline-voice-expanded')).toBe(true);
@@ -14018,7 +14042,7 @@ afterEach(() => {
       };
 
       try {
-        const mic = document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
+        const mic = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
         fireEvent.click(mic);
         act(() => {
           voiceOverlayMock.onResult?.('dictated middle', false);
@@ -14166,7 +14190,7 @@ afterEach(() => {
 
         // 1. Whitespace-only dictation skips native polish completely.
         act(() => input.focus());
-        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        fireEvent.click(document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement);
         await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1));
         act(() => {
           voiceOverlayMock.onResult?.('   ', true);
@@ -14191,7 +14215,7 @@ afterEach(() => {
         sel.removeAllRanges();
         sel.addRange(caretRange);
 
-        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        fireEvent.click(document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement);
         await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(2));
         act(() => {
           voiceOverlayMock.onResult?.('raw words', false);
@@ -14221,7 +14245,7 @@ afterEach(() => {
         input.textContent = '';
         fireEvent.input(input);
         act(() => input.focus());
-        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        fireEvent.click(document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement);
         await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(3));
         act(() => {
           voiceOverlayMock.onResult?.('rough draft', true);
@@ -14247,7 +14271,7 @@ afterEach(() => {
         input.textContent = '';
         fireEvent.input(input);
         act(() => input.focus());
-        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        fireEvent.click(document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement);
         await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(4));
         act(() => {
           voiceOverlayMock.onResult?.('send immediately', true);
@@ -14268,7 +14292,7 @@ afterEach(() => {
         // 5. Rejected polish call fails open quietly and preserves raw dictated text.
         polishTranscript.mockRejectedValueOnce(new Error('apple-intelligence-unavailable'));
         act(() => input.focus());
-        fireEvent.click(document.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement);
+        fireEvent.click(document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement);
         await waitFor(() => expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(5));
         act(() => {
           voiceOverlayMock.onResult?.('keep raw text', true);
@@ -14387,5 +14411,126 @@ afterEach(() => {
     scrollHeightValue = 60;
     fireEvent(window, new Event('resize'));
     expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
+  });
+
+  describe('auto_dictate_on_focus preference and prompt', () => {
+    beforeEach(() => {
+      __resetPrefCacheForTests();
+      saveUserPrefMock.mockClear();
+    });
+
+    afterEach(() => {
+      __resetPrefCacheForTests();
+    });
+
+    it('surfaces non-blocking prompt on first user composer click when undecided, saves choice, and starts inline dictation if enabled', async () => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      getUserPrefMock.mockResolvedValue(null);
+      const view = render(
+        <SessionControls ws={makeWs() as any} serverId="srv-auto-null" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+
+      // Never shows before click or on programmatic focus
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+      act(() => input.focus());
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+
+      // User click reveals non-blocking prompt
+      fireEvent.click(input);
+      expect(screen.getByTestId('auto-dictate-prompt')).toBeTruthy();
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+
+      // Clicking Enable persists true and immediately starts inline dictation
+      fireEvent.click(screen.getByTestId('auto-dictate-enable-btn'));
+      expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, true);
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+      view.unmount();
+
+      // Re-mount undecided and choose "No thanks" -> saves false without dictating
+      __resetPrefCacheForTests();
+      saveUserPrefMock.mockClear();
+      voiceOverlayMock.startListening?.mockClear();
+      getUserPrefMock.mockResolvedValue(null);
+      render(
+        <SessionControls ws={makeWs() as any} serverId="srv-auto-decline" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const input2 = screen.getByRole('textbox') as HTMLDivElement;
+      fireEvent.click(input2);
+      expect(screen.getByTestId('auto-dictate-prompt')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('auto-dictate-decline-btn'));
+      expect(saveUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, false);
+      expect(screen.queryByTestId('auto-dictate-prompt')).toBeNull();
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+    });
+
+    it('auto-starts inline dictation on desktop click and mobile short tap when enabled, suppresses repeat until blur after manual stop, and leaves programmatic focus untouched', async () => {
+      getUserPrefMock.mockImplementation(async (key: unknown) => (
+        key === PREF_KEY_AUTO_DICTATE_ON_FOCUS ? true : null
+      ));
+
+      // Desktop click flow
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      const view = render(
+        <SessionControls ws={makeWs() as any} serverId="srv-auto-on" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const desktopInput = screen.getByRole('textbox') as HTMLDivElement;
+      const desktopMic = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+
+      // Programmatic focus does not auto-start dictation
+      act(() => desktopInput.focus());
+      expect(voiceOverlayMock.startListening).not.toHaveBeenCalled();
+      act(() => desktopInput.blur());
+
+      // User click starts inline dictation
+      fireEvent.click(desktopInput);
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+      expect(desktopMic.classList.contains('btn-voice-inline-active')).toBe(true);
+
+      // Manual stop while focused suppresses immediate restart on subsequent clicks inside composer
+      fireEvent.click(desktopMic);
+      expect(voiceOverlayMock.stopListening).toHaveBeenCalledTimes(1);
+      fireEvent.click(desktopInput);
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+
+      // Blurring then clicking composer again restarts inline dictation
+      act(() => desktopInput.blur());
+      fireEvent.click(desktopInput);
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(2);
+      view.unmount();
+
+      // Mobile touch short-tap flow
+      __resetPrefCacheForTests();
+      voiceOverlayMock.startListening?.mockClear();
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      getUserPrefMock.mockImplementation(async (key: unknown) => (
+        key === PREF_KEY_AUTO_DICTATE_ON_FOCUS ? true : null
+      ));
+      render(
+        <SessionControls ws={makeWs() as any} serverId="srv-auto-mob" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const mobInput = screen.getByRole('textbox') as HTMLDivElement;
+      fireEvent.pointerDown(mobInput, { pointerId: 1, button: 0, pointerType: 'touch', isPrimary: true, clientX: 20, clientY: 20 });
+      fireEvent.pointerUp(mobInput, { pointerId: 1, button: 0, pointerType: 'touch', isPrimary: true, clientX: 20, clientY: 20 });
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+    });
   });
 });

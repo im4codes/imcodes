@@ -2568,8 +2568,14 @@ describe('styles.css regression contracts', () => {
     const mobileBlocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*640px\)/).join('\n');
     expect(mobileBlocks).toMatch(/\.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
     expect(mobileBlocks).toMatch(/\.btn\.btn-primary\.btn-send-embedded-compact\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-with-send-compact\s+\.controls-input\.controls-input-with-trailing-2\s*\{[^}]*padding-right:\s*74px/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-with-send-compact\s+\.controls-input\.controls-input-with-trailing-3\s*\{[^}]*padding-right:\s*118px/);
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-2\s*\{[^}]*padding-right:\s*74px/);
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-3\s*\{[^}]*padding-right:\s*118px/);
+    expect(cssWithoutComments).toMatch(/\.btn-voice\.btn-voice-inline-ready\s*\{[^}]*color:\s*#38bdf8/);
+    expect(cssWithoutComments).toMatch(/\.auto-dictate-prompt\s*\{[^}]*display:\s*flex/);
+    expect(cssWithoutComments).toMatch(/\.layout\s+\.controls\s+\.btn-voice\.btn-voice-inline-ready\s*\{[^}]*color:\s*#38bdf8/);
+    expect(cssWithoutComments).toMatch(/\.layout\s+\.auto-dictate-prompt\s*\{/);
     expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
     expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn\.btn-primary\.btn-send-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
     expect(mobileBlocks).toMatch(/\.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(220px,\s*38vh\)/);
