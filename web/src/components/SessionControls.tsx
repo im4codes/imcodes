@@ -3809,6 +3809,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     settled: boolean;
     startSettled: boolean;
     restoredToComposer: boolean;
+    pointerReleased: boolean;
     awaitingNativePermission: boolean;
     pointerEndedDuringPermissionPrompt: 'up' | 'cancel' | null;
     startPromise: Promise<boolean> | null;
@@ -10481,6 +10482,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       settled: false,
       startSettled: false,
       restoredToComposer: false,
+      pointerReleased: false,
       awaitingNativePermission: false,
       pointerEndedDuringPermissionPrompt: null as 'up' | 'cancel' | null,
       startPromise: null as Promise<boolean> | null,
@@ -10787,6 +10789,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       // terminal pointerup/pointercancel was lost after capture loss or OS interruption.
       retireOrphanedVoiceHold();
     }
+    if (voiceHoldTxRef.current && !voiceHoldActiveRef.current && !voiceHoldPendingRef.current) {
+      // Any new primary pointer gesture (including native focused taps while an earlier
+      // hold is still draining) detaches pointer-end ownership from the prior transaction.
+      voiceHoldTxRef.current.pointerReleased = true;
+    }
 
     const el = divRef.current;
     const active = typeof document !== 'undefined' ? document.activeElement : null;
@@ -10922,7 +10929,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const ptr = voiceHoldPointerRef.current;
     const tx = voiceHoldTxRef.current;
     if (ptr && event.pointerId !== undefined && event.pointerId !== ptr.id) return;
-    if (!ptr && !tx) {
+    if (!ptr && (!tx || tx.pointerReleased)) {
       const pendingEndFocus = pendingMobileInitialEndFocusRef.current;
       if (pendingEndFocus && (event.pointerId === undefined || event.pointerId === pendingEndFocus.pointerId)) {
         const dist = Math.hypot((event.clientX ?? 0) - pendingEndFocus.startX, (event.clientY ?? 0) - pendingEndFocus.startY);
@@ -11013,7 +11020,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const ptr = voiceHoldPointerRef.current;
     const tx = voiceHoldTxRef.current;
     if (ptr && event.pointerId !== undefined && event.pointerId !== ptr.id) return;
-    if (!ptr && !tx) {
+    if (!ptr && (!tx || tx.pointerReleased)) {
       const pendingEndFocus = pendingMobileInitialEndFocusRef.current;
       if (
         pendingEndFocus
@@ -11060,11 +11067,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     clearComposerVoiceWindowListeners();
     if (tx.settled || tx.drainPromise !== null) {
+      tx.pointerReleased = true;
       if (!tx.didStartRecording && (tx.phase === 'failed' || tx.error !== null)) {
+        armPostVoiceHoldClickSuppression(false);
         fallbackToComposerClick(resolvedPointerType);
+      } else if (!tx.restoredToComposer) {
+        armPostVoiceHoldClickSuppression(true);
+        try { divRef.current?.blur(); } catch { /* ignore */ }
+      } else {
+        armPostVoiceHoldClickSuppression(false);
       }
       return;
     }
+    tx.pointerReleased = true;
     if (tx.awaitingNativePermission) {
       event.preventDefault();
       tx.pointerEndedDuringPermissionPrompt = cancelled ? 'cancel' : 'up';

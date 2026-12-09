@@ -2728,6 +2728,16 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     expect(input.getAttribute('contenteditable')).toBe('true');
     expect(document.activeElement).toBe(input);
 
+    // Subsequent focused taps/moves while the old send drain is still settling must stay native
+    // without blurring or re-arming post-hold click suppression
+    dispatchPointer(input, 'pointerdown', 180);
+    dispatchPointer(input, 'pointermove', 182);
+    dispatchPointer(input, 'pointerup', 182);
+    fireEvent.click(input, { button: 0, clientX: 182, clientY: 500 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(input.getAttribute('contenteditable')).toBe('true');
+    expect(document.activeElement).toBe(input);
+
     // Release drain still delivers the first hold's final tail once without starting a second recording
     releaseDrain();
     await vi.advanceTimersByTimeAsync(300);
