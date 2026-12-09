@@ -3767,4 +3767,154 @@ describe('update manager', () => {
       window.removeEventListener(OTA_UPDATE_READY_EVENT, listener);
     }
   });
+
+  it('allows cross-origin staged OTA promotion (alpha May 3 -> beta May 2 > builtin May 1) on apply and cold start while preserving same-origin anti-downgrade', async () => {
+    const storedByKey = new Map<string, string>();
+    preferencesGetMock.mockImplementation(async ({ key }: { key: string }) => ({
+      value: storedByKey.get(key) ?? null,
+    }));
+    preferencesSetMock.mockImplementation(async ({ key, value }: { key: string; value: string }) => {
+      storedByKey.set(key, value);
+    });
+    (globalThis as any).__IMCODES_EDITION__ = 'public';
+    (globalThis as any).__IMCODES_NATIVE_BUILD_INFO__ = {
+      buildId: 'builtin-may1',
+      buildTime: '2026-05-01T00:00:00.000Z',
+      edition: 'public',
+    };
+
+    let simNext: { id: string } | null = null;
+    getNextBundleMock.mockImplementation(async () => simNext);
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      simNext = id === 'builtin' ? null : { id };
+    });
+    setBundleMock.mockImplementation(async () => {
+      simNext = null;
+    });
+
+    // 1. Active bundle is provenanced alpha (May 3); staying on alpha rejects a queued older May 2 candidate
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-alpha-may3',
+      JSON.stringify({
+        origin: 'https://alpha.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 10,
+        buildTime: '2026-05-03T00:00:00.000Z',
+      }),
+    );
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-alpha-stale-may2',
+      JSON.stringify({
+        origin: 'https://alpha.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 9,
+        buildTime: '2026-05-02T00:00:00.000Z',
+      }),
+    );
+    storedByKey.set(
+      'deck_ota_next_owner',
+      JSON.stringify({
+        origin: 'https://alpha.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 9,
+        bundleId: 'bundle-alpha-stale-may2',
+      }),
+    );
+    simNext = { id: 'bundle-alpha-stale-may2' };
+    currentBundleMock.mockResolvedValue({ bundle: { id: 'bundle-alpha-may3', version: '10' }, native: '1.5' });
+    getServerUrlMock.mockResolvedValue('https://alpha.example.com');
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({ buildId: 'alpha-may3', buildTime: '2026-05-03T00:00:00.000Z', edition: 'public' }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 10,
+          sha256: 'a'.repeat(64),
+          url: '/api/updates/alpha10.zip',
+          buildTime: '2026-05-03T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+
+    const {
+      initUpdateManager,
+      applyPendingOtaUpdate,
+      getPendingOtaUpdateReady,
+    } = await import('../src/update-manager.js');
+    await initUpdateManager();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-may3' }));
+    expect(deleteBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-stale-may2' });
+    expect(simNext).toEqual({ id: 'bundle-alpha-may3' });
+    expect(storedByKey.get('deck_ota_next_owner')).toBe('');
+    expect(setBundleMock).not.toHaveBeenCalled();
+
+    // 2. Switching to beta (May 2 > builtin May 1, even though < active alpha May 3) downloads, stages, and promotes via applyPendingOtaUpdate()
+    const resume = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
+    getServerUrlMock.mockResolvedValue('https://beta.example.com');
+    downloadMock.mockResolvedValueOnce({ id: 'bundle-beta-may2' });
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input) === '/app-build.json') {
+        return {
+          ok: true,
+          json: async () => ({ buildId: 'alpha-may3', buildTime: '2026-05-03T00:00:00.000Z', edition: 'public' }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          version: 4,
+          sha256: 'b'.repeat(64),
+          url: '/api/updates/beta4.zip',
+          buildTime: '2026-05-02T00:00:00.000Z',
+          edition: 'public',
+        }),
+      };
+    }));
+    resume({ isActive: true });
+    await waitFor(() => expect(getPendingOtaUpdateReady()?.version).toBe(4));
+    expect(simNext).toEqual({ id: 'bundle-beta-may2' });
+    expect(await applyPendingOtaUpdate()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-may2' });
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('4');
+
+    // 3. Cold-start reconciliation while still booted inside alpha May 3 promotes queued beta May 2 via set() instead of cancelling it
+    vi.resetModules();
+    setBundleMock.mockClear();
+    nextBundleMock.mockClear();
+    storedByKey.delete('deck_ota_version:public:https://beta.example.com');
+    storedByKey.set(
+      'deck_ota_bundle_meta:bundle-beta-may2-cold',
+      JSON.stringify({
+        origin: 'https://beta.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 4,
+        buildTime: '2026-05-02T00:00:00.000Z',
+      }),
+    );
+    storedByKey.set(
+      'deck_ota_next_owner',
+      JSON.stringify({
+        origin: 'https://beta.example.com',
+        edition: 'public',
+        versionSource: 'ci',
+        version: 4,
+        bundleId: 'bundle-beta-may2-cold',
+      }),
+    );
+    simNext = { id: 'bundle-beta-may2-cold' };
+    const { initUpdateManager: initColdCrossOrigin } = await import('../src/update-manager.js');
+    expect(await initColdCrossOrigin()).toBeUndefined();
+    expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-may2-cold' });
+    expect(simNext).toBeNull();
+  });
 });

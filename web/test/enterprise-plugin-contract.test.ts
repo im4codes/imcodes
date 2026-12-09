@@ -102,6 +102,7 @@ vi.mock('@capacitor/preferences', () => ({
 
 describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-enable', () => {
   const cleanupDirs: string[] = [];
+  let simNextBundle: { id: string } | null = null;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -109,13 +110,20 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     isNativeMock.mockReturnValue(true);
     notifyAppReadyMock.mockResolvedValue(undefined);
     downloadMock.mockResolvedValue({ id: 'bundle-next' });
-    setBundleMock.mockResolvedValue(undefined);
-    nextBundleMock.mockResolvedValue(undefined);
-    getNextBundleMock.mockResolvedValue(null);
+    simNextBundle = null;
+    setBundleMock.mockImplementation(async () => {
+      simNextBundle = null;
+    });
+    nextBundleMock.mockImplementation(async ({ id }: { id: string }) => {
+      simNextBundle = id === 'builtin' ? null : { id };
+    });
+    getNextBundleMock.mockImplementation(async () => simNextBundle);
     setMultiDelayMock.mockResolvedValue(undefined);
     cancelDelayMock.mockResolvedValue(undefined);
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
-    resetBundleMock.mockResolvedValue(undefined);
+    resetBundleMock.mockImplementation(async () => {
+      simNextBundle = null;
+    });
     deleteBundleMock.mockResolvedValue(undefined);
     preferencesGetMock.mockResolvedValue({ value: null });
     preferencesSetMock.mockResolvedValue(undefined);
@@ -188,16 +196,24 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
 
-    const { initUpdateManager, normalizeServerOrigin, otaVersionStorageKey } = await import('../src/update-manager.js');
+    const { initUpdateManager, applyPendingOtaUpdate, normalizeServerOrigin, otaVersionStorageKey } = await import('../src/update-manager.js');
     expect(normalizeServerOrigin('https://ALPHA.example.com:443/prefix/')).toBe('https://alpha.example.com');
     expect(otaVersionStorageKey('https://ALPHA.example.com:443/prefix/', 'public')).toBe(
       'deck_ota_version:public:https://alpha.example.com',
     );
 
-    // Legacy remote manifest omitting edition defaults to 'public' and installs cleanly
+    // Legacy remote manifest omitting edition defaults to 'public', stages on cold start, and confirms after promotion
     await initUpdateManager();
-    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7'));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-next' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
     expect(downloadMock).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).origin).toBe('https://alpha.example.com');
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBeUndefined();
+
+    expect(await applyPendingOtaUpdate()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledTimes(1);
+    expect(setBundleMock).toHaveBeenLastCalledWith({ id: 'bundle-next' });
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
 
     // Switching to another server origin does NOT reuse version 7 from alpha
     const resume = addListenerMock.mock.calls[0]?.[1] as (state: { isActive: boolean }) => void;
@@ -225,7 +241,7 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
     resume({ isActive: true });
-    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-next' }));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledTimes(2));
     expect(setBundleMock).toHaveBeenCalledTimes(1);
     expect(downloadMock).toHaveBeenCalledTimes(2);
     expect(JSON.parse(storedByKey.get('deck_ota_next_owner')!).origin).toBe('https://beta.example.com');
@@ -389,10 +405,14 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
       };
     }));
 
-    const { initUpdateManager } = await import('../src/update-manager.js');
+    const { initUpdateManager, applyPendingOtaUpdate } = await import('../src/update-manager.js');
     await initUpdateManager();
-    await waitFor(() => expect(downloadMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-may3' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(downloadMock).toHaveBeenCalledTimes(1);
     expect(storedByKey.get('deck_ota_bundle_meta:bundle-alpha-may3')).toContain('https://alpha.example.com');
+    expect(await applyPendingOtaUpdate()).toBe(true);
+    expect(setBundleMock).toHaveBeenCalledTimes(1);
 
     // 2. Simulate running inside active alpha May 3 bundle (/app-build.json reflects May 3)
     const resume = addListenerMock.mock.calls[0]?.[1] as (state: { isActive: boolean }) => void;
@@ -590,9 +610,12 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         }),
       };
     }));
-    const { initUpdateManager: initRoundTrip } = await import('../src/update-manager.js');
+    const { initUpdateManager: initRoundTrip, applyPendingOtaUpdate: applyRoundTrip } = await import('../src/update-manager.js');
     await initRoundTrip();
-    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7'));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v7' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    expect(await applyRoundTrip()).toBe(true);
+    expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('7');
     expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-alpha-v7' });
 
     // Switch to B while active bundle is bundle-alpha-v7; B returns 404 -> must reset off A back to builtin
@@ -739,7 +762,10 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
     getServerUrlMock.mockResolvedValue('https://alpha.example.com');
     downloadMock.mockResolvedValueOnce({ id: 'bundle-a-reload-7' });
-    setBundleMock.mockImplementationOnce(() => new Promise(() => {}));
+    setBundleMock.mockImplementationOnce(() => {
+      simNextBundle = null;
+      return new Promise(() => {});
+    });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === '/app-build.json') {
         return {
@@ -762,8 +788,11 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         }),
       };
     }));
-    const { initUpdateManager: boot1 } = await import('../src/update-manager.js');
+    const { initUpdateManager: boot1, applyPendingOtaUpdate: applyBoot1 } = await import('../src/update-manager.js');
     await boot1();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-a-reload-7' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
+    void applyBoot1();
     await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-a-reload-7' }));
     // Because set() never resolved, installed version was NOT marked yet before reload; provenance IS stored!
     expect(storedByKey.get('deck_ota_bundle_meta:bundle-a-reload-7')).toContain('https://alpha.example.com');
@@ -802,18 +831,24 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
     // Boot 3 (switch to B on resume where B returns 404, reset() NEVER resolves!)
     const resumeBoot2 = addListenerMock.mock.calls.at(-1)?.[1] as (state: { isActive: boolean }) => void;
     getServerUrlMock.mockResolvedValue('https://beta.example.com');
-    resetBundleMock.mockImplementationOnce(() => new Promise(() => {}));
+    resetBundleMock.mockImplementationOnce(() => {
+      simNextBundle = null;
+      return new Promise(() => {});
+    });
     vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 404, json: async () => ({}) })));
     resumeBoot2({ isActive: true });
     await waitFor(() => expect(resetBundleMock).toHaveBeenCalledWith({ toLastSuccessful: false }));
     expect(storedByKey.get('deck_ota_version:public:https://alpha.example.com')).toBe('');
 
-    // Boot 4: New WebView reloads onto builtin, user returns to A -> v7 re-downloads & calls set()!
+    // Boot 4: New WebView reloads onto builtin, user returns to A -> v7 re-downloads, stages, & applyPendingOtaUpdate calls set()!
     vi.resetModules();
     currentBundleMock.mockResolvedValue({ bundle: { id: 'builtin', version: '' } });
     getServerUrlMock.mockResolvedValue('https://alpha.example.com');
     downloadMock.mockResolvedValueOnce({ id: 'bundle-a-reload-7-again' });
-    setBundleMock.mockImplementationOnce(() => new Promise(() => {}));
+    setBundleMock.mockImplementationOnce(() => {
+      simNextBundle = null;
+      return new Promise(() => {});
+    });
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
       if (String(input) === '/app-build.json') {
         return {
@@ -836,8 +871,10 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         }),
       };
     }));
-    const { initUpdateManager: boot4 } = await import('../src/update-manager.js');
+    const { initUpdateManager: boot4, applyPendingOtaUpdate: applyBoot4 } = await import('../src/update-manager.js');
     await boot4();
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-a-reload-7-again' }));
+    void applyBoot4();
     await waitFor(() => expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-a-reload-7-again' }));
     expect(downloadMock).toHaveBeenCalledTimes(2);
 
@@ -926,14 +963,17 @@ describe('Web @enterprise extension seam, edition OTA scoping, and AdminPage re-
         }),
       };
     }));
-    const { initUpdateManager: initUnprovenanced } = await import('../src/update-manager.js');
+    const { initUpdateManager: initUnprovenanced, applyPendingOtaUpdate: applyUnprovenanced } = await import('../src/update-manager.js');
     await initUnprovenanced();
-    await waitFor(() => expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('6'));
+    await waitFor(() => expect(nextBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-v6' }));
+    expect(setBundleMock).not.toHaveBeenCalled();
     expect(downloadMock).toHaveBeenCalledWith({
       url: 'https://beta.example.com/api/updates/beta6.zip',
       version: '6',
       checksum: '6'.repeat(64),
     });
+    expect(await applyUnprovenanced()).toBe(true);
+    expect(storedByKey.get('deck_ota_version:public:https://beta.example.com')).toBe('6');
     expect(setBundleMock).toHaveBeenCalledWith({ id: 'bundle-beta-v6' });
   });
 

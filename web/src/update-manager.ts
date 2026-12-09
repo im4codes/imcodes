@@ -826,8 +826,14 @@ async function evaluatePendingNextBundle(
 
   const nextBuildMs = nextMeta.buildTime ? Date.parse(nextMeta.buildTime) : Number.NaN;
   const activeEdition = resolveLocalEdition(activeBuild);
+  const activeMatchesCurrentServer = Boolean(
+    !isBuiltin
+    && activeMeta !== null
+    && activeMeta.origin === currentOrigin
+    && activeMeta.edition === nextMeta.edition,
+  );
   let baselineMs = Number.NaN;
-  if (!isBuiltin && nextMeta.edition === activeEdition && !Number.isNaN(activeMs)) {
+  if (activeMatchesCurrentServer && nextMeta.edition === activeEdition && !Number.isNaN(activeMs)) {
     baselineMs = activeMs;
   }
   if (nextMeta.edition === builtinEdition && !Number.isNaN(builtinMs)) {
