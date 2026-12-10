@@ -455,3 +455,11 @@ export default defineConfig({
     }
   }, 180_000);
 });
+
+describe('root Vitest forks worker heap limit', () => {
+  it('spawns daemon project fork workers with --max-old-space-size=4096 in process.execArgv', async () => {
+    expect(process.execArgv).toContain('--max-old-space-size=4096');
+    const v8 = await import('node:v8');
+    expect(v8.getHeapStatistics().heap_size_limit).toBeGreaterThanOrEqual(4096 * 1024 * 1024);
+  });
+});

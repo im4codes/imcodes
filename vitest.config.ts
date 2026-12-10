@@ -29,6 +29,13 @@ export const HARNESS_OWNED_PROBE_FIXTURES = 'test/setup/fixtures/**';
 // the only thing running for some time.
 export default defineConfig({
   test: {
+    // Vitest 3 createForksPool reads poolOptions.forks from root test.poolOptions
+    // when creating the shared Tinypool; project-level execArgv is ignored.
+    poolOptions: {
+      forks: {
+        execArgv: ['--max-old-space-size=4096'],
+      },
+    },
     projects: [
       {
         test: {
@@ -61,11 +68,6 @@ export default defineConfig({
           // correct test while genuine hangs (>>20s) still fail. Heavy real-worker
           // cases keep their explicit per-test overrides (20_000/30_000), which win.
           testTimeout: process.platform === 'darwin' && process.arch === 'x64' ? 60000 : 20000,
-          poolOptions: {
-            forks: {
-              execArgv: ['--max-old-space-size=4096'],
-            },
-          },
         },
       },
       './web/vitest.config.ts',
