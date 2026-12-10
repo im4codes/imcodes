@@ -27,16 +27,26 @@ describe('startup splash screen contract', () => {
     expect(indexHtml).not.toContain('@keyframes typeOut');
   });
 
-  it('runs the splash animation cleanly for cold startup and preserves exit transitions', () => {
-    expect(indexHtml).toMatch(/animation:\s*avatarBoot 0\.34s/);
-    expect(indexHtml).toMatch(/animation:\s*glitchIn 0\.45s/);
-    expect(indexHtml).toMatch(/animation:\s*revealCodes 0\.32s/);
-    expect(indexHtml).toMatch(/animation:\s*fadeUp 0\.34s/);
-    expect(indexHtml).toMatch(/animation:\s*beamSweep 0\.9s/);
-    expect(indexHtml).toMatch(/animation:\s*scanDown 1\.7s/);
-    expect(indexHtml).toMatch(/transition:\s*opacity 0\.12s ease,\s*visibility 0\.12s ease/);
-    expect(appSource).toContain('const minMs = 1100;');
-    expect(appSource).toContain('const exitMs = 120;');
+  it('runs the compressed splash animation (<=0.45s reveal) and exits without a 1100ms floor', () => {
+    expect(indexHtml).toMatch(/animation:\s*avatarBoot 0\.16s ease-out 0\.02s forwards/);
+    expect(indexHtml).toMatch(/animation:\s*glitchIn 0\.18s ease-out both/);
+    expect(indexHtml).toMatch(/animation:\s*dotAppear 0\.08s ease-out 0\.14s both/);
+    expect(indexHtml).toMatch(/animation:\s*revealCodes 0\.14s steps\(5, end\) 0\.18s forwards/);
+    expect(indexHtml).toMatch(/animation:\s*fadeUp 0\.14s ease-out 0\.28s forwards/);
+    expect(indexHtml).toMatch(/animation:\s*beamSweep 0\.65s/);
+    expect(indexHtml).toMatch(/animation:\s*scanDown 1\.1s/);
+    expect(indexHtml).toMatch(/transition:\s*opacity 0\.08s ease,\s*visibility 0\.08s ease/);
+    expect(indexHtml).toContain('__imcodesSplashFirstPaintMs');
+
+    const splashEffect = appSource.slice(
+      appSource.indexOf('// The HTML splash masks JS/native startup work'),
+      appSource.indexOf('// Native: init push notifications after login'),
+    );
+    expect(splashEffect).not.toContain('1100');
+    const minPaintMatch = splashEffect.match(/const SPLASH_MIN_PAINT_MS = (\d+);/);
+    const exitMsMatch = splashEffect.match(/const SPLASH_EXIT_MS = (\d+);/);
+    expect(Number(minPaintMatch?.[1])).toBeLessThanOrEqual(150);
+    expect(Number(exitMsMatch?.[1])).toBeLessThanOrEqual(100);
   });
 
   it('switches owned servers in-app without page reloads or splash flags', () => {
@@ -50,7 +60,7 @@ describe('startup splash screen contract', () => {
   it('waits for startup readiness before beginning the splash exit', () => {
     expect(appSource).toContain('The HTML splash masks JS/native startup work');
     expect(appSource).toMatch(/if \(!nativeReady && !nativeCallback\) return/);
-    expect(appSource).toMatch(/const timer = setTimeout\(startExit,\s*minMs\)/);
+    expect(appSource).toMatch(/const timer = setTimeout\(startExit,\s*remainingMs\)/);
   });
 
   it('binds Android 12+ SplashScreen theme attributes and native splash colors to match HTML --splash-bg', () => {
@@ -122,6 +132,9 @@ describe('startup splash screen contract', () => {
 
     const capacitorConfig = readFileSync(resolve(__dirname, '../capacitor.config.ts'), 'utf8');
     expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*backgroundColor:\s*'#0a0e1a'/s);
+    expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*launchShowDuration:\s*0\b/s);
+    expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*launchAutoHide:\s*true\b/s);
+    expect(capacitorConfig).toMatch(/SplashScreen:\s*\{[^}]*launchFadeOutDuration:\s*0\b/s);
     expect(capacitorConfig).toMatch(/ios:\s*\{[^}]*backgroundColor:\s*'#0a0e1a'/s);
   });
 

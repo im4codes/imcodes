@@ -27,7 +27,7 @@
           var(--splash-bg);
         font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', 'JetBrains Mono', monospace;
         overflow: hidden;
-        transition: opacity 0.12s ease, visibility 0.12s ease;
+        transition: opacity 0.08s ease, visibility 0.08s ease;
       }
       #splash.splash-exit { opacity: 0; visibility: hidden; pointer-events: none; }
 
@@ -50,7 +50,7 @@
           linear-gradient(rgba(0, 255, 180, 0.03) 1px, transparent 1px),
           linear-gradient(90deg, rgba(0, 255, 180, 0.03) 1px, transparent 1px);
         background-size: 60px 60px;
-        animation: gridPulse 2.4s ease-in-out infinite;
+        animation: gridPulse 1.6s ease-in-out infinite;
       }
 
       @keyframes gridPulse {
@@ -76,7 +76,7 @@
           drop-shadow(0 0 14px rgba(34, 211, 238, 0.34))
           drop-shadow(0 10px 30px rgba(0, 0, 0, 0.34));
         opacity: 0;
-        animation: avatarBoot 0.34s ease-out 0.08s forwards;
+        animation: avatarBoot 0.16s ease-out 0.02s forwards;
       }
 
       .splash-pro-crown {
@@ -94,7 +94,7 @@
           drop-shadow(0 2px 6px rgba(0, 0, 0, 0.68))
           drop-shadow(0 0 14px rgba(245, 196, 81, 0.55));
         opacity: 0;
-        animation: crownBoot 0.34s ease-out 0.08s forwards;
+        animation: crownBoot 0.16s ease-out 0.02s forwards;
       }
 
       .splash-pro-pill {
@@ -114,7 +114,7 @@
         text-indent: 0.22em;
         box-shadow: inset 0 1px 0 rgba(254, 243, 199, 0.24), 0 0 16px rgba(245, 196, 81, 0.22);
         opacity: 0;
-        animation: fadeUp 0.34s ease-out 0.88s forwards;
+        animation: fadeUp 0.14s ease-out 0.28s forwards;
       }
 
       /* Logo container — two-line layout */
@@ -155,7 +155,7 @@
           drop-shadow(0 2px 6px rgba(0, 0, 0, 0.68))
           drop-shadow(0 0 12px rgba(245, 196, 81, 0.55));
         opacity: 0;
-        animation: crownBoot 0.34s ease-out 0.14s forwards;
+        animation: crownBoot 0.16s ease-out 0.05s forwards;
       }
 
       /* "IM" — glitch decode */
@@ -164,7 +164,7 @@
         text-shadow:
           0 0 20px rgba(96, 165, 250, 0.5),
           0 0 60px rgba(96, 165, 250, 0.2);
-        animation: glitchIn 0.45s ease-out both;
+        animation: glitchIn 0.18s ease-out both;
       }
 
       /* "." — cursor blink then stay */
@@ -173,7 +173,7 @@
         text-shadow:
           0 0 12px rgba(0, 255, 180, 0.8),
           0 0 40px rgba(0, 255, 180, 0.3);
-        animation: dotAppear 0.12s ease-out 0.36s both;
+        animation: dotAppear 0.08s ease-out 0.14s both;
       }
 
       /* Bottom line: "codes" — type out */
@@ -186,7 +186,7 @@
         white-space: nowrap;
         text-align: center;
         clip-path: inset(0 100% 0 0);
-        animation: revealCodes 0.32s steps(5, end) 0.5s forwards;
+        animation: revealCodes 0.14s steps(5, end) 0.18s forwards;
         margin-top: 4px;
       }
 
@@ -200,7 +200,7 @@
         text-indent: 0.2em;
         text-transform: uppercase;
         opacity: 0;
-        animation: fadeUp 0.34s ease-out 0.88s forwards;
+        animation: fadeUp 0.14s ease-out 0.28s forwards;
       }
 
       /* Progress beam */
@@ -211,7 +211,7 @@
       .splash-beam::after {
         content: ''; position: absolute; top: 0; left: -40%; width: 40%; height: 100%;
         background: linear-gradient(90deg, transparent, #00ffb4, transparent);
-        animation: beamSweep 0.9s ease-in-out infinite;
+        animation: beamSweep 0.65s ease-in-out infinite;
       }
 
       /* Horizontal scan line */
@@ -219,7 +219,7 @@
         position: absolute; left: 0; right: 0; height: 1px;
         z-index: 3; pointer-events: none;
         background: linear-gradient(90deg, transparent 10%, rgba(0, 255, 180, 0.15) 50%, transparent 90%);
-        animation: scanDown 1.7s linear infinite;
+        animation: scanDown 1.1s linear infinite;
       }
 
       @keyframes glitchIn {
@@ -340,6 +340,9 @@
     </style>
     <script>
       try {
+        window.__imcodesSplashFirstPaintMs = (typeof performance !== 'undefined' && typeof performance.now === 'function')
+          ? performance.now()
+          : 0;
         if (window.localStorage && window.localStorage.getItem('imcodes_pro_theme_unlocked') === '1') {
           document.documentElement.classList.add('pro-unlocked');
           var themeMeta = document.querySelector('meta[name="theme-color"]');

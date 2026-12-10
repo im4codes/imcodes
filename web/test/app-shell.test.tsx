@@ -25534,4 +25534,203 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
     }
   }, 15000);
+
+  it('exits the HTML splash within <= 150ms of first paint when nativeReady is already true (no 1100ms floor)', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      // Immediately on mount, splash has not started fading yet
+      expect(document.getElementById('splash')).toBe(splash);
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+
+      // Must start exiting within <= 150ms (was delayed until 1100ms on base)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(true);
+
+      // Exit fade completes within <= 100ms
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(document.getElementById('splash')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      splash.remove();
+    }
+  }, 15000);
+
+  it('keeps HTML splash until nativeReady resolves and exits immediately when >= 120ms elapsed', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('native-key-1');
+    let resolveMe!: (val: { id: string }) => void;
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        return new Promise((resolve) => { resolveMe = resolve; });
+      }
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
+    const { SplashScreen } = await import('@capacitor/splash-screen');
+    vi.mocked(SplashScreen.hide).mockClear();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      // Advance 200ms while /me is still pending: splash must stay up
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(document.getElementById('splash')).toBe(splash);
+
+      // Resolve /me: SplashScreen.hide({ fadeOutDuration: 0 }) fires and HTML splash begins exit immediately (0ms floor left)
+      await act(async () => {
+        resolveMe({ id: 'user-1' });
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(SplashScreen.hide).toHaveBeenCalledWith({ fadeOutDuration: 0 });
+      expect(splash.classList.contains('splash-exit')).toBe(true);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
+      });
+      expect(document.getElementById('splash')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      splash.remove();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('clears stale native auth and lands on LoginPage when startup /me returns 401', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'stale-user', baseUrl: 'https://native.example.com' }));
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('expired-key');
+    const { ApiError } = await import('../src/api.js');
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        throw new ApiError(401, 'unauthorized');
+      }
+      return {};
+    });
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      expect(await screen.findByRole('button', { name: 'login-page' })).toBeTruthy();
+      expect(clearAuthKeyMock).toHaveBeenCalledWith('https://native.example.com');
+      expect(clearAuthKeyIdMock).toHaveBeenCalledWith('https://native.example.com');
+      expect(clearApiKeyMock).toHaveBeenCalled();
+      expect(localStorage.getItem('rcc_auth')).toBeNull();
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('continues to stored auth state offline and preserves apiKey when startup /me fails with network error', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('offline-valid-key');
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        throw new TypeError('Network request failed');
+      }
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
+      expect(configureApiKeyMock).toHaveBeenCalledWith('offline-valid-key');
+      expect(clearApiKeyMock).not.toHaveBeenCalled();
+      expect(clearAuthKeyMock).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('bounds hanging startup /me to 1500ms, continues to stored auth state, and dismisses splash', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('slow-net-key');
+    let capturedSignal: AbortSignal | undefined;
+    apiFetchMock.mockImplementation(async (path: string, init?: { signal?: AbortSignal }) => {
+      if (path === '/api/auth/user/me') {
+        capturedSignal = init?.signal;
+        return new Promise(() => {});
+      }
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1400);
+      });
+      expect(splash.classList.contains('splash-exit')).toBe(false);
+      expect(capturedSignal?.aborted).toBe(false);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(splash.classList.contains('splash-exit')).toBe(true);
+      expect(configureApiKeyMock).toHaveBeenCalledWith('slow-net-key');
+      expect(clearApiKeyMock).not.toHaveBeenCalled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
+      });
+      expect(document.getElementById('splash')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      splash.remove();
+      nativeState.value = false;
+    }
+  }, 15000);
 });

@@ -25,7 +25,10 @@ const config: CapacitorConfig = {
       presentationOptions: ['badge', 'sound', 'alert'],
     },
     SplashScreen: {
-      launchShowDuration: 1000,
+      // Skip Capacitor's extra launch hold so the matching #0a0e1a WebView splash takes over immediately.
+      launchShowDuration: 0,
+      launchAutoHide: true,
+      launchFadeOutDuration: 0,
       backgroundColor: '#0a0e1a',
       showSpinner: false,
     },

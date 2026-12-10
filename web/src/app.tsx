@@ -3243,8 +3243,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [isNativeMac]);
 
   // Native: initialize server URL and API key from Preferences storage
+  const splashFirstPaintMsRef = useRef<number | null>(null);
+  if (splashFirstPaintMsRef.current === null && typeof window !== 'undefined') {
+    const win = window as Window & { __imcodesSplashFirstPaintMs?: number };
+    const stamped = typeof win.__imcodesSplashFirstPaintMs === 'number'
+      ? win.__imcodesSplashFirstPaintMs
+      : null;
+    if (stamped !== null) {
+      delete win.__imcodesSplashFirstPaintMs;
+      splashFirstPaintMsRef.current = stamped;
+    } else {
+      splashFirstPaintMsRef.current = typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : 0;
+    }
+  }
+
   useEffect(() => {
     if (!isNative()) return;
+    const NATIVE_STARTUP_ME_TIMEOUT_MS = 1500;
     const authGeneration = authMutationGenerationRef.current;
     const isCurrentAuthGeneration = () => (
       authGeneration === authMutationGenerationRef.current
@@ -3275,8 +3292,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const storedKey = url ? await getAuthKey(url) : null;
         if (storedKey && isCurrentAuthGeneration()) {
           configureApiKey(storedKey);
+          const meTimeoutController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          let meTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
           try {
-            const user = await apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+            const meTimeoutPromise = new Promise<never>((_, reject) => {
+              meTimeoutTimer = setTimeout(() => {
+                const timeoutErr = new ApiError(504, 'startup_me_timeout');
+                meTimeoutController?.abort(timeoutErr);
+                reject(timeoutErr);
+              }, NATIVE_STARTUP_ME_TIMEOUT_MS);
+            });
+            const meRequest = meTimeoutController
+              ? apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', { signal: meTimeoutController.signal })
+              : apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+            const user = await Promise.race([meRequest, meTimeoutPromise]);
             if (!isCurrentAuthGeneration()) return;
             const authState: AuthState = { userId: user.id, baseUrl: url! };
             authMutationGenerationRef.current += 1;
@@ -3289,9 +3318,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             console.warn('[native] /me failed:', err);
             if (err instanceof ApiError && err.status === 401) {
               await clearStoredAuthForServer(url);
+              if (!isCurrentAuthGeneration()) return;
+              clearApiKey();
+              if (authRef.current?.baseUrl === url) {
+                safeLocalStorageRemoveItem('rcc_auth');
+                configureExpectedUserId(null);
+                setFileRelayUser(null);
+                setServerR2RelayEnabled(false);
+                setAuth(null);
+              }
+            } else {
+              if (!isCurrentAuthGeneration()) return;
+              const cachedAuth = authRef.current;
+              if (cachedAuth && cachedAuth.baseUrl === url && cachedAuth.userId) {
+                // Offline or 1.5s startup timeout: keep storedKey configured and
+                // continue to the previously stored auth state instead of blocking splash.
+                configureApiKey(storedKey);
+                configureExpectedUserId(cachedAuth.userId);
+                setFileRelayUser(cachedAuth.userId);
+              } else {
+                clearApiKey();
+              }
             }
-            if (!isCurrentAuthGeneration()) return;
-            clearApiKey();
+          } finally {
+            if (meTimeoutTimer !== undefined) clearTimeout(meTimeoutTimer);
           }
         }
       } catch (e) {
@@ -3299,28 +3349,41 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       } finally {
         nativeServerUrlLoadedRef.current = true;
         setNativeReady(true);
-        // Hide splash screen now that we've decided what to show
-        import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide()).catch(() => {});
+        // Hide native splash screen immediately without extra native fade-out delay
+        import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide({ fadeOutDuration: 0 })).catch(() => {});
       }
     })();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // The HTML splash masks JS/native startup work. Normal page opens keep a short
-  // minimum animation; explicit server-switch reloads take the fast path.
+  // The HTML splash masks JS/native startup work. Exit as soon as ready (with a
+  // tiny <=150ms floor from first paint to avoid a sub-frame flash); explicit
+  // server-switch reloads take the instant fast path.
   useEffect(() => {
     const splash = document.getElementById('splash');
     if (!splash) { setSplashDone(true); return; }
     if (!nativeReady && !nativeCallback) return;
     if (nativeCallback) { splash.remove(); setSplashDone(true); return; }
-    const minMs = 1100;
-    const exitMs = 120;
+    const SPLASH_MIN_PAINT_MS = 120;
+    const SPLASH_EXIT_MS = 80;
+    const firstPaintMs = splashFirstPaintMsRef.current ?? (
+      typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : 0
+    );
+    const nowMs = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : 0;
+    const elapsedMs = Math.max(0, nowMs - firstPaintMs);
+    const remainingMs = Math.max(0, SPLASH_MIN_PAINT_MS - elapsedMs);
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
     const startExit = () => {
       splash.classList.add('splash-exit');
-      exitTimer = setTimeout(() => { splash.remove(); setSplashDone(true); }, exitMs);
+      exitTimer = setTimeout(() => { splash.remove(); setSplashDone(true); }, SPLASH_EXIT_MS);
     };
-    const timer = setTimeout(startExit, minMs);
+    if (remainingMs === 0) {
+      startExit();
+      return () => {
+        if (exitTimer) clearTimeout(exitTimer);
+      };
+    }
+    const timer = setTimeout(startExit, remainingMs);
     return () => {
       clearTimeout(timer);
       if (exitTimer) clearTimeout(exitTimer);
