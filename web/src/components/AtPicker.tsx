@@ -178,6 +178,7 @@ function AtPickerBackButton({ label, onClick }: { label: string; onClick: () => 
   return (
     <button
       type="button"
+      data-at-picker-back="true"
       style={backBtnStyle}
       onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
@@ -448,6 +449,18 @@ export function AtPicker({
     (e: KeyboardEvent) => {
       if (!visible) return;
       if (isImeComposingKeyEvent(e)) return;
+
+      // When the semantic Back button itself is focused, let native Enter/Space
+      // activation and Tab traversal reach the button instead of intercepting
+      // them as list selection or tab-insertion.
+      const targetEl = e.target instanceof Element
+        ? e.target
+        : document.activeElement instanceof Element
+          ? document.activeElement
+          : null;
+      if (targetEl && containerRef.current?.contains(targetEl) && targetEl.closest('[data-at-picker-back="true"]')) {
+        if (e.key !== 'Escape') return;
+      }
 
       // Category chooser
       if (category === 'choose') {

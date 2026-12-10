@@ -210,6 +210,29 @@ describe('AtPicker — machine group tabs, arrow switching & remembered group', 
     expect(onSelectMachine).toHaveBeenCalledWith('1000000002', 'Ops Box');
   });
 
+  it('allows focused Back button Enter/Space/Tab without selecting a machine', async () => {
+    activeMachineList = groupedMachines;
+    const onSelectMachine = vi.fn();
+    const { container } = render(<AtPicker {...baseProps({ onSelectMachine })} />);
+    openMachineCategory(container);
+    await waitFor(() => expect(container.textContent).toContain('Mine Box'));
+
+    const backBtn = container.querySelector('button[type="button"][data-at-picker-back="true"]') as HTMLButtonElement;
+    expect(backBtn).not.toBeNull();
+    backBtn.focus();
+    expect(document.activeElement).toBe(backBtn);
+
+    for (const key of ['Enter', ' ', 'Tab', 'ArrowDown']) {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      backBtn.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(onSelectMachine).not.toHaveBeenCalled();
+
+    fireEvent.click(backBtn);
+    expect(container.textContent).toContain('machine.category_desc');
+  });
+
   it('prevents blur on chip mousedown, switches on click, filters within group, and handles empty results safely', async () => {
     activeMachineList = groupedMachines;
     const onSelectMachine = vi.fn();

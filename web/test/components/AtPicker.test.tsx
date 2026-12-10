@@ -884,4 +884,117 @@ describe('AtPicker', () => {
     fireEvent.keyDown(document, { key: 'ArrowDown' });
     expect(fileOptions.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true']);
   });
+
+  it('allows focused Back button Enter/Space activation and Tab traversal without selecting populated options across files, team, agents, and skills', async () => {
+    listAgentSkillsMock.mockResolvedValue([
+      { name: 'writer', description: 'Concise prose', source: 'team/skills' },
+    ]);
+
+    let wsHandler: ((msg: unknown) => void) | null = null;
+    const sent: Array<Record<string, unknown>> = [];
+    const wsClient = {
+      connected: true,
+      send: vi.fn((msg: Record<string, unknown>) => { sent.push(msg); }),
+      onMessage: vi.fn((cb: (msg: unknown) => void) => {
+        wsHandler = cb;
+        return () => { wsHandler = null; };
+      }),
+    };
+    const onSelectFile = vi.fn();
+    const onSelectDelegateAgent = vi.fn();
+    const onSelectSkill = vi.fn();
+    const onLaunchTeam = vi.fn();
+    const onClose = vi.fn();
+
+    const { container, rerender } = render(
+      <AtPicker
+        query=""
+        sessions={[
+          { name: 'deck_proj_brain', agentType: 'claude-code', state: 'idle', parentSession: null, isSelf: true },
+          { name: 'deck_sub_worker1', agentType: 'codex', state: 'idle', parentSession: 'deck_proj_brain' },
+        ]}
+        rootSession="deck_proj_brain"
+        wsClient={wsClient as any}
+        projectDir="/tmp/proj"
+        serverId="srv1"
+        onSelectFile={onSelectFile}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={onSelectDelegateAgent}
+        onSelectSkill={onSelectSkill}
+        onLaunchTeam={onLaunchTeam}
+        onClose={onClose}
+        visible
+      />,
+    );
+
+    const assertFocusedBackPreservesKeys = (expectedReturnCategory?: string) => {
+      const backBtn = container.querySelector('button[type="button"][data-at-picker-back="true"]') as HTMLButtonElement;
+      expect(backBtn).not.toBeNull();
+      backBtn.focus();
+      expect(document.activeElement).toBe(backBtn);
+
+      for (const key of ['Enter', ' ', 'Tab', 'ArrowDown']) {
+        const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+        backBtn.dispatchEvent(ev);
+        expect(ev.defaultPrevented).toBe(false);
+      }
+      expect(onSelectFile).not.toHaveBeenCalled();
+      expect(onSelectDelegateAgent).not.toHaveBeenCalled();
+      expect(onSelectSkill).not.toHaveBeenCalled();
+      expect(onLaunchTeam).not.toHaveBeenCalled();
+
+      fireEvent.click(backBtn);
+      expect(container.querySelectorAll('[role="listbox"] > [role="option"]')).toHaveLength(6);
+      if (expectedReturnCategory) {
+        expect(container.querySelector('[data-hl="true"]')?.textContent).toContain(expectedReturnCategory);
+      }
+    };
+
+    // 1. Populated Agents
+    fireEvent.click(screen.getByText('agents'));
+    expect(screen.getByText('worker1')).toBeDefined();
+    assertFocusedBackPreservesKeys('files');
+
+    // 2. Populated Team
+    fireEvent.click(screen.getByText('team'));
+    assertFocusedBackPreservesKeys('team');
+
+    // 3. Populated Skills
+    fireEvent.click(screen.getAllByText('category')[1]);
+    await flush();
+    expect(screen.getByText('writer')).toBeDefined();
+    assertFocusedBackPreservesKeys('category');
+
+    // 4. Populated Files
+    rerender(
+      <AtPicker
+        query="app"
+        sessions={[]}
+        rootSession="deck_proj_brain"
+        wsClient={wsClient as any}
+        projectDir="/tmp/proj"
+        serverId="srv1"
+        onSelectFile={onSelectFile}
+        onSelectAgent={vi.fn()}
+        onSelectDelegateAgent={onSelectDelegateAgent}
+        onSelectSkill={onSelectSkill}
+        onLaunchTeam={onLaunchTeam}
+        onClose={onClose}
+        visible
+      />,
+    );
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+    const reqId = sent.at(-1)?.requestId;
+    act(() => {
+      wsHandler?.({
+        type: 'file.search_response',
+        requestId: reqId,
+        results: ['src/app.tsx'],
+      });
+    });
+    expect(screen.getByText('app.tsx')).toBeDefined();
+    assertFocusedBackPreservesKeys('files');
+  });
 });
