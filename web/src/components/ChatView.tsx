@@ -2720,6 +2720,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   itemsLengthRef.current = items.length;
   const collapsedDuringRoRef = useRef(false);
   const projectedBottomFromTopRef = useRef(false);
+  const forceBottomProjectionRef = useRef(false);
+  const lastDomMaxScrollTopRef = useRef(0);
   const suppressBottomProjectionForZeroScrollRef = useRef(false);
   const lastRenderScrollVersionRef = useRef(0);
   const lastRenderNonScrollKeyRef = useRef('');
@@ -2770,6 +2772,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     wasVirtualizedRef.current = false;
     collapsedDuringRoRef.current = false;
     projectedBottomFromTopRef.current = false;
+    forceBottomProjectionRef.current = false;
+    lastDomMaxScrollTopRef.current = 0;
     suppressBottomProjectionForZeroScrollRef.current = false;
     lastCommitSignatureRef.current = '';
     lastExternalSignatureRef.current = '';
@@ -3217,6 +3221,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       resizeObserverPassCountRef.current = 0;
       absorbPassCountRef.current = 0;
       lastExternalSignatureRef.current = '';
+      forceBottomProjectionRef.current = false;
+      lastDomMaxScrollTopRef.current = 0;
       if (pendingLayoutRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(pendingLayoutRafRef.current);
         pendingLayoutRafRef.current = null;
@@ -3246,6 +3252,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         collapsedDuringRoRef.current = true;
         scrollTopRef.current = root.scrollTop;
         projectedBottomFromTopRef.current = false;
+        forceBottomProjectionRef.current = false;
+        lastDomMaxScrollTopRef.current = 0;
         suppressBottomProjectionForZeroScrollRef.current = false;
       }
       return;
@@ -3285,19 +3293,41 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       return firstTop >= clientHeight || lastBottom <= 0;
     };
     const hasOffscreenMountedMismatch = isMountedSliceOffscreen();
-    const needsFollowTopPinRecovery = (
-      clientHeight > 0
-      && readEffectiveFollowing()
-      && canPinNow
-      && root.scrollHeight > clientHeight
-      && root.scrollTop === 0
-      && (projectedBottomFromTopRef.current || effectiveTopOffset > 0)
-    );
     const didRestoreViewport = clientHeight > 0 && prevViewport <= 0 && items.length > 24 && !wasVirtualizedRef.current;
     const signature = `${layoutVersion}:${items.length}:${items[0]?.key ?? ''}:${items[items.length - 1]?.key ?? ''}`;
     const layoutMayHaveChanged = changed || viewportResized || viewportBecameMeasurable || Boolean(pendingScaleAnchorRef.current) || signature !== lastCommitSignatureRef.current;
     lastCommitSignatureRef.current = signature;
-    if (hasOffscreenMountedMismatch && !needsFollowTopPinRecovery && !layoutMayHaveChanged) {
+    const followPinActive = readEffectiveFollowing() && canPinNow;
+    const shouldCheckDomBounds = (
+      layoutMayHaveChanged
+      || (followPinActive && root.scrollTop === 0)
+    );
+    const domScrollHeight = shouldCheckDomBounds ? root.scrollHeight : 0;
+    const domMaxScrollTop = shouldCheckDomBounds ? Math.max(0, domScrollHeight - clientHeight) : lastDomMaxScrollTopRef.current;
+    const prevDomMaxScrollTop = lastDomMaxScrollTopRef.current;
+    if (shouldCheckDomBounds) {
+      lastDomMaxScrollTopRef.current = domMaxScrollTop;
+    }
+    const domShrankWhileFollowing = (
+      shouldCheckDomBounds
+      && followPinActive
+      && !suppressBottomProjectionForZeroScrollRef.current
+      && (
+        (prevDomMaxScrollTop > 0 && domMaxScrollTop < prevDomMaxScrollTop - 1)
+        || root.scrollTop > domMaxScrollTop + 1
+      )
+    );
+    if (domShrankWhileFollowing) {
+      forceBottomProjectionRef.current = true;
+    }
+    const needsFollowTopPinRecovery = (
+      clientHeight > 0
+      && followPinActive
+      && root.scrollTop === 0
+      && (projectedBottomFromTopRef.current || effectiveTopOffset > 0)
+      && domScrollHeight > clientHeight
+    );
+    if (hasOffscreenMountedMismatch && !needsFollowTopPinRecovery && !layoutMayHaveChanged && !domShrankWhileFollowing) {
       // Actual DOM viewport sits outside the mounted slice while passive pin is blocked or inactive:
       // resolve synchronously before paint by rendering the actual scrollTop slice without calling measured-layout.
       projectedBottomFromTopRef.current = false;
@@ -3313,7 +3343,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       }
       return;
     }
-    if (!layoutMayHaveChanged && !needsFollowTopPinRecovery && !didRestoreViewport) {
+    if (!layoutMayHaveChanged && !needsFollowTopPinRecovery && !didRestoreViewport && !domShrankWhileFollowing) {
       syncLayoutPassCountRef.current = 0;
       rafRetryCountRef.current = 0;
       if (!isFollowingRef.current?.()) {
@@ -3377,7 +3407,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     } else if (!pendingScaleAnchor) {
       captureViewportAnchor();
     }
-    if (!changed && !didAbsorbThisPassRef.current && !didRestoreViewport) {
+    if (!changed && !didAbsorbThisPassRef.current && !didRestoreViewport && !domShrankWhileFollowing) {
       syncLayoutPassCountRef.current = 0;
       rafRetryCountRef.current = 0;
       return;
@@ -3414,6 +3444,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
         collapsedDuringRoRef.current = true;
         scrollTopRef.current = root.scrollTop;
         projectedBottomFromTopRef.current = false;
+        forceBottomProjectionRef.current = false;
+        lastDomMaxScrollTopRef.current = 0;
         suppressBottomProjectionForZeroScrollRef.current = false;
         return;
       }
@@ -3514,6 +3546,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     wasVirtualizedRef.current = false;
     collapsedDuringRoRef.current = false;
     projectedBottomFromTopRef.current = false;
+    forceBottomProjectionRef.current = false;
+    lastDomMaxScrollTopRef.current = 0;
     biasRef.current = 0;
     viewportAnchorRef.current = null;
     viewportAnchorDirtyRef.current = false;
@@ -3566,6 +3600,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       projectedBottom = scrollTopRef.current > 0;
     }
   }
+  const shouldForceBottomProjection = forceBottomProjectionRef.current;
+  forceBottomProjectionRef.current = false;
   const itemsChangedThisCommit = !itemKeysUnchanged(itemKeysRef.current, resumeGeneration, items);
   const totalEstimatedHeight = heights.reduce((sum, height) => sum + height, 0);
   const maxEstimatedTop = Math.max(0, totalEstimatedHeight - viewportRef.current);
@@ -3583,18 +3619,13 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     && canPinNow
     && !isPureScrollCommit
     && !suppressBottomProjectionForZeroScrollRef.current
-    && (
-      domScrollTop === 0
-      || itemsChangedThisCommit
-      || (hasMeasuredRoot && domScrollTop > Math.max(0, rootEl!.scrollHeight - rootEl!.clientHeight) + 1)
-    )
+    && (domScrollTop === 0 || itemsChangedThisCommit || shouldForceBottomProjection)
   ) {
-    // Non-scroll commit (e.g. reload, newest-first chunked prepend, compaction
-    // shrink, or domScrollTop=0 while following): project directly to the bottom
-    // slice so the matching layout effect pins scrollTop before paint without
-    // transiently mounting older history rows. Never compare DOM scrollTop against
-    // maxEstimatedTop, which under-estimates unmeasured rows and ping-pongs
-    // scrollTopRef against root.scrollTop until layout passes are exhausted.
+    // Non-scroll commit (e.g. reload, newest-first chunked prepend, post-commit
+    // compaction shrink signal, or domScrollTop=0 while following): project
+    // directly to the bottom slice so the matching layout effect pins scrollTop
+    // before paint without transiently mounting older history rows or forcing
+    // a render-phase scrollHeight read.
     scrollTopRef.current = maxEstimatedTop;
     viewportTop = maxEstimatedTop - biasRef.current;
     projectedBottom = maxEstimatedTop > 0;
