@@ -4997,8 +4997,8 @@ export class WsBridge {
       logger.warn({ requestId, serverId: this.serverId, type: msg.type }, 'WsBridge: duplicate timeline request id replaced');
     }
     const timer = setTimeout(() => {
-      this.removeTimelineRequestGroupMember(requestId);
-      this.cancelDaemonTimelineRequest(requestId);
+      const cancelId = this.leaveTimelineRequestGroupMember(requestId);
+      if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
     }, TIMELINE_PENDING_UNICAST_TIMEOUT_MS);
     timer.unref?.();
     const sessionName = optionalString(msg.sessionName);
@@ -5016,7 +5016,12 @@ export class WsBridge {
     });
   }
 
-  private removeTimelineRequestGroupMember(requestId: string): void {
+  /**
+   * Removes one caller from a timeline deduplication group. Returns the canonical
+   * daemon requestId only when no surviving aliases remain and upstream cancellation
+   * is needed (or returns `requestId` for non-deduplicated requests).
+   */
+  private leaveTimelineRequestGroupMember(requestId: string): string | null {
     const pending = this.pendingTimelineRequests.get(requestId);
     if (pending) {
       clearTimeout(pending.timer);
@@ -5031,34 +5036,25 @@ export class WsBridge {
       this.pendingHttpTimelineRequests.delete(requestId);
     }
     const key = this.timelineRequestKeys.get(requestId);
-    if (!key) return;
-    this.timelineRequestKeys.delete(requestId);
+    if (!key) return requestId;
     const aliases = this.timelineRequestAliases.get(key);
-    if (this.timelineInFlightByKey.get(key) === requestId) {
-      this.timelineInFlightByKey.delete(key);
-      for (const alias of aliases ?? []) {
-        if (alias === requestId) continue;
-        const aliasPending = this.pendingTimelineRequests.get(alias);
-        if (aliasPending) {
-          clearTimeout(aliasPending.timer);
-          this.pendingTimelineRequests.delete(alias);
-        }
-        const aliasHttp = this.pendingHttpTimelineRequests.get(alias);
-        if (aliasHttp) {
-          clearTimeout(aliasHttp.timer);
-          if (aliasHttp.abortSignal && aliasHttp.abortHandler) aliasHttp.abortSignal.removeEventListener('abort', aliasHttp.abortHandler);
-          this.pendingHttpTimelineRequests.delete(alias);
-        }
-        this.timelineRequestKeys.delete(alias);
-      }
-      this.timelineRequestAliases.delete(key);
-      return;
+    const canonical = this.timelineInFlightByKey.get(key);
+    if (!aliases || !canonical) {
+      this.timelineRequestKeys.delete(requestId);
+      return requestId;
     }
-    aliases?.delete(requestId);
-    if (!aliases || aliases.size === 0) {
+    aliases.delete(requestId);
+    if (requestId !== canonical) {
+      this.timelineRequestKeys.delete(requestId);
+    }
+    if (aliases.size === 0) {
       this.timelineRequestAliases.delete(key);
       this.timelineInFlightByKey.delete(key);
+      this.timelineRequestKeys.delete(canonical);
+      this.timelineRequestKeys.delete(requestId);
+      return canonical;
     }
+    return null;
   }
 
   /**
@@ -5355,18 +5351,10 @@ export class WsBridge {
       }
     }
     this.pruneCanceledTimelineDataPlaneJobs();
-    for (const [requestId, pending] of this.pendingTimelineRequests) {
+    for (const [requestId, pending] of [...this.pendingTimelineRequests]) {
       if (pending.socket !== ws) continue;
-      const key = this.timelineRequestKeys.get(requestId);
-      if (key) {
-        this.timelineRequestKeys.delete(requestId);
-        const aliases = this.timelineRequestAliases.get(key);
-        aliases?.delete(requestId);
-        if (aliases?.size === 0) {
-          this.timelineRequestAliases.delete(key);
-          this.timelineInFlightByKey.delete(key);
-        }
-      }
+      const cancelId = this.leaveTimelineRequestGroupMember(requestId);
+      if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
     }
   }
 
@@ -5864,6 +5852,7 @@ export class WsBridge {
         msg = { ...msg, requestIds: [...aliases] };
         this.timelineInFlightByKey.delete(key);
         this.timelineRequestAliases.delete(key);
+        this.timelineRequestKeys.delete(primaryRequestId);
         for (const alias of aliases) this.timelineRequestKeys.delete(alias);
       }
     }
@@ -13445,11 +13434,10 @@ export class WsBridge {
     this.directFileTransferRouter.dropSocket(ws);
     this.remoteDesktopRouter.dropSocket(ws);
     // Clean up pending timeline requests for this socket
-    for (const [reqId, pending] of this.pendingTimelineRequests) {
+    for (const [reqId, pending] of [...this.pendingTimelineRequests]) {
       if (pending.socket === ws) {
-        clearTimeout(pending.timer);
-        this.pendingTimelineRequests.delete(reqId);
-        this.cancelDaemonTimelineRequest(reqId);
+        const cancelId = this.leaveTimelineRequestGroupMember(reqId);
+        if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
       }
     }
     for (const [reqId, pending] of this.pendingMemoryManagementRequests) {
@@ -17446,8 +17434,8 @@ export class WsBridge {
         const current = this.pendingHttpTimelineRequests.get(requestId) ?? pending;
         this.settlePendingHttpTimelineRequest(requestId, current, () => reject(new Error('timeout')));
         this.pruneCanceledTimelineDataPlaneJobs();
-        this.removeTimelineRequestGroupMember(requestId);
-        this.cancelDaemonTimelineRequest(requestId);
+        const cancelId = this.leaveTimelineRequestGroupMember(requestId);
+        if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
       }, timeoutMs);
       timer.unref?.();
 
@@ -17460,8 +17448,8 @@ export class WsBridge {
           });
           this.settlePendingHttpTimelineRequest(requestId, pending, () => reject(new Error(TIMELINE_REQUEST_ERROR_REASONS.REQUEST_CANCELED)));
           this.pruneCanceledTimelineDataPlaneJobs();
-          this.removeTimelineRequestGroupMember(requestId);
-          this.cancelDaemonTimelineRequest(requestId);
+          const cancelId = this.leaveTimelineRequestGroupMember(requestId);
+          if (cancelId) this.cancelDaemonTimelineRequest(cancelId);
         };
         params.abortSignal.addEventListener('abort', pending.abortHandler, { once: true });
       }
@@ -17478,7 +17466,7 @@ export class WsBridge {
         this.settlePendingHttpTimelineRequest(requestId, current, () => {
           reject(err instanceof Error ? err : new Error(String(err)));
         });
-        this.removeTimelineRequestGroupMember(requestId);
+        this.leaveTimelineRequestGroupMember(requestId);
       }
     });
   }

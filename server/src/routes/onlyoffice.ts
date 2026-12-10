@@ -395,16 +395,25 @@ async function lockDocumentCommit<T>(key: string, fn: () => Promise<T>): Promise
   const prev = docCommitMutex.get(key) ?? Promise.resolve();
   let resolveNext!: () => void;
   const next = new Promise<void>((r) => { resolveNext = r; });
-  docCommitMutex.set(key, prev.then(() => next));
-  await prev;
+  const tail = prev.catch(() => {}).then(() => next);
+  docCommitMutex.set(key, tail);
+  await prev.catch(() => {});
   try {
     return await fn();
   } finally {
     resolveNext();
-    if (docCommitMutex.get(key) === next) {
+    if (docCommitMutex.get(key) === tail) {
       docCommitMutex.delete(key);
     }
   }
+}
+
+export function lockDocumentCommitForTests<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  return lockDocumentCommit(key, fn);
+}
+
+export function getDocCommitMutexSizeForTests(): number {
+  return docCommitMutex.size;
 }
 
 // Track per-document collaborative state backed by the recoverable daemon file digest
@@ -3128,7 +3137,29 @@ export function registerOnlyOfficeDocWsAccessVerifier(): void {
 registerOnlyOfficeDocWsAccessVerifier();
 
 export const ONLYOFFICE_DOC_WS_TICKET_TYPE = 'onlyoffice-doc-ws-ticket';
+const SERVER_DOC_STATE_COALESCE_MAX_ENTRIES = 1024;
 const serverDocStateCoalesceMap = new Map<string, { expiresAt: number; promise: Promise<ServerDocStateResponse> }>();
+
+function sweepServerDocStateCoalesceMap(now: number): void {
+  for (const [key, entry] of serverDocStateCoalesceMap) {
+    if (entry.expiresAt <= now) {
+      serverDocStateCoalesceMap.delete(key);
+    }
+  }
+  while (serverDocStateCoalesceMap.size >= SERVER_DOC_STATE_COALESCE_MAX_ENTRIES) {
+    const oldestKey = serverDocStateCoalesceMap.keys().next().value;
+    if (oldestKey === undefined) break;
+    serverDocStateCoalesceMap.delete(oldestKey);
+  }
+}
+
+export function getServerDocStateCoalesceSizeForTests(): number {
+  return serverDocStateCoalesceMap.size;
+}
+
+export function clearServerDocStateCoalesceForTests(): void {
+  serverDocStateCoalesceMap.clear();
+}
 
 // GET /api/onlyoffice/doc-state — pure read-only contentSha256 & file metadata for L1 hot-sync
 onlyofficeRoutes.get('/onlyoffice/doc-state', async (c): Promise<Response> => {
@@ -3241,6 +3272,7 @@ onlyofficeRoutes.get('/onlyoffice/doc-state', async (c): Promise<Response> => {
     };
   })();
 
+  sweepServerDocStateCoalesceMap(now);
   serverDocStateCoalesceMap.set(mapKey, { expiresAt: now + 250, promise: fetchStatePromise });
   try {
     const state = await fetchStatePromise;

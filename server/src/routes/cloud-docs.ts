@@ -18,6 +18,7 @@ import { randomHex, sha256Hex, signJwt, verifyJwt } from '../security/crypto.js'
 import { resolveUserByIdentifier } from '../db/user-lookup.js';
 import { getFullServersByUserId } from '../db/queries.js';
 import { WsBridge } from '../ws/bridge.js';
+import { clampIntLimit } from '../util/clamp-int-limit.js';
 import {
   DaemonPodRebalancer,
   daemonPodRebalancer,
@@ -183,6 +184,7 @@ import {
   CLOUD_DOCS_IDENTITY_AUTH_SUBPATH,
   CLOUD_DOCS_ONLYOFFICE_FILE_PATH,
   CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
+  CLOUD_DOCS_RECENT_MAX_LIMIT,
   CLOUD_DOCS_SESSION_NAME_HEADER,
   CLOUD_DOC_AI_AUTO_SUMMARY_MAX_CHARS,
   CLOUD_DOC_AUTO_SUMMARY_CLAIM_LEASE_MS,
@@ -6852,11 +6854,16 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
     const auth = await requireRegularUser(c);
     if (auth instanceof Response) return auth;
 
-    const limitParam = Number(c.req.query('limit') ?? CLOUD_DOCS_RECENT_DEFAULT_LIMIT);
+    const limitParam = clampIntLimit(
+      c.req.query('limit'),
+      CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
+      1,
+      CLOUD_DOCS_RECENT_MAX_LIMIT,
+    );
     const rows = await listRecentDocumentsRaw(
       c.env.DB,
       auth.userId,
-      Number.isFinite(limitParam) ? limitParam : CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
+      limitParam,
     );
 
     const ownerNamePromises = new Map<string, Promise<string | null>>();

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
 import { randomHex, signJwt } from '../security/crypto.js';
+import { clampIntLimit } from '../util/clamp-int-limit.js';
 import { requireAuth, resolveServerMembershipRole } from '../security/authorization.js';
 import { companionTicketClaims, resolveCompanionProvenanceFromContext } from '../security/companion-ws.js';
 import {
@@ -687,7 +688,7 @@ tabSharingRoutes.get('/server/:serverId/share-audit', requireAuth(), async (c) =
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('serverId') ?? '';
   if (!await requireShareManager(c.env.DB, serverId, userId)) return c.json({ error: 'forbidden' }, 403);
-  const limit = Math.min(Math.max(Number(c.req.query('limit') ?? 50), 1), 100);
+  const limit = clampIntLimit(c.req.query('limit'), 50, 1, 100);
   const rows = await c.env.DB.query<Record<string, unknown>>(
     `SELECT id, server_id, actor_kind, actor_user_id, target_user_id, effective_actor_role,
             target_kind, target_ref, action_type, decision, reason, snapshot,

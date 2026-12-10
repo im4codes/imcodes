@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { authenticateDaemonServer, daemonAuthFailure } from '../security/daemon-auth.js';
 import type { Env } from '../env.js';
+import { clampIntLimit } from '../util/clamp-int-limit.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import {
   lookupExactSharedProjectEnrollment,
@@ -2437,7 +2438,7 @@ serverRoutes.get('/:id/shared-context/personal-memory', requireAuth(), async (c)
     ? c.req.query('projectionClass') as 'recent_summary' | 'durable_memory_candidate'
     : undefined;
   const query = c.req.query('query')?.trim();
-  const limit = Math.max(1, Math.min(100, Number.parseInt(c.req.query('limit') ?? '20', 10) || 20));
+  const limit = clampIntLimit(c.req.query('limit'), 20, 1, 100);
 
   if (query) {
     const semanticView = await searchSemanticMemoryView({
