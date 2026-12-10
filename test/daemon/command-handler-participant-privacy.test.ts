@@ -1390,4 +1390,335 @@ describe('daemon file API participant privacy guard', () => {
     await expect(lstat(path.join(fakeHome, '.aws', 'newsub'))).rejects.toThrow();
     await expect(readFile(path.join(projectDir, 'src', 'rel-created.ts'), 'utf8')).resolves.toBe('export const ok = 1;\n');
   });
+
+  it('resolves relative destinationDirectory strictly against confined allowedRoot even when daemon process.cwd differs (P0-1)', async () => {
+    const outsideCwd = path.join(rootDir, 'daemon-cwd');
+    const allowedSub = path.join(projectDir, 'sub');
+    const targetFile = path.join(projectDir, 'target.docx');
+    await mkdir(outsideCwd, { recursive: true });
+    await mkdir(allowedSub, { recursive: true });
+    await writeFile(targetFile, 'target\n');
+
+    const payload = Buffer.from('confined relative upload\n', 'utf8');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(payload, {
+      headers: { 'content-length': String(payload.length) },
+    }));
+    vi.spyOn(process, 'cwd').mockReturnValue(outsideCwd);
+
+    // 1. file.upload with destinationDirectory="." publishes inside projectDir, NOT outsideCwd
+    handleWebCommand({
+      type: 'file.upload',
+      uploadId: 'rel-upload-dot',
+      filename: '5'.repeat(32) + '.txt',
+      originalName: 'dot-inline.txt',
+      sanitizedName: 'dot-inline.txt',
+      mime: 'text/plain',
+      size: payload.length,
+      content: payload.toString('base64'),
+      destinationDirectory: '.',
+      allowedRoot: projectDir,
+    }, serverLink as never);
+
+    // 2. file.upload_fetch with destinationDirectory="sub" publishes inside projectDir/sub, NOT outsideCwd/sub
+    handleWebCommand({
+      type: 'file.upload_fetch',
+      uploadId: 'rel-fetch-sub',
+      filename: '6'.repeat(32) + '.txt',
+      originalName: 'sub-fetch.txt',
+      sanitizedName: 'sub-fetch.txt',
+      mime: 'text/plain',
+      size: payload.length,
+      downloadUrl: 'https://relay.example/sub-fetch',
+      destinationDirectory: 'sub',
+      allowedRoot: projectDir,
+    }, serverLink as never);
+
+    // 3. File-root staging with destinationDirectory="." writes next to target.docx inside projectDir
+    handleWebCommand({
+      type: 'file.upload_fetch',
+      uploadId: 'rel-fetch-file-stage',
+      filename: '7'.repeat(32) + '.docx',
+      originalName: '.oo-stage-cwd-target.docx',
+      sanitizedName: '.oo-stage-cwd-target.docx',
+      mime: 'application/octet-stream',
+      size: payload.length,
+      downloadUrl: 'https://relay.example/file-stage',
+      destinationDirectory: '.',
+      allowedRoot: targetFile,
+    }, serverLink as never);
+
+    await vi.waitFor(() => {
+      for (const id of ['rel-upload-dot', 'rel-fetch-sub', 'rel-fetch-file-stage']) {
+        expect(sent.find((m) => m.uploadId === id && m.type === 'file.upload_done')).toBeDefined();
+      }
+    });
+
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    await expect(readFile(path.join(projectDir, 'dot-inline.txt'), 'utf8')).resolves.toBe(payload.toString('utf8'));
+    await expect(readFile(path.join(allowedSub, 'sub-fetch.txt'), 'utf8')).resolves.toBe(payload.toString('utf8'));
+    await expect(readFile(path.join(projectDir, '.oo-stage-cwd-target.docx'), 'utf8')).resolves.toBe(payload.toString('utf8'));
+    await expect(lstat(path.join(outsideCwd, 'dot-inline.txt'))).rejects.toThrow();
+    await expect(lstat(path.join(outsideCwd, 'sub', 'sub-fetch.txt'))).rejects.toThrow();
+    await expect(lstat(path.join(outsideCwd, '.oo-stage-cwd-target.docx'))).rejects.toThrow();
+  });
+
+  it('rejects scoped fs.rename to relative sensitive symlink destinations when daemon cwd is nested under a different session root (P0-2)', async () => {
+    const otherSessionRoot = path.join(rootDir, 'other-session');
+    const nestedCwd = path.join(otherSessionRoot, 'nested');
+    await mkdir(nestedCwd, { recursive: true });
+    await writeFile(path.join(nestedCwd, 'safe.txt'), 'safe content\n');
+    await symlink(path.join(fakeHome, '.aws'), path.join(nestedCwd, 'in-root-aws-link'));
+
+    // Also test in-root symlinked .config dir for projected two-segment subtree guard
+    await mkdir(path.join(otherSessionRoot, '.config'), { recursive: true });
+    await symlink(path.join(otherSessionRoot, '.config'), path.join(nestedCwd, 'in-root-config-link'));
+    await mkdir(path.join(nestedCwd, 'gh'), { recursive: true });
+    await writeFile(path.join(nestedCwd, 'gh', 'hosts.yml'), 'github.com:\n');
+
+    vi.spyOn(process, 'cwd').mockReturnValue(nestedCwd);
+
+    // 1. Tab-share participant where sessionName resolves to projectDir while process.cwd is nested under otherSessionRoot
+    handleWebCommand({
+      type: 'fs.rename',
+      requestId: 'ren-nested-cwd-tab',
+      sessionName: 'deck_priv_test',
+      path: 'safe.txt',
+      newPath: 'in-root-aws-link/moved.txt',
+      sharedActor: makeParticipantActor('shared-tab'),
+    }, serverLink as never);
+
+    // 2. Server-share participant scoped via allowedRoot=otherSessionRoot with nested cwd & relative symlink to ~/.aws
+    handleWebCommand({
+      type: 'fs.rename',
+      requestId: 'ren-nested-cwd-allowed-root',
+      allowedRoot: otherSessionRoot,
+      path: 'safe.txt',
+      newPath: 'in-root-aws-link/moved.txt',
+      sharedActor: makeParticipantActor('shared-server'),
+    }, serverLink as never);
+
+    // 3. Server-share participant moving safe `gh/` dir through in-root symlink into `.config/gh`
+    handleWebCommand({
+      type: 'fs.rename',
+      requestId: 'ren-nested-cwd-projected-config',
+      allowedRoot: otherSessionRoot,
+      path: 'gh',
+      newPath: 'in-root-config-link/gh',
+      sharedActor: makeParticipantActor('shared-server'),
+    }, serverLink as never);
+
+    await flushAsync();
+
+    for (const id of ['ren-nested-cwd-tab', 'ren-nested-cwd-allowed-root', 'ren-nested-cwd-projected-config']) {
+      expect(sent.find((m) => m.requestId === id)).toMatchObject({
+        type: 'fs.rename_response',
+        status: 'error',
+        error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+      });
+    }
+    await expect(readFile(path.join(nestedCwd, 'safe.txt'), 'utf8')).resolves.toBe('safe content\n');
+    await expect(readFile(path.join(nestedCwd, 'gh', 'hosts.yml'), 'utf8')).resolves.toBe('github.com:\n');
+    await expect(lstat(path.join(fakeHome, '.aws', 'moved.txt'))).rejects.toThrow();
+    await expect(lstat(path.join(otherSessionRoot, '.config', 'gh'))).rejects.toThrow();
+  });
+
+  it('protects relocated canonical upload roots across all sibling fs operations and relative aliases while keeping authorized upload previews working (P0-3)', async () => {
+    const serverParticipant = makeParticipantActor('shared-server');
+    const relocatedUploads = path.join(rootDir, 'relocated-uploads');
+    await mkdir(relocatedUploads, { recursive: true });
+    await rm(path.join(fakeHome, '.imcodes', 'uploads'), { recursive: true, force: true });
+    await symlink(relocatedUploads, path.join(fakeHome, '.imcodes', 'uploads'));
+
+    // Existing ordinary-named upload inside relocated storage, plus relative symlink alias in projectDir
+    await writeFile(path.join(relocatedUploads, 'note.txt'), 'ordinary-upload-body\n');
+    await symlink(relocatedUploads, path.join(projectDir, 'rel-uploads'));
+    const dirWithUploadAlias = path.join(projectDir, 'wrapper-with-upload-alias');
+    await mkdir(dirWithUploadAlias, { recursive: true });
+    await symlink(relocatedUploads, path.join(dirWithUploadAlias, 'alias'));
+
+    // Also register a legitimate session upload inside relocated storage to verify preview continues working
+    const regBytes = Buffer.from('registered-ok\n', 'utf8');
+    await handleFileUpload({
+      type: FILE_TRANSFER_MSG.UPLOAD,
+      uploadId: 'relocated-reg-upload',
+      filename: '8'.repeat(32) + '.txt',
+      originalName: 'registered.txt',
+      mime: 'text/plain',
+      size: regBytes.length,
+      content: regBytes.toString('base64'),
+      sessionName: 'deck_priv_test',
+    }, serverLink as never);
+    const regDone = sent.find((m) => m.uploadId === 'relocated-reg-upload' && m.type === FILE_TRANSFER_MSG.UPLOAD_DONE);
+    const registeredPath = (regDone!.attachment as { daemonPath: string }).daemonPath;
+
+    vi.spyOn(process, 'cwd').mockReturnValue(projectDir);
+
+    const payload = Buffer.from('upload-to-alias\n', 'utf8');
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(payload, {
+      headers: { 'content-length': String(payload.length) },
+    }));
+
+    handleWebCommand({
+      type: 'file.upload',
+      uploadId: 'rel-upload-into-alias',
+      filename: '9'.repeat(32) + '.txt',
+      originalName: 'note2.txt',
+      sanitizedName: 'note2.txt',
+      mime: 'text/plain',
+      size: payload.length,
+      content: payload.toString('base64'),
+      destinationDirectory: 'rel-uploads',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'file.upload_fetch',
+      uploadId: 'rel-fetch-into-alias',
+      filename: 'a'.repeat(32) + '.txt',
+      originalName: 'note3.txt',
+      sanitizedName: 'note3.txt',
+      mime: 'text/plain',
+      size: payload.length,
+      downloadUrl: 'https://relay.example/note3',
+      destinationDirectory: 'rel-uploads',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'file.search',
+      requestId: 'rel-search-alias',
+      projectDir: 'rel-uploads',
+      query: 'note',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.ls',
+      requestId: 'rel-ls-alias',
+      path: 'rel-uploads',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.ls',
+      requestId: 'rel-ls-parent-filters-alias',
+      path: projectDir,
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.git_status',
+      requestId: 'rel-git-status-alias',
+      path: 'rel-uploads',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.git_diff',
+      requestId: 'rel-git-diff-alias',
+      path: 'rel-uploads/note.txt',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.mkdir',
+      requestId: 'rel-mkdir-alias',
+      path: 'rel-uploads/newdir',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.write',
+      requestId: 'rel-write-alias',
+      path: 'rel-uploads/created.txt',
+      content: 'x',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.rename',
+      requestId: 'rel-rename-from-alias',
+      path: 'rel-uploads/note.txt',
+      newPath: path.join(projectDir, 'stolen.txt'),
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.rename',
+      requestId: 'rel-rename-into-alias',
+      path: 'src/ssh-helper.ts',
+      newPath: 'rel-uploads/dropped.txt',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.delete',
+      requestId: 'rel-delete-upload-file',
+      path: 'rel-uploads/note.txt',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.delete',
+      requestId: 'rel-delete-wrapper-with-alias',
+      path: 'wrapper-with-upload-alias',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    // Authorized registered upload preview continues working
+    handleWebCommand({
+      type: 'fs.read',
+      requestId: 'rel-read-registered-ok',
+      sessionName: 'deck_priv_test',
+      path: registeredPath,
+      chatFileReference: true,
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    await flushAsync();
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+    for (const id of ['rel-upload-into-alias', 'rel-fetch-into-alias']) {
+      expect(sent.find((m) => m.uploadId === id)).toMatchObject({
+        type: 'file.upload_error',
+        error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+      });
+    }
+    expect(sent.find((m) => m.requestId === 'rel-search-alias')).toMatchObject({
+      type: 'file.search_response',
+      results: [],
+      error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+    });
+    for (const id of [
+      'rel-ls-alias',
+      'rel-git-status-alias',
+      'rel-git-diff-alias',
+      'rel-mkdir-alias',
+      'rel-write-alias',
+      'rel-rename-from-alias',
+      'rel-rename-into-alias',
+      'rel-delete-upload-file',
+      'rel-delete-wrapper-with-alias',
+    ]) {
+      expect(sent.find((m) => m.requestId === id)).toMatchObject({
+        status: 'error',
+        error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+      });
+    }
+
+    const parentLs = sent.find((m) => m.requestId === 'rel-ls-parent-filters-alias');
+    expect(parentLs?.status).toBe('ok');
+    expect((parentLs?.entries as Array<{ name: string }>).map((e) => e.name)).not.toContain('rel-uploads');
+
+    expect(sent.find((m) => m.requestId === 'rel-read-registered-ok')).toMatchObject({
+      type: 'fs.read_response',
+      status: 'ok',
+    });
+
+    await expect(readFile(path.join(relocatedUploads, 'note.txt'), 'utf8')).resolves.toBe('ordinary-upload-body\n');
+    await expect(lstat(path.join(projectDir, 'stolen.txt'))).rejects.toThrow();
+    await expect(lstat(path.join(relocatedUploads, 'dropped.txt'))).rejects.toThrow();
+    await expect(lstat(path.join(relocatedUploads, 'newdir'))).rejects.toThrow();
+    await expect(lstat(path.join(relocatedUploads, 'created.txt'))).rejects.toThrow();
+  });
 });

@@ -2,6 +2,7 @@ import * as fsp from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import * as path from 'node:path';
 import type { ApprovalRequest, ToolExecutionGuardDecision } from '../agent/transport-provider.js';
+import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 
 export interface SensitivePathCheckOptions {
   homeDir?: string;
@@ -186,9 +187,29 @@ export function isParticipantSensitivePath(pathOrText: string, options: Sensitiv
   return false;
 }
 
+async function isInsideCanonicalUploadStorageRoot(
+  candidatePath: string,
+  options: SensitivePathCheckOptions = {},
+): Promise<boolean> {
+  const lexicalRoot = options.homeDir
+    ? path.join(options.homeDir, '.imcodes', 'uploads')
+    : path.join(resolveImcodesHome(), 'uploads');
+  let canonicalUploadRoot: string;
+  try {
+    canonicalUploadRoot = await fsp.realpath(lexicalRoot);
+  } catch {
+    return false;
+  }
+  const normalizedRoot = path.resolve(canonicalUploadRoot);
+  const normalizedTarget = path.resolve(candidatePath);
+  const rel = path.relative(normalizedRoot, normalizedTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
 /**
  * Resolve symlinks and ancestor directories where needed, returning true if either the
- * lexical path, symlink target, or canonical real path matches `isParticipantSensitivePath`.
+ * lexical path, symlink target, or canonical real path matches `isParticipantSensitivePath`
+ * or resolves inside the canonical daemon upload storage root.
  */
 export async function isParticipantSensitiveRealPath(
   rawPath: string,
@@ -210,7 +231,9 @@ export async function isParticipantSensitiveRealPath(
 
   try {
     const real = await fsp.realpath(resolved);
-    if (isParticipantSensitivePath(real, options)) return true;
+    if (isParticipantSensitivePath(real, options) || await isInsideCanonicalUploadStorageRoot(real, options)) {
+      return true;
+    }
   } catch {
     // Check dangling symlink target if `resolved` itself is a broken symlink.
     try {
@@ -220,7 +243,9 @@ export async function isParticipantSensitiveRealPath(
         const absLink = path.isAbsolute(linkTarget)
           ? linkTarget
           : path.resolve(path.dirname(resolved), linkTarget);
-        if (isParticipantSensitivePath(absLink, options)) return true;
+        if (isParticipantSensitivePath(absLink, options) || await isInsideCanonicalUploadStorageRoot(absLink, options)) {
+          return true;
+        }
       }
     } catch { /* ignore */ }
 
@@ -232,7 +257,11 @@ export async function isParticipantSensitiveRealPath(
         const realParent = await fsp.realpath(current);
         const rel = path.relative(current, resolved);
         const combined = rel ? path.join(realParent, rel) : realParent;
-        if (isParticipantSensitivePath(realParent, options) || isParticipantSensitivePath(combined, options)) {
+        if (
+          isParticipantSensitivePath(realParent, options)
+          || isParticipantSensitivePath(combined, options)
+          || await isInsideCanonicalUploadStorageRoot(combined, options)
+        ) {
           return true;
         }
         break;
@@ -790,7 +819,7 @@ export async function assertParticipantSubtreeSafe(
   options: SensitivePathCheckOptions & { maxEntries?: number; projectedDestinationRoot?: string } = {},
 ): Promise<boolean> {
   if (await isParticipantSensitiveRealPath(rootPath, options)) return false;
-  if (options.projectedDestinationRoot && isParticipantSensitivePath(options.projectedDestinationRoot, options)) {
+  if (options.projectedDestinationRoot && await isParticipantSensitiveRealPath(options.projectedDestinationRoot, options)) {
     return false;
   }
 
