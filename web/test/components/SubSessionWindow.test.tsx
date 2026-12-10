@@ -2767,11 +2767,12 @@ describe('SDK window startup budget', () => {
       order.push(`reconcile:${sessionName}:${snap.trailing?.toolUseId ?? 'null'}:${snap.asyncQuestions.length}`);
     });
 
+    const baseTs = Date.now();
     const staleEvents = [
       {
         eventId: 'evt-stale-1',
         type: 'ask.question',
-        ts: 1000,
+        ts: baseTs - 1000,
         sessionId: 'deck_sub_stale',
         payload: {
           toolUseId: 'toolu_stale_blocking',
@@ -2782,7 +2783,7 @@ describe('SDK window startup budget', () => {
       {
         eventId: 'evt-stale-async',
         type: 'ask.question',
-        ts: 1001,
+        ts: baseTs - 999,
         sessionId: 'deck_sub_stale',
         payload: {
           toolUseId: 'toolu_stale_async',
@@ -2914,6 +2915,137 @@ describe('SDK window startup budget', () => {
     );
     await waitFor(() => {
       expect(onPendingQuestion).toHaveBeenLastCalledWith('deck_sub_stale', null);
+    });
+  });
+
+  it('suppresses modal history recovery for suppressPush and >30m async prompts while surfacing fresh prompts', async () => {
+    const onReconcilePendingQuestions = vi.fn();
+    const now = Date.now();
+    const sub = {
+      id: 'sub-sup',
+      sessionName: 'deck_sub_sup',
+      parentSession: 'deck_parent',
+      label: 'Helper',
+      type: 'claude-code-sdk',
+      runtimeType: 'transport' as const,
+      state: 'idle',
+      cwd: '/tmp/proj',
+      description: null,
+      ccSessionId: null,
+      ccPresetId: null,
+      geminiModel: null,
+      createdAt: 1,
+    };
+
+    timelineEventsMock = [
+      {
+        eventId: 'evt-old-async',
+        type: 'ask.question',
+        ts: now - 31 * 60 * 1000,
+        sessionId: 'deck_sub_sup',
+        payload: {
+          toolUseId: 'toolu_old_async',
+          nonBlocking: true,
+          questions: [{ question: 'Expired async?' }],
+        },
+      },
+      {
+        eventId: 'evt-sup-async',
+        type: 'ask.question',
+        ts: now - 1000,
+        sessionId: 'deck_sub_sup',
+        payload: {
+          toolUseId: 'toolu_sup_async',
+          nonBlocking: true,
+          suppressPush: true,
+          questions: [{ question: 'Suppressed async?' }],
+        },
+      },
+      {
+        eventId: 'evt-sup-raw',
+        type: 'tool.call',
+        ts: now - 500,
+        sessionId: 'deck_sub_sup',
+        payload: {
+          tool: 'Run ask_question',
+          toolCallId: 'tc_sup_raw',
+          suppressPush: true,
+          input: { question: 'Suppressed raw?', options: ['A', 'B'] },
+        },
+      },
+    ];
+
+    const view = render(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onReconcilePendingQuestions={onReconcilePendingQuestions}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onReconcilePendingQuestions).toHaveBeenLastCalledWith(
+        'deck_sub_sup',
+        expect.objectContaining({ trailing: null, asyncQuestions: [] }),
+      );
+    });
+
+    // Adding a fresh unsuppressed async prompt surfaces only that fresh prompt.
+    timelineEventsMock = [
+      ...timelineEventsMock,
+      {
+        eventId: 'evt-fresh-async',
+        type: 'ask.question',
+        ts: now,
+        sessionId: 'deck_sub_sup',
+        payload: {
+          toolUseId: 'toolu_fresh_async',
+          nonBlocking: true,
+          questions: [{ question: 'Fresh async?' }],
+        },
+      },
+    ];
+    view.rerender(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onReconcilePendingQuestions={onReconcilePendingQuestions}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      const last = onReconcilePendingQuestions.mock.calls.at(-1)?.[1] as {
+        trailing: unknown;
+        asyncQuestions: Array<{ toolUseId: string }>;
+      } | undefined;
+      expect(last?.trailing).toBeNull();
+      expect(last?.asyncQuestions.map((q) => q.toolUseId)).toEqual(['toolu_fresh_async']);
     });
   });
 });

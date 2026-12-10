@@ -393,7 +393,7 @@ export function SubSessionWindow({
   // (only the focused window, to avoid multiple windows racing the app dialog).
   useEffect(() => {
     if (!active || (!onPendingQuestion && !onReconcilePendingQuestions)) return;
-    const snapshot = collectHistoryAskQuestionSnapshot(events);
+    const snapshot = collectHistoryAskQuestionSnapshot(events, { nowMs: Date.now() });
     if (onReconcilePendingQuestions) {
       onReconcilePendingQuestions(sub.sessionName, snapshot);
       return;

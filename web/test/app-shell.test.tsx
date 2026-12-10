@@ -9,6 +9,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { P2P_WORKFLOW_MSG } from '@shared/p2p-workflow-messages.js';
 import { DAEMON_STATS_MSG } from '@shared/daemon-stats.js';
 import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
+import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 import { clearAllSupervisionTaskConsoleCaches } from '../src/supervision-task-console-cache.js';
 import { SUPERVISION_TASK_CONSOLE_PREFERENCES_STORAGE_KEY } from '../src/supervision-task-console-preferences.js';
 import {
@@ -23,7 +24,7 @@ import {
 } from '../src/team-discussion-layout-preference.js';
 import { serverSessionStorageKey } from '../src/server-tab-state.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
-import { collectHistoryAskQuestionSnapshot } from '../src/find-pending-question.js';
+import { collectHistoryAskQuestionSnapshot, findTrailingAskQuestion } from '../src/find-pending-question.js';
 import { __resetExternalDeepLinkStateForTests } from '../src/native-deep-link.js';
 
 const {
@@ -926,6 +927,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
     onStopProject,
     onTransportConfigSaved,
     onPendingQuestion,
+    onReconcilePendingQuestions,
     onAskAnswer,
     pendingCollapseOverlay,
     pendingVoiceOpenNonce,
@@ -1043,7 +1045,15 @@ vi.mock('../src/components/SessionPane.js', () => ({
           })}>
             pane-history-ask-empty-b-{session.name}
           </button>
+          <button onClick={() => onPendingQuestion(session.name, findTrailingAskQuestion(mockReconcileHistoryEvents))}>
+            pane-pending-events-{session.name}
+          </button>
         </>
+      )}
+      {onReconcilePendingQuestions && (
+        <button onClick={() => onReconcilePendingQuestions(session.name, collectHistoryAskQuestionSnapshot(mockReconcileHistoryEvents, { nowMs: Date.now() }))}>
+          pane-reconcile-events-{session.name}
+        </button>
       )}
       <button onClick={onSettings}>pane-settings</button>
       <button onClick={() => onTransportConfigSaved?.({ supervision: { mode: 'supervised' } })}>pane-config</button>
@@ -1392,7 +1402,7 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
           })}>
             sub-reconcile-old-pair-{sub?.id}
           </button>
-          <button onClick={() => onReconcilePendingQuestions(sub.sessionName, collectHistoryAskQuestionSnapshot(mockReconcileHistoryEvents))}>
+          <button onClick={() => onReconcilePendingQuestions(sub.sessionName, collectHistoryAskQuestionSnapshot(mockReconcileHistoryEvents, { nowMs: Date.now() }))}>
             sub-reconcile-events-{sub?.id}
           </button>
         </>
@@ -7562,6 +7572,165 @@ describe('App shell', () => {
       expect(ws.askAnswer).toHaveBeenCalledExactlyOnceWith('deck_alpha_brain', 'answer', { toolUseId: 'codex-async-question:second' });
     }, 20_000);
 
+    it('suppresses AskQuestionDialog and durable push for stale or suppressPush live timeline.event prompts (including raw tool.call) even when history/cache reconcile fires in terminal mode', async () => {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      const { App } = await importApp();
+      const { watchProjectionStore } = await import('../src/watch-projection.js');
+      const { ingestTimelineEventForCache } = await import('../src/hooks/useTimeline.js');
+      const ingestMock = vi.mocked(ingestTimelineEventForCache);
+      ingestMock.mockClear();
+      {
+        render(<App />);
+        expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+        const ws = await getActiveWsClient();
+        const now = Date.now();
+
+        const suppressedBlocking = {
+          eventId: 'evt-suppressed-flag',
+          id: 'evt-suppressed-flag',
+          ts: now,
+          seq: 1,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          sessionId: 'deck_alpha_brain',
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tu_suppressed_flag',
+            [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+            questions: [{ question: 'Suppressed replay question?' }],
+          },
+        };
+        const staleBlocking = {
+          eventId: 'evt-stale-blocking',
+          id: 'evt-stale-blocking',
+          ts: now - PUSH_TIMELINE_EVENT_MAX_AGE_MS - 10_000,
+          seq: 2,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          sessionId: 'deck_alpha_brain',
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tu_stale_blocking',
+            questions: [{ question: 'Expired blocking question?' }],
+          },
+        };
+        const staleAsync = {
+          eventId: 'evt-stale-async',
+          id: 'evt-stale-async',
+          ts: now - PUSH_TIMELINE_EVENT_MAX_AGE_MS - 10_000,
+          seq: 3,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          sessionId: 'deck_alpha_brain',
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'codex-async-question:stale-live',
+            nonBlocking: true,
+            questions: [{ question: 'Expired live async question?' }],
+          },
+        };
+        const suppressedRaw = {
+          eventId: 'evt-suppressed-raw',
+          id: 'evt-suppressed-raw',
+          ts: now,
+          seq: 4,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          sessionId: 'deck_alpha_brain',
+          type: 'tool.call',
+          payload: {
+            tool: 'Run ask_question',
+            toolCallId: 'tc_suppressed_raw',
+            [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+            input: { question: 'Suppressed raw tool question?', options: ['A', 'B'] },
+          },
+        };
+        const staleRaw = {
+          eventId: 'evt-stale-raw',
+          id: 'evt-stale-raw',
+          ts: now - PUSH_TIMELINE_EVENT_MAX_AGE_MS - 10_000,
+          seq: 5,
+          epoch: 1,
+          source: 'daemon',
+          confidence: 'high',
+          sessionId: 'deck_alpha_brain',
+          type: 'tool.call',
+          payload: {
+            tool: 'Run ask_question',
+            toolCallId: 'tc_stale_raw',
+            input: { question: 'Expired raw tool question?', options: ['A', 'B'] },
+          },
+        };
+
+        await act(async () => {
+          for (const event of [suppressedBlocking, staleBlocking, staleAsync, suppressedRaw, staleRaw]) {
+            ws.emit({ type: 'timeline.event', event });
+          }
+        });
+
+        // Timeline cache still ingested all events so inline ChatView remains complete.
+        expect(ingestMock).toHaveBeenCalledTimes(5);
+        expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+        expect(
+          vi.mocked(watchProjectionStore.pushDurableEvent).mock.calls
+            .filter(([ev]) => ev.type === 'ask.question'),
+        ).toHaveLength(0);
+
+        // Simulate cache-subscription history recovery on the active terminal-mode SessionPane:
+        // neither reconcile nor legacy pending callback may resurrect any of the suppressed/stale live asks.
+        for (const ev of [suppressedBlocking, staleBlocking, staleAsync, suppressedRaw, staleRaw]) {
+          mockReconcileHistoryEvents = [ev];
+          fireEvent.click(screen.getByText('pane-reconcile-events-deck_alpha_brain'));
+          fireEvent.click(screen.getByText('pane-pending-events-deck_alpha_brain'));
+        }
+        expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+
+        // A normal historical blocking prompt (not suppressPush, not rejected as stale live delivery) still recovers,
+        // and a fresh unsuppressed live ask still opens and pushes.
+        mockReconcileHistoryEvents = [
+          {
+            eventId: 'evt-hist-valid',
+            ts: now - PUSH_TIMELINE_EVENT_MAX_AGE_MS - 60_000,
+            sessionId: 'deck_alpha_brain',
+            type: 'ask.question',
+            payload: {
+              toolUseId: 'tu_hist_valid',
+              questions: [{ question: 'Valid historical blocking question?', options: [{ label: 'Go' }] }],
+            },
+          },
+        ];
+        fireEvent.click(screen.getByText('pane-reconcile-events-deck_alpha_brain'));
+        expect(await screen.findByText('Valid historical blocking question?')).toBeTruthy();
+
+        await act(async () => {
+          ws.emit({
+            type: 'timeline.event',
+            event: {
+              id: 'evt-fresh-live',
+              ts: now,
+              sessionId: 'deck_alpha_brain',
+              type: 'ask.question',
+              payload: {
+                toolUseId: 'tu_fresh_live',
+                questions: [{ question: 'Fresh live question?', options: [{ label: 'Yes' }] }],
+              },
+            },
+          });
+        });
+        expect(await screen.findByText('Fresh live question?')).toBeTruthy();
+        expect(
+          vi.mocked(watchProjectionStore.pushDurableEvent).mock.calls
+            .filter(([ev]) => ev.type === 'ask.question' && ev.message === 'Fresh live question?'),
+        ).toHaveLength(1);
+      }
+    }, 20_000);
+
     it('keeps the card open when the answer could not leave the browser', async () => {
       const ws = await openQuestion('toolu_offline');
       ws.askAnswer.mockReturnValue({ ok: false, reason: 'not_connected' });
@@ -8534,12 +8703,13 @@ describe('App shell', () => {
       const ws = await getActiveWsClient();
 
       // 1. Receive two live WS nonBlocking async questions (neither ask event will appear in truncated history)
+      const baseTs = Date.now();
       await act(async () => {
         ws.emit({
           type: 'timeline.event',
           event: {
             id: 'evt-async-missing-1',
-            ts: 2_000_000,
+            ts: baseTs,
             sessionId: sub.sessionName,
             type: 'ask.question',
             payload: { toolUseId: 'toolu_async_missing_1', nonBlocking: true, waitMs: 60_000, questions: [{ question: 'Async Q1?', options: [{ label: 'Yes' }] }] },
@@ -8549,7 +8719,7 @@ describe('App shell', () => {
           type: 'timeline.event',
           event: {
             id: 'evt-async-missing-2',
-            ts: 2_000_010,
+            ts: baseTs + 10,
             sessionId: sub.sessionName,
             type: 'ask.question',
             payload: { toolUseId: 'toolu_async_missing_2', nonBlocking: true, waitMs: 60_000, questions: [{ question: 'Async Q2?', options: [{ label: 'No' }] }] },
@@ -8560,15 +8730,15 @@ describe('App shell', () => {
 
       // 2. Unrelated human user.message + assistant.text (no askToolUseId) must NOT close either nonBlocking async question
       mockReconcileHistoryEvents = [
-        { eventId: 'evt-unrel-user', type: 'user.message', ts: 2_005_000, payload: { text: 'Unrelated message' } },
-        { eventId: 'evt-unrel-asst', type: 'assistant.text', ts: 2_006_000, payload: { text: 'Assistant update', streaming: false } },
+        { eventId: 'evt-unrel-user', type: 'user.message', ts: baseTs + 5_000, payload: { text: 'Unrelated message' } },
+        { eventId: 'evt-unrel-asst', type: 'assistant.text', ts: baseTs + 6_000, payload: { text: 'Assistant update', streaming: false } },
       ];
       fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
       expect(screen.getAllByTestId('ask-question-dialog')).toHaveLength(2);
 
       // 3. Answer-only history (user.message with askToolUseId for Async Q1, still WITHOUT Async Q1 ask event) closes Q1 while keeping Q2
       mockReconcileHistoryEvents = [
-        { eventId: 'evt-answer-only-q1', type: 'user.message', ts: 2_007_000, payload: { text: 'Yes', askToolUseId: 'toolu_async_missing_1' } },
+        { eventId: 'evt-answer-only-q1', type: 'user.message', ts: baseTs + 7_000, payload: { text: 'Yes', askToolUseId: 'toolu_async_missing_1' } },
       ];
       fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
       await waitFor(() => expect(screen.getAllByTestId('ask-question-dialog')).toHaveLength(1));
@@ -8580,7 +8750,7 @@ describe('App shell', () => {
         {
           eventId: 'evt-async-missing-1',
           type: 'ask.question',
-          ts: 2_000_000,
+          ts: baseTs,
           payload: { toolUseId: 'toolu_async_missing_1', nonBlocking: true, questions: [{ question: 'Async Q1?', options: [{ label: 'Yes' }] }] },
         },
       ];
@@ -8593,12 +8763,13 @@ describe('App shell', () => {
       await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
 
       // 4. Live WS blocking ask.question never seen in truncated events: pre-window/older events keep it, later terminal closes it
+      const blockTs = Date.now();
       await act(async () => {
         ws.emit({
           type: 'timeline.event',
           event: {
             id: 'evt-block-missing',
-            ts: 3_000_000,
+            ts: blockTs,
             sessionId: sub.sessionName,
             type: 'ask.question',
             payload: { toolUseId: 'toolu_block_missing', waitMs: 60_000, questions: [{ question: 'Blocking missing?', options: [{ label: 'Run' }] }] },
@@ -8607,18 +8778,18 @@ describe('App shell', () => {
       });
       expect(await screen.findByText('Blocking missing?')).toBeTruthy();
 
-      // Earlier user.message (ts < 3_000_000) & assistant.text within 2000ms reorder window (3_000_500) + unrelated tool.result preserve live prompt
+      // Earlier user.message (ts < blockTs) & assistant.text within 2000ms reorder window (blockTs + 500) + unrelated tool.result preserve live prompt
       mockReconcileHistoryEvents = [
-        { eventId: 'evt-old-u', type: 'user.message', ts: 2_900_000, payload: { text: 'Earlier' } },
-        { eventId: 'evt-pre-asst', type: 'assistant.text', ts: 3_000_500, payload: { text: 'Pre-ask flush', streaming: false } },
-        { eventId: 'evt-other-tr', type: 'tool.result', ts: 3_005_000, payload: { toolCallId: 'toolu_unrelated' } },
+        { eventId: 'evt-old-u', type: 'user.message', ts: blockTs - 100_000, payload: { text: 'Earlier' } },
+        { eventId: 'evt-pre-asst', type: 'assistant.text', ts: blockTs + 500, payload: { text: 'Pre-ask flush', streaming: false } },
+        { eventId: 'evt-other-tr', type: 'tool.result', ts: blockTs + 5_000, payload: { toolCallId: 'toolu_unrelated' } },
       ];
       fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
       expect(screen.getByText('Blocking missing?')).toBeTruthy();
 
-      // Fresh assistant.text past the reorder window (3_005_000) closes the truncated blocking prompt immediately
+      // Fresh assistant.text past the reorder window (blockTs + 5_000) closes the truncated blocking prompt immediately
       mockReconcileHistoryEvents = [
-        { eventId: 'evt-later-asst', type: 'assistant.text', ts: 3_005_000, payload: { text: 'Continued on my own', streaming: false } },
+        { eventId: 'evt-later-asst', type: 'assistant.text', ts: blockTs + 5_000, payload: { text: 'Continued on my own', streaming: false } },
       ];
       fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
       await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());

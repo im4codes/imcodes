@@ -292,6 +292,7 @@ import {
   PRE_ASK_FLUSH_REORDER_WINDOW_MS,
   isHumanUserMessage,
   isNonBlockingAskQuestion,
+  isStaleLiveAskQuestionEvent,
   type HistoryAskQuestionSnapshot,
   type TrailingAskQuestion,
 } from './find-pending-question.js';
@@ -6092,6 +6093,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   /** Daemon event timestamps (`event.ts`) for live WS ask events, used for same-clock termination checks in history reconcile. */
   const pendingQuestionEventTsMapRef = useRef<Map<string, number>>(new Map());
   const notifiedAsyncQuestionsRef = useRef(new Set<string>());
+  /** Scoped identity keys suppressed when a stale or `suppressPush` live ask arrives via WS so cache/history recovery cannot re-pop it. */
+  const suppressedLiveAskKeysRef = useRef(new Set<string>());
   // Questions the user already answered/dismissed (persisted per account+server) —
   // so re-hydrating from history or reopening after reload never re-pops them.
   const dismissedQuestionsRef = useRef(new Map<string, ReadonlyMap<string, AskQuestionDisposition>>());
@@ -6114,6 +6117,36 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     }
     return map;
   }, []);
+  const getSuppressedLiveAskKey = useCallback((
+    serverId: string | null | undefined,
+    cardKey: string,
+  ): string => {
+    const scope = buildAskQuestionDismissScope(activeAskAccountUserIdRef.current, serverId) ?? '';
+    return `${scope}\0${cardKey}`;
+  }, []);
+  const markSuppressedLiveAskKey = useCallback((
+    serverId: string | null | undefined,
+    cardKey: string,
+  ) => {
+    const scoped = getSuppressedLiveAskKey(serverId, cardKey);
+    const set = suppressedLiveAskKeysRef.current;
+    set.delete(scoped);
+    set.add(scoped);
+    if (set.size > 512) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  }, [getSuppressedLiveAskKey]);
+  const isLiveSuppressedAskKey = useCallback((
+    serverId: string | null | undefined,
+    sessionName: string,
+    toolUseId: string,
+    eventId?: string,
+  ): boolean => {
+    if (!hasPendingQuestionIdentity(toolUseId, eventId)) return false;
+    const cardKey = getPendingQuestionKey(sessionName, toolUseId, eventId);
+    return suppressedLiveAskKeysRef.current.has(getSuppressedLiveAskKey(serverId, cardKey));
+  }, [getSuppressedLiveAskKey]);
   // Answers sent to the daemon but not yet confirmed, and the one (if any) that
   // turned out refused/lost — shown with the user's text so it is never silent.
   const [askAnswerFailure, setAskAnswerFailure] = useState<AskAnswerFailure | null>(null);
@@ -7953,6 +7986,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       historyPendingKeysRef.current.clear();
       setDismissedQuestionsRev((rev) => rev + 1);
       notifiedAsyncQuestionsRef.current.clear();
+      suppressedLiveAskKeysRef.current.clear();
     } else {
       historyPendingKeysRef.current.clear();
     }
@@ -9056,6 +9090,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
     const cardKey = getPendingQuestionKey(sessionName, q.toolUseId, eventId);
     if (getDismissedQuestionsForServer(selectedServerIdRef.current)?.has(cardKey)) return;
+    if (isLiveSuppressedAskKey(selectedServerIdRef.current, sessionName, q.toolUseId, eventId)) return;
     if (isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current)) return;
     setPendingQuestions((prev) => {
       if (prev.some((p) => (!q.nonBlocking && !p.nonBlocking && p.sessionName === sessionName) || getPendingQuestionKey(p.sessionName, p.toolUseId, p.eventId) === cardKey)) {
@@ -9107,6 +9142,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
     }
     const sessionVisible = isAskQuestionSessionVisible(sessionName, askQuestionUiStateRef.current);
+    const activeServerId = selectedServerIdRef.current;
 
     setPendingQuestions((prev) => {
       const next: PendingQuestion[] = [];
@@ -9122,6 +9158,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const pqKey = getPendingQuestionKey(pq.sessionName, pq.toolUseId, pq.eventId);
         const trimmedToolId = pq.toolUseId.trim();
         const isDismissed = Boolean(dismissedMap?.has(pqKey));
+        const isLiveSuppressed = isLiveSuppressedAskKey(activeServerId, pq.sessionName, pq.toolUseId, pq.eventId);
         const inDesired = desiredByKey.has(pqKey);
         const fromHistory = historyPendingKeysRef.current.has(pqKey);
         const toolIdToken = trimmedToolId ? `tool:${trimmedToolId}` : '';
@@ -9140,7 +9177,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           ))
         );
 
-        if (isDismissed || sessionVisible || (!inDesired && (fromHistory || seenInEvents || explicitAnswerResolved || blockingTerminalResolved))) {
+        if (isDismissed || isLiveSuppressed || sessionVisible || (!inDesired && (fromHistory || seenInEvents || explicitAnswerResolved || blockingTerminalResolved))) {
           historyPendingKeysRef.current.delete(pqKey);
           pendingQuestionAtMapRef.current.delete(pqKey);
           pendingQuestionEventTsMapRef.current.delete(pqKey);
@@ -9155,9 +9192,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!sessionVisible) {
         for (const [cardKey, q] of desiredByKey) {
           if (dismissedMap?.has(cardKey)) continue;
+          const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
+          if (isLiveSuppressedAskKey(activeServerId, sessionName, q.toolUseId, eventId)) continue;
           if (keptKeys.has(cardKey)) continue;
           if (!q.nonBlocking && keptBlockingForSession) continue;
-          const eventId = typeof q.eventId === 'string' && q.eventId.trim().length > 0 ? q.eventId.trim() : undefined;
           pendingQuestionAtMapRef.current.set(cardKey, Date.now());
           pendingQuestionEventTsMapRef.current.delete(cardKey);
           historyPendingKeysRef.current.add(cardKey);
@@ -10149,8 +10187,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             : undefined;
           const cardKey = getPendingQuestionKey(event.sessionId, toolUseId, eventId);
           const isDismissed = getDismissedQuestionsForServer(targetServerId)?.has(cardKey);
+          const suppressAskPopup = isStaleLiveAskQuestionEvent(event);
+          if (suppressAskPopup && hasPendingQuestionIdentity(toolUseId, eventId)) {
+            markSuppressedLiveAskKey(targetServerId, cardKey);
+          }
           if (
-            !isDismissed
+            !suppressAskPopup
+            && !isDismissed
             && !isAskQuestionSessionVisible(event.sessionId, askQuestionUiStateRef.current)
           ) {
             historyPendingKeysRef.current.delete(cardKey);
@@ -10204,7 +10247,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const notificationKey = JSON.stringify([targetServerId, cardKey]);
           const notified = notifiedAsyncQuestionsRef.current;
           const nonBlocking = isNonBlockingAskQuestion(event);
-          if (!nonBlocking || (!isDismissed && !notified.has(notificationKey))) {
+          if (!suppressAskPopup && (!nonBlocking || (!isDismissed && !notified.has(notificationKey)))) {
             if (nonBlocking) {
               notified.add(notificationKey);
               if (notified.size > 512) {

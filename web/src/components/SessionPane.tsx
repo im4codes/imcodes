@@ -289,7 +289,7 @@ export function SessionPane({
   // timeline history (e.g. opened from a push notification / after reload).
   useEffect(() => {
     if (!isActive || (!onPendingQuestion && !onReconcilePendingQuestions)) return;
-    const snapshot = collectHistoryAskQuestionSnapshot(timelineEvents);
+    const snapshot = collectHistoryAskQuestionSnapshot(timelineEvents, { nowMs: Date.now() });
     if (onReconcilePendingQuestions) {
       onReconcilePendingQuestions(sessionName, snapshot);
       return;

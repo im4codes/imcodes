@@ -7,8 +7,28 @@ import {
 } from '@shared/ask-question-normalize.js';
 import { isCodexAsyncQuestionId } from '@shared/codex-user-input.js';
 import { CHAT_MESSAGE_ORIGINS, classifyUserMessageOrigin } from '@shared/chat-message-origin.js';
+import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 
 export const PRE_ASK_FLUSH_REORDER_WINDOW_MS = 2000;
+export const ASYNC_ASK_QUESTION_MAX_AGE_MS = 30 * 60 * 1000;
+
+const TERMINAL_SESSION_STATES = new Set(['stopped', 'error']);
+
+export interface FindPendingAsyncQuestionsOptions {
+  /** Optional wall-clock reference (`Date.now()`) for age-based expiry of historical async prompts. */
+  nowMs?: number;
+}
+
+export function isAskQuestionPushSuppressed(event: MinimalEvent): boolean {
+  return event.payload?.[TIMELINE_SUPPRESS_PUSH_FIELD] === true;
+}
+
+export function isStaleLiveAskQuestionEvent(event: MinimalEvent, nowMs: number = Date.now()): boolean {
+  if (isAskQuestionPushSuppressed(event)) return true;
+  return typeof event.ts === 'number'
+    && Number.isFinite(event.ts)
+    && nowMs - event.ts > PUSH_TIMELINE_EVENT_MAX_AGE_MS;
+}
 
 export interface TrailingAskQuestion {
   toolUseId: string;
@@ -73,6 +93,13 @@ export function findTrailingAskQuestionWithBoundary(
   for (let i = events.length - 1; i >= floor; i--) {
     const event = events[i];
     if (event.hidden || isNonBlockingAskQuestion(event)) continue;
+    if (
+      event.type === 'session.state'
+      && typeof event.payload?.state === 'string'
+      && TERMINAL_SESSION_STATES.has(event.payload.state)
+    ) {
+      return { question: null, stopIndex: i };
+    }
     if (event.type === 'tool.result') {
       const id = event.payload?.toolCallId ?? event.payload?.toolUseId ?? event.payload?.id;
       if ((typeof id === 'string' && id.length > 0) || (typeof id === 'number' && Number.isFinite(id))) {
@@ -86,6 +113,7 @@ export function findTrailingAskQuestionWithBoundary(
       const questions = extractAskQuestionsFromToolCallPayload(event.payload);
       if (questions.length === 0) continue;
       if (event.payload?._merged === true || event.payload?._toolFailed === true) return { question: null, stopIndex: i };
+      if (isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
       if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
       const toolUseId = resolveAskQuestionEventToolUseId(event);
       if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return { question: null, stopIndex: i };
@@ -107,6 +135,7 @@ export function findTrailingAskQuestionWithBoundary(
       continue;
     }
     if (event.type !== 'ask.question') return { question: null, stopIndex: i }; // a later visible message → not waiting
+    if (isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
     if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
     const questions = normalizeAskQuestionsPayload(event.payload?.questions);
     if (questions.length === 0) return { question: null, stopIndex: i };
@@ -133,20 +162,63 @@ export function isNonBlockingAskQuestion(event: MinimalEvent): boolean {
   return event.type === 'ask.question' && (event.payload?.nonBlocking === true || isCodexAsyncQuestionId(event.payload?.toolUseId));
 }
 
-/** Async questions close only on an explicitly correlated answer. */
-export function findPendingAsyncQuestions(events: readonly MinimalEvent[]): TrailingAskQuestion[] {
+/**
+ * Async questions close on an explicitly correlated answer, OR expire for modal
+ * re-surfacing once the human has clearly moved on in the conversation or the
+ * prompt has exceeded `ASYNC_ASK_QUESTION_MAX_AGE_MS`.
+ */
+export function findPendingAsyncQuestions(
+  events: readonly MinimalEvent[],
+  options?: FindPendingAsyncQuestionsOptions,
+): TrailingAskQuestion[] {
   const seen = new Set<string>();
   const pending: TrailingAskQuestion[] = [];
+  const explicitNow = typeof options?.nowMs === 'number' && Number.isFinite(options.nowMs)
+    ? options.nowMs
+    : undefined;
+  let maxLaterTs: number | undefined;
+  let humanUsersAfter = 0;
+  let sawCompletedTurnAfter = false;
+  let sawHumanWithCompletedTurnAfter = false;
+
   for (let index = events.length - 1; index >= 0; index--) {
     const event = events[index];
     if (event.hidden) continue;
-    if (!isNonBlockingAskQuestion(event)) continue;
-    const toolUseId = resolveAskQuestionEventToolUseId(event);
-    if (!toolUseId || seen.has(toolUseId)) continue;
-    const questions = normalizeAskQuestionsPayload(event.payload?.questions);
-    if (!questions.length) continue;
-    seen.add(toolUseId);
-    pending.push({ toolUseId, eventId: event.eventId, questions, nonBlocking: true });
+
+    if (isNonBlockingAskQuestion(event)) {
+      const toolUseId = resolveAskQuestionEventToolUseId(event);
+      if (toolUseId && !seen.has(toolUseId)) {
+        seen.add(toolUseId);
+        const questions = normalizeAskQuestionsPayload(event.payload?.questions);
+        if (questions.length > 0) {
+          const expiredByTurn = humanUsersAfter >= 2 || sawHumanWithCompletedTurnAfter;
+          const anchorTs = explicitNow !== undefined && maxLaterTs !== undefined
+            ? Math.max(explicitNow, maxLaterTs)
+            : explicitNow ?? maxLaterTs;
+          const expiredByAge = typeof event.ts === 'number'
+            && Number.isFinite(event.ts)
+            && anchorTs !== undefined
+            && anchorTs - event.ts > ASYNC_ASK_QUESTION_MAX_AGE_MS;
+          if (!isAskQuestionPushSuppressed(event) && !expiredByTurn && !expiredByAge) {
+            pending.push({ toolUseId, eventId: event.eventId, questions, nonBlocking: true });
+          }
+        }
+      }
+    } else if (isHumanUserMessage(event) && isUserVisible(event) && !readUserMessageAskToolUseId(event.payload)) {
+      humanUsersAfter += 1;
+      if (sawCompletedTurnAfter) {
+        sawHumanWithCompletedTurnAfter = true;
+      }
+    } else if (
+      (event.type === 'assistant.text' && isUserVisible(event))
+      || (event.type === 'session.state' && event.payload?.state === 'idle')
+    ) {
+      sawCompletedTurnAfter = true;
+    }
+
+    if (typeof event.ts === 'number' && Number.isFinite(event.ts)) {
+      maxLaterTs = maxLaterTs === undefined ? event.ts : Math.max(maxLaterTs, event.ts);
+    }
   }
   if (pending.length === 0) return pending;
   const answers = readExplicitAskAnswers(events);
@@ -179,7 +251,10 @@ function addSeenAskIdentity(seen: Set<string>, event: MinimalEvent): void {
   if (eventId) seen.add(`event:${eventId}`);
 }
 
-export function collectHistoryAskQuestionSnapshot(events: readonly MinimalEvent[]): HistoryAskQuestionSnapshot {
+export function collectHistoryAskQuestionSnapshot(
+  events: readonly MinimalEvent[],
+  options?: FindPendingAsyncQuestionsOptions,
+): HistoryAskQuestionSnapshot {
   const seenIdentities = new Set<string>();
   const completedToolIds = new Set<string>();
   let latestHumanTerminalTs: number | null = null;
@@ -188,6 +263,16 @@ export function collectHistoryAskQuestionSnapshot(events: readonly MinimalEvent[
     if (event.hidden) continue;
     addSeenAskIdentity(seenIdentities, event);
     const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : null;
+    if (
+      event.type === 'session.state'
+      && typeof event.payload?.state === 'string'
+      && TERMINAL_SESSION_STATES.has(event.payload.state)
+    ) {
+      if (ts !== null && (latestHumanTerminalTs === null || ts > latestHumanTerminalTs)) {
+        latestHumanTerminalTs = ts;
+      }
+      continue;
+    }
     if (event.type === 'tool.result') {
       const id = event.payload?.toolCallId ?? event.payload?.toolUseId ?? event.payload?.id;
       if ((typeof id === 'string' && id.trim().length > 0) || (typeof id === 'number' && Number.isFinite(id))) {
@@ -212,7 +297,7 @@ export function collectHistoryAskQuestionSnapshot(events: readonly MinimalEvent[
   const answeredToolIds = new Set<string>(readExplicitAskAnswers(events).keys());
   return {
     trailing: findTrailingAskQuestion(events),
-    asyncQuestions: findPendingAsyncQuestions(events),
+    asyncQuestions: findPendingAsyncQuestions(events, options),
     seenIdentities,
     answeredToolIds,
     completedToolIds,

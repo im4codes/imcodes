@@ -2,11 +2,16 @@ import { describe, it, expect } from 'vitest';
 import { AGENT_DELEGATION_SENDER_MARKER } from '@shared/agent-delegation.js';
 import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { CRON_RUN_TIMELINE } from '@shared/cron-types.js';
+import { PUSH_TIMELINE_EVENT_MAX_AGE_MS, TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 import {
+  ASYNC_ASK_QUESTION_MAX_AGE_MS,
   PRE_ASK_FLUSH_REORDER_WINDOW_MS,
   collectHistoryAskQuestionSnapshot,
   findPendingAsyncQuestions,
   findTrailingAskQuestion,
+  findTrailingAskQuestionWithBoundary,
+  isAskQuestionPushSuppressed,
+  isStaleLiveAskQuestionEvent,
   resolveAskQuestionAnswerMap,
 } from '../src/find-pending-question.js';
 
@@ -476,5 +481,100 @@ describe('resolveAskQuestionAnswerMap', () => {
     // Must ignore ciCallback (9_000) and streaming assistant.text (4_000)
     expect(snap.latestHumanTerminalTs).toBe(5_000);
     expect(snap.latestAssistantTerminalTs).toBe(3_000);
+  });
+
+  it('expires async questions on >= 2 unattributed human messages, post-user completed turn, or > 30m age while keeping explicit askToolUseId answers safe', () => {
+    const q1 = { ...ask({ nonBlocking: true, toolUseId: 'q1' }), eventId: 'async-1' };
+    const q2 = { ...ask({ nonBlocking: true, toolUseId: 'q2' }), eventId: 'async-2' };
+
+    expect(findPendingAsyncQuestions([q1, user(), user()])).toEqual([]);
+    expect(findPendingAsyncQuestions([q1, user(), q2, user()]).map((q) => q.toolUseId)).toEqual(['q2']);
+    expect(findPendingAsyncQuestions([q1, user(), text(false)])).toEqual([]);
+    expect(findPendingAsyncQuestions([q1, user(), state()])).toEqual([]);
+
+    // Non-human messages and streaming assistant text do not expire async questions.
+    expect(findPendingAsyncQuestions([q1, ciCallback, ciCallback, text(true)]).map((q) => q.toolUseId)).toEqual(['q1']);
+    expect(findPendingAsyncQuestions([q1, user(), text(true)]).map((q) => q.toolUseId)).toEqual(['q1']);
+
+    // Age expiry relative to options.nowMs or later timeline event ts, preserving legacy 1_700_000_000_000 fixtures when no nowMs is passed.
+    const baseTs = 1_700_000_000_000;
+    const oldAsk = { ...ask({ nonBlocking: true, toolUseId: 'q-old' }), eventId: 'async-old', ts: baseTs };
+    const freshAsk = { ...ask({ nonBlocking: true, toolUseId: 'q-fresh' }), eventId: 'async-fresh', ts: baseTs + ASYNC_ASK_QUESTION_MAX_AGE_MS + 10_000 };
+    expect(findPendingAsyncQuestions([oldAsk]).map((q) => q.toolUseId)).toEqual(['q-old']);
+    expect(findPendingAsyncQuestions([oldAsk, freshAsk]).map((q) => q.toolUseId)).toEqual(['q-fresh']);
+    expect(findPendingAsyncQuestions([oldAsk], { nowMs: baseTs + ASYNC_ASK_QUESTION_MAX_AGE_MS }).map((q) => q.toolUseId)).toEqual(['q-old']);
+    expect(findPendingAsyncQuestions([oldAsk], { nowMs: baseTs + ASYNC_ASK_QUESTION_MAX_AGE_MS + 1 })).toEqual([]);
+  });
+
+  it('closes blocking trailing asks on terminal session.state (stopped/error) and propagates terminal ts into history snapshots', () => {
+    const stopped = { type: 'session.state', ts: 8_000, payload: { state: 'stopped' } };
+    const errored = { type: 'session.state', ts: 8_500, payload: { state: 'error' } };
+    const running = { type: 'session.state', ts: 7_500, payload: { state: 'running' } };
+
+    expect(findTrailingAskQuestion([ask(), running])?.toolUseId).toBe('t1');
+    expect(findTrailingAskQuestionWithBoundary([ask(), stopped])).toEqual({ question: null, stopIndex: 1 });
+    expect(findTrailingAskQuestionWithBoundary([ask(), errored])).toEqual({ question: null, stopIndex: 1 });
+
+    const rawCall = {
+      eventId: 'ev-raw-stop',
+      type: 'tool.call',
+      payload: {
+        tool: 'ask_question',
+        toolCallId: 'tc-raw-stop',
+        input: { question: 'Proceed?', options: ['Yes', 'No'] },
+      },
+    };
+    expect(findTrailingAskQuestion([rawCall, stopped])).toBeNull();
+    expect(collectHistoryAskQuestionSnapshot([stopped]).latestHumanTerminalTs).toBe(8_000);
+    expect(collectHistoryAskQuestionSnapshot([errored]).latestHumanTerminalTs).toBe(8_500);
+  });
+
+  it('suppresses modal surfacing for suppressPush asks (blocking, async, raw tool.call) while keeping inline ChatView answer readability and normal history recovery', () => {
+    const suppressedBlocking = {
+      ...ask({ toolUseId: 'q-sup-block', [TIMELINE_SUPPRESS_PUSH_FIELD]: true }),
+      eventId: 'evt-sup-block',
+      ts: 1_700_000_000_000,
+    };
+    const suppressedAsync = {
+      ...ask({ toolUseId: 'q-sup-async', nonBlocking: true, [TIMELINE_SUPPRESS_PUSH_FIELD]: true }),
+      eventId: 'evt-sup-async',
+      ts: Date.now(),
+    };
+    const suppressedRaw = {
+      eventId: 'evt-sup-raw',
+      type: 'tool.call',
+      ts: Date.now(),
+      payload: {
+        tool: 'Run ask_question',
+        toolCallId: 'tc-sup-raw',
+        [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+        input: { question: 'Suppressed raw?', options: ['A', 'B'] },
+      },
+    };
+    const normalHistoricalBlocking = {
+      ...ask({ toolUseId: 'q-hist-ok' }),
+      eventId: 'evt-hist-ok',
+      ts: Date.now() - PUSH_TIMELINE_EVENT_MAX_AGE_MS - 60_000, // 3 min old: valid history recovery (not live-suppressed)
+    };
+
+    expect(findTrailingAskQuestion([suppressedBlocking])).toBeNull();
+    expect(findTrailingAskQuestion([suppressedRaw])).toBeNull();
+    expect(findPendingAsyncQuestions([suppressedAsync], { nowMs: Date.now() })).toEqual([]);
+    const snap = collectHistoryAskQuestionSnapshot([suppressedBlocking, suppressedAsync, suppressedRaw], { nowMs: Date.now() });
+    expect(snap.trailing).toBeNull();
+    expect(snap.asyncQuestions).toEqual([]);
+    expect(snap.seenIdentities.has('tool:q-sup-block')).toBe(true);
+    expect(snap.seenIdentities.has('tool:tc-sup-raw')).toBe(true);
+
+    // Normal historical blocking prompt without suppressPush stays recoverable via history recovery.
+    expect(findTrailingAskQuestion([normalHistoricalBlocking])?.toolUseId).toBe('q-hist-ok');
+    expect(isAskQuestionPushSuppressed(suppressedBlocking)).toBe(true);
+    expect(isAskQuestionPushSuppressed(normalHistoricalBlocking)).toBe(false);
+    expect(isStaleLiveAskQuestionEvent(normalHistoricalBlocking, Date.now())).toBe(true);
+    expect(isStaleLiveAskQuestionEvent(suppressedRaw, Date.now())).toBe(true);
+
+    // Inline ChatView cards stay readable & answerable even when suppressPush is set.
+    const answer = { type: 'user.message', payload: { text: 'A', askToolUseId: 'tc-sup-raw' } };
+    expect(resolveAskQuestionAnswerMap([suppressedRaw, answer]).get('evt-sup-raw')).toBe('A');
   });
 });
