@@ -29232,7 +29232,7 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
 
 /* Liquid Glass frosted dropdown chrome for mobile server selector */
 .layout .mobile-server-menu {
-  background: linear-gradient(168deg, rgba(32, 39, 51, 0.72), rgba(14, 18, 25, 0.84));
+  background: linear-gradient(168deg, rgba(26, 32, 42, 0.90), rgba(13, 17, 24, 0.95));
   -webkit-backdrop-filter: blur(26px) saturate(165%);
   backdrop-filter: blur(26px) saturate(165%);
   border-color: rgba(255, 255, 255, 0.22);
@@ -29248,7 +29248,7 @@ html.native-ios-mac .view-toggle.mobile-cloud-docs-marquee-btn {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 8px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.075), rgba(16, 20, 28, 0.62));
+  background: linear-gradient(180deg, rgba(24, 29, 39, 0.92), rgba(14, 18, 25, 0.96));
   -webkit-backdrop-filter: blur(20px) saturate(150%);
   backdrop-filter: blur(20px) saturate(150%);
   border-top-color: rgba(255, 255, 255, 0.14);
@@ -29422,7 +29422,12 @@ html[data-native-platform="ios"] .chat-sel-menu,
 
 html[data-native-platform="ios"] .layout .mobile-server-menu,
 :is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu {
-  background: linear-gradient(168deg, rgba(28, 35, 48, 0.84), rgba(14, 18, 25, 0.91));
+  background: linear-gradient(168deg, rgba(24, 30, 40, 0.96), rgba(12, 16, 23, 0.985));
+}
+
+html[data-native-platform="ios"] .layout .mobile-server-menu-language,
+:is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu-language {
+  background: linear-gradient(180deg, rgba(22, 27, 36, 0.97), rgba(12, 16, 23, 0.99));
 }
 
 html[data-native-platform="ios"] .voice-overlay-backdrop,
@@ -34785,8 +34790,8 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 .layout .mobile-server-menu-change {
   padding: 7px 10px;
   border-radius: 10px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(34, 41, 53, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 
@@ -34794,15 +34799,15 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 .layout .mobile-server-menu-home:active,
 .layout .mobile-server-menu-change:hover,
 .layout .mobile-server-menu-change:active {
-  background: rgba(255, 255, 255, 0.13);
-  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(48, 57, 72, 0.94);
+  border-color: rgba(255, 255, 255, 0.26);
 }
 
 .layout .mobile-server-menu-desk-row {
   padding: 5px 6px;
   border-radius: 11px;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(24, 30, 40, 0.84);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
@@ -34816,15 +34821,15 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 }
 
 .layout .mobile-server-menu-tabs {
-  background: rgba(255, 255, 255, 0.06);
-  border-color: rgba(255, 255, 255, 0.12);
+  background: rgba(14, 18, 25, 0.88);
+  border-color: rgba(255, 255, 255, 0.14);
   border-radius: 9px;
 }
 
 .layout .mobile-server-menu-tab-servers.active,
 .layout .mobile-server-menu-tab-remote.active {
   color: #ffffff;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0.09));
+  background: linear-gradient(155deg, rgba(64, 74, 92, 0.92), rgba(38, 46, 58, 0.96));
   border-color: rgba(255, 255, 255, 0.34);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
@@ -34833,8 +34838,8 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   gap: 7px 6px;
   padding: 8px 6px 6px;
   border-radius: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(18, 23, 31, 0.82);
 }
 
 .layout .mobile-server-menu-server {
@@ -34842,9 +34847,9 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   min-height: 36px;
   padding: 5px 7px;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03));
-  color: #dbe3ed;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(155deg, rgba(38, 45, 57, 0.90), rgba(22, 27, 35, 0.94));
+  color: #e2e8f0;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
   transition: background 0.15s, border-color 0.15s, box-shadow 0.15s, color 0.15s;
 }
@@ -34860,18 +34865,18 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
 .layout .mobile-server-menu-server:hover,
 .layout .mobile-server-menu-server:active {
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.06));
-  border-color: rgba(255, 255, 255, 0.26);
+  background: linear-gradient(155deg, rgba(52, 61, 77, 0.95), rgba(30, 37, 48, 0.98));
+  border-color: rgba(255, 255, 255, 0.28);
   color: #ffffff;
 }
 
 .layout .mobile-server-menu-server.pinned {
   color: #d1fae5;
-  background: linear-gradient(145deg, rgba(52, 211, 153, 0.18), rgba(255, 255, 255, 0.04));
-  border-color: rgba(74, 222, 128, 0.42);
+  background: linear-gradient(145deg, rgba(22, 54, 46, 0.92), rgba(18, 28, 33, 0.95));
+  border-color: rgba(74, 222, 128, 0.44);
   box-shadow:
     inset 0 1px 0 rgba(167, 243, 208, 0.24),
-    inset 0 0 12px rgba(34, 197, 94, 0.10);
+    inset 0 0 12px rgba(34, 197, 94, 0.12);
 }
 
 .layout .mobile-server-menu-server.pinned::after {
@@ -34880,8 +34885,8 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
 .layout .mobile-server-menu-server.active {
   color: #ffffff;
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.25), rgba(255, 255, 255, 0.10));
-  border-color: rgba(255, 255, 255, 0.46);
+  background: linear-gradient(155deg, rgba(66, 76, 94, 0.96), rgba(38, 46, 59, 0.98));
+  border-color: rgba(255, 255, 255, 0.48);
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.30),
     0 4px 12px rgba(0, 0, 0, 0.24);
@@ -34889,7 +34894,7 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
 .layout .mobile-server-menu-server.pinned.active {
   color: #ffffff;
-  background: linear-gradient(155deg, rgba(74, 222, 128, 0.26), rgba(255, 255, 255, 0.12));
+  background: linear-gradient(155deg, rgba(28, 74, 58, 0.96), rgba(22, 40, 42, 0.98));
   border-color: rgba(134, 239, 172, 0.68);
   box-shadow:
     inset 0 1px 0 rgba(220, 252, 231, 0.34),
@@ -34902,8 +34907,8 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   height: 12px;
   padding: 0 4px;
   border-radius: 999px;
-  background: rgba(22, 28, 38, 0.78);
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(18, 23, 32, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
@@ -34923,32 +34928,60 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
 .layout .mobile-server-menu-shared .shared-entry-row {
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(155deg, rgba(38, 45, 57, 0.90), rgba(22, 27, 35, 0.94));
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
 }
 
 .layout .mobile-server-menu-shared .shared-entry-row:hover {
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.06));
-  border-color: rgba(255, 255, 255, 0.26);
+  background: linear-gradient(155deg, rgba(52, 61, 77, 0.95), rgba(30, 37, 48, 0.98));
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
 .layout .mobile-server-menu-remote-panel {
   padding: 4px 0 2px;
 }
 
+.layout .mobile-server-menu-remote-panel .controlled-nodes-team-chip {
+  background: rgba(30, 36, 46, 0.92);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: #cbd5e1;
+}
+
+.layout .mobile-server-menu-remote-panel .controlled-nodes-team-chip:hover {
+  background: rgba(44, 53, 68, 0.96);
+  border-color: rgba(255, 255, 255, 0.30);
+  color: #f8fafc;
+}
+
+.layout .mobile-server-menu-remote-panel .controlled-nodes-team-chip.is-active {
+  border-color: rgba(56, 189, 248, 0.68);
+  background: rgba(14, 116, 144, 0.48);
+  color: #f0f9ff;
+}
+
 .layout .mobile-server-menu-remote-btn {
   border-radius: 10px;
-  border-color: rgba(255, 255, 255, 0.12);
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.03));
+  border-color: rgba(255, 255, 255, 0.16);
+  background: linear-gradient(155deg, rgba(40, 47, 59, 0.94), rgba(22, 27, 35, 0.97));
+  color: #f1f5f9;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10);
 }
 
 .layout .mobile-server-menu-remote-btn:hover:not(.is-disabled),
 .layout .mobile-server-menu-remote-btn:active:not(.is-disabled) {
-  border-color: rgba(255, 255, 255, 0.28);
-  background: linear-gradient(155deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.06));
+  border-color: rgba(255, 255, 255, 0.30);
+  background: linear-gradient(155deg, rgba(55, 64, 79, 0.97), rgba(31, 38, 49, 0.99));
+  color: #ffffff;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.layout .mobile-server-menu-remote-btn.is-disabled {
+  opacity: 0.84;
+  border-color: rgba(255, 255, 255, 0.12);
+  background: linear-gradient(155deg, rgba(28, 34, 44, 0.90), rgba(18, 22, 29, 0.94));
+  color: #94a3b8;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
 .layout .mobile-server-menu-language .lang-switcher {

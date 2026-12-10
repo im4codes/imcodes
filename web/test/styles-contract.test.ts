@@ -3066,9 +3066,9 @@ describe('styles.css regression contracts', () => {
     expect(footerGlassMatch![1]).toMatch(/backdrop-filter:\s*blur\(/);
     expect(footerGlassMatch![1]).toMatch(/inset 0 1px 0 rgba\(/);
 
-    // Native iOS / Mac compositor disable rules + translucent contrast fallback
-    expect(preShell).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.mobile-server-menu/);
-    expect(preShell).toMatch(/:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.layout\s+\.mobile-server-menu/);
+    // Native iOS / Mac compositor disable rules + opaque-enough translucent contrast fallback
+    expect(preShell).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.mobile-server-menu,\s*:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.layout\s+\.mobile-server-menu\s*\{[^}]*rgba\(24,\s*30,\s*40,\s*0\.96\)[^}]*rgba\(12,\s*16,\s*23,\s*0\.985\)/);
+    expect(preShell).toMatch(/html\[data-native-platform="ios"\]\s+\.layout\s+\.mobile-server-menu-language,\s*:is\(html\.native-ios-mac,\s*html\.native-mac-desktop\)\s+\.layout\s+\.mobile-server-menu-language\s*\{[^}]*rgba\(22,\s*27,\s*36,\s*0\.97\)[^}]*rgba\(12,\s*16,\s*23,\s*0\.99\)/);
 
     // Global Apple Liquid Glass section (no blur(), strictly .layout-scoped) styles cards, states & badges
     expect(globalGlassSection).toMatch(/\.layout\s+\.mobile-server-menu-body\s*\{[^}]*gap:\s*7px 6px;[^}]*padding:\s*8px/);
@@ -3077,7 +3077,7 @@ describe('styles.css regression contracts', () => {
     const cardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-server\s*\{([^}]*)\}/);
     expect(cardRule).not.toBeNull();
     expect(cardRule![1]).toMatch(/border-radius:\s*10px/);
-    expect(cardRule![1]).toMatch(/rgba\(/);
+    expect(cardRule![1]).toMatch(/rgba\(38,\s*45,\s*57,\s*0\.90\)/);
     expect(cardRule![1]).toMatch(/inset 0 1px 0 rgba\(/);
 
     expect(globalGlassSection).toMatch(/\.layout\s+\.mobile-server-menu-server:nth-of-type\(3n\)\s*\{[^}]*border-right-color:\s*rgba\(255,\s*255,\s*255,\s*0\.12\)/);
@@ -3096,7 +3096,18 @@ describe('styles.css regression contracts', () => {
     const sharedCardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-shared\s+\.shared-entry-row\s*\{([^}]*)\}/);
     expect(sharedCardRule).not.toBeNull();
     expect(sharedCardRule![1]).toMatch(/border-radius:\s*10px/);
-    expect(sharedCardRule![1]).toMatch(/rgba\(/);
+    expect(sharedCardRule![1]).toMatch(/rgba\(38,\s*45,\s*57,\s*0\.90\)/);
+
+    const remoteCardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-remote-btn\s*\{([^}]*)\}/);
+    expect(remoteCardRule).not.toBeNull();
+    expect(remoteCardRule![1]).toMatch(/rgba\(40,\s*47,\s*59,\s*0\.94\)/);
+    const disabledRemoteCardRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-remote-btn\.is-disabled\s*\{([^}]*)\}/);
+    expect(disabledRemoteCardRule).not.toBeNull();
+    expect(disabledRemoteCardRule![1]).toMatch(/opacity:\s*0\.84/);
+    expect(disabledRemoteCardRule![1]).toMatch(/rgba\(28,\s*34,\s*44,\s*0\.90\)/);
+    const remoteChipRule = globalGlassSection.match(/\.layout\s+\.mobile-server-menu-remote-panel\s+\.controlled-nodes-team-chip\s*\{([^}]*)\}/);
+    expect(remoteChipRule).not.toBeNull();
+    expect(remoteChipRule![1]).toMatch(/rgba\(30,\s*36,\s*46,\s*0\.92\)/);
 
     // Pro Obsidian-Gold harmony
     expect(globalGlassSection).toMatch(/html\.pro-unlocked\s+\.layout\s+[\s\S]*?\.mobile-server-menu\b[\s\S]*?border-color:\s*var\(--pro-gold-border\)/);
