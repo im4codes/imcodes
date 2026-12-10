@@ -19,9 +19,55 @@ interface CachedBriefEntry {
   response: TaskPairBriefResponse;
   fetchedAt: number;
   updatedAt: number;
+  fetchedTaskChecklistKey?: string;
+  fetchedTaskAuditKey?: string;
 }
 
 const briefResponseCache = new Map<string, CachedBriefEntry>();
+
+function checklistFingerprint(checklist: { total?: number; implemented?: number; audited?: number } | undefined): string {
+  if (!checklist) return '0:0:0';
+  const total = Math.max(0, Number(checklist.total ?? 0) || 0);
+  const implemented = Math.max(0, Number(checklist.implemented ?? 0) || 0);
+  const audited = Math.max(0, Number(checklist.audited ?? 0) || 0);
+  return `${total}:${implemented}:${audited}`;
+}
+
+function auditFingerprint(audit: { verb?: string; round?: number } | undefined): string {
+  if (!audit) return '';
+  return `${audit.verb ?? ''}:${Number(audit.round ?? 0) || 0}`;
+}
+
+function isBriefSnapshotFreshForTask(
+  entry: {
+    updatedAt: number;
+    response: TaskPairBriefResponse;
+    fetchedTaskChecklistKey?: string;
+    fetchedTaskAuditKey?: string;
+  },
+  task: GlobalTaskSummaryRow,
+): boolean {
+  if (!entry.response.ok) return false;
+  if (task.updatedAt > entry.updatedAt) return false;
+  if (task.updatedAt < entry.updatedAt) return true;
+  const taskChecklistKey = checklistFingerprint(task.checklist);
+  const taskAuditKey = auditFingerprint(task.lastAudit);
+  if (
+    entry.fetchedTaskChecklistKey !== undefined
+    && taskChecklistKey !== entry.fetchedTaskChecklistKey
+    && (!entry.response.checklist || checklistFingerprint(entry.response.checklist) !== taskChecklistKey)
+  ) {
+    return false;
+  }
+  if (
+    entry.fetchedTaskAuditKey !== undefined
+    && taskAuditKey !== entry.fetchedTaskAuditKey
+    && (!entry.response.lastAudit || auditFingerprint(entry.response.lastAudit) !== taskAuditKey)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 export function clearGlobalTaskBriefCache(): void {
   briefResponseCache.clear();
@@ -105,11 +151,19 @@ export function GlobalTaskBriefModal({
     key: string;
     response: TaskPairBriefResponse;
     updatedAt: number;
+    fetchedTaskChecklistKey?: string;
+    fetchedTaskAuditKey?: string;
   } | null>(() => {
     if (!currentKey) return null;
     const cached = briefResponseCache.get(currentKey);
     return cached?.response.ok
-      ? { key: currentKey, response: cached.response, updatedAt: cached.updatedAt }
+      ? {
+          key: currentKey,
+          response: cached.response,
+          updatedAt: cached.updatedAt,
+          fetchedTaskChecklistKey: cached.fetchedTaskChecklistKey,
+          fetchedTaskAuditKey: cached.fetchedTaskAuditKey,
+        }
       : null;
   });
   const [errorState, setErrorState] = useState<{ key: string; code: string } | null>(null);
@@ -119,6 +173,8 @@ export function GlobalTaskBriefModal({
   const inFlightRef = useRef<{
     key: string;
     requestedUpdatedAt: number;
+    requestedChecklistKey: string;
+    requestedAuditKey: string;
     force: boolean;
     controller: AbortController;
   } | null>(null);
@@ -132,9 +188,15 @@ export function GlobalTaskBriefModal({
   ) => {
     const key = briefCacheKey(targetTask.serverId, targetTask.taskId);
     const cached = briefResponseCache.get(key);
-    const stale = cached ? (targetTask.updatedAt > cached.updatedAt) : true;
+    const stale = cached ? !isBriefSnapshotFreshForTask(cached, targetTask) : true;
     if (!forceRefresh && cached && cached.response.ok && !stale) {
-      setLoadedBrief({ key, response: cached.response, updatedAt: cached.updatedAt });
+      setLoadedBrief({
+        key,
+        response: cached.response,
+        updatedAt: cached.updatedAt,
+        fetchedTaskChecklistKey: cached.fetchedTaskChecklistKey,
+        fetchedTaskAuditKey: cached.fetchedTaskAuditKey,
+      });
       setLoading(false);
       return;
     }
@@ -143,6 +205,8 @@ export function GlobalTaskBriefModal({
     const flight = {
       key,
       requestedUpdatedAt: targetTask.updatedAt,
+      requestedChecklistKey: checklistFingerprint(targetTask.checklist),
+      requestedAuditKey: auditFingerprint(targetTask.lastAudit),
       force: forceRefresh,
       controller: new AbortController(),
     };
@@ -155,7 +219,13 @@ export function GlobalTaskBriefModal({
     if (cached?.response.ok) {
       setLoadedBrief((prev) => (prev?.key === key
         ? prev
-        : { key, response: cached.response, updatedAt: cached.updatedAt }));
+        : {
+            key,
+            response: cached.response,
+            updatedAt: cached.updatedAt,
+            fetchedTaskChecklistKey: cached.fetchedTaskChecklistKey,
+            fetchedTaskAuditKey: cached.fetchedTaskAuditKey,
+          }));
     }
 
     let res: TaskPairBriefResponse;
@@ -178,19 +248,38 @@ export function GlobalTaskBriefModal({
         flight.requestedUpdatedAt,
         typeof res.updatedAt === 'number' ? res.updatedAt : 0,
       );
-      briefResponseCache.set(key, {
+      const entry: CachedBriefEntry = {
         response: res,
         fetchedAt: Date.now(),
         updatedAt: effectiveUpdatedAt,
+        fetchedTaskChecklistKey: flight.requestedChecklistKey,
+        fetchedTaskAuditKey: flight.requestedAuditKey,
+      };
+      briefResponseCache.set(key, entry);
+      setLoadedBrief({
+        key,
+        response: res,
+        updatedAt: effectiveUpdatedAt,
+        fetchedTaskChecklistKey: flight.requestedChecklistKey,
+        fetchedTaskAuditKey: flight.requestedAuditKey,
       });
-      setLoadedBrief({ key, response: res, updatedAt: effectiveUpdatedAt });
       setErrorState(null);
 
       const latestTask = latestTaskRef.current;
+      const taskMutatedMidFlight = Boolean(
+        latestTask
+        && briefCacheKey(latestTask.serverId, latestTask.taskId) === key
+        && (
+          latestTask.updatedAt > flight.requestedUpdatedAt
+          || checklistFingerprint(latestTask.checklist) !== flight.requestedChecklistKey
+          || auditFingerprint(latestTask.lastAudit) !== flight.requestedAuditKey
+        ),
+      );
       if (
         latestTask
         && briefCacheKey(latestTask.serverId, latestTask.taskId) === key
-        && latestTask.updatedAt > effectiveUpdatedAt
+        && taskMutatedMidFlight
+        && !isBriefSnapshotFreshForTask(entry, latestTask)
       ) {
         void startFetch(latestTask, false);
         return;
@@ -213,7 +302,11 @@ export function GlobalTaskBriefModal({
       !terminalDenial
       && latestTask
       && briefCacheKey(latestTask.serverId, latestTask.taskId) === key
-      && latestTask.updatedAt > Math.max(flight.requestedUpdatedAt, cachedUpdatedAt)
+      && (
+        latestTask.updatedAt > Math.max(flight.requestedUpdatedAt, cachedUpdatedAt)
+        || checklistFingerprint(latestTask.checklist) !== flight.requestedChecklistKey
+        || auditFingerprint(latestTask.lastAudit) !== flight.requestedAuditKey
+      )
     ) {
       void startFetch(latestTask, false, { preserveError: true });
       return;
@@ -253,7 +346,13 @@ export function GlobalTaskBriefModal({
     }
     const cached = briefResponseCache.get(currentKey);
     setLoadedBrief(cached?.response.ok
-      ? { key: currentKey, response: cached.response, updatedAt: cached.updatedAt }
+      ? {
+          key: currentKey,
+          response: cached.response,
+          updatedAt: cached.updatedAt,
+          fetchedTaskChecklistKey: cached.fetchedTaskChecklistKey,
+          fetchedTaskAuditKey: cached.fetchedTaskAuditKey,
+        }
       : null);
     setErrorState(null);
     setLoading(false);
@@ -263,11 +362,20 @@ export function GlobalTaskBriefModal({
     };
   }, [currentKey]);
 
-  // Trigger initial load and coalesce live updatedAt changes for the same open task.
+  // Trigger initial load and coalesce live updatedAt or same-millisecond checklist/audit refreshes.
   useEffect(() => {
     if (!task) return;
     syncBrief(task);
-  }, [currentKey, task?.updatedAt, syncBrief]);
+  }, [
+    currentKey,
+    task?.updatedAt,
+    task?.checklist.total,
+    task?.checklist.implemented,
+    task?.checklist.audited,
+    task?.lastAudit?.verb,
+    task?.lastAudit?.round,
+    syncBrief,
+  ]);
 
   useEffect(() => {
     if (!task) return;
@@ -297,7 +405,7 @@ export function GlobalTaskBriefModal({
 
   if (!task) return null;
 
-  const briefIsFresh = Boolean(activeEntry && activeEntry.updatedAt >= task.updatedAt);
+  const briefIsFresh = Boolean(activeEntry && isBriefSnapshotFreshForTask(activeEntry, task));
   const summaryChecklist = briefIsFresh && activeBrief?.ok && activeBrief.checklist
     ? activeBrief.checklist
     : task.checklist;

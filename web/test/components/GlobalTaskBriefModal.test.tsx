@@ -1242,4 +1242,201 @@ describe('GlobalTaskModeView Brief & Checklist HUD', () => {
     expect(screen.queryByTestId('global-task-audit-detail')).toBeNull();
     expect(document.body.textContent).not.toContain('OLD_R4_FINDING_TEXT');
   });
+
+  it('refreshes open modal immediately when checklist counts change from 2/4 to 4/4 at the exact same updatedAt timestamp', async () => {
+    const sameTs = 5000;
+    let callCount = 0;
+    const pending: Array<{ resolve: (res: Response) => void }> = [];
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/server/srv-1/task-pairs/tsk_with_check/brief')) {
+        callCount += 1;
+        return new Promise<Response>((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ticket: 't1' }), { status: 200 }));
+    }) as typeof fetch;
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+
+    globalTaskModeStore.setState({
+      loaded: true,
+      connectionState: 'connected',
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'codedeck',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Brain',
+          taskId: 'tsk_with_check',
+          title: 'Same-ms checklist refresh',
+          status: 'in_audit',
+          flags: [],
+          round: 1,
+          checklist: { total: 4, implemented: 2, audited: 1 },
+          executor: 'deck_sub_w1',
+          auditor: 'deck_sub_w2',
+          createdAt: 1000,
+          updatedAt: sameTs,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    fireEvent.click(await screen.findByTestId('task-mode-progress-btn-tsk_with_check'));
+    await waitFor(() => expect(callCount).toBe(1));
+
+    // Resolve initial brief (2/4 impl, 1/4 audit) at updatedAt=sameTs
+    await act(async () => {
+      pending[0]!.resolve(new Response(JSON.stringify({
+        ok: true,
+        taskId: 'tsk_with_check',
+        brief: '- [x][x] Item 1\n- [x][ ] Item 2\n- [ ][ ] Item 3\n- [ ][ ] Item 4',
+        briefRevision: 'rev-1',
+        checklist: { total: 4, implemented: 2, audited: 1 },
+        updatedAt: sameTs,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-brief-checklist-items')).toBeTruthy();
+    });
+    expect(screen.getByTestId('global-task-brief-hud-progress').querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('50% / 25%');
+
+    // Card updates in the EXACT SAME millisecond (updatedAt === sameTs) to PASS 4/4!
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            ...globalTaskModeStore.getState().tasks[0]!,
+            status: 'passed',
+            checklist: { total: 4, implemented: 4, audited: 4 },
+            updatedAt: sameTs,
+          },
+        ],
+      });
+    });
+
+    // Immediately drops stale cached 2/4 header to 100% / 100% and triggers refetch #2 despite same updatedAt
+    expect(screen.getByTestId('global-task-brief-hud-progress').querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('100% / 100%');
+    await waitFor(() => expect(callCount).toBe(2));
+
+    // Resolve refetch #2 with 4/4 checkboxes checked
+    await act(async () => {
+      pending[1]!.resolve(new Response(JSON.stringify({
+        ok: true,
+        taskId: 'tsk_with_check',
+        brief: '- [x][x] Item 1\n- [x][x] Item 2\n- [x][x] Item 3\n- [x][x] Item 4',
+        briefRevision: 'rev-2',
+        checklist: { total: 4, implemented: 4, audited: 4 },
+        updatedAt: sameTs,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-brief-item-4').className).toContain('is-complete');
+    });
+    expect(screen.getByTestId('global-task-brief-item-2-audit').textContent).toContain('✓');
+    expect(screen.getByTestId('global-task-brief-item-3-impl').textContent).toContain('✓');
+    expect(screen.getByTestId('global-task-brief-item-4-audit').textContent).toContain('✓');
+  });
+
+  it('refetches when checklist mutates in-flight at the exact same updatedAt timestamp before initial brief resolves', async () => {
+    const sameTs = 6000;
+    let callCount = 0;
+    const pending: Array<{ resolve: (res: Response) => void }> = [];
+    globalThis.fetch = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/server/srv-1/task-pairs/tsk_with_check/brief')) {
+        callCount += 1;
+        return new Promise<Response>((resolve) => {
+          pending.push({ resolve });
+        });
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ticket: 't1' }), { status: 200 }));
+    }) as typeof fetch;
+
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} />);
+    globalTaskModeStore.setState({
+      loaded: true,
+      connectionState: 'connected',
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'codedeck',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Brain',
+          taskId: 'tsk_with_check',
+          title: 'In-flight same-ms mutation',
+          status: 'in_audit',
+          flags: [],
+          round: 1,
+          checklist: { total: 2, implemented: 1, audited: 0 },
+          createdAt: 1000,
+          updatedAt: sameTs,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    fireEvent.click(await screen.findByTestId('task-mode-progress-btn-tsk_with_check'));
+    await waitFor(() => expect(callCount).toBe(1));
+
+    // While request #1 is still in-flight, task jumps from 1/2 -> 2/2 at the exact same updatedAt
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            ...globalTaskModeStore.getState().tasks[0]!,
+            status: 'passed',
+            checklist: { total: 2, implemented: 2, audited: 2 },
+            updatedAt: sameTs,
+          },
+        ],
+      });
+    });
+    expect(callCount).toBe(1);
+
+    // Request #1 resolves with stale {2, 1, 0} -> modal keeps showing 100% / 100% and fires follow-up #2
+    await act(async () => {
+      pending[0]!.resolve(new Response(JSON.stringify({
+        ok: true,
+        taskId: 'tsk_with_check',
+        brief: '- [x][ ] Item 1\n- [ ][ ] Item 2',
+        briefRevision: 'rev-old',
+        checklist: { total: 2, implemented: 1, audited: 0 },
+        updatedAt: sameTs,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    await waitFor(() => expect(callCount).toBe(2));
+    expect(screen.getByTestId('global-task-brief-hud-progress').querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('100% / 100%');
+
+    await act(async () => {
+      pending[1]!.resolve(new Response(JSON.stringify({
+        ok: true,
+        taskId: 'tsk_with_check',
+        brief: '- [x][x] Item 1\n- [x][x] Item 2',
+        briefRevision: 'rev-new',
+        checklist: { total: 2, implemented: 2, audited: 2 },
+        updatedAt: sameTs,
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('global-task-brief-item-2').className).toContain('is-complete');
+    });
+    expect(callCount).toBe(2);
+  });
 });

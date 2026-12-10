@@ -2381,6 +2381,7 @@ export class WsBridge {
    */
   private capabilityInbound: Promise<unknown> = Promise.resolve();
   private enterpriseNotificationQueue: Promise<void> = Promise.resolve();
+  private globalTaskIngestQueue: Promise<void> = Promise.resolve();
 
   private pendingCapabilityManage = new Map<string, {
     ownerUserId: string;
@@ -20645,49 +20646,69 @@ export class WsBridge {
     }
   }
 
-  private async ingestGlobalTaskFleetSnapshot(db: Database, msg: Record<string, unknown>): Promise<void> {
-    const rawPairs = Array.isArray(msg.pairs) ? msg.pairs : [];
-    const inputs: GlobalTaskSummaryUpsertInput[] = [];
-    for (const raw of rawPairs) {
-      if (!raw || typeof raw !== 'object') continue;
-      const item = raw as Record<string, unknown>;
-      const taskId = typeof item.taskId === 'string' ? item.taskId.trim() : '';
-      const status = typeof item.status === 'string' ? item.status.trim() : '';
-      if (!taskId || !status) continue;
-      const checklistObj = item.checklist && typeof item.checklist === 'object'
-        ? (item.checklist as Record<string, unknown>)
-        : null;
-      inputs.push({
-        serverId: this.serverId,
-        taskId,
-        projectName: typeof item.projectName === 'string' ? item.projectName : '',
-        brainSession: typeof item.brain === 'string' ? item.brain : '',
-        title: typeof item.title === 'string' ? item.title : '',
-        status,
-        flags: Array.isArray(item.flags) ? item.flags.filter((f): f is string => typeof f === 'string') : [],
-        round: typeof item.round === 'number' ? item.round : 0,
-        checklist: checklistObj ? {
-          total: Number(checklistObj.total ?? 0),
-          implemented: Number(checklistObj.implemented ?? 0),
-          audited: Number(checklistObj.audited ?? 0),
-        } : undefined,
-        executorLabel: typeof item.executorLabel === 'string' ? item.executorLabel : undefined,
-        auditorLabel: typeof item.auditorLabel === 'string' ? item.auditorLabel : undefined,
-        executorModel: typeof item.executorModel === 'string' ? item.executorModel : undefined,
-        auditorModel: typeof item.auditorModel === 'string' ? item.auditorModel : undefined,
-        auditor: typeof item.auditor === 'string' ? item.auditor : undefined,
-        liveSummary: typeof item.liveSummary === 'string' && item.liveSummary.trim() ? item.liveSummary.trim() : null,
-        lastAudit: normalizeGlobalTaskAuditSummary(item.lastAudit) ?? null,
-        scheduling: normalizeGlobalTaskSchedulingSummary(item.scheduling) ?? null,
-        startedAt: typeof item.startedAt === 'number' ? item.startedAt : undefined,
-        endedAt: typeof item.endedAt === 'number' ? item.endedAt : undefined,
-        createdAt: typeof item.createdAt === 'number' ? item.createdAt : undefined,
-        updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : undefined,
-      });
+  private enqueueGlobalTaskIngest(fn: () => Promise<void>): Promise<void> {
+    const next = this.globalTaskIngestQueue
+      .catch(() => undefined)
+      .then(fn);
+    this.globalTaskIngestQueue = next.catch(() => undefined);
+    return next;
+  }
+
+  private parseAuthoritativeChecklist(raw: unknown): { total: number; implemented: number; audited: number } | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const obj = raw as Record<string, unknown>;
+    if (
+      typeof obj.total !== 'number' || !Number.isFinite(obj.total)
+      || typeof obj.implemented !== 'number' || !Number.isFinite(obj.implemented)
+      || typeof obj.audited !== 'number' || !Number.isFinite(obj.audited)
+    ) {
+      return undefined;
     }
-    if (inputs.length === 0) return;
-    const { changed } = await upsertGlobalTaskSummariesBatchChanges(db, this.serverId, inputs);
-    await this.publishUpdatedSummaryRows(db, changed);
+    const total = Math.max(0, Math.floor(obj.total));
+    const implemented = Math.min(total, Math.max(0, Math.floor(obj.implemented)));
+    const audited = Math.min(total, Math.max(0, Math.floor(obj.audited)));
+    return { total, implemented, audited };
+  }
+
+  private async ingestGlobalTaskFleetSnapshot(db: Database, msg: Record<string, unknown>): Promise<void> {
+    return this.enqueueGlobalTaskIngest(async () => {
+      const rawPairs = Array.isArray(msg.pairs) ? msg.pairs : [];
+      const inputs: GlobalTaskSummaryUpsertInput[] = [];
+      for (const raw of rawPairs) {
+        if (!raw || typeof raw !== 'object') continue;
+        const item = raw as Record<string, unknown>;
+        const taskId = typeof item.taskId === 'string' ? item.taskId.trim() : '';
+        const status = typeof item.status === 'string' ? item.status.trim() : '';
+        if (!taskId || !status) continue;
+        const checklist = this.parseAuthoritativeChecklist(item.checklist);
+        inputs.push({
+          serverId: this.serverId,
+          taskId,
+          projectName: typeof item.projectName === 'string' ? item.projectName : '',
+          brainSession: typeof item.brain === 'string' ? item.brain : '',
+          title: typeof item.title === 'string' ? item.title : '',
+          status,
+          flags: Array.isArray(item.flags) ? item.flags.filter((f): f is string => typeof f === 'string') : [],
+          round: typeof item.round === 'number' ? item.round : 0,
+          ...(checklist ? { checklist, hasChecklist: true } : {}),
+          executorLabel: typeof item.executorLabel === 'string' ? item.executorLabel : undefined,
+          auditorLabel: typeof item.auditorLabel === 'string' ? item.auditorLabel : undefined,
+          executorModel: typeof item.executorModel === 'string' ? item.executorModel : undefined,
+          auditorModel: typeof item.auditorModel === 'string' ? item.auditorModel : undefined,
+          auditor: typeof item.auditor === 'string' ? item.auditor : undefined,
+          liveSummary: typeof item.liveSummary === 'string' && item.liveSummary.trim() ? item.liveSummary.trim() : null,
+          lastAudit: normalizeGlobalTaskAuditSummary(item.lastAudit) ?? null,
+          scheduling: normalizeGlobalTaskSchedulingSummary(item.scheduling) ?? null,
+          startedAt: typeof item.startedAt === 'number' ? item.startedAt : undefined,
+          endedAt: typeof item.endedAt === 'number' ? item.endedAt : undefined,
+          createdAt: typeof item.createdAt === 'number' ? item.createdAt : undefined,
+          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : undefined,
+        });
+      }
+      if (inputs.length === 0) return;
+      const { changed } = await upsertGlobalTaskSummariesBatchChanges(db, this.serverId, inputs);
+      await this.publishUpdatedSummaryRows(db, changed);
+    });
   }
 
   private extractSummaryInputFromConsoleTask(
@@ -20699,9 +20720,7 @@ export class WsBridge {
     if (!taskId || !pair) return null;
     const status = typeof pair.status === 'string' ? pair.status.trim() : '';
     if (!status) return null;
-    const checklistObj = pair.checklist && typeof pair.checklist === 'object'
-      ? (pair.checklist as Record<string, unknown>)
-      : null;
+    const checklist = this.parseAuthoritativeChecklist(pair.checklist);
     const projectName = typeof scope?.projectName === 'string' ? scope.projectName : '';
     const brainSession = typeof pair.brain === 'string' && pair.brain.trim()
       ? pair.brain.trim()
@@ -20727,11 +20746,7 @@ export class WsBridge {
       status,
       flags: Array.isArray(pair.flags) ? pair.flags.filter((f): f is string => typeof f === 'string') : [],
       round: typeof pair.round === 'number' ? pair.round : 0,
-      checklist: checklistObj ? {
-        total: Number(checklistObj.total ?? 0),
-        implemented: Number(checklistObj.implemented ?? 0),
-        audited: Number(checklistObj.audited ?? 0),
-      } : undefined,
+      ...(checklist ? { checklist, hasChecklist: true } : {}),
       executorLabel: typeof pair.executorLabel === 'string' ? pair.executorLabel : undefined,
       auditorLabel: typeof pair.auditorLabel === 'string' ? pair.auditorLabel : undefined,
       executorModel: typeof pair.executorModel === 'string' ? pair.executorModel : undefined,
@@ -20754,6 +20769,7 @@ export class WsBridge {
   }
 
   private async ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void> {
+    return this.enqueueGlobalTaskIngest(async () => {
     const type = msg.type;
     if (type === TIMELINE_MESSAGES.EVENT) {
       const event = msg.event && typeof msg.event === 'object' ? (msg.event as Record<string, unknown>) : null;
@@ -20777,9 +20793,7 @@ export class WsBridge {
           : (typeof payload.brainSession === 'string' && payload.brainSession.trim()
             ? payload.brainSession.trim()
             : (sessionId && !sessionId.startsWith(SUBSESSION_NAME_PREFIX) ? sessionId : ''));
-        const checklistObj = payload.checklist && typeof payload.checklist === 'object'
-          ? (payload.checklist as Record<string, unknown>)
-          : null;
+        const checklist = this.parseAuthoritativeChecklist(payload.checklist);
         const verbUpper = typeof payload.verb === 'string' ? payload.verb.trim().toUpperCase() : '';
         const effectStr = typeof payload.effect === 'string' ? payload.effect.trim() : '';
         const judgementRaw = typeof payload.verdictJudgement === 'string'
@@ -20828,11 +20842,7 @@ export class WsBridge {
             ? payload.flags.filter((f): f is string => typeof f === 'string')
             : undefined,
           round: typeof payload.round === 'number' ? payload.round : undefined,
-          checklist: checklistObj ? {
-            total: Number(checklistObj.total ?? 0),
-            implemented: Number(checklistObj.implemented ?? 0),
-            audited: Number(checklistObj.audited ?? 0),
-          } : undefined,
+          ...(checklist ? { checklist, hasChecklist: true } : {}),
           executorLabel: typeof payload.executorLabel === 'string' ? payload.executorLabel : undefined,
           auditorLabel: typeof payload.auditorLabel === 'string' ? payload.auditorLabel : undefined,
           executorModel: typeof payload.executorModel === 'string' ? payload.executorModel : undefined,
@@ -20954,5 +20964,6 @@ export class WsBridge {
       const { changed } = await upsertGlobalTaskSummariesBatchChanges(db, this.serverId, inputs);
       await this.publishUpdatedSummaryRows(db, changed);
     }
+    });
   }
 }

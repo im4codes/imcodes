@@ -49,6 +49,7 @@ export interface GlobalTaskSummaryUpsertInput {
   flags?: readonly string[];
   round?: number;
   checklist?: Partial<GlobalTaskChecklistProgress> | null;
+  hasChecklist?: boolean;
   executorLabel?: string;
   auditorLabel?: string;
   executorModel?: string;
@@ -684,11 +685,17 @@ export async function upsertGlobalTaskSummaryWithChange(
     : [];
   const flagsJson = hasFlags ? JSON.stringify(cleanFlags) : '';
   const round = Math.max(0, Math.floor(Number(input.round ?? 0) || 0));
+  const hasExplicitChecklist = input.hasChecklist ?? (
+    input.checklist != null
+    && typeof input.checklist === 'object'
+    && typeof input.checklist.total === 'number' && Number.isFinite(input.checklist.total)
+    && typeof input.checklist.implemented === 'number' && Number.isFinite(input.checklist.implemented)
+    && typeof input.checklist.audited === 'number' && Number.isFinite(input.checklist.audited)
+  );
   const checklist = normalizeGlobalChecklist(input.checklist);
-  const hasChecklist = checklist.total > 0;
-  const checklistTotal = hasChecklist ? checklist.total : 0;
-  const checklistImplemented = hasChecklist ? checklist.implemented : 0;
-  const checklistAudited = hasChecklist ? checklist.audited : 0;
+  const checklistTotal = hasExplicitChecklist ? checklist.total : 0;
+  const checklistImplemented = hasExplicitChecklist ? checklist.implemented : 0;
+  const checklistAudited = hasExplicitChecklist ? checklist.audited : 0;
   const executorLabel = cleanOptionalStr(input.executorLabel) ?? '';
   const auditorLabel = cleanOptionalStr(input.auditorLabel) ?? '';
   const auditor = cleanOptionalStr(input.auditor) ?? '';
@@ -761,9 +768,9 @@ export async function upsertGlobalTaskSummaryWithChange(
       status = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at THEN excluded.status ELSE global_task_pair_summaries.status END,
       flags_json = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND $8 <> '' THEN excluded.flags_json ELSE global_task_pair_summaries.flags_json END,
       round = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND (excluded.round > 0 OR global_task_pair_summaries.round = 0) THEN excluded.round ELSE global_task_pair_summaries.round END,
-      checklist_total = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND excluded.checklist_total > 0 THEN excluded.checklist_total ELSE global_task_pair_summaries.checklist_total END,
-      checklist_implemented = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND excluded.checklist_total > 0 THEN excluded.checklist_implemented ELSE global_task_pair_summaries.checklist_implemented END,
-      checklist_audited = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND excluded.checklist_total > 0 THEN excluded.checklist_audited ELSE global_task_pair_summaries.checklist_audited END,
+      checklist_total = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND $27 = 1 THEN excluded.checklist_total ELSE global_task_pair_summaries.checklist_total END,
+      checklist_implemented = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND $27 = 1 THEN excluded.checklist_implemented ELSE global_task_pair_summaries.checklist_implemented END,
+      checklist_audited = CASE WHEN excluded.updated_at >= global_task_pair_summaries.updated_at AND $27 = 1 THEN excluded.checklist_audited ELSE global_task_pair_summaries.checklist_audited END,
       executor_label = COALESCE(excluded.executor_label, global_task_pair_summaries.executor_label),
       auditor_label = COALESCE(excluded.auditor_label, global_task_pair_summaries.auditor_label),
       auditor = COALESCE(excluded.auditor, global_task_pair_summaries.auditor),
@@ -842,6 +849,7 @@ export async function upsertGlobalTaskSummaryWithChange(
       auditorModel,
       lastAuditParam,
       schedulingParam,
+      hasExplicitChecklist ? 1 : 0,
     ],
   );
 

@@ -126,9 +126,11 @@ export function buildPairConsoleRow(
       ...(pair.lastVerdict ? { severityCounts: { ...pair.lastVerdict.counts }, lastVerdict: pair.lastVerdict.verb } : {}),
       lastAudit: buildGlobalTaskAuditSummary(pair.lastVerdict, pair.blocking) ?? null,
       ...(pair.flags.includes('waiting_for_capacity') ? { waitingReason: pair.capacityWaitReason ?? null } : {}),
-      ...(pair.brief
+      ...(pair.brief !== undefined
         ? {
-          ...(options.inlineBrief ? { brief: pair.brief } : { briefRevision: taskPairBriefRevision(pair.brief) }),
+          ...(pair.brief
+            ? (options.inlineBrief ? { brief: pair.brief } : { briefRevision: taskPairBriefRevision(pair.brief) })
+            : {}),
           checklist: taskPairChecklistCounts(pair.brief),
         }
         : {}),

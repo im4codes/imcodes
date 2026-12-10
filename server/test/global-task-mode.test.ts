@@ -250,6 +250,7 @@ class InMemoryGlobalTaskDb {
             auditorModel,
             lastAuditParam,
             schedulingParam,
+            hasChecklistParam,
           ] = params;
 
           const key = this.summaryKey(String(serverId), String(taskId));
@@ -312,6 +313,9 @@ class InMemoryGlobalTaskDb {
             });
           } else {
             const isNewerOrEqual = nUpdated >= existing.updated_at;
+            const isChecklistAuthoritative = hasChecklistParam !== undefined
+              ? Number(hasChecklistParam) === 1
+              : nTotal > 0;
             this.summaries.set(key, {
               server_id: String(serverId),
               task_id: String(taskId),
@@ -322,9 +326,9 @@ class InMemoryGlobalTaskDb {
               status: isNewerOrEqual ? String(status) : existing.status,
               flags_json: isNewerOrEqual && sFlags !== '' ? sFlags : existing.flags_json,
               round: isNewerOrEqual && (nRound > 0 || existing.round === 0) ? nRound : existing.round,
-              checklist_total: isNewerOrEqual && nTotal > 0 ? nTotal : existing.checklist_total,
-              checklist_implemented: isNewerOrEqual && nTotal > 0 ? nImpl : existing.checklist_implemented,
-              checklist_audited: isNewerOrEqual && nTotal > 0 ? nAudit : existing.checklist_audited,
+              checklist_total: isNewerOrEqual && isChecklistAuthoritative ? nTotal : existing.checklist_total,
+              checklist_implemented: isNewerOrEqual && isChecklistAuthoritative ? nImpl : existing.checklist_implemented,
+              checklist_audited: isNewerOrEqual && isChecklistAuthoritative ? nAudit : existing.checklist_audited,
               executor_label: sExecLabel ?? existing.executor_label,
               auditor_label: sAuditLabel ?? existing.auditor_label,
               executor_model: sExecModel ?? existing.executor_model ?? null,
@@ -2622,5 +2626,252 @@ describe('global-task-mode server engine', () => {
     const afterDone = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_no_auditor_stale');
     expect(afterDone?.status).toBe('done');
     expect(afterDone?.checklist).toEqual({ total: 3, implemented: 3, audited: 0 });
+  });
+
+  it('zeroes checklist when explicit empty {0,0,0} arrives via BRIEF_UPDATED or fleet_snapshot, while legacy partial events preserve and older timestamps never regress', async () => {
+    const bridge = WsBridge.get('srv-a') as unknown as {
+      db: Database | null;
+      ingestGlobalTaskFleetSnapshot(db: Database, msg: Record<string, unknown>): Promise<void>;
+      ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void>;
+    };
+    bridge.db = db;
+
+    // Seed active task with 3 items at ts=200
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 200,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          title: 'Zero checklist clear',
+          verb: 'CHECK',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 3, implemented: 1, audited: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 3, implemented: 1, audited: 0 });
+
+    // Explicit BRIEF_UPDATED removing all checklist items ({0,0,0}) at ts=201 MUST reset to 0/0/0
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 201,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'BRIEF_UPDATED',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 0, implemented: 0, audited: 0 });
+
+    // Re-add 2 items at ts=202
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 202,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'BRIEF_UPDATED',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 2, implemented: 0, audited: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 2, implemented: 0, audited: 0 });
+
+    // Legacy/partial event omitting checklist (or missing audited) at ts=203 MUST preserve {2,0,0}
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 203,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'WORKING',
+          toStatus: 'working',
+          round: 0,
+        },
+      },
+    });
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 203,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'WORKING',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 2, implemented: 0, audited: 0 });
+
+    // Stale older event (ts=199) with explicit {0,0,0} or {5,5,5} MUST NOT roll back newer state
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: 199,
+        payload: {
+          taskId: 'tsk_zero_clear',
+          verb: 'BRIEF_UPDATED',
+          toStatus: 'working',
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+        },
+      },
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 2, implemented: 0, audited: 0 });
+
+    // Explicit fleet_snapshot with {0,0,0} at ts=204 resets to {0,0,0}
+    await bridge.ingestGlobalTaskFleetSnapshot(db, {
+      type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+      pairs: [
+        {
+          taskId: 'tsk_zero_clear',
+          brain: 'deck_proj_brain',
+          projectName: 'imcodes',
+          title: 'Zero checklist clear',
+          status: 'done',
+          flags: [],
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          createdAt: 100,
+          updatedAt: 204,
+        },
+      ],
+    });
+    expect((await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_zero_clear'))?.checklist)
+      .toEqual({ total: 0, implemented: 0, audited: 0 });
+  });
+
+  it('serializes same-millisecond concurrent WsBridge task_pair.event frames so delayed CHECKLIST_AUTO_TICK cannot overwrite later PASS/DONE', async () => {
+    const subscriberFrames: GlobalTaskServerFrame[] = [];
+    const hub = globalTaskHub;
+    const subscriberWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { subscriberFrames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+    await hub.handleConnection(subscriberWs, 'user-a', db);
+
+    const bridge = WsBridge.get('srv-a') as unknown as {
+      db: Database | null;
+      ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void>;
+    };
+    bridge.db = db;
+
+    // Delay only the first DB read for tsk_same_ms_race so without bridge serialization
+    // the second frame (PASS 4/4/4 at ts=300) would finish before the first (4/4/2 at ts=300)
+    // and then get overwritten back down to 4/4/2!
+    let releaseFirstRead!: () => void;
+    const firstReadGate = new Promise<void>((resolve) => { releaseFirstRead = resolve; });
+    let hitCount = 0;
+    const origQueryOne = db.queryOne.bind(db);
+    const wrappedDb: Database = {
+      ...db,
+      queryOne: async <T>(sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM global_task_pair_summaries') && params?.[1] === 'tsk_same_ms_race') {
+          hitCount += 1;
+          if (hitCount === 1) {
+            await firstReadGate;
+          }
+        }
+        return origQueryOne<T>(sql, params);
+      },
+      query: db.query.bind(db),
+      execute: db.execute.bind(db),
+    };
+
+    const sameTs = 300;
+    const pTick = bridge.ingestGlobalTaskFrame(wrappedDb, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: sameTs,
+        payload: {
+          taskId: 'tsk_same_ms_race',
+          title: 'Same ms race',
+          verb: 'CHECKLIST_AUTO_TICK',
+          toStatus: 'passed',
+          round: 1,
+          checklist: { total: 4, implemented: 4, audited: 2 },
+        },
+      },
+    });
+    const pPass = bridge.ingestGlobalTaskFrame(wrappedDb, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: sameTs,
+        payload: {
+          taskId: 'tsk_same_ms_race',
+          title: 'Same ms race',
+          verb: 'PASS',
+          toStatus: 'passed',
+          round: 1,
+          checklist: { total: 4, implemented: 4, audited: 4 },
+        },
+      },
+    });
+    const pDone = bridge.ingestGlobalTaskFrame(wrappedDb, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: sameTs,
+        payload: {
+          taskId: 'tsk_same_ms_race',
+          title: 'Same ms race',
+          verb: 'DONE',
+          toStatus: 'done',
+          round: 1,
+          checklist: { total: 4, implemented: 4, audited: 4 },
+        },
+      },
+    });
+
+    // Yield once so pTick enters the delayed queryOne; pPass and pDone must wait in queue.
+    await new Promise((r) => setTimeout(r, 15));
+    expect(hitCount).toBe(1);
+    releaseFirstRead();
+    await Promise.all([pTick, pPass, pDone]);
+
+    const finalRow = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_same_ms_race');
+    expect(finalRow?.status).toBe('done');
+    expect(finalRow?.checklist).toEqual({ total: 4, implemented: 4, audited: 4 });
+    const upserts = subscriberFrames.filter(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_same_ms_race',
+    );
+    expect(upserts.at(-1)?.task.status).toBe('done');
+    expect(upserts.at(-1)?.task.checklist).toEqual({ total: 4, implemented: 4, audited: 4 });
   });
 });

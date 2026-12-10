@@ -107,13 +107,16 @@ function makeBridgeDb(
           checklistTotal, checklistImplemented, checklistAudited,
           executorLabel, auditorLabel, auditor, liveSummaryParam,
           isTerminal, needsAttention, createdAt, updatedAt, startedAt, endedAt,
-          executorModel, auditorModel, lastAuditParam, schedulingParam,
+          executorModel, auditorModel, lastAuditParam, schedulingParam, hasChecklistParam,
         ] = params;
         const key = `${serverId}:${taskId}`;
         const prev = summaries.get(key);
         const incomingUpdatedAt = Number(updatedAt ?? 0);
         const prevUpdatedAt = Number(prev?.updated_at ?? 0);
         const applyTimeGated = !prev || incomingUpdatedAt >= prevUpdatedAt;
+        const isChecklistAuthoritative = hasChecklistParam !== undefined
+          ? Number(hasChecklistParam) === 1
+          : Number(checklistTotal) > 0;
         const resolveNullable = (val: unknown, oldVal: unknown) => {
           if (val === '__NULL__') return null;
           if (val === '') return oldVal ?? null;
@@ -133,13 +136,13 @@ function makeBridgeDb(
           round: applyTimeGated
             ? ((Number(round) > 0 || Number(prev?.round ?? 0) === 0) ? round : prev.round)
             : prev.round,
-          checklist_total: applyTimeGated && Number(checklistTotal) > 0
+          checklist_total: applyTimeGated && isChecklistAuthoritative
             ? checklistTotal
             : (prev?.checklist_total ?? 0),
-          checklist_implemented: applyTimeGated && Number(checklistTotal) > 0
+          checklist_implemented: applyTimeGated && isChecklistAuthoritative
             ? checklistImplemented
             : (prev?.checklist_implemented ?? 0),
-          checklist_audited: applyTimeGated && Number(checklistTotal) > 0
+          checklist_audited: applyTimeGated && isChecklistAuthoritative
             ? checklistAudited
             : (prev?.checklist_audited ?? 0),
           executor_label: (executorLabel as string) || (prev?.executor_label ?? null),
