@@ -579,7 +579,7 @@ describe('GlobalTaskModeView', () => {
           sessionName: 'deck_imcodes_brain',
           projectName: 'imcodes',
           eventId: 'evt-brain-1',
-          text: 'All unit tests passed.',
+          text: 'Build Global View: All unit tests passed.',
           ts: liveTs,
         },
       });
@@ -591,7 +591,7 @@ describe('GlobalTaskModeView', () => {
           sessionName: 'deck_imcodes_brain',
           projectName: 'imcodes',
           eventId: 'evt-brain-1',
-          text: 'All unit tests passed.',
+          text: 'Build Global View: All unit tests passed.',
           ts: liveTs,
         },
       });
@@ -673,7 +673,7 @@ describe('GlobalTaskModeView', () => {
           sessionName: 'deck_imcodes_brain',
           projectName: 'imcodes',
           eventId: 'evt-brain-resumed',
-          text: 'Resumed after voice stop.',
+          text: 'Build Global View: Resumed after voice stop.',
           ts: liveTs + 400,
         },
       });

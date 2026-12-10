@@ -1378,7 +1378,8 @@ describe('GlobalTaskModeView smart summaries', () => {
       expect(pendingByTask.has('tsk_sync_1')).toBe(false);
       expect(pendingOverviews).toHaveLength(0);
 
-      // Same-tick multiple IO scrolls across subsets [1,2,3] -> [2,3,4] -> [3,4,5] before passive cleanup, resolving tsk_sync_0
+      // Same-tick multiple IO scrolls across subsets [1,2,3] -> [2,3,4] -> [3,4,5] while tsk_sync_0 is STILL unsettled.
+      // Strict 1-slot serial pool keeps tsk_sync_1 and tsk_sync_2 queued without calling native summarizeTaskSummary!
       const obs1 = observers[observers.length - 1]!;
       const syncEl = (idx: number) => document.querySelector(`[data-testid="task-mode-card-tsk_sync_${idx}"]`)!;
       await act(async () => {
@@ -1390,6 +1391,7 @@ describe('GlobalTaskModeView smart summaries', () => {
           {} as IntersectionObserver,
         );
       });
+      expect(pendingByTask.has('tsk_sync_1')).toBe(false);
       await act(async () => {
         obs1.callback(
           [
@@ -1399,6 +1401,7 @@ describe('GlobalTaskModeView smart summaries', () => {
           {} as IntersectionObserver,
         );
       });
+      expect(pendingByTask.has('tsk_sync_2')).toBe(false);
 
       // Now trigger IO callback to [3, 4, 5] WITHOUT act() flush and resolve tsk_sync_0 in the SAME tick!
       obs1.callback(
@@ -1409,7 +1412,6 @@ describe('GlobalTaskModeView smart summaries', () => {
         {} as IntersectionObserver,
       );
       pendingByTask.get('tsk_sync_0')!({ summary: 'AI 0', summarized: true });
-      pendingByTask.get('tsk_sync_1')!({ summary: 'AI 1', summarized: true });
 
       await waitFor(() => {
         expect(pendingByTask.has('tsk_sync_3')).toBe(true);
@@ -1420,7 +1422,8 @@ describe('GlobalTaskModeView smart summaries', () => {
       await waitFor(() => expect(pendingByTask.has('tsk_sync_5')).toBe(true));
       pendingByTask.get('tsk_sync_5')!({ summary: 'AI 5', summarized: true });
 
-      // Stale queued tsk_sync_2 (cancelled via same-tick IO scroll) MUST NEVER invoke summarizeTaskSummary!
+      // Stale skipped/cancelled tsk_sync_1 and tsk_sync_2 MUST NEVER have invoked summarizeTaskSummary!
+      expect(summarizeTaskSummary.mock.calls.map(([a]) => (a as { taskId: string }).taskId)).not.toContain('tsk_sync_1');
       expect(summarizeTaskSummary.mock.calls.map(([a]) => (a as { taskId: string }).taskId)).not.toContain('tsk_sync_2');
       // Overview banner runs AFTER card 3..5 finish and settles on latest subset [3, 4, 5]
       await waitFor(() => expect(pendingOverviews).toHaveLength(1));
@@ -1706,13 +1709,13 @@ describe('GlobalTaskModeView smart summaries', () => {
     expect(bannerWhileRefreshing.textContent).toContain('Line 1: initial overview');
     expect(bannerWhileRefreshing.getAttribute('data-refreshing')).toBe('true');
 
-    // Supersede call #2 before it settles with call #3
+    // Supersede call #2 before it settles with step 3: strict 1-slot serial pool blocks step 3 natively while #2 is unsettled
     await act(async () => {
       globalTaskModeStore.setState({
         tasks: [makeTask('tsk_ov_1', 'Updated progress step 3')],
       });
     });
-    await waitFor(() => expect(overviewCalls).toHaveLength(3));
+    expect(overviewCalls).toHaveLength(2);
 
     // Late resolution of superseded call #2 must NOT overwrite initial banner or clear refreshing state
     await act(async () => {
@@ -1721,7 +1724,8 @@ describe('GlobalTaskModeView smart summaries', () => {
     expect(screen.getByTestId('task-mode-live-overview').textContent).toContain('Line 1: initial overview');
     expect(screen.getByTestId('task-mode-live-overview').getAttribute('data-refreshing')).toBe('true');
 
-    // Resolution of latest call #3 swaps cleanly in place and clears data-refreshing
+    // Only after #2 settles does step 3 launch call #3, swap cleanly in place, and clear data-refreshing
+    await waitFor(() => expect(overviewCalls).toHaveLength(3));
     await act(async () => {
       overviewCalls[2]!.resolve({ summary: 'Step 3 multi-line overview\nLine 2\nLine 3\nLine 4', summarized: true });
     });
@@ -2128,7 +2132,64 @@ describe('GlobalTaskModeView smart summaries', () => {
       rawText: '',
     });
 
-    // 2. Single-task Brain (1 active task on srv-1:deck_cd_brain with no liveSummary/lastAudit.summary) retains latestBrain fallback
+    // 2. When a finished sibling task remains in the shared Brain group, an unmatched Brain reply
+    //    (e.g. discussing finished task A without repeating its exact title) MUST NOT jump onto active task B!
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_multi_a',
+            title: 'Task A with live summary',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: 100,
+            updatedAt: 550,
+            isTerminal: true,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_multi_b',
+            title: 'Task B awaiting merge',
+            status: 'awaiting_brain_decision',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: 100,
+            updatedAt: 400,
+            isTerminal: false,
+            needsAttention: true,
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(capturedCalls).toHaveLength(2));
+    expect(document.querySelector('[data-testid="task-mode-brain-preview-tsk_multi_b"]')).toBeNull();
+    expect(summarizeTaskSummary.mock.calls.some(([arg]) => (arg as { taskId: string }).taskId.startsWith('brain:'))).toBe(false);
+    expect(capturedCalls[1]!).toHaveLength(1);
+    expect(capturedCalls[1]![0]).toMatchObject({
+      taskId: 'tsk_multi_b',
+      state: 'waiting',
+      stage: 'waiting',
+      isAbnormal: false,
+      rawText: '',
+    });
+
+    // 3. Truly exclusive Brain (only 1 task total on srv-1:deck_cd_brain) retains latestBrain fallback
     await act(async () => {
       globalTaskModeStore.setState({
         tasks: [
@@ -2154,8 +2215,8 @@ describe('GlobalTaskModeView smart summaries', () => {
       });
     });
 
-    await waitFor(() => expect(capturedCalls).toHaveLength(2));
-    expect(capturedCalls[1]![0]).toMatchObject({
+    await waitFor(() => expect(capturedCalls).toHaveLength(3));
+    expect(capturedCalls[2]![0]).toMatchObject({
       taskId: 'tsk_single_only',
       state: 'waiting',
       stage: 'waiting',
@@ -2163,5 +2224,137 @@ describe('GlobalTaskModeView smart summaries', () => {
       rawText: sharedBrainReply,
     });
     view.unmount();
+  });
+
+  it('blocks new native card or overview calls while an unsettled card hangs across filter switch, unmount/remount, or 8s UI timeout while keeping cache immediate', async () => {
+    vi.useFakeTimers();
+    const nativeCardPending = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const cardInvokeOrder: string[] = [];
+    const overviewInvokeOrder: string[] = [];
+
+    const summarizeTaskSummary = vi.fn(({ taskId }: { taskId: string }) => {
+      cardInvokeOrder.push(taskId);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        nativeCardPending.set(taskId, resolve);
+      });
+    });
+    const summarizeLiveOverview = vi.fn(async ({ items }: { items: Array<{ taskId?: string }> }) => {
+      overviewInvokeOrder.push(items.map((i) => i.taskId ?? '').join(','));
+      return { summary: `Overview (${items.map((i) => i.taskId).join(',')})`, summarized: true };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { summarizeTaskSummaryViaNativePro } = await import('../src/pro-extension.js');
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+
+    // Pre-seed one cached card entry so we also verify cached reads stay synchronous while another native call hangs
+    const preSeedPromise = summarizeTaskSummaryViaNativePro({
+      taskId: 'tsk_cached_fast',
+      title: 'Title tsk_cached_fast',
+      rawText: 'Pre-cached fast snippet',
+      status: 'blocked',
+      round: 1,
+      locale: 'en-US',
+    });
+    expect(nativeCardPending.has('tsk_cached_fast')).toBe(true);
+    nativeCardPending.get('tsk_cached_fast')!({ summary: 'AI Cached Fast', summarized: true });
+    await preSeedPromise;
+    cardInvokeOrder.length = 0;
+    nativeCardPending.clear();
+
+    const makeTask = (taskId: string, status: string, updatedAt: number, liveSummary: string) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: `deck_${taskId}`,
+      brainLabel: 'Main',
+      taskId,
+      title: `Title ${taskId}`,
+      status,
+      flags: status === 'blocked' ? ['blocked'] : [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary,
+      createdAt: 100,
+      updatedAt,
+      isTerminal: false,
+      needsAttention: status === 'blocked',
+    });
+
+    const allTasks = [
+      makeTask('tsk_hang_a', 'working', 900, 'Slow hanging task A'),
+      makeTask('tsk_cached_fast', 'blocked', 800, 'Pre-cached fast snippet'),
+      makeTask('tsk_blk_b', 'blocked', 700, 'Blocked task B'),
+    ];
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: allTasks,
+    });
+
+    // 1. Mount -> tsk_hang_a starts natively and hangs; tsk_cached_fast renders AI cache immediately!
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cardInvokeOrder).toEqual(['tsk_hang_a']);
+    expect(
+      document.querySelector('[data-testid="task-mode-card-tsk_cached_fast"] .global-task-live-summary')?.textContent,
+    ).toBe('AI Cached Fast');
+    expect(overviewInvokeOrder).toEqual([]);
+
+    // 2. Advance past 8s UI timeout while tsk_hang_a is STILL unsettled natively:
+    //    UI keeps Layer-1 fallback, and NEITHER tsk_blk_b NOR liveOverview may start natively!
+    await vi.advanceTimersByTimeAsync(8_050);
+    expect(cardInvokeOrder).toEqual(['tsk_hang_a']);
+    expect(overviewInvokeOrder).toEqual([]);
+
+    // 3. Switch filter to 'attention' (shows [tsk_cached_fast, tsk_blk_b]) and unmount/remount while tsk_hang_a STILL hangs:
+    //    tsk_blk_b queues behind tsk_hang_a without starting concurrently!
+    fireEvent.click(document.querySelector('[data-testid="task-mode-filter-attention"]') as HTMLButtonElement);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cardInvokeOrder).toEqual(['tsk_hang_a']);
+    expect(overviewInvokeOrder).toEqual([]);
+
+    view.unmount();
+    const view2 = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    fireEvent.click(document.querySelector('[data-testid="task-mode-filter-attention"]') as HTMLButtonElement);
+    await vi.advanceTimersByTimeAsync(10);
+    // Cached card still renders immediately on remount while tsk_hang_a holds the single native slot
+    expect(
+      document.querySelector('[data-testid="task-mode-card-tsk_cached_fast"] .global-task-live-summary')?.textContent,
+    ).toBe('AI Cached Fast');
+    expect(cardInvokeOrder).toEqual(['tsk_hang_a']);
+    expect(overviewInvokeOrder).toEqual([]);
+
+    // 4. Now old tsk_hang_a finally settles natively -> ONLY latest visible queue (tsk_blk_b -> overview) executes!
+    nativeCardPending.get('tsk_hang_a')!({ summary: 'Late unused A', summarized: true });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cardInvokeOrder).toEqual(['tsk_hang_a', 'tsk_blk_b']);
+    expect(overviewInvokeOrder).toEqual([]);
+
+    nativeCardPending.get('tsk_blk_b')!({ summary: 'AI Blocked B', summarized: true });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(
+      document.querySelector('[data-testid="task-mode-card-tsk_blk_b"] .global-task-live-summary')?.textContent,
+    ).toBe('AI Blocked B');
+    expect(overviewInvokeOrder).toEqual(['tsk_cached_fast,tsk_blk_b']);
+    expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview (tsk_cached_fast,tsk_blk_b)');
+
+    view2.unmount();
   });
 });

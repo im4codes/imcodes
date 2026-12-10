@@ -519,11 +519,9 @@ function buildAttributedBrainEventsByTaskKey(
     if (matched.length > 1) {
       continue;
     }
-    const activeTasks = brainTasks.filter((t) => !t.isTerminal);
-    if (activeTasks.length === 1) {
-      const target = activeTasks[0]!;
-      result.set(taskKey(target.serverId, target.taskId), event);
-    } else if (activeTasks.length === 0 && brainTasks.length === 1) {
+    // Only fall back when this Brain group truly has a single task overall so finishing one sibling
+    // never re-attributes an old unmatched Brain reply onto the remaining active card.
+    if (brainTasks.length === 1) {
       const target = brainTasks[0]!;
       result.set(taskKey(target.serverId, target.taskId), event);
     }
@@ -817,11 +815,13 @@ export function GlobalTaskModeView({
   const boardBodyRef = useRef<HTMLDivElement>(null);
   const overviewSlotRef = useRef<HTMLDivElement>(null);
   const viewportGenerationRef = useRef(0);
+  const summaryRequestGenerationRef = useRef(0);
   const overviewViewportGenerationRef = useRef(0);
   const overviewRequestGenerationRef = useRef(0);
   const prevMeasurementSignatureRef = useRef('');
   const latestVisibleCardKeysRef = useRef<ReadonlySet<string> | null>(null);
   const latestOverviewCardKeysRef = useRef<ReadonlySet<string> | null>(null);
+  const latestSummarySignatureRef = useRef('');
   const latestLiveOverviewKeyRef = useRef('');
   const prevOverviewSlotHeightRef = useRef<number | null>(null);
   const skippedOverviewShiftRef = useRef(false);
@@ -1799,15 +1799,28 @@ export function GlobalTaskModeView({
     () => collectDisplayedTaskSummaryRequests(firstScreenSummaryTasks, locale, attributedBrainEvents),
     [attributedBrainEvents, firstScreenSummaryTasks, locale],
   );
+  const desiredSummarySignature = (
+    proUnlocked
+    && isNativeProTaskSummarySupported()
+    && (displayedTasks.length === 0 || summaryViewportMeasured)
+  )
+    ? summaryRequests.map((item) => item.key).join('\u0001')
+    : '';
+  if (latestSummarySignatureRef.current !== desiredSummarySignature) {
+    latestSummarySignatureRef.current = desiredSummarySignature;
+    summaryRequestGenerationRef.current += 1;
+  }
   if (!proUnlocked || !isNativeProTaskSummarySupported() || displayedTasks.length === 0 || summaryViewportMeasured) {
     activeSummaryKeysRef.current = new Set(summaryRequests.map((item) => item.key));
   }
 
-  // Single sequential Pro AI pipeline: visible cards 1..N strictly one-by-one, then Live Overview.
+  // Single sequential Pro AI pipeline backed by a shared 1-slot serial native execution pool:
+  // visible cards 1..N strictly one-by-one, then Live Overview (cached items still resolve synchronously).
   useEffect(() => {
     if (!proUnlocked) {
       activeSummaryKeysRef.current = new Set();
       settledSummaryKeysRef.current.clear();
+      latestSummarySignatureRef.current = '';
       proSummariesRef.current = {};
       setProSummaries((prev) => (Object.keys(prev).length === 0 ? prev : {}));
       latestLiveOverviewKeyRef.current = '';
@@ -1867,6 +1880,8 @@ export function GlobalTaskModeView({
       return;
     }
 
+    const reqCardViewportGen = viewportGenerationRef.current;
+    const reqSummaryGen = summaryRequestGenerationRef.current;
     const reqKey = liveOverviewKey;
     const reqViewportGen = overviewViewportGenerationRef.current;
     const reqKeyGen = overviewRequestGenerationRef.current;
@@ -1889,6 +1904,17 @@ export function GlobalTaskModeView({
 
     const abortController = new AbortController();
     let cancelled = false;
+    const isCardLoopStale = () => (
+      cancelled
+      || !proUnlockedRef.current
+      || viewportGenerationRef.current !== reqCardViewportGen
+      || summaryRequestGenerationRef.current !== reqSummaryGen
+    );
+    const isCardRunValid = (key: string, sourceCardKeys: ReadonlyArray<string>) => {
+      if (isCardLoopStale() || !activeSummaryKeysRef.current.has(key)) return false;
+      const liveCards = latestVisibleCardKeysRef.current;
+      return liveCards !== null && sourceCardKeys.some((ck) => liveCards.has(ck));
+    };
     const isOverviewStale = () => (
       cancelled
       || !proUnlockedRef.current
@@ -1900,21 +1926,20 @@ export function GlobalTaskModeView({
     void (async () => {
       if (pendingCardRequests.length > 0) {
         for (const { key, args, sourceCardKeys } of summaryRequests) {
-          if (cancelled || !proUnlockedRef.current || !activeSummaryKeysRef.current.has(key)) return;
+          if (isCardLoopStale()) return;
+          if (!activeSummaryKeysRef.current.has(key)) return;
           if (synced[key] !== undefined || settledSummaryKeysRef.current.has(key)) {
             settledSummaryKeysRef.current.add(key);
             continue;
           }
+          if (!isCardRunValid(key, sourceCardKeys)) return;
           const res = await summarizeTaskSummaryViaNativePro(args, {
+            serial: true,
             signal: abortController.signal,
-            shouldStart: () => {
-              if (cancelled || !proUnlockedRef.current || !activeSummaryKeysRef.current.has(key)) return false;
-              const liveCards = latestVisibleCardKeysRef.current;
-              return liveCards !== null && sourceCardKeys.some((ck) => liveCards.has(ck));
-            },
+            shouldStart: () => isCardRunValid(key, sourceCardKeys),
           });
-          if (cancelled || !proUnlockedRef.current) return;
-          if (activeSummaryKeysRef.current.has(key) && res.summarized && res.summary) {
+          if (isCardLoopStale()) return;
+          if (res.summarized && res.summary && isCardRunValid(key, sourceCardKeys)) {
             settledSummaryKeysRef.current.add(key);
             const nextSummaries = upsertVisibleTaskSummary(
               proSummariesRef.current,
@@ -1944,6 +1969,7 @@ export function GlobalTaskModeView({
         return;
       }
       const res = await summarizeLiveOverviewViaNativePro(overviewCallItems, locale, {
+        serial: true,
         maxSummaryCharacters: LIVE_OVERVIEW_MAX_SUMMARY_CHARACTERS,
         signal: abortController.signal,
         shouldStart: () => !isOverviewStale(),

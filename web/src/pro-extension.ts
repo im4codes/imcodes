@@ -424,6 +424,8 @@ export interface NativeProTaskSummaryResult {
 export interface NativeProTaskSummaryCallOptions {
   signal?: AbortSignal;
   shouldStart?: () => boolean;
+  /** Share Task Mode's strict 1-in-flight serial slot pool across card and overview calls. */
+  serial?: boolean;
 }
 
 export interface NativeProLiveOverviewCallOptions extends NativeProTaskSummaryCallOptions {
@@ -447,32 +449,47 @@ interface InFlightSummaryEntry {
   cancelQueuedWaiter?: () => void;
 }
 
-interface TaskSummaryScope {
+interface TaskSummarySlotPool {
   plugin: NativeProPluginContract | null;
   disposed: boolean;
+  activeCount: number;
+  maxConcurrent: number;
+  waitQueue: TaskSummaryWaiter[];
+}
+
+interface TaskSummaryScope extends TaskSummarySlotPool {
   cache: Map<string, string>;
   cooldown: Map<string, number>;
   inFlight: Map<string, InFlightSummaryEntry>;
   nativeInFlight: Set<string>;
-  activeCount: number;
-  waitQueue: TaskSummaryWaiter[];
+}
+
+function createSlotPool(
+  plugin: NativeProPluginContract | null = null,
+  maxConcurrent: number = TASK_SUMMARY_MAX_CONCURRENT,
+): TaskSummarySlotPool {
+  return {
+    plugin,
+    disposed: false,
+    activeCount: 0,
+    maxConcurrent,
+    waitQueue: [],
+  };
 }
 
 function createTaskSummaryScope(plugin: NativeProPluginContract | null = null): TaskSummaryScope {
   return {
-    plugin,
-    disposed: false,
+    ...createSlotPool(plugin, TASK_SUMMARY_MAX_CONCURRENT),
     cache: new Map<string, string>(),
     cooldown: new Map<string, number>(),
     inFlight: new Map<string, InFlightSummaryEntry>(),
     nativeInFlight: new Set<string>(),
-    activeCount: 0,
-    waitQueue: [],
   };
 }
 
 let taskSummaryScope: TaskSummaryScope = createTaskSummaryScope(null);
 let liveOverviewScope: TaskSummaryScope = createTaskSummaryScope(null);
+let taskModeSerialPool: TaskSummarySlotPool = createSlotPool(null, 1);
 
 function fnv1aHex(text: string): string {
   let h1 = 0x811c9dc5;
@@ -506,6 +523,15 @@ function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSi
   map.set(key, value);
 }
 
+function disposeSlotPool(pool: TaskSummarySlotPool, maxConcurrent: number): TaskSummarySlotPool {
+  pool.disposed = true;
+  const queued = pool.waitQueue.splice(0, pool.waitQueue.length);
+  for (const waiter of queued) {
+    waiter.onCancel();
+  }
+  return createSlotPool(null, maxConcurrent);
+}
+
 function disposeSummaryScope(scope: TaskSummaryScope): TaskSummaryScope {
   scope.disposed = true;
   const queued = scope.waitQueue.splice(0, scope.waitQueue.length);
@@ -518,6 +544,7 @@ function disposeSummaryScope(scope: TaskSummaryScope): TaskSummaryScope {
 function clearTaskSummaryState(): void {
   taskSummaryScope = disposeSummaryScope(taskSummaryScope);
   liveOverviewScope = disposeSummaryScope(liveOverviewScope);
+  taskModeSerialPool = disposeSlotPool(taskModeSerialPool, 1);
 }
 
 export function resetNativeProTaskSummaryCacheForTesting(): void {
@@ -538,17 +565,24 @@ function ensureLiveOverviewPluginScope(plugin: NativeProPluginContract | null): 
   return liveOverviewScope;
 }
 
-function releaseTaskSummarySlot(scope: TaskSummaryScope): void {
-  scope.activeCount = Math.max(0, scope.activeCount - 1);
-  if (scope.disposed) return;
-  while (scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT && scope.waitQueue.length > 0) {
-    const next = scope.waitQueue.shift();
+function ensureTaskModeSerialPool(plugin: NativeProPluginContract | null): TaskSummarySlotPool {
+  if (plugin === taskModeSerialPool.plugin) return taskModeSerialPool;
+  taskModeSerialPool = disposeSlotPool(taskModeSerialPool, 1);
+  taskModeSerialPool.plugin = plugin;
+  return taskModeSerialPool;
+}
+
+function releaseTaskSummarySlot(pool: TaskSummarySlotPool): void {
+  pool.activeCount = Math.max(0, pool.activeCount - 1);
+  if (pool.disposed) return;
+  while (pool.activeCount < pool.maxConcurrent && pool.waitQueue.length > 0) {
+    const next = pool.waitQueue.shift();
     if (!next) break;
     if (next.isCancelled()) {
       next.onCancel();
       continue;
     }
-    scope.activeCount += 1;
+    pool.activeCount += 1;
     next.onGranted();
   }
 }
@@ -556,21 +590,21 @@ function releaseTaskSummarySlot(scope: TaskSummaryScope): void {
 type SlotAcquireOutcome = 'acquired' | 'cancelled' | 'rejected';
 
 function acquireTaskSummarySlot(
-  scope: TaskSummaryScope,
+  pool: TaskSummarySlotPool,
   timeoutMs: number,
   options?: {
     isCancelled?: () => boolean;
     setCancelHook?: (fn: (() => void) | undefined) => void;
   },
 ): Promise<SlotAcquireOutcome> {
-  if (scope.disposed || options?.isCancelled?.()) {
+  if (pool.disposed || options?.isCancelled?.()) {
     return Promise.resolve('cancelled');
   }
-  if (scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT) {
-    scope.activeCount += 1;
+  if (pool.activeCount < pool.maxConcurrent) {
+    pool.activeCount += 1;
     return Promise.resolve('acquired');
   }
-  if (scope.waitQueue.length >= TASK_SUMMARY_WAIT_QUEUE_MAX || timeoutMs <= 0) {
+  if (pool.waitQueue.length >= TASK_SUMMARY_WAIT_QUEUE_MAX || timeoutMs <= 0) {
     return Promise.resolve('rejected');
   }
   return new Promise<SlotAcquireOutcome>((resolve) => {
@@ -582,14 +616,14 @@ function acquireTaskSummarySlot(
         clearTimeout(waitTimer);
         waitTimer = null;
       }
-      const idx = scope.waitQueue.indexOf(waiter);
-      if (idx >= 0) scope.waitQueue.splice(idx, 1);
+      const idx = pool.waitQueue.indexOf(waiter);
+      if (idx >= 0) pool.waitQueue.splice(idx, 1);
     };
     const waiter: TaskSummaryWaiter = {
-      isCancelled: () => scope.disposed || Boolean(options?.isCancelled?.()),
+      isCancelled: () => pool.disposed || Boolean(options?.isCancelled?.()),
       onGranted: () => {
         if (settled) {
-          releaseTaskSummarySlot(scope);
+          releaseTaskSummarySlot(pool);
           return;
         }
         settled = true;
@@ -612,7 +646,7 @@ function acquireTaskSummarySlot(
       cleanup();
       resolve('rejected');
     }, timeoutMs);
-    scope.waitQueue.push(waiter);
+    pool.waitQueue.push(waiter);
   });
 }
 
@@ -702,23 +736,27 @@ async function runCachedNativeProSummary(
   };
   options?.signal?.addEventListener('abort', onAbort, { once: true });
 
+  const slotPool: TaskSummarySlotPool = options?.serial
+    ? ensureTaskModeSerialPool(scope.plugin)
+    : scope;
+
   const promise = (async (): Promise<NativeProTaskSummaryResult> => {
     let slotOutcome: SlotAcquireOutcome;
-    if (scope.disposed || !entry.hasActiveSubscriber()) {
+    if (scope.disposed || slotPool.disposed || !entry.hasActiveSubscriber()) {
       slotOutcome = 'cancelled';
-    } else if (scope.activeCount < TASK_SUMMARY_MAX_CONCURRENT) {
-      scope.activeCount += 1;
+    } else if (slotPool.activeCount < slotPool.maxConcurrent) {
+      slotPool.activeCount += 1;
       slotOutcome = 'acquired';
     } else {
-      slotOutcome = await acquireTaskSummarySlot(scope, deadline - Date.now(), {
-        isCancelled: () => !entry.hasActiveSubscriber(),
+      slotOutcome = await acquireTaskSummarySlot(slotPool, deadline - Date.now(), {
+        isCancelled: () => scope.disposed || !entry.hasActiveSubscriber(),
         setCancelHook: (fn) => {
           entry.cancelQueuedWaiter = fn;
         },
       });
     }
-    if (slotOutcome !== 'acquired' || scope.disposed || !entry.hasActiveSubscriber()) {
-      if (slotOutcome === 'acquired') releaseTaskSummarySlot(scope);
+    if (slotOutcome !== 'acquired' || scope.disposed || slotPool.disposed || !entry.hasActiveSubscriber()) {
+      if (slotOutcome === 'acquired') releaseTaskSummarySlot(slotPool);
       // Stale/aborted queued items never invoke native and never write cooldown so re-entering viewport stays immediate.
       if (slotOutcome === 'rejected' && !scope.disposed) {
         setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
@@ -737,7 +775,7 @@ async function runCachedNativeProSummary(
     // Slot ownership and same-key single-flight stay bound to the real native promise settlement.
     const nativeExecution = rawCallPromise.finally(() => {
       scope.nativeInFlight.delete(key);
-      releaseTaskSummarySlot(scope);
+      releaseTaskSummarySlot(slotPool);
     });
     void nativeExecution.catch(() => undefined);
 
