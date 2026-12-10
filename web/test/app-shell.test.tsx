@@ -22004,9 +22004,30 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 20000);
 
-  it('shows PC shortcut onboarding hint instead of pinch hint on touchscreen desktops, respects custom and unbound overrides, and dismisses permanently on shortcut or click', async () => {
+  it('shows PC shortcut onboarding hint instead of pinch hint on coarse touchscreen Windows PCs, respects custom and unbound overrides, and dismisses permanently on shortcut', async () => {
+    const origUserAgent = navigator.userAgent;
+    const origPlatformDescriptor = Object.getOwnPropertyDescriptor(navigator, 'platform');
     const origMaxTouchPointsDescriptor = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints');
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(navigator, 'userAgent', {
+      value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36',
+      configurable: true,
+    });
+    Object.defineProperty(navigator, 'platform', { value: 'Win32', configurable: true });
     Object.defineProperty(navigator, 'maxTouchPoints', { value: 10, configurable: true });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: (query: string) => ({
+        matches: query === '(pointer: coarse)',
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }),
+    });
     (window as { ontouchstart?: unknown }).ontouchstart = null;
     auditI18nKeys['taskMode.shortcut_hint'] = 'Press {{shortcut}} for Task Mode';
 
@@ -22097,11 +22118,18 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
       expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();
     } finally {
+      Object.defineProperty(navigator, 'userAgent', { value: origUserAgent, configurable: true });
+      if (origPlatformDescriptor) {
+        Object.defineProperty(navigator, 'platform', origPlatformDescriptor);
+      } else {
+        delete (navigator as { platform?: string }).platform;
+      }
       if (origMaxTouchPointsDescriptor) {
         Object.defineProperty(navigator, 'maxTouchPoints', origMaxTouchPointsDescriptor);
       } else {
         delete (navigator as { maxTouchPoints?: number }).maxTouchPoints;
       }
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: origMatchMedia });
       delete (window as { ontouchstart?: unknown }).ontouchstart;
       globalTaskModeStore.clearSessionState();
       localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
@@ -22109,7 +22137,24 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 20000);
 
-  it('dismisses PC shortcut onboarding hint permanently when clicked', async () => {
+  it('shows PC shortcut onboarding hint and keeps Ctrl+Shift+T active in coarse-pointer Electron PC App, and dismisses permanently when clicked', async () => {
+    const origMaxTouchPointsDescriptor = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints');
+    const origMatchMedia = window.matchMedia;
+    (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = { isElectron: true };
+    Object.defineProperty(navigator, 'maxTouchPoints', { value: 10, configurable: true });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: (query: string) => ({
+        matches: query === '(pointer: coarse)',
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }),
+    });
     auditI18nKeys['taskMode.shortcut_hint'] = 'Press {{shortcut}} for Task Mode';
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
@@ -22138,10 +22183,31 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
       const hint = await screen.findByTestId('pinch-task-mode-hint');
       expect(hint.getAttribute('data-hint-mode')).toBe('shortcut');
+      expect(hint.querySelector('.pinch-task-mode-hint-finger')).toBeNull();
       fireEvent.click(hint);
       await waitFor(() => expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull());
       expect(localStorage.getItem(PINCH_TASK_MODE_HINT_USED_KEY)).toBe('1');
+
+      // Ctrl+Shift+T still works in coarse-pointer Electron PC App
+      const shortcutEvt = new KeyboardEvent('keydown', {
+        key: 'T',
+        code: 'KeyT',
+        ctrlKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(shortcutEvt);
+      expect(shortcutEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('global-task-mode-overlay')).toBeTruthy());
     } finally {
+      delete (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__;
+      if (origMaxTouchPointsDescriptor) {
+        Object.defineProperty(navigator, 'maxTouchPoints', origMaxTouchPointsDescriptor);
+      } else {
+        delete (navigator as { maxTouchPoints?: number }).maxTouchPoints;
+      }
+      Object.defineProperty(window, 'matchMedia', { configurable: true, value: origMatchMedia });
       globalTaskModeStore.clearSessionState();
       localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
       view.unmount();

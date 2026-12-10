@@ -1,4 +1,10 @@
-import { isNativeMacDesktop, NATIVE_HOST_EVENT, type NativeHostInfo } from './native-platform.js';
+import {
+  isNativeMacDesktop,
+  isPcAppDesktop,
+  NATIVE_HOST_EVENT,
+  type NativeHostInfo,
+  type PcAppBridge,
+} from './native-platform.js';
 
 /** Phone/tablet detection used by the app shell. */
 export function isMobileUserAgent(userAgent: string = typeof navigator === 'undefined' ? '' : navigator.userAgent): boolean {
@@ -13,8 +19,10 @@ export type MobileLayoutOptions = {
   native?: boolean;
   nativePlatform?: string;
   platform?: string;
+  userAgentDataPlatform?: string;
   hoverFinePointer?: boolean;
   nativeHost?: NativeHostInfo | null;
+  pcApp?: PcAppBridge | null;
 };
 
 /**
@@ -28,11 +36,17 @@ export function isMobileDevice(options: MobileLayoutOptions = {}): boolean {
   const runtime = globalThis as typeof globalThis & {
     Capacitor?: { isNativePlatform?: () => boolean; getPlatform?: () => string };
     __IMCODES_NATIVE_HOST__?: NativeHostInfo;
+    __IMCODES_PC_APP__?: PcAppBridge;
   };
   const capacitor = runtime.Capacitor;
   const native = options.native ?? Boolean(capacitor?.isNativePlatform?.());
   const nativePlatform = options.nativePlatform ?? capacitor?.getPlatform?.();
-  const platform = options.platform ?? (typeof navigator === 'undefined' ? undefined : navigator.platform);
+  const hasExplicitDeviceOverride = options.userAgent !== undefined || options.platform !== undefined;
+  const platform = options.platform ?? (hasExplicitDeviceOverride || typeof navigator === 'undefined' ? undefined : navigator.platform);
+  const navUaData = !hasExplicitDeviceOverride && typeof navigator !== 'undefined'
+    ? (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData
+    : undefined;
+  const uaDataPlatform = options.userAgentDataPlatform ?? navUaData?.platform;
 
   const macDesktop = isNativeMacDesktop({
     capacitor: {
@@ -43,7 +57,7 @@ export function isMobileDevice(options: MobileLayoutOptions = {}): boolean {
       userAgent,
       platform,
       maxTouchPoints,
-      userAgentData: typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { userAgentData?: { platform?: string } }).userAgentData,
+      userAgentData: uaDataPlatform !== undefined ? { platform: uaDataPlatform } : navUaData,
     },
     matchMedia: typeof options.hoverFinePointer === 'boolean'
       ? (query: string) => ({ matches: query === '(hover: hover) and (pointer: fine)' ? options.hoverFinePointer! : false })
@@ -53,10 +67,28 @@ export function isMobileDevice(options: MobileLayoutOptions = {}): boolean {
   });
   if (macDesktop) return false;
 
+  const pcAppBridge = options.pcApp !== undefined ? options.pcApp : runtime.__IMCODES_PC_APP__;
+  const pcAppDesktop = !native && (
+    isPcAppDesktop({
+      pcApp: pcAppBridge,
+      navigator: { userAgent, platform, maxTouchPoints, userAgentData: uaDataPlatform !== undefined ? { platform: uaDataPlatform } : navUaData },
+    })
+    || /\bElectron\//i.test(userAgent)
+  );
+  if (pcAppDesktop) return false;
+
   if (native || isMobileUserAgent(userAgent)) return true;
   // iPadOS desktop-class Safari identifies as Macintosh but still exposes a
   // multi-touch surface. Treat it as mobile regardless of its CSS width.
   if (maxTouchPoints > 1 && /Macintosh|Mac OS X/i.test(userAgent)) return true;
+
+  // Windows touchscreen laptops / 2-in-1s in tablet mode often report pointer: coarse
+  // and maxTouchPoints > 0; keep them in the PC desktop shell.
+  const windowsDesktop = (/Windows NT/i.test(userAgent) && !/Windows Phone/i.test(userAgent))
+    || /^Win(?:32|64|dows)$/i.test(platform ?? '')
+    || /^Windows$/i.test(uaDataPlatform ?? '');
+  if (windowsDesktop) return false;
+
   const coarse = options.pointerCoarse ?? (typeof window !== 'undefined' && typeof window.matchMedia === 'function'
     ? window.matchMedia('(pointer: coarse)').matches
     : false);
