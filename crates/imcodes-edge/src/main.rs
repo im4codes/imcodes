@@ -1370,6 +1370,9 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let _ = upgrade::cleanup_stale_deleted_upgrade_artifacts(
+        cfg.binary_path.as_deref().unwrap_or(&current_exe),
+    );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_tx = shutdown_tx.clone();
@@ -1503,15 +1506,22 @@ async fn main() {
     {
         ConnectionExitReason::Shutdown => {
             let _ = shutdown_tx_cleanup.send(true);
-            let _ = tokio::time::timeout(
-                tokio::time::Duration::from_secs(2),
-                bridge_cleanup.shutdown_for_upgrade(),
-            )
+            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), async {
+                let rd = bridge_cleanup.shutdown_for_upgrade();
+                let panel = async {
+                    let _ = panel_task.await;
+                };
+                let sidecar = async {
+                    if let Some(task) = sidecar_task {
+                        let _ = task.await;
+                    }
+                };
+                let (_rd_res, (), ()) = tokio::join!(rd, panel, sidecar);
+            })
             .await;
-            let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), panel_task).await;
-            if let Some(task) = sidecar_task {
-                let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
-            }
+            // Exit explicitly instead of falling into tokio Runtime::drop(), which would block
+            // indefinitely on any lingering spawn_blocking worker thread.
+            std::process::exit(0);
         }
         ConnectionExitReason::PermanentClose { code, reason } => {
             let _ = shutdown_tx_cleanup.send(true);

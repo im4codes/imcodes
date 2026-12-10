@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_HEALTH_VERIFY_TIMEOUT_MS: u64 = 20_000;
 pub const DEFAULT_VERSION_PROBE_TIMEOUT_MS: u64 = 5_000;
+const POST_UPGRADE_HARD_EXIT_TIMEOUT: Duration = Duration::from_secs(3);
 #[allow(dead_code)]
 pub const WINDOWS_HEALTH_VERIFY_TIMEOUT_MS: u64 = 90_000;
 #[allow(dead_code)]
@@ -156,6 +157,82 @@ pub fn build_upgrade_blocked_message(reason: &str, target_version: Option<&str>)
 
 pub fn manifest_path_for_executable(exe: &Path) -> PathBuf {
     PathBuf::from(format!("{}.manifest.json", exe.display()))
+}
+
+fn is_superseded_upgrade_backup_name(file_name: &str) -> bool {
+    file_name.contains(CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX)
+}
+
+fn base_executable_name_for_cleanup(exe: &Path) -> Option<String> {
+    let name = exe.file_name()?.to_string_lossy();
+    let trimmed = name.strip_suffix(" (deleted)").unwrap_or(&name);
+    let base = match trimmed.find(CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX) {
+        Some(idx) => &trimmed[..idx],
+        None => trimmed,
+    };
+    if base.is_empty() {
+        None
+    } else {
+        Some(base.to_string())
+    }
+}
+
+fn is_stale_deleted_upgrade_artifact_name(file_name: &str, base_exe_name: &str) -> bool {
+    let prefix = format!("{base_exe_name}{CONTROLLED_NODE_UPGRADE_BACKUP_SUFFIX}");
+    file_name.starts_with(&prefix) && file_name.contains(" (deleted)")
+}
+
+/// Removes stale `<exe>.upgrade-old (deleted)*` artifacts left by unexited legacy daemons
+/// while preserving any legitimate `<exe>.upgrade-old` rollback backup intact.
+pub fn cleanup_stale_deleted_upgrade_artifacts(exe: &Path) -> usize {
+    let Some(parent) = exe.parent() else {
+        return 0;
+    };
+    let Some(base_name) = base_executable_name_for_cleanup(exe) else {
+        return 0;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_stale_deleted_upgrade_artifact_name(&name_str, &base_name)
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Normalizes a raw `current_exe` path for self-upgrade and refuses already-superseded
+/// `.upgrade-old` binaries or nested/path `" (deleted)"` markers so self-upgrade can never
+/// materialize `*.upgrade-old (deleted)*` files on disk.
+pub fn resolve_safe_upgrade_target_exe(raw_exe: &Path) -> Result<PathBuf, &'static str> {
+    let file_name = raw_exe.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if is_superseded_upgrade_backup_name(file_name) {
+        return Err("superseded_upgrade_old_binary");
+    }
+    let raw_str = raw_exe.to_string_lossy();
+    let normalized = if let Some(stripped) = raw_str.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        raw_exe.to_path_buf()
+    };
+    let norm_str = normalized.to_string_lossy();
+    let norm_name = normalized
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if norm_name.is_empty()
+        || is_superseded_upgrade_backup_name(norm_name)
+        || norm_str.contains(" (deleted)")
+    {
+        return Err("invalid_current_exe");
+    }
+    Ok(normalized)
 }
 
 pub fn parse_and_validate_artifact_headers(
@@ -668,6 +745,20 @@ fn replace_relaunch_and_verify_health_with_mode(
     if systemd_exec_handoff {
         crate::service::ensure_linux_systemd_kill_mode_process();
     }
+
+    if resolve_safe_upgrade_target_exe(target_exe).as_deref() != Ok(target_exe) {
+        if let Some(dir) = staging_dir_to_clean {
+            let _ = fs::remove_dir_all(dir);
+        }
+        return Err(persist_handoff_failure(
+            upgrade_result_path,
+            expected_version,
+            false,
+            "invalid_target_exe",
+            result_lock,
+        ));
+    }
+    let _ = cleanup_stale_deleted_upgrade_artifacts(target_exe);
 
     let backup_path = PathBuf::from(format!(
         "{}{}",
@@ -2795,6 +2886,8 @@ pub struct UpgradeCoordinator {
     deferred_target: Arc<Mutex<Option<String>>>,
     result_lock: Arc<std::sync::Mutex<()>>,
     ack_fifo: Arc<std::sync::Mutex<VecDeque<String>>>,
+    post_upgrade_exit_delay: Duration,
+    exit_handler: Arc<dyn Fn(i32) + Send + Sync>,
 }
 
 async fn wait_auth_revoked(auth_rx: &mut watch::Receiver<bool>) {
@@ -2815,6 +2908,10 @@ impl UpgradeCoordinator {
         bridge: Arc<dyn RemoteDesktopBridge>,
     ) -> Self {
         let (in_flight_tx, in_flight_rx) = watch::channel(false);
+        #[cfg(not(test))]
+        let exit_handler: Arc<dyn Fn(i32) + Send + Sync> = Arc::new(|code| std::process::exit(code));
+        #[cfg(test)]
+        let exit_handler: Arc<dyn Fn(i32) + Send + Sync> = Arc::new(|_code| {});
         Self {
             cfg,
             cred,
@@ -2825,7 +2922,35 @@ impl UpgradeCoordinator {
             deferred_target: Arc::new(Mutex::new(None)),
             result_lock: Arc::new(std::sync::Mutex::new(())),
             ack_fifo: Arc::new(std::sync::Mutex::new(VecDeque::new())),
+            post_upgrade_exit_delay: POST_UPGRADE_HARD_EXIT_TIMEOUT,
+            exit_handler,
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn with_exit_watchdog_for_test(
+        mut self,
+        delay: Duration,
+        handler: Arc<dyn Fn(i32) + Send + Sync>,
+    ) -> Self {
+        self.post_upgrade_exit_delay = delay;
+        self.exit_handler = handler;
+        self
+    }
+
+    fn trigger_post_upgrade_shutdown(&self, shutdown_tx: &watch::Sender<bool>) {
+        let _ = shutdown_tx.send(true);
+        let delay = self.post_upgrade_exit_delay;
+        let exit_fn = Arc::clone(&self.exit_handler);
+        // Independent OS watchdog guarantees the superseded process terminates even if
+        // async shutdown tasks, sockets, or spawn_blocking threads stall.
+        let _ = std::thread::Builder::new()
+            .name("imcodes-upgrade-exit-watchdog".to_string())
+            .spawn(move || {
+                std::thread::sleep(delay);
+                exit_fn(0);
+            });
     }
 
     pub async fn wait_idle(&self) {
@@ -3147,7 +3272,7 @@ impl UpgradeCoordinator {
             return Err(block(e, Some(&resolved_version)));
         }
 
-        let current_exe = self
+        let raw_current_exe = self
             .cfg
             .binary_path
             .clone()
@@ -3156,6 +3281,11 @@ impl UpgradeCoordinator {
                 let _ = fs::remove_dir_all(&staging_dir);
                 block("missing_current_exe".to_string(), Some(&resolved_version))
             })?;
+        let _ = cleanup_stale_deleted_upgrade_artifacts(&raw_current_exe);
+        let current_exe = resolve_safe_upgrade_target_exe(&raw_current_exe).map_err(|reason| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            block(reason.to_string(), Some(&resolved_version))
+        })?;
 
         if !*auth_rx.borrow() {
             let _ = fs::remove_dir_all(&staging_dir);
@@ -3252,7 +3382,7 @@ impl UpgradeCoordinator {
             })?;
             return match launch_res {
                 Ok(()) => {
-                    let _ = shutdown_tx.send(true);
+                    self.trigger_post_upgrade_shutdown(shutdown_tx);
                     Ok(())
                 }
                 Err(reason) => {
@@ -3301,7 +3431,7 @@ impl UpgradeCoordinator {
                 })?;
                 return match launch_res {
                     Ok(()) => {
-                        let _ = shutdown_tx.send(true);
+                        self.trigger_post_upgrade_shutdown(shutdown_tx);
                         Ok(())
                     }
                     Err(reason) => {
@@ -3366,7 +3496,7 @@ impl UpgradeCoordinator {
             })?;
             match handle_res {
                 Ok(()) => {
-                    let _ = shutdown_tx.send(true);
+                    self.trigger_post_upgrade_shutdown(shutdown_tx);
                     Ok(())
                 }
                 Err(failure) => {
@@ -5854,6 +5984,238 @@ imcodes_pid_matches_target {cpid}
                 "mismatch for {label}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_safe_upgrade_target_exe_guards_deleted_and_upgrade_old_chaining() {
+        assert_eq!(
+            resolve_safe_upgrade_target_exe(Path::new("/etc/imcodes/node/imcodes-node")),
+            Ok(PathBuf::from("/etc/imcodes/node/imcodes-node"))
+        );
+        assert_eq!(
+            resolve_safe_upgrade_target_exe(Path::new("/etc/imcodes/node/imcodes-node (deleted)")),
+            Ok(PathBuf::from("/etc/imcodes/node/imcodes-node"))
+        );
+        assert_eq!(
+            resolve_safe_upgrade_target_exe(Path::new(
+                "/etc/imcodes/node/imcodes-node.upgrade-old"
+            )),
+            Err("superseded_upgrade_old_binary")
+        );
+        assert_eq!(
+            resolve_safe_upgrade_target_exe(Path::new(
+                "/etc/imcodes/node/imcodes-node.upgrade-old (deleted)"
+            )),
+            Err("superseded_upgrade_old_binary")
+        );
+        assert_eq!(
+            resolve_safe_upgrade_target_exe(Path::new(
+                "/etc/imcodes/node/imcodes-node.upgrade-old (deleted).upgrade-old (deleted)"
+            )),
+            Err("superseded_upgrade_old_binary")
+        );
+        assert_eq!(
+            resolve_safe_upgrade_target_exe(Path::new(
+                "/etc/imcodes/node/imcodes-node (deleted) (deleted)"
+            )),
+            Err("invalid_current_exe")
+        );
+        assert_eq!(
+            resolve_safe_upgrade_target_exe(Path::new(
+                "/etc/imcodes (deleted)/node/imcodes-node"
+            )),
+            Err("invalid_current_exe")
+        );
+
+        let dir = std::env::temp_dir().join(format!("imcodes_deleted_guard_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let bad_target = dir.join("imcodes-node.upgrade-old (deleted)");
+        let staged = dir.join("staged-bin");
+        fs::write(&bad_target, b"old").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        let err = replace_relaunch_and_verify_health(
+            &bad_target,
+            &staged,
+            "1.2.3",
+            &dir.join("health-lease.json"),
+            &dir.join("last-upgrade-result.json"),
+            &[],
+            500,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err, "invalid_target_exe");
+        assert!(!dir.join("imcodes-node.upgrade-old (deleted).upgrade-old").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_deleted_upgrade_artifacts_removes_deleted_but_keeps_valid_backup() {
+        let dir = std::env::temp_dir().join(format!("imcodes_cleanup_del_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("imcodes-node");
+        let valid_backup = dir.join("imcodes-node.upgrade-old");
+        let valid_manifest = dir.join("imcodes-node.manifest.json");
+        let stale_1 = dir.join("imcodes-node.upgrade-old (deleted)");
+        let stale_2 = dir.join("imcodes-node.upgrade-old (deleted).manifest.json");
+        let stale_3 = dir.join("imcodes-node.upgrade-old (deleted).upgrade-old (deleted)");
+        let unrelated = dir.join("other-tool.upgrade-old (deleted)");
+
+        for p in [
+            &exe,
+            &valid_backup,
+            &valid_manifest,
+            &stale_1,
+            &stale_2,
+            &stale_3,
+            &unrelated,
+        ] {
+            fs::write(p, b"x").unwrap();
+        }
+
+        let removed = cleanup_stale_deleted_upgrade_artifacts(&exe);
+        assert_eq!(removed, 3);
+        assert!(exe.exists());
+        assert!(valid_backup.exists(), "normal .upgrade-old rollback backup must stay intact");
+        assert!(valid_manifest.exists());
+        assert!(unrelated.exists());
+        assert!(!stale_1.exists());
+        assert!(!stale_2.exists());
+        assert!(!stale_3.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn upgrade_handoff_success_triggers_shutdown_and_hard_exit_watchdog_while_failure_cancels() {
+        let dir = std::env::temp_dir().join(format!("imcodes_watchdog_upg_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let target_exe = dir.join("imcodes-edge-linux");
+        fs::write(&target_exe, b"#!/bin/sh\necho 0.0.1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target_exe, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Pre-existing stale (deleted) artifact must be cleaned automatically on successful upgrade.
+        let stale_deleted = dir.join("imcodes-edge-linux.upgrade-old (deleted)");
+        fs::write(&stale_deleted, b"stale").unwrap();
+
+        let ver = "2026.12.9999";
+        let script = format!(
+            "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then\n\
+  echo {ver}\n\
+  exit 0\n\
+fi\n\
+state_dir=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  if [ \"$1\" = \"--state-dir\" ]; then\n\
+    state_dir=\"$2\"\n\
+    shift 2\n\
+    continue\n\
+  fi\n\
+  shift\n\
+done\n\
+ts=$(( $(date +%s) * 1000 + 2000 ))\n\
+printf '{{\"version\":1,\"pid\":%s,\"updatedAt\":%s}}' \"$$\" \"$ts\" > \"$state_dir/health-lease.json\"\n\
+sleep 2\n"
+        );
+        let payload = script.into_bytes();
+        let hdrs_block = http_artifact_headers_block("linux", "imcodes-edge-linux", ver, &payload);
+
+        let mode_404 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mode_srv = mode_404.clone();
+        let payload_srv = payload.clone();
+        let (addr, srv_handle) = spawn_http_mock_server(move |_req, _hdrs| {
+            let mode_srv = mode_srv.clone();
+            let hdrs_block = hdrs_block.clone();
+            let payload_srv = payload_srv.clone();
+            async move {
+                if mode_srv.load(std::sync::atomic::Ordering::Acquire) {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ngone".to_vec()
+                } else {
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\n{hdrs_block}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&payload_srv);
+                    out
+                }
+            }
+        })
+        .await;
+
+        let exit_codes = Arc::new(std::sync::Mutex::new(Vec::<i32>::new()));
+        let exit_codes_cb = exit_codes.clone();
+        let cfg = make_test_edge_config(&dir, Some(target_exe.clone()));
+        let cred = make_test_cred(format!("http://{addr}"));
+        let coord = UpgradeCoordinator::new(
+            cfg.clone(),
+            Arc::new(Mutex::new(cred)),
+            Arc::new(AllowUpgradeBridge),
+        )
+        .with_exit_watchdog_for_test(
+            Duration::from_millis(40),
+            Arc::new(move |code| {
+                exit_codes_cb.lock().unwrap().push(code);
+            }),
+        );
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Failed upgrade keeps process alive and never triggers shutdown or exit watchdog.
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": ver }),
+                out_tx.clone(),
+                shutdown_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let blocked = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked["type"], "daemon.upgrade_blocked");
+        coord.wait_idle().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!*shutdown_rx.borrow());
+        assert!(exit_codes.lock().unwrap().is_empty());
+
+        // 2. Successful upgrade sends shutdown_tx AND fires the bounded hard-exit watchdog thread.
+        mode_404.store(false, std::sync::atomic::Ordering::Release);
+        coord
+            .handle_command(
+                &json!({ "type": "daemon.upgrade", "targetVersion": ver }),
+                out_tx,
+                shutdown_tx,
+                auth_rx,
+            )
+            .await;
+        coord.wait_idle().await;
+        assert!(*shutdown_rx.borrow(), "shutdown_tx must be true on handoff success");
+        assert!(!stale_deleted.exists(), "stale (deleted) artifact must be cleaned");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if !exit_codes.lock().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "hard-exit watchdog thread failed to fire"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(*exit_codes.lock().unwrap(), vec![0]);
+
+        srv_handle.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

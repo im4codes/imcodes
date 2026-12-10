@@ -445,6 +445,27 @@ pub async fn run_ws_loop_with_state(
     .await
 }
 
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn sleep_or_shutdown(rx: &mut watch::Receiver<bool>, dur: Duration) -> bool {
+    if *rx.borrow_and_update() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => *rx.borrow_and_update(),
+        _ = wait_for_shutdown(rx) => true,
+    }
+}
+
 async fn close_all_terminals_checked(tm: &MachineTerminalManager, reason: &str) {
     let remaining = tm.close_all(reason).await;
     if remaining > 0 {
@@ -481,8 +502,14 @@ async fn run_ws_loop_with_heartbeat(
 
     loop {
         if *shutdown_rx.borrow() {
+            bridge.shutdown();
             exec_worker.cancel_all().await;
-            close_all_terminals_checked(&terminal_manager, "shutdown").await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                close_all_terminals_checked(&terminal_manager, "shutdown"),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), upgrader.wait_idle()).await;
             return ConnectionExitReason::Shutdown;
         }
         if let Some(ref tx) = ws_state_tx {
@@ -494,7 +521,10 @@ async fn run_ws_loop_with_heartbeat(
             Ok(u) => u,
             Err(err) => {
                 eprintln!("imcodes-edge: invalid ws url: {err}");
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
+                    bridge.shutdown();
+                    return ConnectionExitReason::Shutdown;
+                }
                 backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                 continue;
             }
@@ -502,7 +532,22 @@ async fn run_ws_loop_with_heartbeat(
 
         let _ = write_liveness_lease(&cfg);
 
-        match tokio_tungstenite::connect_async(&ws_url).await {
+        let connect_res = tokio::select! {
+            res = tokio_tungstenite::connect_async(&ws_url) => res,
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                bridge.shutdown();
+                exec_worker.cancel_all().await;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    close_all_terminals_checked(&terminal_manager, "shutdown"),
+                )
+                .await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), upgrader.wait_idle()).await;
+                return ConnectionExitReason::Shutdown;
+            }
+        };
+
+        match connect_res {
             Ok((ws_stream, _)) => {
                 let (mut ws_sink, mut ws_read) = ws_stream.split();
                 let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
@@ -519,7 +564,10 @@ async fn run_ws_loop_with_heartbeat(
                     Ok(m) => m,
                     Err(e) => {
                         eprintln!("imcodes-edge: failed to initialize port-forward manager: {e}");
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
+                            bridge.shutdown();
+                            return ConnectionExitReason::Shutdown;
+                        }
                         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                         continue;
                     }
@@ -537,7 +585,10 @@ async fn run_ws_loop_with_heartbeat(
                     close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
                     terminal_manager.clear_metered_sink();
                     pf_manager.close_all("ws_disconnected").await;
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
+                        bridge.shutdown();
+                        return ConnectionExitReason::Shutdown;
+                    }
                     backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                     continue;
                 }
@@ -556,7 +607,10 @@ async fn run_ws_loop_with_heartbeat(
                     close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
                     terminal_manager.clear_metered_sink();
                     pf_manager.close_all("ws_disconnected").await;
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
+                        bridge.shutdown();
+                        return ConnectionExitReason::Shutdown;
+                    }
                     backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                     continue;
                 }
@@ -573,18 +627,53 @@ async fn run_ws_loop_with_heartbeat(
                 let mut fence_watch = bridge.upgrade_fence_watch();
 
                 loop {
+                    if *shutdown_rx.borrow() {
+                        let _ = auth_tx.send(false);
+                        bridge.on_disconnected();
+                        bridge.shutdown();
+                        let _ = tokio::time::timeout(Duration::from_millis(750), ws_sink.close())
+                            .await;
+                        exec_worker.cancel_all().await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            close_all_terminals_checked(&terminal_manager, "shutdown"),
+                        )
+                        .await;
+                        terminal_manager.clear_metered_sink();
+                        pf_manager.close_all("shutdown").await;
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            upgrader.wait_idle(),
+                        )
+                        .await;
+                        return ConnectionExitReason::Shutdown;
+                    }
                     tokio::select! {
                         changed = shutdown_rx.changed() => {
                             if changed.is_ok() && *shutdown_rx.borrow() {
                                 let _ = auth_tx.send(false);
                                 bridge.on_disconnected();
                                 bridge.shutdown();
-                                let _ = ws_sink.close().await;
+                                // Bound WS close and worker drains so half-open sockets or
+                                // stalled blocking jobs cannot trap the old process alive.
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(750),
+                                    ws_sink.close(),
+                                )
+                                .await;
                                 exec_worker.cancel_all().await;
-                                close_all_terminals_checked(&terminal_manager, "shutdown").await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    close_all_terminals_checked(&terminal_manager, "shutdown"),
+                                )
+                                .await;
                                 terminal_manager.clear_metered_sink();
                                 pf_manager.close_all("shutdown").await;
-                                upgrader.wait_idle().await;
+                                let _ = tokio::time::timeout(
+                                    Duration::from_secs(2),
+                                    upgrader.wait_idle(),
+                                )
+                                .await;
                                 return ConnectionExitReason::Shutdown;
                             }
                         }
@@ -758,6 +847,11 @@ async fn run_ws_loop_with_heartbeat(
                 close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
                 terminal_manager.clear_metered_sink();
                 pf_manager.close_all("ws_disconnected").await;
+                if *shutdown_rx.borrow() {
+                    bridge.shutdown();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), upgrader.wait_idle()).await;
+                    return ConnectionExitReason::Shutdown;
+                }
                 if let Some(exit) = permanent_close {
                     bridge.shutdown();
                     return exit;
@@ -775,13 +869,10 @@ async fn run_ws_loop_with_heartbeat(
             .subsec_nanos();
         let jitter_pct = 75 + (nanos % 51) as u64;
         let sleep_ms = (backoff_ms * jitter_pct) / 100;
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(sleep_ms)) => {}
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    return ConnectionExitReason::Shutdown;
-                }
-            }
+        if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
+            bridge.shutdown();
+            let _ = tokio::time::timeout(Duration::from_secs(2), upgrader.wait_idle()).await;
+            return ConnectionExitReason::Shutdown;
         }
         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
     }
@@ -2380,6 +2471,57 @@ mod tests {
         let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)
             .await
             .expect("shutdown join timeout")
+            .unwrap();
+        assert_eq!(exit, ConnectionExitReason::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shutdown_exits_promptly_during_reconnect_backoff() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_ws_backoff_shut_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_shut".into(),
+            server_url: format!("http://{unused_addr}"),
+            node_id: Some("1234567890".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let loop_handle = tokio::spawn(run_ws_loop(
+            cfg,
+            cred,
+            bridge,
+            shutdown_rx,
+            shutdown_tx.clone(),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = shutdown_tx.send(true);
+        let exit = tokio::time::timeout(Duration::from_secs(1), loop_handle)
+            .await
+            .expect("run_ws_loop must exit promptly on shutdown during backoff")
             .unwrap();
         assert_eq!(exit, ConnectionExitReason::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
