@@ -152,6 +152,7 @@ import {
   canHandleGlobalNavigationShortcut,
   canHandleOpenSettingsShortcut,
   canHandleReturnToMainWindowShortcut,
+  canHandleSidebarToggleShortcut,
   canHandleToggleRemoteDesktopShortcut,
   canHandleToggleTaskModeShortcut,
   cycleOrderedId,
@@ -164,6 +165,7 @@ import {
   matchSubSessionQuickShortcut,
   matchTaskPairSplitQuickShortcut,
   matchesOpenSettingsShortcut,
+  matchesSidebarToggleShortcut,
   readLegacyTabOrder,
   resolveFocusedKeyboardViewMode,
   resolveKeyboardShortcutSlots,
@@ -171,6 +173,7 @@ import {
   resolveMainTabQuickModifiers,
   resolveSubSessionQuickModifiers,
   resolveTaskPairSplitModifiers,
+  setActiveAppShortcutConfig,
   sortSessionsByTabOrder,
   type KeyboardShortcutOverrides,
   type ShortcutModifierKey,
@@ -11689,20 +11692,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => document.removeEventListener('paste', handler);
   }, [activeSession, connected, defaultViewMode]);
 
-  // Ctrl+B (Cmd+B on Mac) — toggle sidebar collapse (desktop only)
+  // Ctrl+B (Cmd+B on Mac) — toggle sidebar collapse (desktop only, capture priority over xterm)
   useEffect(() => {
     if (isMobile) return;
     const handler = (e: KeyboardEvent) => {
-      if (!(e.ctrlKey || e.metaKey) || e.key !== 'b') return;
-      const el = document.activeElement as HTMLElement | null;
-      const tag = el?.tagName ?? '';
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-      if (el?.isContentEditable) return;
+      if (e.defaultPrevented || isImeComposingKeyEvent(e)) return;
+      if (!matchesSidebarToggleShortcut(e)) return;
+      if (!canHandleSidebarToggleShortcut(e.target, document.activeElement, {
+        isMobile,
+        isComposing: isImeComposingKeyEvent(e),
+        hasBlockingOverlay: hasBlockingNavigationOverlayRef.current,
+      })) {
+        return;
+      }
       e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation?.();
       handleToggleSidebar();
     };
-    document.addEventListener('keydown', handler);
-    return () => document.removeEventListener('keydown', handler);
+    window.addEventListener('keydown', handler, true);
+    return () => window.removeEventListener('keydown', handler, true);
   }, [isMobile, handleToggleSidebar]);
 
   // Mobile sidebar: drag-follow gesture system.
@@ -14893,6 +14902,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   resolvedTaskPairSplitModifiersRef.current = resolvedTaskPairSplitModifiers;
   const resolvedMainTabQuickModifiersRef = useRef(resolvedMainTabQuickModifiers);
   resolvedMainTabQuickModifiersRef.current = resolvedMainTabQuickModifiers;
+  setActiveAppShortcutConfig({
+    slots: resolvedShortcutSlots,
+    subSessionQuickModifiers: resolvedSubSessionQuickModifiers,
+    taskPairSplitModifiers: resolvedTaskPairSplitModifiers,
+    mainTabQuickModifiers: resolvedMainTabQuickModifiers,
+    isMobile,
+    hasBlockingOverlay: hasBlockingNavigationOverlay,
+  });
+  useEffect(() => () => setActiveAppShortcutConfig(null), []);
   tabOrderRef.current = tabOrder;
   pinnedTabsRef.current = pinnedTabs;
   const showTaskModeRef = useRef(showTaskMode);
@@ -15420,6 +15438,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         returnToMainWindowRef.current();
         return;
       }
@@ -15434,6 +15453,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         markPinchHintUsed();
         setShowTaskMode((prev) => !prev);
         return;
@@ -15449,6 +15469,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         if (e.repeat) return;
         if (e.code) {
           suppressedKeyUpCodes.add(e.code);
@@ -15482,11 +15503,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
 
       if (quickSubMatch) {
-        if (!selectedServerIdRef.current || manualDashboardRef.current) return;
+        if (!selectedServerIdRef.current || manualDashboardRef.current || showTaskModeRef.current) return;
         // Active workspace exists: consume Option/Alt+Digit immediately (even if index is out-of-range)
         // so macOS never inserts printable Option characters into the focused composer.
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         const targetSub = orderedVisibleSubSessionsRef.current[quickSubMatch.index];
         if (!targetSub) return;
         lastAutoFocusedRef.current = null;
@@ -15500,7 +15522,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (targetSub.type === 'shell' || targetSub.type === 'script') {
           if (typeof requestAnimationFrame === 'function') {
             requestAnimationFrame(() => {
-              const win = document.querySelector(`.subsession-window[data-subsession-id="${CSS.escape(targetSub.id)}"]`);
+              const win = Array.from(document.querySelectorAll<HTMLElement>('.subsession-window[data-subsession-id]'))
+                .find((el) => el.dataset.subsessionId === targetSub.id) ?? null;
               const xtermInput = win?.querySelector('.xterm-helper-textarea') as HTMLElement | null;
               xtermInput?.focus({ preventScroll: true });
             });
@@ -15510,7 +15533,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
 
       if (pairSplitMatch) {
-        if (!selectedServerIdRef.current || manualDashboardRef.current) return;
+        if (!selectedServerIdRef.current || manualDashboardRef.current || showTaskModeRef.current) return;
         const snapshot = (window as Window & { __imcodesTaskPairSnapshot?: TaskPairConsoleSnapshotDetail }).__imcodesTaskPairSnapshot;
         const orderedRows = resolveOrderedTaskPairRows({
           snapshot,
@@ -15521,6 +15544,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (!targetRow || !isTaskPairSplittable(targetRow.payload)) return;
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         const taskId = String(targetRow.payload.taskId);
         const title = taskPairDisplayTitle(targetRow.payload.title, taskId, targetRow.payload.brief) ?? taskId;
         handlePairSplitRef.current({
@@ -15545,6 +15569,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           // even if out-of-range so macOS Option+Digit cannot fall through to printable characters.
           e.preventDefault();
           e.stopPropagation();
+          e.stopImmediatePropagation?.();
           suppressHoverPreviewsUntilPointerMove();
           const candidate = returnCtx.orderedTabs[mainTabMatch.index];
           if (!candidate) return;
@@ -15581,6 +15606,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // so macOS never inserts printable Option characters into the focused composer.
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         const targetTab = orderedTabsNavRef.current[mainTabMatch.index];
         if (!targetTab) return;
         suppressHoverPreviewsUntilPointerMove();
@@ -15635,13 +15661,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         suppressHoverPreviewsUntilPointerMove();
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation?.();
         return;
       }
 
+      if (showTaskModeRef.current) return;
       if (!navigateTabByStep(matched.action === 'tabNext' ? 1 : -1, shortcutKeycaps)) return;
       suppressHoverPreviewsUntilPointerMove();
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation?.();
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
@@ -15676,6 +15705,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!canHandleOpenSettingsShortcut(e.target, document.activeElement, { isComposing })) return;
       e.preventDefault();
       e.stopPropagation();
+      e.stopImmediatePropagation?.();
       setShowSettingsPage(true);
     };
     window.addEventListener('imcodes:open-settings', onOpenSettings);

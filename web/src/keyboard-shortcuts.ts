@@ -1,3 +1,5 @@
+import { isImeComposingKeyEvent } from './ime-keyboard.js';
+
 export const KEYBOARD_SHORTCUTS_PREF_KEY = 'keyboard_shortcuts_v1';
 export const LEGACY_TAB_ORDER_STORAGE_KEY = 'rcc_tab_order';
 
@@ -748,6 +750,10 @@ export function isComposerInputElement(el: Element | null | undefined): boolean 
   return Boolean(el && typeof (el as HTMLElement).closest === 'function' && (el as HTMLElement).closest('.controls-input'));
 }
 
+export function isXtermHelperElement(el: Element | null | undefined): boolean {
+  return Boolean(el && typeof (el as HTMLElement).closest === 'function' && (el as HTMLElement).closest('.xterm, .xterm-helper-textarea'));
+}
+
 const BLOCKING_DIALOG_SELECTOR = '[aria-modal="true"], [role="dialog"]:not([aria-modal="false"]):not(.feature-announcement), [role="alertdialog"], .modal-overlay, .dialog-backdrop, .dialog-overlay';
 
 function isBlockingDomContextForElement(el: Element | null): boolean {
@@ -755,7 +761,6 @@ function isBlockingDomContextForElement(el: Element | null): boolean {
   const htmlEl = el as HTMLElement;
   if (htmlEl.closest('[data-shortcut-recording="true"]')) return true;
   if (htmlEl.closest(BLOCKING_DIALOG_SELECTOR)) return true;
-  if (htmlEl.closest('.xterm, .xterm-helper-textarea')) return true;
   if (htmlEl.closest('.remote-desktop-canvas, .remote-desktop-panel, [data-remote-desktop-surface="true"]')) return true;
   return false;
 }
@@ -773,12 +778,17 @@ const NON_TEXT_INPUT_TYPES = new Set([
   'submit',
 ]);
 
-function isDisallowedEditableOrFormElement(el: Element | null): boolean {
+function isDisallowedEditableOrFormElement(
+  el: Element | null,
+  options?: { allowXterm?: boolean },
+): boolean {
   if (!el) return false;
   const htmlEl = el as HTMLElement;
   // Composer input `.controls-input` is explicitly allowed for navigation shortcuts
   // because auto-focus places focus there by default.
   if (isComposerInputElement(htmlEl)) return false;
+  // xterm's hidden helper textarea receives shell focus; app shortcuts still win when allowed.
+  if (options?.allowXterm && isXtermHelperElement(htmlEl)) return false;
   const tag = htmlEl.tagName;
   if (tag === 'INPUT') {
     const inputType = ((htmlEl as HTMLInputElement).type || htmlEl.getAttribute?.('type') || 'text').trim().toLowerCase();
@@ -812,9 +822,10 @@ export function hasDomBlockingOverlay(doc: Document | undefined = typeof documen
 }
 
 /**
- * Determine whether a global keyboard navigation shortcut (`serverPrev/Next`, `tabPrev/Next`)
- * should handle this event instead of deferring to forms, modals, shortcut recorders,
- * xterm terminals, or remote desktop capture.
+ * Determine whether a global keyboard navigation shortcut (`serverPrev/Next`, `tabPrev/Next`,
+ * `Alt+1..9`, `Ctrl+1..9`, `Ctrl+Shift+1..9`) should handle this event instead of deferring
+ * to forms, modals, shortcut recorders, or remote desktop capture.
+ * App shortcuts always win over open `.xterm` / terminal panes.
  */
 export function canHandleGlobalNavigationShortcut(
   target: EventTarget | null,
@@ -827,7 +838,6 @@ export function canHandleGlobalNavigationShortcut(
   },
 ): boolean {
   if (options.isMobile || options.isComposing || options.hasBlockingOverlay) return false;
-  if (options.viewMode === 'terminal') return false;
 
   const doc = (activeElement?.ownerDocument ?? (target instanceof Node ? target.ownerDocument : undefined))
     ?? (typeof document !== 'undefined' ? document : undefined);
@@ -840,7 +850,10 @@ export function canHandleGlobalNavigationShortcut(
   if (isBlockingDomContextForElement(targetEl) || isBlockingDomContextForElement(activeElement)) {
     return false;
   }
-  if (isDisallowedEditableOrFormElement(targetEl) || isDisallowedEditableOrFormElement(activeElement)) {
+  if (
+    isDisallowedEditableOrFormElement(targetEl, { allowXterm: true })
+    || isDisallowedEditableOrFormElement(activeElement, { allowXterm: true })
+  ) {
     return false;
   }
   return true;
@@ -951,6 +964,161 @@ export function matchesOpenSettingsShortcut(
   if (e.altKey || e.shiftKey) return false;
   if (isMac ? (!e.metaKey || e.ctrlKey) : (!e.ctrlKey || e.metaKey)) return false;
   return e.key === ',' || e.code === 'Comma';
+}
+
+export function matchesSidebarToggleShortcut(
+  e: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'> & {
+    isComposing?: boolean;
+    keyCode?: number;
+  },
+): boolean {
+  if (e.isComposing || e.keyCode === 229) return false;
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return false;
+  return e.key.toLowerCase() === 'b' || e.code === 'KeyB';
+}
+
+/**
+ * Determine whether `Ctrl+B` / `Cmd+B` sidebar toggle should run. Active inside
+ * workspaces, composers, and `.xterm` terminals, while blocking mobile, IME,
+ * modals, shortcut recording, Remote Desktop surfaces, and non-xterm inputs/editors.
+ */
+export function canHandleSidebarToggleShortcut(
+  target: EventTarget | null,
+  activeElement: Element | null,
+  options: {
+    hasBlockingOverlay?: boolean;
+    isMobile?: boolean;
+    isComposing?: boolean;
+  } = {},
+): boolean {
+  return canHandleGlobalNavigationShortcut(target, activeElement, {
+    hasBlockingOverlay: Boolean(options.hasBlockingOverlay),
+    isMobile: Boolean(options.isMobile),
+    isComposing: options.isComposing,
+  });
+}
+
+export interface ActiveAppShortcutConfig {
+  slots: ResolvedKeyboardShortcutSlots;
+  subSessionQuickModifiers: ShortcutModifierKey[];
+  taskPairSplitModifiers: ShortcutModifierKey[];
+  mainTabQuickModifiers: ShortcutModifierKey[];
+  isMobile: boolean;
+  hasBlockingOverlay: boolean;
+}
+
+let activeAppShortcutConfig: ActiveAppShortcutConfig | null = null;
+
+/** Sync the live App shortcut configuration so TerminalView can reserve active app shortcuts. */
+export function setActiveAppShortcutConfig(config: ActiveAppShortcutConfig | null): void {
+  activeAppShortcutConfig = config;
+}
+
+function getEffectiveAppShortcutConfig(): ActiveAppShortcutConfig {
+  if (activeAppShortcutConfig) return activeAppShortcutConfig;
+  const slots = {} as ResolvedKeyboardShortcutSlots;
+  const primary = getDefaultShortcuts();
+  const secondary = getDefaultSecondaryShortcuts();
+  for (const action of SHORTCUT_ACTION_IDS) {
+    slots[action] = {
+      primary: primary[action],
+      secondary: secondary[action],
+    };
+  }
+  return {
+    slots,
+    subSessionQuickModifiers: getDefaultSubSessionQuickModifiers(),
+    taskPairSplitModifiers: getDefaultTaskPairSplitModifiers(),
+    mainTabQuickModifiers: getDefaultMainTabQuickModifiers(),
+    isMobile: false,
+    hasBlockingOverlay: false,
+  };
+}
+
+/**
+ * Return true when an xterm `keydown` event matches an active IM.codes app shortcut
+ * (using the live configured bindings so cleared `null` slots and normal shell keys pass through).
+ */
+export function matchesReservedAppShortcutForTerminal(
+  e: Pick<KeyboardEvent, 'key' | 'code' | 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'target'> & {
+    isComposing?: boolean;
+    keyCode?: number;
+  },
+): boolean {
+  const isComposing = isImeComposingKeyEvent(e);
+  if (isComposing) return false;
+  const doc = getEventDocument(e.target ?? null, typeof document !== 'undefined' ? document.activeElement : null);
+  const activeElement = doc?.activeElement ?? null;
+  const target = e.target ?? null;
+
+  if (matchesOpenSettingsShortcut(e, isMacPlatform())) {
+    return canHandleOpenSettingsShortcut(target, activeElement, { isComposing });
+  }
+
+  const cfg = getEffectiveAppShortcutConfig();
+  if (
+    matchesSidebarToggleShortcut(e)
+    && canHandleSidebarToggleShortcut(target, activeElement, {
+      isMobile: cfg.isMobile,
+      isComposing,
+      hasBlockingOverlay: cfg.hasBlockingOverlay,
+    })
+  ) {
+    return true;
+  }
+
+  const keyEventForMatch = {
+    key: e.key,
+    code: e.code,
+    metaKey: e.metaKey,
+    ctrlKey: e.ctrlKey,
+    altKey: e.altKey,
+    shiftKey: e.shiftKey,
+    isComposing: Boolean(e.isComposing),
+    keyCode: e.keyCode ?? 0,
+  };
+  const matched = matchNavigationShortcutBinding(keyEventForMatch, cfg.slots);
+  if (matched) {
+    if (matched.action === 'subSessionCloseAll') {
+      return canHandleReturnToMainWindowShortcut(target, activeElement, {
+        isMobile: cfg.isMobile,
+        isComposing,
+      });
+    }
+    if (matched.action === 'toggleTaskMode') {
+      return canHandleToggleTaskModeShortcut(target, activeElement, {
+        hasBlockingOverlay: cfg.hasBlockingOverlay,
+        isMobile: cfg.isMobile,
+        isComposing,
+      });
+    }
+    if (matched.action === 'toggleRemoteDesktop') {
+      return canHandleToggleRemoteDesktopShortcut(target, activeElement, {
+        hasBlockingOverlay: cfg.hasBlockingOverlay,
+        isMobile: cfg.isMobile,
+        isComposing,
+      });
+    }
+    return canHandleGlobalNavigationShortcut(target, activeElement, {
+      hasBlockingOverlay: cfg.hasBlockingOverlay,
+      isMobile: cfg.isMobile,
+      isComposing,
+    });
+  }
+
+  if (
+    matchSubSessionQuickShortcut(e, cfg.subSessionQuickModifiers)
+    || matchTaskPairSplitQuickShortcut(e, cfg.taskPairSplitModifiers)
+    || matchMainTabQuickShortcut(e, cfg.mainTabQuickModifiers)
+  ) {
+    return canHandleGlobalNavigationShortcut(target, activeElement, {
+      hasBlockingOverlay: cfg.hasBlockingOverlay,
+      isMobile: cfg.isMobile,
+      isComposing,
+    });
+  }
+
+  return false;
 }
 
 function canHandleGlobalOverlayAwareShortcut(

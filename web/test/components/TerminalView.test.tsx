@@ -1064,4 +1064,87 @@ describe('TerminalView desktop autoFocus guard', () => {
       else document.documentElement.setAttribute('data-native-platform', prevPlatform);
     }
   });
+
+  it('preserves Ctrl/Cmd+C selection copy while rejecting defaultPrevented and active app-reserved shortcuts in attachCustomKeyEventHandler', async () => {
+    const { Terminal } = await import('xterm');
+    const { setActiveAppShortcutConfig } = await import('../../src/keyboard-shortcuts.js');
+    let customKeyHandler: ((ev: KeyboardEvent) => boolean) | undefined;
+    let hasSelection = false;
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: vi.fn(),
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: {},
+      attachCustomKeyEventHandler: vi.fn((cb: (ev: KeyboardEvent) => boolean) => {
+        customKeyHandler = cb;
+      }),
+      hasSelection: vi.fn(() => hasSelection),
+      getSelection: vi.fn(() => 'selected-line'),
+      getSelectionPosition: vi.fn(() => ({ start: { y: 0 }, end: { y: 0 } })),
+      onData: vi.fn(),
+      onResize: vi.fn(),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0, getLine: () => ({ isWrapped: false }) } },
+      cols: 80,
+      rows: 24,
+    }));
+
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    setActiveAppShortcutConfig(null);
+
+    const xtermWrap = document.createElement('div');
+    xtermWrap.className = 'xterm';
+    const xtermTa = document.createElement('textarea');
+    xtermTa.className = 'xterm-helper-textarea';
+    xtermWrap.appendChild(xtermTa);
+    document.body.appendChild(xtermWrap);
+    xtermTa.focus();
+
+    const { unmount } = render(<TerminalView sessionName="term-shortcut-guard" />);
+    expect(typeof customKeyHandler).toBe('function');
+
+    try {
+      // 1. Ctrl+C without selection reaches PTY (`true`); with selection copies & returns `false`
+      hasSelection = false;
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'c', code: 'KeyC', ctrlKey: true }))).toBe(true);
+      hasSelection = true;
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'c', code: 'KeyC', ctrlKey: true }))).toBe(false);
+      expect(writeText).toHaveBeenCalledWith('selected-line');
+      hasSelection = false;
+
+      // 2. Any already-prevented event is blocked from xterm PTY translation
+      const prePrevented = new KeyboardEvent('keydown', { key: 'x', code: 'KeyX', ctrlKey: true, cancelable: true });
+      prePrevented.preventDefault();
+      expect(customKeyHandler!(prePrevented)).toBe(false);
+
+      // 3. Active app-reserved shortcuts return `false` inside xterm even on raw keydown
+      for (const init of [
+        { key: 'l', code: 'KeyL', altKey: true },
+        { key: '1', code: 'Digit1', altKey: true },
+        { key: '1', code: 'Digit1', ctrlKey: true },
+        { key: '!', code: 'Digit1', ctrlKey: true, shiftKey: true },
+        { key: '0', code: 'Digit0', ctrlKey: true },
+        { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true },
+        { key: 'D', code: 'KeyD', ctrlKey: true, shiftKey: true },
+        { key: 'b', code: 'KeyB', ctrlKey: true },
+      ]) {
+        const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'target', { value: xtermTa });
+        expect(customKeyHandler!(ev)).toBe(false);
+      }
+
+      // 4. Normal shell keys (Ctrl+Z, Ctrl+L) and cleared slots stay `true` (sent to shell)
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'z', code: 'KeyZ', ctrlKey: true }))).toBe(true);
+      expect(customKeyHandler!(new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', ctrlKey: true }))).toBe(true);
+    } finally {
+      setActiveAppShortcutConfig(null);
+      unmount();
+      xtermWrap.remove();
+    }
+  });
 });

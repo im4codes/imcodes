@@ -17,6 +17,7 @@ import {
   canHandleGlobalNavigationShortcut,
   canHandleOpenSettingsShortcut,
   canHandleReturnToMainWindowShortcut,
+  canHandleSidebarToggleShortcut,
   canHandleStandaloneRemoteDesktopTabShortcut,
   canHandleToggleRemoteDesktopShortcut,
   canHandleToggleTaskModeShortcut,
@@ -36,13 +37,16 @@ import {
   isMacPlatform,
   matchMainTabQuickShortcut,
   matchesOpenSettingsShortcut,
+  matchesReservedAppShortcutForTerminal,
   matchesShortcutChord,
+  matchesSidebarToggleShortcut,
   matchNavigationShortcutAction,
   matchNavigationShortcutBinding,
   matchSubSessionQuickShortcut,
   matchTaskPairSplitQuickShortcut,
   normalizeShortcutChordString,
   parseModifierDigitChord,
+  setActiveAppShortcutConfig,
   parseShortcutChord,
   resolveFocusedKeyboardViewMode,
   resolveKeyboardShortcuts,
@@ -612,11 +616,12 @@ describe('keyboard-shortcuts core helpers', () => {
       viewMode: 'chat',
     })).toBe(false);
 
+    // Terminal viewMode still allows app-level navigation shortcuts (highest priority)
     expect(canHandleGlobalNavigationShortcut(composer, composer, {
       hasBlockingOverlay: false,
       isMobile: false,
       viewMode: 'terminal',
-    })).toBe(false);
+    })).toBe(true);
 
     const recorder = document.createElement('button');
     recorder.setAttribute('data-shortcut-recording', 'true');
@@ -671,9 +676,18 @@ describe('keyboard-shortcuts core helpers', () => {
     expect(canHandleGlobalNavigationShortcut(xtermTa, xtermTa, {
       hasBlockingOverlay: false,
       isMobile: false,
+      viewMode: 'terminal',
+    })).toBe(true);
+    xterm.remove();
+
+    const nonXtermTa = document.createElement('textarea');
+    document.body.appendChild(nonXtermTa);
+    expect(canHandleGlobalNavigationShortcut(nonXtermTa, nonXtermTa, {
+      hasBlockingOverlay: false,
+      isMobile: false,
       viewMode: 'chat',
     })).toBe(false);
-    xterm.remove();
+    nonXtermTa.remove();
 
     const remoteCanvas = document.createElement('canvas');
     remoteCanvas.setAttribute('data-remote-desktop-surface', 'true');
@@ -1275,8 +1289,8 @@ describe('keyboard-shortcuts core helpers', () => {
     expect(canHandleGlobalNavigationShortcut(xtermTa, xtermTa, {
       hasBlockingOverlay: false,
       isMobile: false,
-      viewMode: 'chat',
-    })).toBe(false);
+      viewMode: 'terminal',
+    })).toBe(true);
 
     floatingPanel.remove();
     subWin.remove();
@@ -1517,5 +1531,77 @@ describe('keyboard-shortcuts core helpers', () => {
     modal.remove();
 
     rdPanel.remove();
+  });
+
+  it('allows sidebar toggle and reserved app shortcuts inside xterm while passing unbound slots and normal shell keys', () => {
+    const xterm = document.createElement('div');
+    xterm.className = 'xterm';
+    const xtermTa = document.createElement('textarea');
+    xtermTa.className = 'xterm-helper-textarea';
+    xterm.appendChild(xtermTa);
+    document.body.appendChild(xterm);
+    xtermTa.focus();
+
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })).toBe(true);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false })).toBe(true);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true })).toBe(false);
+    expect(canHandleSidebarToggleShortcut(xtermTa, xtermTa, { isMobile: false, hasBlockingOverlay: false })).toBe(true);
+
+    // Non-xterm textarea, Remote Desktop surface, and shortcut recorder remain blocked
+    const plainTa = document.createElement('textarea');
+    document.body.appendChild(plainTa);
+    expect(canHandleSidebarToggleShortcut(plainTa, plainTa, { isMobile: false, hasBlockingOverlay: false })).toBe(false);
+    plainTa.remove();
+
+    const rdCanvas = document.createElement('canvas');
+    rdCanvas.className = 'remote-desktop-canvas';
+    document.body.appendChild(rdCanvas);
+    expect(canHandleSidebarToggleShortcut(rdCanvas, rdCanvas, { isMobile: false, hasBlockingOverlay: false })).toBe(false);
+    rdCanvas.remove();
+
+    // Default active shortcuts reserve Alt+L, Alt+1, Ctrl+1, Ctrl+Shift+1, Ctrl+0, Ctrl+Shift+T, Ctrl+Shift+D, Ctrl+B, Ctrl+,
+    setActiveAppShortcutConfig(null);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'l', code: 'KeyL', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: '1', code: 'Digit1', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: '1', code: 'Digit1', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: '!', code: 'Digit1', altKey: false, ctrlKey: true, shiftKey: true, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: '0', code: 'Digit0', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'T', code: 'KeyT', altKey: false, ctrlKey: true, shiftKey: true, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'D', code: 'KeyD', altKey: false, ctrlKey: true, shiftKey: true, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'b', code: 'KeyB', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+
+    // Normal shell control keys (Ctrl+C, Ctrl+Z, Ctrl+L) must NOT be reserved
+    expect(matchesReservedAppShortcutForTerminal({ key: 'c', code: 'KeyC', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'z', code: 'KeyZ', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'l', code: 'KeyL', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+
+    // Explicitly cleared slot (`subSessionCloseAll: null`) lets Ctrl+0 pass through to xterm
+    const slots = {
+      serverPrev: { primary: 'Alt+i', secondary: null },
+      serverNext: { primary: 'Alt+k', secondary: null },
+      tabPrev: { primary: 'Alt+j', secondary: null },
+      tabNext: { primary: 'Alt+l', secondary: null },
+      subSessionCloseAll: { primary: null, secondary: null },
+      toggleTaskMode: { primary: 'Ctrl+Shift+t', secondary: null },
+      toggleRemoteDesktop: { primary: 'Ctrl+Shift+d', secondary: null },
+    };
+    setActiveAppShortcutConfig({
+      slots,
+      subSessionQuickModifiers: ['alt'],
+      taskPairSplitModifiers: ['ctrl', 'shift'],
+      mainTabQuickModifiers: ['ctrl'],
+      isMobile: false,
+      hasBlockingOverlay: false,
+    });
+    expect(matchesReservedAppShortcutForTerminal({ key: '0', code: 'Digit0', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+    // Shortcut recording suppresses reservation
+    const recorder = document.createElement('button');
+    recorder.setAttribute('data-shortcut-recording', 'true');
+    document.body.appendChild(recorder);
+    expect(matchesReservedAppShortcutForTerminal({ key: 'l', code: 'KeyL', altKey: true, ctrlKey: false, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+    recorder.remove();
+
+    setActiveAppShortcutConfig(null);
+    xterm.remove();
   });
 });

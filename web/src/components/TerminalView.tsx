@@ -13,6 +13,7 @@ import { useGlobalFontDelta } from '../global-font.js';
 import { useUiScale } from '../ui-scale.js';
 import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { applyDiffToRows, fullFrameWriteFromDiff, isRenderableLineIndex, resolveDiffRows } from '../terminal-frame.js';
+import { matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
 
 interface Props {
   sessionName: string;
@@ -390,6 +391,14 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
         if (testWindow.__IMC_SHELL_BROWSER_TEST__) testWindow.__imcShellLastCopied = copiedText;
         void navigator.clipboard.writeText(copiedText);
         return false; // prevent sending ^C to tmux when we're copying
+      }
+      // App shortcuts already handled in capture phase or reserved by active app bindings
+      // must never be swallowed/translated into PTY keystrokes by xterm.
+      if (ev.defaultPrevented) {
+        return false;
+      }
+      if (ev.type === 'keydown' && matchesReservedAppShortcutForTerminal(ev)) {
+        return false;
       }
       return true;
     });

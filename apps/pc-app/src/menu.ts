@@ -462,3 +462,66 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemOptionsLi
 
   return template;
 }
+
+export interface PcAppBeforeInputEventInput {
+  type: string;
+  key: string;
+  code?: string;
+  control?: boolean;
+  meta?: boolean;
+  alt?: boolean;
+  shift?: boolean;
+  isComposing?: boolean;
+  isAutoRepeat?: boolean;
+}
+
+export type PcAppShortcutAction =
+  | 'switch-server'
+  | 'add-server'
+  | 'open-settings'
+  | 'reload'
+  | 'force-reload'
+  | 'toggle-devtools';
+
+/**
+ * Match the PC App's native menu accelerators from Chromium `before-input-event`
+ * inputs so app-level shortcuts win before terminal views (e.g. xterm) can intercept them.
+ */
+export function matchPcAppMenuShortcut(
+  input: PcAppBeforeInputEventInput,
+  platform: NodeJS.Platform,
+): PcAppShortcutAction | null {
+  if (input.type !== 'keyDown') return null;
+  if (input.isComposing || input.key === 'Process') return null;
+
+  const isMac = platform === 'darwin';
+  const hasCmdOrCtrl = isMac
+    ? (Boolean(input.meta) && !input.control)
+    : (Boolean(input.control) && !input.meta);
+  if (!hasCmdOrCtrl) return null;
+
+  const alt = Boolean(input.alt);
+  const shift = Boolean(input.shift);
+  const keyLower = typeof input.key === 'string' ? input.key.toLowerCase() : '';
+  const code = typeof input.code === 'string' ? input.code : '';
+
+  if (!alt && shift && (keyLower === 's' || code === 'KeyS')) {
+    return 'switch-server';
+  }
+  if (!alt && shift && (keyLower === 'n' || code === 'KeyN')) {
+    return 'add-server';
+  }
+  if (!alt && !shift && (input.key === ',' || code === 'Comma')) {
+    return 'open-settings';
+  }
+  if (!alt && shift && (keyLower === 'r' || code === 'KeyR')) {
+    return 'force-reload';
+  }
+  if (!alt && !shift && (keyLower === 'r' || code === 'KeyR')) {
+    return 'reload';
+  }
+  if (alt && !shift && (keyLower === 'i' || code === 'KeyI')) {
+    return 'toggle-devtools';
+  }
+  return null;
+}

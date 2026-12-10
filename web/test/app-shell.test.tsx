@@ -800,8 +800,8 @@ vi.mock('../src/components/ServerIconBar.js', () => ({
   ),
 }));
 vi.mock('../src/components/Sidebar.js', () => ({
-  Sidebar: ({ children, onDropPanel }: any) => (
-    <div data-testid="sidebar-panel">
+  Sidebar: ({ children, onDropPanel, collapsed }: any) => (
+    <div data-testid="sidebar-panel" data-collapsed={String(Boolean(collapsed))}>
       sidebar
       <button onClick={() => onDropPanel?.('subsession', 'sub-1')}>sidebar-drop</button>
       <button onClick={() => onDropPanel?.('subsession', 'sub-2')}>sidebar-drop-sub-2</button>
@@ -11773,7 +11773,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(ctrlDEvt.defaultPrevented).toBe(false);
       expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('true');
 
-      // Alt+i/k/j/l defer properly inside .xterm, .remote-desktop-canvas, <input>, [contenteditable], and [data-shortcut-recording] on Windows/Linux
+      // Alt+l wins with highest priority inside .xterm / .xterm-helper-textarea on Windows/Linux, then Alt+j restores gamma;
+      // .remote-desktop-canvas, <input>, [contenteditable], and [data-shortcut-recording] remain deferred.
       const xtermWrap = document.createElement('div');
       xtermWrap.className = 'xterm';
       const xtermInput = document.createElement('textarea');
@@ -11783,7 +11784,13 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       xtermInput.focus();
       const xtermAltL = new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true });
       xtermInput.dispatchEvent(xtermAltL);
-      expect(xtermAltL.defaultPrevented).toBe(false);
+      expect(xtermAltL.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
+      const xtermAltJ = new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true, cancelable: true });
+      xtermInput.dispatchEvent(xtermAltJ);
+      expect(xtermAltJ.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_gamma_brain').getAttribute('data-is-active')).toBe('true'));
+      act(() => { window.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: 1, clientY: 1 })); });
       xtermWrap.remove();
 
       const rdCanvas = document.createElement('canvas');
@@ -11935,7 +11942,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       window.dispatchEvent(altLAgain);
       await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
 
-      // Blocking guard: terminal xterm element does NOT intercept
+      // Inside .xterm, Option+j takes highest priority and switches beta -> alpha; Option+l restores beta for remaining blocking checks
       const xtermWrap = document.createElement('div');
       xtermWrap.className = 'xterm';
       const xtermInput = document.createElement('textarea');
@@ -11945,8 +11952,12 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       xtermInput.focus();
       const termEvt = new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true, cancelable: true });
       xtermInput.dispatchEvent(termEvt);
-      expect(termEvt.defaultPrevented).toBe(false);
-      expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true');
+      expect(termEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'));
+      const termBackEvt = new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true });
+      xtermInput.dispatchEvent(termBackEvt);
+      expect(termBackEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
       xtermWrap.remove();
 
       // Blocking guard: non-composer text input does NOT intercept
@@ -12406,6 +12417,173 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
     }
   }, 15000);
+
+  it('gives all App shortcuts highest priority over focused shell .xterm windows and terminal viewMode without sending PTY keystrokes', async () => {
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [
+            { id: 'srv-1', name: 'Server One', baseUrl: 'http://localhost:1' },
+            { id: 'srv-2', name: 'Server Two', baseUrl: 'http://localhost:2' },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            sessionList().sessions[0],
+            {
+              name: 'deck_beta_brain',
+              project_name: 'Beta',
+              role: 'brain',
+              agent_type: 'claude-code',
+              agent_version: '2.0',
+              state: 'idle',
+              project_dir: '/work/beta',
+              runtime_type: 'process',
+              label: 'Beta Brain',
+              description: 'Second session',
+            },
+          ],
+        };
+      }
+      if (path === '/api/server/srv-2/sessions') {
+        return {
+          sessions: [{
+            name: 'deck_srv2_brain',
+            project_name: 'Srv2',
+            role: 'brain',
+            agent_type: 'claude-code',
+            agent_version: '2.0',
+            state: 'idle',
+            project_dir: '/work/srv2',
+          }],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+    useSubSessionsState.subSessions = [
+      {
+        id: 'sub-shell-1',
+        serverId: 'srv-1',
+        sessionName: 'deck_sub_shell_1',
+        parentSession: 'deck_alpha_brain',
+        type: 'shell',
+        runtimeType: 'process',
+        label: 'Shell 1',
+        state: 'idle',
+      },
+    ];
+    useSubSessionsState.visibleSubSessions = useSubSessionsState.subSessions;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const originalPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+    try {
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      const ws = await getActiveWsClient();
+      ws.sendInput.mockClear();
+
+      // Open shell sub-session window & focus simulated .xterm-helper-textarea inside it
+      fireEvent.click(screen.getByText('subbar-open-sub-shell-1'));
+      const shellWin = await screen.findByTestId('sub-session-window-sub-shell-1');
+      const xtermWrap = document.createElement('div');
+      xtermWrap.className = 'xterm';
+      const xtermTa = document.createElement('textarea');
+      xtermTa.className = 'xterm-helper-textarea';
+      xtermWrap.appendChild(xtermTa);
+      shellWin.appendChild(xtermWrap);
+      xtermTa.focus();
+
+      // 1. tabNext (Alt+L) & tabPrev (Alt+J) win inside .xterm
+      const tabNextEvt = new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(tabNextEvt);
+      expect(tabNextEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
+
+      const tabPrevEvt = new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(tabPrevEvt);
+      expect(tabPrevEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'));
+
+      // 2. Ctrl+1..9 main tab switch wins inside .xterm
+      const ctrl2Evt = new KeyboardEvent('keydown', { key: '2', code: 'Digit2', ctrlKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(ctrl2Evt);
+      expect(ctrl2Evt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
+
+      // 3. Ctrl+B toggles sidebar cleanly inside .xterm-helper-textarea
+      const sidebar = screen.getByTestId('sidebar-panel');
+      expect(sidebar.getAttribute('data-collapsed')).toBe('false');
+      const ctrlBEvt = new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(ctrlBEvt);
+      expect(ctrlBEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('sidebar-panel').getAttribute('data-collapsed')).toBe('true'));
+
+      // 4. Alt+1 toggles shell sub-session closed and opens again
+      const alt1CloseEvt = new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(alt1CloseEvt);
+      expect(alt1CloseEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('sub-session-window-sub-shell-1').getAttribute('data-visible')).toBe('false'));
+
+      // Re-open sub-shell-1 with Alt+1, then test Ctrl+0 & serverNext (Alt+K) & Task Mode (Ctrl+Shift+T) & Settings (Ctrl+,)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', altKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.getByTestId('sub-session-window-sub-shell-1').getAttribute('data-visible')).toBe('true'));
+      xtermTa.focus();
+
+      const ctrl0Evt = new KeyboardEvent('keydown', { key: '0', code: 'Digit0', ctrlKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(ctrl0Evt);
+      expect(ctrl0Evt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('sub-session-window-sub-shell-1').getAttribute('data-visible')).toBe('false'));
+
+      // ServerNext (Alt+K) switches srv-1 -> srv-2 cleanly inside .xterm, then mount .xterm inside active srv-2 pane for remaining checks
+      xtermTa.focus();
+      const srvNextEvt = new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', altKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(srvNextEvt);
+      expect(srvNextEvt.defaultPrevented).toBe(true);
+      const srv2Pane = await screen.findByTestId('session-pane-deck_srv2_brain');
+      expect(srv2Pane).toBeTruthy();
+
+      const srv2XtermWrap = document.createElement('div');
+      srv2XtermWrap.className = 'xterm';
+      const srv2XtermTa = document.createElement('textarea');
+      srv2XtermTa.className = 'xterm-helper-textarea';
+      srv2XtermWrap.appendChild(srv2XtermTa);
+      srv2Pane.appendChild(srv2XtermWrap);
+      srv2XtermTa.focus();
+
+      // Toggle Task Mode (Ctrl+Shift+T) inside .xterm
+      const taskModeEvt = new KeyboardEvent('keydown', { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      srv2XtermTa.dispatchEvent(taskModeEvt);
+      expect(taskModeEvt.defaultPrevented).toBe(true);
+      expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'T', code: 'KeyT', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+
+      // Unbound shell keys (Ctrl+D on Win32) MUST NOT be prevented
+      srv2XtermTa.focus();
+      const shellCtrlD = new KeyboardEvent('keydown', { key: 'd', code: 'KeyD', ctrlKey: true, bubbles: true, cancelable: true });
+      srv2XtermTa.dispatchEvent(shellCtrlD);
+      expect(shellCtrlD.defaultPrevented).toBe(false);
+
+      // Open Settings (Ctrl+,) wins inside .xterm
+      const ctrlCommaEvt = new KeyboardEvent('keydown', { key: ',', code: 'Comma', ctrlKey: true, bubbles: true, cancelable: true });
+      srv2XtermTa.dispatchEvent(ctrlCommaEvt);
+      expect(ctrlCommaEvt.defaultPrevented).toBe(true);
+      expect(await screen.findByText('settings-page')).toBeTruthy();
+
+      expect(ws.sendInput).not.toHaveBeenCalled();
+      srv2XtermWrap.remove();
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 20_000);
 
   it('triggers subSessionCloseAll in Remote Desktop (windowed & fullscreen), Remote Desktop Wall, and floating panel inputs, minimizing supported windows and closing overlays while keeping nav shortcuts blocked', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
@@ -13077,7 +13255,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
-  it('allows Alt+IKJL tab/server navigation, Ctrl+1 quick sub-session, and Ctrl+Shift+1 pair split while non-modal desktop FloatingPanel windows are open without stealing focus, while keeping modals/recording/xterm/text-inputs blocked', async () => {
+  it('allows Alt+IKJL tab/server navigation, Alt+1 quick sub-session, and Ctrl+Shift+1 pair split while non-modal desktop FloatingPanel windows are open without stealing focus, while keeping modals/recording/remote-desktop/text-inputs blocked', async () => {
     useSubSessionsState.subSessions = [
       {
         id: 'sub-shell-bg',
@@ -13172,7 +13350,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-chat-fg').getAttribute('data-visible')).toBe('true');
       });
 
-      // Focus inside .xterm still blocks Alt+l even while FloatingPanel is open
+      // Focus inside .xterm STILL allows App shortcuts (Alt+l / Alt+j), whereas Remote Desktop surface blocks them while FloatingPanel is open
       const xtermWrap = document.createElement('div');
       xtermWrap.className = 'xterm';
       const xtermTa = document.createElement('textarea');
@@ -13180,10 +13358,25 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       xtermWrap.appendChild(xtermTa);
       document.body.appendChild(xtermWrap);
       xtermTa.focus();
-      const xtermBlockedEvt = new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true });
-      xtermTa.dispatchEvent(xtermBlockedEvt);
-      expect(xtermBlockedEvt.defaultPrevented).toBe(false);
+      const xtermAllowedEvt = new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(xtermAllowedEvt);
+      expect(xtermAllowedEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
+      const xtermBackEvt = new KeyboardEvent('keydown', { key: 'j', code: 'KeyJ', altKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(xtermBackEvt);
+      expect(xtermBackEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain').getAttribute('data-is-active')).toBe('true'));
       xtermWrap.remove();
+
+      const rdSurface = document.createElement('div');
+      rdSurface.className = 'remote-desktop-canvas';
+      rdSurface.tabIndex = 0;
+      document.body.appendChild(rdSurface);
+      rdSurface.focus();
+      const rdBlockedEvt = new KeyboardEvent('keydown', { key: 'l', code: 'KeyL', altKey: true, bubbles: true, cancelable: true });
+      rdSurface.dispatchEvent(rdBlockedEvt);
+      expect(rdBlockedEvt.defaultPrevented).toBe(false);
+      rdSurface.remove();
 
       // Minimize open sub-sessions and close file browser, then test account-level FloatingPanel (ControlledNodes) across server switch:
       // Alt+k switches server while keeping focus inside the open FloatingPanel without stealing focus to underlying composer

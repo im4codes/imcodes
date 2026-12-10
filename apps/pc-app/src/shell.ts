@@ -15,7 +15,12 @@ import {
   tPcApp,
   type PcAppLocale,
 } from './i18n.js';
-import { buildAppMenuTemplate, type MenuItemOptionsLike } from './menu.js';
+import {
+  buildAppMenuTemplate,
+  matchPcAppMenuShortcut,
+  type MenuItemOptionsLike,
+  type PcAppBeforeInputEventInput,
+} from './menu.js';
 import { createPcAppMicTestController } from './mic-test.js';
 import {
   attachWindowSecurityGuards,
@@ -122,6 +127,10 @@ export interface ShellWindowLike extends TrustedWindowLike {
     on(event: 'did-navigate', listener: () => void): unknown;
     on(event: 'did-finish-load', listener: () => void): unknown;
     on(event: 'focus', listener: () => void): unknown;
+    on(
+      event: 'before-input-event',
+      listener: (event: { preventDefault(): void }, input: PcAppBeforeInputEventInput) => void,
+    ): unknown;
     reload(): void;
     reloadIgnoringCache(): void;
     toggleDevTools(): void;
@@ -567,6 +576,31 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       ?.catch(() => {});
   };
 
+  const handleReload = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    bypassLocalBundleOnce = false;
+    const origin = controller.currentTrustedOrigin();
+    if (origin) {
+      try {
+        webBundle.promotePendingForOrigin(origin);
+      } catch {
+        // Never block explicit reload on bundle cache errors.
+      }
+    }
+    mainWindow.webContents.reload();
+  };
+
+  const handleForceReload = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    bypassLocalBundleOnce = true;
+    mainWindow.webContents.reloadIgnoringCache();
+  };
+
+  const handleToggleDevTools = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    mainWindow.webContents.toggleDevTools();
+  };
+
   const rebuildMenu = () => {
     const template = buildAppMenuTemplate({
       platform: deps.platform,
@@ -622,31 +656,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onAddServer: () => void handleAddServer(),
       onSwitchServer: () => void showServerPicker(),
       onRemoveServer: (origin) => void handleRemoveServer(origin),
-      onReload: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          bypassLocalBundleOnce = false;
-          const origin = controller.currentTrustedOrigin();
-          if (origin) {
-            try {
-              webBundle.promotePendingForOrigin(origin);
-            } catch {
-              // Never block explicit reload on bundle cache errors.
-            }
-          }
-          mainWindow.webContents.reload();
-        }
-      },
-      onForceReload: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          bypassLocalBundleOnce = true;
-          mainWindow.webContents.reloadIgnoringCache();
-        }
-      },
-      onToggleDevTools: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.toggleDevTools();
-        }
-      },
+      onReload: handleReload,
+      onForceReload: handleForceReload,
+      onToggleDevTools: handleToggleDevTools,
       onClearSession: () => void handleClearSession(),
       onBindFallback: () => void handleBindFallback(),
       onOpenDocs: () => void openExternalSafely(DOCS_HELP_URL),
@@ -1157,6 +1169,36 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       if (win.isDestroyed()) return;
       if (win.isMinimized?.()) {
         win.restore?.();
+      }
+    });
+
+    win.webContents.on('before-input-event', (event, input) => {
+      const action = matchPcAppMenuShortcut(input, deps.platform);
+      if (!action) return;
+      if (action === 'open-settings' && !controller.currentTrustedOrigin()) {
+        return;
+      }
+      event.preventDefault();
+      if (input.isAutoRepeat) return;
+      switch (action) {
+        case 'switch-server':
+          void showServerPicker();
+          break;
+        case 'add-server':
+          void handleAddServer();
+          break;
+        case 'open-settings':
+          (deps.onOpenSettings ?? handleOpenSettings)();
+          break;
+        case 'reload':
+          handleReload();
+          break;
+        case 'force-reload':
+          handleForceReload();
+          break;
+        case 'toggle-devtools':
+          handleToggleDevTools();
+          break;
       }
     });
 

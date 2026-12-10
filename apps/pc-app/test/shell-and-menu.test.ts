@@ -6,7 +6,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CookieLike, CookiesChangeEventLike } from '../src/bind.js';
 import { PC_APP_LOCALES, tPcApp } from '../src/i18n.js';
-import { buildAppMenuTemplate, type MenuItemOptionsLike } from '../src/menu.js';
+import { buildAppMenuTemplate, matchPcAppMenuShortcut, type MenuItemOptionsLike } from '../src/menu.js';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
 import { buildWelcomeDataUrl, openAddServerPrompt } from '../src/server-prompt.js';
 import { MIC_TEST_OVERLAY_ID } from '../src/mic-test.js';
@@ -1764,6 +1764,160 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
       ready: true,
     });
     expect(mismatchInfo).not.toHaveProperty('localServerId');
+
+    await shell.voice.dispose();
+  });
+
+  it('matches PC App menu accelerators in before-input-event across win32/darwin while preserving IME and shell pass-through', () => {
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'S', code: 'KeyS', control: true, shift: true }, 'win32')).toBe('switch-server');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'N', code: 'KeyN', control: true, shift: true }, 'linux')).toBe('add-server');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: ',', code: 'Comma', control: true }, 'win32')).toBe('open-settings');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'r', code: 'KeyR', control: true }, 'win32')).toBe('reload');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'R', code: 'KeyR', control: true, shift: true }, 'win32')).toBe('force-reload');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true }, 'win32')).toBe('toggle-devtools');
+
+    // macOS uses Command (meta) — Option+Cmd+I still matches via KeyI even when Option remaps `key`
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'ˆ', code: 'KeyI', meta: true, alt: true }, 'darwin')).toBe('toggle-devtools');
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: ',', code: 'Comma', meta: true }, 'darwin')).toBe('open-settings');
+    // macOS Ctrl+R (bash reverse-i-search) must NOT be intercepted
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'r', code: 'KeyR', control: true }, 'darwin')).toBeNull();
+    // Normal shell keys, keyUp, and IME composition pass through untouched
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'c', code: 'KeyC', control: true }, 'win32')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyUp', key: 'r', code: 'KeyR', control: true }, 'win32')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'Process', code: 'KeyS', control: true, shift: true, isComposing: true }, 'win32')).toBeNull();
+  });
+
+  it('executes PC App shortcuts at highest priority via webContents before-input-event and respects open-settings origin guard', async () => {
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+    const promptAddServer = vi.fn().mockResolvedValue(null);
+    const onOpenSettings = vi.fn();
+
+    const shell = createPcAppShell({
+      platform: 'win32',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        return createdWin;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      promptAddServer,
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+      onOpenSettings,
+    });
+
+    await shell.ensureWindow();
+
+    // Welcome screen (no active trusted origin): CmdOrCtrl+, must remain disabled (not prevented, not called)
+    const noOriginCommaEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', noOriginCommaEvent, {
+      type: 'keyDown',
+      key: ',',
+      code: 'Comma',
+      control: true,
+    });
+    expect(noOriginCommaEvent.preventDefault).not.toHaveBeenCalled();
+    expect(onOpenSettings).not.toHaveBeenCalled();
+
+    // Select a trusted server origin -> all PC App shortcuts execute and call preventDefault
+    await shell.addAndSelectServer('https://deck.example.com', 'Main Server');
+    expect(createdWin.webContents.getURL()).toBe('https://deck.example.com');
+
+    const commaEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', commaEvent, {
+      type: 'keyDown',
+      key: ',',
+      code: 'Comma',
+      control: true,
+    });
+    expect(commaEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+
+    // Auto-repeat prevents default without re-invoking action
+    const repeatCommaEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', repeatCommaEvent, {
+      type: 'keyDown',
+      key: ',',
+      code: 'Comma',
+      control: true,
+      isAutoRepeat: true,
+    });
+    expect(repeatCommaEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+
+    const reloadEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', reloadEvent, {
+      type: 'keyDown',
+      key: 'r',
+      code: 'KeyR',
+      control: true,
+    });
+    expect(reloadEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.reload).toHaveBeenCalledOnce();
+
+    const forceReloadEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', forceReloadEvent, {
+      type: 'keyDown',
+      key: 'R',
+      code: 'KeyR',
+      control: true,
+      shift: true,
+    });
+    expect(forceReloadEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.reloadIgnoringCache).toHaveBeenCalledOnce();
+
+    const devToolsEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', devToolsEvent, {
+      type: 'keyDown',
+      key: 'i',
+      code: 'KeyI',
+      control: true,
+      alt: true,
+    });
+    expect(devToolsEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.toggleDevTools).toHaveBeenCalledOnce();
+
+    // Unbound / shell keydown (Ctrl+C) is not intercepted
+    const ctrlCEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', ctrlCEvent, {
+      type: 'keyDown',
+      key: 'c',
+      code: 'KeyC',
+      control: true,
+    });
+    expect(ctrlCEvent.preventDefault).not.toHaveBeenCalled();
+
+    // CmdOrCtrl+Shift+S opens server switcher (welcome screen) & CmdOrCtrl+Shift+N opens Add Server prompt
+    const switchEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', switchEvent, {
+      type: 'keyDown',
+      key: 'S',
+      code: 'KeyS',
+      control: true,
+      shift: true,
+    });
+    expect(switchEvent.preventDefault).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(createdWin.webContents.getURL().startsWith('data:text/html')).toBe(true);
+    });
+
+    const addEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', addEvent, {
+      type: 'keyDown',
+      key: 'N',
+      code: 'KeyN',
+      control: true,
+      shift: true,
+    });
+    expect(addEvent.preventDefault).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(promptAddServer).toHaveBeenCalledOnce();
+    });
 
     await shell.voice.dispose();
   });
