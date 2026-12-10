@@ -1634,7 +1634,7 @@ vi.mock('../src/components/SharedContextManagementPanel.js', () => ({
   ),
 }));
 vi.mock('../src/components/ControlledNodesPanel.js', () => ({
-  ControlledNodesPanel: ({ onOpenRemoteDesktop, onOpenRemoteDesktopWall, onConnectById, initialTab, initialTabNonce }: any) => (
+  ControlledNodesPanel: ({ onOpenRemoteDesktop, onOpenRemoteDesktopWall, onOpenMachineTerminal, onConnectById, initialTab, initialTabNonce }: any) => (
     <div
       data-testid="controlled-nodes-mock"
       data-initial-tab={initialTab ?? 'machines'}
@@ -1650,6 +1650,16 @@ vi.mock('../src/components/ControlledNodesPanel.js', () => ({
         accessRole: 'owner',
         capabilities: [],
       })}>controlled-nodes-panel</button>
+      <button onClick={() => onOpenMachineTerminal?.({
+        serverId: 'term-1',
+        refName: 'term-ref',
+        displayName: 'Terminal One',
+        os: 'linux',
+        online: true,
+        execEnabled: true,
+        accessRole: 'owner',
+        capabilities: ['machine.terminal.v1'],
+      })}>controlled-nodes-terminal</button>
       <button onClick={onOpenRemoteDesktopWall}>controlled-nodes-wall</button>
       <button onClick={() => onConnectById?.('5123456789')}>controlled-nodes-connect-by-id</button>
     </div>
@@ -1708,9 +1718,10 @@ vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({
   ),
 }));
 vi.mock('../src/components/MachineTerminalPanel.js', () => ({
-  MachineTerminalPanel: ({ tabs, activeTabId, zIndex, onFocus, onClosePanel }: any) => (
+  MachineTerminalPanel: ({ tabs, activeTabId, zIndex, onFocus, onCloseTab, onClosePanel }: any) => (
     <div class="machine-terminal-panel" data-testid="machine-terminal-panel" style={{ zIndex }} onMouseDown={onFocus}>
       machine-terminal:{activeTabId ?? ''}:{tabs?.length ?? 0}
+      <button onClick={() => activeTabId && onCloseTab?.(activeTabId)}>machine-terminal-close-tab</button>
       <button onClick={onClosePanel}>machine-terminal-close</button>
     </div>
   ),
@@ -4020,6 +4031,58 @@ describe('App shell', () => {
     expect(await screen.findByText('remote-desktop-minimized:true')).toBeTruthy();
     fireEvent.click(screen.getByText('remote-desktop-restore'));
     expect(await screen.findByText('remote-desktop-minimized:false')).toBeTruthy();
+  }, 20_000);
+
+  it('registers desktop machine terminal above AI Desk on open/re-open and removes it from window stack on last-tab and panel close', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await waitFor(() => expect(wsInstances.length).toBe(1));
+    fireEvent.click(await screen.findByText('controlled_nodes.title'));
+    const aiDeskPanel = await screen.findByTestId('floating-panel-controlled-nodes');
+    const aiDeskZ = () => Number((aiDeskPanel as HTMLElement).style.zIndex);
+    await waitFor(() => expect(aiDeskZ()).toBe(7010));
+
+    // Opening terminal while AI Desk is open registers machine-terminal at front above AI Desk (not 5110 fallback)
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    const terminalPanel = await screen.findByTestId('machine-terminal-panel');
+    const terminalZ = () => Number((screen.getByTestId('machine-terminal-panel') as HTMLElement).style.zIndex);
+    await waitFor(() => {
+      expect(aiDeskZ()).toBe(7010);
+      expect(terminalZ()).toBeGreaterThan(aiDeskZ());
+    });
+
+    // Focusing AI Desk brings AI Desk to front; re-opening terminal brings terminal back to front
+    fireEvent.mouseDown(aiDeskPanel);
+    await waitFor(() => expect(aiDeskZ()).toBeGreaterThan(terminalZ()));
+
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    await waitFor(() => expect(terminalZ()).toBeGreaterThan(aiDeskZ()));
+
+    // Focus AI Desk above terminal, then close last tab: AI Desk rank must drop back from 7020 -> 7010 (entry removed)
+    fireEvent.mouseDown(aiDeskPanel);
+    await waitFor(() => expect(aiDeskZ()).toBe(7020));
+    fireEvent.click(screen.getByText('machine-terminal-close-tab'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('machine-terminal-panel')).toBeNull();
+      expect(aiDeskZ()).toBe(7010);
+    });
+
+    // Re-open terminal, focus AI Desk above it, then close panel directly: AI Desk drops back from 7020 -> 7010
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    await waitFor(() => expect(terminalZ()).toBeGreaterThan(aiDeskZ()));
+    fireEvent.mouseDown(aiDeskPanel);
+    await waitFor(() => expect(aiDeskZ()).toBe(7020));
+    fireEvent.click(screen.getByText('machine-terminal-close'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('machine-terminal-panel')).toBeNull();
+      expect(aiDeskZ()).toBe(7010);
+    });
+    expect(terminalPanel).toBeTruthy();
   }, 20_000);
 
   it('keeps mobile remote desktop workspace above earlier floating surfaces', async () => {

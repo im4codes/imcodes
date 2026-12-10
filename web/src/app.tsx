@@ -5783,8 +5783,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         activeTabId: tabId,
       };
     });
-    bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.machineTerminal);
-  }, [bringDesktopWindowToFront]);
+    ensureDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal, {
+      kind: DESKTOP_WINDOW_KINDS.machineTerminal,
+    }, { bringToFront: true });
+  }, [ensureDesktopWindow]);
 
   const openRemoteDesktop = useCallback((machine: MachineListItem) => {
     const hostKey = remoteDesktopHostKey(machine);
@@ -6995,6 +6997,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       removeDesktopWindow(DESKTOP_WINDOW_IDS.controlledNodes);
     }
   }, [showControlledNodes, selectedServerId, ensureDesktopWindow, removeDesktopWindow]);
+
+  useEffect(() => {
+    if (machineTerminalState.tabs.length === 0) {
+      removeDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal);
+    }
+  }, [machineTerminalState.tabs.length, removeDesktopWindow]);
 
   useEffect(() => {
     if (showSharedContextDiagnostics) {
@@ -18964,7 +18972,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ...s,
               tabs: s.tabs.map((t) => (t.tabId === tabId ? { ...t, shell } : t)),
             }))}
-            onClosePanel={() => setMachineTerminalState({ tabs: [], activeTabId: null })}
+            onClosePanel={() => {
+              setMachineTerminalState({ tabs: [], activeTabId: null });
+              removeDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal);
+            }}
             zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.machineTerminal, isMobile ? 6530 : 5110)}
             onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.machineTerminal)}
           />
