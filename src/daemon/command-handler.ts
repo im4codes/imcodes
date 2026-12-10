@@ -129,8 +129,10 @@ import {
   isParticipantSensitivePath,
   isParticipantSensitiveRealPath,
   isParticipantUploadDestinationSensitive,
+  isSameOrInsideNormalizedRoot,
   isSharedParticipantActor,
   isSharedRestrictedReadActor,
+  resolveCanonicalUploadStorageRoot,
 } from './participant-privacy-guard.js';
 import { loadDirectIgnoredChildren, scanFsGitStatusSnapshot } from './fs-git-status-worker.js';
 import { shapeTimelineDetailValueForTransport, shapeTimelineEventsForTransport } from './timeline-response-shaper.js';
@@ -12752,8 +12754,14 @@ async function handleFileSearch(cmd: Record<string, unknown>, serverLink: Server
       return;
     }
     const snapshotPaths = (await getFileSearchSnapshot(canonical.realPath)).paths;
+    const canonicalUploadRoot = isParticipant ? await resolveCanonicalUploadStorageRoot() : null;
     const allPaths = isParticipant
-      ? snapshotPaths.filter((p) => !isParticipantSensitivePath(p) && !isParticipantSensitivePath(nodePath.join(canonical.realPath, p)))
+      ? snapshotPaths.filter((p) => {
+          const candidateAbs = nodePath.resolve(canonical.realPath, p);
+          return !isParticipantSensitivePath(p)
+            && !isParticipantSensitivePath(candidateAbs)
+            && (!canonicalUploadRoot || !isSameOrInsideNormalizedRoot(canonicalUploadRoot, candidateAbs));
+        })
       : snapshotPaths;
 
     let top: string[];
@@ -14497,13 +14505,22 @@ async function handleFsGitStatusInner(
     return;
   }
   const snapshot = await getRepoGitStatusResponseSnapshot(real, includeStats, summaryOnly);
+  const canonicalUploadRoot = isParticipant ? await resolveCanonicalUploadStorageRoot() : null;
+  const visibleFiles = isParticipant
+    ? (snapshot?.files ?? []).filter((f) => {
+        const absFile = nodePath.resolve(real, f.path);
+        return !isParticipantSensitivePath(f.path)
+          && !isParticipantSensitivePath(absFile)
+          && (!canonicalUploadRoot || !isSameOrInsideNormalizedRoot(canonicalUploadRoot, absFile));
+      })
+    : (snapshot?.files ?? []);
   requestContext.send({
     type: 'fs.git_status_response',
     requestId,
     path: rawPath,
     resolvedPath: real,
     status: 'ok',
-    files: snapshot?.files ?? [],
+    files: visibleFiles,
     ...(snapshot?.totalCount !== undefined ? { totalCount: snapshot.totalCount } : {}),
     ...(snapshot?.truncated !== undefined ? { truncated: snapshot.truncated } : {}),
   });

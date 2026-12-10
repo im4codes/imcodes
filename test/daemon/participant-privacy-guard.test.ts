@@ -552,5 +552,25 @@ describe('participant-privacy-guard', () => {
         ...opts,
       })).toBe(false);
     });
+
+    it('rejects ordinary physical parent directories containing the relocated upload storage root in assertParticipantSubtreeSafe', async () => {
+      const physicalWrapper = path.join(projectDir, 'physical-wrapper');
+      const physicalUploads = path.join(physicalWrapper, 'nested', 'storage-box');
+      await mkdir(physicalUploads, { recursive: true });
+      await writeFile(path.join(physicalUploads, 'ordinary.txt'), 'upload');
+      await mkdir(path.join(fakeHome, '.imcodes'), { recursive: true });
+      await symlink(physicalUploads, path.join(fakeHome, '.imcodes', 'uploads'));
+
+      const opts = { homeDir: fakeHome, cwd: projectDir };
+      expect(await assertParticipantSubtreeSafe('physical-wrapper', opts)).toBe(false);
+      expect(await assertParticipantSubtreeSafe(physicalWrapper, opts)).toBe(false);
+      expect(await assertParticipantSubtreeSafe(path.join(physicalWrapper, 'nested'), opts)).toBe(false);
+
+      // Clean sibling directory inside projectDir still passes
+      const cleanSibling = path.join(projectDir, 'clean-sibling');
+      await mkdir(cleanSibling, { recursive: true });
+      await writeFile(path.join(cleanSibling, 'ok.txt'), 'ok');
+      expect(await assertParticipantSubtreeSafe(cleanSibling, opts)).toBe(true);
+    });
   });
 });

@@ -1721,4 +1721,83 @@ describe('daemon file API participant privacy guard', () => {
     await expect(lstat(path.join(relocatedUploads, 'newdir'))).rejects.toThrow();
     await expect(lstat(path.join(relocatedUploads, 'created.txt'))).rejects.toThrow();
   });
+
+  it('blocks recursive delete/rename and filters search/ls on ordinary physical parent directories containing relocated upload storage (P0-3 closure)', async () => {
+    const serverParticipant = makeParticipantActor('shared-server');
+    const physicalWrapper = path.join(projectDir, 'physical-wrapper');
+    const physicalUploads = path.join(physicalWrapper, 'storage-box');
+    const safeSubdir = path.join(physicalWrapper, 'safe-dir');
+    const cleanChild = path.join(physicalWrapper, 'safe.txt');
+    await mkdir(physicalUploads, { recursive: true });
+    await mkdir(safeSubdir, { recursive: true });
+    await writeFile(path.join(physicalUploads, 'ordinary-upload.txt'), 'upload-secret\n');
+    await writeFile(path.join(safeSubdir, 'ok.txt'), 'ok\n');
+    await writeFile(cleanChild, 'safe-text\n');
+
+    await rm(path.join(fakeHome, '.imcodes', 'uploads'), { recursive: true, force: true });
+    await symlink(physicalUploads, path.join(fakeHome, '.imcodes', 'uploads'));
+
+    vi.spyOn(process, 'cwd').mockReturnValue(projectDir);
+
+    handleWebCommand({
+      type: 'fs.delete',
+      requestId: 'phys-wrapper-delete',
+      path: 'physical-wrapper',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.rename',
+      requestId: 'phys-wrapper-rename',
+      path: 'physical-wrapper',
+      newPath: 'moved-wrapper',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'file.search',
+      requestId: 'phys-wrapper-search',
+      projectDir: 'physical-wrapper',
+      query: '',
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    handleWebCommand({
+      type: 'fs.ls',
+      requestId: 'phys-wrapper-ls',
+      path: 'physical-wrapper',
+      includeFiles: true,
+      sharedActor: serverParticipant,
+    }, serverLink as never);
+
+    await flushAsync();
+
+    expect(sent.find((m) => m.requestId === 'phys-wrapper-delete')).toMatchObject({
+      type: 'fs.delete_response',
+      status: 'error',
+      error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+    });
+    expect(sent.find((m) => m.requestId === 'phys-wrapper-rename')).toMatchObject({
+      type: 'fs.rename_response',
+      status: 'error',
+      error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
+    });
+
+    const searchResp = sent.find((m) => m.requestId === 'phys-wrapper-search');
+    expect(searchResp?.type).toBe('file.search_response');
+    expect(searchResp?.results).toContain('safe.txt');
+    expect(searchResp?.results).toContain('safe-dir/ok.txt');
+    expect(searchResp?.results).not.toContain('storage-box/');
+    expect(searchResp?.results).not.toContain('storage-box/ordinary-upload.txt');
+
+    const lsResp = sent.find((m) => m.requestId === 'phys-wrapper-ls');
+    expect(lsResp?.status).toBe('ok');
+    const lsNames = (lsResp?.entries as Array<{ name: string }>).map((e) => e.name);
+    expect(lsNames).toContain('safe.txt');
+    expect(lsNames).toContain('safe-dir');
+    expect(lsNames).not.toContain('storage-box');
+
+    await expect(readFile(path.join(physicalUploads, 'ordinary-upload.txt'), 'utf8')).resolves.toBe('upload-secret\n');
+    await expect(lstat(path.join(projectDir, 'moved-wrapper'))).rejects.toThrow();
+  });
 });
