@@ -1508,17 +1508,57 @@ mod platform_pty {
         pids
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn collect_session_pids_macos(session_id: libc::pid_t) -> Vec<libc::pid_t> {
+        if session_id <= 0 {
+            return Vec::new();
+        }
+        // `PROC_ALL_PIDS` from <sys/proc_info.h>; `proc_listpids` returns byte count.
+        const PROC_ALL_PIDS: u32 = 1;
+        let bytes_needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
+        if bytes_needed <= 0 {
+            return Vec::new();
+        }
+        let pid_size = std::mem::size_of::<libc::pid_t>();
+        let capacity = (bytes_needed as usize / pid_size).saturating_add(64);
+        let mut pids = vec![0 as libc::pid_t; capacity];
+        let buf_bytes = (pids.len() * pid_size).min(libc::c_int::MAX as usize) as libc::c_int;
+        let actual_bytes = unsafe {
+            libc::proc_listpids(
+                PROC_ALL_PIDS,
+                0,
+                pids.as_mut_ptr().cast::<libc::c_void>(),
+                buf_bytes,
+            )
+        };
+        if actual_bytes <= 0 {
+            return Vec::new();
+        }
+        let count = (actual_bytes as usize / pid_size).min(pids.len());
+        let self_pid = std::process::id() as libc::pid_t;
+        pids[..count]
+            .iter()
+            .copied()
+            .filter(|&pid| pid > 1 && pid != self_pid && unsafe { libc::getsid(pid) } == session_id)
+            .collect()
+    }
+
     impl ChildKiller for UnixChildKiller {
         fn kill(self: Box<Self>, resizer: &PtyResizer) {
             let sid = self.pid as libc::pid_t;
+            if sid <= 0 {
+                return;
+            }
             // Capture the PTY foreground job-control PGID before closing master fd.
             let fg_pgid = resizer.foreground_pgid();
             #[cfg(target_os = "linux")]
             let session_pids = collect_session_pids_linux(sid as i32);
+            #[cfg(target_os = "macos")]
+            let session_pids = collect_session_pids_macos(sid);
 
             unsafe {
                 if let Some(fg) = fg_pgid {
-                    if fg != sid {
+                    if fg > 0 && fg != sid {
                         libc::kill(-fg, libc::SIGKILL);
                     }
                 }
@@ -1526,7 +1566,7 @@ mod platform_pty {
                 libc::kill(sid, libc::SIGKILL);
             }
 
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 for p in session_pids {
                     if p > 0 {
@@ -1540,7 +1580,7 @@ mod platform_pty {
     }
 
     #[cfg(target_os = "linux")]
-    fn open_pty_pair_cloexec(ws: &libc::winsize) -> Result<(OwnedFd, OwnedFd), (&'static str, String)> {
+    pub(super) fn open_pty_pair_cloexec(ws: &libc::winsize) -> Result<(OwnedFd, OwnedFd), (&'static str, String)> {
         let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
         if master_raw < 0 {
             return Err((
@@ -1586,16 +1626,18 @@ mod platform_pty {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn open_pty_pair_cloexec(ws: &libc::winsize) -> Result<(OwnedFd, OwnedFd), (&'static str, String)> {
+    pub(super) fn open_pty_pair_cloexec(ws: &libc::winsize) -> Result<(OwnedFd, OwnedFd), (&'static str, String)> {
         let mut master_raw: libc::c_int = -1;
         let mut slave_raw: libc::c_int = -1;
+        // BSD/macOS libc::openpty declares `*mut libc::winsize` (Linux uses `*const`).
+        let mut ws_mut = *ws;
         let rc = unsafe {
             libc::openpty(
                 &mut master_raw,
                 &mut slave_raw,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                ws,
+                &mut ws_mut,
             )
         };
         if rc != 0 {
@@ -1604,18 +1646,17 @@ mod platform_pty {
                 format!("openpty failed: {}", std::io::Error::last_os_error()),
             ));
         }
+        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
         unsafe {
-            for fd in [master_raw, slave_raw] {
+            for fd in [master_fd.as_raw_fd(), slave_fd.as_raw_fd()] {
                 let flags = libc::fcntl(fd, libc::F_GETFD);
                 if flags >= 0 {
                     let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
                 }
             }
         }
-        Ok((
-            unsafe { OwnedFd::from_raw_fd(master_raw) },
-            unsafe { OwnedFd::from_raw_fd(slave_raw) },
-        ))
+        Ok((master_fd, slave_fd))
     }
 
     pub fn spawn(
@@ -1659,7 +1700,7 @@ mod platform_pty {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::ioctl(slave_fd_num, libc::TIOCSCTTY as _, 0) == -1 {
+                if libc::ioctl(slave_fd_num, libc::TIOCSCTTY as _, 0 as libc::c_int) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 if libc::dup2(slave_fd_num, 0) == -1
@@ -2699,12 +2740,14 @@ mod tests {
         assert_eq!(busy["code"], "busy");
 
         // Spawn a background descendant process inside cap-0 and verify close kills it
+        // (keep `$!` followed by newline outside quotes so macOS `/bin/sh -i` / bash 3.2
+        // does not trigger history expansion on `!"`).
         mgr.dispatch(
             "machine.terminal.input",
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "cap-0",
-                "data": BASE64.encode(b"sleep 60 & printf '__CPID__:%s:__END__\\n' \"$!\"\n"),
+                "data": BASE64.encode(b"sleep 60 &\nprintf '__CPID__:%s:__END__\\n' $!\n"),
             }),
             tx.clone(),
             auth_rx.clone(),
@@ -3240,5 +3283,61 @@ mod tests {
         .await;
         assert_eq!(reopened["terminalId"], "slot-reopened");
         let _ = mgr.close_all("cleanup").await;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_open_pty_pair_sets_cloexec_and_initial_winsize() {
+        use std::os::fd::AsRawFd;
+
+        let ws = libc::winsize {
+            ws_row: 31,
+            ws_col: 97,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let (master, slave) = platform_pty::open_pty_pair_cloexec(&ws).expect("openpty pair");
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+            assert!(flags >= 0, "F_GETFD failed: {}", std::io::Error::last_os_error());
+            assert_ne!(
+                flags & libc::FD_CLOEXEC,
+                0,
+                "expected FD_CLOEXEC on pty fd {fd}"
+            );
+        }
+        let mut actual_ws = libc::winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let rc = unsafe {
+            libc::ioctl(
+                master.as_raw_fd(),
+                libc::TIOCGWINSZ as _,
+                &mut actual_ws,
+            )
+        };
+        assert_eq!(rc, 0, "TIOCGWINSZ failed: {}", std::io::Error::last_os_error());
+        assert_eq!(actual_ws.ws_col, 97);
+        assert_eq!(actual_ws.ws_row, 31);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_collect_session_pids_excludes_self_and_nonexistent_session() {
+        assert!(platform_pty::collect_session_pids_macos(0).is_empty());
+        assert!(platform_pty::collect_session_pids_macos(-1).is_empty());
+        assert!(platform_pty::collect_session_pids_macos(i32::MAX).is_empty());
+        let current_sid = unsafe { libc::getsid(0) };
+        if current_sid > 0 {
+            let pids = platform_pty::collect_session_pids_macos(current_sid);
+            let self_pid = std::process::id() as libc::pid_t;
+            assert!(
+                !pids.contains(&self_pid),
+                "session killer must never collect current process pid {self_pid}"
+            );
+        }
     }
 }
