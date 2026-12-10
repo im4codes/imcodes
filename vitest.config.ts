@@ -61,6 +61,11 @@ export default defineConfig({
           // correct test while genuine hangs (>>20s) still fail. Heavy real-worker
           // cases keep their explicit per-test overrides (20_000/30_000), which win.
           testTimeout: process.platform === 'darwin' && process.arch === 'x64' ? 60000 : 20000,
+          poolOptions: {
+            forks: {
+              execArgv: ['--max-old-space-size=4096'],
+            },
+          },
         },
       },
       './web/vitest.config.ts',

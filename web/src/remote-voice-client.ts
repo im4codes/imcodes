@@ -1079,7 +1079,9 @@ async function startNativeRawPcmCaptureWithTimeout(
   shouldStart: () => boolean,
   allowPrompt: boolean,
 ): Promise<boolean> {
-  await awaitPendingRemoteNativeMicRelease();
+  if (isPendingRemoteNativeMicRelease()) {
+    await awaitPendingRemoteNativeMicRelease();
+  }
   if (!shouldStart()) return false;
   const { bridge } = nativeState;
   if (!allowPrompt && supportsNativeRawPcmStartWithoutPrompt(bridge)) {

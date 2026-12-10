@@ -70,6 +70,7 @@ import {
 } from '../src/remote-voice-provider.js';
 import {
   StreamingPcmResampler,
+  awaitPendingRemoteNativeMicRelease,
   cancelRemoteVoiceCapturePrime,
   decodeBase64ToInt16Pcm,
   drainRemoteVoiceCapturePrimePcm,
@@ -84,6 +85,7 @@ import {
   hasGrantedWebAudioCapture,
   hasRemoteVoiceCapturePrime,
   isNativeRawPcmPermissionKnownGranted,
+  isPendingRemoteNativeMicRelease,
   isRemoteMicPermissionKnownGranted,
   isWebMicPermissionKnownGranted,
   markNativeRawPcmPermissionKnownGranted,
@@ -8301,6 +8303,100 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
         available: prevAvailable,
         checkPermissions: prevCheckPermissions,
       });
+    }
+  });
+
+  it('invokes startRawPcmCaptureWithoutPrompt synchronously at t=0 when idle, and defers until stop teardown finishes when release is pending', async () => {
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [{
+        name: 'StreamingSpeech',
+        methods: [
+          { name: 'startRawPcmCapture' },
+          { name: 'stopRawPcmCapture' },
+          { name: 'startRawPcmCaptureWithoutPrompt' },
+        ],
+      }],
+    });
+    const fake = setupFakeWebAudio({ sampleRate: 16_000 });
+    resetRemoteVoiceClientForTesting({
+      primaryDeviceId: 'dev-remote-1',
+      fetchedAt: Date.now(),
+      providers: [
+        { deviceId: 'dev-remote-1', displayName: 'Remote PC', model: 'qwen3-1.7b', modelLabel: 'Qwen3-ASR 1.7B', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+      ],
+    });
+    const prevStartRaw = (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+    const prevStopRaw = (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+    const prevStartWithoutPrompt = (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+    let releaseStop!: () => void;
+    let stopGate: Promise<void> | null = null;
+    const startRawPcmCapture = vi.fn(async () => {});
+    const startRawPcmCaptureWithoutPrompt = vi.fn(async () => {});
+    const stopRawPcmCapture = vi.fn(async () => {
+      if (stopGate) await stopGate;
+    });
+    streamingBridge.addListener.mockImplementation(async (name: string, fn: (data: unknown) => void) => {
+      streamingBridge.listeners[name] = fn;
+      return { remove: vi.fn(async () => {}) };
+    });
+    Object.assign(streamingBridge, {
+      startRawPcmCapture,
+      stopRawPcmCapture,
+      startRawPcmCaptureWithoutPrompt,
+    });
+
+    try {
+      await probeRemoteMicPermission();
+      expect(fake.getUserMedia).not.toHaveBeenCalled();
+
+      // 1. Idle (no pending release): startRawPcmCaptureWithoutPrompt fires synchronously at t=0
+      expect(isPendingRemoteNativeMicRelease()).toBe(false);
+      expect(primeRemoteVoiceCapture({ allowPrompt: false })).toBe(true);
+      expect(startRawPcmCaptureWithoutPrompt).toHaveBeenCalledTimes(1);
+
+      // Cancel with pending hardware stop gate -> isPendingRemoteNativeMicRelease() becomes true
+      stopGate = new Promise<void>((resolve) => { releaseStop = resolve; });
+      cancelRemoteVoiceCapturePrime();
+      const firstReleaseP = awaitPendingRemoteNativeMicRelease();
+      expect(isPendingRemoteNativeMicRelease()).toBe(true);
+
+      // 2. Pending release: next prime defers startRawPcmCaptureWithoutPrompt until stop finishes
+      startRawPcmCaptureWithoutPrompt.mockClear();
+      expect(primeRemoteVoiceCapture({ allowPrompt: false })).toBe(true);
+      expect(startRawPcmCaptureWithoutPrompt).not.toHaveBeenCalled();
+      await Promise.resolve();
+      expect(startRawPcmCaptureWithoutPrompt).not.toHaveBeenCalled();
+
+      // 3. Releasing stop unblocks deferred start
+      releaseStop();
+      await firstReleaseP;
+      await waitFor(() => expect(startRawPcmCaptureWithoutPrompt).toHaveBeenCalledTimes(1));
+
+      // 4. Cancel while waiting on a new pending stop suppresses startRawPcmCaptureWithoutPrompt after stop resolves
+      stopGate = new Promise<void>((resolve) => { releaseStop = resolve; });
+      cancelRemoteVoiceCapturePrime();
+      const secondReleaseP = awaitPendingRemoteNativeMicRelease();
+      expect(isPendingRemoteNativeMicRelease()).toBe(true);
+      startRawPcmCaptureWithoutPrompt.mockClear();
+      expect(primeRemoteVoiceCapture({ allowPrompt: false })).toBe(true);
+      expect(startRawPcmCaptureWithoutPrompt).not.toHaveBeenCalled();
+      cancelRemoteVoiceCapturePrime();
+      releaseStop();
+      await secondReleaseP;
+      await Promise.resolve();
+      expect(startRawPcmCaptureWithoutPrompt).not.toHaveBeenCalled();
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      await awaitPendingRemoteNativeMicRelease();
+      resetRemoteVoiceClientForTesting();
+      if (prevStartRaw === undefined) delete (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+      else (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture = prevStartRaw;
+      if (prevStopRaw === undefined) delete (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+      else (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture = prevStopRaw;
+      if (prevStartWithoutPrompt === undefined) delete (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
     }
   });
 });
