@@ -1595,6 +1595,7 @@ export async function startHookServer(
   };
 
   const server = http.createServer(async (req, res) => {
+    try {
     const urlPath = (req.url ?? '').split('?', 1)[0];
     const isMemoryMcpHttp = urlPath === MEMORY_MCP_HTTP_PATH;
     if (isMemoryMcpHttp) {
@@ -2691,20 +2692,19 @@ export async function startHookServer(
 
     if (url === '/notify') {
       // /notify handler — existing CC hook behavior (no Content-Type enforcement)
-      let body = '';
-      let size = 0;
-      req.on('data', (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > MAX_BODY_SIZE) {
-          req.destroy();
-          return;
+      let msg: Record<string, unknown>;
+      try {
+        const body = await readBody(req, MAX_BODY_SIZE);
+        msg = JSON.parse(body) as Record<string, unknown>;
+      } catch (err) {
+        const status = err instanceof Error && err.message === 'body too large' ? 413 : 400;
+        if (!res.headersSent && !res.writableEnded) {
+          res.writeHead(status, status === 413 ? { Connection: 'close' } : undefined);
+          res.end(status === 413 ? 'payload too large' : 'bad request');
         }
-        body += chunk.toString();
-      });
-      req.on('end', async () => {
-        try {
-          const msg = JSON.parse(body) as Record<string, unknown>;
-          const event = msg['event'] as string | undefined;
+        return;
+      }
+      const event = msg['event'] as string | undefined;
           const session = msg['session'] as string | undefined;
 
           if (!event || !session) {
@@ -2794,19 +2794,23 @@ export async function startHookServer(
             timelineEmitter.emit(session, 'mode.state', { mode, active }, { source: 'hook' });
           }
 
-          res.writeHead(200);
-          res.end('ok');
-        } catch {
-          res.writeHead(400);
-          res.end('bad request');
-        }
-      });
+      res.writeHead(200);
+      res.end('ok');
       return;
     }
 
     // Unknown route
     res.writeHead(404);
     res.end();
+    } catch (err) {
+      logger.error({ err, url: req.url, method: req.method }, 'Hook server: unhandled request error');
+      if (!res.headersSent && !res.writableEnded) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'internal_error' }));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
   });
 
   const bind = options.bindListener ?? tryBind;

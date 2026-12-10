@@ -1276,14 +1276,30 @@ function collectCommandResult(
 
 function sendCommandResult(serverLink: ServerLink, msg: CronCommandResultMessage, attempt = 1): void {
   try {
-    serverLink.send(msg);
+    const link = serverLink as ServerLink & {
+      trySend?: (payload: unknown) => boolean;
+      isConnected?: () => boolean;
+    };
+    let sent: boolean;
+    if (typeof link.trySend === 'function') {
+      sent = link.trySend(msg);
+    } else if (typeof link.isConnected === 'function' && !link.isConnected()) {
+      sent = false;
+    } else {
+      serverLink.send(msg);
+      sent = true;
+    }
+    if (!sent) {
+      throw new Error('ServerLink is disconnected');
+    }
     logger.info({ jobId: msg.jobId, executionId: msg.executionId, attempt, status: msg.status }, 'Cron: command result sent');
   } catch (err) {
     const maxAttempts = 12;
     logger.warn({ jobId: msg.jobId, executionId: msg.executionId, attempt, err }, 'Cron: command result send failed');
     if (attempt >= maxAttempts) return;
     const delayMs = Math.min(30_000, 1000 * attempt);
-    setTimeout(() => sendCommandResult(serverLink, msg, attempt + 1), delayMs);
+    const timer = setTimeout(() => sendCommandResult(serverLink, msg, attempt + 1), delayMs);
+    timer.unref?.();
   }
 }
 

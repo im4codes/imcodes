@@ -433,12 +433,21 @@ export class OpenClawProvider implements TransportProvider {
         if (!handshakeDone) {
           handshakeDone = true;
           ws.removeAllListeners();
-          ws.close();
+          ws.on('error', () => {});
+          try {
+            ws.close();
+          } catch { /* ignore already closed */ }
           reject(this.makeError(PROVIDER_ERROR_CODES.CONNECTION_LOST, String(err), false, err));
         }
       };
 
+      const onHandshakeClose = (code: number, reason: Buffer): void => {
+        const reasonText = reason?.toString() ?? '';
+        failHandshake(new Error(`WebSocket closed during handshake (${code}${reasonText ? `: ${reasonText}` : ''})`));
+      };
+
       ws.once('error', failHandshake);
+      ws.once('close', onHandshakeClose);
 
       ws.on('message', (raw: Buffer | string) => {
         let frame: OcFrame;
@@ -491,6 +500,7 @@ export class OpenClawProvider implements TransportProvider {
             this.connected = true;
             this.backoffMs = BACKOFF_INITIAL_MS;
             ws.removeListener('error', failHandshake);
+            ws.removeListener('close', onHandshakeClose);
             ws.on('error', (err) => this.handleWsError(err));
             ws.on('close', (code, reason) => this.handleWsClose(code, reason));
             this.resetTickTimer();
