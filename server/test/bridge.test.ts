@@ -10195,7 +10195,29 @@ describe('WsBridge', () => {
     it('updates the exact execution row when executionId is provided', async () => {
       const execSpy = vi.fn(async () => ({ changes: 1 }));
       const db = {
-        queryOne: async () => ({ token_hash: 'valid-hash', owner_status: 'active' }),
+        queryOne: async (sql: string) => {
+          if (sql.includes('FROM cron_jobs')) {
+            return {
+              id: 'job-1',
+              status: 'active',
+              next_run_at: null,
+              expires_at: null,
+              completion_policy: 'recurring',
+            };
+          }
+          if (sql.includes('FROM cron_executions')) {
+            return {
+              id: 'exec-1',
+              status: 'dispatched',
+              detail: null,
+              created_at: Date.now(),
+              trigger_kind: 'scheduled',
+              receipt_state: 'awaiting_receipt',
+              occurrence_meta: JSON.stringify({ isFinalOccurrence: false }),
+            };
+          }
+          return { token_hash: 'valid-hash', owner_status: 'active' };
+        },
         query: async () => [],
         execute: execSpy,
         exec: async () => {},
@@ -10217,10 +10239,13 @@ describe('WsBridge', () => {
       }));
       await flushAsync();
 
-      expect(execSpy).toHaveBeenCalledWith(
-        "UPDATE cron_executions SET detail = $1, status = $2 WHERE id = $4 AND job_id = $5 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $3) AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled')",
-        ['busy', 'skipped_busy', serverId, 'exec-1', 'job-1'],
+      const cronUpdateCall = execSpy.mock.calls.find(
+        ([sql]) => typeof sql === 'string' && sql.includes('UPDATE cron_executions'),
       );
+      expect(cronUpdateCall?.[0]).toContain("SET status = 'skipped_busy'");
+      expect(cronUpdateCall?.[0]).toContain('WHERE id = $2');
+      expect(cronUpdateCall?.[0]).toContain("AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')");
+      expect(cronUpdateCall?.[1]).toEqual(['busy', 'exec-1', 'job-1']);
     });
 
     it('collapses cumulative streaming snapshots sent by an older daemon before persistence', async () => {
@@ -10248,8 +10273,12 @@ describe('WsBridge', () => {
       await flushAsync();
 
       expect(execSpy).toHaveBeenCalledWith(
-        "UPDATE cron_executions SET detail = $1 WHERE id = $3 AND job_id = $4 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $2) AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled')",
+        "UPDATE cron_executions SET detail = $1 WHERE id = $3 AND job_id = $4 AND job_id IN (SELECT id FROM cron_jobs WHERE server_id = $2) AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled') AND status NOT IN ('awaiting_retry', 'error', 'skipped_busy') AND (receipt_state IS NULL OR receipt_state <> 'uncertain')",
         ['主人开始今日任务执行并检查结果完成。', serverId, 'exec-stream', 'job-stream'],
+      );
+      expect(execSpy).toHaveBeenCalledWith(
+        expect.stringContaining('SET receipt_state = $1'),
+        ['confirmed', 'exec-stream', 'job-stream'],
       );
     });
 
