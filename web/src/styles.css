@@ -7526,6 +7526,7 @@ html.pro-unlocked .login-brand-logo {
   color: #f87171;
   font-size: 10px;
 }
+.controlled-nodes-revoke.is-armed,
 .controlled-nodes-revoke:hover:not(:disabled) {
   border-color: rgba(248, 113, 113, 0.48);
   background: rgba(127, 29, 29, 0.2);
@@ -8114,6 +8115,12 @@ html.pro-unlocked .login-brand-logo {
   font-size: 12px;
   cursor: pointer;
 }
+.controlled-nodes-revoke-stale-link-btn.is-armed,
+.controlled-nodes-revoke-stale-link-btn:hover:not(:disabled) {
+  border-color: rgba(251, 113, 133, 0.65);
+  background: rgba(153, 27, 27, 0.45);
+  color: #ffe4e6;
+}
 .controlled-nodes-revoke-stale-link-btn:disabled {
   opacity: 0.55;
   cursor: default;
@@ -8344,9 +8351,11 @@ html.pro-unlocked .login-brand-logo {
   border-color: rgba(251, 113, 133, 0.28);
   color: #fecdd3;
 }
+.controlled-nodes-revoke-link-btn.is-armed,
 .controlled-nodes-revoke-link-btn:hover:not(:disabled) {
   border-color: rgba(251, 113, 133, 0.58);
   background: rgba(127, 29, 29, 0.2);
+  color: #ffe4e6;
 }
 @media (max-width: 420px) {
   .controlled-nodes-download-actions { grid-template-columns: minmax(0, 1fr); }
@@ -23609,6 +23618,7 @@ button.quick-agent-delegation-preset.active {
 }
 .controlled-nodes-disconnect:hover:not(:disabled),
 .controlled-nodes-danger-action:hover:not(:disabled),
+.controlled-nodes-revoke.is-armed,
 .controlled-nodes-revoke:hover:not(:disabled) {
   border-color: rgb(251 113 133 / 72%) !important;
   background: linear-gradient(180deg, rgb(116 35 53 / 88%), rgb(65 19 35 / 98%)) !important;
@@ -23675,10 +23685,11 @@ button.quick-agent-delegation-preset.active {
   background: transparent !important;
   color: #f87171 !important;
 }
+.controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item.is-armed,
 .controlled-nodes-mobile-menu-panel > button.controlled-nodes-revoke.controlled-nodes-menu-item:hover:not(:disabled) {
-  border-color: rgb(248 113 113 / 34%) !important;
-  background: rgb(239 68 68 / 14%) !important;
-  color: #fecaca !important;
+  border-color: rgb(248 113 113 / 44%) !important;
+  background: rgb(239 68 68 / 18%) !important;
+  color: #fecdd3 !important;
 }
 
 @media (max-width: 640px) {
