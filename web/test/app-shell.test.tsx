@@ -23,6 +23,7 @@ import {
 } from '../src/team-discussion-layout-preference.js';
 import { serverSessionStorageKey } from '../src/server-tab-state.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
+import { collectHistoryAskQuestionSnapshot } from '../src/find-pending-question.js';
 import { __resetExternalDeepLinkStateForTests } from '../src/native-deep-link.js';
 
 const {
@@ -1226,6 +1227,7 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
     </div>
   ),
 }));
+let mockReconcileHistoryEvents: any[] = [];
 vi.mock('../src/components/SubSessionWindow.js', () => ({
   SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, onRename, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onReconcilePendingQuestions, onViewModeChange, onAskAnswer, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed }: any) => {
     const incomingViewer = !!sharedState
@@ -1340,6 +1342,10 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
             },
             asyncQuestions: [],
             seenIdentities: new Set(['tool:toolu_stale_sub', 'event:evt-stale-sub']),
+            answeredToolIds: new Set(),
+            completedToolIds: new Set(),
+            latestHumanTerminalTs: null,
+            latestAssistantTerminalTs: null,
           })}>
             sub-reconcile-stale-{sub?.id}
           </button>
@@ -1347,6 +1353,10 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
             trailing: null,
             asyncQuestions: [],
             seenIdentities: new Set(['tool:toolu_stale_sub', 'event:evt-stale-sub']),
+            answeredToolIds: new Set(),
+            completedToolIds: new Set(),
+            latestHumanTerminalTs: null,
+            latestAssistantTerminalTs: null,
           })}>
             sub-reconcile-fresh-{sub?.id}
           </button>
@@ -1365,8 +1375,15 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
               },
             ],
             seenIdentities: new Set(['tool:toolu_old_dismiss', 'event:evt-old-dismiss', 'tool:toolu_old_answer', 'event:evt-old-answer']),
+            answeredToolIds: new Set(),
+            completedToolIds: new Set(),
+            latestHumanTerminalTs: null,
+            latestAssistantTerminalTs: null,
           })}>
             sub-reconcile-old-pair-{sub?.id}
+          </button>
+          <button onClick={() => onReconcilePendingQuestions(sub.sessionName, collectHistoryAskQuestionSnapshot(mockReconcileHistoryEvents))}>
+            sub-reconcile-events-{sub?.id}
           </button>
         </>
       )}
@@ -8468,6 +8485,152 @@ describe('App shell', () => {
       fireEvent.click(screen.getByText('sub-view-mode-chat-sub-reconcile-1'));
       fireEvent.click(screen.getByText('sub-history-ask-empty-b-sub-reconcile-1'));
       expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+    }, 20_000);
+
+    it('closes live WS pending questions when fresh answer-only or terminal history arrives without the original ask event, while keeping unresolved async questions', async () => {
+      mockReconcileHistoryEvents = [];
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const sub = {
+        id: 'sub-answer-only-1',
+        sessionName: 'deck_sub_answer_only_1',
+        parentSession: 'deck_alpha_brain',
+        label: 'AnswerOnly Worker',
+        description: 'Truncated history sub-session',
+        cwd: '/work/alpha',
+        type: 'codex-sdk',
+        runtimeType: 'transport' as const,
+        state: 'idle',
+        serverId: 'srv-1',
+      };
+      useSubSessionsState.subSessions = [sub];
+      useSubSessionsState.visibleSubSessions = [sub];
+
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      fireEvent.click(screen.getByText('subbar-open-sub-answer-only-1'));
+      expect(await screen.findByTestId('sub-session-window-sub-answer-only-1')).toBeTruthy();
+      fireEvent.click(screen.getByText('sub-view-mode-terminal-sub-answer-only-1'));
+      const ws = await getActiveWsClient();
+
+      // 1. Receive two live WS nonBlocking async questions (neither ask event will appear in truncated history)
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-async-missing-1',
+            ts: 2_000_000,
+            sessionId: sub.sessionName,
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_async_missing_1', nonBlocking: true, waitMs: 60_000, questions: [{ question: 'Async Q1?', options: [{ label: 'Yes' }] }] },
+          },
+        });
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-async-missing-2',
+            ts: 2_000_010,
+            sessionId: sub.sessionName,
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_async_missing_2', nonBlocking: true, waitMs: 60_000, questions: [{ question: 'Async Q2?', options: [{ label: 'No' }] }] },
+          },
+        });
+      });
+      expect(screen.getAllByTestId('ask-question-dialog')).toHaveLength(2);
+
+      // 2. Unrelated human user.message + assistant.text (no askToolUseId) must NOT close either nonBlocking async question
+      mockReconcileHistoryEvents = [
+        { eventId: 'evt-unrel-user', type: 'user.message', ts: 2_005_000, payload: { text: 'Unrelated message' } },
+        { eventId: 'evt-unrel-asst', type: 'assistant.text', ts: 2_006_000, payload: { text: 'Assistant update', streaming: false } },
+      ];
+      fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
+      expect(screen.getAllByTestId('ask-question-dialog')).toHaveLength(2);
+
+      // 3. Answer-only history (user.message with askToolUseId for Async Q1, still WITHOUT Async Q1 ask event) closes Q1 while keeping Q2
+      mockReconcileHistoryEvents = [
+        { eventId: 'evt-answer-only-q1', type: 'user.message', ts: 2_007_000, payload: { text: 'Yes', askToolUseId: 'toolu_async_missing_1' } },
+      ];
+      fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
+      await waitFor(() => expect(screen.getAllByTestId('ask-question-dialog')).toHaveLength(1));
+      expect(screen.queryByText('Async Q1?')).toBeNull();
+      expect(screen.getByText('Async Q2?')).toBeTruthy();
+
+      // And subsequent stale history containing Async Q1 ask event (without its answer) still never re-opens Q1 because answer closure persisted
+      mockReconcileHistoryEvents = [
+        {
+          eventId: 'evt-async-missing-1',
+          type: 'ask.question',
+          ts: 2_000_000,
+          payload: { toolUseId: 'toolu_async_missing_1', nonBlocking: true, questions: [{ question: 'Async Q1?', options: [{ label: 'Yes' }] }] },
+        },
+      ];
+      fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
+      expect(screen.queryByText('Async Q1?')).toBeNull();
+      expect(screen.getByText('Async Q2?')).toBeTruthy();
+
+      // Dismiss Async Q2 to test blocking missing-ask terminal evidence
+      fireEvent.click(screen.getByText('ask-dismiss'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+
+      // 4. Live WS blocking ask.question never seen in truncated events: pre-window/older events keep it, later terminal closes it
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-block-missing',
+            ts: 3_000_000,
+            sessionId: sub.sessionName,
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_block_missing', waitMs: 60_000, questions: [{ question: 'Blocking missing?', options: [{ label: 'Run' }] }] },
+          },
+        });
+      });
+      expect(await screen.findByText('Blocking missing?')).toBeTruthy();
+
+      // Earlier user.message (ts < 3_000_000) & assistant.text within 2000ms reorder window (3_000_500) + unrelated tool.result preserve live prompt
+      mockReconcileHistoryEvents = [
+        { eventId: 'evt-old-u', type: 'user.message', ts: 2_900_000, payload: { text: 'Earlier' } },
+        { eventId: 'evt-pre-asst', type: 'assistant.text', ts: 3_000_500, payload: { text: 'Pre-ask flush', streaming: false } },
+        { eventId: 'evt-other-tr', type: 'tool.result', ts: 3_005_000, payload: { toolCallId: 'toolu_unrelated' } },
+      ];
+      fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
+      expect(screen.getByText('Blocking missing?')).toBeTruthy();
+
+      // Fresh assistant.text past the reorder window (3_005_000) closes the truncated blocking prompt immediately
+      mockReconcileHistoryEvents = [
+        { eventId: 'evt-later-asst', type: 'assistant.text', ts: 3_005_000, payload: { text: 'Continued on my own', streaming: false } },
+      ];
+      fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+
+      // 5. Matching tool.result closes a missing blocking ask.question even without timestamps
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-block-tr',
+            sessionId: sub.sessionName,
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_block_tr', waitMs: 60_000, questions: [{ question: 'Tool result missing ask?', options: [{ label: 'Ok' }] }] },
+          },
+        });
+      });
+      expect(await screen.findByText('Tool result missing ask?')).toBeTruthy();
+      mockReconcileHistoryEvents = [
+        { eventId: 'evt-tr-match', type: 'tool.result', payload: { toolCallId: 'toolu_block_tr' } },
+      ];
+      fireEvent.click(screen.getByText('sub-reconcile-events-sub-answer-only-1'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
     }, 20_000);
   });
 

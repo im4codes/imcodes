@@ -453,5 +453,28 @@ describe('resolveAskQuestionAnswerMap', () => {
     expect(snap.seenIdentities.has('tool:q-async-closed')).toBe(true);
     expect(snap.seenIdentities.has('tool:q-async-pending')).toBe(true);
     expect(snap.seenIdentities.has('tool:q-trailing')).toBe(true);
+    expect(snap.answeredToolIds.has('q-answered')).toBe(true);
+    expect(snap.answeredToolIds.has('q-async-closed')).toBe(true);
+    expect(snap.answeredToolIds.has('q-async-pending')).toBe(false);
+  });
+
+  it('collectHistoryAskQuestionSnapshot captures explicit answers, tool.result ids, and terminal timestamps even without the ask event', () => {
+    const snap = collectHistoryAskQuestionSnapshot([
+      { ...ciCallback, ts: 9_000 },
+      { type: 'assistant.text', ts: 4_000, payload: { text: 'streaming...', streaming: true } },
+      { type: 'assistant.text', ts: 3_000, payload: { text: 'final text', streaming: false } },
+      { type: 'user.message', ts: 5_000, payload: { text: 'Answered missing ask', askToolUseId: 'q-missing-async' } },
+      { type: 'tool.result', ts: 6_000, payload: { toolCallId: 'q-missing-tool' } },
+      { type: 'user.message', ts: 2_500, payload: { text: 'Unrelated human reply' } },
+    ] as any);
+
+    expect(snap.trailing).toBeNull();
+    expect(snap.asyncQuestions).toEqual([]);
+    expect(snap.seenIdentities.size).toBe(0);
+    expect([...snap.answeredToolIds]).toEqual(['q-missing-async']);
+    expect([...snap.completedToolIds]).toEqual(['q-missing-tool']);
+    // Must ignore ciCallback (9_000) and streaming assistant.text (4_000)
+    expect(snap.latestHumanTerminalTs).toBe(5_000);
+    expect(snap.latestAssistantTerminalTs).toBe(3_000);
   });
 });

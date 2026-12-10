@@ -158,6 +158,14 @@ export interface HistoryAskQuestionSnapshot {
   asyncQuestions: TrailingAskQuestion[];
   /** Canonical identity tokens (`tool:<toolUseId>` / `event:<eventId>`) present anywhere in `events`. */
   seenIdentities: ReadonlySet<string>;
+  /** Tool use IDs explicitly answered by visible human `user.message` (`payload.askToolUseId`). */
+  answeredToolIds: ReadonlySet<string>;
+  /** Tool use IDs resolved by a `tool.result` (`toolCallId` / `toolUseId` / `id`). */
+  completedToolIds: ReadonlySet<string>;
+  /** Highest finite `event.ts` across visible human `user.message` or unidentified `tool.result` events. */
+  latestHumanTerminalTs: number | null;
+  /** Highest finite `event.ts` across visible non-streaming `assistant.text` events. */
+  latestAssistantTerminalTs: number | null;
 }
 
 function addSeenAskIdentity(seen: Set<string>, event: MinimalEvent): void {
@@ -173,13 +181,43 @@ function addSeenAskIdentity(seen: Set<string>, event: MinimalEvent): void {
 
 export function collectHistoryAskQuestionSnapshot(events: readonly MinimalEvent[]): HistoryAskQuestionSnapshot {
   const seenIdentities = new Set<string>();
+  const completedToolIds = new Set<string>();
+  let latestHumanTerminalTs: number | null = null;
+  let latestAssistantTerminalTs: number | null = null;
   for (const event of events) {
+    if (event.hidden) continue;
     addSeenAskIdentity(seenIdentities, event);
+    const ts = typeof event.ts === 'number' && Number.isFinite(event.ts) ? event.ts : null;
+    if (event.type === 'tool.result') {
+      const id = event.payload?.toolCallId ?? event.payload?.toolUseId ?? event.payload?.id;
+      if ((typeof id === 'string' && id.trim().length > 0) || (typeof id === 'number' && Number.isFinite(id))) {
+        completedToolIds.add(String(id).trim());
+      } else if (ts !== null && (latestHumanTerminalTs === null || ts > latestHumanTerminalTs)) {
+        latestHumanTerminalTs = ts;
+      }
+      continue;
+    }
+    if (event.type === 'user.message' && isHumanUserMessage(event)) {
+      if (ts !== null && (latestHumanTerminalTs === null || ts > latestHumanTerminalTs)) {
+        latestHumanTerminalTs = ts;
+      }
+      continue;
+    }
+    if (event.type === 'assistant.text' && isUserVisible(event)) {
+      if (ts !== null && (latestAssistantTerminalTs === null || ts > latestAssistantTerminalTs)) {
+        latestAssistantTerminalTs = ts;
+      }
+    }
   }
+  const answeredToolIds = new Set<string>(readExplicitAskAnswers(events).keys());
   return {
     trailing: findTrailingAskQuestion(events),
     asyncQuestions: findPendingAsyncQuestions(events),
     seenIdentities,
+    answeredToolIds,
+    completedToolIds,
+    latestHumanTerminalTs,
+    latestAssistantTerminalTs,
   };
 }
 
