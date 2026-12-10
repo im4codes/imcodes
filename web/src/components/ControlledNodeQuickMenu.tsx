@@ -6,6 +6,7 @@ import { ControlledNodeMachineMenu } from './ControlledNodeMachineMenu.js';
 
 interface ControlledNodeQuickMenuProps {
   onOpenRemoteDesktop?(machine: MachineListItem): void;
+  onOpenTerminal?(machine: MachineListItem): void;
   onOpenRemoteDesktopWall?(): void;
   onConnectById?(): void;
   onCiteMachine?(machine: MachineListItem): void;
@@ -23,6 +24,7 @@ interface ControlledNodeQuickMenuProps {
  */
 export function ControlledNodeQuickMenu({
   onOpenRemoteDesktop,
+  onOpenTerminal,
   onOpenRemoteDesktopWall,
   onConnectById,
   onCiteMachine,
@@ -57,6 +59,7 @@ export function ControlledNodeQuickMenu({
         open={open}
         onClose={close}
         onSelect={(machine) => onOpenRemoteDesktop?.(machine)}
+        onOpenTerminal={onOpenTerminal}
         onOpenInWindow={allowStandaloneWindow
           ? (machine) => { openRemoteDesktopWindow(machine.serverId); }
           : undefined}

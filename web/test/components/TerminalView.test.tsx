@@ -44,7 +44,7 @@ global.ResizeObserver = vi.fn().mockImplementation(() => ({
   disconnect: vi.fn(),
 }));
 
-import { TerminalView } from '../../src/components/TerminalView.js';
+import { TerminalView, type TerminalTransport } from '../../src/components/TerminalView.js';
 import { Terminal as TerminalMock } from 'xterm';
 import type { TerminalDiff } from '../../src/types.js';
 
@@ -1146,5 +1146,73 @@ describe('TerminalView desktop autoFocus guard', () => {
       unmount();
       xtermWrap.remove();
     }
+  });
+
+  it('routes input, resize, raw output, and readOnly state through custom TerminalTransport', async () => {
+    const { Terminal } = await import('xterm');
+    let onDataCb: ((data: string) => void) | null = null;
+    let onResizeCb: ((dims: { cols: number; rows: number }) => void) | null = null;
+    const mockWrite = vi.fn();
+    const termInstance = {
+      open: vi.fn(),
+      write: mockWrite,
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: { disableStdin: false },
+      attachCustomKeyEventHandler: vi.fn(),
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn((cb: (data: string) => void) => { onDataCb = cb; }),
+      onResize: vi.fn((cb: (dims: { cols: number; rows: number }) => void) => { onResizeCb = cb; }),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } },
+      cols: 100,
+      rows: 30,
+    };
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => termInstance);
+
+    let rawHandler: ((data: Uint8Array) => void) | null = null;
+    const sendInput = vi.fn();
+    const sendResize = vi.fn();
+    const onReady = vi.fn();
+    const transport: TerminalTransport = {
+      sendInput,
+      sendResize,
+      onRawOutput: (h) => {
+        rawHandler = h;
+        return () => { rawHandler = null; };
+      },
+      onReady,
+    };
+
+    const { container, rerender, unmount } = render(
+      <TerminalView sessionName="machine:srv-1:mt_1" ws={null} connected={true} transport={transport} />,
+    );
+    const termEl = container.querySelector('.terminal-container') as HTMLElement;
+    Object.defineProperty(termEl, 'clientWidth', { value: 640, configurable: true });
+    Object.defineProperty(termEl, 'clientHeight', { value: 480, configurable: true });
+
+    onDataCb!('pwd\n');
+    expect(sendInput).toHaveBeenCalledWith('pwd\n');
+
+    onResizeCb!({ cols: 120, rows: 40 });
+    expect(sendResize).toHaveBeenCalledWith(120, 40);
+
+    rawHandler?.(new TextEncoder().encode('output-chunk'));
+    await vi.advanceTimersByTimeAsync(30);
+    expect(mockWrite).toHaveBeenCalled();
+
+    rerender(
+      <TerminalView sessionName="machine:srv-1:mt_1" ws={null} connected={true} transport={transport} readOnly={true} />,
+    );
+    expect(termInstance.options.disableStdin).toBe(true);
+    sendInput.mockClear();
+    onDataCb!('ignored');
+    expect(sendInput).not.toHaveBeenCalled();
+
+    unmount();
   });
 });

@@ -7,6 +7,10 @@ import type { MachineListItem } from '../api/machines.js';
 import { filterMachines, useMachines } from '../hooks/useMachines.js';
 import { canOpenRemoteDesktopMachine } from '../remote-desktop-profile.js';
 import {
+  canOpenMachineTerminal,
+  resolveMachineTerminalDisabledReason,
+} from '../controlled-node-terminal.js';
+import {
   formatOtherGroupBadge,
   machineGroupsOf,
   resolveMachineGroup,
@@ -37,6 +41,8 @@ export interface ControlledNodeMachineMenuProps {
    * asked to close by the time it is called.
    */
   onOpenInWindow?(machine: MachineListItem): void;
+  /** Optional quick-launch callback for interactive node terminal (`machine.terminal.v1`). */
+  onOpenTerminal?(machine: MachineListItem): void;
   /** Optional quick-cite callback inserting `^^(nodeId)-(displayName)` into an active composer. */
   onCiteMachine?(machine: MachineListItem): void;
   /** Optional copy-direct-link callback (e.g. `https://app.im.codes/open?action=remote-desktop&target=<nodeId>`). */
@@ -85,6 +91,7 @@ function MachineMenuBody({
   onClose,
   onSelect,
   onOpenInWindow,
+  onOpenTerminal,
   onCiteMachine,
   onCopyDirectLink,
   isSelectable = canOpenRemoteDesktopMachine,
@@ -301,6 +308,26 @@ function MachineMenuBody({
                     <code>{machine.nodeId ?? MACHINE_IDENTITY_UNAVAILABLE}</code>
                   </span>
                 </button>
+                {onOpenTerminal && (() => {
+                  const terminalAllowed = canOpenMachineTerminal(machine);
+                  const terminalReason = resolveMachineTerminalDisabledReason(machine, t);
+                  return (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid={`controlled-node-quick-terminal-${machine.serverId}`}
+                      class={`controlled-node-quick-terminal${terminalAllowed ? '' : ' is-disabled'}`}
+                      aria-disabled={terminalAllowed ? undefined : 'true'}
+                      aria-label={t('machine_terminal.open', { defaultValue: 'Terminal' })}
+                      title={terminalAllowed ? t('machine_terminal.open', { defaultValue: 'Terminal' }) : terminalReason}
+                      onClick={() => {
+                        if (!terminalAllowed) return;
+                        onClose();
+                        onOpenTerminal(machine);
+                      }}
+                    >&gt;_</button>
+                  );
+                })()}
                 {onOpenInWindow && (
                   <button
                     type="button"

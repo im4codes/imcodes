@@ -84,6 +84,12 @@ import {
   useControlledNodeUpgradingExpiryTick,
 } from '../controlled-node-remote-desktop.js';
 import {
+  canOpenMachineTerminal,
+  hasMachineTerminalCapability,
+  resolveMachineTerminalDisabledReason,
+} from '../controlled-node-terminal.js';
+import { openMachineTerminalWindow } from '../machine-terminal-window.js';
+import {
   MACHINE_IDENTITY_UNAVAILABLE,
   formatMachineComposerReference,
   normalizeMachineDisplayName,
@@ -284,6 +290,7 @@ const PLATFORM_PRESENTATION: Record<ControlledNodeOs, { glyph: string; name: str
 export interface ControlledNodesPanelProps {
   isAdmin?: boolean;
   onOpenRemoteDesktop?(machine: MachineListItem): void;
+  onOpenTerminal?(machine: MachineListItem): void;
   onOpenRemoteDesktopWall?(): void;
   onConnectById?(initialPublicNodeId?: string): void;
   projectKey?: string;
@@ -482,6 +489,7 @@ function MachineGroupPickerDialog({
 export function ControlledNodesPanel({
   isAdmin = false,
   onOpenRemoteDesktop,
+  onOpenTerminal,
   onOpenRemoteDesktopWall,
   onConnectById,
   projectKey,
@@ -1842,13 +1850,36 @@ export function ControlledNodesPanel({
         <span class="controlled-nodes-mobile-action-label">{t('controlled_nodes.edit_remark')}</span>
       </button>
     );
+    const terminalAction = onOpenTerminal && hasMachineTerminalCapability(machine.capabilities) ? (
+      <button
+        type="button"
+        class="controlled-nodes-terminal-menu controlled-nodes-menu-item"
+        data-testid={`controlled-node-terminal-menu-${machine.serverId}`}
+        disabled={!canOpenMachineTerminal(machine)}
+        title={canOpenMachineTerminal(machine)
+          ? t('machine_terminal.open', { defaultValue: 'Terminal' })
+          : resolveMachineTerminalDisabledReason(machine, t)}
+        onClick={() => {
+          closeMobileActionMenu();
+          onOpenTerminal(machine);
+        }}
+      >
+        <span class="controlled-nodes-menu-icon" aria-hidden="true">&gt;_</span>
+        <span class="controlled-nodes-mobile-action-label">{t('machine_terminal.open', { defaultValue: 'Terminal' })}</span>
+      </button>
+    ) : null;
     if (role !== 'owner') {
-      return role === 'participant' && machine.canRename === true ? (
+      return (
         <>
-          {renameAction}
-          {editRemarkAction}
+          {terminalAction}
+          {role === 'participant' && machine.canRename === true && (
+            <>
+              {renameAction}
+              {editRemarkAction}
+            </>
+          )}
         </>
-      ) : null;
+      );
     }
     const canShowLinuxManualFallback = canInstallRemoteDesktopWorker(machine)
       && !isRemoteDesktopConfiguringDisplay(machine, configuringTracking[machine.serverId])
@@ -1871,6 +1902,7 @@ export function ControlledNodesPanel({
             <span>{t('remote_desktop.linux_manual_command')}</span>
           </button>
         )}
+        {terminalAction}
         {renameAction}
         {editRemarkAction}
         <button
@@ -2524,6 +2556,61 @@ export function ControlledNodesPanel({
                       : t('remote_desktop.request_permission')}
                   </button>
                 )}
+                {onOpenTerminal && hasMachineTerminalCapability(m.capabilities) && (() => {
+                  const terminalAllowed = canOpenMachineTerminal(m);
+                  const terminalTitle = terminalAllowed
+                    ? t('machine_terminal.open', { defaultValue: 'Terminal' })
+                    : resolveMachineTerminalDisabledReason(m, t);
+                  if (!terminalAllowed) {
+                    return (
+                      <button
+                        type="button"
+                        class="controlled-nodes-terminal is-disabled"
+                        data-testid={`controlled-node-terminal-btn-${m.serverId}`}
+                        disabled
+                        title={terminalTitle}
+                        aria-label={terminalTitle}
+                      >
+                        &gt;_
+                      </button>
+                    );
+                  }
+                  if (mobileActions) {
+                    return (
+                      <button
+                        type="button"
+                        class="controlled-nodes-terminal"
+                        data-testid={`controlled-node-terminal-btn-${m.serverId}`}
+                        aria-label={t('machine_terminal.open', { defaultValue: 'Terminal' })}
+                        title={t('machine_terminal.open', { defaultValue: 'Terminal' })}
+                        onClick={() => onOpenTerminal(m)}
+                      >
+                        &gt;_
+                      </button>
+                    );
+                  }
+                  return (
+                    <div class="controlled-nodes-terminal-split">
+                      <button
+                        type="button"
+                        class="controlled-nodes-terminal controlled-nodes-terminal-main"
+                        data-testid={`controlled-node-terminal-btn-${m.serverId}`}
+                        title={t('machine_terminal.open', { defaultValue: 'Terminal' })}
+                        onClick={() => onOpenTerminal(m)}
+                      >
+                        &gt;_ {t('machine_terminal.open', { defaultValue: 'Terminal' })}
+                      </button>
+                      <button
+                        type="button"
+                        class="controlled-nodes-terminal-window"
+                        data-testid={`controlled-node-terminal-window-btn-${m.serverId}`}
+                        aria-label={t('machine_terminal.open_window', { defaultValue: 'Open in window' })}
+                        title={t('machine_terminal.open_window', { defaultValue: 'Open in window' })}
+                        onClick={() => { openMachineTerminalWindow(m.serverId); }}
+                      >↗</button>
+                    </div>
+                  );
+                })()}
                 {renderExecControl(m, false)}
                 <button
                   type="button"

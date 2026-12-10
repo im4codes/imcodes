@@ -1707,6 +1707,14 @@ vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({
     </div>
   ),
 }));
+vi.mock('../src/components/MachineTerminalPanel.js', () => ({
+  MachineTerminalPanel: ({ tabs, activeTabId, zIndex, onFocus, onClosePanel }: any) => (
+    <div class="machine-terminal-panel" data-testid="machine-terminal-panel" style={{ zIndex }} onMouseDown={onFocus}>
+      machine-terminal:{activeTabId ?? ''}:{tabs?.length ?? 0}
+      <button onClick={onClosePanel}>machine-terminal-close</button>
+    </div>
+  ),
+}));
 vi.mock('../src/components/RemoteDesktopWall.js', () => ({
   REMOTE_DESKTOP_WALL_WINDOW_ID: 'remote-desktop-wall',
   RemoteDesktopWall: ({ minimized, zIndex, onFocus, onClose, onConnectById, onHostKeysChange }: any) => (

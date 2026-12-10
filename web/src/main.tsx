@@ -3,6 +3,7 @@ import { marked } from 'marked';
 import { App } from './app.js';
 import { CloudDocsPanel } from './components/CloudDocsPanel.js';
 import { DownloadTransferCenter } from './components/DownloadTransferCenter.js';
+import { MachineTerminalStandalone } from './components/MachineTerminalStandalone.js';
 import { RemoteDesktopStandalone } from './components/RemoteDesktopStandalone.js';
 import { RemoteDesktopWallStandalone } from './components/RemoteDesktopWallStandalone.js';
 import { RemoteDesktopGuestAccess } from './components/RemoteDesktopGuestAccess.js';
@@ -23,6 +24,7 @@ import {
   isCloudDocsStandaloneWindow,
   readCloudDocsWindowParams,
 } from './cloud-docs-window.js';
+import { readMachineTerminalWindowParams } from './machine-terminal-window.js';
 import { hydrateStandaloneAuthFromStorage } from './standalone-auth.js';
 import { ensureRemoteDesktopAppManifestLink, installPwaInstallCapture } from './pwa-install.js';
 import './styles.css';
@@ -71,6 +73,7 @@ const remoteDesktopNativeStepUpEntry = window.location.pathname === REMOTE_DESKT
 const remoteDesktopGuestEntry = window.__IMCODES_REMOTE_DESKTOP_INVITE_REQUESTED__ === true
   || window.location.pathname === '/remote-desktop/access';
 const cloudDocsStandaloneEntry = isCloudDocsStandaloneWindow();
+const machineTerminalParams = readMachineTerminalWindowParams();
 if (remoteDesktopNativeStepUpEntry) {
   render(<RemoteDesktopNativeStepUp />, document.getElementById('app')!);
 } else if (remoteDesktopGuestEntry) {
@@ -102,6 +105,16 @@ if (remoteDesktopNativeStepUpEntry) {
       />
       <DownloadTransferCenter />
     </>,
+    document.getElementById('app')!,
+  );
+} else if (machineTerminalParams) {
+  hydrateStandaloneAuthFromStorage();
+  document.documentElement.classList.add('machine-terminal-standalone-root');
+  render(
+    <MachineTerminalStandalone
+      serverId={machineTerminalParams.serverId}
+      initialShell={machineTerminalParams.shell}
+    />,
     document.getElementById('app')!,
   );
 } else {

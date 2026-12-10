@@ -34291,6 +34291,468 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   background: var(--pro-gold-scroll-hover);
 }
 
+/* Controlled-node interactive terminal (Phase 2) */
+.mobile-server-menu-remote-card {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mobile-server-menu-remote-card > .mobile-server-menu-remote-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mobile-server-menu-remote-terminal-btn {
+  flex: 0 0 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: linear-gradient(155deg, rgba(30, 58, 95, 0.92), rgba(17, 24, 39, 0.97));
+  color: #bae6fd;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, color 0.15s;
+}
+
+.mobile-server-menu-remote-terminal-btn:hover:not(:disabled),
+.mobile-server-menu-remote-terminal-btn:active:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: linear-gradient(155deg, rgba(14, 116, 144, 0.95), rgba(15, 23, 42, 0.98));
+  color: #ffffff;
+}
+
+.mobile-server-menu-remote-terminal-btn.is-disabled,
+.mobile-server-menu-remote-terminal-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  border-color: rgba(255, 255, 255, 0.10);
+  background: rgba(18, 22, 28, 0.55);
+  color: #64748b;
+}
+
+.controlled-node-quick-terminal {
+  flex: 0 0 auto;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: 7px;
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  background: rgba(15, 23, 42, 0.85);
+  color: #7dd3fc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.controlled-node-quick-terminal:hover:not(.is-disabled) {
+  border-color: rgba(56, 189, 248, 0.6);
+  background: rgba(14, 116, 144, 0.4);
+  color: #f8fafc;
+}
+
+.controlled-node-quick-terminal.is-disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.controlled-nodes-terminal-split {
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr) 30px;
+  min-width: 0;
+}
+
+.controlled-nodes-terminal-split > button {
+  margin: 0;
+}
+
+.controlled-nodes-terminal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(12, 74, 110, 0.38);
+  color: #bae6fd;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.controlled-nodes-terminal:hover:not(:disabled) {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(14, 116, 144, 0.56);
+  color: #ffffff;
+}
+
+.controlled-nodes-terminal.is-disabled,
+.controlled-nodes-terminal:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.controlled-nodes-terminal-split > .controlled-nodes-terminal-main {
+  border-radius: 8px 0 0 8px;
+  border-right: 1px solid rgba(148, 163, 184, 0.2);
+}
+
+.controlled-nodes-terminal-split > .controlled-nodes-terminal-window {
+  padding: 0;
+  border-radius: 0 8px 8px 0;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-left: 0;
+  background: rgba(12, 74, 110, 0.32);
+  color: #e0f2fe;
+  cursor: pointer;
+}
+
+.controlled-nodes-terminal-split > .controlled-nodes-terminal-window:hover {
+  background: rgba(14, 116, 144, 0.56);
+  color: #ffffff;
+}
+
+.machine-terminal-shell-root,
+.machine-terminal-standalone {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background: #0f0f13;
+  color: #e2e8f0;
+}
+
+.machine-terminal-standalone {
+  height: 100dvh;
+  padding-top: var(--sat, env(safe-area-inset-top, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  box-sizing: border-box;
+}
+
+.machine-terminal-mobile-overlay {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: var(--kbh, 0px);
+  padding-top: var(--sat, env(safe-area-inset-top, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+  background: #0f0f13;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.machine-terminal-tabbar,
+.machine-terminal-standalone-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 10px;
+  background: #161822;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  flex-shrink: 0;
+}
+
+.machine-terminal-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.machine-terminal-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 210px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(30, 41, 59, 0.45);
+  color: #94a3b8;
+}
+
+.machine-terminal-tab.is-active {
+  border-color: rgba(56, 189, 248, 0.48);
+  background: rgba(15, 23, 42, 0.96);
+  color: #f8fafc;
+}
+
+.machine-terminal-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 5px 6px 5px 8px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.machine-terminal-tab-name,
+.machine-terminal-standalone-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.machine-terminal-standalone-subtitle {
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.machine-terminal-tab-close,
+.machine-terminal-mobile-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.machine-terminal-tab-close {
+  width: 22px;
+  height: 22px;
+  font-size: 14px;
+}
+
+.machine-terminal-mobile-close {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  font-size: 16px;
+  color: #e2e8f0;
+  flex-shrink: 0;
+}
+
+.machine-terminal-node-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #64748b;
+  flex-shrink: 0;
+}
+
+.machine-terminal-node-dot.is-online {
+  background: #2dd4bf;
+}
+
+.machine-terminal-body,
+.machine-terminal-session {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.machine-terminal-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #12141c;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.machine-terminal-toolbar-left,
+.machine-terminal-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.machine-terminal-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: rgba(30, 41, 59, 0.72);
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.machine-terminal-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #94a3b8;
+}
+
+.machine-terminal-status-pill.is-connecting .machine-terminal-status-dot,
+.machine-terminal-status-pill.is-opening .machine-terminal-status-dot {
+  background: #f59e0b;
+}
+
+.machine-terminal-status-pill.is-open {
+  border-color: rgba(45, 212, 191, 0.32);
+  color: #99f6e4;
+}
+
+.machine-terminal-status-pill.is-open .machine-terminal-status-dot {
+  background: #2dd4bf;
+}
+
+.machine-terminal-status-pill.is-exited {
+  border-color: rgba(251, 191, 36, 0.32);
+  color: #fde68a;
+}
+
+.machine-terminal-status-pill.is-exited .machine-terminal-status-dot {
+  background: #fbbf24;
+}
+
+.machine-terminal-status-pill.is-error {
+  border-color: rgba(248, 113, 113, 0.4);
+  color: #fecaca;
+}
+
+.machine-terminal-status-pill.is-error .machine-terminal-status-dot {
+  background: #f87171;
+}
+
+.machine-terminal-shell-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.machine-terminal-shell-select,
+.machine-terminal-tool-btn,
+.machine-terminal-banner-btn {
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: #1e293b;
+  color: #e2e8f0;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.machine-terminal-tool-btn:hover,
+.machine-terminal-banner-btn:hover {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: #283548;
+}
+
+.machine-terminal-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.machine-terminal-banner.is-exited {
+  background: rgba(120, 53, 15, 0.35);
+  border-bottom: 1px solid rgba(251, 191, 36, 0.3);
+  color: #fde68a;
+}
+
+.machine-terminal-banner.is-error {
+  background: rgba(127, 29, 29, 0.4);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.34);
+  color: #fecaca;
+}
+
+.machine-terminal-viewport {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+
+.machine-terminal-quick-keys {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  background: #151720;
+  border-top: 1px solid rgba(148, 163, 184, 0.16);
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+
+.machine-terminal-quick-btn {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  background: #1e293b;
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.machine-terminal-quick-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.machine-terminal-standalone-state {
+  margin: auto;
+  max-width: 420px;
+  padding: 24px;
+  border-radius: 12px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: #161822;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  text-align: center;
+}
+
+.machine-terminal-standalone-title {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.machine-terminal-standalone-error {
+  font-size: 13px;
+  color: #fca5a5;
+}
+
+.machine-terminal-standalone-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+
 /* ── Global Apple Liquid Glass Shell ────────────────────────────────────────── */
 /* Applies the Apple Liquid Glass outer shell chrome globally across Developer Mode
    and Non-Developer Mode while keeping ChatView timeline items/cards untouched. */

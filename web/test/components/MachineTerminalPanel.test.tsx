@@ -1,0 +1,338 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { h } from 'preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
+import {
+  MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_ERROR,
+  MACHINE_TERMINAL_MSG,
+  encodeMachineTerminalBytes,
+  type MachineTerminalDaemonMessage,
+} from '@shared/machine-terminal.js';
+import type { MachineListItem } from '../../src/api/machines.js';
+import type { TerminalTransport } from '../../src/components/TerminalView.js';
+
+let mockIsMobile = false;
+const capturedTransports: Array<{ sessionName: string; transport?: TerminalTransport; mobileInput?: boolean; readOnly?: boolean }> = [];
+const openedWindows: Array<{ serverId: string; shell?: string }> = [];
+
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string, opts?: Record<string, unknown>) => {
+      const raw = (opts?.defaultValue as string) ?? key;
+      if (!opts) return raw;
+      return raw.replace(/\{\{(\w+)\}\}/g, (_, name: string) => String(opts[name] ?? ''));
+    },
+  }),
+}));
+
+vi.mock('../../src/mobile-device.js', () => ({
+  isMobileDevice: () => mockIsMobile,
+  subscribeDeviceLayoutChange: () => () => {},
+}));
+
+vi.mock('../../src/machine-terminal-window.js', async () => {
+  const actual = await vi.importActual<typeof import('../../src/machine-terminal-window.js')>(
+    '../../src/machine-terminal-window.js',
+  );
+  return {
+    ...actual,
+    openMachineTerminalWindow: (serverId: string, options?: { shell?: string }) => {
+      openedWindows.push({ serverId, shell: options?.shell });
+      return {} as Window;
+    },
+  };
+});
+
+vi.mock('../../src/components/FloatingPanel.js', () => ({
+  FloatingPanel: ({ title, children, onClose }: { title: string; children: unknown; onClose: () => void }) => (
+    <div data-testid="floating-panel" data-title={title}>
+      <button type="button" data-testid="floating-panel-close" onClick={onClose}>close</button>
+      {children}
+    </div>
+  ),
+}));
+
+vi.mock('../../src/components/TerminalView.js', async () => {
+  const hooks = await import('preact/hooks');
+  return {
+    TerminalView: (props: {
+      sessionName: string;
+      transport?: TerminalTransport;
+      mobileInput?: boolean;
+      readOnly?: boolean;
+      onFocusFn?: (fn: () => void) => void;
+      onFitFn?: (fn: () => void) => void;
+    }) => {
+      const receivedRef = hooks.useRef<string[]>([]);
+      const [, setTick] = hooks.useState(0);
+      capturedTransports.push(props);
+      hooks.useEffect(() => {
+        props.onFocusFn?.(vi.fn());
+        props.onFitFn?.(vi.fn());
+        const unsub = props.transport?.onRawOutput((bytes) => {
+          receivedRef.current.push(new TextDecoder().decode(bytes));
+          setTick((n) => n + 1);
+        });
+        props.transport?.onReady?.({ cols: 110, rows: 32 });
+        return () => {
+          unsub?.();
+        };
+      }, [props.sessionName]); // eslint-disable-line react-hooks/exhaustive-deps
+      return (
+        <div
+          data-testid={`mock-terminal-view-${props.sessionName}`}
+          data-mobile-input={String(Boolean(props.mobileInput))}
+          data-readonly={String(Boolean(props.readOnly))}
+        >
+          {receivedRef.current.join('')}
+        </div>
+      );
+    },
+  };
+});
+
+import { MachineTerminalPanel, type MachineTerminalTab } from '../../src/components/MachineTerminalPanel.js';
+import type { WsClient } from '../../src/ws-client.js';
+
+function createFakeWs() {
+  let connected = false;
+  const eventHandlers = new Map<string, Set<(msg: MachineTerminalDaemonMessage) => void>>();
+  const sessionHandlers = new Set<(msg: { type: string; event?: string; reason?: string }) => void>();
+
+  const ws = {
+    get connected() {
+      return connected;
+    },
+    connect: vi.fn(() => {
+      connected = true;
+      for (const h of sessionHandlers) {
+        h({ type: 'session.event', event: 'connected' });
+      }
+    }),
+    disconnect: vi.fn(() => {
+      connected = false;
+    }),
+    openMachineTerminal: vi.fn(() => true),
+    sendMachineTerminalInput: vi.fn(() => true),
+    sendMachineTerminalResize: vi.fn(),
+    closeMachineTerminal: vi.fn(() => true),
+    onMachineTerminalEvent: vi.fn((terminalId: string, handler: (msg: MachineTerminalDaemonMessage) => void) => {
+      let set = eventHandlers.get(terminalId);
+      if (!set) {
+        set = new Set();
+        eventHandlers.set(terminalId, set);
+      }
+      set.add(handler);
+      return () => {
+        eventHandlers.get(terminalId)?.delete(handler);
+      };
+    }),
+    onSessionMessage: vi.fn((_session: string, handler: (msg: { type: string; event?: string; reason?: string }) => void) => {
+      sessionHandlers.add(handler);
+      return () => {
+        sessionHandlers.delete(handler);
+      };
+    }),
+    emitMachineEvent: (terminalId: string, msg: MachineTerminalDaemonMessage) => {
+      for (const h of eventHandlers.get(terminalId) ?? []) h(msg);
+    },
+    emitSessionEvent: (msg: { type: string; event?: string; reason?: string }) => {
+      for (const h of sessionHandlers) h(msg);
+    },
+  };
+  return ws;
+}
+
+function makeMachine(serverId: string, displayName = 'Linux Build Box'): MachineListItem {
+  return {
+    serverId,
+    displayName,
+    online: true,
+    execEnabled: true,
+    accessRole: 'owner',
+    capabilities: [MACHINE_TERMINAL_CAPABILITY],
+    os: 'linux',
+    lastSeen: null,
+  };
+}
+
+describe('MachineTerminalPanel', () => {
+  beforeEach(() => {
+    mockIsMobile = false;
+    capturedTransports.length = 0;
+    openedWindows.length = 0;
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('opens PTY on connect, decodes output, handles exit/reconnect, shell switch, pop-out, and closes cleanly', async () => {
+    const fakeWs = createFakeWs();
+    const tabs: MachineTerminalTab[] = [
+      { tabId: 'tab-1', machine: makeMachine('srv-linux'), shell: 'default' },
+    ];
+    const onSelectTab = vi.fn();
+    const onCloseTab = vi.fn();
+    const onChangeShell = vi.fn();
+    const onClosePanel = vi.fn();
+
+    const { rerender, unmount } = render(
+      <MachineTerminalPanel
+        tabs={tabs}
+        activeTabId="tab-1"
+        onSelectTab={onSelectTab}
+        onCloseTab={onCloseTab}
+        onChangeShell={onChangeShell}
+        onClosePanel={onClosePanel}
+        wsFactory={() => fakeWs as unknown as WsClient}
+      />,
+    );
+
+    await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const openCall = fakeWs.openMachineTerminal.mock.calls[0][0] as {
+      terminalId: string;
+      cols: number;
+      rows: number;
+      shell?: string;
+    };
+    expect(openCall.cols).toBe(110);
+    expect(openCall.rows).toBe(32);
+    expect(openCall.shell).toBe('default');
+
+    act(() => {
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: openCall.terminalId,
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 4242,
+      });
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OUTPUT,
+        terminalId: openCall.terminalId,
+        data: encodeMachineTerminalBytes('hello world\n'),
+        seq: 1,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toContain('/bin/bash · PID 4242');
+    });
+    expect(screen.getByTestId(`mock-terminal-view-machine:srv-linux:${openCall.terminalId}`).textContent).toContain('hello world');
+
+    // Input & resize flow through transport
+    const latestTransport = capturedTransports[capturedTransports.length - 1]!.transport!;
+    latestTransport.sendInput('ls -la\n');
+    expect(fakeWs.sendMachineTerminalInput).toHaveBeenCalledWith(openCall.terminalId, 'ls -la\n');
+    latestTransport.sendResize(132, 45);
+    expect(fakeWs.sendMachineTerminalResize).toHaveBeenCalledWith(openCall.terminalId, 132, 45);
+
+    // Pop-out opens standalone window & closes in-app tab
+    fireEvent.click(screen.getByTestId('machine-terminal-popout-btn'));
+    expect(openedWindows).toEqual([{ serverId: 'srv-linux', shell: 'default' }]);
+    expect(onCloseTab).toHaveBeenCalledWith('tab-1');
+
+    // Exit switches view to readOnly with exit banner, then Reconnect opens a new terminalId
+    act(() => {
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.EXIT,
+        terminalId: openCall.terminalId,
+        exitCode: 0,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-banner').textContent).toContain('Process exited with code 0.');
+    });
+    const lastCaptured = capturedTransports[capturedTransports.length - 1]!;
+    expect(lastCaptured.readOnly).toBe(true);
+
+    // Click Reconnect
+    fireEvent.click(screen.getByTestId('machine-terminal-reconnect-btn'));
+    await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(2));
+    const secondOpen = fakeWs.openMachineTerminal.mock.calls[1][0] as { terminalId: string };
+    expect(secondOpen.terminalId).not.toBe(openCall.terminalId);
+    expect(fakeWs.closeMachineTerminal).toHaveBeenCalledWith(openCall.terminalId, 'panel_closed');
+
+    // Error state rendering
+    act(() => {
+      fakeWs.emitMachineEvent(secondOpen.terminalId, {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: secondOpen.terminalId,
+        code: MACHINE_TERMINAL_ERROR.BUSY,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-banner').textContent).toContain('Too many open terminal sessions');
+    });
+
+    // Shell change notifies parent, and rerender spawns fresh PTY cleanly
+    fireEvent.change(screen.getByTestId('machine-terminal-shell-select'), { target: { value: 'zsh' } });
+    expect(onChangeShell).toHaveBeenCalledWith('tab-1', 'zsh');
+    rerender(
+      <MachineTerminalPanel
+        tabs={[{ ...tabs[0]!, shell: 'zsh' }]}
+        activeTabId="tab-1"
+        onSelectTab={onSelectTab}
+        onCloseTab={onCloseTab}
+        onChangeShell={onChangeShell}
+        onClosePanel={onClosePanel}
+        wsFactory={() => fakeWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(3));
+    expect((fakeWs.openMachineTerminal.mock.calls[2][0] as { shell?: string }).shell).toBe('zsh');
+
+    // Unmount closes PTY & disconnects WS
+    unmount();
+    expect(fakeWs.closeMachineTerminal).toHaveBeenCalled();
+    expect(fakeWs.disconnect).toHaveBeenCalled();
+  });
+
+  it('renders mobile full-screen overlay with mobileInput and quick keys', async () => {
+    mockIsMobile = true;
+    const fakeWs = createFakeWs();
+    const onClosePanel = vi.fn();
+
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-m', machine: makeMachine('srv-win', 'Win Box'), shell: 'powershell' }]}
+        activeTabId="tab-m"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={onClosePanel}
+        wsFactory={() => fakeWs as unknown as WsClient}
+      />,
+    );
+
+    await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const openCall = fakeWs.openMachineTerminal.mock.calls[0][0] as { terminalId: string };
+    act(() => {
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: openCall.terminalId,
+        shell: 'powershell',
+        cols: 110,
+        rows: 32,
+      });
+    });
+
+    expect(screen.getByTestId('machine-terminal-mobile-overlay')).toBeTruthy();
+    expect(screen.queryByTestId('machine-terminal-popout-btn')).toBeNull();
+    const termView = screen.getByTestId(`mock-terminal-view-machine:srv-win:${openCall.terminalId}`);
+    expect(termView.getAttribute('data-mobile-input')).toBe('true');
+
+    const quickKeys = screen.getByTestId('machine-terminal-quick-keys');
+    fireEvent.click(Array.from(quickKeys.querySelectorAll('button')).find((b) => b.textContent === 'Ctrl+C')!);
+    expect(fakeWs.sendMachineTerminalInput).toHaveBeenCalledWith(openCall.terminalId, '\x03');
+
+    fireEvent.click(screen.getByTestId('machine-terminal-mobile-close'));
+    expect(onClosePanel).toHaveBeenCalled();
+  });
+});

@@ -1,0 +1,254 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_ERROR,
+  MACHINE_TERMINAL_LIMITS,
+  MACHINE_TERMINAL_MSG,
+  decodeMachineTerminalBytes,
+  type MachineTerminalDaemonMessage,
+} from '@shared/machine-terminal.js';
+import {
+  canOpenMachineTerminal,
+  chunkMachineTerminalInput,
+  clampMachineTerminalDims,
+  createMachineTerminalId,
+  hasMachineTerminalCapability,
+  isValidMachineTerminalShell,
+  resolveMachineTerminalDisabledReason,
+} from '../src/controlled-node-terminal.js';
+import {
+  buildMachineTerminalWindowUrl,
+  readMachineTerminalWindowParams,
+} from '../src/machine-terminal-window.js';
+import { WsClient } from '../src/ws-client.js';
+
+class MockWebSocket {
+  static CONNECTING = 0;
+  static OPEN = 1;
+  static CLOSING = 2;
+  static CLOSED = 3;
+
+  readyState = MockWebSocket.CONNECTING;
+  url: string;
+  send = vi.fn();
+  private listeners: Record<string, Array<(ev: unknown) => void>> = {};
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  addEventListener(type: string, fn: (ev: unknown) => void) {
+    this.listeners[type] ??= [];
+    this.listeners[type].push(fn);
+  }
+
+  close(code?: number, reason?: string) {
+    this.readyState = MockWebSocket.CLOSED;
+    this.emit('close', { code, reason });
+  }
+
+  emit(type: string, data?: unknown) {
+    if (type === 'open') this.readyState = MockWebSocket.OPEN;
+    if (type === 'close') this.readyState = MockWebSocket.CLOSED;
+    for (const fn of this.listeners[type] ?? []) fn(data);
+  }
+}
+
+const flushAsync = () => new Promise<void>((r) => setTimeout(r, 0));
+
+describe('controlled-node-terminal helpers', () => {
+  it('checks eligibility by capability, online status, execEnabled, and accessRole', () => {
+    const base = {
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner' as const,
+      capabilities: [MACHINE_TERMINAL_CAPABILITY],
+    };
+    expect(hasMachineTerminalCapability(base.capabilities)).toBe(true);
+    expect(hasMachineTerminalCapability(['remote_desktop'])).toBe(false);
+    expect(canOpenMachineTerminal(base)).toBe(true);
+    expect(canOpenMachineTerminal({ ...base, accessRole: 'participant' })).toBe(true);
+    expect(canOpenMachineTerminal({ ...base, accessRole: 'viewer' })).toBe(false);
+    expect(canOpenMachineTerminal({ ...base, online: false })).toBe(false);
+    expect(canOpenMachineTerminal({ ...base, execEnabled: false })).toBe(false);
+    expect(canOpenMachineTerminal({ ...base, capabilities: [] })).toBe(false);
+  });
+
+  it('resolves clear disabled reasons in priority order', () => {
+    const t = (key: string, opts?: Record<string, unknown>) => (opts?.defaultValue as string) ?? key;
+    expect(resolveMachineTerminalDisabledReason({
+      online: false,
+      execEnabled: true,
+      workerRefresh: { phase: 'started', recordedAt: Date.now() },
+      capabilities: [MACHINE_TERMINAL_CAPABILITY],
+    }, t)).toBe('Updating / Restarting…');
+
+    expect(resolveMachineTerminalDisabledReason({
+      online: false,
+      execEnabled: true,
+      capabilities: [MACHINE_TERMINAL_CAPABILITY],
+    }, t)).toBe('Offline');
+
+    expect(resolveMachineTerminalDisabledReason({
+      online: true,
+      execEnabled: false,
+      capabilities: [MACHINE_TERMINAL_CAPABILITY],
+    }, t)).toBe('Exec disabled');
+
+    expect(resolveMachineTerminalDisabledReason({
+      online: true,
+      execEnabled: true,
+      accessRole: 'viewer',
+      capabilities: [MACHINE_TERMINAL_CAPABILITY],
+    }, t)).toBe('Viewers cannot open interactive terminals');
+
+    expect(resolveMachineTerminalDisabledReason({
+      online: true,
+      execEnabled: true,
+      accessRole: 'owner',
+      capabilities: [],
+    }, t)).toBe('Interactive terminal requires a newer edge daemon (machine.terminal.v1)');
+  });
+
+  it('clamps terminal dimensions and validates shells & ids', () => {
+    expect(clampMachineTerminalDims(0, -10)).toEqual({
+      cols: MACHINE_TERMINAL_LIMITS.MIN_COLS,
+      rows: MACHINE_TERMINAL_LIMITS.MIN_ROWS,
+    });
+    expect(clampMachineTerminalDims(999, 999)).toEqual({
+      cols: MACHINE_TERMINAL_LIMITS.MAX_COLS,
+      rows: MACHINE_TERMINAL_LIMITS.MAX_ROWS,
+    });
+    expect(clampMachineTerminalDims(Number.NaN, 30.8)).toEqual({ cols: 80, rows: 30 });
+    expect(isValidMachineTerminalShell('bash')).toBe(true);
+    expect(isValidMachineTerminalShell('zsh')).toBe(true);
+    expect(isValidMachineTerminalShell('fish')).toBe(false);
+    expect(createMachineTerminalId()).toMatch(/^mt_/);
+  });
+
+  it('chunks large UTF-8 input cleanly without exceeding MAX_INPUT_BYTES', () => {
+    expect(chunkMachineTerminalInput('')).toEqual([]);
+    const payload = 'é'.repeat(MACHINE_TERMINAL_LIMITS.MAX_INPUT_BYTES + 200);
+    const chunks = chunkMachineTerminalInput(payload);
+    expect(chunks.length).toBeGreaterThan(1);
+    const reconstructed = new Uint8Array(
+      chunks.flatMap((b64) => {
+        const raw = decodeMachineTerminalBytes(b64);
+        expect(raw.byteLength).toBeLessThanOrEqual(MACHINE_TERMINAL_LIMITS.MAX_INPUT_BYTES);
+        return Array.from(raw);
+      }),
+    );
+    expect(new TextDecoder().decode(reconstructed)).toBe(payload);
+  });
+
+  it('builds and parses detached window URL query params', () => {
+    const url = buildMachineTerminalWindowUrl('srv_node_1', { shell: 'zsh' }, 'https://app.im.codes/app?foo=1');
+    expect(url).toBe('https://app.im.codes/app?machineTerminal=srv_node_1&machineTerminalShell=zsh');
+    const parsed = readMachineTerminalWindowParams(new URL(url).search);
+    expect(parsed).toEqual({ serverId: 'srv_node_1', shell: 'zsh' });
+
+    const invalidShellParsed = readMachineTerminalWindowParams('?machineTerminal=srv_node_1&machineTerminalShell=invalid');
+    expect(invalidShellParsed).toEqual({ serverId: 'srv_node_1' });
+
+    expect(readMachineTerminalWindowParams('?machineTerminal=../bad')).toBeNull();
+    expect(() => buildMachineTerminalWindowUrl('bad id', {}, 'https://app.im.codes/')).toThrow('invalid_machine_terminal_server_id');
+  });
+});
+
+describe('WsClient machine terminal transport', () => {
+  let lastWs: MockWebSocket | null = null;
+
+  beforeEach(() => {
+    lastWs = null;
+    vi.stubGlobal('WebSocket', class extends MockWebSocket {
+      constructor(url: string) {
+        super(url);
+        lastWs = this;
+      }
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ ticket: 'test-ticket' }),
+    }));
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('opens, chunks input, dedupes resize, closes, and routes daemon events', async () => {
+    const client = new WsClient('http://localhost:8787', 'srv-1');
+    expect(client.openMachineTerminal({ terminalId: 'mt_1', cols: 80, rows: 24 })).toBe(false);
+
+    client.connect();
+    await flushAsync();
+    lastWs!.emit('open');
+
+    const events: MachineTerminalDaemonMessage[] = [];
+    const unsub = client.onMachineTerminalEvent('mt_1', (msg) => events.push(msg));
+
+    expect(client.openMachineTerminal({
+      terminalId: 'mt_1',
+      cols: 600,
+      rows: 300,
+      shell: 'bash',
+      requestId: 'req_1',
+    })).toBe(true);
+
+    expect(JSON.parse(lastWs!.send.mock.calls[0][0] as string)).toEqual({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_1',
+      cols: MACHINE_TERMINAL_LIMITS.MAX_COLS,
+      rows: MACHINE_TERMINAL_LIMITS.MAX_ROWS,
+      shell: 'bash',
+      requestId: 'req_1',
+    });
+
+    // Duplicate resize matching open dims is suppressed
+    client.sendMachineTerminalResize('mt_1', MACHINE_TERMINAL_LIMITS.MAX_COLS, MACHINE_TERMINAL_LIMITS.MAX_ROWS);
+    expect(lastWs!.send).toHaveBeenCalledTimes(1);
+
+    // Changed resize is sent clamped
+    client.sendMachineTerminalResize('mt_1', 120, 40);
+    expect(lastWs!.send).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(lastWs!.send.mock.calls[1][0] as string)).toEqual({
+      type: MACHINE_TERMINAL_MSG.RESIZE,
+      terminalId: 'mt_1',
+      cols: 120,
+      rows: 40,
+    });
+
+    // Large input gets chunked cleanly
+    const bigInput = 'a'.repeat(MACHINE_TERMINAL_LIMITS.MAX_INPUT_BYTES + 10);
+    expect(client.sendMachineTerminalInput('mt_1', bigInput)).toBe(true);
+    expect(lastWs!.send).toHaveBeenCalledTimes(4);
+
+    // Correlates requestId-only error back to mt_1 handler
+    lastWs!.emit('message', {
+      data: JSON.stringify({
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        requestId: 'req_1',
+        code: MACHINE_TERMINAL_ERROR.BUSY,
+      }),
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      type: MACHINE_TERMINAL_MSG.ERROR,
+      code: MACHINE_TERMINAL_ERROR.BUSY,
+    });
+
+    // Close works even if socket stays OPEN, and resets resize dedupe cache
+    expect(client.closeMachineTerminal('mt_1', 'user_closed')).toBe(true);
+    expect(JSON.parse(lastWs!.send.mock.calls[4][0] as string)).toEqual({
+      type: MACHINE_TERMINAL_MSG.CLOSE,
+      terminalId: 'mt_1',
+      reason: 'user_closed',
+    });
+
+    unsub();
+    client.disconnect();
+  });
+});

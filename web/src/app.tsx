@@ -320,6 +320,8 @@ import { CronManager } from './pages/CronManager.js';
 import { SharedContextManagementPanel } from './components/SharedContextManagementPanel.js';
 import { ControlledNodesPanel } from './components/ControlledNodesPanel.js';
 import { ControlledNodeQuickMenu } from './components/ControlledNodeQuickMenu.js';
+import type { MachineTerminalTab } from './components/MachineTerminalPanel.js';
+import { canOpenMachineTerminal } from './controlled-node-terminal.js';
 import { RemoteDesktopWorkspace } from './components/RemoteDesktopWorkspace.js';
 import { RemoteDesktopWall, REMOTE_DESKTOP_WALL_WINDOW_ID } from './components/RemoteDesktopWall.js';
 import { RemoteDesktopGuestAccess } from './components/RemoteDesktopGuestAccess.js';
@@ -864,6 +866,7 @@ async function prepareNativeLogoutPushAndKeyRevocation(opts: {
 const DashboardPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/DashboardPage.js')).then((m) => ({ default: m.DashboardPage })));
 const DiscussionsPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/DiscussionsPage.js')).then((m) => ({ default: m.DiscussionsPage })));
 const UsageSummaryPage = lazy(() => lazyImportWithAppUpdateNotice(() => import('./pages/UsageSummaryPage.js')).then((m) => ({ default: m.UsageSummaryPage })));
+const MachineTerminalPanel = lazy(() => lazyImportWithAppUpdateNotice(() => import('./components/MachineTerminalPanel.js')).then((m) => ({ default: m.MachineTerminalPanel })));
 
 function appendContentEditableTextPreservingNewlines(element: HTMLElement, suffix: string): void {
   const parts: string[] = [];
@@ -5758,6 +5761,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   useEffect(() => () => {
     controlledNodesOnCloseRef.current = undefined;
   }, []);
+
+  const [machineTerminalState, setMachineTerminalState] = useState<{
+    tabs: MachineTerminalTab[];
+    activeTabId: string | null;
+  }>({ tabs: [], activeTabId: null });
+
+  const openMachineTerminal = useCallback((machine: MachineListItem) => {
+    if (!canOpenMachineTerminal(machine)) return;
+    setMachineTerminalState((prev) => {
+      const existing = prev.tabs.find((t) => t.machine.serverId === machine.serverId);
+      if (existing) {
+        return {
+          tabs: prev.tabs.map((t) => (t.tabId === existing.tabId ? { ...t, machine } : t)),
+          activeTabId: existing.tabId,
+        };
+      }
+      const tabId = `mterm:${machine.serverId}:${Date.now()}`;
+      return {
+        tabs: [...prev.tabs, { tabId, machine, shell: 'default' }],
+        activeTabId: tabId,
+      };
+    });
+    bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.machineTerminal);
+  }, [bringDesktopWindowToFront]);
 
   const openRemoteDesktop = useCallback((machine: MachineListItem) => {
     const hostKey = remoteDesktopHostKey(machine);
@@ -17206,6 +17233,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 </button>
                 <ControlledNodeQuickMenu
                   onOpenRemoteDesktop={openRemoteDesktop}
+                  onOpenTerminal={openMachineTerminal}
                   onOpenRemoteDesktopWall={openRemoteDesktopWall}
                   onConnectById={openRemoteDesktopById}
                   onCiteMachine={handleCiteMachineIntoComposer}
@@ -17559,6 +17587,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                           setShowMobileServerMenu(false);
                           openRemoteDesktop(machine);
                         }}
+                        onOpenTerminal={(machine) => {
+                          setShowMobileServerMenu(false);
+                          openMachineTerminal(machine);
+                        }}
                       />
                     ) : (
                       <>
@@ -17635,6 +17667,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   />
                   <ControlledNodeQuickMenu
                     onOpenRemoteDesktop={openRemoteDesktop}
+                    onOpenTerminal={openMachineTerminal}
                     onOpenRemoteDesktopWall={openRemoteDesktopWall}
                     onConnectById={openRemoteDesktopById}
                     onCiteMachine={handleCiteMachineIntoComposer}
@@ -18863,6 +18896,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           <ControlledNodesPanel
             isAdmin={isAdmin}
             onOpenRemoteDesktop={openRemoteDesktop}
+            onOpenTerminal={openMachineTerminal}
             onOpenRemoteDesktopWall={openRemoteDesktopWall}
             onConnectById={openRemoteDesktopById}
             projectKey={activeSessionInfo?.contextNamespace?.projectId || activeSessionInfo?.project}
@@ -18911,6 +18945,30 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             primaryAccount={auth && primaryAccountBadge ? { userId: auth.userId, badge: primaryAccountBadge } : null}
           />
         </FloatingPanel>
+      )}
+
+      {machineTerminalState.tabs.length > 0 && (
+        <Suspense fallback={null}>
+          <MachineTerminalPanel
+            tabs={machineTerminalState.tabs}
+            activeTabId={machineTerminalState.activeTabId}
+            onSelectTab={(tabId) => setMachineTerminalState((s) => ({ ...s, activeTabId: tabId }))}
+            onCloseTab={(tabId) => setMachineTerminalState((s) => {
+              const nextTabs = s.tabs.filter((t) => t.tabId !== tabId);
+              const nextActive = s.activeTabId === tabId
+                ? (nextTabs[nextTabs.length - 1]?.tabId ?? null)
+                : s.activeTabId;
+              return { tabs: nextTabs, activeTabId: nextActive };
+            })}
+            onChangeShell={(tabId, shell) => setMachineTerminalState((s) => ({
+              ...s,
+              tabs: s.tabs.map((t) => (t.tabId === tabId ? { ...t, shell } : t)),
+            }))}
+            onClosePanel={() => setMachineTerminalState({ tabs: [], activeTabId: null })}
+            zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.machineTerminal, isMobile ? 6530 : 5110)}
+            onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.machineTerminal)}
+          />
+        </Suspense>
       )}
 
       {remoteDesktopWorkspace.open && (

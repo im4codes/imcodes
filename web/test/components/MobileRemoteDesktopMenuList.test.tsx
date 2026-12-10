@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
+import { MACHINE_TERMINAL_CAPABILITY } from '@shared/machine-terminal.js';
 import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
 import type { MachineListItem } from '../../src/api/machines.js';
 
@@ -221,5 +222,48 @@ describe('MobileRemoteDesktopMenuList', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('renders machine terminal buttons when onOpenTerminal is provided and gates eligibility', () => {
+    mockState.machines = [
+      makeMachine({
+        serverId: 'm-ok',
+        displayName: 'Terminal Ready',
+        online: true,
+        execEnabled: true,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY, MACHINE_TERMINAL_CAPABILITY],
+      }),
+      makeMachine({
+        serverId: 'm-viewer',
+        displayName: 'Viewer Node',
+        online: true,
+        execEnabled: true,
+        accessRole: 'viewer',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY, MACHINE_TERMINAL_CAPABILITY],
+      }),
+      makeMachine({
+        serverId: 'm-old',
+        displayName: 'Legacy Node',
+        online: true,
+        execEnabled: true,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      }),
+    ];
+
+    const onOpenTerminal = vi.fn();
+    render(<MobileRemoteDesktopMenuList onSelect={vi.fn()} onOpenTerminal={onOpenTerminal} />);
+
+    const okBtn = screen.getByTestId('mobile-remote-node-terminal-m-ok') as HTMLButtonElement;
+    expect(okBtn.disabled).toBe(false);
+    fireEvent.click(okBtn);
+    expect(onOpenTerminal).toHaveBeenCalledWith(expect.objectContaining({ serverId: 'm-ok' }));
+
+    const viewerBtn = screen.getByTestId('mobile-remote-node-terminal-m-viewer') as HTMLButtonElement;
+    expect(viewerBtn.disabled).toBe(true);
+    expect(viewerBtn.title).toBe('Viewers cannot open interactive terminals');
+
+    const oldBtn = screen.getByTestId('mobile-remote-node-terminal-m-old') as HTMLButtonElement;
+    expect(oldBtn.disabled).toBe(true);
+    expect(oldBtn.title).toBe('Interactive terminal requires a newer edge daemon (machine.terminal.v1)');
   });
 });

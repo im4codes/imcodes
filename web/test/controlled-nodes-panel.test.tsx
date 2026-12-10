@@ -17,6 +17,7 @@ import {
   CONTROLLED_NODE_ABI_MODERN,
 } from '@shared/controlled-node-abi.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
+import { MACHINE_TERMINAL_CAPABILITY } from '@shared/machine-terminal.js';
 import { CONTROLLED_NODE_ID_MIN } from '@shared/controlled-node-identity.js';
 import { CONTROLLED_NODE_UPGRADE_RECONNECT_WINDOW_MS } from '@shared/daemon-upgrade.js';
 import { installClipboardStub, removeClipboardStub } from './support/clipboard-stub.js';
@@ -5010,5 +5011,46 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.input(search, { target: { value: '^^(9999999999)-(NONEXISTENT)' } });
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
     expect(container.querySelector('.controlled-nodes-empty-filtered')?.textContent).toContain('controlled_nodes.no_matching_machines');
+  });
+
+  it('renders desktop split terminal launcher and enforces capability/exec/viewer gating', async () => {
+    const openSpy = vi.fn().mockReturnValue({} as Window);
+    vi.stubGlobal('open', openSpy);
+    const onOpenTerminal = vi.fn();
+    machines = [
+      machine({
+        serverId: 'term-ok',
+        displayName: 'Term Ready',
+        online: true,
+        execEnabled: true,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY, MACHINE_TERMINAL_CAPABILITY],
+      }),
+      machine({
+        serverId: 'term-exec-off',
+        displayName: 'Exec Disabled',
+        online: true,
+        execEnabled: false,
+        capabilities: [MACHINE_TERMINAL_CAPABILITY],
+      }),
+    ];
+
+    const { container } = render(
+      <ControlledNodesPanel isAdmin={false} onOpenTerminal={onOpenTerminal} />,
+    );
+    await waitFor(() => expect(container.querySelector('[data-testid="controlled-node-terminal-btn-term-ok"]')).toBeTruthy());
+
+    const okBtn = container.querySelector<HTMLButtonElement>('[data-testid="controlled-node-terminal-btn-term-ok"]')!;
+    expect(okBtn.disabled).toBe(false);
+    fireEvent.click(okBtn);
+    expect(onOpenTerminal).toHaveBeenCalledWith(expect.objectContaining({ serverId: 'term-ok' }));
+
+    const winBtn = container.querySelector<HTMLButtonElement>('[data-testid="controlled-node-terminal-window-btn-term-ok"]')!;
+    fireEvent.click(winBtn);
+    expect(openSpy).toHaveBeenCalledTimes(1);
+    expect(String(openSpy.mock.calls[0]?.[0])).toContain('machineTerminal=term-ok');
+
+    const offBtn = container.querySelector<HTMLButtonElement>('[data-testid="controlled-node-terminal-btn-term-exec-off"]')!;
+    expect(offBtn.disabled).toBe(true);
+    expect(offBtn.title).toBe('controlled_nodes.exec_off');
   });
 });

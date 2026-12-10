@@ -15,10 +15,20 @@ import { TERMINAL_CONTROL } from '@shared/terminal-protocol.js';
 import { applyDiffToRows, fullFrameWriteFromDiff, isRenderableLineIndex, resolveDiffRows } from '../terminal-frame.js';
 import { matchesReservedAppShortcutForTerminal } from '../keyboard-shortcuts.js';
 
+export interface TerminalTransport {
+  sendInput: (data: string) => void;
+  sendResize: (cols: number, rows: number) => void;
+  onRawOutput: (handler: (data: Uint8Array) => void) => () => void;
+  requestSnapshot?: () => void;
+  onReady?: (dims: { cols: number; rows: number }) => void;
+}
+
 interface Props {
   sessionName: string;
   ws: WsClient | null;
   connected?: boolean;
+  /** Optional custom transport (used for controlled-node machine PTYs instead of tmux session). */
+  transport?: TerminalTransport;
   /** When false, keep the terminal mounted but pause expensive live work. */
   active?: boolean;
   /** When false, do not auto-focus the terminal on desktop mount (for previews/pinned/background views). */
@@ -100,7 +110,7 @@ export function joinWrappedTerminalSelection(selection: string, continuationRows
   return joined;
 }
 
-export function TerminalView({ sessionName, ws, connected, active = true, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, readOnly = false, readOnlyHint, onRestart }: Props) {
+export function TerminalView({ sessionName, ws, connected, transport, active = true, autoFocus = true, preview = false, onDiff, onHistory, onFocusFn, onFitFn, onScrollBottomFn, mobileInput, readOnly = false, readOnlyHint, onRestart }: Props) {
   const { t } = useTranslation();
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -108,6 +118,8 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
   const linesRef = useRef<string[]>([]);
   const wsRef = useRef(ws);
   wsRef.current = ws;
+  const transportRef = useRef(transport);
+  transportRef.current = transport;
   const activeRef = useRef(active);
   activeRef.current = active;
   const autoFocusRef = useRef(autoFocus);
@@ -197,7 +209,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
         term.options.fontSize = Math.max(8, baseFontSize + globalFontDeltaRef.current);
         term.options.lineHeight = nextScale ? 1.45 : 1.4;
         term.options.scrollback = nextMobile ? (previewRef.current ? 400 : 1200) : (previewRef.current ? 2000 : 5000);
-        term.options.disableStdin = nextMobile && !mobileInput;
+        term.options.disableStdin = Boolean(readOnlyRef.current) || (nextMobile && !mobileInput);
         fitRef.current?.fit();
         cancelAnimationFrame(rafId);
         rafId = requestAnimationFrame(() => fitRef.current?.fit());
@@ -209,7 +221,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       cancelAnimationFrame(rafId);
       unsubscribe();
     };
-  }, [mobileInput, globalFontDelta, uiScale]);
+  }, [mobileInput, readOnly, globalFontDelta, uiScale]);
 
   const clearRawFlushTimer = useCallback(() => {
     if (rawFlushTimerRef.current) {
@@ -232,9 +244,17 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
    * already sent by the caller (or by the reset handler in the socket client).
    */
   const beginResync = useCallback((requestNow: boolean) => {
+    const t = transportRef.current;
+    if (t && !t.requestSnapshot) {
+      // Custom transports without snapshot recovery stay streaming instead of wedging in resync state.
+      return;
+    }
     rawResyncPendingRef.current = true;
     if (requestNow) {
-      try { wsRef.current?.sendSnapshotRequest(sessionName); } catch { /* the watchdog asks again */ }
+      try {
+        if (t) t.requestSnapshot?.();
+        else wsRef.current?.sendSnapshotRequest(sessionName);
+      } catch { /* the watchdog asks again */ }
     }
     if (resyncWatchdogRef.current) return;
     const arm = (): void => {
@@ -243,7 +263,11 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
         resyncWatchdogRef.current = null;
         if (!rawResyncPendingRef.current || !activeRef.current) return;
         resyncAttemptRef.current += 1;
-        try { wsRef.current?.sendSnapshotRequest(sessionName); } catch { /* try again next round */ }
+        try {
+          const curT = transportRef.current;
+          if (curT) curT.requestSnapshot?.();
+          else wsRef.current?.sendSnapshotRequest(sessionName);
+        } catch { /* try again next round */ }
         arm();
       }, delay);
     };
@@ -290,12 +314,18 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
     // answered by throwing the bytes away and resyncing.
     const hasBacklog = terminalWriteQueuedBytesRef.current > 0 || terminalWriteInFlightRef.current;
     if (!fullFrame && hasBacklog && terminalWriteQueuedBytesRef.current + bytes > maxBytes) {
-      // A partial ANSI stream cannot be safely truncated. Drop only the
-      // queued (not in-flight) bytes and resynchronise from a full snapshot.
-      terminalWriteQueueRef.current = [];
-      terminalWriteQueuedBytesRef.current = 0;
-      if (!rawResyncPendingRef.current) beginResync(true);
-      return;
+      if (transportRef.current && !transportRef.current.requestSnapshot) {
+        // Direct PTY transports without snapshot resync shed stale queued backlog and keep streaming.
+        terminalWriteQueueRef.current = [];
+        terminalWriteQueuedBytesRef.current = 0;
+      } else {
+        // A partial ANSI stream cannot be safely truncated. Drop only the
+        // queued (not in-flight) bytes and resynchronise from a full snapshot.
+        terminalWriteQueueRef.current = [];
+        terminalWriteQueuedBytesRef.current = 0;
+        if (!rawResyncPendingRef.current) beginResync(true);
+        return;
+      }
     }
     if (fullFrame) {
       // A full frame supersedes every queued partial/raw frame. It is the
@@ -412,12 +442,19 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       term.open(containerRef.current);
       // Defer fit until container has non-zero dimensions (mobile needs a frame to lay out)
       let fitDone = false;
+      let readyNotified = false;
+      const notifyReadyOnce = () => {
+        if (readyNotified) return;
+        readyNotified = true;
+        transportRef.current?.onReady?.({ cols: term.cols, rows: term.rows });
+      };
       const doFit = () => {
         if (!activeRef.current) return;
         const el = containerRef.current;
         if (el && el.clientWidth > 0 && el.clientHeight > 0) {
           fitAddon.fit();
           fitDone = true;
+          notifyReadyOnce();
         }
       };
       requestFrame(() => {
@@ -430,6 +467,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
         if (!fitDone) {
           fitAddon.fit();
           fitDone = true;
+          notifyReadyOnce();
         }
       }, 400);
       // Auto-focus terminal on mount for desktop keyboard input only when explicitly active, non-preview, autoFocus enabled, and container is visible
@@ -460,7 +498,11 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       if (readOnlyRef.current) return;
       const el = containerRef.current;
       if (el && el.clientWidth === 0 && el.clientHeight === 0) return;
-      wsRef.current?.sendInput(sessionName, data);
+      if (transportRef.current) {
+        transportRef.current.sendInput(data);
+      } else {
+        wsRef.current?.sendInput(sessionName, data);
+      }
     });
 
     const handlePaste = (ev: ClipboardEvent) => {
@@ -472,7 +514,11 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
       ev.preventDefault();
       ev.stopPropagation();
       term.focus();
-      wsRef.current?.sendInput(sessionName, text);
+      if (transportRef.current) {
+        transportRef.current.sendInput(text);
+      } else {
+        wsRef.current?.sendInput(sessionName, text);
+      }
     };
     containerRef.current?.addEventListener('paste', handlePaste, { capture: true });
 
@@ -483,7 +529,11 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
     term.onResize(({ cols, rows }) => {
       const el = containerRef.current;
       if (!el || el.clientWidth === 0 || el.clientHeight === 0) return; // hidden
-      wsRef.current?.sendResize(sessionName, cols, rows);
+      if (transportRef.current) {
+        transportRef.current.sendResize(cols, rows);
+      } else {
+        wsRef.current?.sendResize(sessionName, cols, rows);
+      }
     });
 
     // Track scroll position for "scroll to bottom" button + progress bar.
@@ -665,7 +715,10 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
         // to must be verified against the pane rather than trusted. Governed by
         // the socket client's per-session request spacing.
         if (hiddenFor !== null && hiddenFor >= VISIBILITY_RESYNC_MIN_HIDDEN_MS) {
-          try { wsRef.current?.sendSnapshotRequest(sessionName); } catch { /* the next trigger recovers */ }
+          try {
+            if (transportRef.current) transportRef.current.requestSnapshot?.();
+            else wsRef.current?.sendSnapshotRequest(sessionName);
+          } catch { /* the next trigger recovers */ }
         }
         return;
       }
@@ -688,7 +741,7 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
         terminalWriteQueueRef.current = [];
         terminalWriteQueuedBytesRef.current = 0;
         clearResyncWatchdog();
-        if (droppedBytes || hadPendingResync) {
+        if ((droppedBytes || hadPendingResync) && (!transportRef.current || transportRef.current.requestSnapshot)) {
           rawResyncPendingRef.current = true;
           needsSnapshotOnResumeRef.current = true;
         }
@@ -755,41 +808,50 @@ export function TerminalView({ sessionName, ws, connected, active = true, autoFo
     const hidden = !el || el.clientWidth === 0 || el.clientHeight === 0; // hidden (chat mode)
     const term = termRef.current;
     const ws = wsRef.current;
-    if (term && ws) {
+    const t = transportRef.current;
+    if (term && (t || ws)) {
       // Dimensions only when visible: a hidden container reports 0x0 and the
       // parent pins its own fallback size meanwhile.
-      if (!hidden) ws.sendResize(sessionName, term.cols, term.rows);
+      if (!hidden) {
+        if (t) t.sendResize(term.cols, term.rows);
+        else ws?.sendResize(sessionName, term.cols, term.rows);
+      }
       // The snapshot is requested either way. A view that is (re)mounted while
       // hidden used to skip it, and nothing else repaints it: a re-mount inside
       // the socket client's unsubscribe debounce reuses the live daemon
       // subscription, so no bootstrap snapshot is sent, and a later layout that
       // leaves the size unchanged produces no resize either - it stayed blank
       // or stale until the next byte happened to redraw it.
-      try { ws.sendSnapshotRequest(sessionName); } catch { /* ignore */ }
+      try {
+        if (t) t.requestSnapshot?.();
+        else ws?.sendSnapshotRequest(sessionName);
+      } catch { /* ignore */ }
     }
-  }, [active, connected, sessionName]);
+  }, [active, connected, sessionName, transport]);
 
   // Raw PTY bytes: feed directly into xterm.js.
   // Use useEffect so cleanup properly unsubscribes this specific handler instance,
   // allowing multiple TerminalViews for the same session (e.g. preview card + window).
   useEffect(() => {
-    if (!ws || !active) return;
+    if ((!transport && !ws) || !active) return;
     const generation = ++rawSubscriptionGenerationRef.current;
     const guardedRawWrite = (data: Uint8Array) => {
       if (!activeRef.current || generation !== rawSubscriptionGenerationRef.current) return;
       enqueueRawWrite(data);
     };
-    const unsub = ws.onTerminalRaw(sessionName, guardedRawWrite);
+    const unsub = transport
+      ? transport.onRawOutput(guardedRawWrite)
+      : ws!.onTerminalRaw(sessionName, guardedRawWrite);
     return () => {
       unsub();
       if (rawSubscriptionGenerationRef.current === generation) rawSubscriptionGenerationRef.current++;
       discardPendingRaw();
     };
-  }, [active, discardPendingRaw, enqueueRawWrite, ws, sessionName]);
+  }, [active, discardPendingRaw, enqueueRawWrite, ws, sessionName, transport]);
 
   // Handle terminal.stream_reset — reset xterm state so stale ANSI doesn't corrupt (Task 5.4)
   useEffect(() => {
-    if (!ws || !active) return;
+    if (transport || !ws || !active) return;
     const generation = ++controlSubscriptionGenerationRef.current;
     const unsub = ws.onMessage((msg) => {
       if (generation !== controlSubscriptionGenerationRef.current || !activeRef.current) return;

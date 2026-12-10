@@ -1,0 +1,132 @@
+import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import type { MachineTerminalShell } from '@shared/machine-terminal.js';
+import { listControllableMachines, type MachineListItem } from '../api/machines.js';
+import {
+  canOpenMachineTerminal,
+  resolveMachineTerminalDisabledReason,
+} from '../controlled-node-terminal.js';
+import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
+import { MachineTerminalSession } from './MachineTerminalPanel.js';
+
+export interface MachineTerminalStandaloneProps {
+  serverId: string;
+  initialShell?: MachineTerminalShell;
+}
+
+export function MachineTerminalStandalone({
+  serverId,
+  initialShell = 'default',
+}: MachineTerminalStandaloneProps) {
+  const { t } = useTranslation();
+  const [machine, setMachine] = useState<MachineListItem | null>(null);
+  const [shell, setShell] = useState<MachineTerminalShell>(initialShell);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [isMobile, setIsMobile] = useState(() => isMobileDevice());
+
+  useEffect(() => subscribeDeviceLayoutChange(() => {
+    setIsMobile(isMobileDevice());
+  }), []);
+
+  const loadMachine = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const machines = await listControllableMachines();
+      const found = machines.find((m) => m.serverId === serverId) ?? null;
+      if (!found) {
+        setMachine(null);
+        setError(t('machine_terminal.node_not_found', {
+          defaultValue: 'Controlled node not found or inaccessible.',
+        }));
+      } else if (!canOpenMachineTerminal(found)) {
+        setMachine(found);
+        setError(resolveMachineTerminalDisabledReason(found, t));
+      } else {
+        setMachine(found);
+      }
+    } catch (err) {
+      setMachine(null);
+      setError(err instanceof Error && err.message ? err.message : t('machine_terminal.load_failed', {
+        defaultValue: 'Failed to load controlled node information.',
+      }));
+    } finally {
+      setLoading(false);
+    }
+  }, [serverId, t]);
+
+  useEffect(() => {
+    void loadMachine();
+  }, [loadMachine]);
+
+  useEffect(() => {
+    const titlePrefix = machine?.displayName || serverId;
+    document.title = `${titlePrefix} — ${t('machine_terminal.title', { defaultValue: 'Terminal' })}`;
+  }, [machine?.displayName, serverId, t]);
+
+  if (loading) {
+    return (
+      <div class="machine-terminal-standalone" data-testid="machine-terminal-standalone-loading">
+        <div class="machine-terminal-standalone-state">
+          {t('machine_terminal.status_connecting', { defaultValue: 'Connecting…' })}
+        </div>
+      </div>
+    );
+  }
+
+  if (error || !machine) {
+    return (
+      <div class="machine-terminal-standalone" data-testid="machine-terminal-standalone-error">
+        <div class="machine-terminal-standalone-state">
+          <div class="machine-terminal-standalone-title">
+            {machine?.displayName || serverId}
+          </div>
+          <div class="machine-terminal-standalone-error">
+            {error ?? t('machine_terminal.node_not_found', {
+              defaultValue: 'Controlled node not found or inaccessible.',
+            })}
+          </div>
+          <div class="machine-terminal-standalone-actions">
+            <button
+              type="button"
+              class="machine-terminal-tool-btn"
+              onClick={() => { void loadMachine(); }}
+            >
+              {t('common.retry', { defaultValue: 'Retry' })}
+            </button>
+            <button
+              type="button"
+              class="machine-terminal-tool-btn"
+              onClick={() => window.close()}
+            >
+              {t('common.close', { defaultValue: 'Close' })}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div class="machine-terminal-standalone" data-testid="machine-terminal-standalone">
+      <div class="machine-terminal-standalone-header">
+        <span class={`machine-terminal-node-dot${machine.online ? ' is-online' : ''}`} />
+        <span class="machine-terminal-standalone-name">{machine.displayName}</span>
+        <span class="machine-terminal-standalone-subtitle">
+          {t('machine_terminal.title', { defaultValue: 'Terminal' })}
+        </span>
+      </div>
+      <div class="machine-terminal-body">
+        <MachineTerminalSession
+          machine={machine}
+          shell={shell}
+          isActive={true}
+          isMobile={isMobile}
+          standalone={true}
+          onShellChange={setShell}
+        />
+      </div>
+    </div>
+  );
+}

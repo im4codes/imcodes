@@ -1,0 +1,625 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useTranslation } from 'react-i18next';
+import {
+  MACHINE_TERMINAL_ERROR,
+  MACHINE_TERMINAL_MSG,
+  MACHINE_TERMINAL_SHELLS,
+  decodeMachineTerminalBytes,
+  type MachineTerminalDaemonMessage,
+  type MachineTerminalShell,
+} from '@shared/machine-terminal.js';
+import type { MachineListItem } from '../api/machines.js';
+import { getApiBaseUrl } from '../api.js';
+import {
+  clampMachineTerminalDims,
+  createMachineTerminalId,
+} from '../controlled-node-terminal.js';
+import { openMachineTerminalWindow } from '../machine-terminal-window.js';
+import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
+import { WsClient } from '../ws-client.js';
+import { FloatingPanel } from './FloatingPanel.js';
+import { TerminalView, type TerminalTransport } from './TerminalView.js';
+
+export interface MachineTerminalTab {
+  tabId: string;
+  machine: MachineListItem;
+  shell: MachineTerminalShell;
+}
+
+export type MachineTerminalStatus = 'connecting' | 'opening' | 'open' | 'exited' | 'error';
+
+export interface MachineTerminalSessionProps {
+  machine: MachineListItem;
+  shell: MachineTerminalShell;
+  isActive: boolean;
+  isMobile: boolean;
+  standalone?: boolean;
+  wsFactory?: (machine: MachineListItem) => WsClient;
+  onShellChange: (shell: MachineTerminalShell) => void;
+  onPopOut?: () => void;
+}
+
+interface QuickKeyDef {
+  id: string;
+  labelKey?: string;
+  fallbackLabel: string;
+  seq: string;
+}
+
+const MOBILE_QUICK_KEYS: QuickKeyDef[] = [
+  { id: 'esc', fallbackLabel: 'Esc', seq: '\x1b' },
+  { id: 'tab', fallbackLabel: 'Tab', seq: '\t' },
+  { id: 'ctrl-c', fallbackLabel: 'Ctrl+C', seq: '\x03' },
+  { id: 'ctrl-d', fallbackLabel: 'Ctrl+D', seq: '\x04' },
+  { id: 'ctrl-z', fallbackLabel: 'Ctrl+Z', seq: '\x1a' },
+  { id: 'up', fallbackLabel: '↑', seq: '\x1b[A' },
+  { id: 'down', fallbackLabel: '↓', seq: '\x1b[B' },
+  { id: 'left', fallbackLabel: '←', seq: '\x1b[D' },
+  { id: 'right', fallbackLabel: '→', seq: '\x1b[C' },
+];
+
+function formatErrorText(
+  code: string,
+  detail: string | undefined,
+  t: (key: string, opts?: Record<string, unknown>) => string,
+): string {
+  const keyMap: Record<string, [string, string]> = {
+    [MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN]: ['machine_terminal.error_unauthorized', 'You do not have permission to open an interactive terminal on this node.'],
+    [MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED]: ['machine_terminal.error_unauthorized', 'You do not have permission to open an interactive terminal on this node.'],
+    [MACHINE_TERMINAL_ERROR.EXEC_DISABLED]: ['controlled_nodes.exec_off', 'Exec disabled'],
+    [MACHINE_TERMINAL_ERROR.TARGET_OFFLINE]: ['controlled_nodes.offline', 'Offline'],
+    [MACHINE_TERMINAL_ERROR.UNSUPPORTED]: ['machine_terminal.capability_unavailable', 'Interactive terminal requires a newer edge daemon (machine.terminal.v1).'],
+    [MACHINE_TERMINAL_ERROR.UNSUPPORTED_SHELL]: ['machine_terminal.error_invalid_shell', 'The requested shell is invalid or unavailable on this host.'],
+    [MACHINE_TERMINAL_ERROR.INVALID_CWD]: ['machine_terminal.error_invalid_cwd', 'The requested working directory is invalid.'],
+    [MACHINE_TERMINAL_ERROR.BUSY]: ['machine_terminal.error_too_many_terminals', 'Too many open terminal sessions on this node. Close another terminal and try again.'],
+    [MACHINE_TERMINAL_ERROR.RATE_LIMITED]: ['machine_terminal.error_too_many_terminals', 'Too many open terminal sessions on this node. Close another terminal and try again.'],
+    [MACHINE_TERMINAL_ERROR.SPAWN_FAILED]: ['machine_terminal.error_spawn_failed', 'Failed to spawn shell process on this node.'],
+    [MACHINE_TERMINAL_ERROR.IO_ERROR]: ['machine_terminal.error_pty_write_failed', 'Failed to send input to the remote terminal.'],
+    [MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE]: ['machine_terminal.error_pty_write_failed', 'Failed to send input to the remote terminal.'],
+    [MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED]: ['machine_terminal.error_daemon_disconnected', 'Controlled node went offline.'],
+    [MACHINE_TERMINAL_ERROR.NOT_FOUND]: ['machine_terminal.error_not_found', 'Terminal session not found or already closed.'],
+  };
+  const entry = keyMap[code];
+  const base = entry
+    ? t(entry[0], { defaultValue: entry[1] })
+    : t('machine_terminal.error_generic', { defaultValue: 'Interactive terminal error ({{code}})', code });
+  return detail && detail !== code ? `${base} (${detail})` : base;
+}
+
+export function MachineTerminalSession({
+  machine,
+  shell,
+  isActive,
+  isMobile,
+  standalone = false,
+  wsFactory,
+  onShellChange,
+  onPopOut,
+}: MachineTerminalSessionProps) {
+  const { t } = useTranslation();
+  const [generation, setGeneration] = useState(0);
+  const [status, setStatus] = useState<MachineTerminalStatus>('connecting');
+  const [wsConnected, setWsConnected] = useState(false);
+  const [resolvedShell, setResolvedShell] = useState<string | null>(null);
+  const [pid, setPid] = useState<number | null>(null);
+  const [exitInfo, setExitInfo] = useState<{ exitCode: number | null; signal?: string | null; reason?: string } | null>(null);
+  const [errorInfo, setErrorInfo] = useState<{ code: string; message?: string } | null>(null);
+
+  const terminalId = useMemo(
+    () => createMachineTerminalId(),
+    [machine.serverId, shell, generation], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  const wsRef = useRef<WsClient | null>(null);
+  const statusRef = useRef<MachineTerminalStatus>(status);
+  statusRef.current = status;
+  const openSentRef = useRef(false);
+  const readyDimsRef = useRef<{ cols: number; rows: number } | null>(null);
+  const rawListenersRef = useRef<Set<(data: Uint8Array) => void>>(new Set());
+  const bufferedRawRef = useRef<Uint8Array[]>([]);
+  const focusTerminalRef = useRef<(() => void) | null>(null);
+  const fitTerminalRef = useRef<(() => void) | null>(null);
+  const closedManuallyRef = useRef(false);
+
+  const maybeOpenTerminal = useCallback(() => {
+    const ws = wsRef.current;
+    if (!ws || !ws.connected || openSentRef.current || closedManuallyRef.current) return;
+    if (statusRef.current !== 'connecting') return;
+    const dims = readyDimsRef.current ?? { cols: 80, rows: 24 };
+    const clamped = clampMachineTerminalDims(dims.cols, dims.rows);
+    const requestId = `req_${terminalId}`;
+    const sent = ws.openMachineTerminal({
+      terminalId,
+      cols: clamped.cols,
+      rows: clamped.rows,
+      shell,
+      requestId,
+    });
+    if (sent) {
+      openSentRef.current = true;
+      setStatus('opening');
+    }
+  }, [shell, terminalId]);
+
+  useEffect(() => {
+    openSentRef.current = false;
+    closedManuallyRef.current = false;
+    bufferedRawRef.current = [];
+    setStatus('connecting');
+    setResolvedShell(null);
+    setPid(null);
+    setExitInfo(null);
+    setErrorInfo(null);
+
+    const ws = wsFactory
+      ? wsFactory(machine)
+      : new WsClient(getApiBaseUrl(), machine.serverId, {
+          accountUserId: machine.accountUserId ?? null,
+        });
+    wsRef.current = ws;
+    setWsConnected(ws.connected);
+
+    const unsubEvents = ws.onMachineTerminalEvent(terminalId, (msg: MachineTerminalDaemonMessage) => {
+      if (msg.type === MACHINE_TERMINAL_MSG.OPENED) {
+        setStatus('open');
+        setResolvedShell(msg.shell);
+        setPid(typeof msg.pid === 'number' ? msg.pid : null);
+        setErrorInfo(null);
+        setExitInfo(null);
+        return;
+      }
+      if (msg.type === MACHINE_TERMINAL_MSG.OUTPUT) {
+        const bytes = decodeMachineTerminalBytes(msg.data);
+        if (bytes.byteLength === 0) return;
+        if (rawListenersRef.current.size === 0) {
+          bufferedRawRef.current.push(bytes);
+          return;
+        }
+        for (const listener of rawListenersRef.current) {
+          try {
+            listener(bytes);
+          } catch {
+            // ignore xterm write listener error
+          }
+        }
+        return;
+      }
+      if (msg.type === MACHINE_TERMINAL_MSG.EXIT) {
+        setStatus('exited');
+        setExitInfo({
+          exitCode: msg.exitCode,
+          ...(msg.signal !== undefined ? { signal: msg.signal } : {}),
+          ...(msg.reason ? { reason: msg.reason } : {}),
+        });
+        return;
+      }
+      if (msg.type === MACHINE_TERMINAL_MSG.ERROR) {
+        setStatus('error');
+        setErrorInfo({ code: msg.code, ...(msg.message ? { message: msg.message } : {}) });
+      }
+    });
+
+    const unsubSocket = ws.onSessionMessage('*', (msg) => {
+      if (msg.type === 'session.event') {
+        if (msg.event === 'connected') {
+          setWsConnected(true);
+          if (!openSentRef.current && statusRef.current === 'connecting') {
+            maybeOpenTerminal();
+          }
+        } else if (msg.event === 'disconnected') {
+          setWsConnected(false);
+          if (statusRef.current === 'open' || statusRef.current === 'opening') {
+            setStatus('exited');
+            setExitInfo({ exitCode: null, reason: msg.reason ?? 'connection_lost' });
+          }
+        }
+      } else if (msg.type === 'daemon.disconnected') {
+        if (statusRef.current === 'open' || statusRef.current === 'opening') {
+          setStatus('error');
+          setErrorInfo({ code: MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED });
+        }
+      }
+    });
+
+    const fallbackOpenTimer = setTimeout(() => {
+      if (!openSentRef.current && statusRef.current === 'connecting') {
+        maybeOpenTerminal();
+      }
+    }, 500);
+
+    const handlePageHide = () => {
+      closedManuallyRef.current = true;
+      ws.closeMachineTerminal(terminalId, 'window_closed');
+    };
+    window.addEventListener('pagehide', handlePageHide);
+    window.addEventListener('beforeunload', handlePageHide);
+
+    ws.connect();
+    if (ws.connected && readyDimsRef.current) {
+      maybeOpenTerminal();
+    }
+
+    return () => {
+      clearTimeout(fallbackOpenTimer);
+      window.removeEventListener('pagehide', handlePageHide);
+      window.removeEventListener('beforeunload', handlePageHide);
+      closedManuallyRef.current = true;
+      unsubEvents();
+      unsubSocket();
+      ws.closeMachineTerminal(terminalId, 'panel_closed');
+      ws.disconnect();
+      if (wsRef.current === ws) {
+        wsRef.current = null;
+      }
+    };
+  }, [machine.serverId, machine.accountUserId, shell, generation, terminalId, wsFactory, maybeOpenTerminal]);
+
+  // Refit xterm when switching back to an active tab
+  useEffect(() => {
+    if (!isActive) return;
+    const raf = requestAnimationFrame(() => {
+      fitTerminalRef.current?.();
+      if (!isMobile) {
+        focusTerminalRef.current?.();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isActive, isMobile]);
+
+  const transport = useMemo<TerminalTransport>(() => ({
+    sendInput: (data: string) => {
+      if (statusRef.current === 'exited' || statusRef.current === 'error') return;
+      wsRef.current?.sendMachineTerminalInput(terminalId, data);
+    },
+    sendResize: (cols: number, rows: number) => {
+      readyDimsRef.current = { cols, rows };
+      if (!openSentRef.current) return;
+      wsRef.current?.sendMachineTerminalResize(terminalId, cols, rows);
+    },
+    onRawOutput: (handler) => {
+      rawListenersRef.current.add(handler);
+      if (bufferedRawRef.current.length > 0) {
+        const queued = bufferedRawRef.current.splice(0, bufferedRawRef.current.length);
+        for (const chunk of queued) {
+          try {
+            handler(chunk);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return () => {
+        rawListenersRef.current.delete(handler);
+      };
+    },
+    onReady: ({ cols, rows }) => {
+      readyDimsRef.current = { cols, rows };
+      maybeOpenTerminal();
+    },
+  }), [terminalId, maybeOpenTerminal]);
+
+  const handleReconnect = useCallback(() => {
+    setGeneration((g) => g + 1);
+  }, []);
+
+  const handleSendQuickKey = useCallback((seq: string) => {
+    if (statusRef.current === 'exited' || statusRef.current === 'error') return;
+    wsRef.current?.sendMachineTerminalInput(terminalId, seq);
+    focusTerminalRef.current?.();
+  }, [terminalId]);
+
+  const handlePasteQuick = useCallback(async () => {
+    if (statusRef.current === 'exited' || statusRef.current === 'error') return;
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) {
+        wsRef.current?.sendMachineTerminalInput(terminalId, text);
+      }
+    } catch {
+      // Clipboard API unavailable or permission denied
+    }
+    focusTerminalRef.current?.();
+  }, [terminalId]);
+
+  const statusText = useMemo(() => {
+    if (status === 'connecting') return t('machine_terminal.status_connecting', { defaultValue: 'Connecting…' });
+    if (status === 'opening') return t('machine_terminal.status_opening', { defaultValue: 'Starting shell…' });
+    if (status === 'open') {
+      const shellPart = resolvedShell ?? shell;
+      return pid
+        ? `${shellPart} · PID ${pid}`
+        : shellPart;
+    }
+    if (status === 'exited') {
+      if (exitInfo?.exitCode !== null && exitInfo?.exitCode !== undefined) {
+        return t('machine_terminal.status_exited_code', {
+          defaultValue: 'Exited ({{code}})',
+          code: exitInfo.exitCode,
+        });
+      }
+      return t('machine_terminal.status_exited', { defaultValue: 'Session ended' });
+    }
+    return t('machine_terminal.status_error', { defaultValue: 'Error' });
+  }, [status, resolvedShell, shell, pid, exitInfo, t]);
+
+  const readOnly = status === 'exited' || status === 'error';
+
+  return (
+    <div
+      class="machine-terminal-session"
+      style={{ display: isActive ? 'flex' : 'none' }}
+      data-testid={`machine-terminal-session-${machine.serverId}`}
+    >
+      <div class="machine-terminal-toolbar">
+        <div class="machine-terminal-toolbar-left">
+          <span
+            class={`machine-terminal-status-pill is-${status}`}
+            data-testid="machine-terminal-status"
+          >
+            <span class="machine-terminal-status-dot" />
+            <span>{statusText}</span>
+          </span>
+        </div>
+        <div class="machine-terminal-toolbar-actions">
+          <label class="machine-terminal-shell-wrap">
+            <span class="machine-terminal-shell-label">
+              {t('machine_terminal.shell_label', { defaultValue: 'Shell' })}
+            </span>
+            <select
+              class="machine-terminal-shell-select"
+              data-testid="machine-terminal-shell-select"
+              aria-label={t('machine_terminal.shell_label', { defaultValue: 'Shell' })}
+              value={shell}
+              onChange={(e) => onShellChange((e.currentTarget.value || 'default') as MachineTerminalShell)}
+            >
+              {MACHINE_TERMINAL_SHELLS.map((sh) => (
+                <option key={sh} value={sh}>
+                  {sh === 'default'
+                    ? t('machine_terminal.shell_default', { defaultValue: 'Default' })
+                    : sh}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            class="machine-terminal-tool-btn"
+            data-testid="machine-terminal-reconnect-btn"
+            onClick={handleReconnect}
+            title={t('machine_terminal.reconnect', { defaultValue: 'Reconnect' })}
+          >
+            {t('machine_terminal.reconnect', { defaultValue: 'Reconnect' })}
+          </button>
+          {!isMobile && !standalone && (
+            <button
+              type="button"
+              class="machine-terminal-tool-btn"
+              data-testid="machine-terminal-popout-btn"
+              onClick={() => {
+                openMachineTerminalWindow(machine.serverId, { shell });
+                onPopOut?.();
+              }}
+              title={t('machine_terminal.open_window', { defaultValue: 'Open in window' })}
+              aria-label={t('machine_terminal.open_window', { defaultValue: 'Open in window' })}
+            >
+              ↗
+            </button>
+          )}
+        </div>
+      </div>
+
+      {(status === 'exited' || status === 'error') && (
+        <div
+          class={`machine-terminal-banner is-${status}`}
+          data-testid="machine-terminal-banner"
+        >
+          <span class="machine-terminal-banner-text">
+            {status === 'error' && errorInfo
+              ? formatErrorText(errorInfo.code, errorInfo.message, t)
+              : exitInfo?.exitCode !== null && exitInfo?.exitCode !== undefined
+                ? t('machine_terminal.exited_banner_code', {
+                    defaultValue: 'Process exited with code {{code}}.',
+                    code: exitInfo.exitCode,
+                  })
+                : t('machine_terminal.exited_banner', {
+                    defaultValue: 'Interactive terminal session ended.',
+                  })}
+          </span>
+          <button
+            type="button"
+            class="machine-terminal-banner-btn"
+            onClick={handleReconnect}
+          >
+            {t('machine_terminal.reconnect', { defaultValue: 'Reconnect' })}
+          </button>
+        </div>
+      )}
+
+      <div class="machine-terminal-viewport">
+        <TerminalView
+          sessionName={`machine:${machine.serverId}:${terminalId}`}
+          ws={null}
+          connected={wsConnected}
+          transport={transport}
+          active={true}
+          autoFocus={!isMobile && isActive}
+          mobileInput={isMobile}
+          readOnly={readOnly}
+          onFocusFn={(fn) => { focusTerminalRef.current = fn; }}
+          onFitFn={(fn) => { fitTerminalRef.current = fn; }}
+        />
+      </div>
+
+      {isMobile && (
+        <div class="machine-terminal-quick-keys" data-testid="machine-terminal-quick-keys">
+          {MOBILE_QUICK_KEYS.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              class="machine-terminal-quick-btn"
+              disabled={readOnly}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => handleSendQuickKey(item.seq)}
+            >
+              {item.labelKey ? t(item.labelKey, { defaultValue: item.fallbackLabel }) : item.fallbackLabel}
+            </button>
+          ))}
+          <button
+            type="button"
+            class="machine-terminal-quick-btn"
+            disabled={readOnly}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => { void handlePasteQuick(); }}
+          >
+            {t('machine_terminal.paste', { defaultValue: 'Paste' })}
+          </button>
+          <button
+            type="button"
+            class="machine-terminal-quick-btn"
+            disabled={readOnly}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              fitTerminalRef.current?.();
+              focusTerminalRef.current?.();
+            }}
+            aria-label={t('machine_terminal.focus_keyboard', { defaultValue: 'Keyboard' })}
+          >
+            ⌨
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export interface MachineTerminalPanelProps {
+  tabs: MachineTerminalTab[];
+  activeTabId: string | null;
+  onSelectTab: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onChangeShell: (tabId: string, shell: MachineTerminalShell) => void;
+  onClosePanel: () => void;
+  zIndex?: number;
+  onFocus?: () => void;
+  wsFactory?: (machine: MachineListItem) => WsClient;
+}
+
+export function MachineTerminalPanel({
+  tabs,
+  activeTabId,
+  onSelectTab,
+  onCloseTab,
+  onChangeShell,
+  onClosePanel,
+  zIndex = 5110,
+  onFocus,
+  wsFactory,
+}: MachineTerminalPanelProps) {
+  const { t } = useTranslation();
+  const [isMobile, setIsMobile] = useState(() => isMobileDevice());
+
+  useEffect(() => subscribeDeviceLayoutChange(() => {
+    setIsMobile(isMobileDevice());
+  }), []);
+
+  if (tabs.length === 0) return null;
+
+  const activeTab = tabs.find((tab) => tab.tabId === activeTabId) ?? tabs[0]!;
+  const panelTitle = tabs.length === 1
+    ? `${activeTab.machine.displayName} — ${t('machine_terminal.title', { defaultValue: 'Terminal' })}`
+    : `${t('machine_terminal.title', { defaultValue: 'Terminal' })} (${tabs.length})`;
+
+  const body = (
+    <div class="machine-terminal-shell-root">
+      {(tabs.length > 1 || isMobile) && (
+        <div class="machine-terminal-tabbar" data-testid="machine-terminal-tabbar">
+          <div class="machine-terminal-tabs">
+            {tabs.map((tab) => {
+              const selected = tab.tabId === activeTab.tabId;
+              return (
+                <div
+                  key={tab.tabId}
+                  class={`machine-terminal-tab${selected ? ' is-active' : ''}`}
+                  data-testid={`machine-terminal-tab-${tab.machine.serverId}`}
+                >
+                  <button
+                    type="button"
+                    class="machine-terminal-tab-btn"
+                    onClick={() => onSelectTab(tab.tabId)}
+                    title={tab.machine.displayName}
+                  >
+                    <span class={`machine-terminal-node-dot${tab.machine.online ? ' is-online' : ''}`} />
+                    <span class="machine-terminal-tab-name">{tab.machine.displayName}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="machine-terminal-tab-close"
+                    onClick={() => onCloseTab(tab.tabId)}
+                    aria-label={t('common.close', { defaultValue: 'Close' })}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          {isMobile && (
+            <button
+              type="button"
+              class="machine-terminal-mobile-close"
+              data-testid="machine-terminal-mobile-close"
+              onClick={onClosePanel}
+              aria-label={t('common.close', { defaultValue: 'Close' })}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
+
+      <div class="machine-terminal-body">
+        {tabs.map((tab) => (
+          <MachineTerminalSession
+            key={tab.tabId}
+            machine={tab.machine}
+            shell={tab.shell}
+            isActive={tab.tabId === activeTab.tabId}
+            isMobile={isMobile}
+            wsFactory={wsFactory}
+            onShellChange={(shell) => onChangeShell(tab.tabId, shell)}
+            onPopOut={() => onCloseTab(tab.tabId)}
+          />
+        ))}
+      </div>
+    </div>
+  );
+
+  if (isMobile) {
+    return (
+      <div
+        class="machine-terminal-mobile-overlay"
+        style={{ zIndex: Math.max(zIndex, 6530) }}
+        data-testid="machine-terminal-mobile-overlay"
+      >
+        {body}
+      </div>
+    );
+  }
+
+  return (
+    <FloatingPanel
+      id="machine-terminal"
+      title={panelTitle}
+      onClose={onClosePanel}
+      defaultW={920}
+      defaultH={620}
+      minW={460}
+      minH={320}
+      zIndex={zIndex}
+      onFocus={onFocus}
+      enableMaximize
+    >
+      {body}
+    </FloatingPanel>
+  );
+}

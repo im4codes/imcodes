@@ -98,6 +98,15 @@ import type {
 } from '../../src/shared/transport/fs.js';
 import type { DaemonBuildInfo } from '@shared/build-manifest-types.js';
 import type { DirectFileTransferServerMessage } from '@shared/direct-file-transfer.js';
+import {
+  MACHINE_TERMINAL_MSG,
+  type MachineTerminalDaemonMessage,
+  type MachineTerminalShell,
+} from '@shared/machine-terminal.js';
+import {
+  chunkMachineTerminalInput,
+  clampMachineTerminalDims,
+} from './controlled-node-terminal.js';
 import { SUBSESSION_CREATED_BATCH_MSG } from '@shared/scale-limits.js';
 
 export type MessageHandler = (msg: ServerMessage) => void;
@@ -382,7 +391,10 @@ export type ServerMessage =
   | { type: typeof MEMORY_WS.OBSERVATION_DELETE_RESPONSE; requestId?: string; success: boolean; error?: string; errorCode?: MemoryManagementErrorCode }
   | { type: typeof MEMORY_WS.OBSERVATION_PROMOTE_RESPONSE; requestId?: string; success: boolean; audit?: Record<string, unknown>; error?: string; errorCode?: MemoryManagementErrorCode }
   | { type: 'share.role_changed'; reason?: string; effectiveRole: ShareRole; target: ShareTarget }
-  | MemoryMcpStatusResponseMessage;
+  | MemoryMcpStatusResponseMessage
+  | MachineTerminalDaemonMessage;
+
+export type MachineTerminalEventHandler = (msg: MachineTerminalDaemonMessage) => void;
 
 export type {
   TimelineEvent,
@@ -735,6 +747,12 @@ export class WsClient {
    *  session, so a redundant resize still reflows the whole pane and streams
    *  that reflow to every subscriber as raw PTY bytes. */
   private lastSentResize = new Map<string, string>();
+  /** Last dimensions sent per controlled-node interactive terminal (terminalId -> "colsxrows"). */
+  private lastSentMachineResize = new Map<string, string>();
+  /** Per-terminal event subscribers for controlled-node interactive PTYs. */
+  private machineTerminalHandlers = new Map<string, Set<MachineTerminalEventHandler>>();
+  /** Correlates open requestId -> terminalId so errors without terminalId still reach the owner. */
+  private machineTerminalRequestToId = new Map<string, string>();
 
   constructor(
     baseUrl: string,
@@ -847,6 +865,8 @@ export class WsClient {
     this._connected = false;
     this._probePending = false;
     this.shareCoverageSnapshot = null;
+    this.lastSentMachineResize.clear();
+    this.machineTerminalRequestToId.clear();
     this.setDaemonCapabilitySnapshot(null);
   }
 
@@ -1113,6 +1133,20 @@ export class WsClient {
       const current = this.sessionHandlers.get(sessionName);
       current?.delete(handler);
       if (current?.size === 0) this.sessionHandlers.delete(sessionName);
+    };
+  }
+
+  onMachineTerminalEvent(terminalId: string, handler: MachineTerminalEventHandler): () => void {
+    let set = this.machineTerminalHandlers.get(terminalId);
+    if (!set) {
+      set = new Set();
+      this.machineTerminalHandlers.set(terminalId, set);
+    }
+    set.add(handler);
+    return () => {
+      const current = this.machineTerminalHandlers.get(terminalId);
+      current?.delete(handler);
+      if (current?.size === 0) this.machineTerminalHandlers.delete(terminalId);
     };
   }
 
@@ -1547,6 +1581,86 @@ export class WsClient {
     if (this.lastSentResize.get(sessionName) === key) return;
     this.lastSentResize.set(sessionName, key);
     this.send({ type: 'session.resize', sessionName, cols, rows });
+  }
+
+  openMachineTerminal(params: {
+    terminalId: string;
+    cols: number;
+    rows: number;
+    shell?: MachineTerminalShell;
+    cwd?: string;
+    requestId?: string;
+  }): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const { cols, rows } = clampMachineTerminalDims(params.cols, params.rows);
+    this.lastSentMachineResize.set(params.terminalId, `${cols}x${rows}`);
+    if (params.requestId) {
+      this.machineTerminalRequestToId.set(params.requestId, params.terminalId);
+    }
+    this.send({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: params.terminalId,
+      cols,
+      rows,
+      ...(params.shell ? { shell: params.shell } : {}),
+      ...(params.cwd ? { cwd: params.cwd } : {}),
+      ...(params.requestId ? { requestId: params.requestId } : {}),
+    });
+    return true;
+  }
+
+  sendMachineTerminalInput(terminalId: string, data: string | Uint8Array): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    const chunks = chunkMachineTerminalInput(data);
+    if (chunks.length === 0) return true;
+    for (const chunk of chunks) {
+      try {
+        this.ws.send(JSON.stringify({
+          type: MACHINE_TERMINAL_MSG.INPUT,
+          terminalId,
+          data: chunk,
+        }));
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  sendMachineTerminalResize(terminalId: string, cols: number, rows: number): void {
+    if (!this._connected) return;
+    const clamped = clampMachineTerminalDims(cols, rows);
+    const key = `${clamped.cols}x${clamped.rows}`;
+    if (this.lastSentMachineResize.get(terminalId) === key) return;
+    this.lastSentMachineResize.set(terminalId, key);
+    this.send({
+      type: MACHINE_TERMINAL_MSG.RESIZE,
+      terminalId,
+      cols: clamped.cols,
+      rows: clamped.rows,
+    });
+  }
+
+  closeMachineTerminal(terminalId: string, reason?: string): boolean {
+    this.lastSentMachineResize.delete(terminalId);
+    for (const [reqId, mappedId] of this.machineTerminalRequestToId.entries()) {
+      if (mappedId === terminalId) {
+        this.machineTerminalRequestToId.delete(reqId);
+      }
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      this.ws.send(JSON.stringify({
+        type: MACHINE_TERMINAL_MSG.CLOSE,
+        terminalId,
+        ...(reason ? { reason } : {}),
+      }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Request the current session list from the daemon. */
@@ -2590,6 +2704,8 @@ export class WsClient {
       // A new socket means the daemon may have restarted or the pane may have
       // been rebuilt — the remembered size is no longer known-applied.
       this.lastSentResize.clear();
+      this.lastSentMachineResize.clear();
+      this.machineTerminalRequestToId.clear();
       this.replayAllSubscriptionsForNewSocket();
       this.shareCoverageSnapshot = pendingShareSnapshot;
       if (pendingShareSnapshot) {
@@ -3230,6 +3346,39 @@ export class WsClient {
     }
     if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO) {
       this.handleDaemonHelloMessage(msg);
+    }
+    if (
+      msg.type === MACHINE_TERMINAL_MSG.OPENED
+      || msg.type === MACHINE_TERMINAL_MSG.OUTPUT
+      || msg.type === MACHINE_TERMINAL_MSG.EXIT
+      || msg.type === MACHINE_TERMINAL_MSG.ERROR
+    ) {
+      let targetTerminalId = 'terminalId' in msg && typeof msg.terminalId === 'string'
+        ? msg.terminalId
+        : undefined;
+      const reqId = 'requestId' in msg && typeof msg.requestId === 'string'
+        ? msg.requestId
+        : undefined;
+      if (!targetTerminalId && reqId) {
+        targetTerminalId = this.machineTerminalRequestToId.get(reqId);
+      }
+      if (reqId && (msg.type === MACHINE_TERMINAL_MSG.OPENED || msg.type === MACHINE_TERMINAL_MSG.ERROR)) {
+        this.machineTerminalRequestToId.delete(reqId);
+      }
+      if (msg.type === MACHINE_TERMINAL_MSG.EXIT && targetTerminalId) {
+        this.lastSentMachineResize.delete(targetTerminalId);
+      }
+      const targetedMt = targetTerminalId ? this.machineTerminalHandlers.get(targetTerminalId) : undefined;
+      const wildcardMt = this.machineTerminalHandlers.get('*');
+      if (targetedMt || wildcardMt) {
+        for (const h of [...(targetedMt ?? []), ...(wildcardMt ?? [])]) {
+          try {
+            h(msg);
+          } catch {
+            // ignore handler errors
+          }
+        }
+      }
     }
     const sessionName = sessionIdForServerMessage(msg);
     const targeted = sessionName ? this.sessionHandlers.get(sessionName) : undefined;
