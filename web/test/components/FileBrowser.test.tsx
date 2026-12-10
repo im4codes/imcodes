@@ -2223,8 +2223,7 @@ describe('FileBrowser', () => {
 
   it('does not delete from the right-click menu until the confirmation is accepted', async () => {
     const { ws, respond, fsDelete } = makeWsFactory();
-    const originalConfirm = window.confirm;
-    window.confirm = vi.fn(() => false);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     try {
       render(<FileBrowser ws={ws} mode="file-single" layout="panel" initialPath="/home/user" onConfirm={vi.fn()} />);
       await act(async () => { respond([{ name: 'foo.ts', isDir: false }], '/home/user'); });
@@ -2234,23 +2233,27 @@ describe('FileBrowser', () => {
       fireEvent.contextMenu(row!);
       fireEvent.click(screen.getByText('Delete'));
 
-      expect(window.confirm).toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(fsDelete).not.toHaveBeenCalled();
+      expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('fb-confirm-cancel'));
+      expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
       expect(fsDelete).not.toHaveBeenCalled();
 
-      window.confirm = vi.fn(() => true);
       fireEvent.contextMenu(row!);
       fireEvent.click(screen.getByText('Delete'));
+      fireEvent.click(screen.getByTestId('fb-confirm-accept'));
 
       expect(fsDelete).toHaveBeenCalledWith('/home/user/foo.ts');
     } finally {
-      window.confirm = originalConfirm;
+      confirmSpy.mockRestore();
     }
   });
 
   it('passes the owning session when deleting from the right-click menu', async () => {
     const { ws, respond, fsDelete } = makeWsFactory();
-    const originalConfirm = window.confirm;
-    window.confirm = vi.fn(() => true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     try {
       render(
         <FileBrowser
@@ -2269,9 +2272,15 @@ describe('FileBrowser', () => {
       fireEvent.contextMenu(row!);
       fireEvent.click(screen.getByText('Delete'));
 
+      // Opens non-blocking in-app confirmation without calling window.confirm or deleting yet
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(fsDelete).not.toHaveBeenCalled();
+      expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('fb-confirm-accept'));
       expect(fsDelete).toHaveBeenCalledWith('/home/user/foo.ts', 'deck_proj_brain');
     } finally {
-      window.confirm = originalConfirm;
+      confirmSpy.mockRestore();
     }
   });
 
@@ -5819,6 +5828,64 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
       localStorage.clear();
       setServerR2RelayEnabled(false);
       api.configureExpectedUserId(null);
+    }
+  });
+
+  it('asks in-app confirmation before discarding unsaved edits when switching files and honors Escape/Cancel', async () => {
+    const { ws, respond, sendMsg } = makeWsFactory();
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    try {
+      render(
+        <FileBrowser
+          ws={ws}
+          mode="file-single"
+          layout="panel"
+          initialPath="/home/user"
+          onConfirm={vi.fn()}
+        />,
+      );
+      await act(async () => {
+        respond([
+          { name: 'a.ts', isDir: false },
+          { name: 'b.ts', isDir: false },
+        ], '/home/user');
+      });
+
+      fireEvent.click(screen.getByText('a.ts'));
+      await act(async () => {
+        sendMsg({ type: 'fs.read_response', requestId: 'mock-read-id', path: '/home/user/a.ts', status: 'ok', content: 'const a = 1;\n', mtime: 1 });
+      });
+
+      const editBtn = await screen.findByText('fileBrowser.edit');
+      fireEvent.click(editBtn);
+      await screen.findByTestId('mock-file-editor-content');
+
+      await act(async () => {
+        (fileEditorPropsState.content?.onDirtyChange as ((dirty: boolean) => void) | undefined)?.(true);
+        (fileEditorPropsState.content?.onContentChange as ((val: string) => void) | undefined)?.('const a = 2;\n');
+      });
+
+      // Switching to b.ts while dirty prompts in-app without calling window.confirm
+      fireEvent.click(screen.getByText('b.ts'));
+      const dialog = screen.getByTestId('fb-confirm-dialog');
+      expect(dialog).toBeTruthy();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(ws.fsReadFile).toHaveBeenCalledTimes(1);
+
+      // Escape dismisses confirmation without switching away from dirty a.ts
+      fireEvent.keyDown(dialog, { key: 'Escape' });
+      expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+      expect(ws.fsReadFile).toHaveBeenCalledTimes(1);
+
+      // Confirming discard proceeds to read b.ts
+      fireEvent.click(screen.getByText('b.ts'));
+      expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('fb-confirm-accept'));
+      expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+      expect(ws.fsReadFile).toHaveBeenCalledTimes(2);
+      expect(ws.fsReadFile).toHaveBeenLastCalledWith('/home/user/b.ts');
+    } finally {
+      confirmSpy.mockRestore();
     }
   });
 });

@@ -177,6 +177,8 @@ export interface SessionPaneProps {
   onPendingCollapseConsumed?: (nonce?: number) => void;
   /** Allow opening DocShare controls from embedded FileBrowser instances (false for shared-in callers). */
   canManageFileShares?: boolean;
+  /** Non-blocking error toast callback from App shell. */
+  onErrorToast?: (message: string) => void;
 }
 
 export function SessionPane({
@@ -237,6 +239,7 @@ export function SessionPane({
   pendingCollapseOverlay,
   onPendingCollapseConsumed,
   canManageFileShares = true,
+  onErrorToast,
 }: SessionPaneProps) {
   recordPerfRender(isActive ? 'SessionPane:active' : 'SessionPane:hidden');
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(session.sharedState);
@@ -723,6 +726,7 @@ export function SessionPane({
           onVersionSensitiveAction={onVersionSensitiveAction}
           onComposerTextChange={setComposerText}
           canManageFileShares={effectiveCanManageFileShares}
+          onErrorToast={onErrorToast}
         />
       )}
     </div>

@@ -44,6 +44,7 @@ import { WEB_UNLOCK_COALESCE_MS } from '@shared/scale-limits.js';
 import { isPreviewHandleRefreshableFailure } from '@shared/direct-file-transfer.js';
 import { forgetAttachmentPreview, getAttachmentPreview } from '../attachment-preview-cache.js';
 import { CopiedIcon, CopyIcon, QuoteIcon } from './ActionIcons.js';
+import { ConfirmButton } from './ConfirmButton.js';
 /**
  * ChatView — renders TimelineEvent[] as a chat-style view.
  * Merges consecutive streaming assistant.text events into single blocks.
@@ -7826,21 +7827,20 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
               </button>
             )}
             {ctxMenu.eventId && ws && sessionId && (
-              <button
-                class="chat-sel-btn chat-sel-btn-danger"
-                onClick={() => {
+              <ConfirmButton
+                className="chat-sel-btn chat-sel-btn-danger"
+                confirmClassName="chat-sel-btn chat-sel-btn-danger"
+                label={<>{renderMenuIcon('delete')}{t('chat.delete_message')}</>}
+                confirmLabel={<>{renderMenuIcon('delete')}{t('chat.delete_message_confirm')}</>}
+                resetKey={ctxMenu.eventId}
+                onConfirm={() => {
                   const eid = ctxMenu.eventId;
                   if (!eid || !sessionId || !ws) return;
-                  // Destructive + global → keep an explicit confirmation (no click-to-delete).
-                  if (!window.confirm(t('chat.delete_message_confirm'))) return;
                   deleteMessage(eid, contextMenuPin);
                   setCtxMenu(null);
                   if (highlightEl) { highlightEl.classList.remove('chat-highlight'); setHighlightEl(null); }
                 }}
-              >
-                {renderMenuIcon('delete')}
-                {t('chat.delete_message')}
-              </button>
+              />
             )}
           </div>
         )}

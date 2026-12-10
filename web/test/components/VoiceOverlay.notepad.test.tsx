@@ -372,17 +372,26 @@ describe('VoiceOverlay notepad draft and review', () => {
 
   it('asks before discarding an offered draft, then deletes it', async () => {
     seedDraft('first point');
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     renderNotepadOverlay();
     await vi.advanceTimersByTimeAsync(150);
 
+    // Click 1 arms in-place confirmation without deleting draft or calling window.confirm
     fireEvent.click(screen.getByText('voice.notepad_discard'));
-    expect(confirm).toHaveBeenCalledWith('voice.notepad_discard_confirm');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('voice.notepad_discard_confirm')).toBeTruthy();
     expect(readVoiceNotepadDraft(SCOPE)?.text).toBe('first point');
 
-    confirm.mockReturnValue(true);
+    // Escape cancels arming without deleting draft
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.getByText('voice.notepad_discard')).toBeTruthy();
+    expect(readVoiceNotepadDraft(SCOPE)?.text).toBe('first point');
+
+    // Second discard flow: arm then confirm deletes the draft
     fireEvent.click(screen.getByText('voice.notepad_discard'));
+    fireEvent.click(screen.getByText('voice.notepad_discard_confirm'));
     await vi.advanceTimersByTimeAsync(0);
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(readVoiceNotepadDraft(SCOPE)).toBeNull();
     expect(document.querySelector('.voice-notepad-recovery')).toBeNull();
     // Back to what voice input was opened for: ordinary dictation.
@@ -436,7 +445,7 @@ describe('VoiceOverlay notepad draft and review', () => {
   });
 
   it('discards from review only after confirmation, deleting the draft and sending nothing', async () => {
-    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     const onSendNotepad = vi.fn();
     const { onClose, onSend } = renderNotepadOverlay({ onSendNotepad });
     await startNotepad();
@@ -445,8 +454,16 @@ describe('VoiceOverlay notepad draft and review', () => {
     fireEvent.click(screen.getByText('voice.notepad_send'));
     await vi.advanceTimersByTimeAsync(0);
 
+    // Click 1 arms in-place confirmation without discarding
     fireEvent.click(document.querySelector('.voice-notepad-discard') as HTMLElement);
-    expect(confirm).toHaveBeenCalledWith('voice.notepad_discard_confirm');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(screen.getByText('voice.notepad_discard_confirm')).toBeTruthy();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(readVoiceNotepadDraft(SCOPE)?.text).toBe('scrap this');
+
+    // Click 2 confirms discard
+    fireEvent.click(document.querySelector('.voice-notepad-discard') as HTMLElement);
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
     expect(onSendNotepad).not.toHaveBeenCalled();

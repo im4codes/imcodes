@@ -139,7 +139,8 @@
     "this_feature": "この機能",
     "remove": "削除",
     "on": "オン",
-    "off": "オフ"
+    "off": "オフ",
+    "retry": "再試行"
   },
   "usageSummary": {
     "title": "Usage",
@@ -1436,7 +1437,8 @@
     "copy_item": "コピー",
     "copied_item": "コピー済み",
     "edit_item": "編集",
-    "delete_item": "削除"
+    "delete_item": "削除",
+    "verification_source": "検証ソース"
   },
   "file_browser": {
     "title_dir": "ディレクトリを選択",
@@ -2177,7 +2179,8 @@
         "name_label": "ワークフロー名",
         "name_placeholder": "例：監査 + 計画ワークフロー"
       }
-    }
+    },
+    "conflict_alert": "P2P ディスカッションはすでに実行中です。メッセージは通常メッセージとして送信されました。現在のディスカッションが完了するまで待つか、先に停止してください。"
   },
   "openspec": {
     "title": "OpenSpec",
@@ -3292,7 +3295,8 @@
     "pin_to_sidebar": "サイドバーに固定",
     "expand_all": "すべて展開",
     "collapse_all": "すべて折りたたむ",
-    "drag_to_resize": "ドラッグしてサイズ変更"
+    "drag_to_resize": "ドラッグしてサイズ変更",
+    "serverNav": "サーバーナビゲーション"
   },
   "subsessionBar": {
     "switch_to_vertical": "サブセッションを縦レールに切り替え",
@@ -4382,7 +4386,8 @@
           "generic": "問題が発生しました。"
         },
         "builtIn": "IM.codes に組み込み"
-      }
+      },
+      "processingLoading": "読み込み中…"
     },
     "diagnostics": {
       "title": "Diagnostics",
@@ -4835,7 +4840,8 @@
     "cite_action": "ノードを引用",
     "copy_link_action": "ダイレクトリンクをコピー",
     "link_copied": "{{name}} のリンクをコピーしました",
-    "identity_unavailable": "ノード ID が利用できません"
+    "identity_unavailable": "ノード ID が利用できません",
+    "loading": "読み込み中…"
   },
   "peerAuditQuick": {
     "iconLabel": "ピア監査",

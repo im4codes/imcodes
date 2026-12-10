@@ -139,7 +139,8 @@
     "this_feature": "此功能",
     "remove": "刪除",
     "on": "開啟",
-    "off": "關閉"
+    "off": "關閉",
+    "retry": "重試"
   },
   "usageSummary": {
     "title": "Usage",
@@ -1436,7 +1437,8 @@
     "copy_item": "複製",
     "copied_item": "已複製",
     "edit_item": "編輯",
-    "delete_item": "刪除"
+    "delete_item": "刪除",
+    "verification_source": "驗證來源"
   },
   "file_browser": {
     "title_dir": "選擇目錄",
@@ -2177,7 +2179,8 @@
         "name_label": "工作流名稱",
         "name_placeholder": "例如：稽核 + 計劃工作流"
       }
-    }
+    },
+    "conflict_alert": "已有 P2P 討論正在進行，你的訊息已作為一般訊息發送。請等待目前討論結束，或先停止目前討論。"
   },
   "openspec": {
     "title": "OpenSpec",
@@ -3292,7 +3295,8 @@
     "pin_to_sidebar": "固定到側邊欄",
     "expand_all": "全部展開",
     "collapse_all": "全部折疊",
-    "drag_to_resize": "拖動調整寬度"
+    "drag_to_resize": "拖動調整寬度",
+    "serverNav": "伺服器導覽"
   },
   "subsessionBar": {
     "switch_to_vertical": "將子工作階段切換為直向欄",
@@ -4382,7 +4386,8 @@
           "generic": "出錯了。"
         },
         "builtIn": "IM.codes 內建"
-      }
+      },
+      "processingLoading": "載入中…"
     },
     "diagnostics": {
       "title": "診斷",
@@ -4835,7 +4840,8 @@
     "cite_action": "引用節點",
     "copy_link_action": "複製直達連結",
     "link_copied": "已複製 {{name}} 的直達連結",
-    "identity_unavailable": "節點 ID 不可用"
+    "identity_unavailable": "節點 ID 不可用",
+    "loading": "載入中…"
   },
   "peerAuditQuick": {
     "iconLabel": "對等稽核",

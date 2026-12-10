@@ -2248,7 +2248,7 @@ describe('App shell', () => {
 
   it('keeps the offline deletion dialog and server visible on failure, then permits retry', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
-    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
     let attempts = 0;
     apiFetchMock.mockImplementation(async (path: string, options?: { method?: string }) => {
       if (path === '/api/auth/user/me') return { id: 'user-1' };
@@ -2264,12 +2264,15 @@ describe('App shell', () => {
     fireEvent.click(await screen.findByText('server-home'));
     fireEvent.click(await screen.findByText('dashboard-delete-srv-1'));
     fireEvent.click(await screen.findByText('delete-confirm'));
-    await waitFor(() => expect(alert).toHaveBeenCalledOnce());
+    const toast = await screen.findByRole('alert');
+    expect(toast.textContent).toContain('server.delete_error');
+    expect(alertSpy).not.toHaveBeenCalled();
     expect(screen.getByText('delete-server-dialog')).toBeTruthy();
     expect(screen.getByText('dashboard-delete-srv-1')).toBeTruthy();
     fireEvent.click(screen.getByText('delete-confirm'));
     await waitFor(() => expect(screen.queryByText('dashboard-delete-srv-1')).toBeNull());
     expect(screen.queryByText('delete-server-dialog')).toBeNull();
+    alertSpy.mockRestore();
   }, 20_000);
 
   it('keeps Safari viewport height bounded and corrects it on visual viewport scrolling', async () => {
@@ -4349,11 +4352,8 @@ describe('App shell', () => {
       });
 
       expect(footer.querySelector('.daemon-remote-desktop-btn')).toBeNull();
-      // The far-right watch button is the existing Watch Bridge snapshot sync;
-      // it is not the requested remote-control entry and must remain.
-      await waitFor(() => expect(
-        footer.querySelector('.mobile-sidebar-watch-sync')?.textContent,
-      ).toBe('⌚'));
+      // Watch debug button is gated to native iOS/Watch only and must stay hidden on Android/web.
+      expect(footer.querySelector('.mobile-sidebar-watch-sync')).toBeNull();
       expect(footer.querySelector('.mobile-sidebar-daemon-status')?.textContent).toContain('CPU 28% · Load 2.78');
       fireEvent.click(view.container.querySelector('.mobile-sidebar-toggle')!);
       await act(async () => ws.emit({ type: MSG_DAEMON_OFFLINE }));
@@ -7257,13 +7257,17 @@ describe('App shell', () => {
     fireEvent.click(screen.getByText('subbar-auto-deliver-view'));
     expect(await screen.findByTestId('openspec-auto-details')).toBeTruthy();
 
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.stop' }));
+    fireEvent.click(await screen.findByTestId('openspec-auto-stop-confirm'));
     expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'openspec_auto_deliver.stop',
       runId: 'auto-global-1',
       sessionName: 'deck_alpha_brain',
     }));
+    confirmSpy.mockRestore();
 
     fireEvent.click(screen.getByText('subbar-auto-deliver-hide-run'));
     expect(screen.queryByTestId('app-shell-auto-deliver-runbar')).toBeNull();
@@ -7404,13 +7408,16 @@ describe('App shell', () => {
     });
 
     expect(await screen.findByTestId('app-shell-auto-deliver-runbar')).toBeTruthy();
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
+    expect(confirmSpy).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByTestId('openspec-auto-stop-confirm'));
     expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
       type: 'openspec_auto_deliver.stop',
       runId: 'auto-main-while-sub-focused',
       sessionName: 'deck_alpha_brain',
     }));
+    confirmSpy.mockRestore();
   }, 20_000);
 
   it('binds the global Auto Deliver runbar to the open sub-session UI scope on mobile', async () => {
@@ -7473,13 +7480,16 @@ describe('App shell', () => {
       });
 
       expect(await screen.findByTestId('app-shell-auto-deliver-runbar')).toBeTruthy();
-      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      const confirmSpy = vi.spyOn(window, 'confirm');
       fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
+      expect(confirmSpy).not.toHaveBeenCalled();
+      fireEvent.click(await screen.findByTestId('openspec-auto-stop-confirm'));
       expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
         type: 'openspec_auto_deliver.stop',
         runId: 'auto-sub-mobile',
         sessionName: 'deck_sub_alpha_helper',
       }));
+      confirmSpy.mockRestore();
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
     }
@@ -25892,6 +25902,95 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     } finally {
       vi.useRealTimers();
       view.unmount();
+    }
+  }, 15000);
+
+  it('surfaces p2p.conflict_alert via non-blocking error toast without window.alert', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      const ws = await getActiveWsClient();
+      await act(async () => {
+        ws.emit({ type: 'p2p.conflict' });
+      });
+
+      const toast = await screen.findByRole('alert');
+      expect(toast.textContent).toContain('p2p.conflict_alert');
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      alertSpy.mockRestore();
+      view.unmount();
+    }
+  }, 15000);
+
+  it('gates mobile-sidebar-watch-sync to native iOS and syncs with non-blocking toast instead of alert', async () => {
+    const prevUa = navigator.userAgent;
+    const prevInnerWidth = window.innerWidth;
+    const prevMaxTouch = navigator.maxTouchPoints;
+    const prevHost = (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__;
+    const prevNative = nativeState.value;
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const { App } = await importApp();
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('http://localhost');
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: 5 });
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    delete (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__;
+    vi.stubGlobal('Capacitor', {
+      ...((globalThis as { Capacitor?: Record<string, unknown> }).Capacitor ?? {}),
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+    });
+
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const view = render(<App />);
+      const ws = await getActiveWsClient();
+      await act(async () => {
+        ws.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
+        ws.emit({
+          type: 'daemon.stats',
+          daemonVersion: '2026.9.4508-dev',
+          cpu: 28, memUsed: 1, memTotal: 2, load1: 2.78, load5: 0, load15: 0, uptime: 10,
+        });
+      });
+
+      const toggleBtn = await waitFor(() => {
+        const el = view.container.querySelector('.mobile-sidebar-toggle');
+        expect(el).toBeTruthy();
+        return el as HTMLElement;
+      });
+      fireEvent.click(toggleBtn);
+      const syncBtn = await waitFor(() => {
+        const el = view.container.querySelector('.mobile-sidebar-overlay.open .mobile-sidebar-watch-sync');
+        expect(el).toBeTruthy();
+        return el as HTMLButtonElement;
+      });
+      fireEvent.click(syncBtn);
+      await waitFor(() => {
+        expect(view.container.querySelector('.toast-container')).toBeTruthy();
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+      view.unmount();
+    } finally {
+      alertSpy.mockRestore();
+      nativeState.value = prevNative;
+      vi.unstubAllGlobals();
+      if (prevHost === undefined) delete (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__;
+      else (globalThis as { __IMCODES_NATIVE_HOST__?: unknown }).__IMCODES_NATIVE_HOST__ = prevHost;
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: prevUa });
+      Object.defineProperty(navigator, 'maxTouchPoints', { configurable: true, value: prevMaxTouch });
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
     }
   }, 15000);
 });

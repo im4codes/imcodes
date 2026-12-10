@@ -4519,13 +4519,12 @@ afterEach(() => {
     expect(screen.queryByRole('button', { name: /delete/i })).toBeNull();
   });
 
-  it('stop action requires 3-level confirmation for main session', () => {
+  it('stop action requires 3-level inline confirmation for main session without window.confirm', () => {
     const ws = makeWs();
-    // Mock window.confirm to auto-accept
-    const origConfirm = window.confirm;
-    window.confirm = () => true;
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    const onErrorToast = vi.fn();
     try {
-      render(<SessionControls ws={ws as any} activeSession={makeSession({ name: 'my-session', project: 'my-project' })} quickData={makeQuickData() as any} />);
+      render(<SessionControls ws={ws as any} onErrorToast={onErrorToast} activeSession={makeSession({ name: 'my-session', project: 'my-project' })} quickData={makeQuickData() as any} />);
       // Open the ⋯ menu
       fireEvent.click(screen.getByTitle('actions'));
       const actionsMenu = document.querySelector('.session-actions-menu') as HTMLElement;
@@ -4537,12 +4536,32 @@ afterEach(() => {
       const warnBtn = within(actionsMenu).getByRole('button', { name: /stop/i });
       fireEvent.click(warnBtn);
       expect(ws.sendSessionCommand).not.toHaveBeenCalled();
-      // Click 3: triggers window.confirm dialog → executes stop
+      // Click 3: executes stop directly without blocking window.confirm
       const dangerBtn = within(actionsMenu).getByRole('button', { name: /stop/i });
       fireEvent.click(dangerBtn);
       expect(ws.sendSessionCommand).toHaveBeenCalledWith('stop', { project: 'my-project' });
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(onErrorToast).not.toHaveBeenCalled();
     } finally {
-      window.confirm = origConfirm;
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('restart action executes on 2nd inline confirmation click without window.confirm', () => {
+    const ws = makeWs();
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    try {
+      render(<SessionControls ws={ws as any} activeSession={makeSession({ name: 'my-session', project: 'my-project' })} quickData={makeQuickData() as any} />);
+      fireEvent.click(screen.getByTitle('actions'));
+      const actionsMenu = document.querySelector('.session-actions-menu') as HTMLElement;
+      const restartBtn = within(actionsMenu).getByRole('button', { name: /restart/i });
+      fireEvent.click(restartBtn);
+      expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+      fireEvent.click(within(actionsMenu).getByRole('button', { name: /confirm_restart/i }));
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('restart', { project: 'my-project' });
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
     }
   });
 
@@ -11070,34 +11089,38 @@ afterEach(() => {
         }, { once: true });
       });
     });
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
-    render(
-      <SessionControls
-        ws={makeWs() as any}
-        activeSession={makeSession({ name: 'my-session' })}
-        quickData={makeQuickData() as any}
-        serverId="srv-1"
-      />,
-    );
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    try {
+      render(
+        <SessionControls
+          ws={makeWs() as any}
+          activeSession={makeSession({ name: 'my-session' })}
+          quickData={makeQuickData() as any}
+          serverId="srv-1"
+        />,
+      );
 
-    const input = screen.getByRole('textbox');
-    fireEvent.paste(input, {
-      clipboardData: {
-        files: [new File(['pending'], 'pending.txt', { type: 'text/plain' })],
-        getData: () => '',
-      },
-    });
+      const input = screen.getByRole('textbox');
+      fireEvent.paste(input, {
+        clipboardData: {
+          files: [new File(['pending'], 'pending.txt', { type: 'text/plain' })],
+          getData: () => '',
+        },
+      });
 
-    const stop = await screen.findByRole('button', { name: 'Stop uploading pending.txt' });
-    fireEvent.click(stop);
-    expect(confirmSpy).toHaveBeenCalledWith('Stop uploading pending.txt?');
-    expect(observedSignal?.aborted).toBe(false);
+      const stop = await screen.findByRole('button', { name: 'Stop uploading pending.txt' });
+      fireEvent.click(stop);
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(observedSignal?.aborted).toBe(false);
+      expect(stop.getAttribute('aria-label')).toBe('Stop uploading pending.txt?');
 
-    confirmSpy.mockReturnValue(true);
-    fireEvent.click(stop);
-    await waitFor(() => expect(document.querySelector('[data-testid="composer-upload-row"]')).toBeNull());
-    expect(observedSignal?.aborted).toBe(true);
-    expect(screen.queryByText('Upload failed')).toBeNull();
+      fireEvent.click(stop);
+      await waitFor(() => expect(document.querySelector('[data-testid="composer-upload-row"]')).toBeNull());
+      expect(observedSignal?.aborted).toBe(true);
+      expect(screen.queryByText('Upload failed')).toBeNull();
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 
   it('keeps a failed 99%-phase upload visible and retries the same File instead of failing silently', async () => {

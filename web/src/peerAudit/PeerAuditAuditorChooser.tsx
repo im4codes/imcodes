@@ -75,6 +75,7 @@ export function PeerAuditAuditorChooser({ api, onClose }: PeerAuditAuditorChoose
   }
 
   if (state.kind === 'consent') {
+    const auditorDisplay = state.auditorLabel || state.normalizedModelId || '';
     return (
       <div
         class="peer-audit-chooser"
@@ -83,7 +84,7 @@ export function PeerAuditAuditorChooser({ api, onClose }: PeerAuditAuditorChoose
         aria-label={t('peerAuditQuick.consentTitle')}
       >
         <h3>{t('peerAuditQuick.consentTitle')}</h3>
-        <p>{t('peerAuditQuick.consentBody', { auditor: state.auditorLabel })}</p>
+        <p>{t('peerAuditQuick.consentBody', { auditor: auditorDisplay })}</p>
         <p data-testid="peer-audit-consent-identity">
           {state.normalizedModelId} · {state.providerFamily}
         </p>
@@ -93,7 +94,7 @@ export function PeerAuditAuditorChooser({ api, onClose }: PeerAuditAuditorChoose
             {t('common.cancel')}
           </button>
           <button type="button" onClick={() => api.confirmConsent()} autoFocus>
-            {t('peerAuditQuick.consentConfirm')}
+            {t('peerAuditQuick.consentConfirm', { auditor: auditorDisplay })}
           </button>
         </div>
       </div>

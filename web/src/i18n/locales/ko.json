@@ -139,7 +139,8 @@
     "this_feature": "이 기능",
     "remove": "삭제",
     "on": "켜짐",
-    "off": "꺼짐"
+    "off": "꺼짐",
+    "retry": "다시 시도"
   },
   "usageSummary": {
     "title": "Usage",
@@ -1436,7 +1437,8 @@
     "copy_item": "복사",
     "copied_item": "복사됨",
     "edit_item": "편집",
-    "delete_item": "삭제"
+    "delete_item": "삭제",
+    "verification_source": "검증 소스"
   },
   "file_browser": {
     "title_dir": "디렉토리 선택",
@@ -2177,7 +2179,8 @@
         "name_label": "워크플로 이름",
         "name_placeholder": "예: 감사 + 계획 워크플로"
       }
-    }
+    },
+    "conflict_alert": "진행 중인 P2P 토론이 있습니다. 메시지는 일반 메시지로 전송되었습니다. 현재 토론이 끝날 때까지 기다리거나 먼저 중지하세요."
   },
   "openspec": {
     "title": "OpenSpec",
@@ -3292,7 +3295,8 @@
     "pin_to_sidebar": "사이드바에 고정",
     "expand_all": "모두 펼치기",
     "collapse_all": "모두 접기",
-    "drag_to_resize": "드래그하여 크기 조절"
+    "drag_to_resize": "드래그하여 크기 조절",
+    "serverNav": "서버 탐색"
   },
   "subsessionBar": {
     "switch_to_vertical": "하위 세션을 세로 레일로 전환",
@@ -4382,7 +4386,8 @@
           "generic": "문제가 발생했습니다."
         },
         "builtIn": "IM.codes 기본 제공"
-      }
+      },
+      "processingLoading": "불러오는 중…"
     },
     "diagnostics": {
       "title": "Diagnostics",
@@ -4835,7 +4840,8 @@
     "cite_action": "노드 인용",
     "copy_link_action": "바로가기 링크 복사",
     "link_copied": "{{name}}의 바로가기 링크를 복사했습니다",
-    "identity_unavailable": "노드 ID를 사용할 수 없습니다"
+    "identity_unavailable": "노드 ID를 사용할 수 없습니다",
+    "loading": "불러오는 중…"
   },
   "peerAuditQuick": {
     "iconLabel": "피어 감사",

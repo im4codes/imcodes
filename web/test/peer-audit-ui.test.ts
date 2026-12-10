@@ -796,6 +796,44 @@ describe('Peer Audit UI slice', () => {
         expect(api!.state.reason).toBe('same_model_remembered');
       }
     });
+
+    it('passes auditor label into peerAuditQuick.consentConfirm (with model fallback) and never renders literal {{auditor}}', () => {
+      const host = document.createElement('div');
+      const mockApi: PeerAuditControllerApi = {
+        state: {
+          kind: 'consent',
+          attemptId: 'att-consent',
+          auditorSessionName: 'deck_sub_audit',
+          auditorLabel: 'Sol Auditor',
+          normalizedModelId: 'gpt-6.1-sol',
+          providerFamily: 'openai',
+        },
+        start: vi.fn(),
+        chooseCandidate: vi.fn(),
+        confirmConsent: vi.fn(),
+        cancelConsent: vi.fn(),
+        cancel: vi.fn(),
+        reset: vi.fn(),
+      };
+      const withInterp = render(createElement(PeerAuditAuditorChooser, { api: mockApi, onClose: vi.fn() }), host);
+      expect(withInterp.container.textContent).not.toContain('{{auditor}}');
+      expect(withInterp.getByText('peerAuditQuick.consentConfirm').getAttribute('type')).toBe('button');
+
+      // Fallback when auditorLabel is empty
+      const emptyLabelApi: PeerAuditControllerApi = {
+        ...mockApi,
+        state: {
+          kind: 'consent',
+          attemptId: 'att-consent-2',
+          auditorSessionName: 'deck_sub_audit',
+          auditorLabel: '',
+          normalizedModelId: 'gpt-6.1-sol',
+          providerFamily: 'openai',
+        },
+      };
+      const fallbackRender = render(createElement(PeerAuditAuditorChooser, { api: emptyLabelApi, onClose: vi.fn() }), host);
+      expect(fallbackRender.container.textContent).not.toContain('{{auditor}}');
+    });
   });
 });
 

@@ -139,7 +139,8 @@
     "this_feature": "Эта функция",
     "remove": "Удалить",
     "on": "Вкл",
-    "off": "Выкл"
+    "off": "Выкл",
+    "retry": "Повторить"
   },
   "usageSummary": {
     "title": "Usage",
@@ -1436,7 +1437,8 @@
     "copy_item": "Копировать",
     "copied_item": "Скопировано",
     "edit_item": "Изменить",
-    "delete_item": "Удалить"
+    "delete_item": "Удалить",
+    "verification_source": "Источник проверки"
   },
   "file_browser": {
     "title_dir": "Выбрать директорию",
@@ -2177,7 +2179,8 @@
         "name_label": "Имя воркфлоу",
         "name_placeholder": "напр. Аудит + план"
       }
-    }
+    },
+    "conflict_alert": "P2P-обсуждение уже запущено. Ваше сообщение отправлено как обычное. Дождитесь завершения текущего обсуждения или сначала остановите его."
   },
   "openspec": {
     "title": "OpenSpec",
@@ -3292,7 +3295,8 @@
     "pin_to_sidebar": "Закрепить на боковой панели",
     "expand_all": "Развернуть все",
     "collapse_all": "Свернуть все",
-    "drag_to_resize": "Перетащите для изменения размера"
+    "drag_to_resize": "Перетащите для изменения размера",
+    "serverNav": "Навигация по серверам"
   },
   "subsessionBar": {
     "switch_to_vertical": "Переключить подсессии на вертикальную панель",
@@ -4382,7 +4386,8 @@
           "generic": "Что-то пошло не так."
         },
         "builtIn": "Встроен в IM.codes"
-      }
+      },
+      "processingLoading": "Загрузка…"
     },
     "diagnostics": {
       "title": "Diagnostics",
@@ -4835,7 +4840,8 @@
     "cite_action": "Упомянуть узел",
     "copy_link_action": "Копировать прямую ссылку",
     "link_copied": "Прямая ссылка для {{name}} скопирована",
-    "identity_unavailable": "ID узла недоступен"
+    "identity_unavailable": "ID узла недоступен",
+    "loading": "Загрузка…"
   },
   "peerAuditQuick": {
     "iconLabel": "Пир-аудит",

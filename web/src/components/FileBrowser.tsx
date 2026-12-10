@@ -816,6 +816,12 @@ export function FileBrowser({
   // badge on a file that wasn't the one the user copied.
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [breadcrumbExpanded, setBreadcrumbExpanded] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    message: string;
+    confirmLabel: string;
+    danger?: boolean;
+    onConfirm: () => void;
+  } | null>(null);
 
   // Editor state (logic lives in FileEditor component)
   const [isEditing, setIsEditing] = useState(() => {
@@ -1758,7 +1764,17 @@ export function FileBrowser({
     previewErrorPathRef.current = null;
     const shouldFetchDiff = nextViewMode !== 'html-render';
     if (editDirtyRef.current) {
-      if (!window.confirm(tRef.current('fileBrowser.unsavedChanges'))) return;
+      setPendingConfirm({
+        message: tRef.current('fileBrowser.unsavedChanges'),
+        confirmLabel: tRef.current('common.confirm'),
+        danger: true,
+        onConfirm: () => {
+          editDirtyRef.current = false;
+          setEditDirty(false);
+          fetchPreview(filePath, preferDiff, requestedViewMode, preserveBrowserView, options);
+        },
+      });
+      return;
     }
     // Keep the left tree in sync with the previewed file without discarding the
     // user's expanded tree. If the file's parent already exists in the current
@@ -2007,11 +2023,16 @@ export function FileBrowser({
   }, [buildChildPath, readOnly, sessionName, t, ws]);
 
   const requestDelete = useCallback((node: FsNode) => {
-    const confirmed = window.confirm(t('file_browser.delete_confirm', { name: node.name }));
-    if (!confirmed) return;
-    const requestId = sessionName ? ws.fsDelete(node.id, sessionName) : ws.fsDelete(node.id);
-    pendingDeleteRef.current.set(requestId, { parentPath: getParentDir(node.id), targetPath: node.id });
     setContextMenu(null);
+    setPendingConfirm({
+      message: t('file_browser.delete_confirm', { name: node.name }),
+      confirmLabel: t('common.delete'),
+      danger: true,
+      onConfirm: () => {
+        const requestId = sessionName ? ws.fsDelete(node.id, sessionName) : ws.fsDelete(node.id);
+        pendingDeleteRef.current.set(requestId, { parentPath: getParentDir(node.id), targetPath: node.id });
+      },
+    });
   }, [sessionName, t, ws]);
 
   const requestNewEntry = useCallback((nameOverride?: string) => {
@@ -2345,8 +2366,21 @@ export function FileBrowser({
     fetchPreview(autoPreviewPath, autoPreviewPreferDiff, initialPreviewViewMode);
   }, [autoPreviewPath, autoPreviewPreferDiff, fetchPreview, hasPendingPreviewWork, initialPreview, initialPreviewViewMode, preview, skipAutoPreviewIfLoading]);
 
-  const dismissPreview = useCallback(() => {
-    if (editDirty && !window.confirm(t('fileBrowser.unsavedChanges'))) return;
+  const dismissPreview = useCallback((force?: boolean | Event) => {
+    const shouldForce = force === true;
+    if (!shouldForce && editDirty) {
+      setPendingConfirm({
+        message: t('fileBrowser.unsavedChanges'),
+        confirmLabel: t('common.confirm'),
+        danger: true,
+        onConfirm: () => {
+          editDirtyRef.current = false;
+          setEditDirty(false);
+          dismissPreview(true);
+        },
+      });
+      return;
+    }
     if (autoPreviewPath) dismissedAutoPreviewPathRef.current = autoPreviewPath;
     previewTabOverridePathRef.current = null;
     activePreviewCycleRef.current = null;
@@ -3599,10 +3633,22 @@ export function FileBrowser({
               isDirty={editDirty}
               mtime={originalMtime}
               onClose={() => {
-                if (editDirty && !window.confirm(t('fileBrowser.unsavedChanges'))) return;
-                setIsEditing(false);
-                setEditDirty(false);
-                try { localStorage.setItem(PREF_KEY, '0'); } catch {}
+                const closeEditor = () => {
+                  editDirtyRef.current = false;
+                  setIsEditing(false);
+                  setEditDirty(false);
+                  try { localStorage.setItem(PREF_KEY, '0'); } catch {}
+                };
+                if (editDirty) {
+                  setPendingConfirm({
+                    message: t('fileBrowser.unsavedChanges'),
+                    confirmLabel: t('common.confirm'),
+                    danger: true,
+                    onConfirm: closeEditor,
+                  });
+                  return;
+                }
+                closeEditor();
               }}
               onSaved={(newMtime) => {
                 setOriginalMtime(newMtime);
@@ -4588,6 +4634,48 @@ export function FileBrowser({
     />
   ) : null;
 
+  const confirmDialogOverlay = pendingConfirm ? (
+    <div
+      class="dialog-overlay"
+      role="dialog"
+      aria-modal="true"
+      data-testid="fb-confirm-dialog"
+      style={{ zIndex: 10050 }}
+      onClick={(e) => { if (e.target === e.currentTarget) setPendingConfirm(null); }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setPendingConfirm(null);
+        }
+      }}
+    >
+      <div class="dialog" style={{ maxWidth: '400px' }} onClick={(e) => e.stopPropagation()}>
+        <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+          <div style={{ fontSize: '14px', color: '#e2e8f0', lineHeight: 1.5 }}>{pendingConfirm.message}</div>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              data-testid="fb-confirm-cancel"
+              onClick={() => setPendingConfirm(null)}
+            >{t('common.cancel')}</button>
+            <button
+              type="button"
+              class={`btn ${pendingConfirm.danger ? 'btn-danger' : 'btn-primary'}`}
+              data-testid="fb-confirm-accept"
+              autoFocus
+              onClick={() => {
+                const action = pendingConfirm.onConfirm;
+                setPendingConfirm(null);
+                action();
+              }}
+            >{pendingConfirm.confirmLabel}</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  ) : null;
+
   const lightboxOverlay = lightbox ? (
     <ImageLightbox
       src={lightbox.src}
@@ -4615,6 +4703,7 @@ export function FileBrowser({
     if (panelView === 'changes' && changesRootPath) {
       return (
         <>
+          {confirmDialogOverlay}
           {lightboxOverlay}
           {shareDialogOverlay}
           {contextMenuView}
@@ -4635,6 +4724,7 @@ export function FileBrowser({
 
     return (
       <>
+        {confirmDialogOverlay}
         {lightboxOverlay}
         {shareDialogOverlay}
         {contextMenuView}
@@ -4672,6 +4762,7 @@ export function FileBrowser({
 
   return (
     <>
+      {confirmDialogOverlay}
       {lightboxOverlay}
       {shareDialogOverlay}
       {contextMenuView}

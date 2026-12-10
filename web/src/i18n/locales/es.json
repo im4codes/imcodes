@@ -139,7 +139,8 @@
     "this_feature": "Esta función",
     "remove": "Eliminar",
     "on": "Activado",
-    "off": "Desactivado"
+    "off": "Desactivado",
+    "retry": "Reintentar"
   },
   "usageSummary": {
     "title": "Usage",
@@ -1436,7 +1437,8 @@
     "copy_item": "Copiar",
     "copied_item": "Copiado",
     "edit_item": "Editar",
-    "delete_item": "Eliminar"
+    "delete_item": "Eliminar",
+    "verification_source": "Origen de verificación"
   },
   "file_browser": {
     "title_dir": "Seleccionar directorio",
@@ -2177,7 +2179,8 @@
         "name_label": "Nombre del flujo",
         "name_placeholder": "p. ej. Flujo auditoría + plan"
       }
-    }
+    },
+    "conflict_alert": "Ya hay una discusión P2P en curso. Tu mensaje se envió como un mensaje normal. Espera a que termine la discusión actual o detenla primero."
   },
   "openspec": {
     "title": "OpenSpec",
@@ -3292,7 +3295,8 @@
     "pin_to_sidebar": "Fijar en barra lateral",
     "expand_all": "Expandir todo",
     "collapse_all": "Contraer todo",
-    "drag_to_resize": "Arrastra para cambiar el tamaño"
+    "drag_to_resize": "Arrastra para cambiar el tamaño",
+    "serverNav": "Navegación de servidores"
   },
   "subsessionBar": {
     "switch_to_vertical": "Cambiar subsesiones a la barra vertical",
@@ -4382,7 +4386,8 @@
           "generic": "Algo salió mal."
         },
         "builtIn": "Integrado en IM.codes"
-      }
+      },
+      "processingLoading": "Cargando…"
     },
     "diagnostics": {
       "title": "Diagnostics",
@@ -4835,7 +4840,8 @@
     "cite_action": "Citar nodo",
     "copy_link_action": "Copiar enlace directo",
     "link_copied": "Enlace directo de {{name}} copiado",
-    "identity_unavailable": "ID de nodo no disponible"
+    "identity_unavailable": "ID de nodo no disponible",
+    "loading": "Cargando…"
   },
   "peerAuditQuick": {
     "iconLabel": "Auditoría de pares",

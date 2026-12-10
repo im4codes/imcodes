@@ -215,7 +215,6 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     resetPendingUploadStoreForTests();
     resetUploadLifecycleForTests();
     vi.stubGlobal('indexedDB', new IDBFactory());
-    vi.spyOn(window, 'confirm').mockReturnValue(true);
     directMocks.uploadFileWithDirectFallback.mockReset();
     directMocks.prewarmDirectFileLease.mockReset();
     setVisibility('visible');
@@ -251,7 +250,10 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
     await chooseR2File(new File(['fixture'], 'fixture.png', { type: 'image/png' }));
     expect(screen.getByTestId('composer-upload-phase').textContent).toBe('upload.phase.preparing');
     expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel fixture.png' }));
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel fixture.png' });
+    fireEvent.click(cancelBtn);
+    expect(screen.getByTestId('composer-upload-row')).toBeTruthy();
+    fireEvent.click(cancelBtn);
     await act(async () => {
       openRequest.onblocked?.call(openRequest, new Event('blocked') as IDBVersionChangeEvent);
     });
@@ -364,6 +366,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
         });
 
         if (change === 'cancel') {
+          fireEvent.click(container.querySelector('.composer-upload-cancel')!);
           fireEvent.click(container.querySelector('.composer-upload-cancel')!);
           await waitFor(async () => expect(await listPendingUploadsForKey(key, 'srv-1')).toHaveLength(0));
         } else if (change === 'switch account') {
@@ -589,6 +592,7 @@ describe('SessionControls mobile upload IDB persistence, auto-retry & cleanup', 
 
     const cancelBtn = container.querySelector('.composer-upload-cancel') as HTMLButtonElement;
     expect(cancelBtn).toBeTruthy();
+    fireEvent.click(cancelBtn);
     fireEvent.click(cancelBtn);
     void rejectFirst;
 

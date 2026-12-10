@@ -1024,6 +1024,8 @@ interface Props {
   inputRef?: RefObject<HTMLDivElement>;
   /** Called after each shortcut/action button click — use to restore focus to xterm on desktop. */
   onAfterAction?: () => void;
+  /** Non-blocking error toast callback from parent shell. */
+  onErrorToast?: (message: string) => void;
   /** Called when stop is confirmed — immediately removes tab from state. */
   onStopProject?: (project: string) => void;
   /** Called when Rename is selected in the menu. */
@@ -3549,7 +3551,7 @@ const ComposerDesktopVoiceTrigger = memo(function ComposerDesktopVoiceTrigger({
   );
 });
 
-export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
+export function SessionControls({ ws, activeSession, connected: connectedProp, inputRef, onAfterAction, onErrorToast, onStopProject, onRenameSession, onSettings, onOpenVoiceHotwordsSettings, onShareSession, sessionPinned = false, stopBlockedByPinned = false, onToggleSessionPin, subSessionId, sessionDisplayName, quickData, detectedModel, hideShortcuts, hideWorkflowControls = false, onSend, onRemoveOptimisticMessage, onSendFailed, onSubRestart, onSubNew, onSubStop, activeThinking = false, activeTransportTurn = false, transportTimelineEvents, timelineSettledQueuedIds: timelineSettledQueuedIdsProp, mobileFileBrowserOpen, onMobileFileBrowserClose, onOpenNodeGroups, sessions, subSessions, serverId, serverName, onOpenRemoteDesktop, fileDropTargetRef, quotes, onRemoveQuote, taskQuote, onRemoveTaskQuote, pendingPrefillText, onPendingPrefillApplied, pendingSharedUpload, onPendingSharedUploadConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, compact, keyboardActive, onQuickOpenChange, onOverlayOpenChange, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onVersionSensitiveAction, onComposerTextChange, canManageFileShares = true }: Props) {
   const latestActiveSessionRef = useRef<SessionInfo | null | undefined>(activeSession);
   latestActiveSessionRef.current = activeSession;
   const resolveLiveSession = useCallback(
@@ -12336,7 +12338,6 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
 
   const handleCancelUpload = useCallback((item: ComposerUploadItem) => {
-    if (!window.confirm(t('upload.cancel_confirm', { name: item.name }))) return;
     const clientUploadId = composerUploadClientIds.get(item.id);
     if (clientUploadId) {
       recoveredPendingUploadIds.delete(clientUploadId);
@@ -12352,7 +12353,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       composerUploadAbortControllers.delete(item.id);
       removeComposerUploadItems(composerUploadKey, [item.id]);
     }
-  }, [composerUploadKey, t]);
+  }, [composerUploadKey]);
 
   const handleRetryUpload = useCallback((item: ComposerUploadItem) => {
     const file = composerUploadRetryFiles.get(item.id);
@@ -12976,22 +12977,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // Main session
     if (isStop) {
       if (stopBlockedByPinned) {
-        try { window.alert(t('session.unpin_to_stop')); } catch { /* ignore */ }
+        onErrorToast?.(t('session.unpin_to_stop'));
         setMenuOpen(false); resetConfirm(); onAfterAction?.();
         return;
       }
-      // Main session stop: 3-level (warn → danger → dialog)
+      // Main session stop: 3-click inline escalation (warn → danger → execute)
       if (confirm !== action) { startConfirm(action, 1); return; }
       if (confirmLevel < 2) { startConfirm(action, 2); return; }
-      if (!window.confirm(t('session.confirm_stop_dialog'))) { resetConfirm(); return; }
       onStopProject
         ? onStopProject(activeSession.project)
         : ws.sendSessionCommand('stop', { project: activeSession.project });
       requestActiveTimelineRefreshAfterUserAction();
     } else {
-      // Main session restart/new: 1-click confirmation
+      // Main session restart/new: 2-click inline confirmation
       if (confirm !== action) { startConfirm(action, 1); return; }
-      if (!window.confirm(action === 'restart' ? t('session.confirm_restart_dialog') : t('session.confirm_new_dialog'))) { resetConfirm(); return; }
       ws.sendSessionCommand('restart', { project: activeSession.project, ...(action === 'new' ? { fresh: true } : {}) });
     }
     setMenuOpen(false); resetConfirm(); onAfterAction?.();
@@ -15124,13 +15123,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   {t(`upload.transport.${item.transport}`)}
                 </span>
                 {item.status === 'uploading' && (
-                  <button
-                    type="button"
-                    class="composer-upload-cancel"
-                    onClick={() => handleCancelUpload(item)}
+                  <ConfirmButton
+                    label={t('upload.cancel')}
+                    confirmLabel={t('upload.cancel')}
                     title={t('upload.cancel')}
-                    aria-label={t('upload.cancel_named', { name: item.name })}
-                  >{t('upload.cancel')}</button>
+                    confirmTitle={t('upload.cancel_confirm', { name: item.name })}
+                    ariaLabel={t('upload.cancel_named', { name: item.name })}
+                    confirmAriaLabel={t('upload.cancel_confirm', { name: item.name })}
+                    className="composer-upload-cancel"
+                    confirmClassName="composer-upload-cancel composer-upload-cancel-armed"
+                    confirmStyle={{ color: '#f87171', borderColor: 'rgba(248,113,113,0.45)' }}
+                    resetKey={item.id}
+                    onConfirm={() => handleCancelUpload(item)}
+                  />
                 )}
                 {item.status === 'error' && (
                   <div class="composer-upload-error-actions">
