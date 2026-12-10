@@ -486,7 +486,7 @@ describe('shared native voice bridge', () => {
     expect(patch).toContain('stopReason: "no_speech"');
     expect(patch).toContain('reason: "interrupted"');
     expect(patch).toContain('"reason": "error"');
-    // Engine identity re-verified on main, fresh AVAudioEngine assigned before reset, foreground + cross-plugin preemption
+    // Engine identity re-verified on main, fresh AVAudioEngine assigned before reset, foreground + Apple isBusy immediate deactivation semantics
     expect(patch).toContain('self.audioEngine = AVAudioEngine()');
     expect(patch).toContain('previousEngine.reset()');
     expect(patch).toContain('UIApplication.willResignActiveNotification');
@@ -495,8 +495,9 @@ describe('shared native voice bridge', () => {
     expect(patch).toContain('AVAudioSession.interruptionNotification');
     expect(patch).toContain('.AVAudioEngineConfigurationChange');
     expect(patch).toContain('self.isAppBackgrounded');
-    expect(patch).toContain('com.imcodes.audioSessionWillActivate');
-    expect(patch).toContain('currentCrossPluginActivationEpoch() == expectedCrossEpoch');
+    expect(patch).toContain('deactivationNeedsConfirm');
+    expect(patch).toContain('AVAudioSession.ErrorCode.isBusy.rawValue');
+    expect(patch).not.toContain('DispatchWorkItem');
     expect(patch).toContain('BackgroundTaskLease');
     expect(patch).toContain('deactivateAudioSessionOnMain');
     expect(patch).toContain('isNoSpeechError');

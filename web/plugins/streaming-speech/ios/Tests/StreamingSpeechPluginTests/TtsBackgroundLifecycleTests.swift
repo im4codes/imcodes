@@ -282,70 +282,60 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
         )
     }
 
-    func testAudioSessionDeactivationRetryPolicyRetriesOnlyBusyUpToBudget() {
+    func testAudioSessionDeactivationPolicyClassifiesBusyAsDeactivatedAndOtherErrorsAsUncertain() {
         let busyCode = 560_030_580 // AVAudioSession.ErrorCode.isBusy ('!act')
-        XCTAssertTrue(
-            AudioSessionDeactivationRetryPolicy.shouldRetry(
-                errorCode: busyCode,
-                isBusyCode: busyCode,
-                attemptIndex: 0
-            )
+        XCTAssertEqual(
+            AudioSessionDeactivationPolicy.classify(
+                error: NSError(domain: "AVAudioSessionErrorDomain", code: busyCode, userInfo: nil),
+                isBusyCode: busyCode
+            ),
+            .deactivatedByBusy
         )
-        XCTAssertEqual(AudioSessionDeactivationRetryPolicy.retryDelaySeconds(attemptIndex: 0), 0.04)
-        XCTAssertTrue(
-            AudioSessionDeactivationRetryPolicy.shouldRetry(
-                errorCode: busyCode,
-                isBusyCode: busyCode,
-                attemptIndex: 2
-            )
+        XCTAssertEqual(
+            AudioSessionDeactivationPolicy.classify(
+                error: NSError(domain: NSOSStatusErrorDomain, code: busyCode, userInfo: nil),
+                isBusyCode: busyCode
+            ),
+            .deactivatedByBusy
         )
-        XCTAssertFalse(
-            AudioSessionDeactivationRetryPolicy.shouldRetry(
-                errorCode: busyCode,
-                isBusyCode: busyCode,
-                attemptIndex: 3
-            )
-        )
-        XCTAssertFalse(
-            AudioSessionDeactivationRetryPolicy.shouldRetry(
-                errorCode: -50,
-                isBusyCode: busyCode,
-                attemptIndex: 0
-            )
+        XCTAssertEqual(
+            AudioSessionDeactivationPolicy.classify(
+                error: NSError(domain: NSOSStatusErrorDomain, code: -50, userInfo: nil),
+                isBusyCode: busyCode
+            ),
+            .uncertainNeedsConfirm
         )
     }
 
-    func testAudioSessionDeactivationCoordinatorJoinsForcedStopAcrossDuplicateNormalStopWithoutWarmHoldAndSettlesWaiterOnce() {
-        let queue = DispatchQueue(label: "test.streaming-speech.audio.forced-stop")
+    func testAudioSessionDeactivationCoordinatorTreatsIsBusyAsInactiveSettlesImmediatelyWithoutRetriesOrWarmHoldAndRequiresNextActivation() {
+        let queue = DispatchQueue(label: "test.streaming-speech.audio.busy-inactive")
         let busyCode = 560_030_580
-        var deactivateCalls = 0
+        var hardwareActive = true
+        var setActiveCalls: [Bool] = []
         var invalidateCalls = 0
         var settledCount = 0
-        let leaseSettled = expectation(description: "Deactivation waiter settled once after short retry")
 
         let coordinator = AudioSessionDeactivationCoordinator(
             queue: queue,
             warmHoldTimeout: 12.0,
-            retryDelaysSeconds: [0.02, 0.05],
             isBusyErrorCode: busyCode,
             deactivateSystemSession: {
-                deactivateCalls += 1
-                if deactivateCalls == 1 {
-                    throw NSError(domain: NSOSStatusErrorDomain, code: busyCode, userInfo: nil)
-                }
+                setActiveCalls.append(false)
+                // Simulate Apple AVAudioSession IsBusy contract: throws isBusy while hardware session is actually deactivated.
+                hardwareActive = false
+                throw NSError(domain: "AVAudioSessionErrorDomain", code: busyCode, userInfo: nil)
             },
             onInvalidateEngine: {
                 invalidateCalls += 1
             },
-            hasInstalledTap: { false },
-            currentOwnerEpoch: { 1 }
+            hasInstalledTap: { false }
         )
 
         queue.sync {
             coordinator.markActivated()
             XCTAssertTrue(coordinator.audioSessionActive)
 
-            // 1. Forced teardown hits IsBusy on attempt 0 -> queues short retry
+            // 1. Forced stop hits IsBusy after engine reset -> treated immediately as deactivated
             coordinator.stopCaptureAudio(
                 deactivateSession: true,
                 forceTeardown: true,
@@ -353,20 +343,20 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
                 removeTapIfNeeded: {},
                 stopRunningEngine: {}
             )
-            XCTAssertEqual(deactivateCalls, 1)
-            XCTAssertTrue(coordinator.audioSessionActive)
-            XCTAssertTrue(coordinator.hasPendingDeactivationRetry)
+            XCTAssertEqual(setActiveCalls, [false])
+            XCTAssertFalse(hardwareActive)
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertFalse(coordinator.deactivationNeedsConfirm)
             XCTAssertFalse(coordinator.hasPendingWarmHold)
             XCTAssertFalse(coordinator.warmHoldScheduledForTesting)
 
-            // Waiter (modeling BackgroundTaskLease / releaseAudioSession) must remain pending until retry settles
+            // Waiter / background lease settles immediately without waiting on delayed timers
             coordinator.onDeactivationSettled {
                 settledCount += 1
-                leaseSettled.fulfill()
             }
-            XCTAssertEqual(settledCount, 0)
+            XCTAssertEqual(settledCount, 1)
 
-            // 2. Subsequent normal stop (deactivateSession: false, allowWarmHold: true) must NOT cancel retry or schedule 12s warm hold
+            // 2. Duplicate normal stop does not schedule 12s warm hold or repeat setActive(false)
             coordinator.stopCaptureAudio(
                 deactivateSession: false,
                 forceTeardown: false,
@@ -374,44 +364,51 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
                 removeTapIfNeeded: {},
                 stopRunningEngine: {}
             )
-            XCTAssertEqual(invalidateCalls, 2)
-            XCTAssertTrue(coordinator.hasPendingDeactivationRetry)
+            XCTAssertEqual(invalidateCalls, 1)
+            XCTAssertEqual(setActiveCalls, [false])
+            XCTAssertFalse(coordinator.audioSessionActive)
             XCTAssertFalse(coordinator.hasPendingWarmHold)
             XCTAssertFalse(coordinator.warmHoldScheduledForTesting)
-            XCTAssertEqual(settledCount, 0)
+
+            // 3. Next hold checks audioSessionActive -> false, so it must genuinely reactivate hardware before markActivated()
+            XCTAssertFalse(coordinator.audioSessionActive)
+            setActiveCalls.append(true)
+            hardwareActive = true
+            coordinator.markActivated()
+            XCTAssertTrue(coordinator.audioSessionActive)
         }
 
-        wait(for: [leaseSettled], timeout: 1.0)
+        // Verify zero delayed setActive(false) retries fire after the new owner activated
+        let afterWindow = expectation(description: "No delayed setActive(false) fires after new activation")
+        queue.asyncAfter(deadline: .now() + 0.08) {
+            afterWindow.fulfill()
+        }
+        wait(for: [afterWindow], timeout: 1.0)
 
         queue.sync {
-            XCTAssertEqual(deactivateCalls, 2)
-            XCTAssertFalse(coordinator.audioSessionActive)
-            XCTAssertFalse(coordinator.hasPendingDeactivationRetry)
-            XCTAssertFalse(coordinator.hasPendingWarmHold)
-            XCTAssertFalse(coordinator.warmHoldScheduledForTesting)
-            XCTAssertEqual(settledCount, 1)
+            XCTAssertEqual(setActiveCalls, [false, true])
+            XCTAssertTrue(hardwareActive)
+            XCTAssertTrue(coordinator.audioSessionActive)
         }
     }
 
-    func testAudioSessionDeactivationCoordinatorNewActivationPreemptsPendingRetryAndSettlesOldWaitersWithoutSecondDeactivate() {
-        let queue = DispatchQueue(label: "test.streaming-speech.audio.preempt")
+    func testAudioSessionDeactivationCoordinatorUncertainDeactivationErrorClearsActiveFlagAndReattemptsOnExplicitRelease() {
+        let queue = DispatchQueue(label: "test.streaming-speech.audio.uncertain")
         let busyCode = 560_030_580
-        var ownerEpoch: UInt64 = 1
-        var deactivateCalls = 0
-        var settledCount = 0
+        var deactivateAttempts = 0
 
         let coordinator = AudioSessionDeactivationCoordinator(
             queue: queue,
             warmHoldTimeout: 12.0,
-            retryDelaysSeconds: [0.02, 0.05],
             isBusyErrorCode: busyCode,
             deactivateSystemSession: {
-                deactivateCalls += 1
-                throw NSError(domain: NSOSStatusErrorDomain, code: busyCode, userInfo: nil)
+                deactivateAttempts += 1
+                if deactivateAttempts == 1 {
+                    throw NSError(domain: NSOSStatusErrorDomain, code: -50, userInfo: nil)
+                }
             },
             onInvalidateEngine: {},
-            hasInstalledTap: { false },
-            currentOwnerEpoch: { ownerEpoch }
+            hasInstalledTap: { false }
         )
 
         queue.sync {
@@ -423,32 +420,24 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
                 removeTapIfNeeded: {},
                 stopRunningEngine: {}
             )
-            XCTAssertEqual(deactivateCalls, 1)
-            XCTAssertTrue(coordinator.hasPendingDeactivationRetry)
+            XCTAssertEqual(deactivateAttempts, 1)
+            // Next owner cannot skip setActive(true), and uncertain state requires confirmation without warmHold
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertTrue(coordinator.deactivationNeedsConfirm)
+            XCTAssertFalse(coordinator.hasPendingWarmHold)
 
-            coordinator.onDeactivationSettled {
-                settledCount += 1
-            }
-            XCTAssertEqual(settledCount, 0)
-
-            // Genuine new owner takes over AVAudioSession -> cancels old retry and settles old waiter once
-            ownerEpoch = 2
-            coordinator.markActivated()
-            XCTAssertEqual(settledCount, 1)
-            XCTAssertFalse(coordinator.hasPendingDeactivationRetry)
-            XCTAssertTrue(coordinator.audioSessionActive)
-        }
-
-        let afterRetryWindow = expectation(description: "Old retry window elapsed without deactivating new session")
-        queue.asyncAfter(deadline: .now() + 0.08) {
-            afterRetryWindow.fulfill()
-        }
-        wait(for: [afterRetryWindow], timeout: 1.0)
-
-        queue.sync {
-            XCTAssertEqual(deactivateCalls, 1)
-            XCTAssertTrue(coordinator.audioSessionActive)
-            XCTAssertEqual(settledCount, 1)
+            // Subsequent stop/release re-attempts deactivation and clears needsConfirm when it succeeds
+            coordinator.stopCaptureAudio(
+                deactivateSession: false,
+                forceTeardown: false,
+                allowWarmHold: true,
+                removeTapIfNeeded: {},
+                stopRunningEngine: {}
+            )
+            XCTAssertEqual(deactivateAttempts, 2)
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertFalse(coordinator.deactivationNeedsConfirm)
+            XCTAssertFalse(coordinator.hasPendingWarmHold)
         }
     }
 }

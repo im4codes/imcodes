@@ -322,68 +322,61 @@ enum RawPcmCaptureLifecyclePolicy {
     }
 }
 
-enum AudioSessionDeactivationRetryPolicy {
-    static let retryDelaysSeconds: [TimeInterval] = [0.04, 0.08, 0.16]
+enum AudioSessionDeactivationOutcome: Equatable {
+    case deactivated
+    case deactivatedByBusy
+    case uncertainNeedsConfirm
+}
 
-    static func retryDelaySeconds(attemptIndex: Int) -> TimeInterval? {
-        guard attemptIndex >= 0, attemptIndex < retryDelaysSeconds.count else { return nil }
-        return retryDelaysSeconds[attemptIndex]
-    }
+enum AudioSessionDeactivationPolicy {
+    static let audioSessionErrorDomain = "AVAudioSessionErrorDomain"
 
-    static func shouldRetry(errorCode: Int, isBusyCode: Int, attemptIndex: Int) -> Bool {
-        errorCode == isBusyCode && retryDelaySeconds(attemptIndex: attemptIndex) != nil
+    static func classify(error: Error, isBusyCode: Int) -> AudioSessionDeactivationOutcome {
+        let nsError = error as NSError
+        if nsError.code == isBusyCode,
+           nsError.domain == audioSessionErrorDomain || nsError.domain == NSOSStatusErrorDomain {
+            return .deactivatedByBusy
+        }
+        return .uncertainNeedsConfirm
     }
 }
 
-/// Manages AVAudioSession deactivation retries, warm-hold idle timers, and settlement waiters on a serial queue.
-/// Warm-hold cancellation never cancels an in-flight forced deactivation retry or drops its settlement waiters;
-/// only genuine new audio activation replaces a pending forced deactivation.
+/// Manages AVAudioSession active state, warm-hold idle timers, and teardown settlement on a serial queue.
+/// Per AVAudioSession.setActive(_:options:) semantics, an `isBusy` error on deactivation after all audio
+/// objects are stopped/reset indicates the session is already inactive, so it transitions immediately to
+/// inactive without queuing async retry timers that could race with a subsequent owner.
 final class AudioSessionDeactivationCoordinator {
-    static let audioSessionWillActivateNotification = Notification.Name("com.imcodes.audioSessionWillActivate")
-
     private let queue: DispatchQueue
     private let warmHoldTimeout: TimeInterval
-    private let retryDelaysSeconds: [TimeInterval]
     private let isBusyErrorCode: Int
     private let deactivateSystemSession: () throws -> Void
     private let onInvalidateEngine: () -> Void
     private let hasInstalledTap: () -> Bool
-    private let currentOwnerEpoch: () -> UInt64
 
     private(set) var audioSessionActive = false
     var audioSessionCategoryConfigured = false
-    private(set) var audioActivationGeneration: UInt64 = 0
+    private(set) var deactivationNeedsConfirm = false
     private(set) var warmHoldGeneration: UInt64 = 0
-    private(set) var pendingForcedDeactivation = false
     private(set) var warmHoldScheduledForTesting = false
     private var warmHoldIdleWorkItem: DispatchWorkItem?
-    private var pendingDeactivationRetryWorkItem: DispatchWorkItem?
     private var settledWaiters: [() -> Void] = []
 
     init(
         queue: DispatchQueue,
         warmHoldTimeout: TimeInterval = 12.0,
-        retryDelaysSeconds: [TimeInterval] = AudioSessionDeactivationRetryPolicy.retryDelaysSeconds,
         isBusyErrorCode: Int = AVAudioSession.ErrorCode.isBusy.rawValue,
         deactivateSystemSession: @escaping () throws -> Void = {
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         },
         onInvalidateEngine: @escaping () -> Void,
-        hasInstalledTap: @escaping () -> Bool,
-        currentOwnerEpoch: @escaping () -> UInt64
+        hasInstalledTap: @escaping () -> Bool
     ) {
         self.queue = queue
         self.warmHoldTimeout = warmHoldTimeout
-        self.retryDelaysSeconds = retryDelaysSeconds
         self.isBusyErrorCode = isBusyErrorCode
         self.deactivateSystemSession = deactivateSystemSession
         self.onInvalidateEngine = onInvalidateEngine
         self.hasInstalledTap = hasInstalledTap
-        self.currentOwnerEpoch = currentOwnerEpoch
-    }
-
-    var hasPendingDeactivationRetry: Bool {
-        pendingDeactivationRetryWorkItem != nil
     }
 
     var hasPendingWarmHold: Bool {
@@ -393,6 +386,9 @@ final class AudioSessionDeactivationCoordinator {
     func setAudioSessionActiveForActivation(_ active: Bool) {
         dispatchPrecondition(condition: .onQueue(queue))
         audioSessionActive = active
+        if active {
+            deactivationNeedsConfirm = false
+        }
     }
 
     func cancelWarmHoldTimer() {
@@ -400,12 +396,6 @@ final class AudioSessionDeactivationCoordinator {
         warmHoldGeneration &+= 1
         warmHoldIdleWorkItem?.cancel()
         warmHoldIdleWorkItem = nil
-    }
-
-    func cancelPendingRetryTimerOnly() {
-        dispatchPrecondition(condition: .onQueue(queue))
-        pendingDeactivationRetryWorkItem?.cancel()
-        pendingDeactivationRetryWorkItem = nil
     }
 
     func flushSettledWaiters() {
@@ -420,26 +410,20 @@ final class AudioSessionDeactivationCoordinator {
 
     func onDeactivationSettled(_ block: @escaping () -> Void) {
         dispatchPrecondition(condition: .onQueue(queue))
-        if pendingDeactivationRetryWorkItem == nil && !pendingForcedDeactivation {
-            block()
-        } else {
-            settledWaiters.append(block)
-        }
+        block()
     }
 
     func markActivated() {
         dispatchPrecondition(condition: .onQueue(queue))
-        audioActivationGeneration &+= 1
         cancelWarmHoldTimer()
-        cancelPendingRetryTimerOnly()
-        pendingForcedDeactivation = false
+        deactivationNeedsConfirm = false
         flushSettledWaiters()
         audioSessionActive = true
     }
 
     func scheduleWarmHold() {
         dispatchPrecondition(condition: .onQueue(queue))
-        guard pendingDeactivationRetryWorkItem == nil, !pendingForcedDeactivation else {
+        guard !deactivationNeedsConfirm, audioSessionActive else {
             return
         }
         cancelWarmHoldTimer()
@@ -450,9 +434,7 @@ final class AudioSessionDeactivationCoordinator {
             dispatchPrecondition(condition: .onQueue(self.queue))
             guard self.warmHoldGeneration == token,
                   !self.hasInstalledTap(),
-                  self.audioSessionActive,
-                  self.pendingDeactivationRetryWorkItem == nil,
-                  !self.pendingForcedDeactivation else { return }
+                  self.audioSessionActive else { return }
             self.warmHoldIdleWorkItem = nil
             self.onInvalidateEngine()
             self.deactivateAudioSession()
@@ -461,55 +443,41 @@ final class AudioSessionDeactivationCoordinator {
         queue.asyncAfter(deadline: .now() + warmHoldTimeout, execute: work)
     }
 
-    func deactivateAudioSession(attemptIndex: Int = 0) {
+    @discardableResult
+    func deactivateAudioSession() -> AudioSessionDeactivationOutcome {
         dispatchPrecondition(condition: .onQueue(queue))
         cancelWarmHoldTimer()
-        if attemptIndex == 0 && pendingDeactivationRetryWorkItem != nil && pendingForcedDeactivation {
-            return
-        }
-        cancelPendingRetryTimerOnly()
         audioSessionCategoryConfigured = false
-        guard !hasInstalledTap(), audioSessionActive else {
-            pendingForcedDeactivation = false
+        guard !hasInstalledTap() else {
             flushSettledWaiters()
-            return
+            return .uncertainNeedsConfirm
         }
-        pendingForcedDeactivation = true
+        guard audioSessionActive || deactivationNeedsConfirm else {
+            flushSettledWaiters()
+            return .deactivated
+        }
         do {
             try deactivateSystemSession()
             audioSessionActive = false
-            pendingForcedDeactivation = false
+            deactivationNeedsConfirm = false
             flushSettledWaiters()
+            return .deactivated
         } catch {
+            let outcome = AudioSessionDeactivationPolicy.classify(error: error, isBusyCode: isBusyErrorCode)
             let nsError = error as NSError
-            if nsError.code == isBusyErrorCode,
-               attemptIndex >= 0,
-               attemptIndex < retryDelaysSeconds.count {
-                let delay = retryDelaysSeconds[attemptIndex]
-                let expectedEpoch = currentOwnerEpoch()
-                let expectedActivationGen = audioActivationGeneration
-                let retryWork = DispatchWorkItem { [weak self] in
-                    guard let self = self else { return }
-                    dispatchPrecondition(condition: .onQueue(self.queue))
-                    self.pendingDeactivationRetryWorkItem = nil
-                    guard self.currentOwnerEpoch() == expectedEpoch,
-                          self.audioActivationGeneration == expectedActivationGen,
-                          !self.hasInstalledTap(),
-                          self.audioSessionActive else {
-                        self.pendingForcedDeactivation = false
-                        self.flushSettledWaiters()
-                        return
-                    }
-                    self.onInvalidateEngine()
-                    self.deactivateAudioSession(attemptIndex: attemptIndex + 1)
-                }
-                pendingDeactivationRetryWorkItem = retryWork
-                queue.asyncAfter(deadline: .now() + delay, execute: retryWork)
-                return
+            audioSessionActive = false
+            switch outcome {
+            case .deactivated:
+                deactivationNeedsConfirm = false
+            case .deactivatedByBusy:
+                deactivationNeedsConfirm = false
+                CAPLog.print("[StreamingSpeech] AVAudioSession.setActive(false) reported isBusy after engine reset; treating session as deactivated")
+            case .uncertainNeedsConfirm:
+                deactivationNeedsConfirm = true
+                CAPLog.print("[StreamingSpeech] AVAudioSession.setActive(false) failed: \(nsError.domain)(\(nsError.code)) \(nsError.localizedDescription)")
             }
-            CAPLog.print("[StreamingSpeech] AVAudioSession.setActive(false) failed: \(nsError.domain)(\(nsError.code)) \(nsError.localizedDescription)")
-            pendingForcedDeactivation = false
             flushSettledWaiters()
+            return outcome
         }
     }
 
@@ -523,18 +491,17 @@ final class AudioSessionDeactivationCoordinator {
         dispatchPrecondition(condition: .onQueue(queue))
         cancelWarmHoldTimer()
         removeTapIfNeeded()
-        let keepPendingDeactivation = pendingDeactivationRetryWorkItem != nil || pendingForcedDeactivation
-        let effectiveDeactivate = deactivateSession || keepPendingDeactivation
+        let effectiveDeactivate = deactivateSession || deactivationNeedsConfirm
         if RawPcmCaptureLifecyclePolicy.shouldInvalidateEngineOnCaptureStop(
             deactivateSession: effectiveDeactivate,
-            forceTeardown: forceTeardown || keepPendingDeactivation
+            forceTeardown: forceTeardown || deactivationNeedsConfirm
         ) {
             onInvalidateEngine()
         } else {
             stopRunningEngine()
         }
         if effectiveDeactivate {
-            deactivateAudioSession()
+            _ = deactivateAudioSession()
         } else if allowWarmHold && audioSessionActive {
             scheduleWarmHold()
         }
@@ -543,9 +510,6 @@ final class AudioSessionDeactivationCoordinator {
     func cancelAllOnDeinit() {
         warmHoldIdleWorkItem?.cancel()
         warmHoldIdleWorkItem = nil
-        pendingDeactivationRetryWorkItem?.cancel()
-        pendingDeactivationRetryWorkItem = nil
-        pendingForcedDeactivation = false
         let waiters = settledWaiters
         settledWaiters.removeAll()
         for waiter in waiters {
@@ -1856,9 +1820,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             },
             hasInstalledTap: { [weak self] in
                 self?.tapInstalled ?? false
-            },
-            currentOwnerEpoch: { [weak self] in
-                self?.currentAudioOwnerEpochSnapshot() ?? 0
             }
         )
         _audioSessionCoordinator = created
@@ -2182,10 +2143,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         audioSessionCoordinator.scheduleWarmHold()
     }
 
-    private func cancelPendingDeactivationRetryOnAudioQueue() {
-        audioSessionCoordinator.cancelPendingRetryTimerOnly()
-    }
-
     private func onAudioDeactivationSettledOnAudioQueue(_ block: @escaping () -> Void) {
         audioSessionCoordinator.onDeactivationSettled(block)
     }
@@ -2194,15 +2151,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         audioSessionCoordinator.markActivated()
     }
 
-    private func postAudioSessionWillActivateNotification() {
-        NotificationCenter.default.post(
-            name: AudioSessionDeactivationCoordinator.audioSessionWillActivateNotification,
-            object: self
-        )
-    }
-
-    private func deactivateAudioSessionOnAudioQueue(attemptIndex: Int = 0) {
-        audioSessionCoordinator.deactivateAudioSession(attemptIndex: attemptIndex)
+    private func deactivateAudioSessionOnAudioQueue() {
+        _ = audioSessionCoordinator.deactivateAudioSession()
     }
 
     private func invalidateEngineOnAudioQueue() {
@@ -2555,8 +2505,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 do {
                     self.cancelWarmHoldDeactivationOnAudioQueue()
                     self.cancelTtsSessionReleaseOnAudioQueue()
-                    self.cancelPendingDeactivationRetryOnAudioQueue()
-                    self.postAudioSessionWillActivateNotification()
                     try self.configureAudioSessionCategoryIfNeeded(session: session)
                     self.preferBuiltInMicIfAvailable(session: session)
                     if self.audioSessionActive {
@@ -2937,8 +2885,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     do {
                         self.cancelWarmHoldDeactivationOnAudioQueue()
                         self.cancelTtsSessionReleaseOnAudioQueue()
-                        self.cancelPendingDeactivationRetryOnAudioQueue()
-                        self.postAudioSessionWillActivateNotification()
                         try self.configureAudioSessionCategoryIfNeeded(session: session)
                         self.preferBuiltInMicIfAvailable(session: session)
                         if !self.audioSessionActive {
@@ -3496,8 +3442,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         dispatchPrecondition(condition: .onQueue(audioQueue))
         cancelWarmHoldDeactivationOnAudioQueue()
         cancelTtsSessionReleaseOnAudioQueue()
-        cancelPendingDeactivationRetryOnAudioQueue()
-        postAudioSessionWillActivateNotification()
         invalidateEngineOnAudioQueue()
         audioSessionCategoryConfigured = false
         let session = AVAudioSession.sharedInstance()
