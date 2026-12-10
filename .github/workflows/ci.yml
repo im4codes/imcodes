@@ -481,7 +481,8 @@ jobs:
 
   web-chat-perf:
     name: Web Chat Timeline Perf Guard
-    runs-on: ubuntu-latest
+    # Playwright install-deps does not support ubuntu-26.04 package names yet; unpin when Playwright supports it.
+    runs-on: ubuntu-24.04
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2-3 min; Chromium headless shell cached; cold-cache install accommodates ~123 MB at 101 kB/s plus 20m apt step + 15m prep/test headroom).
     timeout-minutes: 90
     steps:
@@ -621,7 +622,8 @@ jobs:
 
   e2e-tests:
     name: E2E Tests
-    runs-on: ubuntu-latest
+    # Playwright install-deps does not support ubuntu-26.04 package names yet; unpin when Playwright supports it.
+    runs-on: ubuntu-24.04
     # Ends a hung job itself instead of holding the concurrency group for the 6 h default (normal 2.2 min, max 2.7; Chromium headless shell cached; cold-cache install accommodates ~123 MB at 101 kB/s plus 20m apt step + 15m prep/test headroom).
     timeout-minutes: 90
     # Self-contained runner: no unit-test artifacts are consumed. Release jobs
