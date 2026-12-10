@@ -19,6 +19,11 @@ export interface FindPendingAsyncQuestionsOptions {
   nowMs?: number;
 }
 
+export interface TrailingAskQuestionOptions {
+  /** Exclude events flagged with `suppressPush` (for modal recovery only; inline ChatView stays interactive). */
+  excludePushSuppressed?: boolean;
+}
+
 export function isAskQuestionPushSuppressed(event: MinimalEvent): boolean {
   return event.payload?.[TIMELINE_SUPPRESS_PUSH_FIELD] === true;
 }
@@ -85,8 +90,10 @@ export interface TrailingAskQuestionScanResult {
 export function findTrailingAskQuestionWithBoundary(
   events: readonly MinimalEvent[],
   minIndex = 0,
+  options?: TrailingAskQuestionOptions,
 ): TrailingAskQuestionScanResult {
   const floor = Math.max(0, minIndex);
+  const excludePushSuppressed = options?.excludePushSuppressed === true;
   const completedToolIds = new Set<string>();
   let sawUnidentifiedToolResult = false;
   const trailingAssistantTextTs: number[] = [];
@@ -113,7 +120,7 @@ export function findTrailingAskQuestionWithBoundary(
       const questions = extractAskQuestionsFromToolCallPayload(event.payload);
       if (questions.length === 0) continue;
       if (event.payload?._merged === true || event.payload?._toolFailed === true) return { question: null, stopIndex: i };
-      if (isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
+      if (excludePushSuppressed && isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
       if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
       const toolUseId = resolveAskQuestionEventToolUseId(event);
       if ((toolUseId && completedToolIds.has(toolUseId)) || sawUnidentifiedToolResult) return { question: null, stopIndex: i };
@@ -135,7 +142,7 @@ export function findTrailingAskQuestionWithBoundary(
       continue;
     }
     if (event.type !== 'ask.question') return { question: null, stopIndex: i }; // a later visible message → not waiting
-    if (isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
+    if (excludePushSuppressed && isAskQuestionPushSuppressed(event)) return { question: null, stopIndex: i };
     if (!isWithinPreAskFlushWindow(event.ts, trailingAssistantTextTs)) return { question: null, stopIndex: i };
     const questions = normalizeAskQuestionsPayload(event.payload?.questions);
     if (questions.length === 0) return { question: null, stopIndex: i };
@@ -154,8 +161,11 @@ export function findTrailingAskQuestionWithBoundary(
   return { question: null, stopIndex: -1 };
 }
 
-export function findTrailingAskQuestion(events: readonly MinimalEvent[]): TrailingAskQuestion | null {
-  return findTrailingAskQuestionWithBoundary(events).question;
+export function findTrailingAskQuestion(
+  events: readonly MinimalEvent[],
+  options?: TrailingAskQuestionOptions,
+): TrailingAskQuestion | null {
+  return findTrailingAskQuestionWithBoundary(events, 0, options).question;
 }
 
 export function isNonBlockingAskQuestion(event: MinimalEvent): boolean {
@@ -296,7 +306,7 @@ export function collectHistoryAskQuestionSnapshot(
   }
   const answeredToolIds = new Set<string>(readExplicitAskAnswers(events).keys());
   return {
-    trailing: findTrailingAskQuestion(events),
+    trailing: findTrailingAskQuestion(events, { excludePushSuppressed: true }),
     asyncQuestions: findPendingAsyncQuestions(events, options),
     seenIdentities,
     answeredToolIds,

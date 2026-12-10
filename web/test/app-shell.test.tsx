@@ -1045,7 +1045,7 @@ vi.mock('../src/components/SessionPane.js', () => ({
           })}>
             pane-history-ask-empty-b-{session.name}
           </button>
-          <button onClick={() => onPendingQuestion(session.name, findTrailingAskQuestion(mockReconcileHistoryEvents))}>
+          <button onClick={() => onPendingQuestion(session.name, findTrailingAskQuestion(mockReconcileHistoryEvents, { excludePushSuppressed: true }))}>
             pane-pending-events-{session.name}
           </button>
         </>

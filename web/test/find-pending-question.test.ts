@@ -557,8 +557,12 @@ describe('resolveAskQuestionAnswerMap', () => {
       ts: Date.now() - PUSH_TIMELINE_EVENT_MAX_AGE_MS - 60_000, // 3 min old: valid history recovery (not live-suppressed)
     };
 
-    expect(findTrailingAskQuestion([suppressedBlocking])).toBeNull();
-    expect(findTrailingAskQuestion([suppressedRaw])).toBeNull();
+    // Modal snapshot and modal-scoped trailing check exclude suppressPush, while default shared trailing scan
+    // preserves unanswered inline ChatView interactivity.
+    expect(findTrailingAskQuestion([suppressedBlocking])?.toolUseId).toBe('q-sup-block');
+    expect(findTrailingAskQuestion([suppressedRaw])?.toolUseId).toBe('tc-sup-raw');
+    expect(findTrailingAskQuestion([suppressedBlocking], { excludePushSuppressed: true })).toBeNull();
+    expect(findTrailingAskQuestion([suppressedRaw], { excludePushSuppressed: true })).toBeNull();
     expect(findPendingAsyncQuestions([suppressedAsync], { nowMs: Date.now() })).toEqual([]);
     const snap = collectHistoryAskQuestionSnapshot([suppressedBlocking, suppressedAsync, suppressedRaw], { nowMs: Date.now() });
     expect(snap.trailing).toBeNull();
@@ -566,8 +570,8 @@ describe('resolveAskQuestionAnswerMap', () => {
     expect(snap.seenIdentities.has('tool:q-sup-block')).toBe(true);
     expect(snap.seenIdentities.has('tool:tc-sup-raw')).toBe(true);
 
-    // Normal historical blocking prompt without suppressPush stays recoverable via history recovery.
-    expect(findTrailingAskQuestion([normalHistoricalBlocking])?.toolUseId).toBe('q-hist-ok');
+    // Normal historical blocking prompt without suppressPush stays recoverable via modal history recovery too.
+    expect(findTrailingAskQuestion([normalHistoricalBlocking], { excludePushSuppressed: true })?.toolUseId).toBe('q-hist-ok');
     expect(isAskQuestionPushSuppressed(suppressedBlocking)).toBe(true);
     expect(isAskQuestionPushSuppressed(normalHistoricalBlocking)).toBe(false);
     expect(isStaleLiveAskQuestionEvent(normalHistoricalBlocking, Date.now())).toBe(true);

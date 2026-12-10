@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/preact';
 import { h, render as preactRender } from 'preact';
+import { TIMELINE_SUPPRESS_PUSH_FIELD } from '@shared/push-notifications.js';
 import type { TimelineEvent } from '../src/ws-client.js';
 import {
   isAskQuestionSessionVisible,
@@ -1545,5 +1546,74 @@ describe('ask.question timeline card option clickability & indicators', () => {
       expect(card?.querySelector('.ask-question-compact-answer')).toBeNull();
     }
     localStorage.clear();
+  });
+
+  it('keeps unanswered suppressPush blocking and raw tool.call prompts interactive in ChatView while closing answered or stopped prompts', () => {
+    const blockingAsk = makeAskEvent('ask-sup-block', [
+      { question: 'Proceed with suppressed blocking?', options: [{ label: 'Continue' }, { label: 'Abort' }] },
+    ], 'tu-sup-block', 1_700_000_010_000);
+    blockingAsk.payload[TIMELINE_SUPPRESS_PUSH_FIELD] = true;
+
+    const onAskAnswer = vi.fn(() => true);
+    const { container, rerender } = render(
+      <ChatView events={[blockingAsk]} loading={false} onAskAnswer={onAskAnswer} />,
+    );
+    const interactiveBlocking = container.querySelector('[data-event-id="ask-sup-block"].ask-question-timeline-card-interactive')!;
+    expect(interactiveBlocking).not.toBeNull();
+    expect(interactiveBlocking.getAttribute('data-ask-state')).toBe('pending');
+    fireEvent.click(interactiveBlocking.querySelectorAll('label.ask-option')[0]!);
+    fireEvent.click(interactiveBlocking.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onAskAnswer).toHaveBeenCalledTimes(1);
+    expect(onAskAnswer.mock.calls[0]?.slice(0, 2)).toEqual(['tu-sup-block', 'Continue']);
+
+    // Unanswered raw tool.call with suppressPush also stays interactive and submittable in ChatView.
+    const rawCallAsk: TimelineEvent = {
+      eventId: 'ask-sup-raw',
+      sessionId: 'deck_proj_brain',
+      ts: 1_700_000_011_000,
+      seq: 11,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'tool.call',
+      payload: {
+        tool: 'Run ask_question',
+        toolCallId: 'tc-sup-raw-inline',
+        [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+        input: { question: 'Raw suppressed inline?', options: ['Alpha', 'Beta'] },
+      },
+    };
+    const onRawAnswer = vi.fn(() => true);
+    rerender(<ChatView events={[rawCallAsk]} loading={false} onAskAnswer={onRawAnswer} />);
+    const interactiveRaw = container.querySelector('[data-event-id="ask-sup-raw"].ask-question-timeline-card-interactive')!;
+    expect(interactiveRaw).not.toBeNull();
+    expect(interactiveRaw.getAttribute('data-ask-state')).toBe('pending');
+    fireEvent.click(interactiveRaw.querySelectorAll('label.ask-option')[1]!);
+    fireEvent.click(interactiveRaw.querySelector('button.ask-btn-submit') as HTMLButtonElement);
+    expect(onRawAnswer).toHaveBeenCalledTimes(1);
+    expect(onRawAnswer.mock.calls[0]?.slice(0, 2)).toEqual(['tc-sup-raw-inline', 'Beta']);
+
+    // Once answered or terminated (session.state: stopped), the same card becomes compact/non-interactive.
+    const answeredMsg = makeTextEvent('u-sup-ans', 'user.message', 'Continue', false, 1_700_000_012_000);
+    answeredMsg.payload.askToolUseId = 'tu-sup-block';
+    rerender(<ChatView events={[blockingAsk, answeredMsg]} loading={false} onAskAnswer={onAskAnswer} />);
+    const answeredCard = container.querySelector('[data-event-id="ask-sup-block"]')!;
+    expect(answeredCard.classList.contains('ask-question-timeline-card-interactive')).toBe(false);
+    expect(answeredCard.getAttribute('data-ask-state')).toBe('answered');
+
+    const stoppedState: TimelineEvent = {
+      eventId: 'st-stopped',
+      sessionId: 'deck_proj_brain',
+      ts: 1_700_000_013_000,
+      seq: 13,
+      epoch: 1,
+      source: 'daemon',
+      confidence: 'high',
+      type: 'session.state',
+      payload: { state: 'stopped' },
+    };
+    rerender(<ChatView events={[blockingAsk, stoppedState]} loading={false} onAskAnswer={onAskAnswer} />);
+    const stoppedCard = container.querySelector('[data-event-id="ask-sup-block"]')!;
+    expect(stoppedCard.classList.contains('ask-question-timeline-card-interactive')).toBe(false);
   });
 });
