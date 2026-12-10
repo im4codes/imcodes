@@ -850,10 +850,11 @@ vi.mock('../src/components/SessionTree.js', () => ({
   ),
 }));
 vi.mock('../src/components/SessionTabs.js', () => ({
-  SessionTabs: ({ sessions, latencyMs, onSelect, onAlertDismiss, onNewSession, onStopProject, canStopProject, onRestartProject, onOpenSessionSettings, onCloneSession, onRenameHandled, onRenameSession }: any) => (
+  SessionTabs: ({ sessions, latencyMs, idleAlerts, onSelect, onAlertDismiss, onNewSession, onStopProject, canStopProject, onRestartProject, onOpenSessionSettings, onCloneSession, onRenameHandled, onRenameSession }: any) => (
     <div
       data-testid="app-shell-session-tabs"
       data-latency-ms={latencyMs == null ? '' : String(latencyMs)}
+      data-idle-alerts={Array.from((idleAlerts as Set<string> | undefined) ?? []).sort().join(',')}
       data-can-new-session={String(Boolean(onNewSession))}
       data-can-stop-project={String(canStopProject !== false)}
     >
@@ -25807,6 +25808,90 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       view.unmount();
       splash.remove();
       nativeState.value = false;
+    }
+  }, 15000);
+
+  it('clears active-session idleAlerts on tab switch and after active pulse while preserving background alerts until viewed', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await waitFor(() => {
+        expect(screen.getByTestId('app-shell-session-tabs')).toBeTruthy();
+        expect(screen.getByText('tabs-select-deck_beta_brain')).toBeTruthy();
+        expect(wsInstances.length).toBeGreaterThan(0);
+      });
+      vi.useFakeTimers();
+      const ws = wsInstances[wsInstances.length - 1];
+      const tabsEl = screen.getByTestId('app-shell-session-tabs');
+
+      // Active session (deck_alpha_brain) finishes -> enters idleAlerts briefly, auto-clears after 3100ms.
+      await act(async () => {
+        ws.emit({ type: 'session.idle', session: 'deck_alpha_brain', project: 'Alpha', agentType: 'codex-sdk' });
+      });
+      expect(tabsEl.getAttribute('data-idle-alerts')).toContain('deck_alpha_brain');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3200);
+      });
+      expect(tabsEl.getAttribute('data-idle-alerts')).toBe('');
+
+      // Active session finishes again and user immediately switches away to deck_beta_brain ->
+      // leaving deck_alpha_brain clears its alert immediately so tab-alert cannot replay.
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-run-a',
+            ts: Date.now(),
+            sessionId: 'deck_alpha_brain',
+            type: 'session.state',
+            payload: { state: 'running' },
+          },
+        });
+      });
+      await act(async () => {
+        ws.emit({ type: 'session.idle', session: 'deck_alpha_brain', project: 'Alpha', agentType: 'codex-sdk' });
+      });
+      expect(tabsEl.getAttribute('data-idle-alerts')).toContain('deck_alpha_brain');
+
+      await act(async () => {
+        fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      });
+      expect(tabsEl.getAttribute('data-idle-alerts')).toBe('');
+
+      // Background session (deck_alpha_brain while deck_beta_brain is active) completes -> stays in
+      // idleAlerts past 3100ms until user switches to it.
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-run-a-bg',
+            ts: Date.now(),
+            sessionId: 'deck_alpha_brain',
+            type: 'session.state',
+            payload: { state: 'running' },
+          },
+        });
+      });
+      await act(async () => {
+        ws.emit({ type: 'session.idle', session: 'deck_alpha_brain', project: 'Alpha', agentType: 'codex-sdk' });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(tabsEl.getAttribute('data-idle-alerts')).toBe('deck_alpha_brain');
+
+      await act(async () => {
+        fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
+      });
+      expect(tabsEl.getAttribute('data-idle-alerts')).toBe('');
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
     }
   }, 15000);
 });

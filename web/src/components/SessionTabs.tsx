@@ -102,6 +102,8 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
   const mousePressRef = useRef<MousePressState | null>(null);
   const suppressNextClickRef = useRef(false);
   const suppressNextClickResetRef = useRef<number | null>(null);
+  const viewedActiveIdleAlertsRef = useRef<Set<string>>(new Set());
+  const prevActiveSessionRef = useRef<string | null>(activeSession);
 
   // Drag state
   const dragIdx = useRef<number | null>(null);
@@ -128,6 +130,17 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
       return sameOrderIds(merged, prev) ? prev : merged;
     });
   }, [sessions, sessionsLoaded, tabOrder, tabOrderHydrated, setTabOrder]);
+
+  useEffect(() => {
+    const prevActive = prevActiveSessionRef.current;
+    prevActiveSessionRef.current = activeSession;
+    if (prevActive && prevActive !== activeSession && idleAlerts?.has(prevActive)) {
+      onAlertDismiss?.(prevActive);
+    }
+    if (activeSession && prevActive !== activeSession && idleAlerts?.has(activeSession)) {
+      onAlertDismiss?.(activeSession);
+    }
+  }, [activeSession, idleAlerts, onAlertDismiss]);
 
   useEffect(() => {
     if (!ctx) return;
@@ -465,10 +478,17 @@ function SessionTabsControlled({ sessions, activeSession, idleAlerts, p2pSession
         const isActive = s.name === activeSession;
         const isBrain = s.role === 'brain';
         const isPinned = pinned.has(s.name);
-        // A completion pulse is meaningful only while the session is still
-        // idle. This also prevents a stale alert class from switching animation
-        // names (active → inactive) and replaying red when the user changes tabs.
-        const hasAlert = s.state === 'idle' && (idleAlerts?.has(s.name) ?? false);
+        const alertInProp = s.state === 'idle' && (idleAlerts?.has(s.name) ?? false);
+        if (!alertInProp) {
+          viewedActiveIdleAlertsRef.current.delete(s.name);
+        } else if (isActive) {
+          viewedActiveIdleAlertsRef.current.add(s.name);
+        }
+        // A completion pulse is meaningful only while the session is still idle
+        // and has not already been viewed as active. Suppressing stale alerts on
+        // deactivation avoids switching `.tab.alert.active` -> `.tab.alert` and
+        // replaying the 6-blink red flash when leaving an already-stopped tab.
+        const hasAlert = alertInProp && (isActive || !viewedActiveIdleAlertsRef.current.has(s.name));
         const stateClass = isWorkingSessionState(s.state) ? 'busy' : s.state === 'idle' ? 'idle' : '';
         const classes = ['tab', isBrain ? 'brain' : '', s.incognito ? 'incognito' : '', isActive ? 'active' : '', stateClass, hasAlert ? 'alert' : '', isPinned ? 'pinned' : ''].filter(Boolean).join(' ');
         const isDragOver = dragOverIdx === idx;

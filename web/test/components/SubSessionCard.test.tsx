@@ -466,6 +466,98 @@ describe('SubSessionCard', () => {
     expect(second.container.querySelector('.idle-flash-layer--frame')).toBeNull();
   });
 
+  it('does not play a delayed idle flash when focusing an already-stopped card or toggling focus mid-flash', () => {
+    const sub = makeSubSession({ state: 'idle' });
+    const view = render(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={false}
+        idleFlashToken={1}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+
+    // Token increments while unfocused -> must not store a deferred flash for later focus.
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={false}
+        idleFlashToken={2}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
+
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={true}
+        idleFlashToken={2}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
+
+    // Flash starts while focused, then user focuses away mid-flash and returns -> must not replay.
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={true}
+        idleFlashToken={3}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).not.toBeNull();
+
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={false}
+        idleFlashToken={3}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    view.rerender(
+      <SubSessionCard
+        sub={sub}
+        ws={null}
+        connected={true}
+        isOpen={false}
+        isFocused={true}
+        idleFlashToken={3}
+        onOpen={vi.fn()}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    expect(view.container.querySelector('.idle-flash-layer--frame')).toBeNull();
+  });
+
   it('forces chat preview to follow when timeline events update', async () => {
     const view = render(
       <SubSessionCard

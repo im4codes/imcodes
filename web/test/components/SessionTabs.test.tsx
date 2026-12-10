@@ -540,6 +540,98 @@ describe('SessionTabs', () => {
     expect(screen.getByRole('tab', { name: /idle/i }).classList.contains('alert')).toBe(true);
   });
 
+  it('does not replay tab-alert when switching away from an already-stopped active tab while keeping background alerts intact', () => {
+    const onAlertDismiss = vi.fn();
+    const sessions = makeSessions([
+      { name: 'session_a', label: 'Alpha', state: 'idle' },
+      { name: 'session_b', label: 'Beta', state: 'idle' },
+      { name: 'session_c', label: 'Gamma', state: 'idle' },
+    ]);
+    // Both active session_a and background session_c are in idleAlerts initially.
+    const idleAlerts = new Set(['session_a', 'session_c']);
+    const view = render(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="session_a"
+        idleAlerts={idleAlerts}
+        onAlertDismiss={onAlertDismiss}
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+
+    expect(screen.getByRole('tab', { name: /alpha/i }).classList.contains('alert')).toBe(true);
+    expect(screen.getByRole('tab', { name: /gamma/i }).classList.contains('alert')).toBe(true);
+
+    // Switching from already-idle active session_a to session_b — even if the parent
+    // has not updated the idleAlerts Set prop yet — must immediately clear .alert on
+    // session_a (preventing `.tab.alert.active` -> `.tab.alert` replay) and dismiss it,
+    // while unviewed background session_c keeps alerting.
+    view.rerender(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="session_b"
+        idleAlerts={idleAlerts}
+        onAlertDismiss={onAlertDismiss}
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+
+    expect(screen.getByRole('tab', { name: /alpha/i }).classList.contains('alert')).toBe(false);
+    expect(screen.getByRole('tab', { name: /gamma/i }).classList.contains('alert')).toBe(true);
+    expect(onAlertDismiss).toHaveBeenCalledWith('session_a');
+
+    // Once session_a runs again and completes later in the background, it alerts normally.
+    const runningA = makeSessions([
+      { name: 'session_a', label: 'Alpha', state: 'running' },
+      { name: 'session_b', label: 'Beta', state: 'idle' },
+      { name: 'session_c', label: 'Gamma', state: 'idle' },
+    ]);
+    view.rerender(
+      <SessionTabs
+        sessions={runningA}
+        activeSession="session_b"
+        idleAlerts={new Set(['session_c'])}
+        onAlertDismiss={onAlertDismiss}
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    view.rerender(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="session_b"
+        idleAlerts={new Set(['session_a', 'session_c'])}
+        onAlertDismiss={onAlertDismiss}
+        onSelect={vi.fn()}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    expect(screen.getByRole('tab', { name: /alpha/i }).classList.contains('alert')).toBe(true);
+
+    // Clicking background alerting tab Gamma clears its alert immediately.
+    const onSelect = vi.fn();
+    view.rerender(
+      <SessionTabs
+        sessions={sessions}
+        activeSession="session_b"
+        idleAlerts={new Set(['session_c'])}
+        onAlertDismiss={onAlertDismiss}
+        onSelect={onSelect}
+        sessionsLoaded={true}
+        {...defaultProps}
+      />,
+    );
+    fireEvent.click(screen.getByRole('tab', { name: /gamma/i }));
+    expect(onSelect).toHaveBeenCalledWith('session_c');
+    expect(onAlertDismiss).toHaveBeenCalledWith('session_c');
+  });
+
   it('persists a pinned tab drag immediately and restores the order after remount', async () => {
     localStorage.removeItem('rcc_sync_tab_order');
     const sessions = makeSessions([

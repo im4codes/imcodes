@@ -4662,6 +4662,58 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const daemonOfflineGraceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [idleAlerts, setIdleAlerts] = useState<Set<string>>(new Set());
+  const idleAlertTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const clearIdleAlertTimer = useCallback((sessionName: string) => {
+    const timer = idleAlertTimersRef.current.get(sessionName);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      idleAlertTimersRef.current.delete(sessionName);
+    }
+  }, []);
+  const clearAllIdleAlertTimers = useCallback(() => {
+    for (const timer of idleAlertTimersRef.current.values()) clearTimeout(timer);
+    idleAlertTimersRef.current.clear();
+  }, []);
+  const dismissIdleAlerts = useCallback((names: readonly (string | null | undefined)[]) => {
+    const targets: string[] = [];
+    for (const raw of names) {
+      if (!raw) continue;
+      clearIdleAlertTimer(raw);
+      targets.push(raw);
+    }
+    if (targets.length === 0) return;
+    setIdleAlerts((prev) => {
+      let changed = false;
+      let next: Set<string> | null = null;
+      for (const name of targets) {
+        if (prev.has(name)) {
+          if (!next) next = new Set(prev);
+          if (next.delete(name)) changed = true;
+        }
+      }
+      return changed && next ? next : prev;
+    });
+  }, [clearIdleAlertTimer]);
+  const triggerIdleAlert = useCallback((sessionName: string) => {
+    clearIdleAlertTimer(sessionName);
+    setIdleAlerts((prev) => (prev.has(sessionName) ? prev : new Set([...prev, sessionName])));
+    // An already-active session only pulses for the active alert duration
+    // (~3s) and must never keep a persistent alert that replays `.tab.alert`
+    // later when the user switches to another tab.
+    if (sessionName === activeSessionRef.current) {
+      const timer = setTimeout(() => {
+        idleAlertTimersRef.current.delete(sessionName);
+        setIdleAlerts((prev) => {
+          if (!prev.has(sessionName)) return prev;
+          const next = new Set(prev);
+          next.delete(sessionName);
+          return next;
+        });
+      }, 3100);
+      idleAlertTimersRef.current.set(sessionName, timer);
+    }
+  }, [clearIdleAlertTimer]);
+  useEffect(() => () => clearAllIdleAlertTimers(), [clearAllIdleAlertTimers]);
   const [idleFlashTokens, setIdleFlashTokens] = useState<Map<string, number>>(() => new Map());
   const [toasts, setToasts] = useState<AppToast[]>([]);
   const lastUpgradeBlockedToastRef = useRef<DaemonUpgradeBlockedToastState | null>(null);
@@ -7089,6 +7141,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     openSubPersistenceServerRef.current = currentServerId;
     if (name && !isIncogActive) safeLocalStorageSetItem('rcc_session', name);
     else safeLocalStorageRemoveItem('rcc_session');
+    const prevActive = activeSessionRef.current;
+    if (prevActive !== name) {
+      dismissIdleAlerts([prevActive, name]);
+    } else if (name) {
+      dismissIdleAlerts([name]);
+    }
     setActiveSessionState(name);
     let restoredOpenSubIds: string[] = [];
     if (!opts?.keepSubWindows) {
@@ -7141,7 +7199,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
       }
     }
-  }, [clearPendingMainChatScroll, clearPendingSubChatScroll, isIncognitoMainSessionName, scheduleMainChatScrollToBottom, scheduleSubChatScrollToBottom, selectedServerId, setOpenSubIds]);
+  }, [clearPendingMainChatScroll, clearPendingSubChatScroll, dismissIdleAlerts, isIncognitoMainSessionName, scheduleMainChatScrollToBottom, scheduleSubChatScrollToBottom, selectedServerId, setOpenSubIds]);
 
   type PendingNavigationTarget = {
     serverId?: string;
@@ -7287,11 +7345,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       );
       if (targetEntry && !alreadyOpenMain && !alreadyOpenSubParent) {
         void handleOpenSharedEntryLatestRef.current?.(targetEntry, { preferredSessionName: name });
-        setIdleAlerts((prev) => {
-          const next = new Set(prev);
-          next.delete(name);
-          return next;
-        });
+        dismissIdleAlerts([name]);
         return;
       }
       if (targetEntry && (alreadyOpenMain || alreadyOpenSubParent)) {
@@ -7304,11 +7358,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         } else {
           setActiveSession(name, { remember: false });
         }
-        setIdleAlerts((prev) => {
-          const next = new Set(prev);
-          next.delete(name);
-          return next;
-        });
+        dismissIdleAlerts([name]);
         return;
       }
       // Allow retiring main-share route ONLY for genuine live non-revoked
@@ -7329,12 +7379,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       setActiveSession(name);
     }
-    setIdleAlerts((prev) => {
-      const next = new Set(prev);
-      next.delete(name);
-      return next;
-    });
-  }, [cancelInFlightSharedOpen, claimExplicitSessionNavigation, closeAllSubSessionWindows, scheduleMainChatScrollToBottom, setActiveSession]);
+    dismissIdleAlerts([name]);
+  }, [cancelInFlightSharedOpen, claimExplicitSessionNavigation, closeAllSubSessionWindows, dismissIdleAlerts, scheduleMainChatScrollToBottom, setActiveSession]);
 
   const selectSubSessionFromTree = useCallback((sub: SubSession) => {
     const serverId = selectedServerIdRef.current;
@@ -8132,6 +8178,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setRenameServerTarget(null);
     setDeleteTarget(null);
     setDaemonUpgradeConfirmTarget(null);
+    clearAllIdleAlertTimers();
     setIdleAlerts(new Set());
     setIdleFlashTokens(new Map());
     setDetectedModels(new Map());
@@ -9402,15 +9449,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         .map((session) => session.name),
     );
     if (workingSessionNames.size === 0) return;
-    setIdleAlerts((prev) => {
-      let changed = false;
-      const next = new Set(prev);
-      for (const sessionName of workingSessionNames) {
-        if (next.delete(sessionName)) changed = true;
-      }
-      return changed ? next : prev;
-    });
-  }, [sessions]);
+    dismissIdleAlerts(Array.from(workingSessionNames));
+  }, [dismissIdleAlerts, sessions]);
 
   // When sub-sessions load from API (after session_list already fired), sync them to Watch projection
   useEffect(() => {
@@ -10271,7 +10311,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (isIdleSessionStateTimelineEvent(event) && !repeatedIdle) {
           flashIdleSession(event.sessionId);
           if (!event.sessionId.startsWith('deck_sub_')) {
-            setIdleAlerts((prev) => (prev.has(event.sessionId) ? prev : new Set([...prev, event.sessionId])));
+            triggerIdleAlert(event.sessionId);
           }
         }
         const isAskToolCall = event.type === 'tool.call' && isAskQuestionToolName(event.payload.tool);
@@ -10595,8 +10635,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (!sessionName.startsWith('deck_sub_')) {
           // Main session: update state + tab alert
           setSessions((prev) => updateSessionIfChanged(prev, sessionName, (s) => ({ ...s, state: 'idle' as SessionInfo['state'] })));
-          // Always flash the tab — even if it's the active one
-          setIdleAlerts((prev) => (prev.has(sessionName) ? prev : new Set([...prev, sessionName])));
+          // Flash the tab — active tabs auto-clear after the pulse and clear immediately on tab switch
+          triggerIdleAlert(sessionName);
         }
         flashIdleSession(sessionName);
         // Always show a toast (main + sub sessions)
@@ -17741,7 +17781,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               latencyMs={latencyMs}
               idleAlerts={idleAlerts}
               p2pSessionLabels={p2pSessionLabels}
-              onAlertDismiss={(name) => setIdleAlerts((prev) => { const s = new Set(prev); s.delete(name); return s; })}
+              onAlertDismiss={(name) => dismissIdleAlerts([name])}
               onSelect={selectMainSessionTab}
               onNewSession={canCreateMainSession ? () => setShowNewSession(true) : undefined}
               onStopProject={handleStopProject}
@@ -19981,11 +20021,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   }));
                 }
                 if (t.sessionName) {
-                  setIdleAlerts((prev) => {
-                    const s = new Set(prev);
-                    s.delete(t.sessionName!);
-                    return s;
-                  });
+                  dismissIdleAlerts([t.sessionName]);
                 }
                 setToasts((prev) => prev.filter((x) => x.id !== t.id));
               }}
