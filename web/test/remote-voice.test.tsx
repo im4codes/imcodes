@@ -8933,4 +8933,165 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
     }
   });
+
+  it('terminates ready remote raw-PCM sessions (VoiceInput adopted & direct) on owner-scoped rawPcmChunk error and ignores stale owner errors on newer sessions', async () => {
+    vi.useFakeTimers();
+    const fakeAudio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const prevStartRaw = (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+    const prevStopRaw = (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+    const prevStartWithoutPrompt = (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+    const startRawPcmCapture = vi.fn(async () => {});
+    const stopRawPcmCapture = vi.fn(async () => {});
+    const startRawPcmCaptureWithoutPrompt = vi.fn(async () => {});
+    Object.assign(streamingBridge, {
+      startRawPcmCapture,
+      stopRawPcmCapture,
+      startRawPcmCaptureWithoutPrompt,
+    });
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [
+        {
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'available' },
+            { name: 'checkPermissions' },
+            { name: 'requestPermissions' },
+            { name: 'startRawPcmCapture' },
+            { name: 'startRawPcmCaptureWithoutPrompt' },
+            { name: 'stopRawPcmCapture' },
+          ],
+        },
+      ],
+    });
+
+    try {
+      await probeRemoteMicPermission();
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-raw',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-raw',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValue({ ticket: 't-fatal-raw' });
+
+      // 1. VoiceInput (adopted eager native path): ready session receives fatal owner-scoped rawPcmChunk error -> aborts WS, tears down capture, stops listening, fires onError
+      const listen1: boolean[] = [];
+      const err1 = vi.fn();
+      const start1P = VoiceInput.startListening(vi.fn(), (l) => listen1.push(l), err1);
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length < 1; i += 1) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const ws1 = FakeWebSocket.instances[0]!;
+      ws1.emitOpen();
+      const s1 = JSON.parse(ws1.sent[0]!) as { sessionId: string };
+      ws1.emitMessage({ type: 'voice.session.ready', sessionId: s1.sessionId });
+      expect(await start1P).toBe(true);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      // Normal PCM chunk with owner=1 works cleanly
+      const audioPayload = encodeInt16PcmToBase64(new Int16Array(320).fill(500));
+      streamingBridge.listeners.rawPcmChunk?.({ pcmBase64: audioPayload, level: 0.4, owner: 1 });
+
+      // Exhausted rebuild emits fatal error on rawPcmChunk for owner=1
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: '',
+        level: 0,
+        owner: 1,
+        error: 'Microphone format unavailable',
+      });
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(stopRawPcmCapture).toHaveBeenCalledTimes(1);
+      expect(ws1.sent.some((frame) => {
+        const parsed = JSON.parse(frame) as { type?: string };
+        return parsed.type === 'voice.session.abort';
+      })).toBe(true);
+      expect(ws1.readyState).toBe(WebSocket.CLOSED);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(listen1).toEqual([true, false]);
+      expect(err1).toHaveBeenCalledTimes(1);
+      expect(err1.mock.calls[0]?.[0]).toContain('Microphone format unavailable');
+
+      // 2. Direct startRemoteVoiceSession path: ready session #2 owns owner=2, rejects stale owner=1 error, and terminates on owner=2 error
+      FakeWebSocket.instances.length = 0;
+      const errDirect = vi.fn();
+      const handle2 = await new Promise<Awaited<ReturnType<typeof startRemoteVoiceSession>>>((resolve) => {
+        const sessP = startRemoteVoiceSession({
+          targetDeviceId: 'm3-raw',
+          fetchTicket: async () => ({ ticket: 't-direct-fatal' }),
+          onError: errDirect,
+        });
+        void (async () => {
+          for (let i = 0; i < 10 && FakeWebSocket.instances.length < 1; i += 1) {
+            await vi.advanceTimersByTimeAsync(5);
+          }
+          const wsDirect = FakeWebSocket.instances[0]!;
+          wsDirect.emitOpen();
+          const sd = JSON.parse(wsDirect.sent[0]!) as { sessionId: string };
+          wsDirect.emitMessage({ type: 'voice.session.ready', sessionId: sd.sessionId });
+          resolve(await sessP);
+        })();
+      });
+      expect(handle2.ok).toBe(true);
+      const ws2 = FakeWebSocket.instances[0]!;
+
+      // First chunk binds owner=2; stale owner=1 fatal error must be ignored without closing or failing session #2
+      streamingBridge.listeners.rawPcmChunk?.({ pcmBase64: audioPayload, level: 0.4, owner: 2 });
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: '',
+        level: 0,
+        owner: 1,
+        error: 'Stale owner 1 error',
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(errDirect).not.toHaveBeenCalled();
+      expect(ws2.readyState).toBe(WebSocket.OPEN);
+
+      // Fatal error for current owner=2 terminates session #2, releases mic, aborts WS, and closes WebSocket cleanly
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: '',
+        level: 0,
+        owner: 2,
+        error: 'RemoteIO start error',
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(errDirect).toHaveBeenCalledWith('native_raw_pcm_capture_failed:RemoteIO start error');
+      expect(stopRawPcmCapture).toHaveBeenCalledTimes(2);
+      expect(ws2.sent.some((frame) => {
+        const parsed = JSON.parse(frame) as { type?: string };
+        return parsed.type === 'voice.session.abort';
+      })).toBe(true);
+      expect(ws2.readyState).toBe(WebSocket.CLOSED);
+      if (handle2.ok) {
+        await handle2.handle.micReleased;
+      }
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      clearPendingRemoteNativeMicRelease();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      resetRemoteVoiceClientForTesting();
+      if (prevStartRaw === undefined) delete (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+      else (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture = prevStartRaw;
+      if (prevStopRaw === undefined) delete (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+      else (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture = prevStopRaw;
+      if (prevStartWithoutPrompt === undefined) delete (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
+      vi.useRealTimers();
+    }
+  });
 });

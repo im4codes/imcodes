@@ -7,6 +7,10 @@ export interface StreamingSpeechRawPcmEvent {
   pcmBase64: string;
   /** Normalized RMS input level in [0, 1]. */
   level: number;
+  /** Monotonic native raw-PCM capture owner ID when provided by the plugin. */
+  owner?: number;
+  /** Fatal native raw-PCM rebuild/capture error when the capture terminates abnormally. */
+  error?: string;
 }
 export const STREAMING_SPEECH_TTS_STATUS = {
   STARTED: 'started',

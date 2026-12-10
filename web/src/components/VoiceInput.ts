@@ -4627,11 +4627,13 @@ export async function startListening(
               || (generation === _generation && isOwnerCurrent(owner))
             ) {
               const isPermissionOrAuthErr = /permission_denied|not-allowed|auth_scope_changed/i.test(code);
+              const isHardwareCaptureFatal = /^native_raw_pcm_capture_failed:/i.test(code);
               const canMidHoldHandoff = captureStarted
                 && !owner.normalStopRequested
                 && !owner.retired
                 && isOwnerCurrent(owner)
                 && !isPermissionOrAuthErr
+                && !isHardwareCaptureFatal
                 && isLocalAvailable()
                 && isVoiceHotwordsScopeValid(sessionCtx.scope);
               if (canMidHoldHandoff) {
@@ -4648,8 +4650,10 @@ export async function startListening(
             }
           },
           onFallback: (reason, info?: RemoteVoiceFallbackInfo) => {
+            const isHardwareCaptureFatal = /^native_raw_pcm_capture_failed:/i.test(reason) && !info?.stoppedByCaller;
             if (
               !isVoiceHotwordsScopeValid(sessionCtx.scope)
+              || isHardwareCaptureFatal
               || /permission_denied|not-allowed|notallowederror|permissiondeniederror|auth_scope_changed/i.test(reason)
             ) {
               return false;

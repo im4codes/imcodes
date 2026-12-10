@@ -3325,7 +3325,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             }
             self.rawPcmStream.finishStopAndFlush(owner: capturedOwner, flush: flush) { tail in
                 if let tail = tail {
-                    self.notifyListeners("rawPcmChunk", data: ["pcmBase64": tail.pcmBase64, "level": tail.level])
+                    self.notifyListeners("rawPcmChunk", data: [
+                        "pcmBase64": tail.pcmBase64,
+                        "level": tail.level,
+                        "owner": Int(capturedOwner),
+                    ])
                 }
                 call?.resolve()
             }
@@ -3411,13 +3415,23 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     if self.activeRawPcmTapOwner == owner {
                         self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
                     }
-                    DispatchQueue.main.async {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self else { return }
                         if self.activeMainOwner == 0,
                            !self.isRawPcmCaptureActive,
                            !self.rawPcmStartController.hasPendingStart {
                             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
                         }
-                        self.notifyListeners("recognitionError", data: ["message": message])
+                        let currentEmittable = self.rawPcmStream.currentEmittableOwner
+                        guard currentEmittable == 0 || currentEmittable == owner else {
+                            return
+                        }
+                        self.notifyListeners("rawPcmChunk", data: [
+                            "pcmBase64": "",
+                            "level": 0.0,
+                            "owner": Int(owner),
+                            "error": message,
+                        ])
                     }
                 case .asr:
                     if self.activeAsrTapOwner == owner {
@@ -3454,7 +3468,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         rawPcmStream.finishCallback(owner: owner, samples: samples) { [weak self] chunks in
             guard let self = self else { return }
             for chunk in chunks {
-                self.notifyListeners("rawPcmChunk", data: ["pcmBase64": chunk.pcmBase64, "level": chunk.level])
+                self.notifyListeners("rawPcmChunk", data: [
+                    "pcmBase64": chunk.pcmBase64,
+                    "level": chunk.level,
+                    "owner": Int(owner),
+                ])
             }
         }
     }
