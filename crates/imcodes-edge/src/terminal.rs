@@ -1842,9 +1842,60 @@ mod shared_win_handles {
     }
 }
 
+#[cfg(any(windows, test))]
+mod win_conpty_startup {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    pub const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+
+    #[repr(C)]
+    pub struct STARTUPINFOW {
+        pub cb: u32,
+        pub lp_reserved: *mut u16,
+        pub lp_desktop: *mut u16,
+        pub lp_title: *mut u16,
+        pub dw_x: u32,
+        pub dw_y: u32,
+        pub dw_x_size: u32,
+        pub dw_y_size: u32,
+        pub dw_x_count_chars: u32,
+        pub dw_y_count_chars: u32,
+        pub dw_fill_attribute: u32,
+        pub dw_flags: u32,
+        pub w_show_window: u16,
+        pub cb_reserved2: u16,
+        pub lp_reserved2: *mut u8,
+        pub h_std_input: *mut c_void,
+        pub h_std_output: *mut c_void,
+        pub h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct STARTUPINFOEXW {
+        pub startup_info: STARTUPINFOW,
+        pub lp_attribute_list: *mut c_void,
+    }
+
+    /// Build `STARTUPINFOEXW` for ConPTY `CreateProcessW`: setting `STARTF_USESTDHANDLES`
+    /// with null standard handles stops Windows from inheriting a parent's redirected
+    /// stdin/stdout/stderr pipes so the child binds cleanly to the ConPTY pseudo-console.
+    pub fn build_conpty_startup_info(attr_ptr: *mut c_void) -> STARTUPINFOEXW {
+        let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si.startup_info.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.startup_info.dw_flags = STARTF_USESTDHANDLES;
+        si.startup_info.h_std_input = ptr::null_mut();
+        si.startup_info.h_std_output = ptr::null_mut();
+        si.startup_info.h_std_error = ptr::null_mut();
+        si.lp_attribute_list = attr_ptr;
+        si
+    }
+}
+
 #[cfg(windows)]
 mod platform_pty {
     use super::shared_win_handles::{make_shared_handles, SharedHandlePair};
+    use super::win_conpty_startup::{build_conpty_startup_info, STARTUPINFOEXW, STARTUPINFOW};
     use super::win_job_tx::run_job_transaction;
     use super::*;
     use std::collections::BTreeMap;
@@ -1879,34 +1930,6 @@ mod platform_pty {
         n_length: DWORD,
         lp_security_descriptor: *mut c_void,
         b_inherit_handle: BOOL,
-    }
-
-    #[repr(C)]
-    struct STARTUPINFOW {
-        cb: DWORD,
-        lp_reserved: *mut u16,
-        lp_desktop: *mut u16,
-        lp_title: *mut u16,
-        dw_x: DWORD,
-        dw_y: DWORD,
-        dw_x_size: DWORD,
-        dw_y_size: DWORD,
-        dw_x_count_chars: DWORD,
-        dw_y_count_chars: DWORD,
-        dw_fill_attribute: DWORD,
-        dw_flags: DWORD,
-        w_show_window: u16,
-        cb_reserved2: u16,
-        lp_reserved2: *mut u8,
-        h_std_input: HANDLE,
-        h_std_output: HANDLE,
-        h_std_error: HANDLE,
-    }
-
-    #[repr(C)]
-    struct STARTUPINFOEXW {
-        startup_info: STARTUPINFOW,
-        lp_attribute_list: *mut c_void,
     }
 
     #[repr(C)]
@@ -2269,9 +2292,7 @@ mod platform_pty {
             });
             let env_block = build_unicode_env_block();
 
-            let mut si: STARTUPINFOEXW = std::mem::zeroed();
-            si.startup_info.cb = std::mem::size_of::<STARTUPINFOEXW>() as DWORD;
-            si.lp_attribute_list = attr_ptr;
+            let si = build_conpty_startup_info(attr_ptr);
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
             let mut spawned_pid: DWORD = 0;
 
@@ -2397,8 +2418,21 @@ use platform_pty::{spawn as spawn_pty_session, PtyResizer};
 #[cfg(test)]
 mod tests {
     use super::shared_win_handles::make_shared_handles;
+    use super::win_conpty_startup::{build_conpty_startup_info, STARTF_USESTDHANDLES, STARTUPINFOEXW};
     use super::win_job_tx::run_job_transaction;
     use super::*;
+
+    #[test]
+    fn conpty_startup_info_sets_usestdhandles_with_null_std_handles() {
+        let sentinel = 0x1234usize as *mut std::ffi::c_void;
+        let si = build_conpty_startup_info(sentinel);
+        assert_eq!(si.startup_info.cb, std::mem::size_of::<STARTUPINFOEXW>() as u32);
+        assert_eq!(si.startup_info.dw_flags, STARTF_USESTDHANDLES);
+        assert!(si.startup_info.h_std_input.is_null());
+        assert!(si.startup_info.h_std_output.is_null());
+        assert!(si.startup_info.h_std_error.is_null());
+        assert_eq!(si.lp_attribute_list, sentinel);
+    }
 
     async fn recv_until<F>(rx: &mut mpsc::UnboundedReceiver<Value>, mut pred: F) -> Value
     where
