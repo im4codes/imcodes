@@ -54,6 +54,11 @@ describe('iOS background & lock-screen TTS contract', () => {
     expect(policySlice).toContain('RawPcmCaptureStream');
     expect(policySlice).toContain('TtsBackgroundLifecyclePolicy');
     expect(policySlice).not.toMatch(/\b(import\s+UIKit|import\s+AVFoundation|import\s+Capacitor|CAPPlugin)\b/);
+    const policyCodeOnly = policySlice
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/\/\/[^\n]*/g, '')
+      .replace(/"(?:\\.|[^"\\])*"/g, '""');
+    expect(policyCodeOnly).not.toMatch(/\b(AVAudioSession|CAPLog|UIApplication)\b/);
   });
 
   it.skipIf(process.platform !== 'darwin')(
@@ -169,6 +174,28 @@ var guardState = TtsPlaybackInterruptionGuard()
 guardState.markInterrupted(playbackId: "tts-msg-1")
 require(!guardState.admitStart(playbackId: "tts-msg-1"), "same interrupted playbackId must be rejected")
 require(guardState.admitStart(playbackId: "tts-msg-2"), "genuinely new playbackId must be admitted")
+
+// 7. AudioSessionDeactivationCoordinator compiles Foundation-only and forwards injected deactivation/logging callbacks.
+let coordQueue = DispatchQueue(label: "test.ios-background-tts.coordinator")
+var coordLogs: [String] = []
+let coord = AudioSessionDeactivationCoordinator(
+    queue: coordQueue,
+    warmHoldTimeout: 12.0,
+    isBusyErrorCode: 560_030_580,
+    deactivateSystemSession: {
+        throw NSError(domain: "AVAudioSessionErrorDomain", code: 560_030_580, userInfo: nil)
+    },
+    onInvalidateEngine: {},
+    hasInstalledTap: { false },
+    logMessage: { coordLogs.append($0) }
+)
+coordQueue.sync {
+    coord.markActivated()
+    let outcome = coord.deactivateAudioSession()
+    require(outcome == .deactivatedByBusy, "isBusy error code must map to deactivatedByBusy")
+    require(!coord.audioSessionActive && !coord.deactivationNeedsConfirm, "deactivatedByBusy must clear active/confirm state")
+    require(coordLogs.count == 1 && coordLogs[0].contains("isBusy"), "logMessage must receive coordinator diagnostic")
+}
 
 print("IOS_BACKGROUND_TTS_SWIFT:PASS")
 `,

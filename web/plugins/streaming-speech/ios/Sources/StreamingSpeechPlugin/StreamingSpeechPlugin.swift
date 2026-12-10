@@ -352,6 +352,7 @@ final class AudioSessionDeactivationCoordinator {
     private let deactivateSystemSession: () throws -> Void
     private let onInvalidateEngine: () -> Void
     private let hasInstalledTap: () -> Bool
+    private let logMessage: (String) -> Void
 
     private(set) var audioSessionActive = false
     var audioSessionCategoryConfigured = false
@@ -364,12 +365,11 @@ final class AudioSessionDeactivationCoordinator {
     init(
         queue: DispatchQueue,
         warmHoldTimeout: TimeInterval = 12.0,
-        isBusyErrorCode: Int = AVAudioSession.ErrorCode.isBusy.rawValue,
-        deactivateSystemSession: @escaping () throws -> Void = {
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        },
+        isBusyErrorCode: Int,
+        deactivateSystemSession: @escaping () throws -> Void,
         onInvalidateEngine: @escaping () -> Void,
-        hasInstalledTap: @escaping () -> Bool
+        hasInstalledTap: @escaping () -> Bool,
+        logMessage: @escaping (String) -> Void = { _ in }
     ) {
         self.queue = queue
         self.warmHoldTimeout = warmHoldTimeout
@@ -377,6 +377,7 @@ final class AudioSessionDeactivationCoordinator {
         self.deactivateSystemSession = deactivateSystemSession
         self.onInvalidateEngine = onInvalidateEngine
         self.hasInstalledTap = hasInstalledTap
+        self.logMessage = logMessage
     }
 
     var hasPendingWarmHold: Bool {
@@ -471,10 +472,10 @@ final class AudioSessionDeactivationCoordinator {
                 deactivationNeedsConfirm = false
             case .deactivatedByBusy:
                 deactivationNeedsConfirm = false
-                CAPLog.print("[StreamingSpeech] AVAudioSession.setActive(false) reported isBusy after engine reset; treating session as deactivated")
+                logMessage("[StreamingSpeech] AVAudioSession.setActive(false) reported isBusy after engine reset; treating session as deactivated")
             case .uncertainNeedsConfirm:
                 deactivationNeedsConfirm = true
-                CAPLog.print("[StreamingSpeech] AVAudioSession.setActive(false) failed: \(nsError.domain)(\(nsError.code)) \(nsError.localizedDescription)")
+                logMessage("[StreamingSpeech] AVAudioSession.setActive(false) failed: \(nsError.domain)(\(nsError.code)) \(nsError.localizedDescription)")
             }
             flushSettledWaiters()
             return outcome
@@ -1815,12 +1816,17 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         let created = AudioSessionDeactivationCoordinator(
             queue: audioQueue,
             warmHoldTimeout: Self.warmHoldIdleTimeout,
+            isBusyErrorCode: AVAudioSession.ErrorCode.isBusy.rawValue,
+            deactivateSystemSession: {
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            },
             onInvalidateEngine: { [weak self] in
                 self?.invalidateEngineOnAudioQueue()
             },
             hasInstalledTap: { [weak self] in
                 self?.tapInstalled ?? false
-            }
+            },
+            logMessage: { CAPLog.print($0) }
         )
         _audioSessionCoordinator = created
         return created

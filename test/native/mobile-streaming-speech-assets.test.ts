@@ -306,7 +306,7 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(ios).toContain('CAPPluginMethod(name: "checkPermissions", returnType: CAPPluginReturnPromise)');
     expect(ios).toContain('func checkPermissions(_ call: CAPPluginCall)');
     expect(ios).toContain('mapRecordPermissionStatus(');
-    expect(ios).toContain('static let warmHoldIdleTimeout: TimeInterval = 60.0');
+    expect(ios).toContain('static let warmHoldIdleTimeout: TimeInterval = 12.0');
     expect(ios).toContain('mode: .spokenAudio, options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP]');
     expect(ios).not.toContain('mode: .measurement');
     expect(ios).toContain('session.isInputGainSettable');
