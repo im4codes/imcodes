@@ -145,6 +145,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   const terminalWriteQueueRef = useRef<TerminalWrite[]>([]);
   const terminalWriteQueuedBytesRef = useRef(0);
   const terminalWriteInFlightRef = useRef(false);
+  const writeGenerationRef = useRef(0);
   const rawResyncPendingRef = useRef(false);
   const streamTruncatedRef = useRef(false);
   const needsSnapshotOnResumeRef = useRef(false);
@@ -296,7 +297,9 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     terminalWriteQueuedBytesRef.current = Math.max(0, terminalWriteQueuedBytesRef.current - item.bytes);
     terminalWriteInFlightRef.current = true;
     if (item.raw) lastRawWriteAtRef.current = Date.now();
+    const writeGen = writeGenerationRef.current;
     term.write(item.data, () => {
+      if (writeGen !== writeGenerationRef.current || termRef.current !== term) return;
       // Snap to bottom after each PTY write. CC redraws its UI from cursor-home
       // (\x1b[H) which makes xterm follow the cursor to the top; snapping here
       // ensures the viewport stays at the bottom showing the latest output.
@@ -382,6 +385,9 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   }, [flushPendingRaw]);
 
   useEffect(() => {
+    writeGenerationRef.current += 1;
+    terminalWriteInFlightRef.current = false;
+    streamTruncatedRef.current = false;
     const term = new Terminal({
       theme: {
         background: '#0f0f13',
@@ -796,6 +802,9 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     }
 
     return () => {
+      writeGenerationRef.current += 1;
+      terminalWriteInFlightRef.current = false;
+      streamTruncatedRef.current = false;
       if (testWindow.__imcShellTerminal === term) delete testWindow.__imcShellTerminal;
       if (testWindow.__imcShellTerminals?.[sessionName] === term) delete testWindow.__imcShellTerminals[sessionName];
       if (fitTimer) clearTimeout(fitTimer);

@@ -410,8 +410,9 @@ describe('MachineTerminalPanel', () => {
     expect(fakeWs.closeMachineTerminal).not.toHaveBeenCalled();
 
     // Stream truncation closes PTY synchronously and stops further output
+    const staleGen1Transport = capturedTransports[capturedTransports.length - 1]!.transport!;
     act(() => {
-      capturedTransports[capturedTransports.length - 1]!.transport!.onStreamTruncated?.('output_overflow');
+      staleGen1Transport.onStreamTruncated?.('output_overflow');
     });
     expect(fakeWs.closeMachineTerminal).toHaveBeenCalledWith(openCall.terminalId, 'output_overflow');
     await waitFor(() => {
@@ -419,9 +420,54 @@ describe('MachineTerminalPanel', () => {
     });
     expect(capturedTransports[capturedTransports.length - 1]!.readOnly).toBe(true);
 
-    // Reconnect after truncation starts a clean generation; ws_auth_401 fails out of Connecting instead of hanging
+    // Reconnect after truncation starts a clean generation; stale gen1 callbacks are rejected
     fireEvent.click(screen.getByTestId('machine-terminal-reconnect-btn'));
     await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(2));
+    const gen2OpenCall = fakeWs.openMachineTerminal.mock.calls[1][0] as { terminalId: string };
+    expect(gen2OpenCall.terminalId).not.toBe(openCall.terminalId);
+    act(() => {
+      fakeWs.emitMachineEvent(gen2OpenCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: gen2OpenCall.terminalId,
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+      });
+    });
+    await waitFor(() => {
+      expect(capturedTransports[capturedTransports.length - 1]!.readOnly).toBe(false);
+    });
+
+    // Stale gen1 transport callbacks cannot input, resize, or truncate gen2
+    fakeWs.sendMachineTerminalInput.mockClear();
+    fakeWs.sendMachineTerminalResize.mockClear();
+    fakeWs.closeMachineTerminal.mockClear();
+    act(() => {
+      staleGen1Transport.sendInput('stale-input');
+      staleGen1Transport.sendResize(50, 10);
+      staleGen1Transport.onStreamTruncated?.('stale_overflow');
+    });
+    expect(fakeWs.sendMachineTerminalInput).not.toHaveBeenCalled();
+    expect(fakeWs.sendMachineTerminalResize).not.toHaveBeenCalled();
+    expect(fakeWs.closeMachineTerminal).not.toHaveBeenCalled();
+    expect(screen.getByTestId('machine-terminal-status').textContent).toContain('/bin/bash');
+
+    // New generation remains writable and healthy
+    act(() => {
+      fakeWs.emitMachineEvent(gen2OpenCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OUTPUT,
+        terminalId: gen2OpenCall.terminalId,
+        data: encodeMachineTerminalBytes('gen2-ok'),
+        seq: 1,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId(`mock-terminal-view-machine:srv-comp:${gen2OpenCall.terminalId}`).textContent).toContain('gen2-ok');
+    });
+
+    // Reconnect again and verify ws_auth_401 fails out of Connecting instead of hanging
+    fireEvent.click(screen.getByTestId('machine-terminal-reconnect-btn'));
+    await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(3));
     act(() => {
       fakeWs.emitSessionEvent({ type: 'session.event', event: 'connect_error', reason: 'ws_auth_401' });
     });

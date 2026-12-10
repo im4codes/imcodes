@@ -1304,4 +1304,105 @@ describe('TerminalView desktop autoFocus guard', () => {
       else delete (document as { visibilityState?: string }).visibilityState;
     }
   });
+
+  it('resets write in-flight lock across generation switch after overflow and ignores late callbacks from disposed Terminal', async () => {
+    const { Terminal } = await import('xterm');
+    const createdTerms: Array<{
+      write: ReturnType<typeof vi.fn>;
+      scrollToBottom: ReturnType<typeof vi.fn>;
+      pendingDone: Array<() => void>;
+    }> = [];
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      const pendingDone: Array<() => void> = [];
+      const termObj = {
+        open: vi.fn(),
+        write: vi.fn((_data: unknown, done?: () => void) => {
+          if (done) pendingDone.push(done);
+        }),
+        reset: vi.fn(),
+        loadAddon: vi.fn(),
+        dispose: vi.fn(),
+        options: { disableStdin: false },
+        attachCustomKeyEventHandler: vi.fn(),
+        hasSelection: vi.fn().mockReturnValue(false),
+        getSelection: vi.fn().mockReturnValue(''),
+        onData: vi.fn(),
+        onResize: vi.fn(),
+        onScroll: vi.fn(),
+        focus: vi.fn(),
+        scrollToBottom: vi.fn(),
+        buffer: { active: { baseY: 0, viewportY: 0 } },
+        cols: 100,
+        rows: 30,
+        pendingDone,
+      };
+      createdTerms.push(termObj);
+      return termObj;
+    });
+
+    let rawHandler1: ((data: Uint8Array) => void) | null = null;
+    const onTruncated1 = vi.fn();
+    const t1: TerminalTransport = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onRawOutput: (h) => {
+        rawHandler1 = h;
+        return () => { rawHandler1 = null; };
+      },
+      onStreamTruncated: onTruncated1,
+    };
+
+    const { rerender, unmount } = render(
+      <TerminalView sessionName="machine:srv-1:gen1" ws={null} connected={true} transport={t1} />,
+    );
+    const term1 = createdTerms[0]!;
+
+    // Hold gen1 first write callback without invoking it, then overflow >64 KiB
+    rawHandler1?.(new Uint8Array(512));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(term1.write).toHaveBeenCalledTimes(1);
+    expect(term1.pendingDone).toHaveLength(1);
+
+    rawHandler1?.(new Uint8Array(40 * 1024));
+    await vi.advanceTimersByTimeAsync(20);
+    rawHandler1?.(new Uint8Array(40 * 1024));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onTruncated1).toHaveBeenCalledWith('output_overflow');
+
+    // Switch same TerminalView instance to gen2 WITHOUT ever completing gen1's write callback
+    let rawHandler2: ((data: Uint8Array) => void) | null = null;
+    const onTruncated2 = vi.fn();
+    const t2: TerminalTransport = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onRawOutput: (h) => {
+        rawHandler2 = h;
+        return () => { rawHandler2 = null; };
+      },
+      onStreamTruncated: onTruncated2,
+    };
+    rerender(
+      <TerminalView sessionName="machine:srv-1:gen2" ws={null} connected={true} transport={t2} />,
+    );
+    const term2 = createdTerms[1]!;
+
+    // Gen2 must write cleanly immediately without being blocked by gen1's in-flight write
+    rawHandler2?.(new TextEncoder().encode('gen2-first'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(term2.write).toHaveBeenCalledTimes(1);
+
+    // Invoke late gen1 write callback while gen2 write is in flight — must be ignored (cannot touch term2 or unlock early)
+    term1.pendingDone[0]!();
+    expect(term1.scrollToBottom).not.toHaveBeenCalled();
+
+    // Complete gen2's write callback and verify gen2 keeps streaming cleanly
+    term2.pendingDone[0]!();
+    expect(term2.scrollToBottom).toHaveBeenCalledTimes(1);
+    rawHandler2?.(new TextEncoder().encode('gen2-second'));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(term2.write).toHaveBeenCalledTimes(2);
+    expect(onTruncated2).not.toHaveBeenCalled();
+
+    unmount();
+  });
 });

@@ -126,6 +126,7 @@ export function MachineTerminalSession({
     bytes: 0,
     gen: 0,
   });
+  const activeSessionRef = useRef<{ terminalId: string; ws: WsClient } | null>(null);
   const focusTerminalRef = useRef<(() => void) | null>(null);
   const fitTerminalRef = useRef<(() => void) | null>(null);
   const closedManuallyRef = useRef(false);
@@ -170,6 +171,7 @@ export function MachineTerminalSession({
           accountUserId: machine.accountUserId ?? null,
         });
     wsRef.current = ws;
+    activeSessionRef.current = { terminalId, ws };
     setWsConnected(ws.connected);
 
     let startupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -324,6 +326,9 @@ export function MachineTerminalSession({
       bufferedRawRef.current = { chunks: [], bytes: 0, gen };
       unsubEvents();
       unsubSocket();
+      if (activeSessionRef.current?.terminalId === terminalId && activeSessionRef.current?.ws === ws) {
+        activeSessionRef.current = null;
+      }
       ws.closeMachineTerminal(terminalId, 'panel_closed');
       ws.disconnect();
       if (wsRef.current === ws) {
@@ -345,19 +350,24 @@ export function MachineTerminalSession({
   }, [isActive, isMobile]);
 
   const transport = useMemo<TerminalTransport>(() => {
-    const boundGen = activeGenRef.current;
+    const isCurrentSession = () => {
+      const active = activeSessionRef.current;
+      return Boolean(active && active.terminalId === terminalId && active.ws === wsRef.current);
+    };
     return {
       sendInput: (data: string) => {
-        if (statusRef.current !== 'open' || closedManuallyRef.current) return;
-        wsRef.current?.sendMachineTerminalInput(terminalId, data);
+        if (!isCurrentSession() || statusRef.current !== 'open' || closedManuallyRef.current) return;
+        activeSessionRef.current!.ws.sendMachineTerminalInput(terminalId, data);
       },
       sendResize: (cols: number, rows: number) => {
+        if (!isCurrentSession()) return;
         const clamped = clampMachineTerminalDims(cols, rows);
         latestDimsRef.current = clamped;
         if (!openedRef.current || statusRef.current !== 'open') return;
-        wsRef.current?.sendMachineTerminalResize(terminalId, clamped.cols, clamped.rows);
+        activeSessionRef.current!.ws.sendMachineTerminalResize(terminalId, clamped.cols, clamped.rows);
       },
       onRawOutput: (handler) => {
+        if (!isCurrentSession()) return () => {};
         rawListenersRef.current.add(handler);
         if (bufferedRawRef.current.gen === activeGenRef.current && bufferedRawRef.current.chunks.length > 0) {
           const queued = bufferedRawRef.current.chunks.splice(0, bufferedRawRef.current.chunks.length);
@@ -375,18 +385,17 @@ export function MachineTerminalSession({
         };
       },
       onReady: ({ cols, rows }) => {
+        if (!isCurrentSession()) return;
         latestDimsRef.current = clampMachineTerminalDims(cols, rows);
         maybeOpenTerminal();
       },
       onStreamTruncated: (reason: string) => {
-        if (boundGen !== activeGenRef.current && activeGenRef.current !== 0) {
-          // Allow matching current active generation after effect setup
-        }
+        if (!isCurrentSession()) return;
         if (closedManuallyRef.current || statusRef.current === 'exited' || statusRef.current === 'error') return;
         closedManuallyRef.current = true;
         openedRef.current = false;
         statusRef.current = 'error';
-        wsRef.current?.closeMachineTerminal(terminalId, reason);
+        activeSessionRef.current!.ws.closeMachineTerminal(terminalId, reason);
         setStatus('error');
         setErrorInfo({ code: MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE, message: reason });
       },
@@ -399,22 +408,33 @@ export function MachineTerminalSession({
   }, []);
 
   const handleSendQuickKey = useCallback((seq: string) => {
-    if (statusRef.current !== 'open' || closedManuallyRef.current) return;
-    wsRef.current?.sendMachineTerminalInput(terminalId, seq);
+    const active = activeSessionRef.current;
+    if (!active || active.terminalId !== terminalId || statusRef.current !== 'open' || closedManuallyRef.current) return;
+    active.ws.sendMachineTerminalInput(terminalId, seq);
     focusTerminalRef.current?.();
   }, [terminalId]);
 
   const handlePasteQuick = useCallback(async () => {
-    if (statusRef.current !== 'open' || closedManuallyRef.current) return;
+    const active = activeSessionRef.current;
+    if (!active || active.terminalId !== terminalId || statusRef.current !== 'open' || closedManuallyRef.current) return;
+    const boundWs = active.ws;
     try {
       const text = await navigator.clipboard.readText();
-      if (text && statusRef.current === 'open' && !closedManuallyRef.current) {
-        wsRef.current?.sendMachineTerminalInput(terminalId, text);
+      if (
+        text
+        && activeSessionRef.current?.terminalId === terminalId
+        && activeSessionRef.current?.ws === boundWs
+        && statusRef.current === 'open'
+        && !closedManuallyRef.current
+      ) {
+        boundWs.sendMachineTerminalInput(terminalId, text);
       }
     } catch {
       // Clipboard API unavailable or permission denied
     }
-    focusTerminalRef.current?.();
+    if (activeSessionRef.current?.terminalId === terminalId) {
+      focusTerminalRef.current?.();
+    }
   }, [terminalId]);
 
   const statusText = useMemo(() => {
@@ -538,6 +558,7 @@ export function MachineTerminalSession({
 
       <div class="machine-terminal-viewport">
         <TerminalView
+          key={terminalId}
           sessionName={`machine:${machine.serverId}:${terminalId}`}
           ws={null}
           connected={wsConnected}
