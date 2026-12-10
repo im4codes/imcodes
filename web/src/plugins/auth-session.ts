@@ -5,8 +5,21 @@
  */
 import { registerPlugin } from '@capacitor/core';
 
-interface AuthSessionPlugin {
-  start(options: { url: string; callbackScheme: string; prefersEphemeral?: boolean }): Promise<{ url: string }>;
+export interface PendingAuthCallback {
+  url: string;
+  callbackScheme?: string;
+  serverOrigin?: string | null;
+  attemptId?: string | null;
+}
+
+export interface AuthSessionPlugin {
+  start(options: {
+    url: string;
+    callbackScheme: string;
+    prefersEphemeral?: boolean;
+    attemptId?: string;
+  }): Promise<{ url: string }>;
+  consumePendingCallback?(options?: { host?: string }): Promise<{ callback: PendingAuthCallback | null }>;
 }
 
 const AuthSession = registerPlugin<AuthSessionPlugin>('AuthSession');

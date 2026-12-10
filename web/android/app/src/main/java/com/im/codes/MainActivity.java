@@ -13,7 +13,6 @@ import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
 
 import com.getcapacitor.BridgeActivity;
-import com.getcapacitor.PluginHandle;
 import com.imcodes.speech.SpeechModelExtractor;
 import com.imcodes.speech.StreamingSpeechPlugin;
 
@@ -100,20 +99,8 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void handleAuthCallbackIntent(Intent intent) {
-        if (intent == null) {
-            return;
-        }
-        Uri uri = intent.getData();
-        if (uri == null || !"imcodes".equals(uri.getScheme()) || getBridge() == null) {
-            return;
-        }
-        PluginHandle pluginHandle = getBridge().getPlugin("AuthSession");
-        if (pluginHandle == null) {
-            return;
-        }
-        Object instance = pluginHandle.getInstance();
-        if (instance instanceof AuthSessionPlugin) {
-            ((AuthSessionPlugin) instance).handleCallback(uri);
+        if (AuthSessionPlugin.handleAuthCallbackIntent(this, getBridge(), intent)) {
+            intent.setData(null);
         }
     }
 
