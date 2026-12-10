@@ -25,9 +25,26 @@ import {
 } from '../src/db/document-sharing.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { cronApiRoutes } from '../src/routes/cron-api.js';
+import { serverRoutes } from '../src/routes/server.js';
 import { tabSharingRoutes } from '../src/routes/tab-sharing.js';
 import { sharedContextRoutes } from '../src/routes/shared-context.js';
+import { listCloudDocSummaryBatchPlan } from '../src/db/cloud-docs.js';
 import { clampIntLimit } from '../src/util/clamp-int-limit.js';
+import {
+  MEMORY_FEATURE_CONFIG_PREF_KEY,
+  MEMORY_FEATURE_FLAGS_BY_NAME,
+} from '../../shared/feature-flags.js';
+
+vi.mock('../src/security/daemon-token-policy.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/security/daemon-token-policy.js')>('../src/security/daemon-token-policy.js');
+  return {
+    ...actual,
+    enforceDaemonTokenRoute: (req: Parameters<typeof actual.enforceDaemonTokenRoute>[0], ...rest: [string, 'full' | 'controlled']) => {
+      if (req.path.endsWith('/shared-context/owner-private/search')) return;
+      return actual.enforceDaemonTokenRoute(req, ...rest);
+    },
+  };
+});
 
 const SIGNING_KEY = 'stability-test-signing-key-32chars!';
 const BOT_KEY = 'stability-test-bot-key-32chars!!';
@@ -585,5 +602,109 @@ describe('SQL LIMIT integer validation (clampIntLimit + routes)', () => {
     for (const entry of capturedLimits) {
       expect(Number.isSafeInteger(entry.limit)).toBe(true);
     }
+  });
+
+  it('clamps fractional limit to integer before SQL on POST /api/server/:id/shared-context/owner-private/search while keeping schema validation', async () => {
+    const capturedOwnerPrivateLimits: unknown[] = [];
+    const daemonHeaders = {
+      ...daemonServerAuthHeaders('srv-limit', 'tok-limit'),
+      'Content-Type': 'application/json',
+    };
+
+    const db = {
+      queryOne: async (sql: string) => {
+        const active = activeUserAnswer(sql);
+        if (active) return active;
+        if (sql.includes('from user_preferences') || sql.includes('FROM user_preferences')) {
+          return {
+            value: JSON.stringify({
+              [MEMORY_FEATURE_FLAGS_BY_NAME.userPrivateSync]: true,
+            }),
+          };
+        }
+        if (sql.includes('token_hash')) {
+          return {
+            id: 'srv-limit',
+            team_id: null,
+            token_hash: sha256Hex('tok-limit'),
+            owner_status: 'active',
+            user_id: 'usr-limit',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        if (sql.includes('FROM servers')) {
+          return {
+            id: 'srv-limit',
+            user_id: 'usr-limit',
+            owner_status: 'active',
+            actor_status: 'active',
+            node_role: 'full',
+            revoked_at: null,
+          };
+        }
+        return null;
+      },
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM owner_private_memories')) {
+          capturedOwnerPrivateLimits.push(params[params.length - 1]);
+        }
+        return [];
+      },
+      execute: async () => ({ changes: 1 }),
+    } as unknown as Database;
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.route('/api/server', serverRoutes);
+    const env = makeEnv(db);
+
+    for (const payload of [
+      { query: 'ordinary project notes', limit: 10.5 },
+      { query: 'ordinary project notes' },
+      { query: 'ordinary project notes', limit: 25 },
+    ]) {
+      const res = await app.request('/api/server/srv-limit/shared-context/owner-private/search', {
+        method: 'POST',
+        headers: daemonHeaders,
+        body: JSON.stringify(payload),
+      }, env);
+      expect(res.status, `owner-private/search ${JSON.stringify(payload)}: ${await res.clone().text()}`).toBe(200);
+    }
+
+    expect(capturedOwnerPrivateLimits).toEqual([10, 20, 25]);
+    for (const lim of capturedOwnerPrivateLimits) {
+      expect(Number.isSafeInteger(lim)).toBe(true);
+    }
+
+    const beforeInvalidCount = capturedOwnerPrivateLimits.length;
+    for (const badPayload of [
+      { query: 'ordinary project notes', limit: 'abc' },
+      { query: 'ordinary project notes', limit: 101 },
+    ]) {
+      const res = await app.request('/api/server/srv-limit/shared-context/owner-private/search', {
+        method: 'POST',
+        headers: daemonHeaders,
+        body: JSON.stringify(badPayload),
+      }, env);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'invalid_body' });
+    }
+    expect(capturedOwnerPrivateLimits.length).toBe(beforeInvalidCount);
+  });
+
+  it('sanitizes non-integer and NaN limits in listCloudDocSummaryBatchPlan before SQL LIMIT', async () => {
+    const capturedBatchLimits: unknown[] = [];
+    const db = {
+      queryOne: async () => ({ total: 0, skipped_unchanged: 0 }),
+      query: async (_sql: string, params: unknown[] = []) => {
+        capturedBatchLimits.push(params[params.length - 1]);
+        return [];
+      },
+      execute: async () => ({ changes: 0 }),
+    } as unknown as Database;
+
+    await listCloudDocSummaryBatchPlan(db, { userId: 'usr-1', folderId: null, limit: 10.5 });
+    await listCloudDocSummaryBatchPlan(db, { userId: 'usr-1', folderId: null, limit: Number.NaN });
+    expect(capturedBatchLimits).toEqual([11, 101]);
   });
 });

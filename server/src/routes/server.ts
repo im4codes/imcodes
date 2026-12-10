@@ -2387,6 +2387,7 @@ serverRoutes.post('/:id/shared-context/owner-private/search', async (c) => {
   const requestScope = isSearchRequestScope(parsed.data.scope) ? parsed.data.scope : 'owner_private';
   const scopes = expandSearchRequestScope(requestScope, { includeOwnerPrivate: true });
   if (!scopes.includes('user_private')) return c.json(sameShapeSearchEnvelope());
+  const limit = clampIntLimit(parsed.data.limit, 20, 1, 100);
   const rows = await c.env.DB.query<{
     id: string;
     kind: string;
@@ -2400,7 +2401,7 @@ serverRoutes.post('/:id/shared-context/owner-private/search', async (c) => {
        ${query ? 'AND text ILIKE $2' : ''}
      ORDER BY updated_at DESC
      LIMIT $${query ? 3 : 2}`,
-    [serverRow.userId, ...(query ? [`%${query}%`] : []), parsed.data.limit],
+    [serverRow.userId, ...(query ? [`%${query}%`] : []), limit],
   );
   return c.json({
     results: rows.map((row) => ({

@@ -564,7 +564,7 @@ export async function listCloudDocSummaryBatchPlan(
     limit: number;
   },
 ): Promise<CloudDocSummaryBatchPlan> {
-  const boundedLimit = Math.max(1, Math.min(500, Math.floor(params.limit)));
+  const boundedLimit = clampIntLimit(params.limit, 100, 1, 500);
   const cleanCursor = typeof params.cursor === 'string' && params.cursor.trim() ? params.cursor.trim() : null;
   const fetchLimit = boundedLimit + 1;
 
