@@ -531,5 +531,52 @@ describe('transport message + queue integration (audit cae1de69-826)', () => {
       const runtimeCopy = runtime.pendingEntries.find((entry) => entry.clientMessageId === 'p2p-q1');
       expect(runtimeCopy?.messageOrigin).toBe(CHAT_MESSAGE_ORIGINS.SYSTEM);
     });
+
+    it('queuedUserMessageAttribution preserves askToolUseId and askAnswerCommandId on drain and resend', async () => {
+      const mock = makeMockProvider();
+      const runtime = new TransportSessionRuntime(mock.provider, 'deck_test_brain');
+      await runtime.initialize(defaultConfig);
+      runtime.send('first turn', 'busy-ask');
+      await flushDispatch();
+
+      const drainedRows: Array<Record<string, unknown>> = [];
+      runtime.onDrain = (entries) => {
+        for (const entry of entries) drainedRows.push({ text: entry.text, ...queuedUserMessageAttribution(entry) });
+      };
+      expect(runtime.send('Confirm choice', 'ask-queued-id', undefined, undefined, {
+        queuePlacement: 'front',
+        askAnswer: true,
+        askToolUseId: 'toolu_drain_attr',
+        askAnswerCommandId: 'cmd_drain_attr',
+      })).toBe('queued');
+
+      mock.fireComplete('sess-1');
+      await flushDispatch();
+      expect(drainedRows).toContainEqual({
+        text: 'Confirm choice',
+        askToolUseId: 'toolu_drain_attr',
+        askAnswerCommandId: 'cmd_drain_attr',
+      });
+
+      enqueueResend('deck_test_brain', {
+        text: 'Resend answer',
+        commandId: 'cmd_resend_attr',
+        clientMessageId: 'ask-resend-id',
+        askAnswer: true,
+        askToolUseId: 'toolu_resend_attr',
+        askAnswerCommandId: 'cmd_resend_attr',
+        queuedAt: Date.now(),
+      });
+      const resendRows: Array<Record<string, unknown>> = [];
+      await drainResend('deck_test_brain', (entry) => {
+        resendRows.push({ text: entry.text, ...queuedUserMessageAttribution(entry) });
+        return deliverTransportResendEntry(runtime, entry);
+      });
+      expect(resendRows).toContainEqual({
+        text: 'Resend answer',
+        askToolUseId: 'toolu_resend_attr',
+        askAnswerCommandId: 'cmd_resend_attr',
+      });
+    });
   });
 });

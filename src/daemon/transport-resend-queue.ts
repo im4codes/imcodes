@@ -102,6 +102,10 @@ export interface ResendEntry {
   appendFallbackReason?: TransportAppendFallbackReason;
   /** @internal: explicit human ask.answer reply preserved across runtime replacement. */
   askAnswer?: true;
+  /** @internal: explicit ask.question toolUseId answered by this resend entry. */
+  askToolUseId?: string;
+  /** @internal: explicit ask.answer commandId correlated with this resend entry. */
+  askAnswerCommandId?: string;
   /** @internal: ask-question deferral policy preserved across runtime replacement. */
   askQuestionBlocked?: true;
   /** @internal: this logical user event has already been written to the timeline. */
@@ -252,6 +256,8 @@ function enqueueResendInternal(
     ...(normalizedEntry.delegationReply ? { delegationReply: normalizedEntry.delegationReply } : {}),
     ...(normalizedEntry.commandMode ? { commandMode: true } : {}),
     ...(normalizedEntry.askAnswer ? { askAnswer: true } : {}),
+    ...(normalizedEntry.askToolUseId ? { askToolUseId: normalizedEntry.askToolUseId } : {}),
+    ...(normalizedEntry.askAnswerCommandId ? { askAnswerCommandId: normalizedEntry.askAnswerCommandId } : {}),
     ...(normalizedEntry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
     ...(normalizedEntry.timelineCommitted ? { timelineCommitted: true } : {}),
     ...(normalizedEntry.historyCommitted ? { historyCommitted: true } : {}),

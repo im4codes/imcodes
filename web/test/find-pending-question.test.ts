@@ -4,6 +4,7 @@ import { CHAT_MESSAGE_ORIGINS } from '@shared/chat-message-origin.js';
 import { CRON_RUN_TIMELINE } from '@shared/cron-types.js';
 import {
   PRE_ASK_FLUSH_REORDER_WINDOW_MS,
+  collectHistoryAskQuestionSnapshot,
   findPendingAsyncQuestions,
   findTrailingAskQuestion,
   resolveAskQuestionAnswerMap,
@@ -425,5 +426,32 @@ describe('resolveAskQuestionAnswerMap', () => {
     expect(map.has('ask-canonical-tr-stop')).toBe(false);
     expect(map.get('ask-unattributed')).toBe('Yes');
     expect(map.get('ask-just-submitted')).toBe('Now');
+  });
+
+  it('collectHistoryAskQuestionSnapshot reports trailing, unresolved async questions, and all seen identities', () => {
+    const answeredBlocking = { ...ask({ toolUseId: 'q-answered' }), eventId: 'evt-answered' };
+    const answerMsg = { type: 'user.message', payload: { text: 'Done', askToolUseId: 'q-answered' } };
+    const asyncPending = { ...ask({ nonBlocking: true, toolUseId: 'q-async-pending' }), eventId: 'evt-async-pending' };
+    const asyncClosed = { ...ask({ nonBlocking: true, toolUseId: 'q-async-closed' }), eventId: 'evt-async-closed' };
+    const asyncAnswer = { type: 'user.message', payload: { text: 'Ok', askToolUseId: 'q-async-closed' } };
+    const trailingBlocking = { ...ask({ toolUseId: 'q-trailing' }), eventId: 'evt-trailing' };
+
+    const snap = collectHistoryAskQuestionSnapshot([
+      answeredBlocking,
+      answerMsg,
+      asyncClosed,
+      asyncAnswer,
+      asyncPending,
+      trailingBlocking,
+      state(),
+    ] as any);
+
+    expect(snap.trailing?.toolUseId).toBe('q-trailing');
+    expect(snap.asyncQuestions.map((q) => q.toolUseId)).toEqual(['q-async-pending']);
+    expect(snap.seenIdentities.has('tool:q-answered')).toBe(true);
+    expect(snap.seenIdentities.has('event:evt-answered')).toBe(true);
+    expect(snap.seenIdentities.has('tool:q-async-closed')).toBe(true);
+    expect(snap.seenIdentities.has('tool:q-async-pending')).toBe(true);
+    expect(snap.seenIdentities.has('tool:q-trailing')).toBe(true);
   });
 });

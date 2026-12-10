@@ -32,6 +32,8 @@ function canonicalResendComparisonShape(entry: Pick<
   | 'delegationReply'
   | 'commandMode'
   | 'askAnswer'
+  | 'askToolUseId'
+  | 'askAnswerCommandId'
   | 'askQuestionBlocked'
   | 'supervisionReference'
   | 'timelineCommitted'
@@ -55,6 +57,8 @@ function canonicalResendComparisonShape(entry: Pick<
     delegationReply: entry.delegationReply,
     commandMode: entry.commandMode,
     askAnswer: entry.askAnswer,
+    askToolUseId: entry.askToolUseId,
+    askAnswerCommandId: entry.askAnswerCommandId,
     askQuestionBlocked: entry.askQuestionBlocked,
     supervisionReference: entry.supervisionReference,
     timelineCommitted: entry.timelineCommitted,
@@ -128,6 +132,8 @@ function preserveEntries(
       ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
       ...(entry.commandMode ? { commandMode: true as const } : {}),
       ...(entry.askAnswer ? { askAnswer: true as const } : {}),
+      ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+      ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
       ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
       ...(entry.supervisionReference
         ? { supervisionReference: entry.supervisionReference }

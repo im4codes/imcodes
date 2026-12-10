@@ -38,6 +38,8 @@ function buildResendMetadata(
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
     ...(entry.askAnswer ? { askAnswer: true as const, queuePlacement: 'front' as const } : {}),
+    ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+    ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
     ...(entry.askQuestionBlocked ? { askQuestionBlocked: true as const } : {}),
     ...(entry.supervisionReference
       ? { supervisionReference: entry.supervisionReference }
@@ -67,6 +69,8 @@ function buildAppendPrivateMetadata(
     ...(entry.peerAudit ? { peerAudit: entry.peerAudit } : {}),
     ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
     ...(entry.commandMode ? { commandMode: true as const } : {}),
+    ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+    ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
   };
   return Object.keys(metadata).length > 0 ? metadata : undefined;
 }

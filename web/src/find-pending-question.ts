@@ -153,7 +153,37 @@ export function findPendingAsyncQuestions(events: readonly MinimalEvent[]): Trai
   return pending.reverse().filter(question => !answers.has(question.toolUseId));
 }
 
-function isAnyAskBoundaryEvent(event: MinimalEvent): boolean {
+export interface HistoryAskQuestionSnapshot {
+  trailing: TrailingAskQuestion | null;
+  asyncQuestions: TrailingAskQuestion[];
+  /** Canonical identity tokens (`tool:<toolUseId>` / `event:<eventId>`) present anywhere in `events`. */
+  seenIdentities: ReadonlySet<string>;
+}
+
+function addSeenAskIdentity(seen: Set<string>, event: MinimalEvent): void {
+  if (event.hidden) return;
+  if (event.type !== 'ask.question' && !(event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool))) {
+    return;
+  }
+  const toolUseId = resolveAskQuestionEventToolUseId(event);
+  if (toolUseId) seen.add(`tool:${toolUseId}`);
+  const eventId = typeof event.eventId === 'string' ? event.eventId.trim() : '';
+  if (eventId) seen.add(`event:${eventId}`);
+}
+
+export function collectHistoryAskQuestionSnapshot(events: readonly MinimalEvent[]): HistoryAskQuestionSnapshot {
+  const seenIdentities = new Set<string>();
+  for (const event of events) {
+    addSeenAskIdentity(seenIdentities, event);
+  }
+  return {
+    trailing: findTrailingAskQuestion(events),
+    asyncQuestions: findPendingAsyncQuestions(events),
+    seenIdentities,
+  };
+}
+
+export function isAnyAskBoundaryEvent(event: MinimalEvent): boolean {
   return event.type === 'ask.question'
     || (event.type === 'tool.call' && isAskQuestionToolName(event.payload?.tool));
 }

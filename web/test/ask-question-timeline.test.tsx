@@ -19,7 +19,14 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ChatView } from '../src/components/ChatView.js';
-import { AskQuestionDismissContext, getPendingQuestionKey, type AskQuestionDisposition } from '../src/ask-question-dismiss.js';
+import {
+  AskQuestionDismissContext,
+  buildAskQuestionDismissScope,
+  getPendingQuestionKey,
+  loadPersistedAskDismissals,
+  persistAskQuestionDismissal,
+  type AskQuestionDisposition,
+} from '../src/ask-question-dismiss.js';
 
 afterEach(() => {
   cleanup();
@@ -1492,5 +1499,51 @@ describe('ask.question timeline card option clickability & indicators', () => {
       'tu-multi-inline',
       '[Storage] Local\n[Region] ap-east-1\n[Mode] (Recommended) Async',
     );
+  });
+
+  it('keeps reloaded blocking and nonBlocking dismissed questions as unanswered without Answered badge or pending dock', () => {
+    localStorage.clear();
+    const sessionId = 'deck_sub_reopen';
+    const serverId = 'srv-reopen';
+    const scope = buildAskQuestionDismissScope('user-1', serverId);
+
+    const blockingEvent: TimelineEvent = {
+      ...makeAskEvent('ask-reopen-block', [{ question: 'Blocking choice?', options: [{ label: 'A' }] }], 'tu-reopen-block', 1_700_000_010_000),
+      sessionId,
+    };
+    const asyncEvent: TimelineEvent = {
+      ...makeAskEvent('ask-reopen-async', [{ question: 'Async choice?', options: [{ label: 'B' }] }], 'tu-reopen-async', 1_700_000_011_000),
+      sessionId,
+      payload: {
+        ...makeAskEvent('ask-reopen-async', [{ question: 'Async choice?', options: [{ label: 'B' }] }], 'tu-reopen-async', 1_700_000_011_000).payload,
+        nonBlocking: true,
+      },
+    };
+
+    persistAskQuestionDismissal(scope, getPendingQuestionKey(sessionId, 'tu-reopen-block', 'ask-reopen-block'), 'dismissed');
+    persistAskQuestionDismissal(scope, getPendingQuestionKey(sessionId, 'tu-reopen-async', 'ask-reopen-async'), 'dismissed');
+    const rehydrated = loadPersistedAskDismissals(scope);
+
+    const { container } = render(
+      <AskQuestionDismissContext.Provider value={{ serverId, closedQuestions: rehydrated, onDismissQuestion: vi.fn() }}>
+        <ChatView
+          events={[asyncEvent, blockingEvent]}
+          sessionId={sessionId}
+          serverId={serverId}
+          loading={false}
+          onAskAnswer={vi.fn(() => true)}
+        />
+      </AskQuestionDismissContext.Provider>,
+    );
+
+    expect(screen.queryByTestId('chat-pending-ask-dock')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull();
+    for (const id of ['ask-reopen-block', 'ask-reopen-async']) {
+      const card = container.querySelector(`[data-event-id="${id}"]`);
+      expect(card?.getAttribute('data-ask-state')).toBe('unanswered');
+      expect(card?.querySelector('.ask-question-compact-badge.is-unanswered')?.textContent).toBe('Question asked');
+      expect(card?.querySelector('.ask-question-compact-answer')).toBeNull();
+    }
+    localStorage.clear();
   });
 });

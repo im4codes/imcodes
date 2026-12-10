@@ -1227,7 +1227,7 @@ vi.mock('../src/components/SubSessionBar.js', () => ({
   ),
 }));
 vi.mock('../src/components/SubSessionWindow.js', () => ({
-  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, onRename, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onAskAnswer, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed }: any) => {
+  SubSessionWindow: ({ sub, serverId, ws, active, visible, zIndex, maximized, onToggleMaximized, onFocus, onInputRef, onChatScrollFn, onViewRepo, onShareSession, onSettings, onRename, sharedState, taskPairPanelVisitKey, onClosePairSplit, onPendingQuestion, onReconcilePendingQuestions, onViewModeChange, onAskAnswer, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed }: any) => {
     const incomingViewer = !!sharedState
       && sharedState.outgoing !== true
       && sharedState.effectiveRole !== 'participant';
@@ -1324,6 +1324,59 @@ vi.mock('../src/components/SubSessionWindow.js', () => ({
             questions: [{ question: 'Sub inline B?', options: [{ label: 'Yes' }] }],
           })}>
             sub-history-ask-empty-b-{sub?.id}
+          </button>
+          <button onClick={() => onPendingQuestion(sub.sessionName, null)}>
+            sub-history-ask-null-{sub?.id}
+          </button>
+        </>
+      )}
+      {onReconcilePendingQuestions && (
+        <>
+          <button onClick={() => onReconcilePendingQuestions(sub.sessionName, {
+            trailing: {
+              toolUseId: 'toolu_stale_sub',
+              eventId: 'evt-stale-sub',
+              questions: [{ question: 'Stale history question?', options: [{ label: 'Yes' }] }],
+            },
+            asyncQuestions: [],
+            seenIdentities: new Set(['tool:toolu_stale_sub', 'event:evt-stale-sub']),
+          })}>
+            sub-reconcile-stale-{sub?.id}
+          </button>
+          <button onClick={() => onReconcilePendingQuestions(sub.sessionName, {
+            trailing: null,
+            asyncQuestions: [],
+            seenIdentities: new Set(['tool:toolu_stale_sub', 'event:evt-stale-sub']),
+          })}>
+            sub-reconcile-fresh-{sub?.id}
+          </button>
+          <button onClick={() => onReconcilePendingQuestions(sub.sessionName, {
+            trailing: {
+              toolUseId: 'toolu_old_dismiss',
+              eventId: 'evt-old-dismiss',
+              questions: [{ question: 'Dismissed Q1?', options: [{ label: 'A' }] }],
+            },
+            asyncQuestions: [
+              {
+                toolUseId: 'toolu_old_answer',
+                eventId: 'evt-old-answer',
+                nonBlocking: true,
+                questions: [{ question: 'Answered Q2?', options: [{ label: 'B' }] }],
+              },
+            ],
+            seenIdentities: new Set(['tool:toolu_old_dismiss', 'event:evt-old-dismiss', 'tool:toolu_old_answer', 'event:evt-old-answer']),
+          })}>
+            sub-reconcile-old-pair-{sub?.id}
+          </button>
+        </>
+      )}
+      {onViewModeChange && (
+        <>
+          <button onClick={() => onViewModeChange(sub.sessionName, 'chat')}>
+            sub-view-mode-chat-{sub?.id}
+          </button>
+          <button onClick={() => onViewModeChange(sub.sessionName, 'terminal')}>
+            sub-view-mode-terminal-{sub?.id}
           </button>
         </>
       )}
@@ -8244,6 +8297,177 @@ describe('App shell', () => {
       fireEvent.click(screen.getByText('sub-history-ask-empty-b-sub-inline-1'));
       expect(await screen.findByText('Alpha inline B?')).toBeTruthy();
       expect(await screen.findByText('Sub inline B?')).toBeTruthy();
+    }, 20_000);
+
+    it('persists dismissed and answered ask.questions across reload so reopening an old sub-session never re-opens AskQuestionDialog', async () => {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      const closedSub = {
+        id: 'sub-old-1',
+        sessionName: 'deck_sub_old_reopen',
+        parentSession: 'deck_alpha_brain',
+        label: 'Old Helper',
+        description: 'Old sub-session',
+        cwd: '/work/alpha',
+        type: 'claude-code-sdk',
+        runtimeType: 'transport' as const,
+        state: 'idle',
+        serverId: 'srv-1',
+      };
+      useSubSessionsState.subSessions = [closedSub];
+      useSubSessionsState.visibleSubSessions = [];
+
+      const { App } = await importApp();
+      const firstMount = render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      const ws = await getActiveWsClient();
+
+      // Receive two questions for the closed sub-session: dismiss Q1, answer Q2
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-old-dismiss',
+            ts: Date.now(),
+            sessionId: closedSub.sessionName,
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_old_dismiss', waitMs: 60_000, questions: [{ question: 'Dismissed Q1?', options: [{ label: 'A' }] }] },
+          },
+        });
+      });
+      expect(await screen.findByTestId('ask-question-dialog')).toBeTruthy();
+      fireEvent.click(screen.getByText('ask-dismiss'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+
+      ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-old-q2' });
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-old-answer',
+            ts: Date.now(),
+            sessionId: closedSub.sessionName,
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_old_answer', waitMs: 60_000, questions: [{ question: 'Answered Q2?', options: [{ label: 'B' }] }] },
+          },
+        });
+      });
+      expect(await screen.findByTestId('ask-question-dialog')).toBeTruthy();
+      fireEvent.click(screen.getByText('ask-submit'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+
+      // Full page reload / unmount while preserving localStorage, then open the old sub-session window
+      // (with default terminal viewMode so AskQuestionDialog would open if persisted dismissals failed)
+      firstMount.unmount();
+      cleanup();
+      localStorage.setItem('rcc_subsession_default_view_mode', 'terminal');
+      useSubSessionsState.subSessions = [closedSub];
+      useSubSessionsState.visibleSubSessions = [closedSub];
+
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      fireEvent.click(screen.getByText('subbar-open-sub-old-1'));
+      expect(await screen.findByTestId('sub-session-window-sub-old-1')).toBeTruthy();
+      // Even when sub-session viewMode is terminal (so an unresolved question WOULD pop up AskQuestionDialog),
+      // persisted dismissal/answer entries keep AskQuestionDialog closed cleanly on history reconcile
+      fireEvent.click(screen.getByText('sub-view-mode-terminal-sub-old-1'));
+
+      // Reconcile the reopened old sub-session's history containing the previously dismissed & answered questions;
+      // persisted dismissal/answer entries keep AskQuestionDialog closed cleanly
+      await act(async () => {
+        fireEvent.click(screen.getByText('sub-reconcile-old-pair-sub-old-1'));
+      });
+      expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
+    }, 20_000);
+
+    it('reconciles stale cached history without pruning un-arrived live WS ask.questions, and honors chat viewMode override when defaultViewMode is terminal', async () => {
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path === '/api/server') return serverList();
+        if (path === '/api/server/srv-1/sessions') return sessionList();
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        return {};
+      });
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+      // Force default sub-session viewMode to terminal; SubSessionWindow in chat mode must still register 'chat' first
+      localStorage.setItem('rcc_subsession_default_view_mode', 'terminal');
+
+      const closedSub = {
+        id: 'sub-reconcile-1',
+        sessionName: 'deck_sub_reconcile_1',
+        parentSession: 'deck_alpha_brain',
+        label: 'Reconcile Worker',
+        description: 'Reconcile sub-session',
+        cwd: '/work/alpha',
+        type: 'claude-code-sdk',
+        runtimeType: 'transport' as const,
+        state: 'idle',
+        serverId: 'srv-1',
+      };
+      useSubSessionsState.subSessions = [closedSub];
+      useSubSessionsState.visibleSubSessions = [closedSub];
+
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      fireEvent.click(screen.getByText('subbar-open-sub-reconcile-1'));
+      expect(await screen.findByTestId('sub-session-window-sub-reconcile-1')).toBeTruthy();
+      const ws = await getActiveWsClient();
+
+      // Switch viewMode to terminal so history-surfaced questions pop the modal unless resolved/chat
+      fireEvent.click(screen.getByText('sub-view-mode-terminal-sub-reconcile-1'));
+
+      // 1. Stale cached history surfaces a pending question while in terminal view, then fresh history clears it
+      fireEvent.click(screen.getByText('sub-reconcile-stale-sub-reconcile-1'));
+      expect(await screen.findByTestId('ask-question-dialog')).toBeTruthy();
+
+      fireEvent.click(screen.getByText('sub-reconcile-fresh-sub-reconcile-1'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+
+      // 2. Live WS ask.question whose identity is NOT yet in history survives stale->fresh reconciliation
+      await act(async () => {
+        ws.emit({
+          type: 'timeline.event',
+          event: {
+            id: 'evt-live-ws-only',
+            ts: Date.now(),
+            sessionId: closedSub.sessionName,
+            type: 'ask.question',
+            payload: { toolUseId: 'toolu_live_ws_only', waitMs: 60_000, questions: [{ question: 'Live WS only?', options: [{ label: 'Keep' }] }] },
+          },
+        });
+      });
+      expect(await screen.findByTestId('ask-question-dialog')).toBeTruthy();
+      fireEvent.click(screen.getByText('sub-reconcile-fresh-sub-reconcile-1'));
+      expect(screen.getByTestId('ask-question-dialog')).toBeTruthy();
+      expect(screen.getByText('Live WS only?')).toBeTruthy();
+
+      // Clear live WS question by submitting
+      ws.askAnswer.mockReturnValue({ ok: true, commandId: 'ans-live-ws' });
+      fireEvent.click(screen.getByText('ask-submit'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+
+      // 3. Explicit onPendingQuestion(session, null) removes stale non-reconcile history prompt too
+      fireEvent.click(screen.getByText('sub-history-ask-empty-b-sub-reconcile-1'));
+      expect(await screen.findByTestId('ask-question-dialog')).toBeTruthy();
+      fireEvent.click(screen.getByText('sub-history-ask-null-sub-reconcile-1'));
+      await waitFor(() => expect(screen.queryByTestId('ask-question-dialog')).toBeNull());
+
+      // 4. Setting viewMode to chat when defaultViewMode === 'terminal' suppresses modal for subsequent history prompts
+      fireEvent.click(screen.getByText('sub-view-mode-chat-sub-reconcile-1'));
+      fireEvent.click(screen.getByText('sub-history-ask-empty-b-sub-reconcile-1'));
+      expect(screen.queryByTestId('ask-question-dialog')).toBeNull();
     }, 20_000);
   });
 

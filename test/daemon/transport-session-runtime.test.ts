@@ -10458,5 +10458,118 @@ ${PREFERENCE_CONTEXT_END}`;
         await replacement.kill().catch(() => {});
       }
     });
+
+    it('keeps askToolUseId and askAnswerCommandId out of public pendingEntries while preserving them for onDrain, onActiveAppend, and SQLite rehydration', async () => {
+      const store = getTransportQueueStore();
+      const onDrainEntries: PendingTransportMessage[][] = [];
+      const localMock = makeMockProvider();
+      localMock.provider.send = vi.fn().mockResolvedValue(undefined);
+      const sessionName = 'deck_test_ask_attr_preserve';
+      const localRuntime = new TransportSessionRuntime(localMock.provider, sessionName);
+      await localRuntime.initialize({ sessionKey: sessionName });
+      localRuntime.onDrain = (entries) => { onDrainEntries.push(entries); };
+
+      expect(localRuntime.send('turn 1', 'msg-attr-t1')).toBe('sent');
+      await waitForProviderSendCount(localMock.provider, 1);
+
+      expect(localRuntime.send('Queued answer', 'msg-attr-ans', undefined, undefined, {
+        queuePlacement: 'front',
+        askAnswer: true,
+        askToolUseId: 'toolu_attr_1',
+        askAnswerCommandId: 'cmd_attr_1',
+      })).toBe('queued');
+
+      // Public queue projections never expose internal ask attribution fields
+      expect(localRuntime.pendingEntries[0]).toEqual({
+        clientMessageId: 'msg-attr-ans',
+        text: 'Queued answer',
+      });
+      expect(localRuntime.pendingEntries[0]).not.toHaveProperty('askToolUseId');
+      expect(localRuntime.pendingEntries[0]).not.toHaveProperty('askAnswerCommandId');
+
+      // Resend projection & SQLite rehydration preserve them
+      expect(localRuntime.pendingEntriesForResend[0]).toMatchObject({
+        clientMessageId: 'msg-attr-ans',
+        askAnswer: true,
+        askToolUseId: 'toolu_attr_1',
+        askAnswerCommandId: 'cmd_attr_1',
+      });
+
+      const preservation = preserveTransportRuntimeQueuesToResend(sessionName, localRuntime);
+      expect(preservation).toMatchObject({ preservedCount: 1, rejectedCount: 0 });
+      await localRuntime.kill({ preserveTransportQueue: true });
+
+      const rehydrateMock = makeMockProvider();
+      rehydrateMock.provider.send = vi.fn().mockResolvedValue(undefined);
+      const rehydrated = new TransportSessionRuntime(rehydrateMock.provider, sessionName);
+      await rehydrated.initialize({ sessionKey: sessionName });
+      const rehydratedDrain: PendingTransportMessage[][] = [];
+      rehydrated.onDrain = (entries) => { rehydratedDrain.push(entries); };
+      try {
+        // Test SQLite rehydration path directly (onDrain receives attribution fields)
+        expect(rehydrated.rehydratePendingFromStore()).toBe(1);
+        expect(rehydrated.pendingEntries[0]).not.toHaveProperty('askToolUseId');
+        expect(rehydrated.pendingEntries[0]).not.toHaveProperty('askAnswerCommandId');
+        expect(rehydrated.drainPendingIfIdle('test')).toBe(true);
+        await waitForProviderSendCount(rehydrateMock.provider, 1);
+        expect(rehydratedDrain.flat()).toContainEqual(expect.objectContaining({
+          clientMessageId: 'msg-attr-ans',
+          text: 'Queued answer',
+          askToolUseId: 'toolu_attr_1',
+          askAnswerCommandId: 'cmd_attr_1',
+        }));
+
+        // Live runtime drain before kill (using a separate turn on rehydrated while busy)
+        rehydrateMock.fireComplete('sess-1');
+        await flushDispatch();
+        expect(rehydrated.send('turn while queueing', 'msg-attr-t2')).toBe('sent');
+        await waitForProviderSendCount(rehydrateMock.provider, 2);
+        const liveDrain: PendingTransportMessage[][] = [];
+        rehydrated.onDrain = (entries) => { liveDrain.push(entries); };
+        expect(rehydrated.send('Live queued answer', 'msg-live-ans', undefined, undefined, {
+          queuePlacement: 'front',
+          askAnswer: true,
+          askToolUseId: 'toolu_live_attr',
+          askAnswerCommandId: 'cmd_live_attr',
+        })).toBe('queued');
+        expect(rehydrated.pendingEntries[0]).not.toHaveProperty('askToolUseId');
+        expect(rehydrated.pendingEntries[0]).not.toHaveProperty('askAnswerCommandId');
+        rehydrateMock.fireComplete('sess-1');
+        await waitForProviderSendCount(rehydrateMock.provider, 3);
+        expect(liveDrain.flat()).toContainEqual(expect.objectContaining({
+          clientMessageId: 'msg-live-ans',
+          text: 'Live queued answer',
+          askToolUseId: 'toolu_live_attr',
+          askAnswerCommandId: 'cmd_live_attr',
+        }));
+
+        // Active-turn append path preserves askToolUseId / askAnswerCommandId on onActiveAppend
+        rehydrateMock.fireComplete('sess-1');
+        await flushDispatch();
+        expect(rehydrated.send('turn while appending', 'msg-attr-t3')).toBe('sent');
+        await waitForProviderSendCount(rehydrateMock.provider, 4);
+
+        const activeAppendEntries: PendingTransportMessage[][] = [];
+        rehydrated.onActiveAppend = (entries) => { activeAppendEntries.push(entries); };
+        rehydrateMock.provider.capabilities.activeDelegationNotification = AGENT_DELEGATION_ACTIVE_NOTIFICATION_MODES.NATIVE;
+        rehydrateMock.provider.notifyActiveDelegation = vi.fn().mockResolvedValue(AGENT_DELEGATION_NOTIFICATION_RESULTS.DELIVERED);
+        expect(rehydrated.send('Active append answer', 'msg-append-ask', undefined, undefined, {
+          deliveryMode: MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+          askToolUseId: 'toolu_append_ask',
+          askAnswerCommandId: 'cmd_append_ask',
+        })).toBe('queued');
+        await flushDispatch();
+        expect(activeAppendEntries.flat()).toContainEqual(expect.objectContaining({
+          clientMessageId: 'msg-append-ask',
+          text: 'Active append answer',
+          askToolUseId: 'toolu_append_ask',
+          askAnswerCommandId: 'cmd_append_ask',
+        }));
+      } finally {
+        clearAllResend();
+        await localRuntime.kill().catch(() => {});
+        await rehydrated.kill().catch(() => {});
+      }
+    });
   });
 });

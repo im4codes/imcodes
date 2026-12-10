@@ -2754,4 +2754,166 @@ describe('SDK window startup budget', () => {
       expect(document.querySelector('[data-testid="terminal-view-stub"]')).toBeNull();
     });
   });
+
+  it('calls onViewModeChange before onPendingQuestion/onReconcilePendingQuestions and clears stale pending questions when fresh history arrives', async () => {
+    const order: string[] = [];
+    const onViewModeChange = vi.fn((sessionName: string, mode: 'terminal' | 'chat') => {
+      order.push(`viewMode:${sessionName}:${mode}`);
+    });
+    const onPendingQuestion = vi.fn((sessionName: string, q: unknown) => {
+      order.push(`pending:${sessionName}:${q ? (q as { toolUseId?: string }).toolUseId : 'null'}`);
+    });
+    const onReconcilePendingQuestions = vi.fn((sessionName: string, snap: { trailing: { toolUseId?: string } | null; asyncQuestions: Array<{ toolUseId?: string }> }) => {
+      order.push(`reconcile:${sessionName}:${snap.trailing?.toolUseId ?? 'null'}:${snap.asyncQuestions.length}`);
+    });
+
+    const staleEvents = [
+      {
+        eventId: 'evt-stale-1',
+        type: 'ask.question',
+        ts: 1000,
+        sessionId: 'deck_sub_stale',
+        payload: {
+          toolUseId: 'toolu_stale_blocking',
+          waitMs: 5000,
+          questions: [{ question: 'Stale?', options: [{ label: 'Yes' }] }],
+        },
+      },
+      {
+        eventId: 'evt-stale-async',
+        type: 'ask.question',
+        ts: 1001,
+        sessionId: 'deck_sub_stale',
+        payload: {
+          toolUseId: 'toolu_stale_async',
+          nonBlocking: true,
+          waitMs: 5000,
+          questions: [{ question: 'Stale async?', options: [{ label: 'Ok' }] }],
+        },
+      },
+    ];
+    timelineEventsMock = staleEvents;
+
+    const sub = {
+      id: 'sub-stale',
+      sessionName: 'deck_sub_stale',
+      parentSession: 'deck_parent',
+      label: 'Helper',
+      type: 'claude-code-sdk',
+      runtimeType: 'transport' as const,
+      state: 'idle',
+      cwd: '/tmp/proj',
+      description: null,
+      ccSessionId: null,
+      ccPresetId: null,
+      geminiModel: null,
+      createdAt: 1,
+    };
+
+    const view = render(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onViewModeChange={onViewModeChange}
+        onPendingQuestion={onPendingQuestion}
+        onReconcilePendingQuestions={onReconcilePendingQuestions}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onViewModeChange).toHaveBeenCalledWith('deck_sub_stale', 'chat');
+      expect(onReconcilePendingQuestions).toHaveBeenCalledTimes(1);
+    });
+    expect(order[0]).toBe('viewMode:deck_sub_stale:chat');
+    expect(order[1]).toBe('reconcile:deck_sub_stale:toolu_stale_blocking:1');
+
+    // Fresh history resolves both questions; reconcile receives trailing: null and asyncQuestions: []
+    timelineEventsMock = [
+      ...staleEvents,
+      {
+        eventId: 'evt-answer-1',
+        type: 'user.message',
+        ts: 1002,
+        sessionId: 'deck_sub_stale',
+        payload: { text: 'Yes', askToolUseId: 'toolu_stale_blocking' },
+      },
+      {
+        eventId: 'evt-answer-2',
+        type: 'user.message',
+        ts: 1003,
+        sessionId: 'deck_sub_stale',
+        payload: { text: 'Ok', askToolUseId: 'toolu_stale_async' },
+      },
+    ];
+    view.rerender(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onViewModeChange={onViewModeChange}
+        onPendingQuestion={onPendingQuestion}
+        onReconcilePendingQuestions={onReconcilePendingQuestions}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+
+    await waitFor(() => {
+      expect(onReconcilePendingQuestions).toHaveBeenLastCalledWith(
+        'deck_sub_stale',
+        expect.objectContaining({
+          trailing: null,
+          asyncQuestions: [],
+        }),
+      );
+    });
+
+    // Legacy fallback without onReconcilePendingQuestions still receives explicit null
+    view.rerender(
+      <SubSessionWindow
+        sub={sub as any}
+        ws={null}
+        connected={false}
+        active={true}
+        visible={true}
+        defaultViewMode="terminal"
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        onPendingQuestion={onPendingQuestion}
+        zIndex={5000}
+        onFocus={vi.fn()}
+        serverId="srv-1"
+      />,
+    );
+    await waitFor(() => {
+      expect(onPendingQuestion).toHaveBeenLastCalledWith('deck_sub_stale', null);
+    });
+  });
 });

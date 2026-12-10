@@ -5615,10 +5615,19 @@ function hasUnsupportedDelegationFields(cmd: Record<string, unknown>): boolean {
 /** The participant-authority binding of one admitted send, shared with the process delivery below. */
 type SendAuthorityBinding = { current?: ProcessSharedMachineBinding };
 
-async function handleSend(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
+interface InternalAskAnswerMetadata {
+  askToolUseId?: string;
+  askAnswerCommandId?: string;
+}
+
+async function handleSend(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  internalAskMetadata?: InternalAskAnswerMetadata,
+): Promise<void> {
   const binding: SendAuthorityBinding = {};
   try {
-    await handleSendBound(cmd, serverLink, binding);
+    await handleSendBound(cmd, serverLink, binding, internalAskMetadata);
   } finally {
     // Whatever path the send took (transport, rejection, error), a turn that was never
     // typed into a process terminal is not a turn that will run.
@@ -5669,7 +5678,12 @@ function extractCommandAuthorities(cmd: Record<string, unknown>) {
   };
 }
 
-async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerLink, authorityBinding: SendAuthorityBinding): Promise<void> {
+async function handleSendBound(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  authorityBinding: SendAuthorityBinding,
+  internalAskMetadata?: InternalAskAnswerMetadata,
+): Promise<void> {
   const sessionName = (cmd.sessionName ?? cmd.session) as string | undefined;
   // Typed content never carries the daemon's own agent-envelope markers (a participant could otherwise pose as another session).
   const text = typeof cmd.text === 'string' ? neutralizeAgentDelegationEnvelopeMarkers(cmd.text) : undefined;
@@ -6650,6 +6664,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
+      ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
+      ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
       commandId: effectiveId,
       ...(inboundClientMessageId ? { clientMessageId: inboundClientMessageId } : {}),
       ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
@@ -6772,6 +6788,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
       ...(sharedActor ? { sharedActor } : {}),
       ...liveCommandAuthorities(),
+      ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
+      ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
       commandId: effectiveId,
       ...(inboundClientMessageId ? { clientMessageId: inboundClientMessageId } : {}),
       ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
@@ -6982,7 +7000,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
       // `aliasAudit` must ride the metadata, not just the immediate emit: a
       // queued/resent message emits its user.message later from session-manager,
       // which can only anchor what the entry carries.
-      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || aliasProviderText || aliasAudit || requestedDeliveryMode || targetMachineNodeId)
+      const hasAskMeta = Boolean(internalAskMetadata?.askToolUseId || internalAskMetadata?.askAnswerCommandId);
+      const sendMetadata = (sharedActor || sharedMachineAuthority || ownerMachineAuthority || aliasProviderText || aliasAudit || requestedDeliveryMode || targetMachineNodeId || hasAskMeta)
         ? {
             ...(sharedActor ? { sharedActor } : {}),
             ...liveCommandAuthorities(),
@@ -6990,6 +7009,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
             ...(aliasAudit ? { aliasAudit } : {}),
             ...(requestedDeliveryMode ? { deliveryMode: requestedDeliveryMode } : {}),
             ...(targetMachineNodeId ? { targetMachineNodeId } : {}),
+            ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
+            ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
           }
         : undefined;
       const result = agentMessagePreamble
@@ -7036,6 +7057,8 @@ async function handleSendBound(cmd: Record<string, unknown>, serverLink: ServerL
               clientMessageId: effectiveId,
               ...(attachments.length > 0 ? { attachments } : {}),
               ...aliasAuditExtra,
+              ...(internalAskMetadata?.askToolUseId ? { askToolUseId: internalAskMetadata.askToolUseId } : {}),
+              ...(internalAskMetadata?.askAnswerCommandId ? { askAnswerCommandId: internalAskMetadata.askAnswerCommandId } : {}),
             },
             transportUserEventId(effectiveId),
           );
@@ -10332,6 +10355,8 @@ async function deliverAskAnswer(
         ...(sendMetadata ?? {}),
         queuePlacement: 'front',
         askAnswer: true,
+        ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+        ...(commandId ? { askAnswerCommandId: commandId } : {}),
       });
       if (result === 'sent') {
         emitTransportUserMessageEvent(sessionName, answer, echoExtra);
@@ -10380,7 +10405,12 @@ async function deliverAskAnswer(
       text: answer,
       ...(authority.sharedActor ? { sharedActor: authority.sharedActor } : {}),
       ...authority.liveCommandAuthorities(),
-    }, serverLink);
+    }, serverLink, (toolUseId || commandId)
+      ? {
+          ...(toolUseId ? { askToolUseId: toolUseId } : {}),
+          ...(commandId ? { askAnswerCommandId: commandId } : {}),
+        }
+      : undefined);
     return ASK_ANSWER_DELIVERY.SENT;
   }
   if (!record) throw new Error(`ask.answer: session not found: ${sessionName}`);

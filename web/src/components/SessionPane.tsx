@@ -15,7 +15,7 @@ import { StableSessionControls as SessionControls } from './StableSessionControl
 import { UsageFooter } from './UsageFooter.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
 import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitch.js';
-import { findPendingAsyncQuestions, findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
+import { collectHistoryAskQuestionSnapshot, type HistoryAskQuestionSnapshot, type TrailingAskQuestion } from '../find-pending-question.js';
 import { getActiveThinkingTs, getActiveStatusText, getTailSessionStateInfo, hasActiveToolCall } from '../thinking-utils.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
 import { recordCost } from '../cost-tracker.js';
@@ -70,6 +70,8 @@ export interface SessionPaneProps {
   /** Report the trailing pending ask.question (or null) so the app can
    *  re-surface it in the dedicated question dialog from history. */
   onPendingQuestion?: (sessionName: string, q: TrailingAskQuestion | null) => void;
+  /** Reconcile the full history snapshot of pending questions for this session. */
+  onReconcilePendingQuestions?: (sessionName: string, snapshot: HistoryAskQuestionSnapshot) => void;
   /** Submit an inline timeline answer for a trailing ask.question event. */
   onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   session: SessionInfo;
@@ -182,6 +184,7 @@ export function SessionPane({
   serverName,
   onOpenRemoteDesktop,
   onPendingQuestion,
+  onReconcilePendingQuestions,
   onAskAnswer,
   session,
   sessions,
@@ -285,10 +288,15 @@ export function SessionPane({
   // Re-surface a still-pending agent question in the dedicated dialog from
   // timeline history (e.g. opened from a push notification / after reload).
   useEffect(() => {
-    if (!isActive || !onPendingQuestion) return;
-    onPendingQuestion(sessionName, findTrailingAskQuestion(timelineEvents));
-    for (const question of findPendingAsyncQuestions(timelineEvents)) onPendingQuestion(sessionName, question);
-  }, [isActive, onPendingQuestion, sessionName, timelineEvents]);
+    if (!isActive || (!onPendingQuestion && !onReconcilePendingQuestions)) return;
+    const snapshot = collectHistoryAskQuestionSnapshot(timelineEvents);
+    if (onReconcilePendingQuestions) {
+      onReconcilePendingQuestions(sessionName, snapshot);
+      return;
+    }
+    onPendingQuestion?.(sessionName, snapshot.trailing);
+    for (const question of snapshot.asyncQuestions) onPendingQuestion?.(sessionName, question);
+  }, [isActive, onPendingQuestion, onReconcilePendingQuestions, sessionName, timelineEvents]);
 
   // ── Quotes ────────────────────────────────────────────────────────────────
   const [quotes, setQuotes] = useState<string[]>([]);

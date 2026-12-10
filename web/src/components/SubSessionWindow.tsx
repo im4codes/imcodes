@@ -24,7 +24,7 @@ import type { MachineListItem } from '../api/machines.js';
 import { requestActiveTimelineRefreshAfterUserAction, useTimeline } from '../hooks/useTimeline.js';
 import { usePendingDaemonModelSwitch } from '../hooks/usePendingDaemonModelSwitch.js';
 import { useTerminalRawHold } from '../hooks/useTerminalRawHold.js';
-import { findPendingAsyncQuestions, findTrailingAskQuestion, type TrailingAskQuestion } from '../find-pending-question.js';
+import { collectHistoryAskQuestionSnapshot, type HistoryAskQuestionSnapshot, type TrailingAskQuestion } from '../find-pending-question.js';
 import { hasActiveTimelineTurn, hasPendingUserSend } from '../timeline-running.js';
 import { getLatestTransportActivityDetail } from '../transport-activity-status.js';
 import { useSwipeBack } from '../hooks/useSwipeBack.js';
@@ -96,6 +96,8 @@ interface Props {
   pairRole?: 'executor' | 'auditor' | null;
   /** Report the trailing pending ask.question (or null) for dialog re-surface. */
   onPendingQuestion?: (sessionName: string, q: TrailingAskQuestion | null) => void;
+  /** Reconcile the full history snapshot of pending questions for this session. */
+  onReconcilePendingQuestions?: (sessionName: string, snapshot: HistoryAskQuestionSnapshot) => void;
   /** Submit an inline timeline answer for a trailing ask.question event. */
   onAskAnswer?: (toolUseId: string, answer: string, eventId?: string) => boolean | void;
   /** Notify parent when this sub-session window switches between chat and terminal mode. */
@@ -338,7 +340,7 @@ function saveLocal(id: string, geom: WindowGeometry, viewMode: ViewMode) {
 }
 
 export function SubSessionWindow({
-  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
+  sub, ws, connected, active, visible = true, taskPairPanelVisitKey, showTaskPairPanel = true, pairTaskTitle = null, pairRole = null, onPendingQuestion, onReconcilePendingQuestions, onAskAnswer, onViewModeChange, idleFlashToken, onDiff, onHistory, onMinimize, onClosePairSplit, onClose, maximized = false, onToggleMaximized, onRestoreBeforeClose, getMaximizeBounds, desktopLayoutCapable = true, onRestart, onRename, onSettings, onShareSession, onViewRepo, onTransportConfigSaved, onSessionSaved, getLatestSession, onSessionSwitchCommit, onOpenCcPresetManager, onLiveSessionStateChange, onPreviewFile, onOpenLocalWebPreview, onCloudDocClick, onRemoteDesktopClick, zIndex, onFocus, onChatScrollFn, desktopFileBrowserZIndex, onDesktopFileBrowserOpen, onDesktopFileBrowserFocus, onDesktopFileBrowserClose, onInputRef, onPin, sessions, subSessions, serverId, pendingPrefillText, onPendingPrefillApplied, pendingTaskQuote, onPendingTaskQuoteConsumed, pendingVoiceOpenNonce, onPendingVoiceOpenConsumed, onVersionSensitiveAction, detectedModelHint, inP2p, sharedState, accentColor = DEFAULT_SUBSESSION_ACCENT_COLOR, daemonOnline, onOpenRemoteDesktop, remoteDesktopCanSetUp = true, canManageFileShares = true, accountScope, pendingCollapseOverlay, onPendingCollapseConsumed,
 }: Props) {
   recordPerfRender(visible ? 'SubSessionWindow:visible' : 'SubSessionWindow:hidden');
   const effectiveCanManageFileShares = canManageFileShares && !isShareScopedState(sharedState);
@@ -390,10 +392,15 @@ export function SubSessionWindow({
   // Re-surface a still-pending question in the dedicated dialog from history
   // (only the focused window, to avoid multiple windows racing the app dialog).
   useEffect(() => {
-    if (!active || !onPendingQuestion) return;
-    onPendingQuestion(sub.sessionName, findTrailingAskQuestion(events));
-    for (const question of findPendingAsyncQuestions(events)) onPendingQuestion(sub.sessionName, question);
-  }, [active, onPendingQuestion, sub.sessionName, events]);
+    if (!active || (!onPendingQuestion && !onReconcilePendingQuestions)) return;
+    const snapshot = collectHistoryAskQuestionSnapshot(events);
+    if (onReconcilePendingQuestions) {
+      onReconcilePendingQuestions(sub.sessionName, snapshot);
+      return;
+    }
+    onPendingQuestion?.(sub.sessionName, snapshot.trailing);
+    for (const question of snapshot.asyncQuestions) onPendingQuestion?.(sub.sessionName, question);
+  }, [active, onPendingQuestion, onReconcilePendingQuestions, sub.sessionName, events]);
   const historyStatus = timelineHistoryStatus ?? IDLE_HISTORY_STATUS;
   const quickData = useQuickData();
 
@@ -555,7 +562,7 @@ export function SubSessionWindow({
     return () => window.removeEventListener('deck:subsession-geom', handler);
   }, [isMobile, sub.id]);
   const [viewMode, setViewMode] = useState<ViewMode>(isShell ? 'terminal' : isTransport ? 'chat' : initial.viewMode);
-  useEffect(() => {
+  useLayoutEffect(() => {
     onViewModeChange?.(sub.sessionName, viewMode);
   }, [onViewModeChange, sub.sessionName, viewMode]);
   const [maximizeBoundsVersion, setMaximizeBoundsVersion] = useState(0);

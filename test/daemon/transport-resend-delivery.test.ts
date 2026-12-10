@@ -268,4 +268,60 @@ describe('transport resend delivery policy', () => {
       { deliveryMode: 'append', registeredSystemContract },
     );
   });
+
+  it('forwards askToolUseId and askAnswerCommandId through native append and FIFO fallback', async () => {
+    const harness = runtimeHarness();
+    harness.appendExternalMessageToActiveTurn.mockResolvedValue('appended');
+
+    // Non-askAnswer append entry carrying ask attribution forwards both fields through native append
+    await expect(deliverTransportResendEntry(harness.runtime, {
+      text: 'Approved option',
+      commandId: 'cmd-ask-append',
+      clientMessageId: 'msg-ask-append',
+      deliveryMode: 'append',
+      askToolUseId: 'toolu_resend_1',
+      askAnswerCommandId: 'cmd-ask-append',
+      queuedAt: Date.now(),
+    })).resolves.toBe('appended');
+
+    expect(harness.appendExternalMessageToActiveTurn).toHaveBeenCalledWith(
+      'Approved option',
+      'msg-ask-append',
+      undefined,
+      undefined,
+      {
+        askToolUseId: 'toolu_resend_1',
+        askAnswerCommandId: 'cmd-ask-append',
+      },
+    );
+
+    // askAnswer: true stays off native append and routes via FIFO with queuePlacement: 'front' + attribution
+    const fifoHarness = runtimeHarness();
+    fifoHarness.send.mockReturnValue('queued');
+    await expect(deliverTransportResendEntry(fifoHarness.runtime, {
+      text: 'Fallback option',
+      commandId: 'cmd-ask-fifo',
+      clientMessageId: 'msg-ask-fifo',
+      deliveryMode: 'append',
+      askAnswer: true,
+      askToolUseId: 'toolu_resend_2',
+      askAnswerCommandId: 'cmd-ask-fifo',
+      queuedAt: Date.now(),
+    })).resolves.toBe('queued');
+
+    expect(fifoHarness.appendExternalMessageToActiveTurn).not.toHaveBeenCalled();
+    expect(fifoHarness.send).toHaveBeenCalledWith(
+      'Fallback option',
+      'msg-ask-fifo',
+      undefined,
+      undefined,
+      {
+        deliveryMode: 'append',
+        queuePlacement: 'front',
+        askAnswer: true,
+        askToolUseId: 'toolu_resend_2',
+        askAnswerCommandId: 'cmd-ask-fifo',
+      },
+    );
+  });
 });

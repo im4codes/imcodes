@@ -1,4 +1,8 @@
 import { createContext } from 'preact';
+import { safeLocalStorageRemoveItem, safeLocalStorageSetItem } from './local-storage-quota.js';
+
+export const ASK_QUESTION_DISMISS_STORAGE_KEY = 'imcodes_ask_question_closed_v1';
+export const MAX_PERSISTED_ASK_DISMISSALS = 512;
 
 // Decides whether a shown AskUserQuestion card has gone stale and should be
 // auto-dismissed.
@@ -58,4 +62,105 @@ export function shouldDismissPendingQuestion(
   // with a different choice. Only dismiss once the turn is genuinely done.
   if (!event.sessionIdle) return false;
   return now - pending.askedAt > graceMs;
+}
+
+type PersistedAskEntry = [scope: string, cardKey: string, code: 'd' | 'a'];
+
+function readStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) return window.localStorage;
+  } catch { /* ignore */ }
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function readPersistedAskEntries(): PersistedAskEntry[] {
+  const storage = readStorage();
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: PersistedAskEntry[] = [];
+    for (const item of parsed) {
+      if (
+        Array.isArray(item)
+        && item.length >= 3
+        && typeof item[0] === 'string'
+        && item[0].length > 0
+        && typeof item[1] === 'string'
+        && item[1].length > 0
+        && (item[2] === 'd' || item[2] === 'a')
+      ) {
+        out.push([item[0], item[1], item[2]]);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function buildAskQuestionDismissScope(
+  accountUserId: string | null | undefined,
+  serverId: string | null | undefined,
+): string | null {
+  const sid = typeof serverId === 'string' ? serverId.trim() : '';
+  if (!sid) return null;
+  const aid = typeof accountUserId === 'string' && accountUserId.trim() ? accountUserId.trim() : 'default';
+  return `${aid}\0${sid}`;
+}
+
+export function loadPersistedAskDismissals(scope: string | null | undefined): Map<string, AskQuestionDisposition> {
+  const result = new Map<string, AskQuestionDisposition>();
+  if (!scope) return result;
+  for (const [entryScope, cardKey, code] of readPersistedAskEntries()) {
+    if (entryScope === scope) {
+      result.set(cardKey, code === 'a' ? 'answered' : 'dismissed');
+    }
+  }
+  return result;
+}
+
+export function persistAskQuestionDismissal(
+  scope: string | null | undefined,
+  cardKey: string,
+  disposition: AskQuestionDisposition = 'dismissed',
+  maxEntries: number = MAX_PERSISTED_ASK_DISMISSALS,
+): boolean {
+  if (!scope || !cardKey) return false;
+  const entries = readPersistedAskEntries();
+  let previousCode: 'd' | 'a' | undefined;
+  const remaining: PersistedAskEntry[] = [];
+  for (const entry of entries) {
+    if (entry[0] === scope && entry[1] === cardKey) {
+      previousCode = entry[2];
+    } else {
+      remaining.push(entry);
+    }
+  }
+  const nextCode: 'd' | 'a' = previousCode === 'a' || disposition === 'answered' ? 'a' : 'd';
+  remaining.push([scope, cardKey, nextCode]);
+  const cap = Math.max(1, Math.floor(maxEntries));
+  const bounded = remaining.length > cap ? remaining.slice(-cap) : remaining;
+  return safeLocalStorageSetItem(ASK_QUESTION_DISMISS_STORAGE_KEY, JSON.stringify(bounded));
+}
+
+export function clearPersistedAskDismissals(accountUserId?: string | null): void {
+  if (accountUserId === undefined) {
+    safeLocalStorageRemoveItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+    return;
+  }
+  const aid = typeof accountUserId === 'string' && accountUserId.trim() ? accountUserId.trim() : 'default';
+  const prefix = `${aid}\0`;
+  const remaining = readPersistedAskEntries().filter(([entryScope]) => !entryScope.startsWith(prefix));
+  if (remaining.length === 0) {
+    safeLocalStorageRemoveItem(ASK_QUESTION_DISMISS_STORAGE_KEY);
+    return;
+  }
+  safeLocalStorageSetItem(ASK_QUESTION_DISMISS_STORAGE_KEY, JSON.stringify(remaining));
 }

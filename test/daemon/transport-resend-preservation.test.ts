@@ -287,4 +287,56 @@ describe('preserveTransportRuntimeQueuesToResend', () => {
       expect.objectContaining({ clientMessageId: 'append-fallback-existing', appendFallbackReason: 'unsupported' }),
     ]);
   });
+
+  it('preserves askToolUseId and askAnswerCommandId across runtime preservation and SQLite replay without idempotency_conflict', () => {
+    const sessionName = 'deck_preserve_ask_attribution';
+    const store = getTransportQueueStore();
+    store.enqueue({
+      sessionName,
+      clientMessageId: 'ask-answer-attr-existing',
+      commandId: 'ask-answer-attr-existing',
+      text: 'Existing choice',
+      privateMaterialJson: JSON.stringify({
+        clientMessageId: 'ask-answer-attr-existing',
+        text: 'Existing choice',
+        askAnswer: true,
+        askToolUseId: 'toolu_existing_attr',
+        askAnswerCommandId: 'cmd-ask-attr-existing',
+      }),
+    });
+
+    const runtime = runtimeSnapshot([], [
+      {
+        clientMessageId: 'ask-answer-attr-existing',
+        text: 'Existing choice',
+        askAnswer: true,
+        askToolUseId: 'toolu_existing_attr',
+        askAnswerCommandId: 'cmd-ask-attr-existing',
+      },
+      {
+        clientMessageId: 'ask-answer-attr-new',
+        text: 'New choice',
+        askAnswer: true,
+        askToolUseId: 'toolu_new_attr',
+        askAnswerCommandId: 'cmd-ask-attr-new',
+      },
+    ]);
+
+    expect(preserveTransportRuntimeQueuesToResend(sessionName, runtime))
+      .toMatchObject({ preservedCount: 2, rejectedCount: 0 });
+    expect(getResendEntries(sessionName)).toEqual([
+      expect.objectContaining({
+        clientMessageId: 'ask-answer-attr-existing',
+        askAnswer: true,
+        askToolUseId: 'toolu_existing_attr',
+        askAnswerCommandId: 'cmd-ask-attr-existing',
+      }),
+      expect.objectContaining({
+        clientMessageId: 'ask-answer-attr-new',
+        askAnswer: true,
+        askToolUseId: 'toolu_new_attr',
+        askAnswerCommandId: 'cmd-ask-attr-new',
+      }),
+    ]);
+  });
 });

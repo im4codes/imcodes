@@ -2212,6 +2212,69 @@ describe('handleWebCommand transport queue behavior', () => {
       registry.release('deck_transport_brain');
       await expect(waitPromise).resolves.toBe(false);
     });
+
+    it('preserves askToolUseId and askAnswerCommandId across queued front-queue runtime.send and !providerSessionId resend fallback', async () => {
+      const { clearAllResend, getResendEntries } = await import('../../src/daemon/transport-resend-queue.js');
+      clearAllResend();
+
+      // 1. Queued runtime.send preserves askToolUseId & askAnswerCommandId
+      const send = vi.fn(() => 'queued');
+      const cancel = vi.fn(async () => {});
+      getProviderMock.mockReturnValue({ id: 'mock-provider' });
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: 'route-transport',
+        send,
+        cancel,
+        pendingEntries: [{ clientMessageId: 'ans-q-attr', text: 'Queued choice' }],
+        pendingVersion: 2,
+      });
+
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Queued choice',
+        commandId: 'ans-q-attr',
+        toolUseId: 'toolu_q_attr',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(send).toHaveBeenCalledWith(
+        'Queued choice',
+        undefined,
+        undefined,
+        undefined,
+        expect.objectContaining({
+          queuePlacement: 'front',
+          askAnswer: true,
+          askToolUseId: 'toolu_q_attr',
+          askAnswerCommandId: 'ans-q-attr',
+        }),
+      );
+
+      // 2. Fallback into handleSend when !providerSessionId persists askToolUseId & askAnswerCommandId into resend queue
+      getTransportRuntimeMock.mockReturnValue({
+        providerSessionId: null,
+        send: vi.fn(),
+        cancel: vi.fn(async () => {}),
+      });
+      handleWebCommand({
+        type: ASK_ANSWER_COMMAND,
+        sessionName: 'deck_transport_brain',
+        answer: 'Resend choice',
+        commandId: 'ans-resend-attr',
+        toolUseId: 'toolu_resend_attr',
+      }, serverLink as any);
+      await flushAsync();
+
+      expect(getResendEntries('deck_transport_brain')).toEqual([
+        expect.objectContaining({
+          text: 'Resend choice',
+          askToolUseId: 'toolu_resend_attr',
+          askAnswerCommandId: 'ans-resend-attr',
+        }),
+      ]);
+      clearAllResend();
+    });
   });
 
   it('undo_queued_message deletes a SQLite-only queued orphan when the runtime in-memory queue is empty', async () => {

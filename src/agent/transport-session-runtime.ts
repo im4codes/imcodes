@@ -261,6 +261,10 @@ export interface PendingTransportMessage {
   emergency?: true;
   /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
   askAnswer?: true;
+  /** @internal: explicit ask.question toolUseId answered by this queued/drained entry; excluded from public snapshots. */
+  askToolUseId?: string;
+  /** @internal: explicit ask.answer commandId correlated with this queued/drained entry; excluded from public snapshots. */
+  askAnswerCommandId?: string;
   /** @internal: deferred because an interactive question was pending; must stay in FIFO until the turn ends. */
   askQuestionBlocked?: true;
   /** @internal: daemon-owned lifecycle authority, never inferred from text. */
@@ -355,11 +359,24 @@ function publicPendingEntry(entry: PendingTransportMessage): PendingTransportMes
   delete publicEntry.commandMode;
   delete publicEntry.emergency;
   delete publicEntry.askAnswer;
+  delete publicEntry.askToolUseId;
+  delete publicEntry.askAnswerCommandId;
   delete publicEntry.askQuestionBlocked;
   delete publicEntry.supervisionReference;
   delete publicEntry.queueHandoff;
   delete publicEntry.registeredSystemContract;
   return publicEntry;
+}
+
+function drainPendingEntry(entry: PendingTransportMessage): PendingTransportMessage {
+  const drained = publicPendingEntry(entry);
+  if (typeof entry.askToolUseId === 'string' && entry.askToolUseId) {
+    drained.askToolUseId = entry.askToolUseId;
+  }
+  if (typeof entry.askAnswerCommandId === 'string' && entry.askAnswerCommandId) {
+    drained.askAnswerCommandId = entry.askAnswerCommandId;
+  }
+  return drained;
 }
 
 export interface TransportSendMetadata {
@@ -413,6 +430,10 @@ export interface TransportSendMetadata {
   emergency?: true;
   /** @internal: explicit human ask.answer reply; allowed across pending-question append fences. */
   askAnswer?: true;
+  /** @internal: explicit ask.question toolUseId answered by this queued/drained entry. */
+  askToolUseId?: string;
+  /** @internal: explicit ask.answer commandId correlated with this queued/drained entry. */
+  askAnswerCommandId?: string;
   /** @internal: force/preserve ask-question deferral into plain FIFO even if the question closes immediately after boundary rejection. */
   askQuestionBlocked?: true;
   /** @internal: daemon-owned lifecycle authority revalidated before provider admission. */
@@ -2545,6 +2566,8 @@ export class TransportSessionRuntime implements SessionRuntime {
             delegationReply?: unknown;
             commandMode?: unknown;
             askAnswer?: unknown;
+            askToolUseId?: unknown;
+            askAnswerCommandId?: unknown;
             askQuestionBlocked?: unknown;
             supervisionReference?: unknown;
             registeredSystemContract?: unknown;
@@ -2599,6 +2622,12 @@ export class TransportSessionRuntime implements SessionRuntime {
                 : {}),
               ...(material.commandMode === true ? { commandMode: true as const } : {}),
               ...(material.askAnswer === true ? { askAnswer: true as const } : {}),
+              ...(typeof material.askToolUseId === 'string' && material.askToolUseId.trim()
+                ? { askToolUseId: material.askToolUseId.trim() }
+                : {}),
+              ...(typeof material.askAnswerCommandId === 'string' && material.askAnswerCommandId.trim()
+                ? { askAnswerCommandId: material.askAnswerCommandId.trim() }
+                : {}),
               ...(material.askQuestionBlocked === true ? { askQuestionBlocked: true as const } : {}),
               ...((material.supervisionReference && typeof material.supervisionReference === 'object'
                 ? material.supervisionReference
@@ -3981,6 +4010,12 @@ export class TransportSessionRuntime implements SessionRuntime {
       ...(metadata?.delegationReply ? { delegationReply: { ...metadata.delegationReply } } : {}),
       ...(metadata?.commandMode ? { commandMode: true as const } : {}),
       ...(isAskAnswer ? { askAnswer: true as const } : {}),
+      ...(typeof metadata?.askToolUseId === 'string' && metadata.askToolUseId.trim()
+        ? { askToolUseId: metadata.askToolUseId.trim() }
+        : {}),
+      ...(typeof metadata?.askAnswerCommandId === 'string' && metadata.askAnswerCommandId.trim()
+        ? { askAnswerCommandId: metadata.askAnswerCommandId.trim() }
+        : {}),
       ...(deferForPendingAskQuestion ? { askQuestionBlocked: true as const } : {}),
       ...(metadata?.emergency ? { emergency: true as const } : {}),
       ...(metadata?.supervisionReference
@@ -5833,6 +5868,8 @@ export class TransportSessionRuntime implements SessionRuntime {
         ...(entry.delegationReply ? { delegationReply: entry.delegationReply } : {}),
         ...(entry.commandMode ? { commandMode: true } : {}),
         ...(entry.askAnswer ? { askAnswer: true } : {}),
+        ...(entry.askToolUseId ? { askToolUseId: entry.askToolUseId } : {}),
+        ...(entry.askAnswerCommandId ? { askAnswerCommandId: entry.askAnswerCommandId } : {}),
         ...(entry.askQuestionBlocked ? { askQuestionBlocked: true } : {}),
         ...(entry.supervisionReference ? { supervisionReference: entry.supervisionReference } : {}),
         ...(entry.registeredSystemContract ? { registeredSystemContract: entry.registeredSystemContract } : {}),
@@ -7369,7 +7406,7 @@ export class TransportSessionRuntime implements SessionRuntime {
     // `_pendingMessages` already spliced empty — runtime stuck forever,
     // user-visible as bug 2 "bot stays asleep".
     try {
-      this._onDrain?.(timelineMessages.map(publicPendingEntry), merged, messages.length, drainMetadata);
+      this._onDrain?.(timelineMessages.map(drainPendingEntry), merged, messages.length, drainMetadata);
     } catch (err) {
       logger.warn(
         { err, providerSessionId: this._providerSessionId, count: messages.length },
