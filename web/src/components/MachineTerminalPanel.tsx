@@ -116,11 +116,19 @@ export function MachineTerminalSession({
   const wsRef = useRef<WsClient | null>(null);
   const statusRef = useRef<MachineTerminalStatus>(status);
   statusRef.current = status;
+  const currentTerminalIdRef = useRef(terminalId);
+  currentTerminalIdRef.current = terminalId;
   const activeGenRef = useRef(0);
   const openSentRef = useRef(false);
   const openedRef = useRef(false);
   const latestDimsRef = useRef<{ cols: number; rows: number } | null>(null);
-  const rawListenersRef = useRef<Set<(data: Uint8Array) => void>>(new Set());
+  const rawListenersRef = useRef<{ terminalId: string; listeners: Set<(data: Uint8Array) => void> }>({
+    terminalId: '',
+    listeners: new Set(),
+  });
+  if (rawListenersRef.current.terminalId !== terminalId) {
+    rawListenersRef.current = { terminalId, listeners: new Set() };
+  }
   const bufferedRawRef = useRef<{ chunks: Uint8Array[]; bytes: number; gen: number }>({
     chunks: [],
     bytes: 0,
@@ -225,7 +233,7 @@ export function MachineTerminalSession({
         if (statusRef.current === 'error' || statusRef.current === 'exited') return;
         const bytes = decodeMachineTerminalBytes(msg.data);
         if (bytes.byteLength === 0) return;
-        if (rawListenersRef.current.size === 0) {
+        if (rawListenersRef.current.listeners.size === 0) {
           if (bufferedRawRef.current.gen !== gen) {
             bufferedRawRef.current = { chunks: [], bytes: 0, gen };
           }
@@ -237,7 +245,7 @@ export function MachineTerminalSession({
           bufferedRawRef.current.bytes += bytes.byteLength;
           return;
         }
-        for (const listener of rawListenersRef.current) {
+        for (const listener of rawListenersRef.current.listeners) {
           try {
             listener(bytes);
           } catch {
@@ -350,25 +358,30 @@ export function MachineTerminalSession({
   }, [isActive, isMobile]);
 
   const transport = useMemo<TerminalTransport>(() => {
-    const isCurrentSession = () => {
+    const isRenderCurrent = () => currentTerminalIdRef.current === terminalId;
+    const isActiveSession = () => {
       const active = activeSessionRef.current;
       return Boolean(active && active.terminalId === terminalId && active.ws === wsRef.current);
     };
     return {
       sendInput: (data: string) => {
-        if (!isCurrentSession() || statusRef.current !== 'open' || closedManuallyRef.current) return;
+        if (!isActiveSession() || statusRef.current !== 'open' || closedManuallyRef.current) return;
         activeSessionRef.current!.ws.sendMachineTerminalInput(terminalId, data);
       },
       sendResize: (cols: number, rows: number) => {
-        if (!isCurrentSession()) return;
+        if (!isRenderCurrent()) return;
         const clamped = clampMachineTerminalDims(cols, rows);
         latestDimsRef.current = clamped;
-        if (!openedRef.current || statusRef.current !== 'open') return;
+        if (!isActiveSession() || !openedRef.current || statusRef.current !== 'open') return;
         activeSessionRef.current!.ws.sendMachineTerminalResize(terminalId, clamped.cols, clamped.rows);
       },
       onRawOutput: (handler) => {
-        if (!isCurrentSession()) return () => {};
-        rawListenersRef.current.add(handler);
+        if (!isRenderCurrent()) return () => {};
+        if (rawListenersRef.current.terminalId !== terminalId) {
+          rawListenersRef.current = { terminalId, listeners: new Set() };
+        }
+        const bucket = rawListenersRef.current.listeners;
+        bucket.add(handler);
         if (bufferedRawRef.current.gen === activeGenRef.current && bufferedRawRef.current.chunks.length > 0) {
           const queued = bufferedRawRef.current.chunks.splice(0, bufferedRawRef.current.chunks.length);
           bufferedRawRef.current.bytes = 0;
@@ -381,16 +394,16 @@ export function MachineTerminalSession({
           }
         }
         return () => {
-          rawListenersRef.current.delete(handler);
+          bucket.delete(handler);
         };
       },
       onReady: ({ cols, rows }) => {
-        if (!isCurrentSession()) return;
+        if (!isRenderCurrent()) return;
         latestDimsRef.current = clampMachineTerminalDims(cols, rows);
         maybeOpenTerminal();
       },
       onStreamTruncated: (reason: string) => {
-        if (!isCurrentSession()) return;
+        if (!isActiveSession()) return;
         if (closedManuallyRef.current || statusRef.current === 'exited' || statusRef.current === 'error') return;
         closedManuallyRef.current = true;
         openedRef.current = false;
