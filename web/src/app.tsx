@@ -4542,7 +4542,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionsLoadedRef.current = next;
     setSessionsLoadedRaw(next);
   }, []);
+  const initialActiveSessionFallbackRef = useRef<{ serverId: string; sessionName: string } | null>(null);
   const [activeSession, setActiveSessionState] = useState<string | null>(() => {
+    initialActiveSessionFallbackRef.current = null;
     if (initialHashStateRef.current.sessionName) return initialHashStateRef.current.sessionName;
     const initialServerId = initialHashStateRef.current.serverId;
     if (!initialServerId || initialHashStateRef.current.sharedEntryId || initialSharedTabRestoreRef.current) {
@@ -4551,12 +4553,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const navigableCached = sessions.filter(isNavigableMainSession);
     if (navigableCached.length === 0) return null;
     const remembered = readServerSession(initialServerId);
-    return resolveServerSessionSnapshot(
+    const resolved = resolveServerSessionSnapshot(
       initialServerId,
       remembered,
       navigableCached.map((s) => ({ serverId: initialServerId, sessionName: s.name })),
       remembered,
     ) ?? navigableCached[0]!.name;
+    if (!remembered || !navigableCached.some((s) => s.name === remembered)) {
+      initialActiveSessionFallbackRef.current = { serverId: initialServerId, sessionName: resolved };
+    }
+    return resolved;
   });
 
   // Sync URL hash with current server + session so each tab has its own URL.
@@ -6944,6 +6950,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // server so a choice made elsewhere (a shared session, the previous server)
   // never blocks restoring the tab of the server being entered.
   const explicitSelectionServerRef = useRef<string | null>(null);
+  const fallbackRestoredSessionRef = useRef<{ serverId: string; sessionName: string } | null>(
+    initialActiveSessionFallbackRef.current,
+  );
 
   const [pendingTaskPanelCollapse, setPendingTaskPanelCollapse] = useState<PendingTaskPanelCollapseTarget | null>(null);
 
@@ -6970,6 +6979,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const currentServerId = selectedServerIdRef.current ?? selectedServerId;
     rememberIntentRef.current = deliberate ? name : null;
     if (deliberate) explicitSelectionServerRef.current = currentServerId;
+    if (
+      deliberate
+      || !name
+      || fallbackRestoredSessionRef.current?.serverId !== currentServerId
+      || fallbackRestoredSessionRef.current?.sessionName !== name
+    ) {
+      fallbackRestoredSessionRef.current = null;
+    }
     const isIncogActive = Boolean(
       name
       && currentServerId
@@ -7117,21 +7134,39 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const incogPreferred = incognitoActiveSessionByServerRef.current.get(serverId);
     const incogHit = incogPreferred && navigableNames.includes(incogPreferred) ? incogPreferred : null;
     const remembered = readServerSession(serverId);
+    const explicitHashSession = initialHashStateRef.current.serverId === serverId
+      ? initialHashStateRef.current.sessionName
+      : null;
+    const matchedExplicitHash = Boolean(explicitHashSession && navigableNames.includes(explicitHashSession));
+    const matchedRemembered = Boolean(remembered && navigableNames.includes(remembered));
+    const usedFallback = !incogHit && !(explicitHashSession ? matchedExplicitHash : matchedRemembered);
     const preferred = incogHit
       ?? resolveServerSessionSnapshot(
         serverId,
-        initialHashStateRef.current.sessionName ?? remembered,
+        explicitHashSession ?? remembered,
         navigableNames.map((sessionName) => ({ serverId, sessionName })),
         remembered,
       )
       ?? navigableNames[0]!;
+    const alreadyShowingSameFallback = usedFallback
+      && fallbackRestoredSessionRef.current?.serverId === serverId
+      && fallbackRestoredSessionRef.current.sessionName === preferred
+      && activeSessionRef.current === preferred
+      && openSubPersistenceServerRef.current === serverId
+      && openSubPersistenceSessionRef.current === preferred;
+    if (alreadyShowingSameFallback) {
+      return preferred;
+    }
     setActiveSession(preferred, { remember: false });
+    fallbackRestoredSessionRef.current = usedFallback
+      ? { serverId, sessionName: preferred }
+      : null;
     // Migration: a tab that came from the hash or from an older build's single
     // global value (not from a fallback) is where the user really was, so it
     // becomes this server's memory when none exists yet. Otherwise a user who
     // upgrades and never clicks a tab would lose it on the next server switch.
     const isIncogPreferred = isIncognitoMainSessionName(serverId, preferred);
-    if (!isIncogPreferred && !remembered && preferred === initialHashStateRef.current.sessionName) {
+    if (!isIncogPreferred && !remembered && matchedExplicitHash && preferred === explicitHashSession) {
       writeServerSession(serverId, preferred);
     }
     const canSyncHash = externalRouteInFlightKeyRef.current === null && ownedSwitchInFlightRef.current === null;
@@ -7140,7 +7175,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         initialHashStateRef.current = { ...initialHashStateRef.current, serverId, sessionName: null };
         if (canSyncHash) writeSafeHashState(serverId, null);
       }
-    } else if (preferred !== initialHashStateRef.current.sessionName) {
+    } else if (usedFallback) {
+      // Keep fallback status out of `initialHashStateRef.current.sessionName` so
+      // later REST or authoritative WS `session_list` updates can still upgrade
+      // to `readServerSession(serverId)` once the remembered session arrives.
+      if (initialHashStateRef.current.serverId !== serverId) {
+        initialHashStateRef.current = { ...initialHashStateRef.current, serverId, sessionName: null };
+      }
+      if (canSyncHash) writeSafeHashState(serverId, preferred);
+    } else if (initialHashStateRef.current.serverId !== serverId || preferred !== initialHashStateRef.current.sessionName) {
       initialHashStateRef.current = { ...initialHashStateRef.current, serverId, sessionName: preferred };
       if (canSyncHash) writeSafeHashState(serverId, preferred);
     }
@@ -10102,6 +10145,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // If the active top-level session disappeared or is a hidden worker,
         // navigate back to the owning brain session instead of surfacing W1/W2
         // as independent windows.
+        const isUnconfirmedFallback = Boolean(
+          activeSessionRef.current
+          && fallbackRestoredSessionRef.current?.serverId === selectedServerId
+          && fallbackRestoredSessionRef.current.sessionName === activeSessionRef.current
+          && explicitSelectionServerRef.current !== selectedServerId,
+        );
         const pendingCandidate = pendingDashboardTabCandidateRef.current;
         if (pendingCandidate && pendingCandidate.serverId === selectedServerId) {
           pendingDashboardTabCandidateRef.current = null;
@@ -10125,10 +10174,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const replacement = hiddenActive
             ? postMergeNavigable.find((s) => s.project === hiddenActive.project)
             : null;
-          setActiveSession(replacement?.name ?? null, { remember: false });
-        } else if (!activeSessionRef.current && !selectedShareTarget && !sharedHashRestorePending) {
-          // Nothing selected yet (the REST list is slow or failed): restore the
-          // remembered tab from this list instead of leaving the user on none.
+          if (!replacement && isUnconfirmedFallback && !selectedShareTarget && !sharedHashRestorePending) {
+            setActiveSession(null, { remember: false });
+            restoreLastTabRef.current(selectedServerId, navigableNewSessions.map((s) => s.name));
+          } else {
+            setActiveSession(replacement?.name ?? null, { remember: false });
+          }
+        } else if ((!activeSessionRef.current || isUnconfirmedFallback) && !selectedShareTarget && !sharedHashRestorePending) {
+          // Nothing selected yet (slow/failed REST), or only an unconfirmed
+          // temporary fallback is showing: restore the remembered/incognito tab
+          // once this list contains it.
           restoreLastTabRef.current(selectedServerId, navigableNewSessions.map((s) => s.name));
         }
       }

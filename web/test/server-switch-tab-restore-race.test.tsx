@@ -1,0 +1,883 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import { readServerSession, writeServerSession } from '../src/server-tab-state.js';
+import { writeCachedServerSessions } from '../src/session-list-cache.js';
+
+const {
+  apiFetchMock,
+  fetchMeMock,
+  fetchAuthAccountsMock,
+  fetchCompanionTokensMock,
+  listControllableMachinesMock,
+  discoverSharedEntriesMock,
+  listManagedSharesForServerMock,
+  listP2pRunsMock,
+  getUserPrefMock,
+  saveUserPrefMock,
+  fetchTimelineHistoryHttpMock,
+  fetchTimelineTextTailHttpMock,
+  listSubSessionsMock,
+  wsInstances,
+} = vi.hoisted(() => ({
+  apiFetchMock: vi.fn(),
+  fetchMeMock: vi.fn(),
+  fetchAuthAccountsMock: vi.fn(),
+  fetchCompanionTokensMock: vi.fn(),
+  listControllableMachinesMock: vi.fn(),
+  discoverSharedEntriesMock: vi.fn(),
+  listManagedSharesForServerMock: vi.fn(),
+  listP2pRunsMock: vi.fn(),
+  getUserPrefMock: vi.fn(),
+  saveUserPrefMock: vi.fn(),
+  fetchTimelineHistoryHttpMock: vi.fn(),
+  fetchTimelineTextTailHttpMock: vi.fn(),
+  listSubSessionsMock: vi.fn(),
+  wsInstances: [] as Array<{
+    connected: boolean;
+    messageHandlers: Array<(message: any) => void>;
+    latencyHandler: ((ms: number) => void) | null;
+    connect: ReturnType<typeof vi.fn>;
+    disconnect: ReturnType<typeof vi.fn>;
+    requestSessionList: ReturnType<typeof vi.fn>;
+    setClaudeWeeklyQuotaOptIn: ReturnType<typeof vi.fn>;
+    subscribeTerminal: ReturnType<typeof vi.fn>;
+    unsubscribeTerminal: ReturnType<typeof vi.fn>;
+    subscribeTransportSession: ReturnType<typeof vi.fn>;
+    unsubscribeTransportSession: ReturnType<typeof vi.fn>;
+    sendSessionCommand: ReturnType<typeof vi.fn>;
+    send: ReturnType<typeof vi.fn>;
+    subSessionStart: ReturnType<typeof vi.fn>;
+    subSessionStop: ReturnType<typeof vi.fn>;
+    subSessionClose: ReturnType<typeof vi.fn>;
+    subSessionRestart: ReturnType<typeof vi.fn>;
+    subSessionRebuildAll: ReturnType<typeof vi.fn>;
+    p2pListDiscussions: ReturnType<typeof vi.fn>;
+    p2pStatus: ReturnType<typeof vi.fn>;
+    discussionList: ReturnType<typeof vi.fn>;
+    emit(message: any): void;
+  }>,
+}));
+
+const stableT = vi.hoisted(() => (key: string, opts?: any) => (
+  typeof opts === 'object' && opts?.defaultValue ? String(opts.defaultValue) : key
+));
+
+vi.mock('react-i18next', () => ({
+  initReactI18next: { type: '3rdParty', init: vi.fn() },
+  useTranslation: () => ({ t: stableT, i18n: { language: 'en', changeLanguage: vi.fn() } }),
+}));
+
+vi.mock('../src/api.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/api.js')>('../src/api.js');
+  return {
+    ...actual,
+    apiFetch: (...args: unknown[]) => apiFetchMock(...args),
+    fetchTimelineHistoryHttp: (...args: unknown[]) => fetchTimelineHistoryHttpMock(...args),
+    fetchTimelineTextTailHttp: (...args: unknown[]) => fetchTimelineTextTailHttpMock(...args),
+    listSubSessions: (...args: unknown[]) => listSubSessionsMock(...args),
+    getUserPref: (...args: unknown[]) => getUserPrefMock(...args),
+    saveUserPref: (...args: unknown[]) => saveUserPrefMock(...args),
+    discoverSharedEntries: (...args: unknown[]) => discoverSharedEntriesMock(...args),
+    fetchAuthAccounts: (...args: unknown[]) => fetchAuthAccountsMock(...args),
+    fetchCompanionTokens: (...args: unknown[]) => fetchCompanionTokensMock(...args),
+    listControllableMachines: (...args: unknown[]) => listControllableMachinesMock(...args),
+    fetchMe: (...args: unknown[]) => fetchMeMock(...args),
+    listManagedSharesForServer: (...args: unknown[]) => listManagedSharesForServerMock(...args),
+    listP2pRuns: (...args: unknown[]) => listP2pRunsMock(...args),
+    getApiKey: () => 'api-key-1',
+    onAuthExpired: vi.fn(),
+    refreshSessionIfStale: vi.fn(),
+    startProactiveRefresh: vi.fn(),
+    stopProactiveRefresh: vi.fn(),
+  };
+});
+
+vi.mock('../src/api/multi-account.js', async () => {
+  const actual = await vi.importActual<typeof import('../src/api/multi-account.js')>('../src/api/multi-account.js');
+  return {
+    ...actual,
+    fetchAuthAccounts: (...args: unknown[]) => fetchAuthAccountsMock(...args),
+  };
+});
+
+vi.mock('../src/native.js', () => ({
+  clearServerUrl: vi.fn(async () => undefined),
+  getServerUrl: vi.fn(async () => null),
+  isNative: vi.fn(() => false),
+}));
+vi.mock('@capacitor/status-bar', () => ({
+  StatusBar: { setStyle: vi.fn(async () => undefined), setBackgroundColor: vi.fn(async () => undefined) },
+  Style: { Dark: 'DARK' },
+}));
+vi.mock('@capacitor/splash-screen', () => ({ SplashScreen: { hide: vi.fn(async () => undefined) } }));
+vi.mock('../src/biometric-auth.js', () => ({
+  clearAuthKey: vi.fn(async () => undefined),
+  clearAuthKeyId: vi.fn(async () => undefined),
+  getAuthKey: vi.fn(async () => null),
+  getAuthKeyId: vi.fn(async () => null),
+  initializeServerScopedAuth: vi.fn(async () => undefined),
+}));
+vi.mock('../src/push-notifications.js', () => ({
+  initPushNotifications: vi.fn(async () => undefined),
+  resetPushBadge: vi.fn(async () => undefined),
+  stopAndroidBackgroundPushOnLogout: vi.fn(async () => undefined),
+  clearNativePushReplyAuth: vi.fn(async () => undefined),
+  getLocalPushNotificationPreferences: vi.fn(() => ['task_complete', 'waiting_input', 'session_error', 'task_pair_done', 'task_pair_paused', 'remote_desktop']),
+  getCurrentPushNotificationEditGeneration: vi.fn(() => 0),
+  getLocalPushEnabledServers: vi.fn(() => null),
+  fetchPushNotificationSettings: vi.fn(async () => null),
+  subscribePushNotificationPreferences: vi.fn(() => () => {}),
+  subscribePushEnabledServers: vi.fn(() => () => {}),
+  syncPushNotificationPreferences: vi.fn(async () => true),
+  commitPushEnabledServers: vi.fn(async () => true),
+  hasUnsyncedPushNotificationEdits: vi.fn(() => false),
+  hasUnsyncedPushEnabledServerEdits: vi.fn(() => false),
+}));
+
+vi.mock('../src/ws-client.js', () => ({
+  WsClient: class MockWsClient {
+    connected = false;
+    connectionAttemptInFlight = false;
+    messageHandlers: Array<(message: any) => void> = [];
+    latencyHandler: ((ms: number) => void) | null = null;
+    connect = vi.fn(() => { this.connected = true; });
+    disconnect = vi.fn(() => { this.connected = false; });
+    requestSessionList = vi.fn();
+    setClaudeWeeklyQuotaOptIn = vi.fn();
+    subscribeTerminal = vi.fn();
+    unsubscribeTerminal = vi.fn();
+    subscribeTransportSession = vi.fn();
+    unsubscribeTransportSession = vi.fn();
+    sendResize = vi.fn();
+    sendInput = vi.fn();
+    sendSessionCommand = vi.fn();
+    send = vi.fn();
+    subSessionStart = vi.fn();
+    subSessionStop = vi.fn();
+    subSessionClose = vi.fn();
+    subSessionRestart = vi.fn();
+    subSessionRebuildAll = vi.fn();
+    sendTimelineHistoryRequest = vi.fn(() => null);
+    sendTimelineReplayRequest = vi.fn();
+    p2pListDiscussions = vi.fn();
+    p2pStatus = vi.fn();
+    discussionList = vi.fn();
+    discussionStop = vi.fn();
+    askAnswer = vi.fn();
+    sendSessionMessage = vi.fn();
+    repoDetect = vi.fn();
+    resumeConnection = vi.fn();
+    reconnectNow = vi.fn();
+    onDaemonCapabilitySnapshot = vi.fn(() => () => {});
+    getDaemonCapabilitySnapshot = vi.fn(() => ({ capabilities: [] }));
+    isDaemonCapabilityStale = vi.fn(() => false);
+    constructor() { wsInstances.push(this); }
+    onMessage(handler: (message: any) => void): () => void {
+      this.messageHandlers.push(handler);
+      return () => { this.messageHandlers = this.messageHandlers.filter((h) => h !== handler); };
+    }
+    onLatency(handler: ((ms: number) => void) | null): void { this.latencyHandler = handler; }
+    onPongLiveness(): void {}
+    emit(message: any): void {
+      for (const h of [...this.messageHandlers]) h(message);
+    }
+  },
+}));
+
+vi.mock('../src/hooks/useProviderStatus.js', () => ({
+  useProviderStatus: () => ({
+    isProviderConnected: () => true,
+    getRemoteSessions: vi.fn(async () => []),
+    refreshSessions: vi.fn(async () => undefined),
+  }),
+}));
+vi.mock('../src/hooks/useUnreadCounts.js', () => ({ useUnreadCounts: () => new Map() }));
+vi.mock('../src/hooks/usePref.js', () => ({
+  parseString: (v: unknown) => String(v),
+  parseBooleanish: (v: unknown) => v === true,
+  usePref: () => ({ loaded: true, value: '/bin/bash' }),
+}));
+vi.mock('../src/git-status-store.js', () => ({
+  requestSharedChanges: vi.fn(),
+  requestSharedChangesCount: vi.fn(),
+  useSharedGitChanges: () => [],
+  useSharedGitChangesCount: () => 0,
+  subscribeSharedChangesMeta: vi.fn(() => () => {}),
+  clearSharedChangesCache: vi.fn(),
+}));
+vi.mock('../src/watch-bridge.js', () => ({ onWatchCommand: vi.fn(async () => vi.fn()) }));
+vi.mock('../src/watch-projection.js', () => ({
+  watchProjectionStore: {
+    addSubSession: vi.fn(),
+    beginServerSwitch: vi.fn(),
+    getSnapshot: vi.fn(() => ({ sessions: [] })),
+    handleTimelineEvent: vi.fn(),
+    onSessionIdle: vi.fn(),
+    pushDurableEvent: vi.fn(),
+    removeSubSession: vi.fn(),
+    setApiKey: vi.fn(),
+    setCurrentServerId: vi.fn(),
+    setServers: vi.fn(),
+    setSnapshotStatus: vi.fn(),
+    updateFromSessionListWithSubs: vi.fn(),
+    updateSessionState: vi.fn(),
+  },
+}));
+vi.mock('../src/components/ErrorBoundary.js', () => ({ ErrorBoundary: ({ children }: any) => children }));
+vi.mock('../src/components/LanguageSwitcher.js', () => ({ LanguageSwitcher: () => null }));
+vi.mock('../src/components/Sidebar.js', () => ({
+  Sidebar: ({ children }: any) => <div>{children}</div>,
+  loadSidebarCollapsed: vi.fn(() => false),
+  saveSidebarCollapsed: vi.fn(),
+}));
+vi.mock('../src/components/SessionTree.js', () => ({ SessionTree: () => null }));
+vi.mock('../src/components/SessionTabs.js', () => ({
+  SessionTabs: ({ sessions, activeSession, onSelect }: any) => (
+    <div data-testid="session-tabs-stub" data-active-tab={activeSession ?? ''}>
+      {(sessions ?? []).map((s: any) => (
+        <button key={s.name} type="button" data-testid={`tab-pick-${s.name}`} onClick={() => onSelect?.(s.name)}>
+          {s.name}
+        </button>
+      ))}
+    </div>
+  ),
+}));
+vi.mock('../src/components/SubSessionBar.js', () => ({
+  SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
+  SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY: 'rcc_subcard_collapsed_default_v2',
+  SubSessionBar: () => null,
+}));
+vi.mock('../src/components/SubSessionWindow.js', () => ({ SubSessionWindow: () => null }));
+vi.mock('../src/components/StartSubSessionDialog.js', () => ({ StartSubSessionDialog: () => null }));
+vi.mock('../src/components/NewSessionDialog.js', () => ({ NewSessionDialog: () => null }));
+vi.mock('../src/components/ShareSessionDialog.js', () => ({ ShareSessionDialog: () => null }));
+vi.mock('../src/components/DesktopWindowMaximizeButton.js', () => ({ DesktopWindowMaximizeButton: () => null }));
+vi.mock('../src/components/SessionSettingsDialog.js', () => ({ SessionSettingsDialog: () => null, SupervisionSettingsDialog: () => null }));
+vi.mock('../src/components/CloneSessionGroupDialog.js', () => ({ CloneSessionGroupDialog: () => null }));
+vi.mock('../src/components/StartDiscussionDialog.js', () => ({ StartDiscussionDialog: () => null }));
+vi.mock('../src/components/AskQuestionDialog.js', () => ({ AskQuestionDialog: () => null }));
+vi.mock('../src/components/ServerContextMenu.js', () => ({ DeleteServerDialog: () => null, ServerContextMenu: () => null }));
+vi.mock('../src/components/FloatingPanel.js', () => ({ FloatingPanel: ({ children }: any) => <div>{children}</div> }));
+vi.mock('../src/components/SharedContextManagementPanel.js', () => ({ SharedContextManagementPanel: () => null }));
+vi.mock('../src/components/ControlledNodesPanel.js', () => ({ ControlledNodesPanel: () => null }));
+vi.mock('../src/components/ControlledNodeQuickMenu.js', () => ({ ControlledNodeQuickMenu: () => null }));
+vi.mock('../src/components/RemoteDesktopPanel.js', () => ({ RemoteDesktopPanel: () => null }));
+vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({ RemoteDesktopWorkspace: () => null }));
+vi.mock('../src/components/RemoteDesktopWall.js', () => ({ REMOTE_DESKTOP_WALL_WINDOW_ID: 'wall', RemoteDesktopWall: () => null }));
+vi.mock('../src/components/ContextDiagnosticsPanel.js', () => ({ ContextDiagnosticsPanel: () => null }));
+vi.mock('../src/components/NewUserGuide.js', () => ({ NewUserGuide: () => null }));
+vi.mock('../src/components/P2pRingProgress.js', () => ({ P2pRingProgress: () => null }));
+vi.mock('../src/components/SidebarPinnedPanel.js', () => ({ SidebarPinnedPanel: () => null }));
+vi.mock('../src/components/LocalWebPreviewPanel.js', () => ({ LocalWebPreviewPanel: () => null }));
+vi.mock('../src/components/file-browser-lazy.js', () => ({ FileBrowser: () => null }));
+vi.mock('../src/components/pinnedPanelTypes.js', () => ({
+  LOCAL_WEB_PREVIEW_PANEL_TYPE: 'local-web-preview',
+  SHARED_CONTEXT_DIAGNOSTICS_PANEL_TYPE: 'shared-context-diagnostics',
+  SHARED_CONTEXT_MANAGEMENT_PANEL_TYPE: 'shared-context-management',
+}));
+
+const sessionPaneRenderCounts = vi.hoisted(() => new Map<string, number>());
+
+vi.mock('../src/components/SessionPane.js', () => ({
+  SessionPane: ({ serverId, session, isActive }: any) => {
+    const key = `${serverId}:${session.name}:${Boolean(isActive)}`;
+    sessionPaneRenderCounts.set(key, (sessionPaneRenderCounts.get(key) ?? 0) + 1);
+    return (
+      <div
+        data-testid={`pane-${serverId}-${session.name}`}
+        data-active={String(Boolean(isActive))}
+      />
+    );
+  },
+}));
+
+function restRow(name: string, projectName = name) {
+  return {
+    name,
+    project_name: projectName,
+    role: 'brain',
+    state: 'idle',
+    agent_type: 'codex-sdk',
+    runtime_type: 'transport',
+  };
+}
+
+function wsRow(name: string, opts?: { project?: string; incognito?: boolean }) {
+  return {
+    name,
+    project: opts?.project ?? name,
+    role: 'brain',
+    state: 'idle',
+    agentType: 'codex-sdk',
+    runtimeType: 'transport',
+    ...(opts?.incognito ? { incognito: true } : {}),
+  };
+}
+
+async function waitForLatestWs(minCount = 1) {
+  await waitFor(() => {
+    expect(wsInstances.length).toBeGreaterThanOrEqual(minCount);
+    const latest = wsInstances.at(-1);
+    expect(latest && latest.messageHandlers.length > 0).toBe(true);
+  });
+  return wsInstances.at(-1)!;
+}
+
+describe('Server switch tab restoration race', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+    localStorage.clear();
+    sessionStorage.clear();
+    wsInstances.length = 0;
+    sessionPaneRenderCounts.clear();
+    fetchMeMock.mockResolvedValue({ id: 'user-1', is_admin: true, display_name: 'Ada', username: 'ada', has_password: true });
+    fetchAuthAccountsMock.mockResolvedValue({ accounts: [], companionAccounts: [], maxAccounts: 5 });
+    fetchCompanionTokensMock.mockResolvedValue(undefined);
+    listControllableMachinesMock.mockResolvedValue([]);
+    discoverSharedEntriesMock.mockResolvedValue([]);
+    listManagedSharesForServerMock.mockResolvedValue([]);
+    listP2pRunsMock.mockResolvedValue([]);
+    getUserPrefMock.mockResolvedValue(null);
+    saveUserPrefMock.mockResolvedValue(undefined);
+    fetchTimelineHistoryHttpMock.mockResolvedValue(null);
+    fetchTimelineTextTailHttpMock.mockResolvedValue(null);
+    listSubSessionsMock.mockResolvedValue([]);
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({} as CanvasRenderingContext2D);
+  });
+
+  afterEach(async () => {
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  it('upgrades a temporary fallback tab to the remembered tab when REST later delivers the full list after A -> B -> A switch', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_a_target');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_target');
+    writeServerSession('srv-b', 'deck_b_only');
+
+    let returnToSrvACount = 0;
+    let resolveDelayedSrvARest!: (val: { sessions: ReturnType<typeof restRow>[] }) => void;
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        returnToSrvACount += 1;
+        if (returnToSrvACount === 1) {
+          return Promise.resolve({
+            sessions: [restRow('deck_a_fallback', 'Fallback'), restRow('deck_a_target', 'Target')],
+          });
+        }
+        return new Promise((resolve) => { resolveDelayedSrvARest = resolve; });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Switch to srv-b and overwrite srv-a cached session list with an incomplete snapshot lacking deck_a_target
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_a_fallback', project: 'Fallback', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeServerSession('srv-a', 'deck_a_target');
+
+    // Switch back to srv-a -> initial render falls back to deck_a_fallback
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_fallback')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_a_target');
+
+    // Delayed REST delivers complete list containing deck_a_target -> MUST restore deck_a_target
+    await act(async () => {
+      resolveDelayedSrvARest({
+        sessions: [restRow('deck_a_fallback', 'Fallback'), restRow('deck_a_target', 'Target')],
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_a_target');
+  }, 15_000);
+
+  it('upgrades from incomplete cache AND incomplete REST fallback once authoritative WS session_list delivers remembered tab', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_a_target');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_target');
+    writeServerSession('srv-b', 'deck_b_only');
+
+    let returnToSrvACount = 0;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        returnToSrvACount += 1;
+        if (returnToSrvACount === 1) {
+          return Promise.resolve({
+            sessions: [restRow('deck_a_fallback', 'Fallback'), restRow('deck_a_target', 'Target')],
+          });
+        }
+        // Simulate partial REST response missing deck_a_target
+        return Promise.resolve({ sessions: [restRow('deck_a_fallback', 'Fallback')] });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    await waitForLatestWs(1);
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Switch to srv-b
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitForLatestWs(2);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Incomplete cache + partial REST for srv-a
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_a_fallback', project: 'Fallback', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeServerSession('srv-a', 'deck_a_target');
+
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    const wsReturnA = await waitForLatestWs(3);
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_fallback')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Authoritative WS session_list delivers full list -> MUST upgrade from fallback to deck_a_target
+    await act(async () => {
+      wsReturnA.connected = true;
+      wsReturnA.emit({
+        type: 'session_list',
+        sessions: [wsRow('deck_a_fallback', { project: 'Fallback' }), wsRow('deck_a_target', { project: 'Target' })],
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_a_target');
+  }, 15_000);
+
+  it('restores remembered tab when stale cached fallback is removed in authoritative WS session_list', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_a_target');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_target');
+    writeServerSession('srv-b', 'deck_b_only');
+
+    let returnToSrvACount = 0;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        returnToSrvACount += 1;
+        if (returnToSrvACount === 1) {
+          return Promise.resolve({
+            sessions: [restRow('deck_a_fallback', 'Fallback'), restRow('deck_a_target', 'Target')],
+          });
+        }
+        return Promise.resolve({ sessions: [] });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    await waitForLatestWs(1);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitForLatestWs(2);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Cached session is a stale deleted session that does not exist on the daemon anymore
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_stale_deleted', project: 'Stale', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeServerSession('srv-a', 'deck_a_target');
+
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    const wsReturnA = await waitForLatestWs(3);
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_stale_deleted')?.getAttribute('data-active')).toBe('true');
+    });
+
+    await act(async () => {
+      wsReturnA.connected = true;
+      wsReturnA.emit({
+        type: 'session_list',
+        sessions: [wsRow('deck_a_fallback', { project: 'Fallback' }), wsRow('deck_a_target', { project: 'Target' })],
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+  }, 15_000);
+
+  it('preserves explicit user tab click made before authoritative REST/WS session_list arrives', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_a_target');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_target');
+    writeServerSession('srv-b', 'deck_b_only');
+
+    let returnToSrvACount = 0;
+    let resolveDelayedSrvARest!: (val: { sessions: ReturnType<typeof restRow>[] }) => void;
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        returnToSrvACount += 1;
+        if (returnToSrvACount === 1) {
+          return Promise.resolve({
+            sessions: [restRow('deck_a_fallback', 'Fallback'), restRow('deck_a_manual_click', 'Clicked'), restRow('deck_a_target', 'Target')],
+          });
+        }
+        return new Promise((resolve) => { resolveDelayedSrvARest = resolve; });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    await waitForLatestWs(1);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitForLatestWs(2);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_a_fallback', project: 'Fallback', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_a_manual_click', project: 'Clicked', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeServerSession('srv-a', 'deck_a_target');
+
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    const wsReturnA = await waitForLatestWs(3);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_fallback')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // User clicks deck_a_manual_click BEFORE REST or WS arrives
+    fireEvent.click(view.getByTestId('tab-pick-deck_a_manual_click'));
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_manual_click')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_a_manual_click');
+
+    // Late REST + WS arrive with deck_a_target -> user's explicit click MUST remain selected
+    await act(async () => {
+      resolveDelayedSrvARest({
+        sessions: [restRow('deck_a_fallback', 'Fallback'), restRow('deck_a_manual_click', 'Clicked'), restRow('deck_a_target', 'Target')],
+      });
+    });
+    await act(async () => {
+      wsReturnA.connected = true;
+      wsReturnA.emit({
+        type: 'session_list',
+        sessions: [
+          wsRow('deck_a_fallback', { project: 'Fallback' }),
+          wsRow('deck_a_manual_click', { project: 'Clicked' }),
+          wsRow('deck_a_target', { project: 'Target' }),
+        ],
+      });
+    });
+
+    await new Promise((r) => setTimeout(r, 20));
+    expect(view.queryByTestId('pane-srv-a-deck_a_manual_click')?.getAttribute('data-active')).toBe('true');
+    expect(readServerSession('srv-a')).toBe('deck_a_manual_click');
+  }, 15_000);
+
+  it('stays safely on fallback without re-triggering selection when remembered tab is genuinely absent from complete WS session_list', async () => {
+    history.replaceState(null, '', '/#/srv-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_deleted');
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_a_fallback', project: 'Fallback', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 }],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_a_fallback', 'Fallback')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    const ws = await waitForLatestWs(1);
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_fallback')?.getAttribute('data-active')).toBe('true');
+    });
+
+    await act(async () => {
+      ws.connected = true;
+      ws.emit({ type: 'session_list', sessions: [wsRow('deck_a_fallback', { project: 'Fallback' })] });
+      ws.emit({ type: 'session_list', sessions: [wsRow('deck_a_fallback', { project: 'Fallback' })] });
+    });
+
+    expect(view.queryByTestId('pane-srv-a-deck_a_fallback')?.getAttribute('data-active')).toBe('true');
+    // Fallback never overwrites the remembered tab in storage
+    expect(readServerSession('srv-a')).toBe('deck_a_deleted');
+  }, 15_000);
+
+  it('restores remembered incognito tab once WS session_list delivers it after switching back', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_a_normal');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_normal');
+    writeServerSession('srv-b', 'deck_b_only');
+
+    let srvARestCount = 0;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        srvARestCount += 1;
+        return Promise.resolve({ sessions: [restRow('deck_a_normal', 'Normal')] });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    const ws1 = await waitForLatestWs(1);
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_normal')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Receive an incognito session on srv-a and click it
+    await act(async () => {
+      ws1.connected = true;
+      ws1.emit({
+        type: 'session_list',
+        sessions: [
+          wsRow('deck_a_normal', { project: 'Normal' }),
+          wsRow('deck_a_incog', { project: 'Incog', incognito: true }),
+        ],
+      });
+    });
+
+    const incogTab = await waitFor(() => {
+      const btn = view.queryByTestId('tab-pick-deck_a_incog') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+    fireEvent.click(incogTab);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_incog')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Switch to srv-b (remembering deck_a_incog in incognitoActiveSessionByServerRef),
+    // then clear cached incognito list before switching back so return initially falls back to deck_a_normal
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitForLatestWs(2);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Simulate daemon/WS reconnect not having incognito cached in REST (only normal session in REST/cache)
+    // Note: if incognitoMainSessionsByServerRef already retains it across switch, switch back still preserves it;
+    // either way, once WS session_list arrives with deck_a_incog it remains/restores as active without leaking into hash.
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    const wsReturnA = await waitForLatestWs(3);
+
+    await act(async () => {
+      wsReturnA.connected = true;
+      wsReturnA.emit({
+        type: 'session_list',
+        sessions: [
+          wsRow('deck_a_normal', { project: 'Normal' }),
+          wsRow('deck_a_incog', { project: 'Incog', incognito: true }),
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_incog')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(srvARestCount).toBeGreaterThanOrEqual(2);
+    expect(window.location.hash).not.toContain('deck_a_incog');
+  }, 15_000);
+
+  it('recovers remembered tab across empty cache, rapid A -> B -> A before B REST settles, partial REST fallback, and full WS session_list', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_a_target');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_target');
+
+    let returnToSrvACount = 0;
+    let resolvePendingB!: (val: { sessions: ReturnType<typeof restRow>[] }) => void;
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        returnToSrvACount += 1;
+        if (returnToSrvACount === 1) {
+          return Promise.resolve({
+            sessions: [restRow('deck_a_fallback', 'Fallback'), restRow('deck_a_target', 'Target')],
+          });
+        }
+        return Promise.resolve({ sessions: [restRow('deck_a_fallback', 'Fallback')] });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return new Promise((resolve) => { resolvePendingB = resolve; });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    await waitForLatestWs(1);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Rapid A -> B -> A before Server B REST resolves, with empty cache for srv-a
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitForLatestWs(2);
+
+    localStorage.removeItem('rcc_sessions_cache_srv-a');
+    writeServerSession('srv-a', 'deck_a_target');
+
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    const wsReturnA = await waitForLatestWs(3);
+
+    // Late Server B REST resolves after user returned to A -> must be ignored
+    await act(async () => {
+      resolvePendingB({ sessions: [restRow('deck_b_only', 'B')] });
+    });
+
+    // Partial REST for srv-a lands on fallback deck_a_fallback without poisoning remembered state
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_fallback')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_a_target');
+
+    // Authoritative WS session_list delivers deck_a_target -> MUST restore deck_a_target
+    await act(async () => {
+      wsReturnA.connected = true;
+      wsReturnA.emit({
+        type: 'session_list',
+        sessions: [wsRow('deck_a_fallback', { project: 'Fallback' }), wsRow('deck_a_target', { project: 'Target' })],
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_a_target');
+  }, 15_000);
+});
