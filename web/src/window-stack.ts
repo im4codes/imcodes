@@ -118,8 +118,8 @@ function sameMeta(a: DesktopWindowMeta, b: DesktopWindowMeta): boolean {
  */
 export class MutableDesktopWindowStack {
   private readonly entries = new Map<string, InternalEntry>();
-  private nextRootOrder = 1;
-  private nextChildOrder = 1;
+  private nextRootOrder = 0;
+  private nextChildOrder = 0;
 
   /**
    * Idempotent register. Returns true iff the entry was newly added OR an
@@ -138,8 +138,8 @@ export class MutableDesktopWindowStack {
     this.entries.set(id, {
       id,
       meta: { ...meta },
-      order: isChild ? 0 : this.nextRootOrder++,
-      childOrder: isChild ? this.nextChildOrder++ : 0,
+      order: isChild ? 0 : ++this.nextRootOrder,
+      childOrder: isChild ? ++this.nextChildOrder : 0,
     });
     return true;
   }

@@ -1634,7 +1634,7 @@ vi.mock('../src/components/SharedContextManagementPanel.js', () => ({
   ),
 }));
 vi.mock('../src/components/ControlledNodesPanel.js', () => ({
-  ControlledNodesPanel: ({ onOpenRemoteDesktop, onOpenRemoteDesktopWall, onOpenMachineTerminal, onConnectById, initialTab, initialTabNonce }: any) => (
+  ControlledNodesPanel: ({ onOpenRemoteDesktop, onOpenRemoteDesktopWall, onOpenTerminal, onConnectById, initialTab, initialTabNonce }: any) => (
     <div
       data-testid="controlled-nodes-mock"
       data-initial-tab={initialTab ?? 'machines'}
@@ -1650,7 +1650,7 @@ vi.mock('../src/components/ControlledNodesPanel.js', () => ({
         accessRole: 'owner',
         capabilities: [],
       })}>controlled-nodes-panel</button>
-      <button onClick={() => onOpenMachineTerminal?.({
+      <button onClick={() => onOpenTerminal?.({
         serverId: 'term-1',
         refName: 'term-ref',
         displayName: 'Terminal One',
@@ -4057,14 +4057,19 @@ describe('App shell', () => {
     });
 
     // Focusing AI Desk brings AI Desk to front; re-opening terminal brings terminal back to front
-    fireEvent.mouseDown(aiDeskPanel);
+    const focusAiDesk = () => {
+      const btn = Array.from(aiDeskPanel.querySelectorAll('button')).find((b) => b.textContent === 'floating-focus');
+      expect(btn).toBeTruthy();
+      fireEvent.click(btn!);
+    };
+    focusAiDesk();
     await waitFor(() => expect(aiDeskZ()).toBeGreaterThan(terminalZ()));
 
     fireEvent.click(screen.getByText('controlled-nodes-terminal'));
     await waitFor(() => expect(terminalZ()).toBeGreaterThan(aiDeskZ()));
 
     // Focus AI Desk above terminal, then close last tab: AI Desk rank must drop back from 7020 -> 7010 (entry removed)
-    fireEvent.mouseDown(aiDeskPanel);
+    focusAiDesk();
     await waitFor(() => expect(aiDeskZ()).toBe(7020));
     fireEvent.click(screen.getByText('machine-terminal-close-tab'));
     await waitFor(() => {
@@ -4075,8 +4080,8 @@ describe('App shell', () => {
     // Re-open terminal, focus AI Desk above it, then close panel directly: AI Desk drops back from 7020 -> 7010
     fireEvent.click(screen.getByText('controlled-nodes-terminal'));
     await waitFor(() => expect(terminalZ()).toBeGreaterThan(aiDeskZ()));
-    fireEvent.mouseDown(aiDeskPanel);
-    await waitFor(() => expect(aiDeskZ()).toBe(7020));
+    focusAiDesk();
+    await waitFor(() => expect({ ai: aiDeskZ(), term: terminalZ() }).toEqual({ ai: 7020, term: 7010 }));
     fireEvent.click(screen.getByText('machine-terminal-close'));
     await waitFor(() => {
       expect(screen.queryByTestId('machine-terminal-panel')).toBeNull();
