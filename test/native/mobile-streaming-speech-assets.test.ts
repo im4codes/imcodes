@@ -329,21 +329,27 @@ describe('Qwen3-ASR mobile assets', () => {
       ios.indexOf('private func installTapAndStartOnAudioQueue('),
     );
     expect(prewarmBody).not.toContain('setActive(true)');
-    expect(prewarmBody).toMatch(/if audioSessionActive \{\s*preferBuiltInMicIfAvailable\(session: session\)\s*\}/);
+    expect(prewarmBody).toMatch(/guard session\.recordPermission == \.granted, audioSessionActive else \{ return \}\s*preferBuiltInMicIfAvailable\(session: session\)/);
+    const resetHelperBody = ios.slice(
+      ios.indexOf('private func resetStaleEngineAndConfigureSessionOnAudioQueue('),
+      ios.indexOf('private func activateAudioSessionForCaptureOnAudioQueue('),
+    );
+    const resetCfgIdx = resetHelperBody.indexOf('try configureAudioSessionCategoryIfNeeded(session: session)');
+    const resetMicIdx = resetHelperBody.indexOf('preferBuiltInMicIfAvailable(session: session)');
+    expect(resetCfgIdx).toBeGreaterThanOrEqual(0);
+    expect(resetMicIdx).toBeGreaterThan(resetCfgIdx);
     const startAudioBody = ios.slice(
-      ios.indexOf('try self.configureAudioSessionCategoryIfNeeded(session: session)'),
+      ios.indexOf('try self.resetStaleEngineAndConfigureSessionOnAudioQueue(session: session)'),
       ios.indexOf('self.coordinator.markStarted(owner: owner)'),
     );
-    const cfgIdx = startAudioBody.indexOf('try self.configureAudioSessionCategoryIfNeeded(session: session)');
-    const micBeforeIdx = startAudioBody.indexOf('self.preferBuiltInMicIfAvailable(session: session)');
+    const cfgIdx = startAudioBody.indexOf('try self.resetStaleEngineAndConfigureSessionOnAudioQueue(session: session)');
     const activeIdx = startAudioBody.indexOf('try session.setActive(true)');
     const micAfterIdx = startAudioBody.indexOf('self.preferBuiltInMicIfAvailable(session: session)', activeIdx);
     const activeCloseIdx = startAudioBody.indexOf('\n                    }', activeIdx);
     const gainIdx = startAudioBody.indexOf('session.isInputGainSettable');
     const tapIdx = startAudioBody.indexOf('try self.installTapAndStartOnAudioQueue(owner: owner)');
     expect(cfgIdx).toBeGreaterThanOrEqual(0);
-    expect(micBeforeIdx).toBeGreaterThan(cfgIdx);
-    expect(activeIdx).toBeGreaterThan(micBeforeIdx);
+    expect(activeIdx).toBeGreaterThan(cfgIdx);
     expect(micAfterIdx).toBeGreaterThan(activeIdx);
     expect(activeCloseIdx).toBeGreaterThan(micAfterIdx);
     expect(gainIdx).toBeGreaterThan(activeCloseIdx);
@@ -377,7 +383,7 @@ describe('Qwen3-ASR mobile assets', () => {
     );
     expect(cancelWatchdogBody).not.toContain('rawPcm');
     expect(ios).not.toContain('if self.engine?.isRunning == true { call.resolve(); return }');
-    expect(ios).toContain('self.endCapture(nil, deactivateSession: false)');
+    expect(ios).toContain('self.endCapture(nil, deactivateSession: false, forceTeardown: true)');
     expect(ios).toContain('.AVAudioEngineConfigurationChange');
     expect(ios).toContain('AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: capacity)');
     expect(ios).not.toContain('AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity)');
