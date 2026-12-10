@@ -19,6 +19,8 @@ import {
   __clearPersistedTimelineSnapshotsForTests,
   __flushTimelineSnapshotsBeforeFreezeForTests,
   __getTimelineCacheForTests,
+  __getVerifiedTimelineCursorForTests,
+  __getUnverifiedLiveEventIdsForTests,
   __getTimelineCacheKeysForTests,
   __getTimelineSnapshotBookkeepingKeysForTests,
   __mergeTimelineEventsForTests,
@@ -5836,6 +5838,381 @@ describe('useTimeline window-isolated cache bounds', () => {
       getRecentSpy.mockRestore();
       putEventsSpy.mockRestore();
       fetchHistorySpy.mockReset();
+    }
+  });
+
+  it('counterexample (P0 #1): persists full WS HISTORY/REPLAY and HTTP batches upfront, flushes cache on mid-drain unmount, and never advances verifiedCursor past unapplied chunks', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-hist-abort-1');
+    const sendReplayRequest = vi.fn().mockReturnValue('req-replay-abort-1');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest,
+      sendTimelineRequest: sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+      sendReplayRequest,
+    } as unknown as WsClient;
+
+    const renderHarness = (sessionName: string) => {
+      let current: ReturnType<typeof useTimeline> | null = null;
+      function Harness() {
+        current = useTimeline(sessionName, ws, 'srv', { isActiveSession: true, isVisible: true });
+        return null;
+      }
+      const view = render(h(Harness, null));
+      return { view, get: () => current };
+    };
+
+    try {
+      // A. WS HISTORY: 25 events arrive; unmount immediately after chunk 1 ([15..24]) before setTimeout(0) runs [0..14]
+      const h1 = renderHarness('deck_abort_hist');
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+      const histEvents = Array.from({ length: 25 }, (_, i) => ({
+        eventId: `ah-${i}`,
+        sessionId: 'deck_abort_hist',
+        ts: 100 + i,
+        epoch: 1,
+        seq: i + 1,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `ah-${i}` },
+      }));
+      putEventsSpy.mockClear();
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_abort_hist',
+            requestId: 'req-hist-abort-1',
+            epoch: 1,
+            events: histEvents,
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      // Immediately after synchronous chunk 1: only newest 10 in state, ALL 25 already sent to IDB putEvents, cursor NOT yet at seq 25!
+      expect(h1.get()?.events).toHaveLength(10);
+      expect(putEventsSpy.mock.calls.flatMap((c) => c[0]).map((e) => e.eventId)).toContain('ah-0');
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_hist')).toBeUndefined();
+
+      // Unmount before macrotask chunk 2 fires -> flushRemainingToCache folds [0..14] into eventsCache without cursor overshoot
+      h1.view.unmount();
+      vi.useRealTimers();
+      expect(__getTimelineCacheForTests('srv:deck_abort_hist')).toHaveLength(25);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_hist')).toBeUndefined();
+
+      sendTimelineHistoryRequest.mockClear();
+      const h1Reopen = renderHarness('deck_abort_hist');
+      expect(h1Reopen.get()?.events).toHaveLength(25);
+      expect(h1Reopen.get()?.events[0]?.eventId).toBe('ah-0');
+      expect(h1Reopen.get()?.events[24]?.eventId).toBe('ah-24');
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      expect(sendTimelineHistoryRequest.mock.calls[0]?.[2]).toBeUndefined();
+      h1Reopen.view.unmount();
+
+      // B. WS REPLAY: pre-seed seq 1..2, then receive 25 replay events (seq 10..34) -> unmount after chunk 1
+      const h2 = renderHarness('deck_abort_replay');
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_abort_replay',
+            requestId: 'req-hist-abort-1',
+            epoch: 1,
+            events: [
+              { eventId: 'ar-base-1', sessionId: 'deck_abort_replay', ts: 1, epoch: 1, seq: 1, source: 'daemon', confidence: 'high', type: 'user.message', payload: { text: '1' } },
+              { eventId: 'ar-base-2', sessionId: 'deck_abort_replay', ts: 2, epoch: 1, seq: 2, source: 'daemon', confidence: 'high', type: 'assistant.text', payload: { text: '2' } },
+            ],
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      await waitFor(() => expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_replay')?.seq).toBe(2));
+
+      vi.useFakeTimers();
+      putEventsSpy.mockClear();
+      const replayBatch = Array.from({ length: 25 }, (_, i) => ({
+        eventId: `ar-rep-${i}`,
+        sessionId: 'deck_abort_replay',
+        ts: 100 + i,
+        epoch: 1,
+        seq: 10 + i,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `rep-${i}` },
+      }));
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.REPLAY,
+            sessionName: 'deck_abort_replay',
+            epoch: 1,
+            events: replayBatch,
+            truncated: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      expect(putEventsSpy.mock.calls.flatMap((c) => c[0]).map((e) => e.eventId)).toContain('ar-rep-0');
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_replay')?.seq).toBe(2);
+      h2.view.unmount();
+      vi.useRealTimers();
+      expect(__getTimelineCacheForTests('srv:deck_abort_replay')).toHaveLength(27);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_replay')?.seq).toBe(2);
+
+      // C. HTTP applyRecoveredEvents: 45 recovered events -> unmount after chunk 1 before setTimeout(0) yields
+      const h3 = renderHarness('deck_abort_http');
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+      let resolveHttp!: (v: { events: TimelineEvent[]; epoch: number; hasMore: boolean }) => void;
+      fetchHistorySpy.mockImplementationOnce(() => new Promise((res) => { resolveHttp = res; }));
+      const httpBatch = Array.from({ length: 45 }, (_, i) => ({
+        eventId: `ahttp-${i}`,
+        sessionId: 'deck_abort_http',
+        ts: 500 + i,
+        epoch: 1,
+        seq: 500 + i,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `ahttp-${i}` },
+      }));
+      act(() => {
+        h3.get()?.forceRefresh();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      putEventsSpy.mockClear();
+      await act(async () => {
+        resolveHttp({ events: httpBatch, epoch: 1, hasMore: false });
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      expect(putEventsSpy.mock.calls.flatMap((c) => c[0]).map((e) => e.eventId)).toContain('ahttp-0');
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_http')).toBeUndefined();
+      h3.view.unmount();
+      vi.useRealTimers();
+      expect(__getTimelineCacheForTests('srv:deck_abort_http')).toHaveLength(45);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_abort_http')).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      fetchHistorySpy.mockReset();
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('counterexample (P0 #2): applies forward chronological transport.queue.snapshot -> delivery across yielded chunks so queue state converges without delivery_without_baseline', async () => {
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-queue-chunk');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest,
+      sendTimelineRequest: sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_queue_chunk_order', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      // Chunk 2 (oldest [0..4]): transport.queue.snapshot adding pending cmd-cross-chunk
+      // Chunk 1 (newest [5..14]): transport.queue.delivery clearing cmd-cross-chunk
+      const filler = Array.from({ length: 13 }, (_, i) => ({
+        eventId: `q-mid-${i}`,
+        sessionId: 'deck_queue_chunk_order',
+        ts: 20 + i,
+        epoch: 1,
+        seq: 20 + i,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `mid-${i}` },
+      }));
+      const batch: TimelineEvent[] = [
+        {
+          eventId: 'q-snap-1',
+          sessionId: 'deck_queue_chunk_order',
+          ts: 10,
+          epoch: 1,
+          seq: 10,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'transport.queue.snapshot',
+          payload: {
+            type: 'transport.queue.snapshot',
+            sessionName: 'deck_queue_chunk_order',
+            queueEpoch: 'eq-1',
+            queueAuthorityId: 'auth-1',
+            pendingMessageVersion: 1,
+            pendingMessageEntries: [
+              {
+                clientMessageId: 'cmd-cross-chunk',
+                text: 'queued across chunk',
+                status: 'queued',
+                placement: 'normal',
+                ordinal: 0,
+                createdAt: 10,
+                updatedAt: 10,
+              },
+            ],
+            failedMessageEntries: [],
+            source: 'test',
+          },
+        } as unknown as TimelineEvent,
+        ...filler,
+        {
+          eventId: 'q-deliv-1',
+          sessionId: 'deck_queue_chunk_order',
+          ts: 50,
+          epoch: 1,
+          seq: 50,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'transport.queue.delivery',
+          payload: {
+            type: 'transport.queue.delivery',
+            sessionName: 'deck_queue_chunk_order',
+            clientMessageId: 'cmd-cross-chunk',
+            queueEpoch: 'eq-1',
+            queueAuthorityId: 'auth-1',
+            pendingMessageVersion: 2,
+            deliveryFrameId: 'df-1',
+            deliveryFrameVersion: 2,
+          },
+        } as unknown as TimelineEvent,
+      ];
+
+      act(() => {
+        hookResult?.addOptimisticUserMessage('queued across chunk', 'cmd-cross-chunk', { queueAppend: true });
+      });
+
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_queue_chunk_order',
+            requestId: 'req-queue-chunk',
+            epoch: 1,
+            events: batch,
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      // Immediately after newest chunk 1 AND after chunk 2 completes: snapshot -> delivery already converged forward, so cmd-cross-chunk never flips back to queued: true!
+      const optAfterChunk1 = hookResult?.events.find((e) => e.payload.commandId === 'cmd-cross-chunk');
+      expect(optAfterChunk1?.payload.pending).toBe(false);
+      expect(optAfterChunk1?.payload.acked).toBe(true);
+      expect(optAfterChunk1?.payload.queued).toBeUndefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      const optAfterChunk2 = hookResult?.events.find((e) => e.payload.commandId === 'cmd-cross-chunk');
+      expect(optAfterChunk2?.payload.pending).toBe(false);
+      expect(optAfterChunk2?.payload.acked).toBe(true);
+      expect(optAfterChunk2?.payload.queued).toBeUndefined();
+      expect(hookResult?.events.some((e) => e.eventId === 'q-mid-0')).toBe(true);
+      expect(hookResult?.events.some((e) => e.eventId === 'q-mid-12')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+    }
+  });
+
+  it('counterexample (P0 #3): preserves unverified live event markers (>120 and <=400) across routine iOS hide/background-trim so unverified events never promote to verified cursor', async () => {
+    const prevPlatform = document.documentElement.getAttribute('data-native-platform');
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-unverified');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn(() => () => {}),
+      sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    document.documentElement.setAttribute('data-native-platform', 'ios');
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_unverified_160', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      for (let i = 0; i < 160; i += 1) {
+        ingestTimelineEventForCache({
+          eventId: `unv-live-${i}`,
+          sessionId: 'deck_unverified_160',
+          ts: 1000 + i,
+          epoch: 1,
+          seq: 1000 + i,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: `live-${i}` },
+        }, 'srv', { live: true });
+      }
+      await waitFor(() => expect(hookResult?.events).toHaveLength(160));
+      expect(__getUnverifiedLiveEventIdsForTests('srv:deck_unverified_160')).toHaveLength(160);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_unverified_160')).toBeUndefined();
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new CustomEvent('imcodes:background-trim'));
+
+      // All 160 events remain in cache AND retain unverified status -> still no verified cursor derived from unverified live events!
+      expect(__getTimelineCacheForTests('srv:deck_unverified_160')).toHaveLength(160);
+      expect(__getUnverifiedLiveEventIdsForTests('srv:deck_unverified_160')).toHaveLength(160);
+      expect(__getVerifiedTimelineCursorForTests('srv:deck_unverified_160')).toBeUndefined();
+
+      sendTimelineHistoryRequest.mockClear();
+      view.unmount();
+      const reopenView = render(h(Harness, null));
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      expect(sendTimelineHistoryRequest.mock.calls[0]?.[2]).toBeUndefined();
+      reopenView.unmount();
+    } finally {
+      view.unmount();
+      getRecentSpy.mockRestore();
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+      if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
+      else document.documentElement.setAttribute('data-native-platform', prevPlatform);
     }
   });
 });

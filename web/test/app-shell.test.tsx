@@ -24668,6 +24668,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
           sessions: [
             base,
             { ...base, name: 'deck_beta_brain', project_name: 'Beta', label: 'Beta Brain', project_dir: '/work/beta' },
+            { ...base, name: 'deck_gamma_brain', project_name: 'Gamma', label: 'Gamma Brain', project_dir: '/work/gamma' },
           ],
         };
       }
@@ -24698,6 +24699,18 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         label: 'Beta Sub',
         description: 'Beta sub',
         cwd: '/work/beta',
+        type: 'codex-sdk',
+        runtimeType: 'transport',
+        state: 'idle',
+        serverId: 'srv-1',
+      },
+      {
+        id: 'sub-c',
+        sessionName: 'deck_sub_gamma',
+        parentSession: 'deck_gamma_brain',
+        label: 'Gamma Sub',
+        description: 'Gamma sub',
+        cwd: '/work/gamma',
         type: 'codex-sdk',
         runtimeType: 'transport',
         state: 'idle',
@@ -24763,6 +24776,38 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await waitFor(() => {
         expect(screen.queryByTestId('sub-session-window-sub-b')).toBeNull();
         expect(screen.getByTestId('sub-session-window-sub-a')).toBeTruthy();
+      });
+
+      // Verify 3-tab LRU recency: open sub-b, open sub-c, revisit tab A (sub-a moves to MRU!),
+      // then switch to tab B (sub-b active; sub-a is more recent than sub-c) -> routine hide keeps sub-a & sub-b, prunes stale sub-c!
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await screen.findByTestId('session-pane-deck_beta_brain', undefined, { timeout: 5000 });
+      await screen.findByTestId('sub-session-window-sub-b', undefined, { timeout: 5000 });
+
+      fireEvent.click(screen.getByText('tabs-select-deck_gamma_brain'));
+      await screen.findByTestId('session-pane-deck_gamma_brain', undefined, { timeout: 5000 });
+      fireEvent.click(await screen.findByText('subbar-open-sub-c'));
+      await screen.findByTestId('sub-session-window-sub-c', undefined, { timeout: 5000 });
+
+      // Re-activate already-retained tab alpha -> moves sub-a to MRU tail ahead of sub-c
+      fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
+      await screen.findByTestId('session-pane-deck_alpha_brain', undefined, { timeout: 5000 });
+      await screen.findByTestId('sub-session-window-sub-a', undefined, { timeout: 5000 });
+
+      // Switch to beta -> active: sub-b; hidden: sub-c (older) then sub-a (MRU)
+      fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      await screen.findByTestId('session-pane-deck_beta_brain', undefined, { timeout: 5000 });
+      await screen.findByTestId('sub-session-window-sub-b', undefined, { timeout: 5000 });
+
+      Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId('sub-session-window-sub-c')).toBeNull();
+        expect(screen.getByTestId('sub-session-window-sub-a')).toBeTruthy();
+        expect(screen.getByTestId('sub-session-window-sub-b')).toBeTruthy();
       });
 
       // 3. Explicit server selection triggers prewarm capped at limit: 2

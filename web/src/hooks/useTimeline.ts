@@ -1021,6 +1021,7 @@ const pendingTimelineSnapshotTails = new Map<string, TimelineEvent[]>();
 const pendingTimelineSnapshotTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const lastWrittenTimelineSnapshotTails = new Map<string, TimelineEvent[]>();
 let prewarmGeneration = 0;
+let timelineCacheEpoch = 0;
 const prewarmInFlightByKey = new Map<string, Promise<boolean>>();
 const prewarmSettledEmptyKeys = new Set<string>();
 const DEFAULT_PREWARM_TARGET_LIMIT = 32;
@@ -1979,7 +1980,11 @@ function notifyTimelineCacheCompacted(cacheKey: string, compactedEvents: Timelin
   for (const listener of [...listeners]) listener(compactedEvents);
 }
 
-function trimUnverifiedLiveIdsToRetained(cacheKey: string, retainedIds?: ReadonlySet<string>): void {
+function trimUnverifiedLiveIdsToRetained(
+  cacheKey: string,
+  retainedIds?: ReadonlySet<string>,
+  tailLimit = MAX_MOBILE_MEMORY_WARNING_TAIL,
+): void {
   const unverified = unverifiedLiveEventIdsByCacheKey.get(cacheKey);
   if (!unverified || unverified.size === 0) return;
   if (retainedIds) {
@@ -1987,8 +1992,8 @@ function trimUnverifiedLiveIdsToRetained(cacheKey: string, retainedIds?: Readonl
       if (!retainedIds.has(id)) unverified.delete(id);
     }
   }
-  if (unverified.size > MAX_MOBILE_MEMORY_WARNING_TAIL) {
-    const overflow = unverified.size - MAX_MOBILE_MEMORY_WARNING_TAIL;
+  if (unverified.size > tailLimit) {
+    const overflow = unverified.size - tailLimit;
     let dropped = 0;
     for (const id of unverified) {
       if (dropped >= overflow) break;
@@ -2007,16 +2012,16 @@ function compactSubscribedTimelineCaches(tailLimit: number): void {
       eventsCache.set(key, trimmed);
       getTimelineStore(key).replace(trimmed, undefined, undefined, tailLimit);
       lastWrittenTimelineSnapshotTails.delete(key);
-      trimUnverifiedLiveIdsToRetained(key, new Set(trimmed.map((e) => e.eventId)));
+      trimUnverifiedLiveIdsToRetained(key, new Set(trimmed.map((e) => e.eventId)), tailLimit);
       compactedEventsByKey.set(key, trimmed);
     } else {
-      trimUnverifiedLiveIdsToRetained(key);
+      trimUnverifiedLiveIdsToRetained(key, new Set(cached.map((e) => e.eventId)), tailLimit);
     }
   }
   for (const key of compactSubscribedTimelineStores(tailLimit)) {
     const storeEvents = getTimelineStore(key).getSnapshot().events;
     lastWrittenTimelineSnapshotTails.delete(key);
-    trimUnverifiedLiveIdsToRetained(key, new Set(storeEvents.map((e) => e.eventId)));
+    trimUnverifiedLiveIdsToRetained(key, new Set(storeEvents.map((e) => e.eventId)), tailLimit);
     if (!compactedEventsByKey.has(key)) {
       compactedEventsByKey.set(key, storeEvents);
     }
@@ -2025,7 +2030,12 @@ function compactSubscribedTimelineCaches(tailLimit: number): void {
     if (!eventsCache.has(key) && !hasTimelineStoreSubscribers(key)) {
       unverifiedLiveEventIdsByCacheKey.delete(key);
     } else {
-      trimUnverifiedLiveIdsToRetained(key);
+      const retainedSource = eventsCache.get(key) ?? getTimelineStore(key).getSnapshot().events;
+      trimUnverifiedLiveIdsToRetained(
+        key,
+        retainedSource.length > 0 ? new Set(retainedSource.map((e) => e.eventId)) : undefined,
+        tailLimit,
+      );
     }
   }
   for (const [key, tail] of [...lastWrittenTimelineSnapshotTails.entries()]) {
@@ -2651,6 +2661,7 @@ export async function ensureTimelineSeededBeforeSwitch(
 
 export function __resetTimelineCacheForTests(): void {
   prewarmGeneration += 1;
+  timelineCacheEpoch += 1;
   prewarmInFlightByKey.clear();
   prewarmSettledEmptyKeys.clear();
   signalWriteBatcher.cancel();
@@ -2887,6 +2898,15 @@ export function __getTimelineCacheKeysForTests(): string[] {
 
 export function __getTimelineCacheForTests(cacheKey: string): TimelineEvent[] | undefined {
   return eventsCache.get(cacheKey);
+}
+
+export function __getVerifiedTimelineCursorForTests(cacheKey: string): { epoch: number; seq: number; maxTs?: number } | undefined {
+  const cursor = verifiedCursorByCacheKey.get(cacheKey);
+  return cursor ? { ...cursor } : undefined;
+}
+
+export function __getUnverifiedLiveEventIdsForTests(cacheKey: string): string[] {
+  return [...(unverifiedLiveEventIdsByCacheKey.get(cacheKey) ?? [])];
 }
 
 export function getCachedTimelineEvents(
@@ -5655,12 +5675,12 @@ export function useTimeline(
   }, []);
 
   // IDB helper: scope events by cacheKey so cross-server sessions don't collide
-  const idbPutEvents = useCallback((evts: TimelineEvent[]) => {
-    const key = cacheKeyRef.current;
-    if (!key) return;
-    const persistable = evts.filter(shouldPersistTimelineEvent);
+  const idbPutEventsForKey = useCallback((key: string, evts: TimelineEvent[], fallbackEvents?: TimelineEvent[]) => {
+    if (!key || evts.length === 0) return;
+    const accepted = filterAcceptedTimelineEvents(key, evts);
+    const persistable = accepted.filter(shouldPersistTimelineEvent);
     if (persistable.length === 0) return;
-    const cached = getCachedEvents(key) ?? eventsRef.current;
+    const cached = getCachedEvents(key) ?? fallbackEvents ?? [];
     const cachedById = new Map(cached.map((event) => [event.eventId, event]));
     const preferred = persistable.map((event) => {
       const existing = cachedById.get(event.eventId);
@@ -5669,35 +5689,116 @@ export function useTimeline(
     persistTimelineEvents(key, preferred);
   }, []);
 
+  const idbPutEvents = useCallback((evts: TimelineEvent[]) => {
+    const key = cacheKeyRef.current;
+    if (!key) return;
+    idbPutEventsForKey(key, evts, eventsRef.current);
+  }, [idbPutEventsForKey]);
+
+  const mergeBatchIntoCacheOnly = useCallback((key: string, incoming: TimelineEvent[], maxEvents: number) => {
+    if (!key || incoming.length === 0) return;
+    if (incognitoCacheState.get(key)?.mode === 'closed-tombstone') return;
+    const accepted = filterAcceptedTimelineEvents(key, incoming);
+    if (accepted.length === 0) return;
+    const base = getSharedTimelineBase(key, [], maxEvents);
+    const effectiveMax = maxEvents === MAX_MEMORY_EVENTS
+      ? retainedTimelineMergeLimit(base, getCachedEvents(key) ?? [])
+      : maxEvents;
+    const reconciledBase = removeReconciledLocalUserMessages(base, accepted);
+    const merged = mergeTimelineEventsForWindow(reconciledBase, accepted, effectiveMax);
+    if (merged !== reconciledBase) {
+      markTimelineHistoryReset(merged, true);
+      setCachedEvents(key, merged);
+    }
+  }, []);
+
+  const pendingYieldedFlushersRef = useRef<Set<() => void>>(new Set());
+
   // A single 1 MiB history envelope can contain hundreds of large events. Do
-  // not merge that envelope in one render/effect turn: apply newest chunks first
-  // while yielding between turns so the newest bottom stays visible immediately
-  // and input/paint stay responsive without jumping to old history.
+  // not merge that envelope in one render/effect turn: persist all confirmed
+  // events + run forward-ordered protocol evidence upfront, then yield visual
+  // merges newest-first so the newest bottom paints immediately while preserving
+  // full cache/IDB integrity and cursor monotonicity on early switch/unmount.
   const HISTORY_APPLY_CHUNK_EVENTS = 10;
-  const mergeHistoryEventsYielding = useCallback((incoming: TimelineEvent[], maxEvents = MAX_MEMORY_EVENTS) => {
+  const mergeHistoryEventsYielding = useCallback((
+    incoming: TimelineEvent[],
+    maxEvents = MAX_MEMORY_EVENTS,
+    options?: { onComplete?: () => void },
+  ) => {
     const key = cacheKeyRef.current;
     const roundGen = scopeGenerationRef.current;
-    let end = incoming.length;
+    const startCacheEpoch = timelineCacheEpoch;
+    if (!key) return;
+    const acceptedAll = filterAcceptedTimelineEvents(key, incoming);
+    if (acceptedAll.length === 0) {
+      options?.onComplete?.();
+      return;
+    }
+
+    // 1. Upfront durable persistence + strict chronological forward evidence
+    idbPutEventsForKey(key, acceptedAll, eventsRef.current);
+    for (const historyEvent of acceptedAll) {
+      applyTimelineTransportQueueEvidence(historyEvent);
+      settleOptimisticByCommandAckEvent(historyEvent);
+      settleOptimisticByTimelineProgress(historyEvent);
+    }
+
+    let end = acceptedAll.length;
+    let settled = false;
+    const flushRemainingToCache = (): void => {
+      if (settled) return;
+      settled = true;
+      pendingYieldedFlushersRef.current.delete(flushRemainingToCache);
+      if (timelineCacheEpoch !== startCacheEpoch || end <= 0) return;
+      const remaining = filterAcceptedTimelineEvents(key, acceptedAll.slice(0, end));
+      end = 0;
+      if (remaining.length > 0) {
+        mergeBatchIntoCacheOnly(key, remaining, maxEvents);
+      }
+    };
+    pendingYieldedFlushersRef.current.add(flushRemainingToCache);
+
     const drain = (): void => {
-      if (cacheKeyRef.current !== key || scopeGenerationRef.current !== roundGen || end <= 0) return;
+      if (settled) return;
+      if (timelineCacheEpoch !== startCacheEpoch) {
+        settled = true;
+        pendingYieldedFlushersRef.current.delete(flushRemainingToCache);
+        end = 0;
+        return;
+      }
+      if (cacheKeyRef.current !== key || scopeGenerationRef.current !== roundGen) {
+        flushRemainingToCache();
+        return;
+      }
+      if (end <= 0) {
+        settled = true;
+        pendingYieldedFlushersRef.current.delete(flushRemainingToCache);
+        options?.onComplete?.();
+        return;
+      }
       const start = Math.max(0, end - HISTORY_APPLY_CHUNK_EVENTS);
-      const rawChunk = incoming.slice(start, end);
+      const chunk = filterAcceptedTimelineEvents(key, acceptedAll.slice(start, end));
       end = start;
-      if (rawChunk.length === 0) return;
-      const chunk = filterAcceptedTimelineEvents(key, rawChunk);
       if (chunk.length > 0) {
         mergeEvents(chunk, maxEvents);
-        for (const historyEvent of chunk) {
-          applyTimelineTransportQueueEvidence(historyEvent);
-          settleOptimisticByCommandAckEvent(historyEvent);
-          settleOptimisticByTimelineProgress(historyEvent);
-        }
-        idbPutEvents(chunk);
       }
-      if (end > 0) setTimeout(drain, 0);
+      if (end > 0) {
+        setTimeout(drain, 0);
+      } else {
+        settled = true;
+        pendingYieldedFlushersRef.current.delete(flushRemainingToCache);
+        options?.onComplete?.();
+      }
     };
     drain();
-  }, [applyTimelineTransportQueueEvidence, idbPutEvents, mergeEvents, settleOptimisticByCommandAckEvent, settleOptimisticByTimelineProgress]);
+  }, [
+    applyTimelineTransportQueueEvidence,
+    idbPutEventsForKey,
+    mergeBatchIntoCacheOnly,
+    mergeEvents,
+    settleOptimisticByCommandAckEvent,
+    settleOptimisticByTimelineProgress,
+  ]);
 
   const loadMessageContext = useCallback(async (eventId: string, eventTs: number): Promise<boolean> => {
     if (!serverId || !sessionId || disableHistory || !eventId || !Number.isFinite(eventTs)) return false;
@@ -6190,27 +6291,61 @@ export function useTimeline(
           ),
         );
         const applyRecoveredEvents = async (recovered: TimelineEvent[], wideMerge: boolean): Promise<boolean> => {
-          // Apply large pages in small turns from newest to oldest. Merging from
-          // the tail paints the newest messages first and prevents jumping to
-          // older records while yielding keeps input and paint responsive.
+          // Persist full accepted batch + run forward-ordered progress settlement
+          // upfront, then apply UI chunks from newest to oldest.
           const APPLY_CHUNK = 20;
-          for (let end = recovered.length; end > 0; end -= APPLY_CHUNK) {
-            if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey) return false;
-            const start = Math.max(0, end - APPLY_CHUNK);
-            const chunk = filterAcceptedTimelineEvents(backfillCacheKey, recovered.slice(start, end));
-            if (chunk.length > 0) {
-              mergeEvents(chunk, wideMerge ? getMaxHistoryEvents() : undefined);
-              for (const recoveredEvent of chunk) {
-                settleOptimisticByCommandAckEvent(recoveredEvent);
-                settleOptimisticByTimelineProgress(recoveredEvent);
-              }
-              idbPutEvents(chunk);
-            }
-            if (start > 0) {
-              await new Promise<void>((resolve) => setTimeout(resolve, 0));
-            }
+          const startCacheEpoch = timelineCacheEpoch;
+          if (!backfillCacheKey) return false;
+          const acceptedAll = filterAcceptedTimelineEvents(backfillCacheKey, recovered);
+          if (acceptedAll.length === 0) {
+            return scopeGenerationRef.current === roundGeneration && cacheKeyRef.current === backfillCacheKey;
           }
-          return scopeGenerationRef.current === roundGeneration && cacheKeyRef.current === backfillCacheKey;
+          idbPutEventsForKey(backfillCacheKey, acceptedAll, eventsRef.current);
+          for (const recoveredEvent of acceptedAll) {
+            settleOptimisticByCommandAckEvent(recoveredEvent);
+            settleOptimisticByTimelineProgress(recoveredEvent);
+          }
+          const mergeLimit = wideMerge ? getMaxHistoryEvents() : MAX_MEMORY_EVENTS;
+          let end = acceptedAll.length;
+          let settled = false;
+          const flushRemainingToCache = (): void => {
+            if (settled) return;
+            settled = true;
+            pendingYieldedFlushersRef.current.delete(flushRemainingToCache);
+            if (timelineCacheEpoch !== startCacheEpoch || end <= 0) return;
+            const remaining = filterAcceptedTimelineEvents(backfillCacheKey, acceptedAll.slice(0, end));
+            end = 0;
+            if (remaining.length > 0) {
+              mergeBatchIntoCacheOnly(backfillCacheKey, remaining, mergeLimit);
+            }
+          };
+          pendingYieldedFlushersRef.current.add(flushRemainingToCache);
+          try {
+            while (end > 0) {
+              if (timelineCacheEpoch !== startCacheEpoch) {
+                settled = true;
+                return false;
+              }
+              if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey) {
+                flushRemainingToCache();
+                return false;
+              }
+              const start = Math.max(0, end - APPLY_CHUNK);
+              const chunk = filterAcceptedTimelineEvents(backfillCacheKey, acceptedAll.slice(start, end));
+              end = start;
+              if (chunk.length > 0) {
+                mergeEvents(chunk, wideMerge ? getMaxHistoryEvents() : undefined);
+              }
+              if (end > 0) {
+                await new Promise<void>((resolve) => setTimeout(resolve, 0));
+              }
+            }
+            if (timelineCacheEpoch !== startCacheEpoch) return false;
+            settled = true;
+            return scopeGenerationRef.current === roundGeneration && cacheKeyRef.current === backfillCacheKey;
+          } finally {
+            pendingYieldedFlushersRef.current.delete(flushRemainingToCache);
+          }
         };
         const recordVerifiedNewestPage = (pageEpoch: number | null, recovered: TimelineEvent[]): void => {
           if (!backfillCacheKey || pageEpoch === null || !Number.isFinite(pageEpoch) || pageEpoch <= 0) return;
@@ -7421,13 +7556,16 @@ export function useTimeline(
         if (acceptedEvents.length > 0) {
           historyRetryRef.current = 0; // reset on success
           const maxSeq = acceptedEvents.reduce((max, e) => Math.max(max, e.seq), 0);
-          seqRef.current = Math.max(seqRef.current, maxSeq);
           const historyKey = cacheKeyRef.current;
-          if (historyKey && isValidForwardWindow && msg.epoch > 0) {
-            const maxTs = getTimelineHistoryMaxTs(acceptedEvents);
-            setVerifiedCursor(historyKey, { epoch: msg.epoch, seq: maxSeq, maxTs }, { allowEpochChange: true });
-            clearUnverifiedLiveEventsUpTo(historyKey, maxTs, new Set(acceptedEvents.map((e) => e.eventId)));
-          }
+          const commitHistoryVerifiedCursor = () => {
+            if (timelineCacheEpoch === undefined || cacheKeyRef.current !== historyKey) return;
+            seqRef.current = Math.max(seqRef.current, maxSeq);
+            if (historyKey && isValidForwardWindow && msg.epoch > 0) {
+              const maxTs = getTimelineHistoryMaxTs(acceptedEvents);
+              setVerifiedCursor(historyKey, { epoch: msg.epoch, seq: maxSeq, maxTs }, { allowEpochChange: true });
+              clearUnverifiedLiveEventsUpTo(historyKey, maxTs, new Set(acceptedEvents.map((e) => e.eventId)));
+            }
+          };
           const current = getSharedTimelineBase(cacheKeyRef.current, eventsRef.current, MAX_MEMORY_EVENTS);
           const withoutProvisionalTransportHistory = current.filter((event) => !isProvisionalTransportHistoryEvent(event));
           const hadProvisionalTransportHistory = withoutProvisionalTransportHistory.length !== current.length;
@@ -7441,9 +7579,14 @@ export function useTimeline(
               );
             replaceEvents(next);
             idbPutEvents(acceptedEvents);
+            commitHistoryVerifiedCursor();
           } else {
             // While a hole is open the window keeps the tail AND the cache it will be stitched to.
-            mergeHistoryEventsYielding(acceptedEvents, getTimelineGap(cacheKeyRef.current) ? getMaxHistoryEvents() : undefined);
+            mergeHistoryEventsYielding(
+              acceptedEvents,
+              getTimelineGap(cacheKeyRef.current) ? getMaxHistoryEvents() : undefined,
+              { onComplete: commitHistoryVerifiedCursor },
+            );
           }
           if (msg.type === TIMELINE_MESSAGES.HISTORY && responseState !== 'error') {
             maybeRequestTextFloorSyncRef.current(msg.hasMore === true, acceptedEvents);
@@ -7512,14 +7655,17 @@ export function useTimeline(
 
         if (acceptedReplayEvents.length > 0) {
           const maxSeq = acceptedReplayEvents.reduce((max, e) => Math.max(max, e.seq), 0);
-          seqRef.current = Math.max(seqRef.current, maxSeq);
           const replayKey = cacheKeyRef.current;
-          if (replayKey && truncated !== true && epoch > 0) {
-            const maxTs = getTimelineHistoryMaxTs(acceptedReplayEvents);
-            setVerifiedCursor(replayKey, { epoch, seq: maxSeq, maxTs }, { allowEpochChange: true });
-            clearUnverifiedLiveEventsUpTo(replayKey, maxTs, new Set(acceptedReplayEvents.map((e) => e.eventId)));
-          }
-          mergeHistoryEventsYielding(acceptedReplayEvents);
+          const commitReplayVerifiedCursor = () => {
+            if (cacheKeyRef.current !== replayKey) return;
+            seqRef.current = Math.max(seqRef.current, maxSeq);
+            if (replayKey && truncated !== true && epoch > 0) {
+              const maxTs = getTimelineHistoryMaxTs(acceptedReplayEvents);
+              setVerifiedCursor(replayKey, { epoch, seq: maxSeq, maxTs }, { allowEpochChange: true });
+              clearUnverifiedLiveEventsUpTo(replayKey, maxTs, new Set(acceptedReplayEvents.map((e) => e.eventId)));
+            }
+          };
+          mergeHistoryEventsYielding(acceptedReplayEvents, MAX_MEMORY_EVENTS, { onComplete: commitReplayVerifiedCursor });
         }
         setRefreshing(false);
       }
@@ -7792,6 +7938,10 @@ export function useTimeline(
 
   useEffect(() => {
     return () => {
+      for (const flush of [...pendingYieldedFlushersRef.current]) {
+        flush();
+      }
+      pendingYieldedFlushersRef.current.clear();
       if (cacheKey) flushTimelineSnapshotPersist(cacheKey);
       scopeGenerationRef.current += 1;
       if (daemonWaitTimerRef.current) {

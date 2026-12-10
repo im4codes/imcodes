@@ -4976,7 +4976,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         updated.delete(id);
         updated.add(id);
       }
-      if (updated.size === retained.size && [...updated].every((id) => retained.has(id))) return retained;
+      const prevOrder = [...retained];
+      const nextOrder = [...updated];
+      if (nextOrder.length === prevOrder.length && nextOrder.every((id, index) => id === prevOrder[index])) {
+        return retained;
+      }
       return updated;
     });
     setOpenSubIdsRaw(next);
