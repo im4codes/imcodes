@@ -1,6 +1,7 @@
-import { Worker } from 'node:worker_threads';
+import type { Worker } from 'node:worker_threads';
 import { imcodesStateDir } from '../util/imcodes-state-dir.js';
 import { join } from 'node:path';
+import { spawnWorkerWithSafeExecArgv } from '../util/worker-exec-argv.js';
 
 type Kind = 'open' | 'message' | 'error' | 'close';
 type Listener = (event: Event & { data?: unknown; message?: string; code?: number; reason?: string }) => void;
@@ -74,10 +75,9 @@ export class CoreLaneSocket {
     const workerFile = 'server-link-worker-bootstrap.mjs';
     const workerOptions: CoreLaneSocketOptions = { ...this.options };
     delete workerOptions.onDiagnostic;
-    const worker = new Worker(new URL(`./${workerFile}`, import.meta.url), {
+    const worker = spawnWorkerWithSafeExecArgv(new URL(`./${workerFile}`, import.meta.url), {
       // The worker gets the resolved path in its init message: it must not re-derive the state directory from homedir().
       workerData: { url: this.url, ...workerOptions, inboundInboxPath: this.options.inboundInboxPath ?? join(imcodesStateDir(), 'core-lane-inbound.jsonl') },
-      execArgv: process.execArgv,
     });
     this.worker = worker;
     this.workerFailureHandled = false;
