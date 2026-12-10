@@ -45,27 +45,57 @@ const WORKER_INVALID_PREFIXES = [
   '--heapsnapshot',
 ];
 
+function normalizeFlagName(flag: string): string {
+  return flag.startsWith('--') ? `--${flag.slice(2).replace(/_/g, '-')}` : flag;
+}
+
 function isInvalidWorkerFlagName(flag: string): boolean {
-  if (WORKER_INVALID_VALUE_FLAGS.has(flag) || WORKER_INVALID_BARE_FLAGS.has(flag)) return true;
-  return WORKER_INVALID_PREFIXES.some((prefix) => flag.startsWith(prefix));
+  const normalized = normalizeFlagName(flag);
+  if (WORKER_INVALID_VALUE_FLAGS.has(normalized) || WORKER_INVALID_BARE_FLAGS.has(normalized)) return true;
+  return WORKER_INVALID_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
 function takesOptionalOrRequiredValue(flag: string): boolean {
-  if (WORKER_INVALID_VALUE_FLAGS.has(flag)) return true;
+  const normalized = normalizeFlagName(flag);
+  if (WORKER_INVALID_VALUE_FLAGS.has(normalized)) return true;
   return (
-    flag.startsWith('--max-old-space-size')
-    || flag.startsWith('--max-semi-space-size')
-    || flag.startsWith('--inspect')
-    || flag.startsWith('--cpu-prof-')
-    || flag.startsWith('--heap-prof-')
-    || flag.startsWith('--heapsnapshot-')
+    normalized.startsWith('--max-old-space-size')
+    || normalized.startsWith('--max-semi-space-size')
+    || normalized.startsWith('--inspect')
+    || normalized.startsWith('--cpu-prof-')
+    || normalized.startsWith('--heap-prof-')
+    || normalized.startsWith('--heapsnapshot-')
   );
+}
+
+function hasEquivalentFlagPair(argv: readonly string[], normalizedFlag: string, value: string): boolean {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    const eqIdx = token.indexOf('=');
+    if (eqIdx !== -1) {
+      if (normalizeFlagName(token.slice(0, eqIdx)) === normalizedFlag && token.slice(eqIdx + 1) === value) {
+        return true;
+      }
+    } else if (
+      i + 1 < argv.length
+      && normalizeFlagName(token) === normalizedFlag
+      && argv[i + 1] === value
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasEquivalentBareFlag(argv: readonly string[], normalizedFlag: string): boolean {
+  return argv.some((token) => !token.includes('=') && normalizeFlagName(token) === normalizedFlag);
 }
 
 /**
  * Strip Node.js process-global CLI flags (e.g. `--max-old-space-size`, `--inspect`, `-e`)
- * that `worker_threads.Worker` rejects with `ERR_WORKER_INVALID_EXEC_ARGV`, while
- * preserving loader/condition/warning flags and appending `extra` without duplicates.
+ * including Node's underscore aliases (e.g. `--max_old_space_size`) that `worker_threads.Worker`
+ * rejects with `ERR_WORKER_INVALID_EXEC_ARGV`, while preserving loader/condition/warning flags
+ * and appending `extra` without duplicates (across both `--flag=val` and `--flag val` forms).
  */
 export function sanitizeWorkerExecArgv(
   execArgv: readonly string[],
@@ -84,8 +114,28 @@ export function sanitizeWorkerExecArgv(
     }
     out.push(arg);
   }
-  for (const arg of extra) {
-    if (!out.includes(arg)) {
+  for (let i = 0; i < extra.length; i += 1) {
+    const arg = extra[i]!;
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx !== -1) {
+      const normalizedFlag = normalizeFlagName(arg.slice(0, eqIdx));
+      const value = arg.slice(eqIdx + 1);
+      if (!hasEquivalentFlagPair(out, normalizedFlag, value)) {
+        out.push(arg);
+      }
+      continue;
+    }
+    if (arg.startsWith('-') && i + 1 < extra.length && !extra[i + 1]!.startsWith('-')) {
+      const value = extra[i + 1]!;
+      const normalizedFlag = normalizeFlagName(arg);
+      if (!hasEquivalentFlagPair(out, normalizedFlag, value)) {
+        out.push(arg, value);
+      }
+      i += 1;
+      continue;
+    }
+    const normalizedFlag = normalizeFlagName(arg);
+    if (!hasEquivalentBareFlag(out, normalizedFlag)) {
       out.push(arg);
     }
   }

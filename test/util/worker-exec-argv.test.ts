@@ -1,6 +1,13 @@
+import { execFile } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { Worker } from 'node:worker_threads';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { sanitizeWorkerExecArgv, spawnWorkerWithSafeExecArgv } from '../../src/util/worker-exec-argv.js';
+
+const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
 
 const originalExecArgv = process.execArgv;
 
@@ -63,6 +70,59 @@ describe('sanitizeWorkerExecArgv', () => {
       '--import=./x.mjs',
     ]);
   });
+
+  it('strips underscore aliases of process-only flags without altering underscore loader paths/values', () => {
+    expect(
+      sanitizeWorkerExecArgv([
+        '--max_old_space_size=4096',
+        '--max_old_space_size',
+        '8192',
+        '--max_semi_space_size=64',
+        '--inspect_brk=9229',
+        '--cpu_prof',
+        '--cpu_prof_dir',
+        '/tmp/prof_dir',
+        '--heapsnapshot_signal=SIGUSR2',
+        '--import',
+        './my_custom_loader.mjs',
+        '--conditions=my_cond',
+      ]),
+    ).toEqual([
+      '--import',
+      './my_custom_loader.mjs',
+      '--conditions=my_cond',
+    ]);
+  });
+
+  it('deduplicates extra warning flags across split, equals, and underscore forms', () => {
+    expect(
+      sanitizeWorkerExecArgv(
+        ['--disable-warning', 'ExperimentalWarning'],
+        ['--disable-warning=ExperimentalWarning'],
+      ),
+    ).toEqual(['--disable-warning', 'ExperimentalWarning']);
+
+    expect(
+      sanitizeWorkerExecArgv(
+        ['--disable-warning=ExperimentalWarning'],
+        ['--disable-warning', 'ExperimentalWarning'],
+      ),
+    ).toEqual(['--disable-warning=ExperimentalWarning']);
+
+    expect(
+      sanitizeWorkerExecArgv(
+        ['--disable_warning=ExperimentalWarning'],
+        ['--disable-warning=ExperimentalWarning'],
+      ),
+    ).toEqual(['--disable_warning=ExperimentalWarning']);
+
+    expect(
+      sanitizeWorkerExecArgv(
+        ['--disable-warning', 'DeprecationWarning'],
+        ['--disable-warning=ExperimentalWarning'],
+      ),
+    ).toEqual(['--disable-warning', 'DeprecationWarning', '--disable-warning=ExperimentalWarning']);
+  });
 });
 
 describe('spawnWorkerWithSafeExecArgv', () => {
@@ -83,6 +143,41 @@ describe('spawnWorkerWithSafeExecArgv', () => {
     } finally {
       await worker.terminate();
     }
+  });
+
+  it('preserves --import preload in a real Node subprocess launched with --max_old_space_size=4096', async () => {
+    const tsxUrl = pathToFileURL(require.resolve('tsx')).href;
+    const helperUrl = new URL('../../src/util/worker-exec-argv.ts', import.meta.url).href;
+    const preloadSpecifier = 'data:text/javascript,globalThis.workerArgvProbe%3Dtrue';
+    const script = [
+      `import { spawnWorkerWithSafeExecArgv } from ${JSON.stringify(helperUrl)};`,
+      `const w = spawnWorkerWithSafeExecArgv('import { parentPort } from "node:worker_threads"; parentPort.postMessage({ preload: Boolean(globalThis.workerArgvProbe), execArgv: process.execArgv });', { eval: true }, ['--disable-warning=ExperimentalWarning']);`,
+      `w.once('message', (msg) => { console.log(JSON.stringify(msg)); w.terminate(); });`,
+      `w.once('error', (err) => { console.error(err); process.exit(1); });`,
+    ].join(' ');
+
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        '--import',
+        tsxUrl,
+        '--max_old_space_size=4096',
+        '--import',
+        preloadSpecifier,
+        '--input-type=module',
+        '-e',
+        script,
+      ],
+      {
+        env: { ...process.env, NODE_OPTIONS: '' },
+      },
+    );
+
+    const result = JSON.parse(stdout.trim()) as { preload: boolean; execArgv: string[] };
+    expect(result.preload).toBe(true);
+    expect(result.execArgv).toContain(preloadSpecifier);
+    expect(result.execArgv).toContain('--disable-warning=ExperimentalWarning');
+    expect(result.execArgv.some((arg) => arg.includes('max_old_space_size'))).toBe(false);
   });
 
   it('falls back cleanly when an unexpected flag triggers ERR_WORKER_INVALID_EXEC_ARGV', async () => {
