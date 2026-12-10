@@ -181,12 +181,14 @@ pub struct MachineTerminalManager {
     tasks: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
     metered_sink: Arc<StdMutex<Option<mpsc::UnboundedSender<MeteredTerminalFrame>>>>,
     outbound_gate: Arc<TerminalOutboundGate>,
+    teardown_delay: Duration,
 }
 
 #[derive(Debug, Clone)]
 enum SessionSlot {
     Opening { cancel_tx: watch::Sender<bool> },
     Active(Arc<TerminalSessionHandle>),
+    Closing,
 }
 
 #[derive(Debug)]
@@ -225,7 +227,13 @@ impl MachineTerminalManager {
                 total_limit,
                 backpressure_timeout,
             )),
+            teardown_delay: Duration::ZERO,
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_teardown_delay(&mut self, delay: Duration) {
+        self.teardown_delay = delay;
     }
 
     pub fn bind_metered_sink(
@@ -260,7 +268,17 @@ impl MachineTerminalManager {
         self.sessions.lock().await.len()
     }
 
-    pub async fn close_all(&self, reason: &str) {
+    #[cfg(test)]
+    pub async fn unfinished_task_count(&self) -> usize {
+        self.tasks.lock().await.len()
+    }
+
+    pub async fn close_all(&self, reason: &str) -> usize {
+        self.close_all_with_timeout(reason, CLOSE_ALL_JOIN_TIMEOUT)
+            .await
+    }
+
+    pub async fn close_all_with_timeout(&self, reason: &str, timeout: Duration) -> usize {
         let slots: Vec<SessionSlot> = {
             let map = self.sessions.lock().await;
             map.values().cloned().collect()
@@ -273,22 +291,30 @@ impl MachineTerminalManager {
                 SessionSlot::Active(handle) => {
                     let _ = handle.close_tx.send(Some(reason.to_string()));
                 }
+                SessionSlot::Closing => {}
             }
         }
         self.outbound_gate.wake_all();
 
-        let handles: Vec<(String, tokio::task::JoinHandle<()>)> = {
-            let mut tasks = self.tasks.lock().await;
-            tasks.drain().collect()
-        };
-        let deadline = tokio::time::Instant::now() + CLOSE_ALL_JOIN_TIMEOUT;
-        for (_, mut handle) in handles {
+        let task_ids: Vec<String> = { self.tasks.lock().await.keys().cloned().collect() };
+        let deadline = tokio::time::Instant::now() + timeout;
+        for tid in task_ids {
+            let maybe_handle = { self.tasks.lock().await.remove(&tid) };
+            let Some(mut handle) = maybe_handle else {
+                continue;
+            };
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                break;
+                if !handle.is_finished() {
+                    self.tasks.lock().await.insert(tid, handle);
+                }
+                continue;
             }
-            let _ = tokio::time::timeout(rem, &mut handle).await;
+            if tokio::time::timeout(rem, &mut handle).await.is_err() && !handle.is_finished() {
+                self.tasks.lock().await.insert(tid, handle);
+            }
         }
+        self.tasks.lock().await.len()
     }
 
     pub async fn dispatch(
@@ -515,6 +541,9 @@ impl MachineTerminalManager {
             };
 
             if *cancel_open_rx.borrow() || !*auth_rx.borrow() {
+                if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
+                    *slot = SessionSlot::Closing;
+                }
                 let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
                 manager.sessions.lock().await.remove(&tid);
                 manager.tasks.lock().await.remove(&tid);
@@ -532,6 +561,9 @@ impl MachineTerminalManager {
             {
                 let mut map = manager.sessions.lock().await;
                 if *cancel_open_rx.borrow() || !*auth_rx.borrow() || !map.contains_key(&tid) {
+                    if let Some(slot) = map.get_mut(&tid) {
+                        *slot = SessionSlot::Closing;
+                    }
                     drop(map);
                     let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
                     manager.sessions.lock().await.remove(&tid);
@@ -554,9 +586,19 @@ impl MachineTerminalManager {
             if let Some(ref req) = req_id_clone {
                 opened["requestId"] = json!(req);
             }
-            if *auth_rx.borrow() && outbound_tx.send(opened).is_err() {
-                manager.sessions.lock().await.remove(&tid);
+            let send_opened_ok = if !*auth_rx.borrow() {
+                true
+            } else if let Some(ref pty_tx) = metered_sink {
+                pty_tx.send(MeteredTerminalFrame::control(opened)).is_ok()
+            } else {
+                outbound_tx.send(opened).is_ok()
+            };
+            if !send_opened_ok {
+                if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
+                    *slot = SessionSlot::Closing;
+                }
                 let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
+                manager.sessions.lock().await.remove(&tid);
                 manager.tasks.lock().await.remove(&tid);
                 return;
             }
@@ -684,9 +726,16 @@ impl MachineTerminalManager {
                 }
             };
 
-            // Remove session entry immediately so writer_task sees input_rx close
-            // and handle_input rejects subsequent frames without races.
-            manager.sessions.lock().await.remove(&tid);
+            // Transition to Closing BEFORE teardown: drops Active's `input_tx`
+            // (waking writer_task) while keeping the concurrency slot occupied until
+            // all OS resources and workers have actually exited.
+            if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
+                *slot = SessionSlot::Closing;
+            }
+
+            if !manager.teardown_delay.is_zero() {
+                tokio::time::sleep(manager.teardown_delay).await;
+            }
 
             let (exit_status, close_reason): (Option<ExitStatusInfo>, Option<String>) = match origin
             {
@@ -800,6 +849,7 @@ impl MachineTerminalManager {
                 }
             }
 
+            manager.sessions.lock().await.remove(&tid);
             manager.tasks.lock().await.remove(&tid);
         });
         tasks_guard.insert(tid_task, supervisor);
@@ -891,6 +941,16 @@ impl MachineTerminalManager {
                     Some("terminal is still opening"),
                 );
             }
+            Some(SessionSlot::Closing) => {
+                send_error(
+                    &outbound_tx,
+                    &auth_rx,
+                    Some(terminal_id),
+                    None,
+                    "io_error",
+                    Some("terminal session is closing"),
+                );
+            }
             None => {
                 send_error(
                     &outbound_tx,
@@ -967,7 +1027,7 @@ impl MachineTerminalManager {
                     );
                 }
             }
-            Some(SessionSlot::Opening { .. }) => {}
+            Some(SessionSlot::Opening { .. }) | Some(SessionSlot::Closing) => {}
             None => {
                 send_error(
                     &outbound_tx,
@@ -1017,7 +1077,7 @@ impl MachineTerminalManager {
                 let _ = handle.close_tx.send(Some(reason));
                 self.outbound_gate.wake_all();
             }
-            None => {}
+            Some(SessionSlot::Closing) | None => {}
         }
     }
 }
@@ -1593,8 +1653,43 @@ mod win_job_tx {
     }
 }
 
+/// Shared ref-counted ownership for Windows `process` + `job` handles so neither
+/// `WinChildWaiter` completion nor `WinChildKiller::kill` can invalidate the other's handle.
+#[cfg(any(windows, test))]
+mod shared_win_handles {
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    pub struct SharedHandlePair<H: Copy, F: Fn(H)> {
+        pub process: H,
+        pub job: H,
+        closer: F,
+    }
+
+    impl<H: Copy, F: Fn(H)> Drop for SharedHandlePair<H, F> {
+        fn drop(&mut self) {
+            (self.closer)(self.process);
+            (self.closer)(self.job);
+        }
+    }
+
+    pub fn make_shared_handles<H: Copy, F: Fn(H)>(
+        process: H,
+        job: H,
+        closer: F,
+    ) -> (Arc<SharedHandlePair<H, F>>, Arc<SharedHandlePair<H, F>>) {
+        let shared = Arc::new(SharedHandlePair {
+            process,
+            job,
+            closer,
+        });
+        (Arc::clone(&shared), shared)
+    }
+}
+
 #[cfg(windows)]
 mod platform_pty {
+    use super::shared_win_handles::{make_shared_handles, SharedHandlePair};
     use super::win_job_tx::run_job_transaction;
     use super::*;
     use std::collections::BTreeMap;
@@ -1827,17 +1922,29 @@ mod platform_pty {
         }
     }
 
-    struct WinChildWaiter {
-        process: OwnedHandle,
-        _job: OwnedHandle,
+    #[derive(Copy, Clone, Debug)]
+    struct SendHandle(HANDLE);
+    unsafe impl Send for SendHandle {}
+    unsafe impl Sync for SendHandle {}
+
+    fn close_win_handle(handle: SendHandle) {
+        if !handle.0.is_null() {
+            unsafe {
+                CloseHandle(handle.0);
+            }
+        }
     }
+
+    type SharedWinHandles = SharedHandlePair<SendHandle, fn(SendHandle)>;
+
+    struct WinChildWaiter(Arc<SharedWinHandles>);
 
     impl ChildWaiter for WinChildWaiter {
         fn wait(&mut self) -> ExitStatusInfo {
             unsafe {
-                WaitForSingleObject(self.process.0, INFINITE);
+                WaitForSingleObject(self.0.process.0, INFINITE);
                 let mut code: DWORD = 0;
-                if GetExitCodeProcess(self.process.0, &mut code) != 0 {
+                if GetExitCodeProcess(self.0.process.0, &mut code) != 0 {
                     ExitStatusInfo {
                         exit_code: Some(code as i32),
                         signal: None,
@@ -1849,20 +1956,16 @@ mod platform_pty {
         }
     }
 
-    struct WinChildKiller {
-        process: HANDLE,
-        job: HANDLE,
-    }
-    unsafe impl Send for WinChildKiller {}
+    struct WinChildKiller(Arc<SharedWinHandles>);
 
     impl ChildKiller for WinChildKiller {
         fn kill(self: Box<Self>, _resizer: &PtyResizer) {
             unsafe {
-                if !self.job.is_null() {
-                    TerminateJobObject(self.job, 1);
+                if !self.0.job.0.is_null() {
+                    TerminateJobObject(self.0.job.0, 1);
                 }
-                if !self.process.is_null() {
-                    TerminateProcess(self.process, 1);
+                if !self.0.process.0.is_null() {
+                    TerminateProcess(self.0.process.0, 1);
                 }
             }
         }
@@ -2109,28 +2212,23 @@ mod platform_pty {
                 },
             )?;
 
-            let job_guard = OwnedHandle(tx.job);
-            let proc_guard = OwnedHandle(tx.process);
-
             let out_read_raw = out_read_guard.0;
             std::mem::forget(out_read_guard);
             let in_write_raw = in_write_guard.0;
             std::mem::forget(in_write_guard);
 
-            let killer = Box::new(WinChildKiller {
-                process: proc_guard.0,
-                job: job_guard.0,
-            });
+            let (wait_handles, kill_handles) = make_shared_handles(
+                SendHandle(tx.process),
+                SendHandle(tx.job),
+                close_win_handle as fn(SendHandle),
+            );
 
             Ok(SpawnedPty {
                 pid: Some(spawned_pid),
                 reader: Some(Box::new(std::fs::File::from_raw_handle(out_read_raw))),
                 writer: Some(Box::new(std::fs::File::from_raw_handle(in_write_raw))),
-                waiter: Some(Box::new(WinChildWaiter {
-                    process: proc_guard,
-                    _job: job_guard,
-                })),
-                killer: Some(killer),
+                waiter: Some(Box::new(WinChildWaiter(wait_handles))),
+                killer: Some(Box::new(WinChildKiller(kill_handles))),
                 resizer: Arc::new(PtyResizer {
                     hpcon: std::sync::Mutex::new(Some(hpcon_guard)),
                 }),
@@ -2143,6 +2241,7 @@ use platform_pty::{spawn as spawn_pty_session, PtyResizer};
 
 #[cfg(test)]
 mod tests {
+    use super::shared_win_handles::make_shared_handles;
     use super::win_job_tx::run_job_transaction;
     use super::*;
 
@@ -2606,7 +2705,7 @@ mod tests {
         )
         .await;
 
-        let opened = ctrl_rx.recv().await.unwrap();
+        let opened = pty_rx.recv().await.unwrap().payload;
         assert_eq!(opened["type"], "machine.terminal.opened");
 
         // Flood output while holding frames in pty_rx WITHOUT dropping them (stalled consumer!)
@@ -2660,6 +2759,127 @@ mod tests {
         .await;
         assert_eq!(exit_msg["reason"], "output_backpressure");
         mgr.close_all("done").await;
+        assert_eq!(mgr.active_count().await, 0);
+    }
+
+    #[test]
+    fn shared_win_handles_close_only_once_after_both_waiter_and_killer_release() {
+        let closed = Arc::new(StdMutex::new(Vec::<usize>::new()));
+
+        // Case 1: Waiter drops first; killer still sees unclosed handles and closes once on drop.
+        {
+            let closed_c = Arc::clone(&closed);
+            let (waiter, killer) = make_shared_handles(101usize, 202usize, move |h| {
+                closed_c.lock().unwrap().push(h);
+            });
+            drop(waiter);
+            assert!(
+                closed.lock().unwrap().is_empty(),
+                "dropping waiter must not close handles while killer is alive"
+            );
+            assert_eq!(killer.process, 101);
+            assert_eq!(killer.job, 202);
+            drop(killer);
+            assert_eq!(*closed.lock().unwrap(), vec![101, 202]);
+        }
+
+        // Case 2: Killer drops first; waiter still sees unclosed handles and closes once on drop.
+        closed.lock().unwrap().clear();
+        {
+            let closed_c = Arc::clone(&closed);
+            let (waiter, killer) = make_shared_handles(303usize, 404usize, move |h| {
+                closed_c.lock().unwrap().push(h);
+            });
+            drop(killer);
+            assert!(
+                closed.lock().unwrap().is_empty(),
+                "dropping killer must not close handles while waiter is alive"
+            );
+            assert_eq!(waiter.process, 303);
+            assert_eq!(waiter.job, 404);
+            drop(waiter);
+            assert_eq!(*closed.lock().unwrap(), vec![303, 404]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_slot_blocks_reuse_and_close_all_timeout_preserves_tracking() {
+        let mut mgr = MachineTerminalManager::new();
+        mgr.set_teardown_delay(Duration::from_millis(250));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Fill all MAX_CONCURRENT_TERMINALS slots
+        for i in 0..MAX_CONCURRENT_TERMINALS {
+            let tid = format!("slot-{i}");
+            mgr.dispatch(
+                "machine.terminal.open",
+                json!({
+                    "type": "machine.terminal.open",
+                    "terminalId": tid,
+                    "cols": 80,
+                    "rows": 24,
+                    "shell": "sh",
+                }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+            let _ = recv_until(&mut rx, |m| {
+                m["type"] == "machine.terminal.opened" && m["terminalId"] == tid
+            })
+            .await;
+        }
+        assert_eq!(mgr.active_count().await, MAX_CONCURRENT_TERMINALS);
+
+        // Request close of slot-0, wait 30ms so supervisor transitions into SessionSlot::Closing teardown delay
+        mgr.dispatch(
+            "machine.terminal.close",
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "slot-0",
+                "reason": "test_delay",
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        // While slot-0 is still tearing down (Closing), concurrency slot MUST remain occupied
+        assert_eq!(mgr.active_count().await, MAX_CONCURRENT_TERMINALS);
+        mgr.dispatch(
+            "machine.terminal.open",
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "slot-extra",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let busy = recv_until(&mut rx, |m| {
+            m["type"] == "machine.terminal.error" && m["terminalId"] == "slot-extra"
+        })
+        .await;
+        assert_eq!(busy["code"], "busy");
+
+        // close_all with a short timeout (40ms < 250ms teardown_delay) MUST preserve tracking of unfinished tasks
+        let remaining = mgr
+            .close_all_with_timeout("short_timeout", Duration::from_millis(40))
+            .await;
+        assert!(remaining > 0, "unfinished supervisors must remain tracked after timeout");
+        assert_eq!(mgr.unfinished_task_count().await, remaining);
+        assert!(mgr.active_count().await > 0);
+
+        // Calling close_all again with normal deadline completes remaining teardown cleanly
+        let final_remaining = mgr.close_all("final_drain").await;
+        assert_eq!(final_remaining, 0);
+        assert_eq!(mgr.unfinished_task_count().await, 0);
         assert_eq!(mgr.active_count().await, 0);
     }
 }

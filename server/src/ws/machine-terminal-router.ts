@@ -207,6 +207,19 @@ export class MachineTerminalRouter {
         if (route.state === 'authorizing' || route.state === 'closing') {
           return true;
         }
+        if (this.getDaemonBufferedBytes() >= this.daemonBackpressureLimitBytes()) {
+          this.audit('machine_terminal.resize_backpressure', {
+            terminalId: route.daemonTerminalId,
+            userId,
+          });
+          this.sendError(
+            socket,
+            msg.terminalId,
+            MACHINE_TERMINAL_ERROR.BUSY,
+            'controlled node outbound buffer is congested',
+          );
+          return true;
+        }
         if (!this.hooks.sendDaemon(
           { ...(msg as unknown as Record<string, unknown>), terminalId: route.daemonTerminalId },
           route.daemonGeneration,
@@ -378,6 +391,16 @@ export class MachineTerminalRouter {
         msg.terminalId,
         MACHINE_TERMINAL_ERROR.UNSUPPORTED,
         'controlled node does not support interactive terminals (machine.terminal.v1)',
+        msg.requestId,
+      );
+      return;
+    }
+    if (this.getDaemonBufferedBytes() >= this.daemonBackpressureLimitBytes()) {
+      this.sendError(
+        socket,
+        msg.terminalId,
+        MACHINE_TERMINAL_ERROR.BUSY,
+        'controlled node outbound buffer is congested',
         msg.requestId,
       );
       return;

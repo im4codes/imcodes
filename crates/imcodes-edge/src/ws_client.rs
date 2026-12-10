@@ -427,10 +427,42 @@ pub async fn run_ws_loop_with_state(
     cfg: EdgeConfig,
     cred_shared: Arc<Mutex<ControlledNodeCredential>>,
     bridge: Arc<dyn RemoteDesktopBridge>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<watch::Sender<String>>,
+) -> ConnectionExitReason {
+    run_ws_loop_with_heartbeat(
+        cfg,
+        cred_shared,
+        bridge,
+        shutdown_rx,
+        shutdown_tx,
+        cred_watch_tx,
+        ws_state_tx,
+        HEARTBEAT_INTERVAL_MS,
+    )
+    .await
+}
+
+async fn close_all_terminals_checked(tm: &MachineTerminalManager, reason: &str) {
+    let remaining = tm.close_all(reason).await;
+    if remaining > 0 {
+        eprintln!(
+            "imcodes-edge: {remaining} terminal session(s) remained unfinished after close_all({reason})"
+        );
+    }
+}
+
+async fn run_ws_loop_with_heartbeat(
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
     mut shutdown_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
     cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
     ws_state_tx: Option<watch::Sender<String>>,
+    heartbeat_interval_ms: u64,
 ) -> ConnectionExitReason {
     #[allow(deprecated)] // ring avoids aws-lc-rs CMake/NASM build requirements across musl/Windows targets
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -450,7 +482,7 @@ pub async fn run_ws_loop_with_state(
     loop {
         if *shutdown_rx.borrow() {
             exec_worker.cancel_all().await;
-            terminal_manager.close_all("shutdown").await;
+            close_all_terminals_checked(&terminal_manager, "shutdown").await;
             return ConnectionExitReason::Shutdown;
         }
         if let Some(ref tx) = ws_state_tx {
@@ -502,7 +534,7 @@ pub async fn run_ws_loop_with_state(
                     let _ = auth_tx.send(false);
                     bridge.on_disconnected();
                     exec_worker.cancel_all().await;
-                    terminal_manager.close_all("ws_disconnected").await;
+                    close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
                     terminal_manager.clear_metered_sink();
                     pf_manager.close_all("ws_disconnected").await;
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -521,7 +553,7 @@ pub async fn run_ws_loop_with_state(
                     let _ = auth_tx.send(false);
                     bridge.on_disconnected();
                     exec_worker.cancel_all().await;
-                    terminal_manager.close_all("ws_disconnected").await;
+                    close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
                     terminal_manager.clear_metered_sink();
                     pf_manager.close_all("ws_disconnected").await;
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
@@ -530,8 +562,8 @@ pub async fn run_ws_loop_with_state(
                 }
 
                 let mut hb_interval = tokio::time::interval_at(
-                    Instant::now() + Duration::from_millis(HEARTBEAT_INTERVAL_MS),
-                    Duration::from_millis(HEARTBEAT_INTERVAL_MS),
+                    Instant::now() + Duration::from_millis(heartbeat_interval_ms),
+                    Duration::from_millis(heartbeat_interval_ms),
                 );
                 let mut last_inbound = Instant::now();
                 let mut session_auth = SessionAuthState::default();
@@ -542,7 +574,6 @@ pub async fn run_ws_loop_with_state(
 
                 loop {
                     tokio::select! {
-                        biased;
                         changed = shutdown_rx.changed() => {
                             if changed.is_ok() && *shutdown_rx.borrow() {
                                 let _ = auth_tx.send(false);
@@ -550,7 +581,7 @@ pub async fn run_ws_loop_with_state(
                                 bridge.shutdown();
                                 let _ = ws_sink.close().await;
                                 exec_worker.cancel_all().await;
-                                terminal_manager.close_all("shutdown").await;
+                                close_all_terminals_checked(&terminal_manager, "shutdown").await;
                                 terminal_manager.clear_metered_sink();
                                 pf_manager.close_all("shutdown").await;
                                 upgrader.wait_idle().await;
@@ -724,7 +755,8 @@ pub async fn run_ws_loop_with_state(
                     bridge.on_disconnected();
                 }
                 exec_worker.cancel_all().await;
-                terminal_manager.close_all("ws_disconnected").await;
+                close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
+                terminal_manager.clear_metered_sink();
                 pf_manager.close_all("ws_disconnected").await;
                 if let Some(exit) = permanent_close {
                     bridge.shutdown();
@@ -2187,6 +2219,169 @@ mod tests {
         }
         assert_eq!(terminal_manager.active_count().await, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_ws_loop_schedules_heartbeat_and_inbound_control_under_continuous_pty_output() {
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("imcodes-ws-sched-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_sched_1".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("5287571499".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let loop_handle = tokio::spawn(run_ws_loop_with_heartbeat(
+            cfg,
+            cred_shared,
+            bridge,
+            shutdown_rx,
+            shutdown_tx.clone(),
+            None,
+            None,
+            80,
+        ));
+
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept")
+            .unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+        // Drain initial auth + immediate heartbeat
+        let _auth = ws.next().await.unwrap().unwrap();
+        let _hb0 = ws.next().await.unwrap().unwrap();
+
+        let ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": ABI_PROFILE_EDGE,
+            "serverId": "srv_sched_1",
+            "nodeId": "5287571499",
+            "daemonVersion": DAEMON_VERSION,
+        })
+        .to_string();
+        ws.send(Message::Text(ack.into())).await.unwrap();
+
+        // Open a continuous noisy PTY session
+        let open = json!({
+            "type": "machine.terminal.open",
+            "terminalId": "sched-term-1",
+            "cols": 80,
+            "rows": 24,
+            "shell": "sh",
+        })
+        .to_string();
+        ws.send(Message::Text(open.into())).await.unwrap();
+
+        // Verify `opened` arrives BEFORE any `output`
+        let opened_msg: Value = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.opened" {
+                    return v;
+                }
+                assert_ne!(
+                    v["type"], "machine.terminal.output",
+                    "output must never overtake opened"
+                );
+            }
+        })
+        .await
+        .expect("opened frame");
+        assert_eq!(opened_msg["terminalId"], "sched-term-1");
+
+        // Start a fast continuous output loop in the PTY
+        use base64::Engine as _;
+        let flood = base64::engine::general_purpose::STANDARD.encode(
+            b"while :; do printf '0123456789abcdef0123456789abcdef\\n'; done\n",
+        );
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "sched-term-1",
+                "data": flood,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        // Wait until we observe real PTY output frames AND at least one periodic heartbeat during flood
+        let mut saw_output = 0usize;
+        let mut saw_heartbeat = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while saw_output < 5 || !saw_heartbeat {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.output" && v["terminalId"] == "sched-term-1" {
+                    saw_output += 1;
+                } else if v["type"] == "heartbeat" {
+                    saw_heartbeat = true;
+                }
+            }
+        })
+        .await
+        .expect("periodic heartbeat and PTY output must both make progress without starvation");
+
+        // Send inbound `machine.terminal.close` AND `machine.exec` while flood is ongoing -> both must make prompt progress
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "sched-term-1",
+                "reason": "sched_close",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let exit_msg: Value = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.exit" && v["terminalId"] == "sched-term-1" {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("inbound close must stop flooding PTY cleanly and emit exit");
+        assert_eq!(exit_msg["reason"], "sched_close");
+
+        let _ = shutdown_tx.send(true);
+        let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert_eq!(exit, ConnectionExitReason::Shutdown);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

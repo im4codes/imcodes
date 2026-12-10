@@ -566,7 +566,8 @@ describe('MachineTerminalRouter', () => {
       rows: 24,
     }, 1);
 
-    // 1. Daemon outbound congested -> browser input rejected with BUSY without disconnecting
+    // 1. Daemon outbound congested -> browser input & resize rejected with BUSY without expanding queue,
+    // while CLOSE still reaches the daemon cleanly
     daemonBuffered = 2_048;
     await h.router.handleBrowser(tab as never, 'owner-1', {
       type: MACHINE_TERMINAL_MSG.INPUT,
@@ -578,11 +579,34 @@ describe('MachineTerminalRouter', () => {
       terminalId: 'bp-srv-1',
       code: MACHINE_TERMINAL_ERROR.BUSY,
     });
+    await h.router.handleBrowser(tab as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.RESIZE,
+      terminalId: 'bp-srv-1',
+      cols: 120,
+      rows: 40,
+    });
+    expect(h.browserFrames.get(tab)?.at(-1)).toMatchObject({
+      type: MACHINE_TERMINAL_MSG.ERROR,
+      terminalId: 'bp-srv-1',
+      code: MACHINE_TERMINAL_ERROR.BUSY,
+    });
+    await h.router.handleBrowser(tab as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'bp-srv-2',
+      cols: 80,
+      rows: 24,
+    });
+    expect(h.browserFrames.get(tab)?.at(-1)).toMatchObject({
+      type: MACHINE_TERMINAL_MSG.ERROR,
+      terminalId: 'bp-srv-2',
+      code: MACHINE_TERMINAL_ERROR.BUSY,
+    });
     expect(h.daemonFrames.filter((f) => f.msg.type === MACHINE_TERMINAL_MSG.INPUT)).toHaveLength(0);
+    expect(h.daemonFrames.filter((f) => f.msg.type === MACHINE_TERMINAL_MSG.RESIZE)).toHaveLength(0);
+    expect(h.daemonFrames.filter((f) => f.msg.type === MACHINE_TERMINAL_MSG.OPEN)).toHaveLength(1);
     expect(h.router.activeSessionCount()).toBe(1);
 
-    // 2. Browser socket congested -> OUTPUT backpressure revokes session and closes daemon PTY cleanly
-    daemonBuffered = 0;
+    // 2. Browser socket congested -> OUTPUT backpressure revokes session and closes daemon PTY cleanly (even with daemonBuffered high!)
     browserBuffered = 2_048;
     h.router.handleDaemon({
       type: MACHINE_TERMINAL_MSG.OUTPUT,

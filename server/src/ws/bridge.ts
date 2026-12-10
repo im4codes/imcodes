@@ -16236,9 +16236,13 @@ export class WsBridge {
       || !this.hasDaemonCapability(MACHINE_TERMINAL_CAPABILITY)) {
       return false;
     }
-    if (message.type === MACHINE_TERMINAL_MSG.INPUT
+    // Reserve headroom for `machine.terminal.close` so teardown still reaches the daemon
+    // even when input/resize/open are blocked under congestion.
+    if ((message.type === MACHINE_TERMINAL_MSG.INPUT
+      || message.type === MACHINE_TERMINAL_MSG.RESIZE
+      || message.type === MACHINE_TERMINAL_MSG.OPEN)
       && typeof this.daemonWs.bufferedAmount === 'number'
-      && this.daemonWs.bufferedAmount >= MACHINE_TERMINAL_LIMITS.SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES) {
+      && this.daemonWs.bufferedAmount >= MACHINE_TERMINAL_LIMITS.SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES * 2) {
       return false;
     }
     try {
