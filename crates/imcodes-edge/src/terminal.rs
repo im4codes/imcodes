@@ -182,7 +182,13 @@ pub struct MachineTerminalManager {
     metered_sink: Arc<StdMutex<Option<mpsc::UnboundedSender<MeteredTerminalFrame>>>>,
     outbound_gate: Arc<TerminalOutboundGate>,
     teardown_delay: Duration,
+    inner_join_timeout_override: Option<Duration>,
 }
+
+type PtySpawner = Box<
+    dyn FnOnce(&ShellSpec, Option<&str>, u16, u16) -> Result<SpawnedPty, (&'static str, String)>
+        + Send,
+>;
 
 #[derive(Debug, Clone)]
 enum SessionSlot {
@@ -228,12 +234,23 @@ impl MachineTerminalManager {
                 backpressure_timeout,
             )),
             teardown_delay: Duration::ZERO,
+            inner_join_timeout_override: None,
         }
     }
 
     #[cfg(test)]
     pub fn set_teardown_delay(&mut self, delay: Duration) {
         self.teardown_delay = delay;
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn set_inner_join_timeout(&mut self, timeout: Duration) {
+        self.inner_join_timeout_override = Some(timeout);
+    }
+
+    fn resolve_join_timeout(&self, default: Duration) -> Duration {
+        self.inner_join_timeout_override.unwrap_or(default)
     }
 
     pub fn bind_metered_sink(
@@ -348,7 +365,18 @@ impl MachineTerminalManager {
         &self,
         cmd: Value,
         outbound_tx: mpsc::UnboundedSender<Value>,
+        auth_rx: watch::Receiver<bool>,
+    ) {
+        self.open_with_spawner(cmd, outbound_tx, auth_rx, Box::new(spawn_pty_session))
+            .await;
+    }
+
+    async fn open_with_spawner(
+        &self,
+        cmd: Value,
+        outbound_tx: mpsc::UnboundedSender<Value>,
         mut auth_rx: watch::Receiver<bool>,
+        spawner: PtySpawner,
     ) {
         let request_id = cmd
             .get("requestId")
@@ -506,7 +534,7 @@ impl MachineTerminalManager {
         let mut tasks_guard = self.tasks.lock().await;
         let supervisor = tokio::spawn(async move {
             let spawn_res = tokio::task::spawn_blocking(move || {
-                spawn_pty_session(&resolved_shell, cwd.as_deref(), cols, rows)
+                spawner(&resolved_shell, cwd.as_deref(), cols, rows)
             })
             .await;
 
@@ -737,98 +765,177 @@ impl MachineTerminalManager {
                 tokio::time::sleep(manager.teardown_delay).await;
             }
 
-            let (exit_status, close_reason): (Option<ExitStatusInfo>, Option<String>) = match origin
-            {
-                TerminationOrigin::ChildExited(info) => {
-                    // Briefly drain trailing buffered PTY bytes before reaping descendants/PTY handle.
-                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
-                    let r_kill = Arc::clone(&resizer_for_kill);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        kill_handle.kill(&r_kill);
-                        r_kill.close_handle();
-                    })
-                    .await;
-                    gate.wake_all();
-                    let _ = join_with_timeout(&mut writer_task, WRITER_JOIN_TIMEOUT).await;
-                    stop_reader.store(true, Ordering::Release);
-                    gate.wake_all();
-                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
-                    (Some(info), None)
-                }
-                TerminationOrigin::ReaderEnded(stop_why) => {
-                    if stop_why == ReaderStopReason::Backpressure {
+            let suppress_wait_exit = matches!(origin, TerminationOrigin::AuthChanged(_));
+            let (mut exit_status, close_reason): (Option<ExitStatusInfo>, Option<String>) =
+                match origin {
+                    TerminationOrigin::ChildExited(info) => {
+                        // Briefly drain trailing buffered PTY bytes before reaping descendants/PTY handle.
+                        let _ = join_with_timeout(
+                            &mut reader_task,
+                            manager.resolve_join_timeout(POST_EXIT_READER_DRAIN_TIMEOUT),
+                        )
+                        .await;
+                        let r_kill = Arc::clone(&resizer_for_kill);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            kill_handle.kill(&r_kill);
+                            r_kill.close_handle();
+                        })
+                        .await;
+                        gate.wake_all();
+                        let _ = join_with_timeout(
+                            &mut writer_task,
+                            manager.resolve_join_timeout(WRITER_JOIN_TIMEOUT),
+                        )
+                        .await;
                         stop_reader.store(true, Ordering::Release);
                         gate.wake_all();
-                        send_error(
-                            &outbound_tx,
-                            &auth_rx,
-                            Some(&tid),
-                            None,
-                            "output_backpressure",
-                            Some("terminal output backpressure limit exceeded"),
-                        );
+                        let _ = join_with_timeout(
+                            &mut reader_task,
+                            manager.resolve_join_timeout(POST_EXIT_READER_DRAIN_TIMEOUT),
+                        )
+                        .await;
+                        (Some(info), None)
                     }
-                    let r_kill = Arc::clone(&resizer_for_kill);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        kill_handle.kill(&r_kill);
-                        r_kill.close_handle();
-                    })
-                    .await;
-                    let _ = join_with_timeout(&mut writer_task, WRITER_JOIN_TIMEOUT).await;
-                    let info = join_with_timeout(&mut wait_task, TEARDOWN_WAIT_TIMEOUT).await;
-                    stop_reader.store(true, Ordering::Release);
-                    gate.wake_all();
-                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
-                    let reason = match stop_why {
-                        ReaderStopReason::Backpressure => Some("output_backpressure".to_string()),
-                        ReaderStopReason::Eof => Some("eof".to_string()),
-                        ReaderStopReason::IoError => Some("io_error".to_string()),
-                    };
-                    (info, reason)
-                }
-                TerminationOrigin::CloseRequested(reason) => {
-                    gate.wake_all();
-                    let r_kill = Arc::clone(&resizer_for_kill);
-                    // Kill descendants FIRST and close PTY handle on a blocking thread while
-                    // reader_task is still able to drain (avoids ConPTY ClosePseudoConsole deadlock).
-                    let _ = tokio::task::spawn_blocking(move || {
-                        kill_handle.kill(&r_kill);
-                        r_kill.close_handle();
-                    })
-                    .await;
-                    let _ = join_with_timeout(&mut writer_task, WRITER_JOIN_TIMEOUT).await;
-                    let info = join_with_timeout(&mut wait_task, TEARDOWN_WAIT_TIMEOUT).await;
-                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
-                    stop_reader.store(true, Ordering::Release);
-                    gate.wake_all();
-                    let _ = join_with_timeout(&mut reader_task, Duration::from_millis(100)).await;
-                    (info, reason)
-                }
-                TerminationOrigin::AuthChanged(revoked) => {
-                    stop_reader.store(true, Ordering::Release);
-                    gate.wake_all();
-                    let r_kill = Arc::clone(&resizer_for_kill);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        kill_handle.kill(&r_kill);
-                        r_kill.close_handle();
-                    })
-                    .await;
-                    let _ = join_with_timeout(&mut writer_task, WRITER_JOIN_TIMEOUT).await;
-                    let _ = join_with_timeout(&mut wait_task, TEARDOWN_WAIT_TIMEOUT).await;
-                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
-                    (
-                        None,
-                        Some(
-                            if revoked {
-                                "authority_revoked"
-                            } else {
-                                "auth_channel_closed"
+                    TerminationOrigin::ReaderEnded(stop_why) => {
+                        if stop_why == ReaderStopReason::Backpressure {
+                            stop_reader.store(true, Ordering::Release);
+                            gate.wake_all();
+                            send_error(
+                                &outbound_tx,
+                                &auth_rx,
+                                Some(&tid),
+                                None,
+                                "output_backpressure",
+                                Some("terminal output backpressure limit exceeded"),
+                            );
+                        }
+                        let r_kill = Arc::clone(&resizer_for_kill);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            kill_handle.kill(&r_kill);
+                            r_kill.close_handle();
+                        })
+                        .await;
+                        let _ = join_with_timeout(
+                            &mut writer_task,
+                            manager.resolve_join_timeout(WRITER_JOIN_TIMEOUT),
+                        )
+                        .await;
+                        let info = join_with_timeout(
+                            &mut wait_task,
+                            manager.resolve_join_timeout(TEARDOWN_WAIT_TIMEOUT),
+                        )
+                        .await;
+                        stop_reader.store(true, Ordering::Release);
+                        gate.wake_all();
+                        let _ = join_with_timeout(
+                            &mut reader_task,
+                            manager.resolve_join_timeout(POST_EXIT_READER_DRAIN_TIMEOUT),
+                        )
+                        .await;
+                        let reason = match stop_why {
+                            ReaderStopReason::Backpressure => {
+                                Some("output_backpressure".to_string())
                             }
-                            .to_string(),
-                        ),
-                    )
+                            ReaderStopReason::Eof => Some("eof".to_string()),
+                            ReaderStopReason::IoError => Some("io_error".to_string()),
+                        };
+                        (info, reason)
+                    }
+                    TerminationOrigin::CloseRequested(reason) => {
+                        gate.wake_all();
+                        let r_kill = Arc::clone(&resizer_for_kill);
+                        // Kill descendants FIRST and close PTY handle on a blocking thread while
+                        // reader_task is still able to drain (avoids ConPTY ClosePseudoConsole deadlock).
+                        let _ = tokio::task::spawn_blocking(move || {
+                            kill_handle.kill(&r_kill);
+                            r_kill.close_handle();
+                        })
+                        .await;
+                        let _ = join_with_timeout(
+                            &mut writer_task,
+                            manager.resolve_join_timeout(WRITER_JOIN_TIMEOUT),
+                        )
+                        .await;
+                        let info = join_with_timeout(
+                            &mut wait_task,
+                            manager.resolve_join_timeout(TEARDOWN_WAIT_TIMEOUT),
+                        )
+                        .await;
+                        let _ = join_with_timeout(
+                            &mut reader_task,
+                            manager.resolve_join_timeout(POST_EXIT_READER_DRAIN_TIMEOUT),
+                        )
+                        .await;
+                        stop_reader.store(true, Ordering::Release);
+                        gate.wake_all();
+                        let _ = join_with_timeout(
+                            &mut reader_task,
+                            manager.resolve_join_timeout(Duration::from_millis(100)),
+                        )
+                        .await;
+                        (info, reason)
+                    }
+                    TerminationOrigin::AuthChanged(revoked) => {
+                        stop_reader.store(true, Ordering::Release);
+                        gate.wake_all();
+                        let r_kill = Arc::clone(&resizer_for_kill);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            kill_handle.kill(&r_kill);
+                            r_kill.close_handle();
+                        })
+                        .await;
+                        let _ = join_with_timeout(
+                            &mut writer_task,
+                            manager.resolve_join_timeout(WRITER_JOIN_TIMEOUT),
+                        )
+                        .await;
+                        let _ = join_with_timeout(
+                            &mut wait_task,
+                            manager.resolve_join_timeout(TEARDOWN_WAIT_TIMEOUT),
+                        )
+                        .await;
+                        let _ = join_with_timeout(
+                            &mut reader_task,
+                            manager.resolve_join_timeout(POST_EXIT_READER_DRAIN_TIMEOUT),
+                        )
+                        .await;
+                        (
+                            None,
+                            Some(
+                                if revoked {
+                                    "authority_revoked"
+                                } else {
+                                    "auth_channel_closed"
+                                }
+                                .to_string(),
+                            ),
+                        )
+                    }
+                };
+
+            // Retain SessionSlot::Closing and manager.tasks[&tid] until every internal worker
+            // has actually exited; never release concurrency or drop unfinished JoinHandles early.
+            if wait_task.is_some() || writer_task.is_some() || reader_task.is_some() {
+                eprintln!(
+                    "imcodes-edge: terminal {tid} teardown waiting on remaining worker(s) (wait={}, writer={}, reader={})",
+                    wait_task.is_some(),
+                    writer_task.is_some(),
+                    reader_task.is_some(),
+                );
+                if let Some(h) = wait_task.take() {
+                    if let Ok(info) = h.await {
+                        if !suppress_wait_exit && exit_status.is_none() {
+                            exit_status = Some(info);
+                        }
+                    }
                 }
-            };
+                if let Some(h) = writer_task.take() {
+                    let _ = h.await;
+                }
+                if let Some(h) = reader_task.take() {
+                    let _ = h.await;
+                }
+            }
 
             if *auth_rx.borrow() {
                 let mut exit_frame = json!({
@@ -1337,6 +1444,13 @@ mod platform_pty {
         pub fn close_handle(&self) {
             if let Ok(mut guard) = self.fd.lock() {
                 let _ = guard.take();
+            }
+        }
+
+        #[cfg(test)]
+        pub fn noop() -> Self {
+            Self {
+                fd: std::sync::Mutex::new(None),
             }
         }
     }
@@ -2881,5 +2995,250 @@ mod tests {
         assert_eq!(final_remaining, 0);
         assert_eq!(mgr.unfinished_task_count().await, 0);
         assert_eq!(mgr.active_count().await, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inner_worker_join_timeout_retains_closing_slot_and_task_until_worker_exits() {
+        #[derive(Clone)]
+        struct GateSignal(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl GateSignal {
+            fn new() -> Self {
+                Self(Arc::new((
+                    std::sync::Mutex::new(true),
+                    std::sync::Condvar::new(),
+                )))
+            }
+            fn wait_until_released(&self) {
+                let (lock, cvar) = &*self.0;
+                let mut open = lock.lock().unwrap();
+                while *open {
+                    open = cvar.wait(open).unwrap();
+                }
+            }
+            fn release(&self) {
+                let (lock, cvar) = &*self.0;
+                if let Ok(mut open) = lock.lock() {
+                    *open = false;
+                    cvar.notify_all();
+                }
+            }
+        }
+
+        struct MockReader(GateSignal);
+        impl Read for MockReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.wait_until_released();
+                Ok(0)
+            }
+        }
+
+        struct MockWaiter {
+            signal: GateSignal,
+            exit_code: i32,
+        }
+        impl ChildWaiter for MockWaiter {
+            fn wait(&mut self) -> ExitStatusInfo {
+                self.signal.wait_until_released();
+                ExitStatusInfo {
+                    exit_code: Some(self.exit_code),
+                    signal: None,
+                }
+            }
+        }
+
+        struct MockKiller {
+            targets: Vec<GateSignal>,
+        }
+        impl ChildKiller for MockKiller {
+            fn kill(self: Box<Self>, resizer: &PtyResizer) {
+                for target in self.targets {
+                    target.release();
+                }
+                resizer.close_handle();
+            }
+        }
+
+        let mut mgr = MachineTerminalManager::new();
+        mgr.set_inner_join_timeout(Duration::from_millis(25));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Slot 0 keeps BOTH wait_task (slot0_wait_sig) and reader_task (slot0_read_sig)
+        // blocked past the 25ms inner join timeout even after kill() runs.
+        let slot0_wait_sig = GateSignal::new();
+        let slot0_read_sig = GateSignal::new();
+        let slot0_wait_clone = slot0_wait_sig.clone();
+        let slot0_read_clone = slot0_read_sig.clone();
+
+        mgr.open_with_spawner(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "slot-0",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+            Box::new(move |_, _, _, _| {
+                Ok(SpawnedPty {
+                    pid: None,
+                    reader: Some(Box::new(MockReader(slot0_read_clone))),
+                    writer: Some(Box::new(std::io::sink())),
+                    waiter: Some(Box::new(MockWaiter {
+                        signal: slot0_wait_clone,
+                        exit_code: 42,
+                    })),
+                    killer: Some(Box::new(MockKiller { targets: vec![] })),
+                    resizer: Arc::new(PtyResizer::noop()),
+                })
+            }),
+        )
+        .await;
+        let _ = recv_until(&mut rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["terminalId"] == "slot-0"
+        })
+        .await;
+
+        // Fill remaining MAX_CONCURRENT_TERMINALS - 1 slots with mock sessions whose
+        // killer releases both waiter and reader cleanly on close.
+        for i in 1..MAX_CONCURRENT_TERMINALS {
+            let tid = format!("slot-{i}");
+            let wait_sig = GateSignal::new();
+            let read_sig = GateSignal::new();
+            let killer_targets = vec![wait_sig.clone(), read_sig.clone()];
+            mgr.open_with_spawner(
+                json!({
+                    "type": "machine.terminal.open",
+                    "terminalId": tid,
+                    "cols": 80,
+                    "rows": 24,
+                    "shell": "sh",
+                }),
+                tx.clone(),
+                auth_rx.clone(),
+                Box::new(move |_, _, _, _| {
+                    Ok(SpawnedPty {
+                        pid: None,
+                        reader: Some(Box::new(MockReader(read_sig))),
+                        writer: Some(Box::new(std::io::sink())),
+                        waiter: Some(Box::new(MockWaiter {
+                            signal: wait_sig,
+                            exit_code: 0,
+                        })),
+                        killer: Some(Box::new(MockKiller {
+                            targets: killer_targets,
+                        })),
+                        resizer: Arc::new(PtyResizer::noop()),
+                    })
+                }),
+            )
+            .await;
+            let _ = recv_until(&mut rx, |m| {
+                m["type"] == "machine.terminal.opened" && m["terminalId"] == tid
+            })
+            .await;
+        }
+        assert_eq!(mgr.active_count().await, MAX_CONCURRENT_TERMINALS);
+
+        // Request close of slot-0 and wait well past the 25ms inner join timeout.
+        mgr.dispatch(
+            "machine.terminal.close",
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "slot-0",
+                "reason": "slow_workers",
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // While inner wait_task and reader_task are still blocked past 25ms:
+        // 1) No premature exit frame was emitted for slot-0
+        // 2) Closing slot & task tracking remain occupied
+        // 3) Opening an extra session still fails with "busy"
+        while let Ok(msg) = rx.try_recv() {
+            assert!(
+                !(msg["type"] == "machine.terminal.exit" && msg["terminalId"] == "slot-0"),
+                "slot-0 emitted premature exit before inner workers finished: {msg:?}"
+            );
+        }
+        assert_eq!(mgr.active_count().await, MAX_CONCURRENT_TERMINALS);
+        assert_eq!(mgr.unfinished_task_count().await, MAX_CONCURRENT_TERMINALS);
+
+        mgr.dispatch(
+            "machine.terminal.open",
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "slot-extra",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let busy = recv_until(&mut rx, |m| {
+            m["type"] == "machine.terminal.error" && m["terminalId"] == "slot-extra"
+        })
+        .await;
+        assert_eq!(busy["code"], "busy");
+
+        // Unblock wait_task while reader_task STILL blocks -> slot-0 must STILL stay Closing!
+        slot0_wait_sig.release();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        while let Ok(msg) = rx.try_recv() {
+            assert!(
+                !(msg["type"] == "machine.terminal.exit" && msg["terminalId"] == "slot-0"),
+                "slot-0 emitted premature exit while reader_task was still running: {msg:?}"
+            );
+        }
+
+        // Fast slots drain under close_all_with_timeout(40ms), while slot-0 remains tracked.
+        let remaining = mgr
+            .close_all_with_timeout("drain_fast", Duration::from_millis(40))
+            .await;
+        assert_eq!(remaining, 1);
+        assert_eq!(mgr.unfinished_task_count().await, 1);
+        assert_eq!(mgr.active_count().await, 1);
+
+        // Unblock reader_task -> exitCode 42 from wait_task is preserved and slot/task release cleanly.
+        slot0_read_sig.release();
+        let exit = recv_until(&mut rx, |m| {
+            m["type"] == "machine.terminal.exit" && m["terminalId"] == "slot-0"
+        })
+        .await;
+        assert_eq!(exit["exitCode"], 42);
+        assert_eq!(exit["reason"], "slow_workers");
+
+        let final_remaining = mgr.close_all("final_drain").await;
+        assert_eq!(final_remaining, 0);
+        assert_eq!(mgr.unfinished_task_count().await, 0);
+        assert_eq!(mgr.active_count().await, 0);
+
+        // Reopening now succeeds.
+        mgr.dispatch(
+            "machine.terminal.open",
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "slot-reopened",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            }),
+            tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let reopened = recv_until(&mut rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["terminalId"] == "slot-reopened"
+        })
+        .await;
+        assert_eq!(reopened["terminalId"], "slot-reopened");
+        let _ = mgr.close_all("cleanup").await;
     }
 }
