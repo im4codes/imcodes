@@ -549,4 +549,129 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         XCTAssertEqual(stoppedOwner, owner)
         XCTAssertFalse(stream.isActiveSession(owner: owner))
     }
+
+    func testZeroPcmRebuildCoordinatorPreservesOwnershipAcrossAttempt1AndAttempt2ForRawPcmAndAsr() {
+        for isRawPcm in [true, false] {
+            let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_600, minimumZeroCallbacks: 2, maxRebuilds: 2)
+            let rawStream = isRawPcm ? RawPcmCaptureStream(dispatchMain: { $0() }) : nil
+            let owner: UInt64
+            if let rawStream, let streamOwner = rawStream.beginNextSession() {
+                owner = streamOwner
+            } else {
+                owner = 202
+            }
+            var activeTapOwner: UInt64? = owner
+            watchdog.beginCapture(owner: owner)
+
+            var cycleFlags: [Bool] = []
+            var reinstallCount = 0
+            var abortCount = 0
+
+            let isStillActive: () -> Bool = {
+                if let rawStream {
+                    return rawStream.isActiveSession(owner: owner) && activeTapOwner == owner
+                }
+                return activeTapOwner == owner
+            }
+
+            let zeros = [Float](repeating: 0, count: 900)
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            guard case .triggerRebuild(let attempt1) = watchdog.observe(samples: zeros, owner: owner) else {
+                return XCTFail("Expected attempt 1 rebuild trigger (isRawPcm=\(isRawPcm))")
+            }
+            XCTAssertEqual(attempt1, 1)
+
+            // Attempt 1 prepare preserves tap ownership and watchdog owner (no clear before reinstall).
+            let outcome1 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: owner,
+                attempt: attempt1,
+                watchdog: watchdog,
+                isStillActive: isStillActive,
+                prepareEngineAndSession: { cycleSessionFirst in
+                    cycleFlags.append(cycleSessionFirst)
+                },
+                reinstallTap: {
+                    XCTAssertEqual(activeTapOwner, owner)
+                    reinstallCount += 1
+                },
+                abortStaleCapture: { abortCount += 1 }
+            )
+            XCTAssertEqual(outcome1, .rebuilt)
+            XCTAssertEqual(cycleFlags, [false])
+            XCTAssertEqual(reinstallCount, 1)
+            XCTAssertEqual(abortCount, 0)
+            XCTAssertTrue(isStillActive())
+
+            // Continuing all-zero buffers after attempt 1 must trigger attempt 2 with cycleSessionFirst=true.
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            guard case .triggerRebuild(let attempt2) = watchdog.observe(samples: zeros, owner: owner) else {
+                return XCTFail("Expected attempt 2 rebuild trigger (isRawPcm=\(isRawPcm))")
+            }
+            XCTAssertEqual(attempt2, 2)
+
+            let outcome2 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: owner,
+                attempt: attempt2,
+                watchdog: watchdog,
+                isStillActive: isStillActive,
+                prepareEngineAndSession: { cycleSessionFirst in
+                    cycleFlags.append(cycleSessionFirst)
+                },
+                reinstallTap: {
+                    XCTAssertEqual(activeTapOwner, owner)
+                    reinstallCount += 1
+                },
+                abortStaleCapture: { abortCount += 1 }
+            )
+            XCTAssertEqual(outcome2, .rebuilt)
+            XCTAssertEqual(cycleFlags, [false, true])
+            XCTAssertEqual(reinstallCount, 2)
+            XCTAssertEqual(abortCount, 0)
+
+            // Watchdog budget is exhausted at maxRebuilds=2 (attempt 3 never triggers).
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            activeTapOwner = nil
+        }
+    }
+
+    func testZeroPcmRebuildCoordinatorAbortsCleanlyWhenStoppedOrBackgroundedMidRebuild() {
+        let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_000, minimumZeroCallbacks: 2, maxRebuilds: 2)
+        let owner: UInt64 = 777
+        var active = true
+        var reinstallCount = 0
+        var abortCount = 0
+
+        watchdog.beginCapture(owner: owner)
+        let zeros = [Float](repeating: 0, count: 600)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        guard case .triggerRebuild(let attempt) = watchdog.observe(samples: zeros, owner: owner) else {
+            return XCTFail("Expected triggerRebuild")
+        }
+
+        // Capture stops or backgrounds while preparing engine/session -> must not reinstall tap.
+        let outcome = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: attempt,
+            watchdog: watchdog,
+            isStillActive: { active },
+            prepareEngineAndSession: { _ in
+                active = false
+            },
+            reinstallTap: {
+                reinstallCount += 1
+            },
+            abortStaleCapture: {
+                abortCount += 1
+            }
+        )
+        XCTAssertEqual(outcome, .abortedInactiveAfterPrepare)
+        XCTAssertEqual(reinstallCount, 0)
+        XCTAssertEqual(abortCount, 1)
+
+        // Watchdog was cleared for owner; late zero buffers after abort cannot re-trigger.
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+    }
 }

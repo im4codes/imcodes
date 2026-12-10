@@ -121,6 +121,7 @@ let _observedWebPermissionHandler: (() => void) | null = null;
 let _preferredBuiltInMicDeviceId: string | null = null;
 let _primedCapture: PrimedRemoteVoiceCapture | null = null;
 let _pendingNativeRawPcmStopPromise: Promise<void> | null = null;
+let _nativeStopBarrierEpoch = 0;
 const _micPermissionListeners = new Set<() => void>();
 let _inFlightRemoteMicProbe: Promise<void> | null = null;
 
@@ -137,17 +138,21 @@ export function isPendingRemoteNativeMicRelease(): boolean {
 
 /** Detach any tracked prior native raw PCM stop promise so a fresh voice start never blocks behind it. */
 export function clearPendingRemoteNativeMicRelease(): void {
+  _nativeStopBarrierEpoch += 1;
   _pendingNativeRawPcmStopPromise = null;
 }
 
 function invokeTrackedNativeRawPcmStop(bridge: NativeRawPcmCapture): Promise<void> {
+  const barrierEpoch = _nativeStopBarrierEpoch;
   let rawStop: Promise<unknown>;
   try {
     rawStop = Promise.resolve(bridge.stopRawPcmCapture());
   } catch {
-    return _pendingNativeRawPcmStopPromise ?? Promise.resolve();
+    return barrierEpoch === _nativeStopBarrierEpoch
+      ? (_pendingNativeRawPcmStopPromise ?? Promise.resolve())
+      : Promise.resolve();
   }
-  const prev = _pendingNativeRawPcmStopPromise;
+  const prev = barrierEpoch === _nativeStopBarrierEpoch ? _pendingNativeRawPcmStopPromise : null;
   const bounded = withBoundedTimeout(
     rawStop.catch(() => {}),
     REMOTE_VOICE_NATIVE_CAPTURE_STOP_TIMEOUT_MS,
@@ -156,7 +161,9 @@ function invokeTrackedNativeRawPcmStop(bridge: NativeRawPcmCapture): Promise<voi
   const tracked = prev
     ? Promise.all([prev.catch(() => {}), bounded]).then(() => undefined)
     : bounded;
-  _pendingNativeRawPcmStopPromise = tracked;
+  if (barrierEpoch === _nativeStopBarrierEpoch) {
+    _pendingNativeRawPcmStopPromise = tracked;
+  }
   void tracked.finally(() => {
     if (_pendingNativeRawPcmStopPromise === tracked) {
       _pendingNativeRawPcmStopPromise = null;
@@ -1141,18 +1148,21 @@ async function teardownNativeCapture(
   awaitStop: boolean,
   forceLateStopAfterPending = false,
 ): Promise<void> {
+  const isSupersededAttempt =
+    native.attemptSeq !== undefined && _nativeRawPcmAttemptSeq !== native.attemptSeq;
   if (native.stopped) {
-    if (
-      forceLateStopAfterPending
-      && native.attemptSeq !== undefined
-      && _nativeRawPcmAttemptSeq === native.attemptSeq
-    ) {
+    if (forceLateStopAfterPending && !isSupersededAttempt) {
       await invokeTrackedNativeRawPcmStop(native.bridge);
     }
     return;
   }
   native.stopped = true;
   const listenerPromise = native.listenerPromise;
+  if (isSupersededAttempt) {
+    native.listenerPromise = null;
+    removeNativeListener(listenerPromise);
+    return;
+  }
   if (awaitStop) {
     await invokeTrackedNativeRawPcmStop(native.bridge);
     await Promise.resolve();

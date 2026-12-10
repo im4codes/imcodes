@@ -4852,4 +4852,138 @@ describe('Web Mobile final drain', () => {
       (globalThis as any).Capacitor = origCap;
     }
   });
+
+  it('prevents a superseded self-primary async startListening route from resuming or stealing active capture', async () => {
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    const providerMod = await import('../../src/remote-voice-provider.js');
+    const origCap = (globalThis as any).Capacitor;
+    try {
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      };
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      streamingApi.available.mockResolvedValue({ available: true });
+      streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingApi.prewarm.mockResolvedValue({ ready: true });
+      streamingApi.start.mockResolvedValue({});
+      streamingApi.startWithoutPrompt.mockResolvedValue({});
+      streamingApi.stop.mockResolvedValue({});
+
+      providerMod.setLocalPcAppRemoteDeviceIdForTesting('self-dev');
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'self-dev',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'self-dev',
+          displayName: 'Self Mac',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+
+      const route1 = deferred<any>();
+      const route2 = deferred<any>();
+      const routeSpy = vi.spyOn(remoteClient, 'resolveRemoteVoiceRoute')
+        .mockImplementationOnce(() => route1.promise)
+        .mockImplementationOnce(() => route2.promise);
+
+      const onRes1 = vi.fn();
+      const onListen1 = vi.fn();
+      const start1P = VoiceInput.startListening(onRes1, onListen1);
+      await Promise.resolve();
+
+      // Start #2 enters before start #1's route resolves; start #2 starts local capture cleanly
+      const onRes2 = vi.fn();
+      const onListen2 = vi.fn();
+      const start2P = VoiceInput.startListening(onRes2, onListen2);
+      route2.resolve({ route: 'local_self', targetDeviceId: 'self-dev' });
+      await expect(start2P).resolves.toBe(true);
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+
+      // Start #1's stale self-primary route resolves late -> must abort cleanly without starting or touching #2
+      route1.resolve({ route: 'local_self', targetDeviceId: 'self-dev' });
+      await expect(start1P).resolves.toBe(false);
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening() || onListen2.mock.calls.length > 0).toBe(true);
+
+      listeners.partialResults?.({ matches: ['只属于第二次录音'], isFinal: true });
+      expect(onRes1).not.toHaveBeenCalled();
+      expect(onRes2).toHaveBeenCalledWith('只属于第二次录音', true);
+      routeSpy.mockRestore();
+    } finally {
+      providerMod.setLocalPcAppRemoteDeviceIdForTesting(null);
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.restoreAllMocks();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
+
+  it('prevents a superseded local startListening paused on primed hotword-mismatch abort from stealing a newer start', async () => {
+    const hotwordsMod = await import('../../src/voice-hotwords.js');
+    const origCap = (globalThis as any).Capacitor;
+    try {
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      };
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      streamingApi.available.mockResolvedValue({ available: true });
+      streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingApi.prewarm.mockResolvedValue({ ready: true });
+      streamingApi.startWithoutPrompt.mockResolvedValue({});
+      streamingApi.start.mockResolvedValue({});
+
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      hotwordsMod.setProjectVoiceHotwordsRaw('proj-prime', 'AlphaWord');
+      hotwordsMod.setProjectVoiceHotwordsRaw('proj-other', 'BetaWord');
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      // Hold #1 primes with proj-prime hotword, then project switch makes start #1 hit async mismatch abort
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true, projectKey: 'proj-prime' })).toBe(true);
+      await waitFor(() => expect(streamingApi.start).toHaveBeenCalledTimes(1));
+
+      const slowMismatchStop = deferred<void>();
+      let stopCalls = 0;
+      streamingApi.stop.mockImplementation(async () => {
+        stopCalls += 1;
+        if (stopCalls === 1) {
+          await slowMismatchStop.promise;
+        }
+      });
+
+      const onRes1 = vi.fn();
+      const start1P = VoiceInput.startListening(onRes1, undefined, undefined, { projectKey: 'proj-other' });
+      await waitFor(() => expect(stopCalls).toBe(1));
+
+      // While start #1 is still paused inside beginNativeSessionAbort(), start #2 fires and takes ownership
+      const onRes2 = vi.fn();
+      const onListen2 = vi.fn();
+      const start2P = VoiceInput.startListening(onRes2, onListen2, undefined, { projectKey: 'proj-other' });
+      await expect(start2P).resolves.toBe(true);
+      expect(streamingApi.start).toHaveBeenCalledTimes(2);
+
+      // Slow mismatch stop of start #1 settles late -> start #1 MUST NOT re-invoke start() or steal ownership from #2
+      slowMismatchStop.resolve();
+      await expect(start1P).resolves.toBe(false);
+      expect(streamingApi.start).toHaveBeenCalledTimes(2);
+
+      listeners.partialResults?.({ matches: ['第二次点击生效'], isFinal: true });
+      expect(onRes1).not.toHaveBeenCalled();
+      expect(onRes2).toHaveBeenCalledWith('第二次点击生效', true);
+    } finally {
+      hotwordsMod.resetVoiceHotwordsScopeForTesting();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      vi.restoreAllMocks();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
 });

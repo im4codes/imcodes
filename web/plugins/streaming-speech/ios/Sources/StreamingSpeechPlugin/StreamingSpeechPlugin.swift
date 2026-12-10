@@ -1194,6 +1194,54 @@ final class ZeroPcmTapWatchdog {
     }
 }
 
+enum ZeroPcmRebuildOutcome: Equatable {
+    case rebuilt
+    case abortedInactiveBeforePrepare
+    case abortedInactiveAfterPrepare
+    case abortedInactiveAfterReinstall
+    case failed(String)
+}
+
+/// Pure-Foundation rebuild lifecycle coordinator so XCTests can exercise the exact
+/// live state transitions (owner preservation, watchdog budget retention, attempt-2
+/// session cycling, and mid-rebuild cancellation/background abort) without AVAudioEngine.
+enum ZeroPcmRebuildCoordinator {
+    static func executeRebuild(
+        owner: UInt64,
+        attempt: Int,
+        watchdog: ZeroPcmTapWatchdog,
+        isStillActive: () -> Bool,
+        prepareEngineAndSession: (_ cycleSessionFirst: Bool) throws -> Void,
+        reinstallTap: () throws -> Void,
+        abortStaleCapture: () -> Void
+    ) -> ZeroPcmRebuildOutcome {
+        guard isStillActive() else {
+            watchdog.clear(owner: owner)
+            return .abortedInactiveBeforePrepare
+        }
+        let cycleSessionFirst = attempt >= 2
+        do {
+            try prepareEngineAndSession(cycleSessionFirst)
+            guard isStillActive() else {
+                watchdog.clear(owner: owner)
+                abortStaleCapture()
+                return .abortedInactiveAfterPrepare
+            }
+            try reinstallTap()
+            guard isStillActive() else {
+                watchdog.clear(owner: owner)
+                abortStaleCapture()
+                return .abortedInactiveAfterReinstall
+            }
+            watchdog.finishRebuildAttempt(owner: owner, succeeded: true)
+            return .rebuilt
+        } catch {
+            watchdog.finishRebuildAttempt(owner: owner, succeeded: false)
+            return .failed(error.localizedDescription)
+        }
+    }
+}
+
 /// Thread-safe foreground gate and deferred-purge coalescer for MLX Metal caches.
 /// Synchronizing or purging MLX Metal caches while iOS is backgrounded triggers a fatal
 /// assertion (`SIGTRAP`) via `kIOGPUCommandBufferCallbackErrorBackgroundExecutionNotPermitted`.
@@ -2345,22 +2393,25 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     private func resetStaleEngineAndConfigureSessionOnAudioQueue(
         session: AVAudioSession,
-        cycleSessionFirst: Bool = false
+        cycleSessionFirst: Bool = false,
+        preserveActiveTapOwnership: Bool = false
     ) throws {
         dispatchPrecondition(condition: .onQueue(audioQueue))
         cancelWarmHoldDeactivationOnAudioQueue()
         cancelTtsSessionReleaseOnAudioQueue()
         let sessionWasActive = audioSessionActive
-        if cycleSessionFirst {
-            invalidateEngineOnAudioQueue()
-            deactivateAudioSessionOnAudioQueue()
-        } else {
+        if !preserveActiveTapOwnership {
             // Unconditionally force-stop any prior tap/stream and discard any previous AVAudioEngine
             // on every capture start so a fresh AVAudioEngine is created cleanly every time.
             activeAsrTapOwner = nil
             activeRawPcmTapOwner = nil
             asrZeroWatchdog.clear()
             rawPcmZeroWatchdog.clear()
+        }
+        if cycleSessionFirst {
+            invalidateEngineOnAudioQueue()
+            deactivateAudioSessionOnAudioQueue()
+        } else {
             invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: sessionWasActive)
         }
         try configureAudioSessionCategoryIfNeeded(session: session)
@@ -2368,10 +2419,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     private func activateAudioSessionForCaptureOnAudioQueue(
-        cycleSessionFirst: Bool = false
+        cycleSessionFirst: Bool = false,
+        preserveActiveTapOwnership: Bool = false
     ) throws {
         let session = AVAudioSession.sharedInstance()
-        try resetStaleEngineAndConfigureSessionOnAudioQueue(session: session, cycleSessionFirst: cycleSessionFirst)
+        try resetStaleEngineAndConfigureSessionOnAudioQueue(
+            session: session,
+            cycleSessionFirst: cycleSessionFirst,
+            preserveActiveTapOwnership: preserveActiveTapOwnership
+        )
         if cycleSessionFirst || !audioSessionActive {
             try session.setActive(true)
             audioSessionActive = true
@@ -3287,35 +3343,33 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             }
         }
         let watchdog = kind == .rawPcm ? rawPcmZeroWatchdog : asrZeroWatchdog
-        guard isStillActive() else {
-            watchdog.clear(owner: owner)
-            return
-        }
         CAPLog.print("[StreamingSpeech] Zero-PCM watchdog rebuilding AVAudioEngine (kind=\(kind == .rawPcm ? "rawPcm" : "asr"), owner=\(owner), attempt=\(attempt))")
-        var succeeded = false
-        do {
-            try activateAudioSessionForCaptureOnAudioQueue(cycleSessionFirst: attempt >= 2)
-            guard isStillActive() else {
-                watchdog.clear(owner: owner)
-                stopCaptureAudioOnAudioQueue(deactivateSession: false, forceTeardown: false)
-                return
+        let outcome = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: attempt,
+            watchdog: watchdog,
+            isStillActive: isStillActive,
+            prepareEngineAndSession: { cycleSessionFirst in
+                try self.activateAudioSessionForCaptureOnAudioQueue(
+                    cycleSessionFirst: cycleSessionFirst,
+                    preserveActiveTapOwnership: true
+                )
+            },
+            reinstallTap: {
+                switch kind {
+                case .rawPcm:
+                    try self.installRawPcmTapAndStartOnAudioQueue(owner: owner, resetWatchdogBudget: false)
+                case .asr:
+                    try self.installTapAndStartOnAudioQueue(owner: owner, resetWatchdogBudget: false)
+                }
+            },
+            abortStaleCapture: {
+                self.stopCaptureAudioOnAudioQueue(deactivateSession: false, forceTeardown: false)
             }
-            switch kind {
-            case .rawPcm:
-                try installRawPcmTapAndStartOnAudioQueue(owner: owner, resetWatchdogBudget: false)
-            case .asr:
-                try installTapAndStartOnAudioQueue(owner: owner, resetWatchdogBudget: false)
-            }
-            if !isStillActive() {
-                watchdog.clear(owner: owner)
-                stopCaptureAudioOnAudioQueue(deactivateSession: false, forceTeardown: false)
-                return
-            }
-            succeeded = true
-        } catch {
-            CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild failed: \(error.localizedDescription)")
+        )
+        if case .failed(let detail) = outcome {
+            CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild failed: \(detail)")
         }
-        watchdog.finishRebuildAttempt(owner: owner, succeeded: succeeded)
     }
 
     private func consumeRawPcm(_ buffer: AVAudioPCMBuffer, owner: UInt64, converter: AVAudioConverter, mono: AVAudioFormat) {

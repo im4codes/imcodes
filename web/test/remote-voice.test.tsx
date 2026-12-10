@@ -72,6 +72,7 @@ import {
   StreamingPcmResampler,
   awaitPendingRemoteNativeMicRelease,
   cancelRemoteVoiceCapturePrime,
+  clearPendingRemoteNativeMicRelease,
   decodeBase64ToInt16Pcm,
   drainRemoteVoiceCapturePrimePcm,
   downsampleFloat32ToInt16Le,
@@ -8791,6 +8792,137 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     } finally {
       cancelRemoteVoiceCapturePrime();
       await awaitPendingRemoteNativeMicRelease().catch(() => {});
+      resetRemoteVoiceClientForTesting();
+      if (prevStartRaw === undefined) delete (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+      else (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture = prevStartRaw;
+      if (prevStopRaw === undefined) delete (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+      else (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture = prevStopRaw;
+      if (prevStartWithoutPrompt === undefined) delete (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
+      vi.useRealTimers();
+    }
+  });
+
+  it('detaches native raw-PCM stop barrier AFTER aborting an active session so hung stopRawPcmCapture never blocks a fresh start or stops the new capture', async () => {
+    vi.useFakeTimers();
+    const fakeAudio = setupFakeWebAudio({ sampleRate: 16_000 });
+    const prevStartRaw = (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+    const prevStopRaw = (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+    const prevStartWithoutPrompt = (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+    let releaseHungStop1!: () => void;
+    let stopCallCount = 0;
+    const startRawPcmCapture = vi.fn(async () => {});
+    const startRawPcmCaptureWithoutPrompt = vi.fn(async () => {});
+    const stopRawPcmCapture = vi.fn(async () => {
+      stopCallCount += 1;
+      if (stopCallCount === 1) {
+        await new Promise<void>((resolve) => {
+          releaseHungStop1 = resolve;
+        });
+      }
+    });
+    Object.assign(streamingBridge, {
+      startRawPcmCapture,
+      stopRawPcmCapture,
+      startRawPcmCaptureWithoutPrompt,
+    });
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [
+        {
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'available' },
+            { name: 'checkPermissions' },
+            { name: 'requestPermissions' },
+            { name: 'startRawPcmCapture' },
+            { name: 'startRawPcmCaptureWithoutPrompt' },
+            { name: 'stopRawPcmCapture' },
+          ],
+        },
+      ],
+    });
+
+    try {
+      await probeRemoteMicPermission();
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-raw',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-raw',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValue({ ticket: 't-fresh-hung-stop' });
+
+      // Start session #1 cleanly (native raw PCM capture live)
+      const listen1: boolean[] = [];
+      const res1: Array<{ text: string; isFinal: boolean }> = [];
+      const start1P = VoiceInput.startListening(
+        (t, f) => res1.push({ text: t, isFinal: f }),
+        (l) => listen1.push(l),
+      );
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length < 1; i += 1) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const ws1 = FakeWebSocket.instances[0]!;
+      ws1.emitOpen();
+      const msg1 = JSON.parse(ws1.sent[0]!) as { sessionId: string };
+      ws1.emitMessage({ type: 'voice.session.ready', sessionId: msg1.sessionId });
+      expect(await start1P).toBe(true);
+      expect(startRawPcmCapture).toHaveBeenCalledTimes(1);
+
+      // Interrupt active session #1 directly with fresh start #2 while #1's stopRawPcmCapture hangs indefinitely
+      const res2: Array<{ text: string; isFinal: boolean }> = [];
+      const listen2: boolean[] = [];
+      const start2P = VoiceInput.startListening(
+        (t, f) => res2.push({ text: t, isFinal: f }),
+        (l) => listen2.push(l),
+      );
+
+      // At t=0ms (zero timer advance, stop #1 STILL unresolved): barrier must be cleared and session #2 capture must start immediately!
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(stopCallCount).toBe(1);
+      expect(isPendingRemoteNativeMicRelease()).toBe(false);
+      expect(startRawPcmCapture).toHaveBeenCalledTimes(2);
+
+      // Late resolution of hung stop #1 must NOT stop session #2 or disrupt session #2 results
+      releaseHungStop1();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(stopCallCount).toBe(1);
+
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length < 2; i += 1) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const ws2 = FakeWebSocket.instances[1]!;
+      ws2.emitOpen();
+      const msg2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
+      ws2.emitMessage({ type: 'voice.session.ready', sessionId: msg2.sessionId });
+      expect(await start2P).toBe(true);
+      ws2.emitMessage({ type: 'voice.session.result', sessionId: msg2.sessionId, text: '新录音立即生效', isFinal: true });
+      ws2.emitMessage({ type: 'voice.session.end', sessionId: msg2.sessionId });
+      await VoiceInput.stopListening({ abort: false });
+      expect(res1).toEqual([]);
+      expect(res2).toEqual([{ text: '新录音立即生效', isFinal: true }]);
+      expect(listen2[0]).toBe(true);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      clearPendingRemoteNativeMicRelease();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
       resetRemoteVoiceClientForTesting();
       if (prevStartRaw === undefined) delete (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
       else (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture = prevStartRaw;
