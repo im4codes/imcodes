@@ -165,6 +165,11 @@ export function evictTimelineStoreIfIdle(cacheKey: string): boolean {
   return stores.delete(cacheKey);
 }
 
+/** Evict oldest idle stores that exceed the active runtime's hot store budget. */
+export function enforceTimelineStoreLimit(): void {
+  evictOverflowIdleStores();
+}
+
 /**
  * Compact oversized in-memory stores to their newest `maxEvents` tail under mobile memory pressure.
  * Preserves canonical ordering provenance so older pages remain loadable from TimelineDB/daemon.

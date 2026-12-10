@@ -4972,7 +4972,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (!options?.retainPrevious) {
         for (const id of previous) updated.delete(id);
       }
-      for (const id of next) updated.add(id);
+      for (const id of next) {
+        updated.delete(id);
+        updated.add(id);
+      }
       if (updated.size === retained.size && [...updated].every((id) => retained.has(id))) return retained;
       return updated;
     });
@@ -4980,30 +4983,39 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [persistOpenSubIds]);
 
   useEffect(() => {
-    const pruneHiddenRetained = () => {
+    const pruneHiddenRetained = (maxHiddenToKeep = 0) => {
       setRetainedOpenSubIds((retained) => {
         const currentOpen = openSubIdsRef.current;
-        let changed = false;
+        const hiddenIds: string[] = [];
+        for (const id of retained) {
+          if (!currentOpen.has(id)) hiddenIds.push(id);
+        }
+        if (hiddenIds.length <= maxHiddenToKeep) return retained;
+        const keptHidden = new Set(maxHiddenToKeep > 0 ? hiddenIds.slice(-maxHiddenToKeep) : []);
         const next = new Set<string>();
         for (const id of retained) {
-          if (currentOpen.has(id)) next.add(id);
-          else changed = true;
+          if (currentOpen.has(id) || keptHidden.has(id)) next.add(id);
         }
-        return changed ? next : retained;
+        return next;
       });
     };
     const onMemoryWarning = () => {
-      pruneHiddenRetained();
+      pruneHiddenRetained(0);
+    };
+    const onRoutineHide = () => {
+      if (!isConstrainedMobileRuntime() && !(isNative() && !isNativeMacDesktop()) && !isMobileDevice()) return;
+      pruneHiddenRetained(1);
     };
     const onVisibilityChange = () => {
       if (document.visibilityState !== 'hidden') return;
-      if (!isConstrainedMobileRuntime() && !(isNative() && !isNativeMacDesktop()) && !isMobileDevice()) return;
-      pruneHiddenRetained();
+      onRoutineHide();
     };
     window.addEventListener('imcodes:memory-warning', onMemoryWarning);
+    window.addEventListener('imcodes:background-trim', onRoutineHide);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('imcodes:memory-warning', onMemoryWarning);
+      window.removeEventListener('imcodes:background-trim', onRoutineHide);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, []);

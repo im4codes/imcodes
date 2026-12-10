@@ -246,7 +246,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     func handleSceneDidEnterBackground() {
-        handleMemoryWarning()
+        // Routine app switching only triggers lightweight background trimming so returning
+        // to the foreground keeps active/recent chats warm instead of wiping caches.
+        guard let vc = window?.rootViewController as? CAPBridgeViewController,
+              let webView = vc.bridge?.webView else { return }
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('imcodes:background-trim'));",
+            completionHandler: nil
+        )
     }
 
     func applicationWillEnterForeground(_ application: UIApplication) {

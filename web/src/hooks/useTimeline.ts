@@ -112,6 +112,7 @@ import type { WsClient, TimelineEvent, ServerMessage } from '../ws-client.js';
 import { TimelineDB, type DrainCursor } from '../timeline-db.js';
 import {
   compactSubscribedTimelineStores,
+  enforceTimelineStoreLimit,
   evictTimelineStoreIfIdle,
   getTimelineStore,
   hasTimelineStoreSubscribers,
@@ -1998,8 +1999,7 @@ function trimUnverifiedLiveIdsToRetained(cacheKey: string, retainedIds?: Readonl
   if (unverified.size === 0) unverifiedLiveEventIdsByCacheKey.delete(cacheKey);
 }
 
-function compactSubscribedTimelineCachesOnMemoryPressure(): void {
-  const tailLimit = MAX_MOBILE_MEMORY_WARNING_TAIL;
+function compactSubscribedTimelineCaches(tailLimit: number): void {
   const compactedEventsByKey = new Map<string, TimelineEvent[]>();
   for (const [key, cached] of eventsCache.entries()) {
     if (cached.length > tailLimit) {
@@ -2040,16 +2040,40 @@ function compactSubscribedTimelineCachesOnMemoryPressure(): void {
   }
 }
 
+function pruneOrphanedIdleMetadata(): void {
+  const orphanKeys = new Set<string>([
+    ...lastWrittenTimelineSnapshotTails.keys(),
+    ...pendingTimelineSnapshotTails.keys(),
+    ...pendingTimelineSnapshotTimers.keys(),
+    ...pendingTimelineCacheIngests.keys(),
+    ...verifiedCursorByCacheKey.keys(),
+    ...unverifiedLiveEventIdsByCacheKey.keys(),
+    ...staleCompactedOlderRequestIdsByCacheKey.keys(),
+  ]);
+  for (const key of orphanKeys) {
+    if (eventsCache.has(key) || hasTimelineStoreSubscribers(key)) continue;
+    flushAndEvictCacheKeyResources(key);
+  }
+}
+
+function runRoutineMobileBackgroundTrim(): void {
+  flushTimelineSnapshotsBeforeFreeze();
+  enforceEventsCacheLimit();
+  enforceTimelineStoreLimit();
+  pruneOrphanedIdleMetadata();
+  compactSubscribedTimelineCaches(MAX_MOBILE_HISTORY_EVENTS);
+}
+
 function runMobileMemoryPressureTrim(): void {
   flushTimelineSnapshotsBeforeFreeze();
   pruneIdleTimelineCaches();
-  compactSubscribedTimelineCachesOnMemoryPressure();
+  compactSubscribedTimelineCaches(MAX_MOBILE_MEMORY_WARNING_TAIL);
 }
 
 function handleTimelinePageHide(): void {
   flushTimelineSnapshotsBeforeFreeze();
   if (isConstrainedMobileRuntime()) {
-    runMobileMemoryPressureTrim();
+    runRoutineMobileBackgroundTrim();
   }
 }
 
@@ -2058,11 +2082,17 @@ if (typeof document !== 'undefined' && typeof window !== 'undefined') {
     if (document.visibilityState !== 'hidden') return;
     flushTimelineSnapshotsBeforeFreeze();
     if (isConstrainedMobileRuntime()) {
-      runMobileMemoryPressureTrim();
+      runRoutineMobileBackgroundTrim();
     }
   });
   window.addEventListener('pagehide', handleTimelinePageHide);
   window.addEventListener('beforeunload', flushTimelineSnapshotsBeforeFreeze);
+  window.addEventListener('imcodes:background-trim', () => {
+    flushTimelineSnapshotsBeforeFreeze();
+    if (isConstrainedMobileRuntime()) {
+      runRoutineMobileBackgroundTrim();
+    }
+  });
   window.addEventListener('imcodes:memory-warning', () => {
     if (isConstrainedMobileRuntime()) {
       runMobileMemoryPressureTrim();
@@ -5640,16 +5670,19 @@ export function useTimeline(
   }, []);
 
   // A single 1 MiB history envelope can contain hundreds of large events. Do
-  // not merge that envelope in one render/effect turn: yielding between small
-  // chunks keeps input and paint responsive while preserving event order.
+  // not merge that envelope in one render/effect turn: apply newest chunks first
+  // while yielding between turns so the newest bottom stays visible immediately
+  // and input/paint stay responsive without jumping to old history.
   const HISTORY_APPLY_CHUNK_EVENTS = 10;
   const mergeHistoryEventsYielding = useCallback((incoming: TimelineEvent[], maxEvents = MAX_MEMORY_EVENTS) => {
     const key = cacheKeyRef.current;
-    let offset = 0;
+    const roundGen = scopeGenerationRef.current;
+    let end = incoming.length;
     const drain = (): void => {
-      if (cacheKeyRef.current !== key) return;
-      const rawChunk = incoming.slice(offset, offset + HISTORY_APPLY_CHUNK_EVENTS);
-      offset += rawChunk.length;
+      if (cacheKeyRef.current !== key || scopeGenerationRef.current !== roundGen || end <= 0) return;
+      const start = Math.max(0, end - HISTORY_APPLY_CHUNK_EVENTS);
+      const rawChunk = incoming.slice(start, end);
+      end = start;
       if (rawChunk.length === 0) return;
       const chunk = filterAcceptedTimelineEvents(key, rawChunk);
       if (chunk.length > 0) {
@@ -5661,7 +5694,7 @@ export function useTimeline(
         }
         idbPutEvents(chunk);
       }
-      if (offset < incoming.length) setTimeout(drain, 0);
+      if (end > 0) setTimeout(drain, 0);
     };
     drain();
   }, [applyTimelineTransportQueueEvidence, idbPutEvents, mergeEvents, settleOptimisticByCommandAckEvent, settleOptimisticByTimelineProgress]);
@@ -6157,13 +6190,14 @@ export function useTimeline(
           ),
         );
         const applyRecoveredEvents = async (recovered: TimelineEvent[], wideMerge: boolean): Promise<boolean> => {
-          // Apply large pages in small turns. A 200-event page can carry
-          // megabytes of markdown/tool payload; merging it synchronously
-          // blocks input and first paint across every mounted pane.
+          // Apply large pages in small turns from newest to oldest. Merging from
+          // the tail paints the newest messages first and prevents jumping to
+          // older records while yielding keeps input and paint responsive.
           const APPLY_CHUNK = 20;
-          for (let offset = 0; offset < recovered.length; offset += APPLY_CHUNK) {
+          for (let end = recovered.length; end > 0; end -= APPLY_CHUNK) {
             if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey) return false;
-            const chunk = filterAcceptedTimelineEvents(backfillCacheKey, recovered.slice(offset, offset + APPLY_CHUNK));
+            const start = Math.max(0, end - APPLY_CHUNK);
+            const chunk = filterAcceptedTimelineEvents(backfillCacheKey, recovered.slice(start, end));
             if (chunk.length > 0) {
               mergeEvents(chunk, wideMerge ? getMaxHistoryEvents() : undefined);
               for (const recoveredEvent of chunk) {
@@ -6172,7 +6206,7 @@ export function useTimeline(
               }
               idbPutEvents(chunk);
             }
-            if (offset + APPLY_CHUNK < recovered.length) {
+            if (start > 0) {
               await new Promise<void>((resolve) => setTimeout(resolve, 0));
             }
           }

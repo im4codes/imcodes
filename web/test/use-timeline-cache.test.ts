@@ -5075,30 +5075,36 @@ describe('useTimeline window-isolated cache bounds', () => {
     }
   });
 
-  it('prunes idle caches on imcodes:memory-warning and native iOS pagehide while leaving non-iOS pagehide intact', () => {
+  it('keeps hot idle caches bounded on routine iOS hide/pagehide while pruning all idle caches on imcodes:memory-warning', () => {
     const activeKey = 'srv:deck_mem_active';
-    const idleKey = 'srv:deck_mem_idle';
+    const hotIdleKey = 'srv:deck_mem_idle_hot';
+    const overflowIdleKey = 'srv:deck_mem_idle_overflow';
     const unsubscribe = getTimelineStore(activeKey).subscribe(() => {});
     const prevPlatform = document.documentElement.getAttribute('data-native-platform');
     try {
-      __setTimelineCacheForTests(activeKey, makeEvents('deck_mem_active', 2));
-      __setTimelineCacheForTests(idleKey, makeEvents('deck_mem_idle', 2));
-
-      // Non-iOS pagehide flushes without dropping idle caches.
       document.documentElement.removeAttribute('data-native-platform');
-      window.dispatchEvent(new Event('pagehide'));
-      expect(__getTimelineCacheForTests(idleKey)).toHaveLength(2);
+      __setTimelineCacheForTests(activeKey, makeEvents('deck_mem_active', 2));
+      __setTimelineCacheForTests(overflowIdleKey, makeEvents('deck_mem_idle_overflow', 2));
+      for (let i = 0; i < 4; i += 1) {
+        __setTimelineCacheForTests(`srv:deck_mem_idle_${i}`, makeEvents(`deck_mem_idle_${i}`, 2));
+      }
+      __setTimelineCacheForTests(hotIdleKey, makeEvents('deck_mem_idle_hot', 2));
 
-      // Native iOS pagehide prunes idle entries while retaining active subscribers.
+      // Non-iOS pagehide keeps all 7 cached entries (limit is 32 on desktop).
+      window.dispatchEvent(new Event('pagehide'));
+      expect(__getTimelineCacheForTests(overflowIdleKey)).toHaveLength(2);
+      expect(__getTimelineCacheForTests(hotIdleKey)).toHaveLength(2);
+
+      // Routine iOS pagehide enforces mobile hot LRU budget (6) without wiping recent hot idle caches.
       document.documentElement.setAttribute('data-native-platform', 'ios');
       window.dispatchEvent(new Event('pagehide'));
-      expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
+      expect(__getTimelineCacheForTests(overflowIdleKey)).toBeUndefined();
+      expect(__getTimelineCacheForTests(hotIdleKey)).toHaveLength(2);
       expect(__getTimelineCacheForTests(activeKey)).toHaveLength(2);
 
-      // Re-seed idle key and verify imcodes:memory-warning clears it regardless of active keys helper.
-      __setTimelineCacheForTests(idleKey, makeEvents('deck_mem_idle', 2));
+      // Real imcodes:memory-warning drops all idle entries while retaining active subscribers.
       window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
-      expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
+      expect(__getTimelineCacheForTests(hotIdleKey)).toBeUndefined();
       expect(__getTimelineCacheForTests(activeKey)).toHaveLength(2);
       expect(pruneIdleTimelineCaches(new Set([activeKey]))).toEqual([]);
     } finally {
@@ -5260,7 +5266,7 @@ describe('useTimeline window-isolated cache bounds', () => {
     }
   });
 
-  it('compacts oversized (>120) subscribed caches on iOS memory-warning & hidden visibilitychange while keeping short timelines intact and non-iOS hidden untouched', () => {
+  it('preserves normal active/hot timelines across routine iOS hide/background-trim (only trimming >400) while imcodes:memory-warning compacts >120 and clears idle caches', () => {
     const prevPlatform = document.documentElement.getAttribute('data-native-platform');
     const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
     const bigKey = 'srv:ios_big_active';
@@ -5280,26 +5286,33 @@ describe('useTimeline window-isolated cache bounds', () => {
       expect(__getTimelineCacheForTests(idleKey)).toHaveLength(10);
       expect(__getTimelineCacheForTests(bigKey)).toHaveLength(240);
 
-      // iOS imcodes:memory-warning drops idle caches, compacts >120 to newest 120, leaves <=120 untouched
+      // Routine iOS visibilitychange=hidden & imcodes:background-trim keep normal <=400 active timelines and hot idle caches intact!
       document.documentElement.setAttribute('data-native-platform', 'ios');
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new CustomEvent('imcodes:background-trim'));
+      expect(__getTimelineCacheForTests(idleKey)).toHaveLength(10);
+      expect(__getTimelineCacheForTests(bigKey)).toHaveLength(240);
+      expect(__getTimelineCacheForTests(smallKey)).toHaveLength(40);
+
+      // Routine iOS background trim DOES cap genuinely oversized (>400) active timelines to 400
+      __setTimelineCacheForTests(bigKey, makeEvents('ios_big_active', 520));
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(__getTimelineCacheForTests(bigKey)).toHaveLength(400);
+      expect(__getTimelineCacheForTests(bigKey)?.[0]?.eventId).toBe('ios_big_active-120');
+      expect(__getTimelineCacheForTests(bigKey)?.[399]?.eventId).toBe('ios_big_active-519');
+      expect(__getTimelineCacheForTests(idleKey)).toHaveLength(10);
+
+      // Real iOS imcodes:memory-warning drops idle caches and compacts >120 to newest 120, leaving <=120 untouched
       window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
       expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
       const compacted = __getTimelineCacheForTests(bigKey)!;
       expect(compacted).toHaveLength(120);
-      expect(compacted[0]?.eventId).toBe('ios_big_active-120');
-      expect(compacted[119]?.eventId).toBe('ios_big_active-239');
+      expect(compacted[0]?.eventId).toBe('ios_big_active-400');
+      expect(compacted[119]?.eventId).toBe('ios_big_active-519');
       expect(isTimelineHistoryCanonicalOrdered(compacted)).toBe(true);
       expect(getTimelineStore(bigKey).getSnapshot().events).toHaveLength(120);
       expect(__getTimelineCacheForTests(smallKey)).toHaveLength(40);
       expect(getTimelineStore(smallKey).getSnapshot().events).toHaveLength(40);
-
-      // iOS background visibilitychange=hidden also trims idle caches & compacts newly grown >120 stores
-      __setTimelineCacheForTests(bigKey, makeEvents('ios_big_active', 180));
-      __setTimelineCacheForTests(idleKey, makeEvents('ios_idle_hidden', 5));
-      document.dispatchEvent(new Event('visibilitychange'));
-      expect(__getTimelineCacheForTests(idleKey)).toBeUndefined();
-      expect(__getTimelineCacheForTests(bigKey)).toHaveLength(120);
-      expect(__getTimelineCacheForTests(smallKey)).toHaveLength(40);
     } finally {
       unsubBig();
       unsubSmall();
@@ -5716,6 +5729,113 @@ describe('useTimeline window-isolated cache bounds', () => {
       putEventsSpy.mockRestore();
       if (prevPlatform === null) document.documentElement.removeAttribute('data-native-platform');
       else document.documentElement.setAttribute('data-native-platform', prevPlatform);
+    }
+  });
+
+  it('counterexample: mergeHistoryEventsYielding and applyRecoveredEvents apply newest chunks first and preserve ascending final order', async () => {
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const sendTimelineRequest = vi.fn().mockReturnValue('req-hist-newest');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest: sendTimelineRequest,
+      sendTimelineRequest,
+      sendTimelinePageRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    let hookResult: ReturnType<typeof useTimeline> | null = null;
+    function Harness() {
+      hookResult = useTimeline('deck_newest_yielding', ws, 'srv', { isActiveSession: true, isVisible: true });
+      return null;
+    }
+
+    const view = render(h(Harness, null));
+    try {
+      await waitFor(() => expect(sendTimelineRequest).toHaveBeenCalled());
+
+      // 1. mergeHistoryEventsYielding (>10 events -> 10-event chunks): first synchronous chunk must be NEWEST [15..24], NOT [0..9]
+      vi.useFakeTimers();
+      const wsEvents = makeEvents('deck_newest_yielding', 25);
+      act(() => {
+        for (const fn of messageListeners) {
+          fn({
+            type: TIMELINE_MESSAGES.HISTORY,
+            sessionName: 'deck_newest_yielding',
+            requestId: 'req-hist-newest',
+            epoch: 1,
+            events: wsEvents,
+            hasMore: false,
+          } as unknown as ServerMessage);
+        }
+      });
+      expect(hookResult?.events).toHaveLength(10);
+      expect(hookResult?.events[0]?.eventId).toBe('deck_newest_yielding-15');
+      expect(hookResult?.events[9]?.eventId).toBe('deck_newest_yielding-24');
+
+      // Advancing remaining macrotasks completes all 25 events in ascending chronological order
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      expect(hookResult?.events).toHaveLength(25);
+      expect(hookResult?.events.map((e) => e.ts)).toEqual(wsEvents.map((e) => e.ts));
+      expect(isTimelineHistoryCanonicalOrdered(hookResult!.events)).toBe(true);
+
+      // 2. applyRecoveredEvents (>20 events -> 20-event chunks): first chunk applied before setTimeout(0) yields must be NEWEST [25..44]
+      let resolveHttp!: (value: { events: TimelineEvent[]; epoch: number; hasMore: boolean }) => void;
+      fetchHistorySpy.mockImplementationOnce(() => new Promise((res) => {
+        resolveHttp = res;
+      }));
+      const recoveredBatch = Array.from({ length: 45 }, (_, idx) => ({
+        eventId: `backfill-${idx}`,
+        sessionId: 'deck_newest_yielding',
+        ts: 1_000 + idx,
+        epoch: 1,
+        seq: 1_000 + idx,
+        source: 'daemon' as const,
+        confidence: 'high' as const,
+        type: 'assistant.text',
+        payload: { text: `backfill-${idx}` },
+      }));
+      act(() => {
+        hookResult?.forceRefresh();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchHistorySpy).toHaveBeenCalled();
+
+      await act(async () => {
+        resolveHttp({ events: recoveredBatch, epoch: 1, hasMore: false });
+        for (let i = 0; i < 6; i += 1) {
+          await Promise.resolve();
+        }
+      });
+      const afterFirstChunkIds = (hookResult?.events ?? []).map((e) => e.eventId);
+      expect(afterFirstChunkIds).toContain('backfill-44');
+      expect(afterFirstChunkIds).toContain('backfill-25');
+      expect(afterFirstChunkIds).not.toContain('backfill-0');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      const recoveredOnly = (hookResult?.events ?? []).filter((e) => e.eventId.startsWith('backfill-'));
+      expect(recoveredOnly).toHaveLength(45);
+      expect(recoveredOnly[0]?.eventId).toBe('backfill-0');
+      expect(recoveredOnly[44]?.eventId).toBe('backfill-44');
+      expect(isTimelineHistoryCanonicalOrdered(hookResult!.events)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      fetchHistorySpy.mockReset();
     }
   });
 });

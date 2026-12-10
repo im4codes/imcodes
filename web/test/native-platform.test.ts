@@ -582,13 +582,17 @@ describe('native platform detection and uniform UI scaling', () => {
     expect(isConstrainedMobileRuntime({ navigator: { platform: 'MacIntel', userAgent: 'Mozilla/5.0' } }, html)).toBe(false);
   });
 
-  it('wires SceneDelegate and AppDelegate background entry hooks to handleMemoryWarning()', () => {
+  it('separates SceneDelegate/AppDelegate routine background trim from true handleMemoryWarning()', () => {
     const dir = dirname(fileURLToPath(import.meta.url));
     const sceneDelegate = readFileSync(resolve(dir, '../ios/App/App/SceneDelegate.swift'), 'utf8');
     const appDelegate = readFileSync(resolve(dir, '../ios/App/App/AppDelegate.swift'), 'utf8');
     expect(sceneDelegate).toMatch(/func sceneDidEnterBackground[\s\S]*AppDelegate\.shared\?\.handleSceneDidEnterBackground\(\)/);
     expect(appDelegate).toMatch(/func applicationDidEnterBackground[\s\S]*handleSceneDidEnterBackground\(\)/);
-    expect(appDelegate).toMatch(/func handleSceneDidEnterBackground\(\)\s*\{\s*handleMemoryWarning\(\)\s*\}/);
+    const bgFnMatch = appDelegate.match(/func handleSceneDidEnterBackground\(\)[\s\S]*?\n    \}/);
+    expect(bgFnMatch?.[0]).toBeTruthy();
+    expect(bgFnMatch?.[0]).toContain("imcodes:background-trim");
+    expect(bgFnMatch?.[0]).not.toContain('handleMemoryWarning()');
+    expect(appDelegate).toMatch(/func applicationDidReceiveMemoryWarning[\s\S]*handleMemoryWarning\(\)/);
     expect(appDelegate).toContain('URLCache.shared.removeAllCachedResponses()');
     expect(appDelegate).toContain('WKWebsiteDataTypeMemoryCache');
     expect(appDelegate).toContain("imcodes:memory-warning");

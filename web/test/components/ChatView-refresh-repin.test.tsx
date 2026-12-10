@@ -409,6 +409,8 @@ async function renderSwitchableChat(initialProps: {
   visible: boolean;
   events: TimelineEvent[];
   preview?: boolean;
+  hasOlderHistory?: boolean;
+  onLoadOlder?: () => void;
   initialScrollHeight?: number;
   initialClientHeight?: number;
   skipInitialDrain?: boolean;
@@ -418,7 +420,8 @@ async function renderSwitchableChat(initialProps: {
     <ChatView
       events={currentProps.events as never}
       loading={false}
-      hasOlderHistory={false}
+      hasOlderHistory={currentProps.hasOlderHistory ?? false}
+      onLoadOlder={currentProps.onLoadOlder}
       serverId={currentProps.serverId}
       sessionId={currentProps.sessionId}
       visible={currentProps.visible}
@@ -475,7 +478,8 @@ async function renderSwitchableChat(initialProps: {
         <ChatView
           events={currentProps.events as never}
           loading={false}
-          hasOlderHistory={false}
+          hasOlderHistory={currentProps.hasOlderHistory ?? false}
+          onLoadOlder={currentProps.onLoadOlder}
           serverId={currentProps.serverId}
           sessionId={currentProps.sessionId}
           visible={currentProps.visible}
@@ -951,5 +955,66 @@ describe('ChatView — server/tab switch active session & async media pin stabil
       await new Promise((resolve) => setTimeout(resolve, 160));
     });
     expect(previewChat.scrollTop).toBe(720);
+  });
+
+  it('counterexample: keeps bottom pinned across compaction shrink and newest-first chunked prepend without triggering loadOlder or losing follow, while keeping reader scroll-up anchored', async () => {
+    const onLoadOlder = vi.fn();
+    const allEvents = Array.from({ length: 140 }, (_, i) => (
+      i % 2 === 0
+        ? userEvent(`cmp-${i}`, `msg ${i}`, 1000 + i)
+        : assistantEvent(`cmp-${i}`, `reply ${i}`, 1000 + i)
+    ));
+
+    // 1. Compaction shrink (140 -> 60 events, virtualized -> virtualized) stays pinned at bottom and never calls onLoadOlder.
+    const chat = await renderSwitchableChat({
+      serverId: 'srv-1',
+      sessionId: 'deck_compact_repin',
+      visible: true,
+      hasOlderHistory: true,
+      onLoadOlder,
+      events: allEvents,
+      initialScrollHeight: 7000,
+      initialClientHeight: 500,
+    });
+    expect(chat.scrollTop).toBe(6500);
+
+    // Compact down to newest 60 events and simulate browser clamping scrollTop below new bottom (1500 instead of 2500 -> scroll height shrank 7000 -> 3000)
+    // plus a stale scroll event firing at clamped scrollTop without user scroll intent.
+    chat.setGeometry({ scrollHeight: 3000, scrollTop: 50 });
+    await chat.updateProps({ events: allEvents.slice(80) }, false);
+    act(() => {
+      fireEvent.scroll(chat.scrollEl);
+    });
+    await chat.drainFrames();
+
+    expect(chat.scrollTop).toBe(2500);
+    expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
+    expect(onLoadOlder).not.toHaveBeenCalled();
+
+    // 2. Newest-first chunked reload/backfill prepends older chunks [60..79] then [40..59] in steps -> bottom stays pinned & newest item rendered!
+    chat.setGeometry({ scrollHeight: 4000 });
+    await chat.updateProps({ events: allEvents.slice(60) });
+    expect(chat.scrollTop).toBe(3500);
+    expect(chat.container.querySelector('[data-event-id="cmp-139"]')).not.toBeNull();
+    expect(chat.container.querySelector('.chat-scroll-btn')).toBeNull();
+
+    chat.setGeometry({ scrollHeight: 5000 });
+    await chat.updateProps({ events: allEvents.slice(40) });
+    expect(chat.scrollTop).toBe(4500);
+    expect(chat.container.querySelector('[data-event-id="cmp-139"]')).not.toBeNull();
+    expect(onLoadOlder).not.toHaveBeenCalled();
+
+    // 3. When user intentionally scrolls up to read older messages (!autoScroll), chunked prepend leaves follow disengaged!
+    chat.setGeometry({ scrollTop: 800 });
+    act(() => {
+      fireEvent.wheel(chat.scrollEl, { deltaY: -120 });
+      fireEvent.scroll(chat.scrollEl);
+    });
+    expect(chat.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    const topBeforePrepend = chat.scrollTop;
+    chat.setGeometry({ scrollHeight: 5800 });
+    await chat.updateProps({ events: allEvents.slice(20) });
+    expect(chat.container.querySelector('.chat-scroll-btn')).not.toBeNull();
+    expect(chat.scrollTop).toBe(topBeforePrepend);
   });
 });

@@ -24632,7 +24632,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 20_000);
 
-  it('skips cross-server startup prewarm on native iOS, caps server-switch prewarm to 2, and prunes hidden retainedOpenSubIds on memory-warning/iOS hide', async () => {
+  it('skips cross-server startup prewarm on native iOS, caps server-switch prewarm to 2, keeps recent hidden sub on routine iOS hide within budget, and prunes hidden retainedOpenSubIds on memory-warning', async () => {
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => window.setTimeout(() => cb(Date.now()), 16));
     const { prewarmTimelineCacheFromDb } = await import('../src/hooks/useTimeline.js');
     const prewarmSpy = prewarmTimelineCacheFromDb as unknown as ReturnType<typeof vi.fn>;
@@ -24738,7 +24738,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('sub-session-window-sub-b')).toBeTruthy();
       });
 
-      // Switch back to deck_alpha_brain (restoring open sub-a and making sub-b hidden), then iOS visibilitychange=hidden prunes hidden sub-b while keeping open sub-a
+      // Switch back to deck_alpha_brain (restoring open sub-a and making sub-b hidden),
+      // then routine iOS visibilitychange=hidden keeps recent hidden sub-b mounted within the 1-hidden budget alongside open sub-a
       fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
       await screen.findByTestId('session-pane-deck_alpha_brain', undefined, { timeout: 5000 });
       await screen.findByTestId('sub-session-window-sub-a', undefined, { timeout: 5000 });
@@ -24749,6 +24750,15 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
       await act(async () => {
         document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('sub-session-window-sub-b')).toBeTruthy();
+        expect(screen.getByTestId('sub-session-window-sub-a')).toBeTruthy();
+      });
+
+      // Real imcodes:memory-warning drops hidden sub-b aggressively while keeping open sub-a mounted
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent('imcodes:memory-warning'));
       });
       await waitFor(() => {
         expect(screen.queryByTestId('sub-session-window-sub-b')).toBeNull();

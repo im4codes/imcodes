@@ -3040,7 +3040,7 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       wasAtBottomRef.current = true;
       biasRef.current = 0;
     } else if (resumeSnapshot?.atBottom || (!resumeSnapshot && readEffectiveFollowing())) {
-      if (allowPassivePin && (resumeSnapshot?.atBottom || root.scrollTop <= maxScrollTop + 1)) {
+      if (allowPassivePin) {
         onProgrammaticScrollRef.current?.();
         root.scrollTop = root.scrollHeight;
         wasAtBottomRef.current = true;
@@ -3566,9 +3566,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       projectedBottom = scrollTopRef.current > 0;
     }
   }
-  // Viewport top in offset space: from the anchor row when it is still in the list
-  // (immune to bias / estimate / prepend changes), else from scrollTop (a jump past
-  // every mounted row).
+  const itemsChangedThisCommit = !itemKeysUnchanged(itemKeysRef.current, resumeGeneration, items);
+  const totalEstimatedHeight = heights.reduce((sum, height) => sum + height, 0);
+  const maxEstimatedTop = Math.max(0, totalEstimatedHeight - viewportRef.current);
   let viewportTop = scrollTopRef.current - biasRef.current;
   const viewportAnchor = viewportAnchorRef.current;
   if (viewportAnchor) {
@@ -3578,14 +3578,20 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       for (let i = 0; i < anchorIndex; i += 1) offset += Math.max(1, heights[i] || 0);
       viewportTop = offset - viewportAnchor.top;
     }
-  } else if (followingNow && domScrollTop === 0 && canPinNow && !isPureScrollCommit && !suppressBottomProjectionForZeroScrollRef.current) {
-    // Non-scroll commit while following with domScrollTop=0: project to the bottom slice
-    // so the matching layout effect can pin the real scrollTop before paint.
-    const totalHeight = heights.reduce((sum, height) => sum + height, 0);
-    const bottomTop = Math.max(0, totalHeight - viewportRef.current);
-    scrollTopRef.current = bottomTop;
-    viewportTop = bottomTop - biasRef.current;
-    projectedBottom = bottomTop > 0;
+  } else if (
+    followingNow
+    && canPinNow
+    && !isPureScrollCommit
+    && !suppressBottomProjectionForZeroScrollRef.current
+    && (domScrollTop === 0 || itemsChangedThisCommit || scrollTopRef.current > maxEstimatedTop)
+  ) {
+    // Non-scroll commit (e.g. reload, newest-first chunked prepend, compaction
+    // shrink, or domScrollTop=0 while following): project directly to the bottom
+    // slice so the matching layout effect pins scrollTop before paint without
+    // transiently mounting older history rows.
+    scrollTopRef.current = maxEstimatedTop;
+    viewportTop = maxEstimatedTop - biasRef.current;
+    projectedBottom = maxEstimatedTop > 0;
   }
   projectedBottomFromTopRef.current = projectedBottom;
   const range = __computeVirtualChatRangeForTests(heights, viewportTop, viewportRef.current);
@@ -5888,6 +5894,7 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     }
     const el = scrollRef.current;
     const hasExplicitUserScrollUp = hasActiveUserScrollIntent();
+    const maxTop = el ? Math.max(0, el.scrollHeight - el.clientHeight) : 0;
     if (
       !preview
       && el
@@ -5895,20 +5902,31 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
       && !hasExplicitUserScrollUp
       && !isTouchInteracting()
       && !hasActiveScrollAnchorLock()
-      && el.scrollTop < Math.max(0, el.scrollHeight - el.clientHeight) - 1
+      && Math.abs(el.scrollTop - maxTop) > 1
       && (
         !hasInitialPinCompletedRef.current
         || contentBecameVisible
         || dockedAskChanged
         || el.scrollTop === 0
-        || el.scrollHeight > lastScrollHeightRef.current
+        || el.scrollHeight !== lastScrollHeightRef.current
         || (lastClientHeightRef.current > 0 && el.clientHeight < lastClientHeightRef.current)
       )
     ) {
-      if (!hasInitialPinCompletedRef.current || contentBecameVisible || el.scrollTop === 0) {
+      if (!hasInitialPinCompletedRef.current || contentBecameVisible || el.scrollTop === 0 || el.scrollHeight < lastScrollHeightRef.current) {
         suppressLoadOlder();
       }
       pinScrollToBottomNow(el, true);
+    } else if (
+      !preview
+      && el
+      && !hasExplicitUserScrollUp
+      && !isTouchInteracting()
+      && !hasActiveScrollAnchorLock()
+      && Math.abs(el.scrollTop - maxTop) <= 1
+    ) {
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+      lastClientHeightRef.current = el.clientHeight;
     }
     scrollToBottom(false);
     layoutHandledVisibleTsRef.current = lastVisibleTs;
@@ -6195,9 +6213,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const scrollTop = el.scrollTop;
     const scrollHeight = el.scrollHeight;
     const clientHeight = el.clientHeight;
-    const layoutGrew = scrollHeight > lastScrollHeightRef.current;
+    const layoutHeightChanged = scrollHeight !== lastScrollHeightRef.current;
     const viewportShrank = lastClientHeightRef.current > 0 && clientHeight < lastClientHeightRef.current;
-    const layoutChanged = layoutGrew || viewportShrank;
+    const layoutChanged = layoutHeightChanged || viewportShrank;
     const wasAutoFollowing = autoScrollRef.current;
     const hasExplicitUserScrollUp = hasActiveUserScrollIntent();
     const touchBusy = isTouchInteracting();
