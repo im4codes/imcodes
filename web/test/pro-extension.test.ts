@@ -2711,4 +2711,90 @@ describe('summarizeTaskSummaryViaNativePro', () => {
       maxSummaryCharacters: 280,
     });
   });
+
+  it('classifies awaiting_brain_decision as waiting (not blocked) while preserving blocked and needs_input stage classification', async () => {
+    const { normalizeLiveActivityTaskState } = await import('../../shared/live-activity.js');
+
+    expect(
+      normalizeLiveActivityTaskState({ status: 'awaiting_brain_decision', flags: [], needsAttention: true }),
+    ).toEqual({
+      state: 'waiting',
+      stage: 'waiting',
+      isAbnormal: false,
+      priority: 2,
+    });
+
+    expect(
+      normalizeLiveActivityTaskState({ status: 'blocked', flags: [], needsAttention: true }),
+    ).toEqual({
+      state: 'waiting',
+      stage: 'blocked',
+      isAbnormal: true,
+      priority: 1,
+    });
+
+    expect(
+      normalizeLiveActivityTaskState({ status: 'needs_input', flags: [], needsAttention: false }),
+    ).toEqual({
+      state: 'waiting',
+      stage: 'blocked',
+      isAbnormal: true,
+      priority: 1,
+    });
+
+    expect(
+      normalizeLiveActivityTaskState({ status: 'working', flags: ['blocked'], needsAttention: false }),
+    ).toEqual({
+      state: 'waiting',
+      stage: 'blocked',
+      isAbnormal: true,
+      priority: 1,
+    });
+
+    expect(
+      normalizeLiveActivityTaskState({ status: 'rework', flags: ['needs_input'], needsAttention: true }),
+    ).toEqual({
+      state: 'waiting',
+      stage: 'blocked',
+      isAbnormal: true,
+      priority: 1,
+    });
+
+    expect(
+      normalizeLiveActivityTaskState({ status: 'rework', flags: ['executor_silent'], needsAttention: true }),
+    ).toEqual({
+      state: 'running',
+      stage: 'rework',
+      isAbnormal: true,
+      priority: 2,
+    });
+
+    expect(
+      normalizeLiveActivityTaskState({ status: 'working', flags: ['executor_silent'], needsAttention: true }),
+    ).toEqual({
+      state: 'waiting',
+      stage: 'waiting',
+      isAbnormal: false,
+      priority: 2,
+    });
+
+    const projection = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      visibleMainSessions: [],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        { serverId: 'srv-a', taskId: 'tsk_dec', title: 'Awaiting Merge', status: 'awaiting_brain_decision', needsAttention: true },
+        { serverId: 'srv-a', taskId: 'tsk_blk', title: 'True Blocker', status: 'blocked', flags: ['blocked'], needsAttention: true },
+      ],
+    }, { includeKey: true });
+
+    const decItem = projection.activeItems.find((item) => item.taskId === 'tsk_dec');
+    const blkItem = projection.activeItems.find((item) => item.taskId === 'tsk_blk');
+    expect(decItem).toMatchObject({ state: 'waiting', stage: 'waiting' });
+    expect(decItem?.isAbnormal).toBeUndefined();
+    expect(blkItem).toMatchObject({ state: 'waiting', stage: 'blocked', isAbnormal: true });
+  });
 });

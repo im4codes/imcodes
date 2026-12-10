@@ -588,14 +588,19 @@ export function normalizeLiveActivityTaskState(
 ): NormalizedLiveActivityTaskState {
   const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
   const flags = Array.isArray(task.flags) ? task.flags : [];
-  const hasBlocker = status === 'blocked'
+  const hasRealBlocker = status === 'blocked'
     || status === 'needs_input'
-    || Boolean(task.needsAttention)
-    || isGlobalTaskAttentionNeeded(status, flags);
+    || flags.some((flag) => {
+      const normalized = typeof flag === 'string' ? flag.trim().toLowerCase() : '';
+      return normalized === 'blocked' || normalized === 'needs_input';
+    });
 
-  // Check blocker/attention BEFORE rework so a blocked rework pair escalates to priority 1 waiting.
-  if (hasBlocker) {
+  // Check real blockers BEFORE rework so a blocked rework pair escalates to priority 1 waiting.
+  if (hasRealBlocker) {
     return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_BLOCKED, isAbnormal: true, priority: 1 };
+  }
+  if (status === 'awaiting_brain_decision') {
+    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: false, priority: 2 };
   }
   if (status === 'rework') {
     return { state: 'running', stage: LIVE_ACTIVITY_STAGE_REWORK, isAbnormal: true, priority: 2 };
@@ -605,6 +610,9 @@ export function normalizeLiveActivityTaskState(
   }
   if (status === 'paused') {
     return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: false, priority: 4 };
+  }
+  if (Boolean(task.needsAttention) || isGlobalTaskAttentionNeeded(status, flags)) {
+    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: false, priority: 2 };
   }
   return { state: 'running', stage: LIVE_ACTIVITY_STAGE_WORKING, isAbnormal: false, priority: 4 };
 }

@@ -1985,4 +1985,140 @@ describe('GlobalTaskModeView smart summaries', () => {
     });
     view.unmount();
   });
+
+  it('uses latestBrain fallback in liveOverviewItems only when a Brain has a single active overview task', async () => {
+    const capturedCalls: Array<Array<{ taskId?: string; state: string; stage?: string; isAbnormal?: boolean; rawText?: string }>> = [];
+    const summarizeTaskSummary = vi.fn(async ({ rawText }: { rawText: string }) => ({ summary: rawText, summarized: true }));
+    const summarizeLiveOverview = vi.fn(async ({ items }: {
+      items: Array<{ taskId?: string; state: string; stage?: string; isAbnormal?: boolean; rawText?: string }>;
+    }) => {
+      capturedCalls.push(items);
+      return { summary: `Overview (${items.length})`, summarized: true };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const sharedBrainReply = '「加载页 IM.codes Logo 在 Pro 解锁时添加皇冠」已完成待合入';
+
+    // 1. Multi-task Brain (2 active tasks sharing srv-1:deck_cd_brain) must NOT inject latestBrain into either task's rawText
+    //    and must classify awaiting_brain_decision as waiting (not blocked).
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      latestBrainTexts: {
+        [brainKey('srv-1', 'deck_cd_brain')]: {
+          serverId: 'srv-1',
+          sessionName: 'deck_cd_brain',
+          eventId: 'evt-multi-1',
+          ts: 500,
+          text: sharedBrainReply,
+        },
+      },
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_multi_a',
+          title: 'Task A with live summary',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Editing mobile sidebar styles',
+          createdAt: 100,
+          updatedAt: 500,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_multi_b',
+          title: 'Task B awaiting merge',
+          status: 'awaiting_brain_decision',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 1, audited: 1 },
+          createdAt: 100,
+          updatedAt: 400,
+          isTerminal: false,
+          needsAttention: true,
+        },
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await waitFor(() => expect(capturedCalls).toHaveLength(1));
+
+    const multiItems = capturedCalls[0]!;
+    expect(multiItems.find((item) => item.taskId === 'tsk_multi_a')).toMatchObject({
+      state: 'running',
+      stage: 'working',
+      isAbnormal: false,
+      rawText: 'Editing mobile sidebar styles',
+    });
+    expect(multiItems.find((item) => item.taskId === 'tsk_multi_b')).toMatchObject({
+      state: 'waiting',
+      stage: 'waiting',
+      isAbnormal: false,
+      rawText: '',
+    });
+
+    // 2. Single-task Brain (1 active task on srv-1:deck_cd_brain with no liveSummary/lastAudit.summary) retains latestBrain fallback
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_single_only',
+            title: 'Single active task',
+            status: 'awaiting_brain_decision',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: 100,
+            updatedAt: 600,
+            isTerminal: false,
+            needsAttention: true,
+          },
+        ],
+      });
+    });
+
+    await waitFor(() => expect(capturedCalls).toHaveLength(2));
+    expect(capturedCalls[1]![0]).toMatchObject({
+      taskId: 'tsk_single_only',
+      state: 'waiting',
+      stage: 'waiting',
+      isAbnormal: false,
+      rawText: sharedBrainReply,
+    });
+    view.unmount();
+  });
 });

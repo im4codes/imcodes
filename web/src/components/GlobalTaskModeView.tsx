@@ -1611,12 +1611,20 @@ export function GlobalTaskModeView({
 
   const liveOverviewItems = useMemo<NativeProLiveOverviewItemInput[]>(() => {
     if (!proUnlocked || firstScreenOverviewActiveTasks.length === 0) return [];
+    const activeCountByBrain = new Map<string, number>();
+    for (const task of firstScreenOverviewActiveTasks) {
+      if (!task.brainSession) continue;
+      const key = brainKey(task.serverId, task.brainSession);
+      activeCountByBrain.set(key, (activeCountByBrain.get(key) ?? 0) + 1);
+    }
     return firstScreenOverviewActiveTasks.map((task) => {
       const normalized = normalizeLiveActivityTaskState(task);
-      const latestBrain = task.brainSession && !mutedSet.has(task.serverId)
-        ? state.latestBrainTexts[brainKey(task.serverId, task.brainSession)]?.text
+      const key = task.brainSession ? brainKey(task.serverId, task.brainSession) : '';
+      const latestBrain = key && activeCountByBrain.get(key) === 1 && !mutedSet.has(task.serverId)
+        ? state.latestBrainTexts[key]?.text
         : undefined;
-      const rawText = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || latestBrain?.trim() || '';
+      const detail = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '';
+      const rawText = detail || latestBrain?.trim() || '';
       return {
         key: taskKey(task.serverId, task.taskId),
         taskId: task.taskId,
@@ -1628,7 +1636,7 @@ export function GlobalTaskModeView({
         stage: normalized.stage,
         round: task.round,
         isAbnormal: normalized.isAbnormal,
-        detail: task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '',
+        detail,
         rawText,
       };
     });
