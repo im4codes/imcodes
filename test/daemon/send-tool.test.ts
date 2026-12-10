@@ -1805,6 +1805,55 @@ describe('send-tool', () => {
     });
     expect(sameProjDelivered).toMatchObject({ status: 'accepted', deliveries: [{ target: 'deck_alpha_w2' }] });
     expect(dispatchMessage.mock.calls[2]?.[0].name).toBe('deck_alpha_w2');
+
+    // Stopped canonical session (cross-project or same-project) MUST NOT fall back to colliding local alias
+    const stoppedForeign = session({
+      name: 'deck_beta_stopped',
+      projectName: 'beta',
+      role: 'w2',
+      projectDir: '/work/beta',
+      state: 'stopped',
+    });
+    const stoppedSame = session({
+      name: 'deck_alpha_stopped',
+      projectName: 'alpha',
+      role: 'w3',
+      state: 'stopped',
+    });
+    const aliasForStoppedForeign = session({
+      name: 'deck_alpha_alias1',
+      projectName: 'alpha',
+      role: 'w4',
+      label: 'deck_beta_stopped',
+    });
+    const aliasForStoppedSame = session({
+      name: 'deck_alpha_alias2',
+      projectName: 'alpha',
+      role: 'w5',
+      label: 'deck_alpha_stopped',
+    });
+    const stoppedCollisionSessions = [
+      ...sessions,
+      stoppedForeign,
+      stoppedSame,
+      aliasForStoppedForeign,
+      aliasForStoppedSame,
+    ];
+    for (const forceFlag of [false, true]) {
+      for (const stoppedName of ['deck_beta_stopped', 'deck_alpha_stopped']) {
+        const res = await dispatchSendMessage(caller, {
+          target: stoppedName,
+          message: 'must not hijack stopped target',
+          ...(forceFlag ? { force: true } : {}),
+        }, {
+          listSessions: () => stoppedCollisionSessions,
+          dispatchMessage,
+          exactTargetOnly: false,
+        });
+        expect(res, `${stoppedName}:force=${forceFlag}`).toMatchObject({ status: 'error', reason: 'validation_failed' });
+      }
+    }
+    expect(dispatchMessage).toHaveBeenCalledTimes(3);
   });
 
   it('rejects unscoped reply and broadcast without dispatching', async () => {

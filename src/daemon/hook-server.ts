@@ -641,40 +641,32 @@ export function resolveTarget(
   const callerProjectName = resolveEffectiveProjectName(fromRecord, allSessions);
 
   // 1. Canonical exact session name ALWAYS takes priority over fuzzy label/agentType
-  // matches so a local alias can never intercept a canonical session target.
-  const exactSibling = siblings.find((s) => s.name === to);
-  if (exactSibling) return { ok: true, targets: [exactSibling] };
-
-  const exactCrossProject = allSessions.find((s) => (
-    s.name !== fromRecord.name
-    && s.state !== 'stopped'
-    && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
-    && s.name === to
-  ));
-  if (exactCrossProject) {
-    const restricted = isExecutionClone(exactCrossProject) || !isDiscoverableInterAgentSession(exactCrossProject);
-    if (options?.force === true) {
-      if (restricted) {
-        return { ok: false, error: 'cross-project --force cannot target execution clones or internal sessions', available: availableNames };
-      }
-      return { ok: true, targets: [exactCrossProject], crossProjectForced: true };
+  // matches — separate existence from sendability (state/scope) so a stopped,
+  // self, or inaccessible canonical session can never fall back to a colliding alias.
+  const canonicalMatch = allSessions.find((s) => s.name === to);
+  if (canonicalMatch) {
+    if (canonicalMatch.name === fromRecord.name || canonicalMatch.state === 'stopped') {
+      return { ok: false, error: `target "${to}" not found`, available: availableNames };
     }
-    return {
-      ok: false,
-      error: restricted ? `target "${to}" is outside the caller project` : crossProjectRejectionHintCli(to),
-      available: availableNames,
-    };
-  }
 
-  // Same-project exact name that is not an addressable sibling (e.g. another main's child
-  // or hidden legacy worker): reject without letting a colliding local label steal it.
-  const exactSameProjectInaccessible = allSessions.some((s) => (
-    s.name !== fromRecord.name
-    && s.state !== 'stopped'
-    && resolveEffectiveProjectName(s, allSessions) === callerProjectName
-    && s.name === to
-  ));
-  if (exactSameProjectInaccessible) {
+    const exactSibling = siblings.find((s) => s.name === to);
+    if (exactSibling) return { ok: true, targets: [exactSibling] };
+
+    if (resolveEffectiveProjectName(canonicalMatch, allSessions) !== callerProjectName) {
+      const restricted = isExecutionClone(canonicalMatch) || !isDiscoverableInterAgentSession(canonicalMatch);
+      if (options?.force === true) {
+        if (restricted) {
+          return { ok: false, error: 'cross-project --force cannot target execution clones or internal sessions', available: availableNames };
+        }
+        return { ok: true, targets: [canonicalMatch], crossProjectForced: true };
+      }
+      return {
+        ok: false,
+        error: restricted ? `target "${to}" is outside the caller project` : crossProjectRejectionHintCli(to),
+        available: availableNames,
+      };
+    }
+
     return { ok: false, error: `target "${to}" not found`, available: availableNames };
   }
 

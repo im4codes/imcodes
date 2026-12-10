@@ -1895,6 +1895,27 @@ describe('Hook server /send endpoint', () => {
       expect(localSame.status).toBe(200);
       expect(localSame.body).toMatchObject({ ok: true, target: 'deck_alpha_w1' });
       expect(sendProcessSessionMessageForAutomationMock.mock.calls[2]?.[0]).toBe('deck_alpha_w1');
+
+      // Stopped canonical session (cross-project or same-project) MUST NOT fall back to colliding local alias
+      const stoppedForeign = makeSession({ name: 'deck_beta_stopped', projectName: 'beta', role: 'w2', state: 'stopped', projectDir: '/beta' });
+      const stoppedSame = makeSession({ name: 'deck_alpha_stopped', projectName: 'alpha', role: 'w3', state: 'stopped' });
+      const aliasForStoppedForeign = makeSession({ name: 'deck_alpha_alias1', projectName: 'alpha', role: 'w4', label: 'deck_beta_stopped' });
+      const aliasForStoppedSame = makeSession({ name: 'deck_alpha_alias2', projectName: 'alpha', role: 'w5', label: 'deck_alpha_stopped' });
+      const stoppedCollisionSessions = [...allSessions, stoppedForeign, stoppedSame, aliasForStoppedForeign, aliasForStoppedSame];
+      getSessionMock.mockImplementation((name: string) => stoppedCollisionSessions.find((s) => s.name === name) ?? null);
+      listSessionsMock.mockReturnValue(stoppedCollisionSessions as never);
+
+      sendProcessSessionMessageForAutomationMock.mockClear();
+      for (const body of [
+        { from: 'deck_alpha_brain', to: 'deck_beta_stopped', message: 'hi' },
+        { from: 'deck_alpha_brain', to: 'deck_beta_stopped', message: 'hi', force: true },
+        { from: 'deck_alpha_brain', to: 'deck_alpha_stopped', message: 'hi' },
+        { from: 'deck_alpha_brain', to: 'deck_alpha_stopped', message: 'hi', force: true },
+      ]) {
+        const res = await postSend(port, body);
+        expect(res.status, JSON.stringify(body)).toBe(404);
+      }
+      expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
     });
   });
 });

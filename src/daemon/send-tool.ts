@@ -6451,57 +6451,43 @@ function resolveScopedTargets(
   const callerProjectName = effectiveCallerProjectName(caller, allSessions) ?? caller.projectName;
 
   // 1. Canonical exact session name ALWAYS takes priority over fuzzy label/agentType
-  // matches so a local alias can never hijack an exact target (same-project or forced cross-project).
+  // matches — separate existence from sendability (state/scope) so a stopped,
+  // self, or inaccessible canonical session can never fall back to a colliding alias.
   if (target.length > 0) {
-    const exactSibling = siblings.find((s) => s.name === target);
-    if (exactSibling) return { ok: true, targets: [exactSibling] };
+    const canonicalMatch = allSessions.find((s) => s.name === target);
+    if (canonicalMatch) {
+      if (canonicalMatch.name === caller.sessionName || canonicalMatch.state === 'stopped') {
+        return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `target "${target}" not found` };
+      }
 
-    // Same-project execution clones (exact name, creator-only or clone-create template check).
-    if (cloneTargeting !== 'exclude') {
-      const cloneMatch = allSessions.find((s) => (
-        s.name === target
-        && isExecutionClone(s)
-        && s.name !== caller.sessionName
-        && effectiveProjectName(s, allSessions) === callerProjectName
-      ));
-      if (cloneMatch) {
-        if (cloneTargeting === 'exactCreatorOnly' && !canCallerControlExecutionClone(caller.sessionName, cloneMatch)) {
+      const exactSibling = siblings.find((s) => s.name === target);
+      if (exactSibling) return { ok: true, targets: [exactSibling] };
+
+      // Same-project execution clones (exact name, creator-only or clone-create template check).
+      if (cloneTargeting !== 'exclude'
+        && isExecutionClone(canonicalMatch)
+        && effectiveProjectName(canonicalMatch, allSessions) === callerProjectName) {
+        if (cloneTargeting === 'exactCreatorOnly' && !canCallerControlExecutionClone(caller.sessionName, canonicalMatch)) {
           return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: `target is an execution clone the caller did not create (${EXECUTION_CLONE_ERROR_CODES.DESTROY_FORBIDDEN})` };
         }
-        return { ok: true, targets: [cloneMatch] };
+        return { ok: true, targets: [canonicalMatch] };
       }
-    }
 
-    const exactCrossProject = allSessions.find((s) => (
-      s.state !== 'stopped'
-      && s.name !== caller.sessionName
-      && s.name === target
-      && effectiveProjectName(s, allSessions) !== callerProjectName
-    ));
-    if (exactCrossProject) {
-      const restricted = isExecutionClone(exactCrossProject) || !isDiscoverableInterAgentSession(exactCrossProject);
-      if (allowCrossProjectForce && input.force === true) {
-        if (restricted) {
-          return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: 'cross-project force cannot target execution clones or internal sessions' };
+      if (effectiveProjectName(canonicalMatch, allSessions) !== callerProjectName) {
+        const restricted = isExecutionClone(canonicalMatch) || !isDiscoverableInterAgentSession(canonicalMatch);
+        if (allowCrossProjectForce && input.force === true) {
+          if (restricted) {
+            return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: 'cross-project force cannot target execution clones or internal sessions' };
+          }
+          return { ok: true, targets: [canonicalMatch], crossProjectForced: true };
         }
-        return { ok: true, targets: [exactCrossProject], crossProjectForced: true };
+        return {
+          ok: false,
+          reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+          error: !restricted && allowCrossProjectForce ? CROSS_PROJECT_REJECTION_HINT_MCP : 'target is outside the caller project',
+        };
       }
-      return {
-        ok: false,
-        reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
-        error: !restricted && allowCrossProjectForce ? CROSS_PROJECT_REJECTION_HINT_MCP : 'target is outside the caller project',
-      };
-    }
 
-    // Same-project exact name that is not an addressable sibling/clone (e.g. hidden legacy worker):
-    // do not fall back to a colliding label on another sibling.
-    const exactSameProjectInaccessible = allSessions.some((s) => (
-      s.state !== 'stopped'
-      && s.name !== caller.sessionName
-      && s.name === target
-      && effectiveProjectName(s, allSessions) === callerProjectName
-    ));
-    if (exactSameProjectInaccessible) {
       return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `target "${target}" not found` };
     }
   }
