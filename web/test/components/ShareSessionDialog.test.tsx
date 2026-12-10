@@ -435,9 +435,16 @@ describe('ShareSessionDialog security warnings', () => {
       expect(screen.getByTestId('share-target-count-current-tab').textContent).toBe('(1)');
       expect(screen.getByTestId('share-list-scope').textContent).toBe('Current session tab');
 
-      // Revoking it drops current-tab count immediately back to 0.
-      fireEvent.click(screen.getByRole('button', { name: 'share.manage.revoke' }));
+      // Revoking requires two-step ConfirmButton confirmation without window.confirm.
+      const revokeBtn = screen.getByRole('button', { name: 'share.manage.revoke' });
+      fireEvent.click(revokeBtn);
+      expect(apiMocks.revokeShare).not.toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(revokeBtn.textContent).toBe('share.manage.revokeConfirmShort');
+      expect(revokeBtn.classList.contains('is-armed')).toBe(true);
+      fireEvent.click(revokeBtn);
       await waitFor(() => expect(apiMocks.revokeShare).toHaveBeenCalledWith('srv-1', 'tab-created-1'));
+      expect(confirmSpy).not.toHaveBeenCalled();
       expect(screen.queryByTestId('share-target-count-current-tab')).toBeNull();
 
       // Re-rendering with a server-level share for srv-1 while switching target to srv-2 must NOT leak srv-1's counts.
@@ -814,7 +821,10 @@ describe('ShareSessionDialog security warnings', () => {
       expect(await screen.findByText('Bob')).toBeTruthy();
       const bobRowBtn = screen.getAllByRole('button', { name: 'share.manage.revoke' })[0];
       fireEvent.click(bobRowBtn);
+      expect(apiMocks.revokeShare).not.toHaveBeenCalled();
+      fireEvent.click(bobRowBtn);
       await waitFor(() => expect(apiMocks.revokeShare).toHaveBeenCalledTimes(1));
+      expect(confirmSpy).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByRole('radio', { name: /Whole server/ }));
       expect(await screen.findByText('Alice')).toBeTruthy();
@@ -997,5 +1007,85 @@ describe('ShareSessionDialog security warnings', () => {
     expect(checkbox().checked).toBe(true);
     expect(checkbox().disabled).toBe(false);
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('disarms in-place revoke ConfirmButton on Escape, outside click, and target scope switch without calling window.confirm', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+      throw new Error('window.confirm must not be called');
+    });
+    const tabBob: ShareGrantSummary = {
+      id: 'tab-bob',
+      targetUserId: 'bob',
+      targetUserDisplayName: 'Bob',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'main', serverId: 'srv-1', sessionName: 'main-session' },
+    };
+    const serverAlice: ShareGrantSummary = {
+      id: 'srv-alice',
+      targetUserId: 'alice',
+      targetUserDisplayName: 'Alice',
+      role: 'viewer',
+      status: 'active',
+      target: { kind: 'server', serverId: 'srv-1' },
+    };
+    apiMocks.listSharesForTarget.mockImplementation(async (_serverId, reqTarget) => (
+      reqTarget.kind === 'server' ? [serverAlice] : [tabBob]
+    ));
+
+    try {
+      const onClose = vi.fn();
+      render(
+        <ShareSessionDialog
+          variant="session"
+          target={defaultTarget}
+          existingServerShares={[tabBob, serverAlice]}
+          existingServerSharesLoaded={true}
+          onClose={onClose}
+        />,
+      );
+
+      expect(await screen.findByText('Bob')).toBeTruthy();
+      const revokeBtn = () => screen.getByRole('button', { name: /share\.manage\.revoke/ }) as HTMLButtonElement;
+
+      // 1. First click arms with localized confirmation attrs/class; Escape disarms without revoking or closing dialog
+      fireEvent.click(revokeBtn());
+      expect(revokeBtn().getAttribute('data-armed')).toBe('true');
+      expect(revokeBtn().classList.contains('is-armed')).toBe(true);
+      expect(revokeBtn().textContent).toBe('share.manage.revokeConfirmShort');
+      expect(revokeBtn().getAttribute('title')).toBe('share.manage.revokeConfirm(user=Bob)');
+      expect(revokeBtn().getAttribute('aria-label')).toBe('share.manage.revokeConfirm(user=Bob)');
+      expect(apiMocks.revokeShare).not.toHaveBeenCalled();
+
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(revokeBtn().getAttribute('data-armed')).toBeNull();
+      expect(revokeBtn().classList.contains('is-armed')).toBe(false);
+      expect(revokeBtn().textContent).toBe('share.manage.revoke');
+      expect(onClose).not.toHaveBeenCalled();
+      expect(apiMocks.revokeShare).not.toHaveBeenCalled();
+
+      // 2. Outside click disarms without revoking
+      fireEvent.click(revokeBtn());
+      expect(revokeBtn().getAttribute('data-armed')).toBe('true');
+      fireEvent.click(screen.getByText('Bob'));
+      expect(revokeBtn().getAttribute('data-armed')).toBeNull();
+      expect(revokeBtn().textContent).toBe('share.manage.revoke');
+      expect(apiMocks.revokeShare).not.toHaveBeenCalled();
+
+      // 3. Switching between Current session tab and Whole server resets armed ConfirmButton via resetKey
+      fireEvent.click(revokeBtn());
+      expect(revokeBtn().getAttribute('data-armed')).toBe('true');
+      fireEvent.click(screen.getByRole('radio', { name: /Whole server/ }));
+      expect(await screen.findByText('Alice')).toBeTruthy();
+      expect(revokeBtn().getAttribute('data-armed')).toBeNull();
+      expect(revokeBtn().textContent).toBe('share.manage.revoke');
+
+      fireEvent.click(screen.getByRole('radio', { name: /Current session tab/ }));
+      expect(await screen.findByText('Bob')).toBeTruthy();
+      expect(revokeBtn().getAttribute('data-armed')).toBeNull();
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 });

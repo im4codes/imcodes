@@ -249,7 +249,8 @@
     "manage": {
       "roleFor": "Role for {{user}}",
       "revoke": "Revoke",
-      "revokeConfirm": "Remove {{user}} from collaboration?"
+      "revokeConfirm": "Remove {{user}} from collaboration?",
+      "revokeConfirmShort": "Revoke?"
     },
     "sharedWithMe": {
       "title": "Collaborating",

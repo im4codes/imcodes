@@ -1539,4 +1539,19 @@ describe('generic i18n coverage guard', () => {
       }
     }
   });
+
+  it('keeps share.manage.revokeConfirmShort and full share.manage key parity across all 7 locales', () => {
+    const enMessages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales/en.json'), 'utf8')) as Record<string, any>;
+    const enManageKeys = Object.keys(enMessages.share?.manage ?? {}).sort();
+    expect(enManageKeys).toContain('revokeConfirmShort');
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const messages = JSON.parse(readFileSync(join(WEB_ROOT, 'src/i18n/locales', `${locale}.json`), 'utf8')) as Record<string, any>;
+      const manageKeys = Object.keys(messages.share?.manage ?? {}).sort();
+      expect(manageKeys, `${locale}:share.manage parity`).toEqual(enManageKeys);
+      const shortVal = messages.share?.manage?.revokeConfirmShort;
+      expect(typeof shortVal, `${locale}:share.manage.revokeConfirmShort`).toBe('string');
+      expect((shortVal as string).trim().length, `${locale}:share.manage.revokeConfirmShort`).toBeGreaterThan(0);
+    }
+  });
 });

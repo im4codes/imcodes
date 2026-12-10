@@ -249,7 +249,8 @@
     "manage": {
       "roleFor": "Роль для {{user}}",
       "revoke": "Отозвать",
-      "revokeConfirm": "Убрать {{user}} из совместной работы?"
+      "revokeConfirm": "Убрать {{user}} из совместной работы?",
+      "revokeConfirmShort": "Отозвать?"
     },
     "sharedWithMe": {
       "title": "Совместная работа",

@@ -249,7 +249,8 @@
     "manage": {
       "roleFor": "{{user}}의 역할",
       "revoke": "철회",
-      "revokeConfirm": "{{user}}의 협업 권한을 해제할까요?"
+      "revokeConfirm": "{{user}}의 협업 권한을 해제할까요?",
+      "revokeConfirmShort": "철회?"
     },
     "sharedWithMe": {
       "title": "초대된 협업",

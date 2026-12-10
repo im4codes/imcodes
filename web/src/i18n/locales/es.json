@@ -249,7 +249,8 @@
     "manage": {
       "roleFor": "Rol para {{user}}",
       "revoke": "Revocar",
-      "revokeConfirm": "¿Quitar a {{user}} de la colaboración?"
+      "revokeConfirm": "¿Quitar a {{user}} de la colaboración?",
+      "revokeConfirmShort": "¿Revocar?"
     },
     "sharedWithMe": {
       "title": "Colaboraciones",
