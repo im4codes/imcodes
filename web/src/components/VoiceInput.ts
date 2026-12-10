@@ -4040,10 +4040,14 @@ export async function startListening(
     const localDeviceId = getLocalPcAppRemoteDeviceId();
     const isSelfPrimary = Boolean(localDeviceId && remotePrimary === localDeviceId);
     if (isSelfPrimary) {
+      cancelPendingDeferredRemotePrime();
       setActiveVoiceService(buildLocalActiveService());
       if (_pendingRemoteStop) {
         await _pendingRemoteStop;
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+          if (entryPrimeToken) {
+            cancelRemoteVoiceCapturePrime(entryPrimeToken);
+          }
           if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
             setActiveVoiceService(null);
           }
@@ -4052,6 +4056,9 @@ export async function startListening(
       }
       if (_activeRemoteSession) {
         if (isSameHotwordsContext(_activeRemoteSession.context, sessionCtx)) {
+          if (entryPrimeToken) {
+            cancelRemoteVoiceCapturePrime(entryPrimeToken);
+          }
           const owner = createCaptureOwner(onResult, onListeningChange, onError, compiledHotwords);
           claimActiveOwner(owner);
           _activeRemoteSession.owner = owner;
@@ -4060,6 +4067,9 @@ export async function startListening(
         }
         await stopMismatchedActiveRemoteSession();
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+          if (entryPrimeToken) {
+            cancelRemoteVoiceCapturePrime(entryPrimeToken);
+          }
           if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
             setActiveVoiceService(null);
           }
@@ -4068,6 +4078,9 @@ export async function startListening(
       }
       const route = await resolveRemoteVoiceRoute();
       if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+        if (entryPrimeToken) {
+          cancelRemoteVoiceCapturePrime(entryPrimeToken);
+        }
         if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
           setActiveVoiceService(null);
         }
@@ -4133,6 +4146,9 @@ export async function startListening(
 
     if (_activeRemoteSession && !_pendingRemoteStop) {
       if (isSameHotwordsContext(_activeRemoteSession.context, sessionCtx)) {
+        if (entryPrimeToken) {
+          cancelRemoteVoiceCapturePrime(entryPrimeToken);
+        }
         const owner = createCaptureOwner(onResult, onListeningChange, onError, compiledHotwords);
         claimActiveOwner(owner);
         _activeRemoteSession.owner = owner;
@@ -4141,6 +4157,9 @@ export async function startListening(
       }
       await stopMismatchedActiveRemoteSession();
       if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+        if (entryPrimeToken) {
+          cancelRemoteVoiceCapturePrime(entryPrimeToken);
+        }
         if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
           setActiveVoiceService(null);
         }
@@ -4153,6 +4172,9 @@ export async function startListening(
       if (!prevPending.aborted && prevPending.releasedToSend) {
         await prevPending.handoffPromise;
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+          if (entryPrimeToken) {
+            cancelRemoteVoiceCapturePrime(entryPrimeToken);
+          }
           if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
             setActiveVoiceService(null);
           }
@@ -4197,6 +4219,9 @@ export async function startListening(
     if (_pendingRemoteStop) {
       await (_pendingRemoteStopMicReleased ?? _pendingRemoteStop);
       if (eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+        if (entryPrimeToken) {
+          cancelRemoteVoiceCapturePrime(entryPrimeToken);
+        }
         if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
         if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
           setActiveVoiceService(null);
@@ -4209,6 +4234,9 @@ export async function startListening(
 
     if (_activeRemoteSession && !_pendingRemoteStop) {
       if (isSameHotwordsContext(_activeRemoteSession.context, sessionCtx)) {
+        if (entryPrimeToken) {
+          cancelRemoteVoiceCapturePrime(entryPrimeToken);
+        }
         if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
         const owner = createCaptureOwner(onResult, onListeningChange, onError, compiledHotwords);
         claimActiveOwner(owner);
@@ -4220,6 +4248,9 @@ export async function startListening(
       }
       await stopMismatchedActiveRemoteSession();
       if (eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+        if (entryPrimeToken) {
+          cancelRemoteVoiceCapturePrime(entryPrimeToken);
+        }
         if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
         if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
           setActiveVoiceService(null);

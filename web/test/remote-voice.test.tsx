@@ -76,11 +76,13 @@ import {
   downsampleFloat32ToInt16Le,
   encodeInt16PcmToBase64,
   finishRemoteVoiceCapturePrime,
+  getActiveRemoteVoiceCapturePrimeOwnerToken,
   getRemoteVoiceState,
   REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS,
   acquireRemoteMicStream,
   formatMicCaptureErrorReason,
   hasGrantedWebAudioCapture,
+  hasRemoteVoiceCapturePrime,
   isNativeRawPcmPermissionKnownGranted,
   isRemoteMicPermissionKnownGranted,
   isWebMicPermissionKnownGranted,
@@ -92,6 +94,7 @@ import {
   resetRemoteVoiceClientForTesting,
   resolveRemoteVoiceRoute,
   selectPreferredBuiltInMicDeviceId,
+  selectPrimaryRemoteVoiceProvider,
   startRemoteVoiceSession,
 } from '../src/remote-voice-client.js';
 import { getNativeRawPcmCapture } from '../src/voice-recognition-backend.js';
@@ -8107,6 +8110,197 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       } else {
         delete (streamingBridge as Record<string, unknown>).checkPermissions;
       }
+    }
+  });
+
+  it('counterexample (Round 2 P0): un-tokenized gesture prime retains unique ownerToken so PC self-primary PCM drain, local handoff cancellation, and direct startRemoteVoiceSession adoption release mics cleanly without wildcard bleed', async () => {
+    const audio = setupFakeWebAudio({ sampleRate: 16_000 });
+    Object.defineProperty(globalThis.navigator, 'permissions', {
+      configurable: true,
+      value: {
+        query: vi.fn(async () => ({ state: 'granted', onchange: null })),
+      },
+    });
+    VoiceInput.setVoiceRecognitionEngine('builtin');
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [
+        {
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'available' },
+            { name: 'checkPermissions' },
+            { name: 'prewarm' },
+            { name: 'startWithoutPrompt' },
+            { name: 'start' },
+            { name: 'stop' },
+          ],
+        },
+      ],
+    });
+    const prevStart = (streamingBridge as Record<string, unknown>).start;
+    const prevStop = (streamingBridge as Record<string, unknown>).stop;
+    const prevAvailable = (streamingBridge as Record<string, unknown>).available;
+    const prevCheckPermissions = (streamingBridge as Record<string, unknown>).checkPermissions;
+    const localStartSpy = vi.fn(async (_opts?: { initialPcmBase64?: string }) => {
+      streamingBridge.listeners.listeningState?.({ status: 'started' });
+    });
+    const localStopSpy = vi.fn(async () => {
+      streamingBridge.listeners.listeningState?.({ status: 'stopped' });
+    });
+    Object.assign(streamingBridge, {
+      available: vi.fn(async () => ({ available: true })),
+      checkPermissions: vi.fn(async () => ({ speechRecognition: 'granted' as const })),
+      prewarm: vi.fn(async () => {}),
+      start: localStartSpy,
+      stop: localStopSpy,
+    });
+
+    try {
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      // A. Un-tokenized pointerdown prime (starts on remote primary, then switches to PC self-primary before startListening)
+      //    retains unique ownerToken so PC self-primary drains pre-roll PCM, releases WebAudio mic, and transcribes normally.
+      setLocalPcAppRemoteDeviceIdForTesting('dev-pc-self');
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-remote-1',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'dev-remote-1', displayName: 'Remote PC', model: 'qwen3-1.7b', modelLabel: 'Qwen3-ASR 1.7B', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+          { deviceId: 'dev-pc-self', displayName: 'This PC', model: 'qwen3-1.7b', modelLabel: 'Qwen3-ASR 1.7B', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      markWebMicPermissionKnownGranted(true);
+
+      expect(VoiceInput.primeVoiceGesture()).toBe(true);
+      await waitFor(() => expect(audio.getUserMedia).toHaveBeenCalledTimes(1));
+      const selfPrimeToken = getActiveRemoteVoiceCapturePrimeOwnerToken();
+      expect(typeof selfPrimeToken).toBe('symbol');
+      expect(hasRemoteVoiceCapturePrime()).toBe(true);
+      audio.emitSamples(new Float32Array([0.25, -0.25, 0.5, -0.5]));
+
+      apiMocks.savePrimaryRemoteVoiceProvider.mockResolvedValueOnce({ ok: true, primaryDeviceId: 'dev-pc-self' });
+      await selectPrimaryRemoteVoiceProvider('dev-pc-self');
+
+      const selfResults: Array<{ text: string; isFinal: boolean }> = [];
+      await expect(VoiceInput.startListening((t, f) => selfResults.push({ text: t, isFinal: f }))).resolves.toBe(true);
+      expect(FakeWebSocket.instances).toHaveLength(0);
+      expect(hasRemoteVoiceCapturePrime()).toBe(false);
+      expect(audio.stopTrack).toHaveBeenCalledTimes(1);
+      expect(audio.closeCtx).toHaveBeenCalledTimes(1);
+      expect(localStartSpy).toHaveBeenCalledTimes(1);
+      const startOpts = localStartSpy.mock.calls[0]?.[0];
+      expect(startOpts?.initialPcmBase64).toBeTruthy();
+      expect(Array.from(decodeBase64ToInt16Pcm(startOpts!.initialPcmBase64!)).slice(0, 4)).toEqual([8192, -8192, 16384, -16384]);
+
+      streamingBridge.listeners.partialResults?.({ matches: ['本机自选预录正常'], isFinal: true });
+      await VoiceInput.stopListening({ abort: false });
+      expect(selfResults).toEqual([{ text: '本机自选预录正常', isFinal: true }]);
+
+      // B. Un-tokenized pointerdown prime -> remotePrimary switches to null -> local startListening cancels ONLY its entry prime and releases WebAudio mic.
+      setLocalPcAppRemoteDeviceIdForTesting(null);
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-remote-1',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'dev-remote-1', displayName: 'Remote PC', model: 'qwen3-1.7b', modelLabel: 'Qwen3-ASR 1.7B', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      markWebMicPermissionKnownGranted(true);
+      audio.getUserMedia.mockClear();
+      audio.stopTrack.mockClear();
+      audio.closeCtx.mockClear();
+      localStartSpy.mockClear();
+
+      expect(VoiceInput.primeVoiceGesture()).toBe(true);
+      await waitFor(() => expect(audio.getUserMedia).toHaveBeenCalledTimes(1));
+      expect(typeof getActiveRemoteVoiceCapturePrimeOwnerToken()).toBe('symbol');
+
+      apiMocks.savePrimaryRemoteVoiceProvider.mockResolvedValueOnce({ ok: true, primaryDeviceId: null });
+      await selectPrimaryRemoteVoiceProvider(null);
+      const localResults: Array<{ text: string; isFinal: boolean }> = [];
+      await expect(VoiceInput.startListening((t, f) => localResults.push({ text: t, isFinal: f }))).resolves.toBe(true);
+      expect(hasRemoteVoiceCapturePrime()).toBe(false);
+      expect(audio.stopTrack).toHaveBeenCalledTimes(1);
+      expect(audio.closeCtx).toHaveBeenCalledTimes(1);
+      expect(localStartSpy).toHaveBeenCalledTimes(1);
+      streamingBridge.listeners.partialResults?.({ matches: ['切回本地释放旧prime'], isFinal: true });
+      await VoiceInput.stopListening({ abort: false });
+      expect(localResults).toEqual([{ text: '切回本地释放旧prime', isFinal: true }]);
+
+      // C. Direct startRemoteVoiceSession without explicit primeOwnerToken adopts un-tokenized prime created before entry,
+      // while mismatched explicit primeOwnerToken does NOT wildcard-adopt an unrelated prime.
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-remote-1',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'dev-remote-1', displayName: 'Remote PC', model: 'qwen3-1.7b', modelLabel: 'Qwen3-ASR 1.7B', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      FakeWebSocket.instances.length = 0;
+      audio.getUserMedia.mockClear();
+      audio.stopTrack.mockClear();
+      audio.closeCtx.mockClear();
+
+      expect(primeRemoteVoiceCapture({ allowPrompt: true })).toBe(true);
+      await waitFor(() => expect(audio.getUserMedia).toHaveBeenCalledTimes(1));
+      const directToken = getActiveRemoteVoiceCapturePrimeOwnerToken();
+      expect(typeof directToken).toBe('symbol');
+      audio.emitSamples(new Float32Array([0.125, -0.125]));
+
+      // Mismatched explicit token must NOT adopt or cancel existing un-tokenized prime.
+      const mismatchedCtrl = new AbortController();
+      mismatchedCtrl.abort();
+      const mismatchedRes = await startRemoteVoiceSession({
+        targetDeviceId: 'dev-remote-1',
+        primeOwnerToken: Symbol('unrelated-attempt'),
+        onResult: vi.fn(),
+        signal: mismatchedCtrl.signal,
+      });
+      expect(mismatchedRes).toEqual({ ok: false, cancelled: true, reason: 'cancelled' });
+      expect(getActiveRemoteVoiceCapturePrimeOwnerToken()).toBe(directToken);
+      expect(audio.stopTrack).not.toHaveBeenCalled();
+
+      // Direct startRemoteVoiceSession without primeOwnerToken adopts directToken cleanly (single getUserMedia, flushes pre-roll PCM).
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-direct-adopt' });
+      const directResults: Array<{ text: string; isFinal: boolean }> = [];
+      const directP = startRemoteVoiceSession({
+        targetDeviceId: 'dev-remote-1',
+        onResult: (text, isFinal) => directResults.push({ text, isFinal }),
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      const startFrame = JSON.parse(ws.sent[0]!) as { sessionId: string };
+      ws.emitMessage({ type: 'voice.session.ready', sessionId: startFrame.sessionId });
+      const startedDirect = await directP;
+      expect(startedDirect.ok).toBe(true);
+      if (!startedDirect.ok) throw new Error('expected ok');
+      expect(audio.getUserMedia).toHaveBeenCalledTimes(1);
+      expect(hasRemoteVoiceCapturePrime()).toBe(false);
+
+      const stopDirectP = startedDirect.handle.stop(false);
+      await waitFor(() => expect(ws.sent.some((raw) => JSON.parse(raw).type === 'voice.session.stop')).toBe(true));
+      ws.emitMessage({ type: 'voice.session.result', sessionId: startFrame.sessionId, text: '直接会话复用无token预录', isFinal: true });
+      ws.emitMessage({ type: 'voice.session.end', sessionId: startFrame.sessionId });
+      await stopDirectP;
+      expect(directResults).toEqual([{ text: '直接会话复用无token预录', isFinal: true }]);
+      expect(audio.stopTrack).toHaveBeenCalledTimes(1);
+      expect(audio.closeCtx).toHaveBeenCalledTimes(1);
+    } finally {
+      setLocalPcAppRemoteDeviceIdForTesting(null);
+      await VoiceInput.stopListening({ abort: true });
+      resetRemoteVoiceClientForTesting();
+      Object.assign(streamingBridge, {
+        start: prevStart,
+        stop: prevStop,
+        available: prevAvailable,
+        checkPermissions: prevCheckPermissions,
+      });
     }
   });
 });

@@ -951,7 +951,7 @@ interface NativeCaptureState {
 }
 
 interface PrimedRemoteVoiceCapture {
-  ownerToken?: symbol;
+  ownerToken: symbol;
   cancelled: boolean;
   adopted: boolean;
   stopOnReady: boolean;
@@ -1461,7 +1461,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
   };
 
   const prime: PrimedRemoteVoiceCapture = {
-    ...(options?.ownerToken !== undefined ? { ownerToken: options.ownerToken } : {}),
+    ownerToken: options?.ownerToken ?? Symbol('remote-voice-prime'),
     cancelled: false,
     adopted: false,
     stopOnReady: false,
@@ -1790,7 +1790,6 @@ export async function startRemoteVoiceSession(
   | { ok: false; cancelled: boolean; reason: string; bufferedPcm?: Int16Array }
 > {
   const entryPrimeToken = opts.primeOwnerToken ?? getActiveRemoteVoiceCapturePrimeOwnerToken();
-  const hasExplicitPrimeOwner = opts.primeOwnerToken !== undefined;
   let sessionId = makeSessionId();
   const readyTimeoutMs = opts.readyTimeoutMs ?? REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS;
   const maxBusyRetries = Math.max(0, opts.maxBusyRetries ?? REMOTE_VOICE_CLIENT_BUSY_RETRIES);
@@ -2502,7 +2501,8 @@ export async function startRemoteVoiceSession(
     const candidatePrime = _primedCapture
       && !_primedCapture.cancelled
       && !_primedCapture.adopted
-      && (!hasExplicitPrimeOwner || _primedCapture.ownerToken === opts.primeOwnerToken)
+      && entryPrimeToken !== undefined
+      && _primedCapture.ownerToken === entryPrimeToken
       ? _primedCapture
       : null;
     if (candidatePrime && candidatePrime.failedReason !== null) {
