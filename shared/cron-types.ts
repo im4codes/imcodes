@@ -66,6 +66,9 @@ export function unwrapCronActionForRead(
 /** Static capability advertised by daemons supporting exact scoped cron send binding & self-delivery. */
 export const CRON_EXACT_SEND_CAPABILITY_V1 = 'cron_exact_send_v1';
 
+/** Static capability advertised by daemons whose durable ledger releases skipped_busy & reports accepted/delivered/failed states. */
+export const CRON_DELIVERY_LEDGER_CAPABILITY_V2 = 'cron_delivery_ledger_v2';
+
 /** Fail-closed error code returned when managed enterprise accounts/shared daemons attempt local daemon cron operations in v1. */
 export const CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR = 'enterprise_cron_local_dispatch_disabled' as const;
 

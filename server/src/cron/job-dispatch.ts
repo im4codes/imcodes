@@ -12,6 +12,7 @@ import {
   parseCronOccurrenceMeta,
   parseCronOutboxDetail,
   settleCronJobExpiryAfterExecution,
+  type CronOccurrenceMeta,
 } from './execution-result.js';
 import type { Env } from '../env.js';
 import type { DbCronJob } from '../db/queries.js';
@@ -36,6 +37,7 @@ import {
 } from '../share/shared-machine-authority.js';
 import type { Database } from '../db/client.js';
 import {
+  CRON_DELIVERY_LEDGER_CAPABILITY_V2,
   CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
   CRON_EXACT_SEND_CAPABILITY_V1,
   CRON_MSG,
@@ -673,6 +675,80 @@ async function claimExecutionForSend(
   return runClaim(db);
 }
 
+/**
+ * Atomically supersede an explicitly `skipped_busy` attempt with a fresh `executionId`
+ * ONLY when provenance proves zero execution AND the target daemon lacked `cron_delivery_ledger_v2`
+ * (so the old executionId remains permanently stuck in its SQLite ledger even across upgrades).
+ */
+async function rotateLegacyBusyExecutionForRetry(
+  db: Database,
+  input: {
+    jobId: string;
+    oldExecutionId: string;
+    occMeta: CronOccurrenceMeta;
+    outboxDetail: string | null;
+    nextRunAt: number | null;
+    dispatchedWithoutLedgerV2: boolean;
+    now: number;
+  },
+): Promise<{ rotated: true; executionId: string; occurrenceMeta: string; outboxDetail: string } | { rotated: false }> {
+  const retryExecutionId = randomHex(12);
+  const {
+    skippedBusyExecutionId: _ignoredPrevBusyId,
+    dispatchedAttemptAt: _ignoredPrevAttemptAt,
+    ...inheritedMeta
+  } = input.occMeta;
+  const nextMetaStr = JSON.stringify({
+    ...inheritedMeta,
+    logicalOccurrenceId: input.occMeta.logicalOccurrenceId ?? input.oldExecutionId,
+    skippedBusyExecutionId: null,
+    dispatchedAttemptAt: null,
+    dispatchedWithoutLedgerV2: input.dispatchedWithoutLedgerV2,
+  });
+  const outboxDetail = input.outboxDetail ?? JSON.stringify({
+    triggerKind: 'scheduled',
+    ...(input.nextRunAt !== null ? { nextRunAt: input.nextRunAt } : {}),
+    claimedAt: input.now,
+  });
+  const supersedeDetail = input.occMeta.lastBusyDetail ?? 'skipped_busy_superseded_by_retry';
+
+  const runRotate = async (tx: Pick<Database, 'execute'>): Promise<boolean> => {
+    const upd = await tx.execute(
+      `UPDATE cron_executions
+          SET status = 'skipped_busy',
+              receipt_state = NULL,
+              claim_lease_expires_at = NULL,
+              detail = $1
+        WHERE id = $2 AND job_id = $3 AND status = 'dispatching'`,
+      [supersedeDetail, input.oldExecutionId, input.jobId],
+    );
+    if ((upd.changes ?? 0) !== 1) return false;
+    await tx.execute(
+      'INSERT INTO cron_executions (id, job_id, status, detail, created_at, claim_lease_expires_at, trigger_kind, occurrence_meta) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)',
+      [
+        retryExecutionId,
+        input.jobId,
+        'dispatching',
+        outboxDetail,
+        input.now,
+        input.now + CRON_DISPATCH_LEASE_MS,
+        'scheduled',
+        nextMetaStr,
+      ],
+    );
+    return true;
+  };
+
+  const txFn = (db as Database & { transaction?: (fn: (tx: Database) => Promise<boolean>) => Promise<boolean> }).transaction;
+  const rotated = typeof txFn === 'function'
+    ? await txFn.call(db, (tx) => runRotate(tx))
+    : await runRotate(db);
+
+  return rotated
+    ? { rotated: true, executionId: retryExecutionId, occurrenceMeta: nextMetaStr, outboxDetail }
+    : { rotated: false };
+}
+
 /** Immediately dispatch a single cron job (for manual "Run Now" trigger). */
 export async function dispatchJobNow(
   env: Env,
@@ -1303,7 +1379,32 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       }
       // Use the occurrence's durable nextRunAt rather than live job.next_run_at
       // so recovered executions describe their original occurrence cleanly.
-      const occMeta = parseCronOccurrenceMeta(job.execution_occurrence_meta, job.execution_outbox_detail);
+      let occMeta = parseCronOccurrenceMeta(job.execution_occurrence_meta, job.execution_outbox_detail);
+      const supportsLedgerV2 = typeof (bridge as { hasDaemonCapability?: unknown }).hasDaemonCapability === 'function'
+        && (bridge as { hasDaemonCapability: (cap: string) => boolean }).hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2);
+      if (
+        job.execution_id
+        && occMeta.skippedBusyExecutionId === job.execution_id
+        && (!supportsLedgerV2 || occMeta.dispatchedWithoutLedgerV2 === true)
+      ) {
+        const rotated = await rotateLegacyBusyExecutionForRetry(env.DB, {
+          jobId: job.id,
+          oldExecutionId: job.execution_id,
+          occMeta,
+          outboxDetail: job.execution_outbox_detail ?? null,
+          nextRunAt: job.occurrence_next_run_at ?? occMeta.nextRunAt ?? job.next_run_at ?? null,
+          dispatchedWithoutLedgerV2: !supportsLedgerV2,
+          now: Date.now(),
+        });
+        if (!rotated.rotated) {
+          continue;
+        }
+        job.execution_id = rotated.executionId;
+        job.execution_outbox_detail = rotated.outboxDetail;
+        job.execution_occurrence_meta = rotated.occurrenceMeta;
+        job.execution_receipt_state = null;
+        occMeta = parseCronOccurrenceMeta(job.execution_occurrence_meta, job.execution_outbox_detail);
+      }
       const nextRun = job.occurrence_next_run_at ?? occMeta.nextRunAt ?? job.next_run_at ?? calculateNextRun(job.cron_expr, now, job.timezone);
       const executionId = job.execution_id ?? randomHex(12);
       const expectedGen = typeof (bridge as { daemonConnectionGeneration?: unknown }).daemonConnectionGeneration === 'function'
@@ -1366,21 +1467,27 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         const sendNow = Date.now();
         const outboxMeta = parseCronOutboxDetail(job.execution_outbox_detail);
         const settledDetail = (occMeta.lateCatchUp || outboxMeta.lateCatchUp) ? 'late_catch_up' : null;
-        const receiptLease = job.execution_receipt_state === CRON_RECEIPT_STATES.ACCEPTED
-          ? sendNow + CRON_ACCEPTED_WAIT_LEASE_MS
-          : sendNow + CRON_RECEIPT_WAIT_LEASE_MS;
-        const updatedOccMeta = JSON.stringify({ ...occMeta, dispatchedAttemptAt: sendNow });
+        const awaitingLease = sendNow + CRON_RECEIPT_WAIT_LEASE_MS;
+        const acceptedLease = typeof occMeta.retryDeadline === 'number' && Number.isFinite(occMeta.retryDeadline)
+          ? Math.min(sendNow + CRON_ACCEPTED_WAIT_LEASE_MS, occMeta.retryDeadline)
+          : sendNow + CRON_ACCEPTED_WAIT_LEASE_MS;
+        const updatedOccMeta = JSON.stringify({
+          ...occMeta,
+          dispatchedWithoutLedgerV2: !supportsLedgerV2,
+          dispatchedAttemptAt: occMeta.dispatchedAttemptAt ?? sendNow,
+        });
         if (job.execution_id) {
           await env.DB.execute(
             `UPDATE cron_executions
                 SET status = $1,
                     detail = CASE WHEN detail IS NOT DISTINCT FROM $2::text THEN $5::text ELSE detail END,
                     claim_lease_expires_at = CASE
-                      WHEN receipt_state IS NULL OR receipt_state IN ('awaiting_receipt', 'accepted') THEN $6::bigint
+                      WHEN receipt_state = 'accepted' THEN $9::bigint
+                      WHEN receipt_state IS NULL OR receipt_state = 'awaiting_receipt' THEN $6::bigint
                       ELSE NULL::bigint
                     END,
                     receipt_state = COALESCE(receipt_state, $7::text),
-                    occurrence_meta = COALESCE($8::text, occurrence_meta)
+                    occurrence_meta = $8::text
               WHERE id = $3 AND status = $4`,
             [
               'dispatched',
@@ -1388,9 +1495,10 @@ export async function jobDispatchCron(env: Env): Promise<void> {
               job.execution_id,
               'sending',
               settledDetail,
-              receiptLease,
+              awaitingLease,
               CRON_RECEIPT_STATES.AWAITING_RECEIPT,
               updatedOccMeta,
+              acceptedLease,
             ],
           );
         } else {

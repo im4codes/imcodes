@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   CRON_BUSY_RETRY_MAX_WINDOW_MS,
+  LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL,
   applyCronExecutionResult,
   buildCronExecutionResultUpdate,
   computeCronBusyRetryDelayMs,
@@ -283,5 +284,173 @@ describe('buildCronExecutionResultUpdate', () => {
     expect(ucOutcome.retrying).toBe(true);
     expect(JSON.parse(ucExec.occurrence_meta!).retryCount).toBe(6);
     expect(computeCronBusyRetryDelayMs(6)).toBe(55_000);
+  });
+
+  it('treats legacy duplicate-accepted receipts without ledgerState as unconfirmed accepted (never confirmed/expired), while normal legacy receipts confirm', async () => {
+    const baseNow = 1_700_000_000_000;
+    const jobDup = {
+      id: 'job-leg-dup',
+      server_id: 'srv-A',
+      status: 'active',
+      next_run_at: baseNow + 3_600_000,
+      expires_at: baseNow + 60_000,
+      completion_policy: 'until_complete',
+    };
+    const jobReal = {
+      id: 'job-leg-real',
+      server_id: 'srv-A',
+      status: 'active',
+      next_run_at: baseNow + 3_600_000,
+      expires_at: baseNow + 60_000,
+      completion_policy: 'until_complete',
+    };
+    const execDup = {
+      id: 'exec-leg-dup',
+      job_id: 'job-leg-dup',
+      status: 'dispatched',
+      detail: null as string | null,
+      receipt_state: 'awaiting_receipt' as string | null,
+      claim_lease_expires_at: baseNow + 60_000 as number | null,
+      created_at: baseNow,
+      trigger_kind: 'scheduled',
+      occurrence_meta: JSON.stringify({
+        triggerKind: 'scheduled',
+        nextRunAt: baseNow + 3_600_000,
+        expiresAt: baseNow + 60_000,
+        isFinalOccurrence: true,
+        completionPolicy: 'until_complete',
+        dispatchedAttemptAt: baseNow,
+        retryDeadline: baseNow + 86_400_000,
+      }),
+    };
+    const execReal = {
+      ...execDup,
+      id: 'exec-leg-real',
+      job_id: 'job-leg-real',
+    };
+    const jobs = new Map([
+      [jobDup.id, jobDup],
+      [jobReal.id, jobReal],
+    ]);
+    const execs = new Map([
+      [execDup.id, execDup],
+      [execReal.id, execReal],
+    ]);
+    const mockDb = {
+      query: async () => [],
+      exec: async () => {},
+      close: async () => {},
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM cron_executions e') && sql.includes('JOIN cron_jobs j')) {
+          const e = execs.get(String(params[0]));
+          const j = e ? jobs.get(e.job_id) : null;
+          if (!e || !j || e.job_id !== String(params[1]) || j.server_id !== String(params[2])) return null;
+          return { ...e, next_run_at: j.next_run_at, expires_at: j.expires_at, completion_policy: j.completion_policy } as T;
+        }
+        if (sql.includes('FROM cron_jobs WHERE id = $1 AND server_id = $2')) {
+          const j = jobs.get(String(params[0]));
+          return (j && j.server_id === String(params[1]) ? j : null) as T;
+        }
+        if (sql.includes('SELECT 1 AS ok FROM cron_executions')) {
+          const jid = String(params[0]);
+          const hasPending = [...execs.values()].some((e) =>
+            e.job_id === jid
+            && (['pending_dispatch', 'dispatching', 'sending', 'awaiting_retry'].includes(e.status)
+              || (e.status === 'dispatched' && (e.receipt_state === 'awaiting_receipt' || e.receipt_state === 'accepted')))
+          );
+          return (hasPending ? { ok: 1 } : null) as T;
+        }
+        return null;
+      },
+      execute: async (sql: string, params: unknown[] = []) => {
+        const norm = sql.toLowerCase().replace(/\s+/g, ' ').trim();
+        if (norm.startsWith('update cron_executions set receipt_state = $1, claim_lease_expires_at = $2, occurrence_meta = coalesce')) {
+          const e = execs.get(String(params[3]));
+          if (!e || (e.receipt_state !== null && e.receipt_state !== 'awaiting_receipt')) return { changes: 0 };
+          e.receipt_state = String(params[0]);
+          e.claim_lease_expires_at = Number(params[1]);
+          e.occurrence_meta = String(params[2]);
+          return { changes: 1 };
+        }
+        if (norm.startsWith('update cron_executions set status = $1, receipt_state = $2, detail = $3')) {
+          const e = execs.get(String(params[3]));
+          if (!e) return { changes: 0 };
+          e.status = String(params[0]);
+          e.receipt_state = (params[1] as string | null) ?? null;
+          e.detail = String(params[2]);
+          e.claim_lease_expires_at = null;
+          return { changes: 1 };
+        }
+        if (norm.startsWith('update cron_executions set detail = $1, status = $2')) {
+          const e = execs.get(String(params[3]));
+          if (!e) return { changes: 0 };
+          e.detail = String(params[0]);
+          e.status = String(params[1]);
+          return { changes: 1 };
+        }
+        if (norm.startsWith('update cron_executions set receipt_state = $1, claim_lease_expires_at = null where id = $2')) {
+          const e = execs.get(String(params[1]));
+          if (!e) return { changes: 0 };
+          e.receipt_state = String(params[0]);
+          e.claim_lease_expires_at = null;
+          return { changes: 1 };
+        }
+        if (norm.startsWith('update cron_jobs set status = $1')) {
+          const j = jobs.get(String(params[2]));
+          if (!j || j.server_id !== String(params[3]) || j.status !== String(params[4])) return { changes: 0 };
+          const hasPending = [...execs.values()].some((e) =>
+            e.job_id === j.id
+            && (['pending_dispatch', 'dispatching', 'sending', 'awaiting_retry'].includes(e.status)
+              || (e.status === 'dispatched' && (e.receipt_state === 'awaiting_receipt' || e.receipt_state === 'accepted')))
+          );
+          if (hasPending) return { changes: 0 };
+          j.status = String(params[0]);
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      },
+    } as unknown as Database;
+
+    // 1. Legacy duplicate-accepted receipt (NO ledgerState) must set receipt_state='accepted' (NOT 'confirmed'), keep job active
+    const dupOutcome = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: jobDup.id,
+      executionId: execDup.id,
+      status: 'dispatched',
+      detail: LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL,
+      now: baseNow + 10_000,
+    });
+    expect(dupOutcome).toEqual({ updated: true, stateChanged: true, retrying: false, expired: false });
+    expect(execDup.receipt_state).toBe('accepted');
+    expect(execDup.status).toBe('dispatched');
+    expect(jobDup.status).toBe('active');
+
+    // Once the accepted wait window passes without confirmation, a replayed duplicate receipt moves cleanly to uncertain error + expires job
+    const dupExpiredOutcome = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: jobDup.id,
+      executionId: execDup.id,
+      status: 'dispatched',
+      detail: LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL,
+      now: baseNow + 25 * 60_000,
+    });
+    expect(dupExpiredOutcome).toEqual({ updated: true, stateChanged: true, retrying: false, expired: true });
+    expect(execDup.status).toBe('error');
+    expect(execDup.receipt_state).toBe('uncertain');
+    expect(jobDup.status).toBe('expired');
+
+    // 2. Normal legacy real-delivery receipt (NO ledgerState) still confirms and expires the final job
+    const realOutcome = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: jobReal.id,
+      executionId: execReal.id,
+      status: 'dispatched',
+      detail: JSON.stringify({ dispatchId: 'd-leg-1', deliveries: [{ target: 'deck_a_w1', status: 'delivered' }] }),
+      now: baseNow + 70_000,
+    });
+    expect(realOutcome).toEqual({ updated: true, stateChanged: true, retrying: false, expired: true });
+    expect(execReal.status).toBe('dispatched');
+    expect(execReal.receipt_state).toBe('confirmed');
+    expect(jobReal.status).toBe('expired');
   });
 });

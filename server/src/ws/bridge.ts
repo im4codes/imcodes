@@ -155,7 +155,7 @@ import {
   normalizeCapabilityMcpDefinition,
 } from '../../../shared/capability-management.js';
 import { issueCapabilityBlobAccess } from '../services/capability-package-storage.js';
-import { CRON_MSG, normalizeCronExecutionDetail } from '../../../shared/cron-types.js';
+import { CRON_DELIVERY_LEDGER_CAPABILITY_V2, CRON_MSG, normalizeCronExecutionDetail } from '../../../shared/cron-types.js';
 import {
   abandonPriorGenerations,
   cancelPendingExec,
@@ -12010,6 +12010,7 @@ export class WsBridge {
           ...(typeof executionId === 'string' && executionId ? { executionId } : {}),
           ...(status ? { status } : {}),
           ...(ledgerState ? { ledgerState } : {}),
+          supportsRetryableBusy: this.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2),
           detail: normalizeCronExecutionDetail((detail ?? '').slice(0, 4000)),
         });
       }
@@ -17322,6 +17323,7 @@ export class WsBridge {
     executionId?: string;
     status?: string;
     ledgerState?: 'accepted' | 'delivered' | 'failed';
+    supportsRetryableBusy?: boolean;
     detail: string;
   }): void {
     const execId = typeof input.executionId === 'string' && input.executionId ? input.executionId : undefined;
@@ -17333,6 +17335,7 @@ export class WsBridge {
         ...(resolvedExecutionId ? { executionId: resolvedExecutionId } : {}),
         ...(input.status ? { status: input.status } : {}),
         ...(input.ledgerState ? { ledgerState: input.ledgerState } : {}),
+        ...(input.supportsRetryableBusy !== undefined ? { supportsRetryableBusy: input.supportsRetryableBusy } : {}),
         detail: input.detail,
       }).then((outcome) => {
         if (outcome.stateChanged) {

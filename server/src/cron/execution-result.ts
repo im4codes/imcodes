@@ -49,6 +49,21 @@ export const CRON_ACCEPTED_WAIT_LEASE_MS = 20 * 60 * 1000;
 /** Max unconfirmed-receipt recovery window for non-final recurring occurrences (15 min, capped before nextRunAt). */
 export const CRON_NON_FINAL_RECEIPT_WINDOW_MS = 15 * 60 * 1000;
 
+/** Fixed detail emitted by pre-v2 daemons when ledger deduplicates an already-accepted executionId without `ledgerState`. */
+export const LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL = 'Cron execution already accepted; duplicate dispatch ignored';
+
+export function resolveCronResultLedgerState(input: {
+  status?: string;
+  ledgerState?: 'accepted' | 'delivered' | 'failed';
+  detail: string;
+}): 'accepted' | 'delivered' | 'failed' | undefined {
+  if (input.ledgerState) return input.ledgerState;
+  if (input.status === 'dispatched' && input.detail === LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL) {
+    return 'accepted';
+  }
+  return undefined;
+}
+
 export interface CronOutboxDetail {
   triggerKind?: string;
   manual?: boolean;
@@ -74,6 +89,9 @@ export interface CronOccurrenceMeta {
   retryDeadline?: number | null;
   lastBusyDetail?: string | null;
   dispatchedAttemptAt?: number | null;
+  skippedBusyExecutionId?: string | null;
+  dispatchedWithoutLedgerV2?: boolean;
+  logicalOccurrenceId?: string | null;
 }
 
 export interface CronExecutionResultUpdate {
@@ -329,6 +347,7 @@ export async function applyCronExecutionResult(
     executionId?: string;
     status?: string;
     ledgerState?: 'accepted' | 'delivered' | 'failed';
+    supportsRetryableBusy?: boolean;
     detail: string;
     now?: number;
   },
@@ -341,11 +360,16 @@ export async function applyCronExecutionResult(
     return { updated: false, stateChanged: false, retrying: false, expired: false };
   }
 
+  const effectiveLedgerState = resolveCronResultLedgerState(input);
+  if (effectiveLedgerState === 'accepted' && !input.executionId) {
+    return { updated: false, stateChanged: false, retrying: false, expired: false };
+  }
+
   const hasQueryOne = typeof (db as { queryOne?: unknown })?.queryOne === 'function';
 
-  // Handle duplicate ledger probe responses (`accepted` vs `delivered`) without clobbering
-  // real confirmed output or terminal uncertain/error states.
-  if (input.executionId && (input.ledgerState === 'accepted' || input.ledgerState === 'delivered') && hasQueryOne) {
+  // Handle duplicate ledger probe responses (`accepted` vs `delivered`, including legacy
+  // pre-`ledgerState` duplicate-accepted receipts) without clobbering confirmed or uncertain states.
+  if (input.executionId && (effectiveLedgerState === 'accepted' || effectiveLedgerState === 'delivered') && hasQueryOne) {
     const existing = await db.queryOne<{
       id: string;
       status: string;
@@ -374,7 +398,7 @@ export async function applyCronExecutionResult(
     ) {
       return { updated: false, stateChanged: false, retrying: false, expired: false };
     }
-    if (input.ledgerState === 'accepted') {
+    if (effectiveLedgerState === 'accepted') {
       const win = evaluateCronExecutionWindow({
         executionStatus: existing.status,
         receiptState: CRON_RECEIPT_STATES.ACCEPTED,
@@ -393,7 +417,7 @@ export async function applyCronExecutionResult(
                   receipt_state = $2,
                   detail = $3,
                   claim_lease_expires_at = NULL
-            WHERE id = $4 AND job_id = $5 AND status = 'dispatched' AND (receipt_state IS NULL OR receipt_state IN ('awaiting_receipt', 'accepted'))`,
+            WHERE id = $4 AND job_id = $5 AND status IN ('dispatched', 'sending') AND (receipt_state IS NULL OR receipt_state IN ('awaiting_receipt', 'accepted'))`,
           [win.terminalStatus, win.terminalReceiptState, win.terminalDetail, existing.id, input.jobId],
         );
         const expired = win.isFinalOccurrence
@@ -526,6 +550,8 @@ export async function applyCronExecutionResult(
             retryCount: nextRetryCount,
             retryDeadline: effectiveDeadline,
             lastBusyDetail: input.detail,
+            skippedBusyExecutionId: execution.id,
+            ...(input.supportsRetryableBusy === false ? { dispatchedWithoutLedgerV2: true } : {}),
           });
           const retryRes = await db.execute(
             `UPDATE cron_executions

@@ -19,7 +19,12 @@ import { signJwt } from '../src/security/crypto.js';
 import { WsBridge } from '../src/ws/bridge.js';
 import { cronApiRoutes } from '../src/routes/cron-api.js';
 import { dispatchJobNow, jobDispatchCron } from '../src/cron/job-dispatch.js';
-import { CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR, CRON_EXACT_SEND_CAPABILITY_V1 } from '../../shared/cron-types.js';
+import {
+  CRON_DELIVERY_LEDGER_CAPABILITY_V2,
+  CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
+  CRON_EXACT_SEND_CAPABILITY_V1,
+} from '../../shared/cron-types.js';
+import { LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL } from '../src/cron/execution-result.js';
 import type { Env } from '../src/env.js';
 
 const JWT_KEY = 'test-pg-cron-outbox-key-32chars!!';
@@ -985,6 +990,14 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
       fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
       await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 1,
+        sentAt: baseNow,
+        capabilities: [CRON_DELIVERY_LEDGER_CAPABILITY_V2],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2));
       fakeWs.sent.length = 0;
 
       const jobId = 'job-pg-oneshot-busy-retry';
@@ -1106,6 +1119,14 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
       fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
       await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 1,
+        sentAt: baseNow,
+        capabilities: [CRON_DELIVERY_LEDGER_CAPABILITY_V2],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2));
       fakeWs.sent.length = 0;
 
       const jobId = 'job-pg-late-catchup';
@@ -1209,6 +1230,14 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
       fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
       await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 1,
+        sentAt: baseNow,
+        capabilities: [CRON_DELIVERY_LEDGER_CAPABILITY_V2],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2));
       fakeWs.sent.length = 0;
 
       // Part A: lost skipped_busy receipt -> stays awaiting_receipt until 60s lease, recovers with SAME executionId, then delivers past 20m & expires!
@@ -1312,6 +1341,14 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
       fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
       await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 1,
+        sentAt: baseNow,
+        capabilities: [CRON_DELIVERY_LEDGER_CAPABILITY_V2],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2));
       fakeWs.sent.length = 0;
 
       // Case 1 (P0 #2): ordinary recurring job fires non-final Occ1, then final Occ2 is claimed (live job.next_run_at > expires_at),
@@ -1414,6 +1451,184 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
 
       fakeWs2.close();
       await db.execute('DELETE FROM cron_jobs WHERE id = ANY($1::text[])', [[recJobId, ucJobId]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('handles legacy daemon version skew: rotates proven skipped_busy retries safely and rejects legacy duplicate-accepted receipts as unconfirmed', async () => {
+    const baseNow = Date.UTC(2026, 11, 10, 20, 0, 0);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseNow);
+    const busyJobId = 'job-pg-legacy-busy';
+    const dupJobId = 'job-pg-legacy-dup';
+    try {
+      // Legacy daemon connects WITHOUT CRON_DELIVERY_LEDGER_CAPABILITY_V2
+      const bridge = WsBridge.get(SERVER_ID);
+      const fakeWs = new FakeDaemonWs();
+      bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+      fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 2,
+        sentAt: baseNow,
+        capabilities: [CRON_EXACT_SEND_CAPABILITY_V1],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_EXACT_SEND_CAPABILITY_V1));
+      expect(bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2)).toBe(false);
+      fakeWs.sent.length = 0;
+
+      // Job 1: one-shot job hits skipped_busy on legacy daemon -> rotates to fresh retry executionId -> legacy real receipt confirms & expires
+      const expiresAt = baseNow + 45_000;
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, target_session_name, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'legacy-oneshot-busy','1 0 11 12 *',$4,'brain',$5,$6,'Asia/Shanghai','active',$7,$8,'until_complete',$9,$9)`,
+        [
+          busyJobId,
+          SERVER_ID,
+          OWNER_ID,
+          PROJECT_NAME,
+          MAIN_SESSION,
+          JSON.stringify({ type: 'command', command: 'legacy retry cmd', onlyWhenIdle: true }),
+          baseNow - 1000,
+          expiresAt,
+          baseNow - 60_000,
+        ],
+      );
+
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const firstSent = fakeWs.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .find((m) => m.type === 'cron.dispatch' && m.jobId === busyJobId)!;
+      expect(firstSent).toBeTruthy();
+      const exec1 = firstSent.executionId!;
+
+      // Legacy daemon sends skipped_busy (no ledgerState, and old SQLite ledger retained exec1)
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: busyJobId,
+        executionId: exec1,
+        status: 'skipped_busy',
+        detail: `Cron target session is busy: ${MAIN_SESSION} (streaming)`,
+      }));
+      await waitFor(async () => {
+        const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_executions WHERE id = $1', [exec1]);
+        return r?.status === 'awaiting_retry' ? r : null;
+      }, 2000);
+
+      // Even if a legacy daemon replays duplicate-accepted for exec1 prematurely, it is NEVER marked confirmed
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: busyJobId,
+        executionId: exec1,
+        status: 'dispatched',
+        detail: LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL,
+      }));
+      await new Promise((r) => setTimeout(r, 80));
+      const stillRetrying = await db.queryOne<{ status: string; receipt_state: string | null }>(
+        'SELECT status, receipt_state FROM cron_executions WHERE id = $1',
+        [exec1],
+      );
+      expect(stillRetrying).toEqual({ status: 'awaiting_retry', receipt_state: null });
+
+      // Advance past expiresAt + retry backoff: legacy-compatible rotation supersedes exec1 and sends fresh exec2
+      fakeWs.sent.length = 0;
+      vi.setSystemTime(expiresAt + 120_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+
+      const retriedSent = fakeWs.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === busyJobId);
+      expect(retriedSent).toHaveLength(1);
+      const exec2 = retriedSent[0]!.executionId!;
+      expect(exec2).not.toBe(exec1);
+
+      const exec1Superseded = await db.queryOne<{ status: string; receipt_state: string | null }>(
+        'SELECT status, receipt_state FROM cron_executions WHERE id = $1',
+        [exec1],
+      );
+      expect(exec1Superseded).toEqual({ status: 'skipped_busy', receipt_state: null });
+
+      // Normal legacy delivery receipt (NO ledgerState) arrives for exec2 -> confirms and settles job to expired
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: busyJobId,
+        executionId: exec2,
+        status: 'dispatched',
+        detail: JSON.stringify({ dispatchId: 'leg-disp-1', deliveries: [{ target: MAIN_SESSION, status: 'delivered' }] }),
+      }));
+      const settledBusyJob = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [busyJobId]);
+        return r?.status === 'expired' ? r : null;
+      }, 2000);
+      expect(settledBusyJob.status).toBe('expired');
+      const exec2Final = await db.queryOne<{ status: string; receipt_state: string | null }>(
+        'SELECT status, receipt_state FROM cron_executions WHERE id = $1',
+        [exec2],
+      );
+      expect(exec2Final).toEqual({ status: 'dispatched', receipt_state: 'confirmed' });
+
+      // Job 2: unconfirmed dispatched recovery keeps same executionId; legacy duplicate-accepted response
+      // (without ledgerState) must move to receipt_state='accepted', NEVER 'confirmed' or silent expiry,
+      // and transition to explicit 'error' / 'uncertain' after its bounded wait expires.
+      const dupNow = expiresAt + 125_000;
+      vi.setSystemTime(dupNow);
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'legacy-dup-accept','1 0 11 12 *',$4,'brain','{"type":"command","command":"dup check"}','Asia/Shanghai','active',$5,$6,'until_complete',$7,$7)`,
+        [dupJobId, SERVER_ID, OWNER_ID, PROJECT_NAME, dupNow - 1000, dupNow + 30_000, dupNow - 60_000],
+      );
+      fakeWs.sent.length = 0;
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const dupFirst = fakeWs.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .find((m) => m.type === 'cron.dispatch' && m.jobId === dupJobId)!;
+      const dupExecId = dupFirst.executionId!;
+
+      // Advance 65s so unconfirmed receipt lease expires -> recovery replays SAME dupExecId
+      fakeWs.sent.length = 0;
+      vi.setSystemTime(dupNow + 65_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const dupReplay = fakeWs.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .find((m) => m.type === 'cron.dispatch' && m.jobId === dupJobId)!;
+      expect(dupReplay.executionId).toBe(dupExecId);
+
+      // Legacy daemon replies with fixed duplicate-accepted message (no ledgerState)
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: dupJobId,
+        executionId: dupExecId,
+        status: 'dispatched',
+        detail: LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL,
+      }));
+      const acceptedRow = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string; receipt_state: string | null; claim_lease_expires_at: number | string | null }>(
+          'SELECT status, receipt_state, claim_lease_expires_at FROM cron_executions WHERE id = $1',
+          [dupExecId],
+        );
+        return r?.receipt_state === 'accepted' ? r : null;
+      }, 2000);
+      expect(acceptedRow.status).toBe('dispatched');
+      expect(Number(acceptedRow.claim_lease_expires_at)).toBeGreaterThan(dupNow + 65_000);
+      const dupJobStillActive = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [dupJobId]);
+      expect(dupJobStillActive?.status).toBe('active');
+
+      // Advance past 20m accepted wait lease -> settles explicitly as error / uncertain + expired (never false confirmed)
+      vi.setSystemTime(dupNow + 22 * 60_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const uncertainRow = await db.queryOne<{ status: string; receipt_state: string | null }>(
+        'SELECT status, receipt_state FROM cron_executions WHERE id = $1',
+        [dupExecId],
+      );
+      expect(uncertainRow).toEqual({ status: 'error', receipt_state: 'uncertain' });
+      const dupJobSettled = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [dupJobId]);
+      expect(dupJobSettled?.status).toBe('expired');
+
+      fakeWs.close();
+      await db.execute('DELETE FROM cron_jobs WHERE id = ANY($1::text[])', [[busyJobId, dupJobId]]);
     } finally {
       vi.useRealTimers();
     }
