@@ -3496,6 +3496,7 @@
     "no_detail": "캡처된 출력 없음",
     "status_sent": "전송됨",
     "status_pending_dispatch": "전달 대기",
+    "status_awaiting_receipt": "수신 확인 대기",
     "status_awaiting_retry": "재시도 대기 (사용 중)",
     "status_skipped_offline": "건너뜀 (오프라인)",
     "status_skipped_busy": "건너뜀 (사용 중)",

@@ -3496,6 +3496,7 @@
     "no_detail": "未捕获输出",
     "status_sent": "已发送",
     "status_pending_dispatch": "等待下发",
+    "status_awaiting_receipt": "等待确认送达",
     "status_awaiting_retry": "等待重发（忙碌）",
     "status_skipped_offline": "已跳过（离线）",
     "status_skipped_busy": "已跳过（忙碌）",

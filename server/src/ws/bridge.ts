@@ -11995,14 +11995,21 @@ export class WsBridge {
 
     // ── Cron command result: update execution detail with agent response ──
     if (type === CRON_MSG.COMMAND_RESULT && this.db) {
-      const { jobId, executionId, detail, status } = msg as { jobId: string; executionId?: string; detail?: string; status?: string };
-      if (jobId && (detail || status)) {
+      const { jobId, executionId, detail, status, ledgerState } = msg as {
+        jobId: string;
+        executionId?: string;
+        detail?: string;
+        status?: string;
+        ledgerState?: 'accepted' | 'delivered' | 'failed';
+      };
+      if (jobId && (detail || status || ledgerState)) {
         // Accept results from independently-upgraded older daemons without
         // persisting their newline-joined cumulative streaming snapshots.
         this.dispatchCronReceiptUpdate({
           jobId,
           ...(typeof executionId === 'string' && executionId ? { executionId } : {}),
           ...(status ? { status } : {}),
+          ...(ledgerState ? { ledgerState } : {}),
           detail: normalizeCronExecutionDetail((detail ?? '').slice(0, 4000)),
         });
       }
@@ -17310,7 +17317,13 @@ export class WsBridge {
     return { jobId: parsed.jobId, executionId: parsed.executionId };
   }
 
-  private dispatchCronReceiptUpdate(input: { jobId: string; executionId?: string; status?: string; detail: string }): void {
+  private dispatchCronReceiptUpdate(input: {
+    jobId: string;
+    executionId?: string;
+    status?: string;
+    ledgerState?: 'accepted' | 'delivered' | 'failed';
+    detail: string;
+  }): void {
     const execId = typeof input.executionId === 'string' && input.executionId ? input.executionId : undefined;
     const executeUpdate = (resolvedExecutionId?: string) => {
       if (!this.db) return;
@@ -17319,6 +17332,7 @@ export class WsBridge {
         jobId: input.jobId,
         ...(resolvedExecutionId ? { executionId: resolvedExecutionId } : {}),
         ...(input.status ? { status: input.status } : {}),
+        ...(input.ledgerState ? { ledgerState: input.ledgerState } : {}),
         detail: input.detail,
       }).then((outcome) => {
         if (outcome.stateChanged) {

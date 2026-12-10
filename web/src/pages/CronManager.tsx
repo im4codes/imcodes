@@ -72,6 +72,7 @@ interface ServerSlim {
 interface CronExecution {
   id: string;
   status: string;
+  receipt_state?: string | null;
   detail: string | null;
   created_at: number;
 }
@@ -280,8 +281,13 @@ function jobStatusDisplay(job: CronJob, t: (key: string) => string): { label: st
   };
 }
 
-function execStatusLabel(status: string, t: (key: string) => string): string {
-  if (status === 'dispatched') return t('cron.status_sent');
+function execStatusLabel(status: string, t: (key: string) => string, receiptState?: string | null): string {
+  if (status === 'dispatched') {
+    if (receiptState === 'awaiting_receipt' || receiptState === 'accepted') {
+      return t('cron.status_awaiting_receipt');
+    }
+    return t('cron.status_sent');
+  }
   if (status === 'awaiting_retry') return t('cron.status_awaiting_retry');
   if (status === 'pending_dispatch' || status === 'dispatching' || status === 'sending') {
     return t('cron.status_pending_dispatch');
@@ -824,7 +830,7 @@ function CrossJobExecutionList({ executions, loading, serverNameMap, showAllServ
           >
             <div class="cron-execution-rail" aria-hidden="true">
               <span class="cron-execution-index">{String(index + 1).padStart(2, '0')}</span>
-              <span class="cron-execution-dot" style={{ background: execStatusColor(exec.status), boxShadow: `0 0 12px ${execStatusColor(exec.status)}` }} />
+              <span class="cron-execution-dot" style={{ background: execStatusColor(exec.status, exec.receipt_state), boxShadow: `0 0 12px ${execStatusColor(exec.status, exec.receipt_state)}` }} />
               <span class="cron-execution-line" />
             </div>
             <div class="cron-execution-card-body">
@@ -832,8 +838,8 @@ function CrossJobExecutionList({ executions, loading, serverNameMap, showAllServ
                 <span class="cron-execution-card-title">
                 {exec.job_name}
                 </span>
-                <span class="cron-execution-status" style={{ color: execStatusColor(exec.status), borderColor: `${execStatusColor(exec.status)}55`, background: `${execStatusColor(exec.status)}12` }}>
-                {execStatusLabel(exec.status, t)}
+                <span class="cron-execution-status" style={{ color: execStatusColor(exec.status, exec.receipt_state), borderColor: `${execStatusColor(exec.status, exec.receipt_state)}55`, background: `${execStatusColor(exec.status, exec.receipt_state)}12` }}>
+                {execStatusLabel(exec.status, t, exec.receipt_state)}
                 </span>
               </div>
               <div class="cron-execution-meta">
@@ -898,8 +904,11 @@ function CrossJobExecutionList({ executions, loading, serverNameMap, showAllServ
 
 // ── Execution History Panel ──────────────────────────────────────────────
 
-const execStatusColor = (status: string): string => {
-  if (status === 'dispatched') return '#4ade80';
+const execStatusColor = (status: string, receiptState?: string | null): string => {
+  if (status === 'dispatched') {
+    if (receiptState === 'awaiting_receipt' || receiptState === 'accepted') return '#38bdf8';
+    return '#4ade80';
+  }
   if (status === 'manual_trigger') return '#60a5fa';
   if (status === 'awaiting_retry' || status === 'pending_dispatch' || status === 'dispatching' || status === 'sending') {
     return '#38bdf8';
@@ -968,14 +977,14 @@ function CronHistoryPanel({ executions, job, onViewDiscussion, onNavigateSession
           >
             <div class="cron-execution-rail" aria-hidden="true">
               <span class="cron-execution-index">{String(index + 1).padStart(2, '0')}</span>
-              <span class="cron-execution-dot" style={{ background: execStatusColor(exec.status), boxShadow: `0 0 12px ${execStatusColor(exec.status)}` }} />
+              <span class="cron-execution-dot" style={{ background: execStatusColor(exec.status, exec.receipt_state), boxShadow: `0 0 12px ${execStatusColor(exec.status, exec.receipt_state)}` }} />
               <span class="cron-execution-line" />
             </div>
             <div class="cron-execution-card-body">
               <div class="cron-execution-card-title-row">
                 <span class="cron-execution-time">◷ {fmtTime(exec.created_at)}</span>
-                <span class="cron-execution-status" style={{ color: execStatusColor(exec.status), borderColor: `${execStatusColor(exec.status)}55`, background: `${execStatusColor(exec.status)}12` }}>
-                {execStatusLabel(exec.status, t)}
+                <span class="cron-execution-status" style={{ color: execStatusColor(exec.status, exec.receipt_state), borderColor: `${execStatusColor(exec.status, exec.receipt_state)}55`, background: `${execStatusColor(exec.status, exec.receipt_state)}12` }}>
+                {execStatusLabel(exec.status, t, exec.receipt_state)}
                 </span>
               </div>
               {hasDetail && <div class="cron-execution-preview">{exec.detail!.slice(0, 240)}</div>}
@@ -1048,6 +1057,7 @@ export function ExecDetailView({
   exec: {
     id?: string;
     status: string;
+    receipt_state?: string | null;
     detail: string | null;
     created_at: number;
     action?: any;
@@ -1151,9 +1161,9 @@ export function ExecDetailView({
             <span class="cron-execution-hero-icon" style={{ fontSize: '13px', width: '20px', height: '20px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' }}>⌁</span>
             {jobName || t('cron.title')}
           </span>
-          <span class="cron-execution-status" style={{ color: execStatusColor(exec.status), borderColor: `${execStatusColor(exec.status)}55`, background: `${execStatusColor(exec.status)}12` }}>
-            <span class="cron-execution-status-dot" style={{ background: execStatusColor(exec.status) }} />
-            {execStatusLabel(exec.status, t)}
+          <span class="cron-execution-status" style={{ color: execStatusColor(exec.status, exec.receipt_state), borderColor: `${execStatusColor(exec.status, exec.receipt_state)}55`, background: `${execStatusColor(exec.status, exec.receipt_state)}12` }}>
+            <span class="cron-execution-status-dot" style={{ background: execStatusColor(exec.status, exec.receipt_state) }} />
+            {execStatusLabel(exec.status, t, exec.receipt_state)}
           </span>
         </div>
         <div class="cron-execution-detail-toolbar">

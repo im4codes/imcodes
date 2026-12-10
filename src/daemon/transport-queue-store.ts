@@ -476,6 +476,7 @@ export class TransportQueueStore {
     this.migrateRecipientIdentityColumns();
     this.migrateSupervisionReferenceColumn();
     this.migrateDeliveryConversationColumn();
+    this.migrateCronDispatchLedgerColumns();
     this.scrubPersistedAuthorities();
   }
 
@@ -656,23 +657,81 @@ export class TransportQueueStore {
     const executionId = executionIdInput.trim();
     if (!jobId || !executionId) return true;
     const result = this.db.prepare(`
-      INSERT INTO cron_dispatch_ledger (job_id, execution_id, created_at)
-      VALUES (?, ?, ?)
+      INSERT INTO cron_dispatch_ledger (job_id, execution_id, created_at, state, detail, updated_at)
+      VALUES (?, ?, ?, 'accepted', NULL, ?)
       ON CONFLICT (job_id, execution_id) DO NOTHING
-    `).run(jobId, executionId, now);
+    `).run(jobId, executionId, now, now);
     return Number(result.changes ?? 0) === 1;
   }
 
+  /** Inspect durable ledger status (`accepted` | `delivered` | `failed`) for duplicate/recovery probes. */
+  getCronDispatchRecord(
+    jobIdInput: string,
+    executionIdInput: string,
+  ): { state: 'accepted' | 'delivered' | 'failed'; detail: string | null } | null {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return null;
+    const row = this.db.prepare(
+      'SELECT state, detail FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ?',
+    ).get(jobId, executionId) as { state?: unknown; detail?: unknown } | undefined;
+    if (!row) return null;
+    const rawState = typeof row.state === 'string' ? row.state : 'accepted';
+    const state = rawState === 'delivered' || rawState === 'failed' ? rawState : 'accepted';
+    return {
+      state,
+      detail: typeof row.detail === 'string' ? row.detail : null,
+    };
+  }
+
+  /** Mark an accepted cron execution as actually delivered to its target session/workflow. */
+  markCronDispatchDelivered(
+    jobIdInput: string,
+    executionIdInput: string,
+    detail?: string | null,
+    now = Date.now(),
+  ): void {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return;
+    this.db.prepare(`
+      UPDATE cron_dispatch_ledger
+         SET state = 'delivered',
+             detail = COALESCE(?, detail),
+             updated_at = ?
+       WHERE job_id = ? AND execution_id = ?
+    `).run(detail ?? null, now, jobId, executionId);
+  }
+
+  /** Mark an un-delivered cron execution as permanently failed (never clobbering an already-delivered row). */
+  markCronDispatchFailed(
+    jobIdInput: string,
+    executionIdInput: string,
+    detail?: string | null,
+    now = Date.now(),
+  ): void {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return;
+    this.db.prepare(`
+      UPDATE cron_dispatch_ledger
+         SET state = 'failed',
+             detail = COALESCE(?, detail),
+             updated_at = ?
+       WHERE job_id = ? AND execution_id = ? AND state = 'accepted'
+    `).run(detail ?? null, now, jobId, executionId);
+  }
+
   /**
-   * Release a claimed dispatch when an occurrence is skipped before any side effect
+   * Release an unexecuted dispatch claim when skipped before any side effect
    * (e.g. `onlyWhenIdle` -> `skipped_busy`), so a server-initiated retry with the same
-   * executionId can execute once the target becomes idle.
+   * executionId can execute once the target becomes idle. Never removes a delivered row.
    */
   releaseCronDispatch(jobIdInput: string, executionIdInput: string): void {
     const jobId = jobIdInput.trim();
     const executionId = executionIdInput.trim();
     if (!jobId || !executionId) return;
-    this.db.prepare('DELETE FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ?').run(jobId, executionId);
+    this.db.prepare("DELETE FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ? AND state = 'accepted'").run(jobId, executionId);
   }
 
   /**
@@ -749,6 +808,20 @@ export class TransportQueueStore {
     const columns = this.db.prepare('PRAGMA table_info(queue_delivery_tombstones)').all() as { name?: unknown }[];
     if (!columns.some((column) => String(column.name ?? '') === 'provider_conversation_key')) {
       this.db.exec('ALTER TABLE queue_delivery_tombstones ADD COLUMN provider_conversation_key TEXT');
+    }
+  }
+
+  private migrateCronDispatchLedgerColumns(): void {
+    const columns = this.db.prepare('PRAGMA table_info(cron_dispatch_ledger)').all() as { name?: unknown }[];
+    const names = new Set(columns.map((column) => String(column.name ?? '')));
+    if (!names.has('state')) {
+      this.db.exec("ALTER TABLE cron_dispatch_ledger ADD COLUMN state TEXT NOT NULL DEFAULT 'accepted'");
+    }
+    if (!names.has('detail')) {
+      this.db.exec('ALTER TABLE cron_dispatch_ledger ADD COLUMN detail TEXT');
+    }
+    if (!names.has('updated_at')) {
+      this.db.exec('ALTER TABLE cron_dispatch_ledger ADD COLUMN updated_at INTEGER');
     }
   }
 

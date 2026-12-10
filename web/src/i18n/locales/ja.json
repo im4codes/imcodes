@@ -3496,6 +3496,7 @@
     "no_detail": "出力なし",
     "status_sent": "送信済み",
     "status_pending_dispatch": "配信待ち",
+    "status_awaiting_receipt": "受信確認待ち",
     "status_awaiting_retry": "再送待ち（ビジー）",
     "status_skipped_offline": "スキップ（オフライン）",
     "status_skipped_busy": "スキップ（ビジー）",

@@ -199,14 +199,59 @@ describe('executeCronJob', () => {
     await executeCronJob(occurrence, mockServerLink);
     expect(cronProcessSendMock).toHaveBeenCalledTimes(1);
 
-    // 3. Replayed again after real delivery -> ignored as duplicate
+    // 3. Replayed again after real delivery -> ignored as duplicate with ledgerState='delivered'
     await executeCronJob(occurrence, mockServerLink);
     expect(cronProcessSendMock).toHaveBeenCalledTimes(1);
     expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
       type: CRON_MSG.COMMAND_RESULT,
       executionId: 'exec-busy-then-idle',
       status: 'dispatched',
+      ledgerState: 'delivered',
       detail: 'Cron execution already accepted; duplicate dispatch ignored',
+    }));
+  });
+
+  it('distinguishes accepted in-flight vs failed vs delivered in cron_dispatch_ledger across duplicate probes', async () => {
+    const { getTransportQueueStore } = await import('../../src/daemon/transport-queue-store.js');
+    resetTransportQueueStoreForTests();
+    const store = getTransportQueueStore();
+
+    // 1. Pre-delivery permanent failure (session not found) -> replay returns failed error, never falsely dispatched
+    (getSession as ReturnType<typeof vi.fn>).mockReturnValueOnce(null);
+    await executeCronJob(makeMsg({ executionId: 'exec-ledger-missing-sess' }), mockServerLink);
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      executionId: 'exec-ledger-missing-sess',
+      status: 'error',
+    }));
+    await executeCronJob(makeMsg({ executionId: 'exec-ledger-missing-sess' }), mockServerLink);
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      executionId: 'exec-ledger-missing-sess',
+      status: 'error',
+      ledgerState: 'failed',
+    }));
+
+    // 2. Accepted/queued transport dispatch before queue delivery -> replay reports ledgerState='accepted' without re-sending
+    const sendSpy = vi.fn().mockResolvedValue('queued');
+    const mockRuntime = {
+      send: sendSpy,
+      getStatus: () => 'streaming',
+      hasPendingAskQuestion: () => true,
+      pendingEntries: [],
+      providerSessionId: 'p-1',
+    };
+    (getTransportRuntime as ReturnType<typeof vi.fn>).mockReturnValue(mockRuntime);
+    (getSession as ReturnType<typeof vi.fn>).mockReturnValue(makeSession({ runtimeType: 'transport' }));
+
+    await executeCronJob(makeMsg({ executionId: 'exec-ledger-queued', action: { type: 'command', command: 'queued work', onlyWhenIdle: false } }), mockServerLink);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(store.getCronDispatchRecord('job-1', 'exec-ledger-queued')?.state).toBe('accepted');
+
+    await executeCronJob(makeMsg({ executionId: 'exec-ledger-queued', action: { type: 'command', command: 'queued work', onlyWhenIdle: false } }), mockServerLink);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      executionId: 'exec-ledger-queued',
+      status: 'dispatched',
+      ledgerState: 'accepted',
     }));
   });
 

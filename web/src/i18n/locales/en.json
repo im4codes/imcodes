@@ -3496,6 +3496,7 @@
     "no_detail": "No output captured",
     "status_sent": "Sent",
     "status_pending_dispatch": "Pending dispatch",
+    "status_awaiting_receipt": "Awaiting receipt",
     "status_awaiting_retry": "Retrying (busy)",
     "status_skipped_offline": "Skipped (offline)",
     "status_skipped_busy": "Skipped (busy)",

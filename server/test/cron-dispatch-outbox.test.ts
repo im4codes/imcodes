@@ -70,6 +70,8 @@ interface SimExec {
   created_at: number;
   claim_lease_expires_at: number | null;
   trigger_kind?: string | null;
+  receipt_state?: string | null;
+  occurrence_meta?: string | null;
 }
 
 interface SimProv {
@@ -164,6 +166,11 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
       if (s.includes('from cron_job_provenance where job_id')) {
         return (provenance.get(String(params[0])) ?? null) as T | null;
       }
+      if (s.includes('from cron_executions where id = $1 and job_id = $2')) {
+        const exec = executions.get(String(params[0]));
+        if (exec && exec.job_id === String(params[1])) return exec as T;
+        return null;
+      }
       if (s.includes('from cron_jobs where id')) {
         return (jobs.get(String(params[0])) ?? null) as T | null;
       }
@@ -196,7 +203,13 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
           } else {
             const owner = users.get(j.user_id);
             if (!owner || owner.status !== 'active' || j.status !== activeJobStatus) continue;
-            if (!(e.status === 'pending_dispatch' || ((e.status === 'dispatching' || e.status === 'sending') && leaseExpired))) {
+            const retryOrPendingDue = (e.status === 'pending_dispatch' || e.status === 'awaiting_retry')
+              && (e.claim_lease_expires_at === null || e.claim_lease_expires_at <= nowParam);
+            const dispatchedReceiptDue = e.status === 'dispatched'
+              && (e.receipt_state === 'awaiting_receipt' || e.receipt_state === 'accepted')
+              && e.claim_lease_expires_at !== null
+              && e.claim_lease_expires_at <= nowParam;
+            if (!(retryOrPendingDue || dispatchedReceiptDue || ((e.status === 'dispatching' || e.status === 'sending') && leaseExpired))) {
               continue;
             }
           }
@@ -207,6 +220,9 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
             execution_detail: e.detail,
             execution_trigger_kind: e.trigger_kind ?? null,
             execution_claim_lease_expires_at: e.claim_lease_expires_at,
+            execution_created_at: e.created_at,
+            execution_receipt_state: e.receipt_state ?? null,
+            execution_occurrence_meta: e.occurrence_meta ?? null,
           });
         }
         matched.sort((a, b) => Number(a.created_at) - Number(b.created_at));
@@ -301,6 +317,8 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
           created_at: Number(params[4]),
           claim_lease_expires_at: params[5] != null ? Number(params[5]) : null,
           trigger_kind: params[6] != null ? String(params[6]) : null,
+          receipt_state: null,
+          occurrence_meta: params[7] != null ? String(params[7]) : null,
         });
         return { changes: 1 };
       }
@@ -398,7 +416,17 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
         if ((e.detail ?? null) === (params[1] ?? null)) {
           e.detail = params.length >= 5 ? ((params[4] as string | null) ?? null) : null;
         }
-        e.claim_lease_expires_at = null;
+        if (s.includes('receipt_state = coalesce')) {
+          if (!e.receipt_state || e.receipt_state === 'awaiting_receipt' || e.receipt_state === 'accepted') {
+            e.claim_lease_expires_at = params[5] != null ? Number(params[5]) : null;
+          } else {
+            e.claim_lease_expires_at = null;
+          }
+          e.receipt_state = e.receipt_state ?? String(params[6]);
+          e.occurrence_meta = e.occurrence_meta ?? (params[7] != null ? String(params[7]) : null);
+        } else {
+          e.claim_lease_expires_at = null;
+        }
         return { changes: 1 };
       }
       if (s.startsWith('update cron_executions set status = $1, detail = $2, claim_lease_expires_at = null where id = $3 and status = $4')) {
@@ -420,13 +448,28 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
         e.claim_lease_expires_at = null;
         return { changes: 1 };
       }
-      if (s.startsWith('update cron_executions set status = $1, detail = $2, claim_lease_expires_at = $3 where id = $4 and status in')) {
+      if (s.startsWith('update cron_executions set status = $1, detail = $2, claim_lease_expires_at = $3')) {
         const e = executions.get(String(params[3]));
-        const allowed = new Set(params.slice(4).map(String));
+        const allowed = s.includes('occurrence_meta')
+          ? new Set([params[4], params[5], params[6], params[7], params[9]].filter((v) => v != null).map(String))
+          : new Set(params.slice(4).map(String));
         if (!e || !allowed.has(e.status)) return { changes: 0 };
         e.status = String(params[0]);
         e.detail = (params[1] as string | null) ?? null;
         e.claim_lease_expires_at = Number(params[2]);
+        if (s.includes('occurrence_meta') && e.occurrence_meta == null && params[8] != null) {
+          e.occurrence_meta = String(params[8]);
+        }
+        return { changes: 1 };
+      }
+      if (s.startsWith('update cron_executions set status = $1, receipt_state = $2, detail = $3, claim_lease_expires_at = null where id = $4')) {
+        const e = executions.get(String(params[3]));
+        const allowed = new Set(params.slice(5).map(String));
+        if (!e || !allowed.has(e.status)) return { changes: 0 };
+        e.status = String(params[0]);
+        e.receipt_state = params[1] != null ? String(params[1]) : null;
+        e.detail = (params[2] as string | null) ?? null;
+        e.claim_lease_expires_at = null;
         return { changes: 1 };
       }
 

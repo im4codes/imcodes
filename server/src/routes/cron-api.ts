@@ -939,24 +939,28 @@ router.get('/', requireCronAuth(), async (c) => {
     : scopedJobs;
   const pendingStatusByJob = new Map<string, string>();
   const pendingEligibleStatuses = new Set(['pending_dispatch', 'dispatching', 'sending', 'awaiting_retry']);
+  const pendingReceiptStates = new Set(['awaiting_receipt', 'accepted']);
   if (visibleScopedJobs.length > 0) {
     const visibleJobIds = visibleScopedJobs.map((job) => job.id);
-    const pendingRows = await c.env.DB.query<{ job_id?: string; status?: string }>(
-      `SELECT DISTINCT ON (e.job_id) e.job_id, e.status
+    const pendingRows = await c.env.DB.query<{ job_id?: string; status?: string; receipt_state?: string | null }>(
+      `SELECT DISTINCT ON (e.job_id) e.job_id, e.status, e.receipt_state
          FROM cron_executions e
         WHERE e.job_id = ANY($1::text[])
-          AND e.status IN ('pending_dispatch', 'dispatching', 'sending', 'awaiting_retry')
+          AND (
+            e.status IN ('pending_dispatch', 'dispatching', 'sending', 'awaiting_retry')
+            OR (e.status = 'dispatched' AND e.receipt_state IN ('awaiting_receipt', 'accepted'))
+          )
         ORDER BY e.job_id, e.created_at DESC`,
       [visibleJobIds],
     ).catch(() => []);
     for (const row of pendingRows) {
-      if (
-        typeof row.job_id === 'string'
-        && typeof row.status === 'string'
-        && pendingEligibleStatuses.has(row.status)
-        && !pendingStatusByJob.has(row.job_id)
-      ) {
+      if (typeof row.job_id !== 'string' || typeof row.status !== 'string' || pendingStatusByJob.has(row.job_id)) {
+        continue;
+      }
+      if (pendingEligibleStatuses.has(row.status)) {
         pendingStatusByJob.set(row.job_id, row.status);
+      } else if (row.status === 'dispatched' && typeof row.receipt_state === 'string' && pendingReceiptStates.has(row.receipt_state)) {
+        pendingStatusByJob.set(row.job_id, row.receipt_state);
       }
     }
   }
@@ -1677,7 +1681,7 @@ router.get('/executions', requireCronAuth(), async (c) => {
     // One row per job: most recent execution with job info
     const rows = await c.env.DB.query(
       `SELECT DISTINCT ON (j.id)
-         e.id, e.job_id, e.status, e.detail, e.created_at,
+         e.id, e.job_id, e.status, e.receipt_state, e.detail, e.created_at,
          j.name AS job_name, j.server_id, j.project_name, j.cron_expr, j.target_role, j.target_session_name, j.action,
          COALESCE(p.creator_user_id, j.user_id) AS creator_user_id,
          COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.username), '')) AS creator_name,
@@ -1706,7 +1710,7 @@ router.get('/executions', requireCronAuth(), async (c) => {
 
   // mode=all: all executions sorted by time
   const rows = await c.env.DB.query(
-    `SELECT e.id, e.job_id, e.status, e.detail, e.created_at,
+    `SELECT e.id, e.job_id, e.status, e.receipt_state, e.detail, e.created_at,
        j.name AS job_name, j.server_id, j.project_name, j.cron_expr, j.target_role, j.target_session_name, j.action,
        COALESCE(p.creator_user_id, j.user_id) AS creator_user_id,
        COALESCE(NULLIF(TRIM(u.display_name), ''), NULLIF(TRIM(u.username), '')) AS creator_name,
@@ -1769,7 +1773,7 @@ router.get('/:id/executions', requireCronAuth(), async (c) => {
   if (!access.ok) return c.json({ error: 'forbidden', reason: access.reason }, 403);
 
   const executions = await c.env.DB.query(
-    'SELECT id, status, detail, created_at FROM cron_executions WHERE job_id = $1 ORDER BY created_at DESC LIMIT $2',
+    'SELECT id, status, receipt_state, detail, created_at FROM cron_executions WHERE job_id = $1 ORDER BY created_at DESC LIMIT $2',
     [jobId, limit],
   );
   return c.json({ executions: normalizeCronExecutionRows(executions as Array<Record<string, unknown>>) });

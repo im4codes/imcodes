@@ -513,6 +513,8 @@ export interface CronCommandResultMessage {
   executionId?: string;
   detail: string;
   status?: 'manual_trigger' | 'dispatched' | 'partial' | 'skipped_busy' | 'error';
+  /** Distinguishes daemon ledger duplicates (`accepted` in-flight vs `delivered` vs `failed`). */
+  ledgerState?: 'accepted' | 'delivered' | 'failed';
 }
 
 // ── Job status ───────────────────────────────────────────────────────────

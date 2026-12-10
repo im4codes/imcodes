@@ -1158,7 +1158,8 @@ describe('CronManager', () => {
       .mockResolvedValueOnce({
         executions: [
           { id: 'exec-retry', status: 'awaiting_retry', detail: 'Cron target session is busy: cdn-m (streaming)', created_at: Date.now() },
-          { id: 'exec-sent', status: 'dispatched', detail: 'Delivered after idle', created_at: Date.now() - 1000 },
+          { id: 'exec-awaiting', status: 'dispatched', receipt_state: 'awaiting_receipt', detail: null, created_at: Date.now() - 500 },
+          { id: 'exec-sent', status: 'dispatched', receipt_state: 'confirmed', detail: 'Delivered after idle', created_at: Date.now() - 1000 },
         ],
       });
 
@@ -1179,6 +1180,7 @@ describe('CronManager', () => {
     const historyBtns = screen.getAllByText('cron.history');
     fireEvent.click(historyBtns[0]!);
     expect(await screen.findByText('cron.status_awaiting_retry')).toBeDefined();
+    expect(screen.getByText('cron.status_awaiting_receipt')).toBeDefined();
     expect(screen.getByText('cron.status_sent')).toBeDefined();
     expect(screen.getByText('Delivered after idle')).toBeDefined();
   });

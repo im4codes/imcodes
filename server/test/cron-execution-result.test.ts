@@ -73,6 +73,8 @@ describe('buildCronExecutionResultUpdate', () => {
       job_id: 'job-uc',
       status: 'dispatched',
       detail: JSON.stringify({ triggerKind: 'scheduled' }) as string | null,
+      occurrence_meta: null as string | null,
+      receipt_state: 'awaiting_receipt' as string | null,
       created_at: baseNow,
       claim_lease_expires_at: null as number | null,
       trigger_kind: 'scheduled',
@@ -87,11 +89,20 @@ describe('buildCronExecutionResultUpdate', () => {
         return null;
       },
       execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes("SET status = 'skipped_busy'")) {
+          exec.status = 'skipped_busy';
+          exec.receipt_state = null;
+          exec.detail = String(params[0]);
+          exec.claim_lease_expires_at = null;
+          return { changes: 1 };
+        }
         if (sql.includes('UPDATE cron_executions') && sql.includes('SET status = $1')) {
           if (exec.status === 'awaiting_retry') return { changes: 0 };
           exec.status = String(params[0]);
+          exec.receipt_state = null;
           exec.detail = params[1] as string | null;
-          exec.claim_lease_expires_at = Number(params[2]);
+          exec.occurrence_meta = params[2] as string | null;
+          exec.claim_lease_expires_at = Number(params[3]);
           return { changes: 1 };
         }
         if (sql.includes('UPDATE cron_executions SET detail = $1')) {
@@ -120,8 +131,9 @@ describe('buildCronExecutionResultUpdate', () => {
     });
     expect(retryOutcome).toEqual({ updated: true, stateChanged: true, retrying: true, expired: false });
     expect(exec.status).toBe('awaiting_retry');
+    expect(exec.detail).toBe('session busy');
     expect(exec.claim_lease_expires_at).toBe(baseNow + 1000 + computeCronBusyRetryDelayMs(1));
-    expect(JSON.parse(exec.detail!).retryDeadline).toBe(baseNow + 120_000);
+    expect(JSON.parse(exec.occurrence_meta!).retryDeadline).toBe(baseNow + 120_000);
 
     // Once past next_run_at, skipped_busy does not schedule another retry backlog
     exec.status = 'dispatched';
@@ -151,5 +163,125 @@ describe('buildCronExecutionResultUpdate', () => {
     expect(errOutcome.expired).toBe(true);
     expect(job.status).toBe('expired');
     expect(CRON_BUSY_RETRY_MAX_WINDOW_MS).toBe(24 * 60 * 60 * 1000);
+  });
+
+  it('escalates retryCount in occurrence_meta across busy retries and stops once occurrence_meta classifies non-final recurring', async () => {
+    const baseNow = 1_700_000_000_000;
+    const job = {
+      id: 'job-meta',
+      server_id: 'srv-A',
+      status: 'active',
+      // Live job.next_run_at is already past expires_at (a later occurrence was claimed)
+      next_run_at: baseNow + 900_000,
+      expires_at: baseNow + 300_000,
+      completion_policy: 'recurring',
+    };
+    const occ1Exec = {
+      id: 'exec-occ1',
+      job_id: 'job-meta',
+      status: 'dispatched',
+      detail: null as string | null,
+      created_at: baseNow,
+      trigger_kind: 'scheduled',
+      receipt_state: 'awaiting_receipt',
+      occurrence_meta: JSON.stringify({
+        triggerKind: 'scheduled',
+        nextRunAt: baseNow + 60_000,
+        expiresAt: baseNow + 300_000,
+        isFinalOccurrence: false,
+        completionPolicy: 'recurring',
+        retryCount: 0,
+        retryDeadline: null,
+      }),
+    };
+    const ucExec = {
+      id: 'exec-uc-multi',
+      job_id: 'job-uc-multi',
+      status: 'dispatched',
+      detail: null as string | null,
+      created_at: baseNow,
+      trigger_kind: 'scheduled',
+      receipt_state: 'awaiting_receipt',
+      occurrence_meta: JSON.stringify({
+        triggerKind: 'scheduled',
+        nextRunAt: baseNow + 600_000,
+        expiresAt: null,
+        isFinalOccurrence: false,
+        completionPolicy: 'until_complete',
+        retryCount: 5,
+        retryDeadline: baseNow + 600_000,
+      }),
+    };
+    const ucJob = {
+      id: 'job-uc-multi',
+      server_id: 'srv-A',
+      status: 'active',
+      next_run_at: baseNow + 600_000,
+      expires_at: null,
+      completion_policy: 'until_complete',
+    };
+    const execs = new Map<string, typeof occ1Exec>([
+      ['exec-occ1', occ1Exec],
+      ['exec-uc-multi', ucExec],
+    ]);
+    const jobsMap = new Map<string, typeof job>([
+      ['job-meta', job],
+      ['job-uc-multi', ucJob],
+    ]);
+
+    const mockDb = {
+      query: async () => [],
+      exec: async () => {},
+      close: async () => {},
+      queryOne: async <T = unknown>(sql: string, params: unknown[] = []) => {
+        if (sql.includes('FROM cron_jobs')) return (jobsMap.get(String(params[0])) ?? null) as T;
+        if (sql.includes('FROM cron_executions')) return (execs.get(String(params[0])) ?? null) as T;
+        return null;
+      },
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes("SET status = 'skipped_busy'")) {
+          const e = execs.get(String(params[1]));
+          if (!e) return { changes: 0 };
+          e.status = 'skipped_busy';
+          e.receipt_state = null as unknown as string;
+          e.detail = String(params[0]);
+          return { changes: 1 };
+        }
+        if (sql.includes('SET status = $1')) {
+          const e = execs.get(String(params[4]));
+          if (!e) return { changes: 0 };
+          e.status = String(params[0]);
+          e.detail = String(params[1]);
+          e.occurrence_meta = String(params[2]);
+          return { changes: 1 };
+        }
+        return { changes: 0 };
+      },
+    } as unknown as Database;
+
+    // 1. Old non-final recurring occurrence must NOT misclassify as final even though live job.next_run_at > expires_at
+    const oldRecOutcome = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: 'job-meta',
+      executionId: 'exec-occ1',
+      status: 'skipped_busy',
+      detail: 'old recurring busy',
+      now: baseNow + 10_000,
+    });
+    expect(oldRecOutcome.retrying).toBe(false);
+    expect(occ1Exec.status).toBe('skipped_busy');
+
+    // 2. until_complete increments retryCount 5 -> 6 and uses 55s backoff
+    const ucOutcome = await applyCronExecutionResult(mockDb, {
+      authenticatedServerId: 'srv-A',
+      jobId: 'job-uc-multi',
+      executionId: 'exec-uc-multi',
+      status: 'skipped_busy',
+      detail: 'still busy 6',
+      now: baseNow + 100_000,
+    });
+    expect(ucOutcome.retrying).toBe(true);
+    expect(JSON.parse(ucExec.occurrence_meta!).retryCount).toBe(6);
+    expect(computeCronBusyRetryDelayMs(6)).toBe(55_000);
   });
 });

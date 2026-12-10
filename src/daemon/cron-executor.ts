@@ -211,6 +211,24 @@ function reportSkippedBusy(
   });
 }
 
+function reportCronFailure(
+  serverLink: ServerLink,
+  jobId: string,
+  executionId: string | undefined,
+  detail: string,
+): void {
+  if (executionId) {
+    getTransportQueueStore().markCronDispatchFailed?.(jobId, executionId, detail);
+  }
+  sendCommandResult(serverLink, {
+    type: CRON_MSG.COMMAND_RESULT,
+    jobId,
+    executionId,
+    status: 'error',
+    detail,
+  });
+}
+
 export async function executeCronJob(msg: CronDispatchMessage, serverLink: ServerLink): Promise<void> {
   const { jobId, executionId, jobName, projectName, targetRole, targetSessionName } = msg;
   if (isEnterpriseManagedCronDispatch(msg)) {
@@ -242,12 +260,25 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
   // action.  A duplicate gets a terminal receipt but never re-enters command,
   // structured-send, or P2P side effects.
   if (executionId && !getTransportQueueStore().claimCronDispatch(jobId, executionId)) {
-    logger.info({ jobId, executionId }, 'Cron: duplicate dispatch ignored');
+    const existing = getTransportQueueStore().getCronDispatchRecord?.(jobId, executionId) ?? null;
+    logger.info({ jobId, executionId, ledgerState: existing?.state ?? 'accepted' }, 'Cron: duplicate dispatch ignored');
+    if (existing?.state === 'failed') {
+      sendCommandResult(serverLink, {
+        type: CRON_MSG.COMMAND_RESULT,
+        jobId,
+        executionId,
+        status: 'error',
+        ledgerState: 'failed',
+        detail: existing.detail ?? 'Cron execution previously failed',
+      });
+      return;
+    }
     sendCommandResult(serverLink, {
       type: CRON_MSG.COMMAND_RESULT,
       jobId,
       executionId,
       status: 'dispatched',
+      ledgerState: existing?.state === 'delivered' ? 'delivered' : 'accepted',
       detail: 'Cron execution already accepted; duplicate dispatch ignored',
     });
     return;
@@ -261,13 +292,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
   } else {
     if (!/^(brain|w\d+)$/.test(targetRole)) {
       logger.warn({ jobId, targetRole }, 'Cron: invalid target role');
-      sendCommandResult(serverLink, {
-        type: CRON_MSG.COMMAND_RESULT,
-        jobId,
-        executionId,
-        status: 'error',
-        detail: `Cron target role is invalid: ${targetRole}`,
-      });
+      reportCronFailure(serverLink, jobId, executionId, `Cron target role is invalid: ${targetRole}`);
       return;
     }
     name = sessionName(projectName, targetRole as 'brain' | `w${number}`);
@@ -276,13 +301,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
   const session = getSession(name);
   if (!session) {
     logger.warn({ jobId, sessionName: name }, 'Cron: target session not found, skipping');
-    sendCommandResult(serverLink, {
-      type: CRON_MSG.COMMAND_RESULT,
-      jobId,
-      executionId,
-      status: 'error',
-      detail: `Cron target session not found: ${name}`,
-    });
+    reportCronFailure(serverLink, jobId, executionId, `Cron target session not found: ${name}`);
     return;
   }
 
@@ -291,13 +310,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
     const expectedPrefix = `deck_${projectName}_`;
     if (!session.parentSession.startsWith(expectedPrefix)) {
       logger.warn({ jobId, targetSessionName, projectName, parentSession: session.parentSession }, 'Cron: cross-project sub-session targeting blocked');
-      sendCommandResult(serverLink, {
-        type: CRON_MSG.COMMAND_RESULT,
-        jobId,
-        executionId,
-        status: 'error',
-        detail: `Cron target session ${targetSessionName} does not belong to project ${projectName}`,
-      });
+      reportCronFailure(serverLink, jobId, executionId, `Cron target session ${targetSessionName} does not belong to project ${projectName}`);
       return;
     }
   }
@@ -305,37 +318,29 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
   if (sharedActor?.actorUserId === IMCODES_EXTERNAL_CLI_SENDER) {
     if (!isAllowedExternalCliRestrictedCronAction(action)) {
       logger.warn({ jobId, actionType: (action as { type?: unknown }).type }, 'Cron: unsupported action rejected for external_cli');
-      sendCommandResult(serverLink, {
-        type: CRON_MSG.COMMAND_RESULT,
+      reportCronFailure(
+        serverLink,
         jobId,
         executionId,
-        status: 'error',
-        detail: 'Cron restricted action rejected: external_cli only allows structured send or selfManaged command',
-      });
+        'Cron restricted action rejected: external_cli only allows structured send or selfManaged command',
+      );
       return;
     }
     if (action.type === 'command') {
       if (action.selfManaged !== true || isRawCommandSessionAgentType(session.agentType)) {
         logger.warn({ jobId, sessionName: name, agentType: session.agentType }, 'Cron: external_cli command rejected for raw-command target');
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
+        reportCronFailure(
+          serverLink,
           jobId,
           executionId,
-          status: 'error',
-          detail: 'Cron restricted command rejected: external_cli selfManaged command requires a managed agent target',
-        });
+          'Cron restricted command rejected: external_cli selfManaged command requires a managed agent target',
+        );
         return;
       }
       const control = validateRegisteredCronControlAction(action, jobId);
       if (!control.ok) {
         logger.error({ jobId, sessionName: name, reason: control.reason }, 'Cron: invalid registered control state for external_cli');
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
-          jobId,
-          executionId,
-          status: 'error',
-          detail: `Cron registered control rejected: ${control.reason}`,
-        });
+        reportCronFailure(serverLink, jobId, executionId, `Cron registered control rejected: ${control.reason}`);
         return;
       }
     }
@@ -454,6 +459,8 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
             collector.waitForQueueDelivery(clientMessageId);
           } else if (sendResult === 'queued' || hasPendingQuestion) {
             queuedClientMessageId = clientMessageId;
+          } else if (executionId) {
+            getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId);
           }
           if (!timelineProjected && cronRun) {
             timelineEmitter.emit(name, 'user.message', {
@@ -477,24 +484,12 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
         } catch (err) {
           collector.cancel();
           logger.error({ jobId, sessionName: name, err }, 'Cron: transport send failed');
-          sendCommandResult(serverLink, {
-            type: CRON_MSG.COMMAND_RESULT,
-            jobId,
-            executionId,
-            status: 'error',
-            detail: `Cron transport send failed for ${name}: ${formatErr(err)}`,
-          });
+          reportCronFailure(serverLink, jobId, executionId, `Cron transport send failed for ${name}: ${formatErr(err)}`);
           return;
         }
       } else {
         logger.warn({ jobId, sessionName: name }, 'Cron: transport runtime unavailable after restore');
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
-          jobId,
-          executionId,
-          status: 'error',
-          detail: `Cron transport runtime unavailable after restore for ${name}`,
-        });
+        reportCronFailure(serverLink, jobId, executionId, `Cron transport runtime unavailable after restore for ${name}`);
         return;
       }
     } else {
@@ -532,16 +527,13 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
           },
           ...(authorityBinding ? { onTyped: () => authorityBinding.typed() } : {}),
         });
+        if (executionId) {
+          getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId);
+        }
       } catch (error) {
         collector.cancel();
         logger.error({ jobId, sessionName: name, error }, 'Cron: process session send failed');
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
-          jobId,
-          executionId,
-          status: 'error',
-          detail: `Cron process session send failed for ${name}: ${formatErr(error)}`,
-        });
+        reportCronFailure(serverLink, jobId, executionId, `Cron process session send failed for ${name}: ${formatErr(error)}`);
         return;
       } finally {
         authorityBinding?.settle();
@@ -560,23 +552,11 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
 
     if (exactTarget) {
       if (action.broadcast === true) {
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
-          jobId,
-          executionId,
-          status: 'error',
-          detail: 'Cron structured send rejected: broadcast is forbidden for scoped cron',
-        });
+        reportCronFailure(serverLink, jobId, executionId, 'Cron structured send rejected: broadcast is forbidden for scoped cron');
         return;
       }
       if (action.target.trim() !== exactTarget) {
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
-          jobId,
-          executionId,
-          status: 'error',
-          detail: `Cron structured send target mismatch: expected ${exactTarget}`,
-        });
+        reportCronFailure(serverLink, jobId, executionId, `Cron structured send target mismatch: expected ${exactTarget}`);
         return;
       }
       const exactRecipient = getSession(exactTarget);
@@ -588,13 +568,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
         && recipientProject === projectName
         && (!exactRecipient.parentSession || exactRecipient.parentSession.startsWith(`deck_${projectName}_`));
       if (!exactRecipient || exactRecipient.state === 'stopped' || isExecutionClone(exactRecipient) || !belongsToProject) {
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
-          jobId,
-          executionId,
-          status: 'error',
-          detail: `Cron structured send exact target unavailable: ${exactTarget}`,
-        });
+        reportCronFailure(serverLink, jobId, executionId, `Cron structured send exact target unavailable: ${exactTarget}`);
         return;
       }
       if (action.onlyWhenIdle === true) {
@@ -634,12 +608,11 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
         const gate = evaluateDelegationAdmission(evidence, [exactRecipient], Date.now(), { newWorkload: true });
         if (gate.dispatchable.length === 0) {
           const blocked = gate.blocked[0];
-          sendCommandResult(serverLink, {
-            type: CRON_MSG.COMMAND_RESULT,
+          reportCronFailure(
+            serverLink,
             jobId,
             executionId,
-            status: 'error',
-            detail: blocked?.reason === DELEGATION_ADMISSION_REASONS.TARGET_LIMITED
+            blocked?.reason === DELEGATION_ADMISSION_REASONS.TARGET_LIMITED
               ? JSON.stringify({
                   reason: blocked.reason,
                   targets: gate.blocked,
@@ -647,7 +620,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
                   retryAt: blocked.retryAt,
                 })
               : `Cron structured send target unavailable: ${exactTarget}`,
-          });
+          );
           return;
         }
         const dispatchId = createSendDispatchId();
@@ -662,15 +635,19 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
             ...(sharedActor && sharedMachineAuthority ? { sharedMachineAuthority } : {}),
             ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
           });
+          const exactDetail = JSON.stringify({
+            dispatchId,
+            deliveries: [{ target: exactRecipient.name, messageId, status: 'delivered' }],
+          });
+          if (executionId) {
+            getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId, exactDetail);
+          }
           sendCommandResult(serverLink, {
             type: CRON_MSG.COMMAND_RESULT,
             jobId,
             executionId,
             status: 'dispatched',
-            detail: JSON.stringify({
-              dispatchId,
-              deliveries: [{ target: exactRecipient.name, messageId, status: 'delivered' }],
-            }),
+            detail: exactDetail,
           });
         } catch (err) {
           logger.error({ jobId, executionId, err }, 'Cron: exact self-session send dispatch failed');
@@ -699,31 +676,29 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
           ...(sharedActor && sharedMachineAuthority ? { sharedMachineAuthority } : {}),
           ...(ownerMachineAuthority ? { ownerMachineAuthority } : {}),
         });
+        const exactDetail = JSON.stringify({
+          dispatchId: result.dispatchId,
+          deliveries: result.deliveries,
+        });
+        if (executionId) {
+          getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId, exactDetail);
+        }
         sendCommandResult(serverLink, {
           type: CRON_MSG.COMMAND_RESULT,
           jobId,
           executionId,
           status: result.status ?? 'dispatched',
-          detail: JSON.stringify({
-            dispatchId: result.dispatchId,
-            deliveries: result.deliveries,
-          }),
+          detail: exactDetail,
         });
       } catch (err) {
         const limited = asCronTargetLimited(err);
         if (limited) {
-          sendCommandResult(serverLink, {
-            type: CRON_MSG.COMMAND_RESULT,
-            jobId,
-            executionId,
-            status: 'error',
-            detail: JSON.stringify({
-              reason: limited.reason,
-              targets: limited.limited?.targets ?? [],
-              alternatives: limited.limited?.alternatives ?? [],
-              retryAt: limited.limited?.targets[0]?.retryAt,
-            }),
-          });
+          reportCronFailure(serverLink, jobId, executionId, JSON.stringify({
+            reason: limited.reason,
+            targets: limited.limited?.targets ?? [],
+            alternatives: limited.limited?.alternatives ?? [],
+            retryAt: limited.limited?.targets[0]?.retryAt,
+          }));
           return;
         }
         logger.error({ jobId, executionId, err }, 'Cron: exact scoped send dispatch failed');
@@ -771,15 +746,19 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
         dispatchId: result.dispatchId,
         messageIds: result.deliveries.map((delivery) => delivery.messageId),
       }, 'Cron: structured send dispatched');
+      const sendDetail = JSON.stringify({
+        dispatchId: result.dispatchId,
+        deliveries: result.deliveries,
+      });
+      if (executionId) {
+        getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId, sendDetail);
+      }
       sendCommandResult(serverLink, {
         type: CRON_MSG.COMMAND_RESULT,
         jobId,
         executionId,
         status: result.status ?? 'dispatched',
-        detail: JSON.stringify({
-          dispatchId: result.dispatchId,
-          deliveries: result.deliveries,
-        }),
+        detail: sendDetail,
       });
     } catch (err) {
       // A provider-limit refusal is NOT an opaque failure and must not be
@@ -796,20 +775,14 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
           reason: limited.reason,
           retryAt: limited.limited?.targets[0]?.retryAt,
         }, 'Cron: structured send refused by delegation admission');
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
-          jobId,
-          executionId,
-          status: 'error',
-          detail: JSON.stringify({
-            reason: limited.reason,
-            targets: limited.limited?.targets ?? [],
-            alternatives: limited.limited?.alternatives ?? [],
-            // Absolute epoch-ms, so the scheduler can reschedule on it directly
-            // rather than parsing a rendered timestamp back out of prose.
-            retryAt: limited.limited?.targets[0]?.retryAt,
-          }),
-        });
+        reportCronFailure(serverLink, jobId, executionId, JSON.stringify({
+          reason: limited.reason,
+          targets: limited.limited?.targets ?? [],
+          alternatives: limited.limited?.alternatives ?? [],
+          // Absolute epoch-ms, so the scheduler can reschedule on it directly
+          // rather than parsing a rendered timestamp back out of prose.
+          retryAt: limited.limited?.targets[0]?.retryAt,
+        }));
         return;
       }
       logger.error({ jobId, executionId, err }, 'Cron: structured send dispatch failed');
@@ -849,13 +822,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
 
     if (targets.length === 0) {
       logger.warn({ jobId, jobName }, 'Cron: no valid P2P participants, skipping');
-      sendCommandResult(serverLink, {
-        type: CRON_MSG.COMMAND_RESULT,
-        jobId,
-        executionId,
-        status: 'error',
-        detail: 'Cron P2P job has no valid participants',
-      });
+      reportCronFailure(serverLink, jobId, executionId, 'Cron P2P job has no valid participants');
       return;
     }
 
@@ -912,15 +879,14 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
             }
             // Terminal failure (or budget exhausted)
             const codes = prepared.diagnostics.map((d) => d.code).join(', ');
-            sendCommandResult(serverLink, {
-              type: CRON_MSG.COMMAND_RESULT,
+            reportCronFailure(
+              serverLink,
               jobId,
               executionId,
-              status: 'error',
-              detail: busy
+              busy
                 ? `Cron P2P launch exhausted ${retry.attempts} daemon_busy retries`
                 : `Cron P2P launch rejected: ${codes}`,
-            });
+            );
             return;
           }
           run = await startP2pRun({
@@ -961,6 +927,9 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
             },
           });
         }
+        if (executionId) {
+          getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId, `p2p:${run.discussionId}`);
+        }
         // Link cron execution to P2P discussion so frontend can navigate
         try {
           serverLink.send({
@@ -975,13 +944,7 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
       } catch (err) {
         // startP2pRun may throw for non-busy reasons; treat as terminal.
         logger.error({ jobId, err }, 'Cron: P2P launch threw');
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
-          jobId,
-          executionId,
-          status: 'error',
-          detail: `Cron P2P launch failed: ${formatErr(err)}`,
-        });
+        reportCronFailure(serverLink, jobId, executionId, `Cron P2P launch failed: ${formatErr(err)}`);
         return;
       }
     }
@@ -989,13 +952,12 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
   }
 
   logger.warn({ jobId, actionType: (action as Record<string, unknown>).type }, 'Cron: unknown action type');
-  sendCommandResult(serverLink, {
-    type: CRON_MSG.COMMAND_RESULT,
+  reportCronFailure(
+    serverLink,
     jobId,
     executionId,
-    status: 'error',
-    detail: `Cron action type is unknown: ${String((action as Record<string, unknown>).type ?? 'unknown')}`,
-  });
+    `Cron action type is unknown: ${String((action as Record<string, unknown>).type ?? 'unknown')}`,
+  );
 }
 
 interface CronCommandResultCollectorOptions {
@@ -1072,6 +1034,13 @@ function collectCommandResult(
     const detail = (terminalAssistantText.trim() || latestAssistantText.trim() || fallbackDetail || `Cron command returned no response from ${sessionId}`)
       .slice(0, MAX_DETAIL_LEN);
     logger.info({ jobId, executionId, sessionId, detailLength: detail.length, status }, 'Cron: command result captured');
+    if (executionId) {
+      if (status === 'error') {
+        getTransportQueueStore().markCronDispatchFailed?.(jobId, executionId, detail);
+      } else {
+        getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId, detail);
+      }
+    }
     sendCommandResult(serverLink, {
       type: CRON_MSG.COMMAND_RESULT,
       jobId,
@@ -1141,6 +1110,9 @@ function collectCommandResult(
     if (e.type === 'transport.queue.delivery' && typeof e.payload.clientMessageId === 'string') {
       seenQueueDeliveryIds.add(e.payload.clientMessageId);
       if (waitingForQueueDeliveryId && e.payload.clientMessageId === waitingForQueueDeliveryId) {
+        if (executionId) {
+          getTransportQueueStore().markCronDispatchDelivered?.(jobId, executionId);
+        }
         waitingForQueueDeliveryId = null;
         resetAttempt();
         if (typeof e.ts === 'number') attemptStartTs = e.ts;

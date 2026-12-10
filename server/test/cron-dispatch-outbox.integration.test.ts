@@ -1198,4 +1198,224 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     fakeWs.close();
     await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
   });
+
+  it('recovers lost awaiting_receipt frames, prevents earlier receipt from expiring unconfirmed final send, and records receipt_uncertain on expiry without late override', async () => {
+    const baseNow = Date.UTC(2026, 11, 10, 17, 0, 0);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseNow);
+    try {
+      const bridge = WsBridge.get(SERVER_ID);
+      const fakeWs = new FakeDaemonWs();
+      bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+      fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.sent.length = 0;
+
+      // Part A: lost skipped_busy receipt -> stays awaiting_receipt until 60s lease, recovers with SAME executionId, then delivers past 20m & expires!
+      const jobId = 'job-pg-lost-receipt-recover';
+      const expiresAt = baseNow + 30_000;
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'lost-receipt','1 0 11 12 *',$4,'brain','{"type":"command","command":"run","onlyWhenIdle":true}','Asia/Shanghai','active',$5,$6,'until_complete',$7,$7)`,
+        [jobId, SERVER_ID, OWNER_ID, PROJECT_NAME, baseNow - 1000, expiresAt, baseNow - 60_000],
+      );
+
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const sent1 = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string }).filter((m) => m.type === 'cron.dispatch' && m.jobId === jobId);
+      expect(sent1).toHaveLength(1);
+      const execId = sent1[0]!.executionId!;
+
+      const afterWs = await db.queryOne<{ status: string; receipt_state: string | null }>(
+        'SELECT status, receipt_state FROM cron_executions WHERE id = $1',
+        [execId],
+      );
+      expect(afterWs).toEqual({ status: 'dispatched', receipt_state: 'awaiting_receipt' });
+
+      // API shows pending delivery while awaiting_receipt even though status='dispatched'
+      const apiMid = await app.request(`/api/cron?serverId=${SERVER_ID}`, { headers: { Authorization: bearer(OWNER_ID) } });
+      const apiMidBody = await apiMid.json() as { jobs: Array<Record<string, unknown>> };
+      expect(apiMidBody.jobs.find((j) => j.id === jobId)?.pending_delivery_status).toBe('awaiting_receipt');
+
+      // Advance 20 minutes (> 15m old sweep!) with NO receipt yet -> must still recover (NOT expire!), NOT lose message
+      fakeWs.sent.length = 0;
+      vi.setSystemTime(baseNow + 20 * 60_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+
+      const recovered = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string }).filter((m) => m.type === 'cron.dispatch' && m.jobId === jobId);
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]!.executionId).toBe(execId);
+
+      // Earlier occurrence receipt on a sibling row must NOT expire job while execId is unconfirmed!
+      await db.execute(
+        `INSERT INTO cron_executions (id, job_id, status, detail, created_at, trigger_kind, receipt_state)
+         VALUES ('exec-prev-confirmed', $1, 'dispatched', NULL, $2, 'scheduled', 'awaiting_receipt')`,
+        [jobId, baseNow - 120_000],
+      );
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId,
+        executionId: 'exec-prev-confirmed',
+        status: 'dispatched',
+        detail: 'prev ok',
+      }));
+      await new Promise((r) => setTimeout(r, 60));
+      const jobStillActive = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [jobId]);
+      expect(jobStillActive?.status).toBe('active');
+
+      // Now advance past 24h without ever confirming execId -> must explicitly mark error + receipt_uncertain, NOT dispatched
+      vi.setSystemTime(baseNow + 25 * 60 * 60_000);
+      fakeWs.sent.length = 0;
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      expect(fakeWs.sent.filter((s) => s.includes(jobId))).toHaveLength(0);
+
+      const uncertainExec = await db.queryOne<{ status: string; receipt_state: string | null; detail: string | null }>(
+        'SELECT status, receipt_state, detail FROM cron_executions WHERE id = $1',
+        [execId],
+      );
+      expect(uncertainExec?.status).toBe('error');
+      expect(uncertainExec?.receipt_state).toBe('uncertain');
+      expect(uncertainExec?.detail).toContain('receipt_uncertain');
+
+      const expiredJob = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [jobId]);
+      expect(expiredJob?.status).toBe('expired');
+
+      // Late COMMAND_RESULT after terminal uncertain must NOT overwrite status/detail
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId,
+        executionId: execId,
+        status: 'dispatched',
+        detail: 'late spoofed delivery',
+      }));
+      await new Promise((r) => setTimeout(r, 60));
+      const afterLate = await db.queryOne<{ status: string; receipt_state: string | null; detail: string | null }>(
+        'SELECT status, receipt_state, detail FROM cron_executions WHERE id = $1',
+        [execId],
+      );
+      expect(afterLate?.status).toBe('error');
+      expect(afterLate?.receipt_state).toBe('uncertain');
+
+      fakeWs.close();
+      await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('classifies delayed skipped_busy by original occurrence_meta (not live next_run_at) and never regresses next_run_at on offline retry', async () => {
+    const baseNow = Date.UTC(2026, 11, 10, 18, 0, 30);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseNow);
+    try {
+      const bridge = WsBridge.get(SERVER_ID);
+      const fakeWs = new FakeDaemonWs();
+      bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+      fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.sent.length = 0;
+
+      // Case 1 (P0 #2): ordinary recurring job fires non-final Occ1, then final Occ2 is claimed (live job.next_run_at > expires_at),
+      // then delayed skipped_busy arrives for Occ1 -> Occ1 MUST stay skipped_busy (NOT retry as final!) and NOT expire Occ2!
+      const recJobId = 'job-pg-occ-meta-recurring';
+      const recExpiresAt = baseNow + 55_000;
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'occ-meta-rec','* * * * *',$4,'brain','{"type":"command","command":"tick","onlyWhenIdle":true}','UTC','active',$5,$6,'recurring',$7,$7)`,
+        [recJobId, SERVER_ID, OWNER_ID, PROJECT_NAME, baseNow - 1000, recExpiresAt, baseNow - 60_000],
+      );
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const occ1 = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string }).find((m) => m.type === 'cron.dispatch' && m.jobId === recJobId)!;
+      expect(occ1).toBeTruthy();
+
+      // Advance past minute 1 (35s later, still within occ1's 60s receipt lease) so Occ2 (final, nextRunAt > recExpiresAt) claims
+      fakeWs.sent.length = 0;
+      vi.setSystemTime(baseNow + 35_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const occ2 = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string }).find((m) => m.type === 'cron.dispatch' && m.jobId === recJobId)!;
+      expect(occ2).toBeTruthy();
+      expect(occ2.executionId).not.toBe(occ1.executionId);
+
+      // Delayed skipped_busy arrives for Occ1 -> stays skipped_busy (NOT awaiting_retry!), job stays active for Occ2
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: recJobId,
+        executionId: occ1.executionId,
+        status: 'skipped_busy',
+        detail: 'occ1 late busy',
+      }));
+      const occ1Row = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_executions WHERE id = $1', [occ1.executionId]);
+        return r?.status === 'skipped_busy' ? r : null;
+      }, 2000);
+      expect(occ1Row.status).toBe('skipped_busy');
+      const recJobMid = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [recJobId]);
+      expect(recJobMid?.status).toBe('active');
+
+      // Case 2 (P0 #3): until_complete 5m recurring job busy -> awaiting_retry -> daemon offline during recovery ->
+      // next_run_at arrives and claims OccB; offline OccA in pending_dispatch NEVER regresses cron_jobs.next_run_at
+      // and is terminated as skipped_busy instead of dispatching past its nextRunAt!
+      const ucJobId = 'job-pg-offline-no-regress';
+      const t0 = Date.UTC(2026, 11, 10, 19, 0, 0);
+      vi.setSystemTime(t0);
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'uc-offline','*/5 * * * *',$4,'brain','{"type":"command","command":"uc","onlyWhenIdle":true}','UTC','active',$5,NULL,'until_complete',$6,$6)`,
+        [ucJobId, SERVER_ID, OWNER_ID, PROJECT_NAME, t0 - 1000, t0 - 60_000],
+      );
+      fakeWs.sent.length = 0;
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const ucExec1 = fakeWs.sent.map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string }).find((m) => m.type === 'cron.dispatch' && m.jobId === ucJobId)!.executionId!;
+
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: ucJobId,
+        executionId: ucExec1,
+        status: 'skipped_busy',
+        detail: 'busy at t0',
+      }));
+      await waitFor(async () => {
+        const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_executions WHERE id = $1', [ucExec1]);
+        return r?.status === 'awaiting_retry' ? r : null;
+      }, 2000);
+
+      // Disconnect daemon -> recoverPendingDispatches moves ucExec1 -> dispatching -> offline reverts to pending_dispatch
+      fakeWs.close();
+      fakeWs.emit('close');
+      await waitFor(() => !bridge.isDaemonConnected());
+      vi.setSystemTime(t0 + 40_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+
+      const jobAfterOffline = await db.queryOne<{ next_run_at: number | string }>('SELECT next_run_at FROM cron_jobs WHERE id = $1', [ucJobId]);
+      expect(Number(jobAfterOffline?.next_run_at)).toBe(t0 + 5 * 60_000);
+      const ucExec1Offline = await db.queryOne<{ status: string }>('SELECT status FROM cron_executions WHERE id = $1', [ucExec1]);
+      expect(ucExec1Offline?.status).toBe('pending_dispatch');
+
+      // Reconnect daemon PAST t0 + 5m: ucExec1 MUST terminate as skipped_busy (NOT bypass deadline/supersession!),
+      // and ONLY OccB (new executionId) dispatches while next_run_at advances cleanly to t0 + 10m!
+      const fakeWs2 = new FakeDaemonWs();
+      bridge.handleDaemonConnection(fakeWs2 as never, db, {} as never);
+      fakeWs2.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs2.sent.length = 0;
+
+      vi.setSystemTime(t0 + 5 * 60_000 + 5_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+
+      const sentAfterReconnect = fakeWs2.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === ucJobId);
+      expect(sentAfterReconnect).toHaveLength(1);
+      expect(sentAfterReconnect[0]!.executionId).not.toBe(ucExec1);
+
+      const ucExec1Final = await db.queryOne<{ status: string }>('SELECT status FROM cron_executions WHERE id = $1', [ucExec1]);
+      expect(ucExec1Final?.status).toBe('skipped_busy');
+      const jobAfterOccB = await db.queryOne<{ next_run_at: number | string }>('SELECT next_run_at FROM cron_jobs WHERE id = $1', [ucJobId]);
+      expect(Number(jobAfterOccB?.next_run_at)).toBe(t0 + 10 * 60_000);
+
+      fakeWs2.close();
+      await db.execute('DELETE FROM cron_jobs WHERE id = ANY($1::text[])', [[recJobId, ucJobId]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

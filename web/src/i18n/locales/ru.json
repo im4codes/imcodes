@@ -3496,6 +3496,7 @@
     "no_detail": "Вывод не захвачен",
     "status_sent": "Отправлено",
     "status_pending_dispatch": "Ожидает отправки",
+    "status_awaiting_receipt": "Ожидает подтверждения",
     "status_awaiting_retry": "Повтор (занят)",
     "status_skipped_offline": "Пропущено (не в сети)",
     "status_skipped_busy": "Пропущено (занят)",
