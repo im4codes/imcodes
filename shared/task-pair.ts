@@ -3090,6 +3090,8 @@ export interface TaskPairEventPayload {
   auditDetails?: TaskPairAuditDetails;
   /** Compact, applied audit verdict summary projected by daemon (`null` when cleared by NEXT_ROUND/reopened). */
   lastAudit?: GlobalTaskAuditSummary | null;
+  /** Live checklist progress counts for this pair. */
+  checklist?: { total: number; implemented: number; audited: number };
   /** For a pair awaiting Brain's decision: what became of the last daemon notice to Brain (absent on daemons that predate it). */
   brainNotice?: TaskPairBrainNotice;
 }

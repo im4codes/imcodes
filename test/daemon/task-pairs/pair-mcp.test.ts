@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ContextNamespace } from '../../../shared/context-types.js';
-import type { TaskPairState } from '../../../shared/task-pair.js';
+import { timelineEmitter } from '../../../src/daemon/timeline-emitter.js';
+import { TASK_PAIR_TIMELINE_EVENT, type TaskPairState } from '../../../shared/task-pair.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../../shared/memory-mcp-errors.js';
 import type { McpRuntimeCaller } from '../../../src/daemon/memory-mcp-caller.js';
@@ -1147,16 +1148,32 @@ describe('pair MCP projections', () => {
       expect(delivered.filter((entry) => entry.target === EXEC && entry.id.includes(':policy-rejection:'))).toHaveLength(1);
 
       // 2. Passed audited pair closes cleanly without force=true/accept=true, without unaudited flag, and returns before slow workspace strip finishes.
+      const closePayloads: Array<Record<string, unknown>> = [];
+      const offTimeline = timelineEmitter.on((event) => {
+        if (event.type === TASK_PAIR_TIMELINE_EVENT && event.payload && typeof event.payload === 'object') {
+          closePayloads.push(event.payload as Record<string, unknown>);
+        }
+      });
       putTaskPairFixture(getTaskPairStore(), PROJECT, {
         ...pair('tsk_passed_close_fast', 'passed'),
+        brief: '- [x][x] done 1\n- [x][ ] missing audit 2',
         material: { path: worktreeDir, head: 'abcdef1', at: 25 },
         passRound: 1,
         workspace: { kind: 'worktree', path: worktreeDir, status: 'active', createdAt: 10 },
+      });
+      const briefUpdated = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_TASK_UPDATE]({
+        taskId: 'tsk_passed_close_fast',
+        markdown: '- [x][x] done 1\n- [x][ ] missing audit 2\n- [ ][ ] missing both 3',
+      });
+      expect(briefUpdated).toMatchObject({
+        status: 'passed',
+        markdown: '- [x][x] done 1\n- [x][ ] missing audit 2\n- [ ][ ] missing both 3',
       });
       const closed = await handlers[MEMORY_MCP_TOOL_NAMES.PAIR_CLOSE]({
         taskId: 'tsk_passed_close_fast',
         action: 'done',
       });
+      offTimeline();
       expect(closed).toMatchObject({
         status: 'ok',
         taskId: 'tsk_passed_close_fast',
@@ -1165,6 +1182,11 @@ describe('pair MCP projections', () => {
       });
       const afterClose = getTaskPairStore().getPair(PROJECT, 'tsk_passed_close_fast')?.state;
       expect(afterClose?.flags).not.toContain('unaudited');
+      expect(afterClose?.brief).toBe('- [x][x] done 1\n- [x][x] missing audit 2\n- [x][x] missing both 3');
+      const briefPayload = closePayloads.find((p) => p.taskId === 'tsk_passed_close_fast' && p.verb === 'BRIEF_UPDATED');
+      expect(briefPayload?.checklist).toEqual({ total: 3, implemented: 2, audited: 1 });
+      const closePayload = [...closePayloads].reverse().find((p) => p.taskId === 'tsk_passed_close_fast' && p.verb === 'DONE');
+      expect(closePayload?.checklist).toEqual({ total: 3, implemented: 3, audited: 3 });
       expect(afterClose?.workspace?.status).toBe('ended');
       // node_modules strip is still gated in background (did not block pair_close).
       expect(afterClose?.workspace?.strippedAt).toBeUndefined();

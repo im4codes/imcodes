@@ -2289,6 +2289,7 @@ export function GlobalTaskModeView({
     const auditDone = Math.min(total, Math.max(0, task.checklist.audited));
     const implPct = total > 0 ? Math.round((implDone / total) * 100) : 0;
     const auditPct = total > 0 ? Math.round((auditDone / total) * 100) : 0;
+    const hasAuditProgress = !(isNoAuditorSentinel(task.auditor) || isNoAuditorSentinel(task.auditorModel)) || auditDone > 0;
 
     const effectiveStartTs = typeof task.startedAt === 'number' && Number.isFinite(task.startedAt) && task.startedAt > 0
       ? task.startedAt
@@ -2631,9 +2632,11 @@ export function GlobalTaskModeView({
                     <span class="global-task-progress-impl-label" data-testid={`task-mode-impl-progress-${task.taskId}`}>
                       {t('taskMode.progress_impl', { done: implDone, total })}
                     </span>
-                    <span class="global-task-progress-audit-label" data-testid={`task-mode-audit-progress-${task.taskId}`}>
-                      {t('taskMode.progress_audit', { done: auditDone, total })}
-                    </span>
+                    {hasAuditProgress && (
+                      <span class="global-task-progress-audit-label" data-testid={`task-mode-audit-progress-${task.taskId}`}>
+                        {t('taskMode.progress_audit', { done: auditDone, total })}
+                      </span>
+                    )}
                   </div>
                   <svg class="global-task-progress-hud-glyph" width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
                     <path d="M6 1.5L10.5 6L6 10.5L1.5 6Z" />
@@ -2642,7 +2645,9 @@ export function GlobalTaskModeView({
                 </button>
                 <div class="global-task-progress-track" aria-hidden="true">
                   <div class="global-task-progress-impl-bar" style={{ width: `${implPct}%` }} />
-                  <div class="global-task-progress-audit-bar" style={{ width: `${auditPct}%` }} />
+                  {hasAuditProgress && (
+                    <div class="global-task-progress-audit-bar" style={{ width: `${auditPct}%` }} />
+                  )}
                 </div>
                 {timingEl}
               </div>

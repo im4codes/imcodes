@@ -1,7 +1,7 @@
 import { createPortal } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import type { GlobalTaskAuditSummary, GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
+import { isNoAuditorSentinel, type GlobalTaskAuditSummary, type GlobalTaskSummaryRow } from '@shared/global-task-mode.js';
 import { parseTaskPairChecklist } from '@shared/task-pair-checklist.js';
 import {
   TASK_PAIR_BRIEF_ERROR,
@@ -306,6 +306,7 @@ export function GlobalTaskBriefModal({
   const auditDone = Math.min(total, Math.max(0, summaryChecklist.audited));
   const implPct = total > 0 ? Math.round((implDone / total) * 100) : 0;
   const auditPct = total > 0 ? Math.round((auditDone / total) * 100) : 0;
+  const hasAuditProgress = !(isNoAuditorSentinel(task.auditor) || isNoAuditorSentinel(task.auditorModel)) || auditDone > 0;
   const hasBriefOk = Boolean(activeBrief?.ok);
   const cachedAudit: GlobalTaskAuditSummary | undefined = task.lastAudit;
   const rawDetailAudit: GlobalTaskAuditDetail | undefined = briefIsFresh && activeBrief?.ok
@@ -571,17 +572,21 @@ export function GlobalTaskBriefModal({
                 <span class="global-task-brief-hud-impl-text">
                   {t('taskMode.progress_impl', { done: implDone, total })}
                 </span>
-                <span class="global-task-brief-hud-audit-text">
-                  {t('taskMode.progress_audit', { done: auditDone, total })}
-                </span>
+                {hasAuditProgress && (
+                  <span class="global-task-brief-hud-audit-text">
+                    {t('taskMode.progress_audit', { done: auditDone, total })}
+                  </span>
+                )}
               </div>
               <span class="global-task-brief-hud-pct">
-                {total > 0 ? `${implPct}% / ${auditPct}%` : '—'}
+                {total > 0 ? (hasAuditProgress ? `${implPct}% / ${auditPct}%` : `${implPct}%`) : '—'}
               </span>
             </div>
             <div class="global-task-brief-hud-track" aria-hidden="true">
               <div class="global-task-brief-hud-impl-bar" style={{ width: `${implPct}%` }} />
-              <div class="global-task-brief-hud-audit-bar" style={{ width: `${auditPct}%` }} />
+              {hasAuditProgress && (
+                <div class="global-task-brief-hud-audit-bar" style={{ width: `${auditPct}%` }} />
+              )}
             </div>
           </div>
         </header>

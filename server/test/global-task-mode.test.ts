@@ -2547,4 +2547,80 @@ describe('global-task-mode server engine', () => {
     expect(clearedUpsert?.task.scheduling).toBeUndefined();
     await hub.stop();
   });
+
+  it('overwrites stale 2/4 or 0/3 checklist counts immediately when a PASS/DONE TASK_PAIR_TIMELINE_EVENT arrives with payload.checklist', async () => {
+    const bridge = WsBridge.get('srv-a') as unknown as {
+      db: Database | null;
+      ingestGlobalTaskFrame(db: Database, msg: Record<string, unknown>): Promise<void>;
+    };
+    bridge.db = db;
+
+    const now = Date.now();
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_live_checklist_sync',
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      title: 'Sync checklist from timeline event',
+      status: 'in_audit',
+      flags: [],
+      round: 1,
+      checklist: { total: 4, implemented: 2, audited: 1 },
+      createdAt: now - 5_000,
+      updatedAt: now,
+    });
+
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: now,
+        payload: {
+          taskId: 'tsk_live_checklist_sync',
+          verb: 'PASS',
+          toStatus: 'passed',
+          round: 1,
+          checklist: { total: 4, implemented: 4, audited: 4 },
+        },
+      },
+    });
+    const afterPass = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_live_checklist_sync');
+    expect(afterPass?.status).toBe('passed');
+    expect(afterPass?.checklist).toEqual({ total: 4, implemented: 4, audited: 4 });
+
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_no_auditor_stale',
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      title: 'No auditor live checklist sync',
+      status: 'working',
+      flags: [],
+      round: 0,
+      auditor: 'none',
+      checklist: { total: 3, implemented: 0, audited: 0 },
+      createdAt: now - 5_000,
+      updatedAt: now + 10,
+    });
+    await bridge.ingestGlobalTaskFrame(db, {
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        type: 'task_pair.event',
+        sessionId: 'deck_proj_brain',
+        ts: now + 20,
+        payload: {
+          taskId: 'tsk_no_auditor_stale',
+          verb: 'DONE',
+          toStatus: 'done',
+          auditor: 'none',
+          round: 0,
+          checklist: { total: 3, implemented: 3, audited: 0 },
+        },
+      },
+    });
+    const afterDone = await getGlobalTaskSummaryForServerTask(db, 'srv-a', 'tsk_no_auditor_stale');
+    expect(afterDone?.status).toBe('done');
+    expect(afterDone?.checklist).toEqual({ total: 3, implemented: 3, audited: 0 });
+  });
 });

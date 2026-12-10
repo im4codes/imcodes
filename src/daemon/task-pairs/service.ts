@@ -1435,10 +1435,19 @@ export class TaskPairService {
     if (verb === 'READY_FOR_AUDIT' && transition.toStatus === 'in_audit') {
       return parseTaskPairChecklist(pair.brief).some((item) => !item.implemented);
     }
-    if (verb === 'PASS' && transition.toStatus === 'passed') return true;
-    return verb === 'DONE'
-      && pair.auditor === TASK_PAIR_NO_AUDITOR
-      && (transition.toStatus === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION || transition.toStatus === 'done');
+    if (verb === 'PASS' && transition.toStatus === 'passed') {
+      return parseTaskPairChecklist(pair.brief).some((item) => !item.implemented || !item.audited);
+    }
+    if (verb === 'DONE') {
+      if (pair.auditor === TASK_PAIR_NO_AUDITOR) {
+        return (transition.toStatus === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION || transition.toStatus === 'done')
+          && parseTaskPairChecklist(pair.brief).some((item) => !item.implemented);
+      }
+      return transition.toStatus === 'done'
+        && !pair.flags.includes('unaudited')
+        && parseTaskPairChecklist(pair.brief).some((item) => !item.implemented || !item.audited);
+    }
+    return false;
   }
 
   #autoTickChecklist(
@@ -1455,7 +1464,11 @@ export class TaskPairService {
       : markerVerb === 'PASS'
         ? 'pass_backstop'
         : 'done_backstop';
-    const boxes = markerVerb === 'PASS' ? ['implemented', 'audited'] as const : ['implemented'] as const;
+    const shouldTickAudit = markerVerb === 'PASS'
+      || (markerVerb === 'DONE'
+        && current.state.auditor !== TASK_PAIR_NO_AUDITOR
+        && !current.state.flags.includes('unaudited'));
+    const boxes = shouldTickAudit ? ['implemented', 'audited'] as const : ['implemented'] as const;
     for (const box of boxes) {
       const items = parseTaskPairChecklist(current.state.brief ?? '')
         .filter((item) => !item[box])
@@ -3424,6 +3437,7 @@ export function emitTaskPairTimelineEvent(
       ...(pair.executorThinking ? { executorThinking: pair.executorThinking } : {}),
       ...(pair.auditor === TASK_PAIR_NO_AUDITOR ? { auditorModel: TASK_PAIR_NO_AUDITOR } : pair.auditorModel ? { auditorModel: pair.auditorModel } : {}),
       ...(pair.auditorThinking ? { auditorThinking: pair.auditorThinking } : {}),
+      checklist: pair.brief ? taskPairChecklistCounts(pair.brief) : { total: 0, implemented: 0, audited: 0 },
     } : {}),
   };
   if (base.effect === 'next_round' || base.effect === 'reopened') {

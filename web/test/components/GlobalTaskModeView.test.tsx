@@ -5128,4 +5128,86 @@ describe('GlobalTaskModeView', () => {
     expect(screen.queryByTestId('task-mode-details-tsk_org_full_new')).toBeNull();
     expect(screen.queryByTestId('task-mode-collapse-tsk_org_full_new')).toBeNull();
   });
+
+  it('omits Audit 0/N label and bar on auditor=none cards and brief modal when audited===0, while keeping Audit progress for audited or auditDone>0 tasks', async () => {
+    const { GlobalTaskModeView } = await import('../../src/components/GlobalTaskModeView.js');
+    render(<GlobalTaskModeView onExit={vi.fn()} onJumpToSession={vi.fn()} />);
+    await waitFor(() => expect(MockWebSocket.instances.length).toBe(1));
+    const ws = MockWebSocket.instances[0]!;
+    const now = Date.now();
+
+    await act(async () => {
+      ws.simulateOpen();
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [{ id: 'srv-1', name: 'Local Mac', online: true }],
+        brains: [],
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'Local Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'MainBrain',
+            taskId: 'tsk_no_auditor_zero',
+            title: 'Single executor finished task',
+            status: 'done',
+            flags: [],
+            round: 0,
+            checklist: { total: 3, implemented: 3, audited: 0 },
+            executor: 'deck_sub_exec',
+            executorLabel: 'Exec1',
+            auditor: 'none',
+            auditorModel: '__none__',
+            createdAt: now - 60_000,
+            updatedAt: now - 10_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'Local Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'MainBrain',
+            taskId: 'tsk_audited_full',
+            title: 'Audited passed task',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 3, implemented: 3, audited: 3 },
+            executor: 'deck_sub_exec',
+            executorLabel: 'Exec1',
+            auditor: 'deck_sub_aud',
+            auditorLabel: 'Aud1',
+            createdAt: now - 120_000,
+            updatedAt: now - 20_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-impl-progress-tsk_no_auditor_zero')).toBeTruthy();
+    expect(screen.queryByTestId('task-mode-audit-progress-tsk_no_auditor_zero')).toBeNull();
+    const noAuditWrap = screen.getByTestId('task-mode-progress-tsk_no_auditor_zero');
+    expect(noAuditWrap.querySelector('.global-task-progress-audit-bar')).toBeNull();
+
+    expect(screen.getByTestId('task-mode-impl-progress-tsk_audited_full')).toBeTruthy();
+    expect(screen.getByTestId('task-mode-audit-progress-tsk_audited_full')).toBeTruthy();
+    const auditedWrap = screen.getByTestId('task-mode-progress-tsk_audited_full');
+    expect(auditedWrap.querySelector('.global-task-progress-audit-bar')).not.toBeNull();
+
+    // Opening the brief modal on the auditor=none task hides the Audit progress text/bar and / 0% suffix
+    fireEvent.click(screen.getByTestId('task-mode-brief-btn-tsk_no_auditor_zero'));
+    const modalProgress = screen.getByTestId('global-task-brief-hud-progress');
+    expect(modalProgress.querySelector('.global-task-brief-hud-impl-text')).not.toBeNull();
+    expect(modalProgress.querySelector('.global-task-brief-hud-audit-text')).toBeNull();
+    expect(modalProgress.querySelector('.global-task-brief-hud-audit-bar')).toBeNull();
+    expect(modalProgress.querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('100%');
+  });
 });

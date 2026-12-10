@@ -396,6 +396,77 @@ describe('task-pair marker ingestion', () => {
     expect(getTaskPairStore().listEvents(PROJECT, 'T-no-audit').some((event) => event.verb === 'CHECKLIST_AUTO_TICK')).toBe(true);
   });
 
+  it('force-ticks remaining implemented and audited boxes on clean audited DONE without unaudited flag, and leaves audited unchecked on unaudited force-close', async () => {
+    // 1. Clean audited completion from passed (with remaining unchecked items, e.g. from pre-backstop passed state or updated brief)
+    await say(BRAIN, `<!-- IMCODES_TASK QUEUE T-clean-done title="Audited Done" auditor=${AUD} -->\n- [x][ ] first\n- [ ][ ] second\n<!-- IMCODES_TASK_END T-clean-done -->`);
+    await say(BRAIN, `<!-- IMCODES_TASK DISPATCH T-clean-done executor=${EXEC} auditor=${AUD} -->`);
+    await say(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T-clean-done path=/workspace -->');
+    await say(AUD, '<!-- IMCODES_TASK PASS T-clean-done -->');
+    expect(pair('T-clean-done')?.brief).toBe('- [x][x] first\n- [x][x] second');
+
+    // Simulate a passed pair whose brief still has unchecked boxes before Brain/executor closes cleanly
+    const passedStored = getTaskPairStore().getPair(PROJECT, 'T-clean-done')!;
+    getTaskPairStore().savePair(PROJECT, {
+      ...passedStored.state,
+      brief: '- [x][x] first\n- [x][ ] second\n- [ ][ ] third',
+    }, { expectedRevision: passedStored.revision, liveness: passedStored.liveness });
+    const seen: Array<Record<string, unknown>> = [];
+    const off = timelineEmitter.on((event) => {
+      if (event.type === TASK_PAIR_TIMELINE_EVENT && event.payload && typeof event.payload === 'object') {
+        seen.push(event.payload as Record<string, unknown>);
+      }
+    });
+    await say(EXEC, '<!-- IMCODES_TASK DONE T-clean-done -->');
+    off();
+
+    expect(pair('T-clean-done')?.status).toBe('done');
+    expect(pair('T-clean-done')?.flags).not.toContain('unaudited');
+    expect(pair('T-clean-done')?.brief).toBe('- [x][x] first\n- [x][x] second\n- [x][x] third');
+    const doneTick = getTaskPairStore().listEvents(PROJECT, 'T-clean-done')
+      .filter((event) => event.verb === 'CHECKLIST_AUTO_TICK' && event.attrs.reason === 'done_backstop');
+    expect(doneTick.length).toBeGreaterThanOrEqual(1);
+    const donePayload = [...seen].reverse().find((payload) => payload.taskId === 'T-clean-done' && payload.verb === 'DONE');
+    expect(donePayload?.checklist).toEqual({ total: 3, implemented: 3, audited: 3 });
+
+    // 2. Unaudited force-close on an unpassed audited pair MUST NOT tick audited
+    await say(BRAIN, `<!-- IMCODES_TASK QUEUE T-unaudited title="Force Close" executor=${EXEC} auditor=${AUD} -->\n- [x][ ] only impl\n- [ ][ ] pending\n<!-- IMCODES_TASK_END T-unaudited -->`);
+    await say(BRAIN, `<!-- IMCODES_TASK DISPATCH T-unaudited executor=${EXEC} auditor=${AUD} -->`);
+    await say(BRAIN, '<!-- IMCODES_TASK DONE T-unaudited force=true -->');
+    expect(pair('T-unaudited')?.status).toBe('done');
+    expect(pair('T-unaudited')?.flags).toContain('unaudited');
+    expect(pair('T-unaudited')?.brief).toBe('- [x][ ] only impl\n- [ ][ ] pending');
+  });
+
+  it('includes live checklist counts in emitTaskPairTimelineEvent across CHECK, READY_FOR_AUDIT, CHECKLIST_AUTO_TICK, PASS, REWORK, and DONE', async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const off = timelineEmitter.on((event) => {
+      if (event.type === TASK_PAIR_TIMELINE_EVENT && event.payload && typeof event.payload === 'object') {
+        seen.push(event.payload as Record<string, unknown>);
+      }
+    });
+    await say(BRAIN, `<!-- IMCODES_TASK QUEUE T-live-checklist title="Live Checklist" executor=${EXEC} auditor=${AUD} -->\n- [ ][ ] one\n- [ ][ ] two\n<!-- IMCODES_TASK_END T-live-checklist -->`);
+    await say(BRAIN, `<!-- IMCODES_TASK DISPATCH T-live-checklist executor=${EXEC} auditor=${AUD} -->`);
+    await say(EXEC, '<!-- IMCODES_TASK CHECK T-live-checklist box=implemented items=1 -->');
+    await say(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T-live-checklist path=/workspace -->');
+    await say(AUD, '<!-- IMCODES_TASK CHECK T-live-checklist box=audited items=1 -->');
+    await say(AUD, '<!-- IMCODES_TASK REWORK T-live-checklist blocking=P0 p0=1 -->');
+    await say(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T-live-checklist path=/workspace -->');
+    await say(AUD, '<!-- IMCODES_TASK PASS T-live-checklist -->');
+    await say(EXEC, '<!-- IMCODES_TASK DONE T-live-checklist -->');
+    off();
+
+    const byVerb = (verb: string) => seen.filter((p) => p.taskId === 'T-live-checklist' && p.verb === verb);
+    expect(byVerb('CHECK')[0]?.checklist).toEqual({ total: 2, implemented: 1, audited: 0 });
+    expect(byVerb('READY_FOR_AUDIT')[0]?.checklist).toEqual({ total: 2, implemented: 2, audited: 0 });
+    expect(byVerb('CHECKLIST_AUTO_TICK').some((p) => {
+      const c = p.checklist as { total: number; implemented: number; audited: number } | undefined;
+      return c?.total === 2 && c?.implemented === 2;
+    })).toBe(true);
+    expect(byVerb('REWORK')[0]?.checklist).toEqual({ total: 2, implemented: 2, audited: 1 });
+    expect(byVerb('PASS')[0]?.checklist).toEqual({ total: 2, implemented: 2, audited: 2 });
+    expect(byVerb('DONE')[0]?.checklist).toEqual({ total: 2, implemented: 2, audited: 2 });
+  });
+
   it('never applies the same turn twice', async () => {
     await say(BRAIN, `<!-- IMCODES_TASK DISPATCH T3 executor=${EXEC} auditor=${AUD} -->`);
     await say(EXEC, '<!-- IMCODES_TASK READY_FOR_AUDIT T3 path=/workspace -->', {}, 'fixed-turn');
