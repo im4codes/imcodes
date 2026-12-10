@@ -62,6 +62,9 @@ import { MachineTerminalRouter } from './machine-terminal-router.js';
 import {
   MACHINE_TERMINAL_CAPABILITY,
   MACHINE_TERMINAL_ERROR,
+  MACHINE_TERMINAL_LIMITS,
+  MACHINE_TERMINAL_MSG,
+  type MachineTerminalErrorCode,
 } from '../../../shared/machine-terminal.js';
 import WebSocket, { type RawData } from 'ws';
 import { CLOCK_SYNC_FIELD } from '../../../shared/clock-sync.js';
@@ -3260,6 +3263,16 @@ export class WsBridge {
     daemonGeneration: () => this.daemonGeneration,
     sendDaemon: (message, generation) => this.trySendMachineTerminal(message, generation),
     sendBrowser: (socket, message) => { safeSend(socket, JSON.stringify(message)); },
+    browserBufferedBytes: (socket) => (
+      typeof socket.bufferedAmount === 'number' && Number.isFinite(socket.bufferedAmount)
+        ? socket.bufferedAmount
+        : 0
+    ),
+    daemonBufferedBytes: () => (
+      this.daemonWs && typeof this.daemonWs.bufferedAmount === 'number' && Number.isFinite(this.daemonWs.bufferedAmount)
+        ? this.daemonWs.bufferedAmount
+        : 0
+    ),
     audit: (event, fields) => {
       incrementCounter('machine_terminal.session_event', { event });
       const db = this.db;
@@ -8286,6 +8299,12 @@ export class WsBridge {
     reason: RemoteDesktopTerminalReason = REMOTE_DESKTOP_TERMINAL_REASON.INTERNAL_ERROR,
   ): void {
     this.remoteDesktopRouter.stopAll(reason);
+  }
+
+  stopAllMachineTerminals(
+    reason: MachineTerminalErrorCode | string = MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED,
+  ): void {
+    this.machineTerminalRouter.stopAll(reason);
   }
 
   /**
@@ -15923,6 +15942,7 @@ export class WsBridge {
     for (const [ws, userId] of [...this.browserUserIds]) {
       if (!userIds.has(userId)) continue;
       browserSockets += 1;
+      this.cleanupBrowserSocket(ws);
       try { ws.close(ACCOUNT_WS_CLOSE_CODE, reason); } catch { /* already closing */ }
     }
     for (const session of [...this.tcpTunnelSessions]) {
@@ -16214,6 +16234,11 @@ export class WsBridge {
     if (this.daemonGeneration !== expectedGeneration
       || this.daemonNodeRole !== NODE_ROLE.CONTROLLED
       || !this.hasDaemonCapability(MACHINE_TERMINAL_CAPABILITY)) {
+      return false;
+    }
+    if (message.type === MACHINE_TERMINAL_MSG.INPUT
+      && typeof this.daemonWs.bufferedAmount === 'number'
+      && this.daemonWs.bufferedAmount >= MACHINE_TERMINAL_LIMITS.SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES) {
       return false;
     }
     try {

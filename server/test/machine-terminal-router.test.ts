@@ -8,6 +8,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WsBridge } from '../src/ws/bridge.js';
+import { daemonPodRebalancer, DaemonPodRebalancer, MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL } from '../src/ws/daemon-pod-rebalance.js';
 import { MachineTerminalRouter } from '../src/ws/machine-terminal-router.js';
 import { MACHINE_TERMINAL_CAPABILITY } from '../../shared/controlled-node-capabilities.js';
 import {
@@ -202,6 +203,10 @@ describe('MachineTerminalRouter', () => {
     daemonSupportsTerminal?: boolean;
     daemonGeneration?: number;
     dbState?: MockAccessState;
+    browserBufferedBytes?: (socket: unknown) => number;
+    daemonBufferedBytes?: () => number;
+    browserBackpressureLimitBytes?: number;
+    daemonBackpressureLimitBytes?: number;
   }) => {
     const serverId = opts?.serverId ?? `srv-term-${Math.random().toString(36).slice(2)}`;
     const accessState: MockAccessState = opts?.dbState ?? {
@@ -226,6 +231,10 @@ describe('MachineTerminalRouter', () => {
       daemonAvailable: () => daemonAvailable,
       daemonSupportsTerminal: () => daemonSupportsTerminal,
       daemonGeneration: () => daemonGeneration,
+      browserBufferedBytes: opts?.browserBufferedBytes as ((socket: unknown) => number) | undefined,
+      daemonBufferedBytes: opts?.daemonBufferedBytes,
+      browserBackpressureLimitBytes: opts?.browserBackpressureLimitBytes,
+      daemonBackpressureLimitBytes: opts?.daemonBackpressureLimitBytes,
       sendDaemon: (msg, generation) => {
         if (!daemonAvailable) return false;
         daemonFrames.push({ msg, generation });
@@ -337,10 +346,10 @@ describe('MachineTerminalRouter', () => {
     expect(h.daemonFrames).toHaveLength(1);
     expect(h.daemonFrames[0]?.msg).toMatchObject({
       type: MACHINE_TERMINAL_MSG.OPEN,
-      terminalId: 'term-part-exec',
       cols: 100,
       rows: 30,
     });
+    expect(String(h.daemonFrames[0]?.msg.terminalId ?? '')).toMatch(/^trm_[a-f0-9]{24}$/);
   });
 
   it('single-casts daemon output only to owning socket, isolates other tabs/users, and never logs stdin/stdout', async () => {
@@ -357,9 +366,13 @@ describe('MachineTerminalRouter', () => {
       cols: 120,
       rows: 40,
     });
+    const daemonTid = String(h.daemonFrames[0]?.msg.terminalId ?? '');
+    expect(daemonTid).toMatch(/^trm_[a-f0-9]{24}$/);
+    expect(daemonTid).not.toBe('term-1');
+
     h.router.handleDaemon({
       type: MACHINE_TERMINAL_MSG.OPENED,
-      terminalId: 'term-1',
+      terminalId: daemonTid,
       shell: 'bash',
       cols: 120,
       rows: 40,
@@ -384,7 +397,7 @@ describe('MachineTerminalRouter', () => {
     });
     h.router.handleDaemon({
       type: MACHINE_TERMINAL_MSG.OUTPUT,
-      terminalId: 'term-1',
+      terminalId: daemonTid,
       seq: 1,
       data: encodeMachineTerminalBytes(new TextEncoder().encode(secretStdout)),
     }, 1);
@@ -421,14 +434,16 @@ describe('MachineTerminalRouter', () => {
       cols: 80,
       rows: 24,
     });
+    const ownerDaemonId = String(h.daemonFrames.at(-1)?.msg.terminalId ?? '');
     await h.router.handleBrowser(partTab as never, 'part-exec', {
       type: MACHINE_TERMINAL_MSG.OPEN,
       terminalId: 'term-part',
       cols: 80,
       rows: 24,
     });
-    h.router.handleDaemon({ type: MACHINE_TERMINAL_MSG.OPENED, terminalId: 'term-owner', shell: 'sh', cols: 80, rows: 24 }, 1);
-    h.router.handleDaemon({ type: MACHINE_TERMINAL_MSG.OPENED, terminalId: 'term-part', shell: 'sh', cols: 80, rows: 24 }, 1);
+    const partDaemonId = String(h.daemonFrames.at(-1)?.msg.terminalId ?? '');
+    h.router.handleDaemon({ type: MACHINE_TERMINAL_MSG.OPENED, terminalId: ownerDaemonId, shell: 'sh', cols: 80, rows: 24 }, 1);
+    h.router.handleDaemon({ type: MACHINE_TERMINAL_MSG.OPENED, terminalId: partDaemonId, shell: 'sh', cols: 80, rows: 24 }, 1);
     expect(h.router.activeSessionCount()).toBe(2);
 
     // 1. Live downgrade of participant -> viewer closes term-part cleanly
@@ -437,7 +452,7 @@ describe('MachineTerminalRouter', () => {
     expect(h.router.activeSessionCount()).toBe(1);
     expect(h.daemonFrames.some((f) => (
       f.msg.type === MACHINE_TERMINAL_MSG.CLOSE
-      && f.msg.terminalId === 'term-part'
+      && f.msg.terminalId === partDaemonId
       && f.msg.reason === MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED
     ))).toBe(true);
     expect(h.browserFrames.get(partTab)?.at(-1)).toMatchObject({
@@ -451,7 +466,7 @@ describe('MachineTerminalRouter', () => {
     expect(h.router.activeSessionCount()).toBe(0);
     expect(h.daemonFrames.some((f) => (
       f.msg.type === MACHINE_TERMINAL_MSG.CLOSE
-      && f.msg.terminalId === 'term-owner'
+      && f.msg.terminalId === ownerDaemonId
       && f.msg.reason === 'browser_disconnected'
     ))).toBe(true);
 
@@ -463,7 +478,8 @@ describe('MachineTerminalRouter', () => {
       cols: 80,
       rows: 24,
     });
-    h.router.handleDaemon({ type: MACHINE_TERMINAL_MSG.OPENED, terminalId: 'term-suspend', shell: 'sh', cols: 80, rows: 24 }, 1);
+    const suspendDaemonId = String(h.daemonFrames.at(-1)?.msg.terminalId ?? '');
+    h.router.handleDaemon({ type: MACHINE_TERMINAL_MSG.OPENED, terminalId: suspendDaemonId, shell: 'sh', cols: 80, rows: 24 }, 1);
     h.router.suspendDaemonGeneration(1);
     expect(h.router.activeSessionCount()).toBe(0);
     expect(h.browserFrames.get(ownerTab2)?.at(-1)).toMatchObject({
@@ -522,6 +538,71 @@ describe('MachineTerminalRouter', () => {
       terminalId: 'term-overflow',
       code: MACHINE_TERMINAL_ERROR.BUSY,
     });
+  });
+
+  it('enforces server-side browser & daemon bufferedAmount backpressure without silent unbounded queueing', async () => {
+    let browserBuffered = 0;
+    let daemonBuffered = 0;
+    const h = createHarness({
+      browserBufferedBytes: () => browserBuffered,
+      daemonBufferedBytes: () => daemonBuffered,
+      browserBackpressureLimitBytes: 1_024,
+      daemonBackpressureLimitBytes: 1_024,
+    });
+    const tab = new MockWs();
+
+    await h.router.handleBrowser(tab as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'bp-srv-1',
+      cols: 80,
+      rows: 24,
+    });
+    const daemonId = String(h.daemonFrames[0]?.msg.terminalId);
+    h.router.handleDaemon({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonId,
+      shell: 'sh',
+      cols: 80,
+      rows: 24,
+    }, 1);
+
+    // 1. Daemon outbound congested -> browser input rejected with BUSY without disconnecting
+    daemonBuffered = 2_048;
+    await h.router.handleBrowser(tab as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.INPUT,
+      terminalId: 'bp-srv-1',
+      data: encodeMachineTerminalBytes(new TextEncoder().encode('ls\n')),
+    });
+    expect(h.browserFrames.get(tab)?.at(-1)).toMatchObject({
+      type: MACHINE_TERMINAL_MSG.ERROR,
+      terminalId: 'bp-srv-1',
+      code: MACHINE_TERMINAL_ERROR.BUSY,
+    });
+    expect(h.daemonFrames.filter((f) => f.msg.type === MACHINE_TERMINAL_MSG.INPUT)).toHaveLength(0);
+    expect(h.router.activeSessionCount()).toBe(1);
+
+    // 2. Browser socket congested -> OUTPUT backpressure revokes session and closes daemon PTY cleanly
+    daemonBuffered = 0;
+    browserBuffered = 2_048;
+    h.router.handleDaemon({
+      type: MACHINE_TERMINAL_MSG.OUTPUT,
+      terminalId: daemonId,
+      seq: 1,
+      data: encodeMachineTerminalBytes(new TextEncoder().encode('flood-bytes')),
+    }, 1);
+
+    expect(h.router.activeSessionCount()).toBe(0);
+    expect(h.browserFrames.get(tab)?.some((m) => m.type === MACHINE_TERMINAL_MSG.OUTPUT)).toBe(false);
+    expect(h.browserFrames.get(tab)?.at(-1)).toMatchObject({
+      type: MACHINE_TERMINAL_MSG.ERROR,
+      terminalId: 'bp-srv-1',
+      code: MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE,
+    });
+    expect(h.daemonFrames.some((f) => (
+      f.msg.type === MACHINE_TERMINAL_MSG.CLOSE
+      && f.msg.terminalId === daemonId
+      && f.msg.reason === MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE
+    ))).toBe(true);
   });
 });
 
@@ -583,9 +664,11 @@ describe('WsBridge controlled-node interactive terminal routing', () => {
 
     const daemonOpens = daemon.parsed().filter((m) => m.type === MACHINE_TERMINAL_MSG.OPEN);
     expect(daemonOpens).toHaveLength(1);
+    const bridgeDaemonId = String(daemonOpens[0]?.terminalId ?? '');
+    expect(bridgeDaemonId).toMatch(/^trm_[a-f0-9]{24}$/);
     expect(daemonOpens[0]).toMatchObject({
       type: MACHINE_TERMINAL_MSG.OPEN,
-      terminalId: 'bridge-term-1',
+      terminalId: bridgeDaemonId,
       shell: 'bash',
       cols: 90,
       rows: 30,
@@ -594,14 +677,14 @@ describe('WsBridge controlled-node interactive terminal routing', () => {
     // Daemon emits OPENED + OUTPUT (must pass NODE_ROLE.CONTROLLED daemon allowlist!)
     daemon.emit('message', Buffer.from(JSON.stringify({
       type: MACHINE_TERMINAL_MSG.OPENED,
-      terminalId: 'bridge-term-1',
+      terminalId: bridgeDaemonId,
       shell: 'bash',
       cols: 90,
       rows: 30,
     })));
     daemon.emit('message', Buffer.from(JSON.stringify({
       type: MACHINE_TERMINAL_MSG.OUTPUT,
-      terminalId: 'bridge-term-1',
+      terminalId: bridgeDaemonId,
       seq: 1,
       data: encodeMachineTerminalBytes(new TextEncoder().encode('hello\r\n')),
     })));
@@ -618,9 +701,182 @@ describe('WsBridge controlled-node interactive terminal routing', () => {
 
     expect(daemon.parsed().some((m) => (
       m.type === MACHINE_TERMINAL_MSG.CLOSE
-      && m.terminalId === 'bridge-term-1'
+      && m.terminalId === bridgeDaemonId
       && m.reason === 'browser_disconnected'
     ))).toBe(true);
+  });
+
+  it('isolates per-session incarnations so delayed frames from a closed session cannot leak into a reused client terminalId', async () => {
+    const { db } = makeControlledDb(serverId, {
+      ownerId: 'owner-1',
+      execEnabled: true,
+      shares: {},
+    });
+    const { bridge, daemon } = await connectControlledDaemon(db, [MACHINE_TERMINAL_CAPABILITY]);
+    const tab = new MockWs();
+    bridge.handleBrowserConnection(tab as never, 'owner-1', db, false, true);
+    await flushAsync();
+
+    // Open incarnation 1 of client id 'reuse-1'
+    tab.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'reuse-1',
+      cols: 80,
+      rows: 24,
+    })));
+    await flushAsync();
+    const daemonId1 = String(daemon.parsed().filter((m) => m.type === MACHINE_TERMINAL_MSG.OPEN)[0]?.terminalId);
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonId1,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+    })));
+    await flushAsync();
+
+    // Close incarnation 1 and immediately reopen client id 'reuse-1' on the same daemon generation
+    tab.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.CLOSE,
+      terminalId: 'reuse-1',
+    })));
+    tab.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'reuse-1',
+      cols: 100,
+      rows: 30,
+    })));
+    await flushAsync();
+    const opens = daemon.parsed().filter((m) => m.type === MACHINE_TERMINAL_MSG.OPEN);
+    expect(opens).toHaveLength(2);
+    const daemonId2 = String(opens[1]?.terminalId);
+    expect(daemonId2).not.toBe(daemonId1);
+
+    // Delayed output & exit for incarnation 1 must be silently ignored and NOT corrupt/close incarnation 2
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OUTPUT,
+      terminalId: daemonId1,
+      seq: 99,
+      data: encodeMachineTerminalBytes(new TextEncoder().encode('STALE_OUTPUT_FROM_INCARNATION_1')),
+    })));
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.EXIT,
+      terminalId: daemonId1,
+      exitCode: 0,
+    })));
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonId2,
+      shell: 'bash',
+      cols: 100,
+      rows: 30,
+    })));
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OUTPUT,
+      terminalId: daemonId2,
+      seq: 1,
+      data: encodeMachineTerminalBytes(new TextEncoder().encode('FRESH_INCARNATION_2')),
+    })));
+    await flushAsync();
+
+    const serialized = JSON.stringify(tab.parsed());
+    expect(serialized).not.toContain(encodeMachineTerminalBytes(new TextEncoder().encode('STALE_OUTPUT_FROM_INCARNATION_1')));
+    expect(serialized).toContain(encodeMachineTerminalBytes(new TextEncoder().encode('FRESH_INCARNATION_2')));
+    expect(tab.parsed().filter((m) => m.type === MACHINE_TERMINAL_MSG.EXIT)).toHaveLength(0);
+  });
+
+  it('terminates active terminals via daemonPodRebalancer.stopMachineExecution (local and cross-pod exec disable & revoke)', async () => {
+    const state: MockAccessState = { ownerId: 'owner-1', execEnabled: true, shares: {} };
+    const { db } = makeControlledDb(serverId, state);
+    const { bridge, daemon } = await connectControlledDaemon(db, [MACHINE_TERMINAL_CAPABILITY]);
+    const tab = new MockWs();
+    bridge.handleBrowserConnection(tab as never, 'owner-1', db, false, true);
+    await flushAsync();
+
+    tab.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'exec-stop-1',
+      cols: 80,
+      rows: 24,
+    })));
+    await flushAsync();
+    const daemonId = String(daemon.parsed().find((m) => m.type === MACHINE_TERMINAL_MSG.OPEN)?.terminalId);
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonId,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+    })));
+    await flushAsync();
+
+    // Simulate owner turning off exec_enabled -> stopMachineExecution terminates terminal immediately
+    state.execEnabled = false;
+    await daemonPodRebalancer.stopMachineExecution(db, [serverId]);
+    await flushAsync();
+
+    expect(daemon.parsed().some((m) => (
+      m.type === MACHINE_TERMINAL_MSG.CLOSE
+      && m.terminalId === daemonId
+      && m.reason === MACHINE_TERMINAL_ERROR.EXEC_DISABLED
+    ))).toBe(true);
+    expect(tab.parsed().some((m) => (
+      m.type === MACHINE_TERMINAL_MSG.ERROR
+      && m.terminalId === 'exec-stop-1'
+      && m.code === MACHINE_TERMINAL_ERROR.EXEC_DISABLED
+    ))).toBe(true);
+
+    // Subsequent input on stopped session is rejected cleanly
+    tab.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.INPUT,
+      terminalId: 'exec-stop-1',
+      data: encodeMachineTerminalBytes(new TextEncoder().encode('id\n')),
+    })));
+    await flushAsync();
+    expect(tab.parsed().at(-1)).toMatchObject({
+      type: MACHINE_TERMINAL_MSG.ERROR,
+      terminalId: 'exec-stop-1',
+      code: MACHINE_TERMINAL_ERROR.NOT_FOUND,
+    });
+    expect(daemon.parsed().filter((m) => m.type === MACHINE_TERMINAL_MSG.INPUT)).toHaveLength(0);
+
+    // Also verify cross-pod PG notification path stops terminals without kicking daemon on exec-disable
+    state.execEnabled = true;
+    tab.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'exec-stop-2',
+      cols: 80,
+      rows: 24,
+    })));
+    await flushAsync();
+    const daemonId2 = String(daemon.parsed().filter((m) => m.type === MACHINE_TERMINAL_MSG.OPEN)[1]?.terminalId);
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonId2,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+    })));
+    await flushAsync();
+
+    state.execEnabled = false;
+    const stopAllTerminalsSpy = vi.spyOn(bridge, 'stopAllMachineTerminals');
+    const podRebalancer = new DaemonPodRebalancer({
+      findBridge: (id) => (id === serverId ? bridge : undefined),
+    });
+    await podRebalancer.stopMachineExecution(db, [serverId]);
+    expect(stopAllTerminalsSpy).toHaveBeenCalledWith(MACHINE_TERMINAL_ERROR.EXEC_DISABLED);
+    expect(daemon.parsed().some((m) => (
+      m.type === MACHINE_TERMINAL_MSG.CLOSE
+      && m.terminalId === daemonId2
+      && m.reason === MACHINE_TERMINAL_ERROR.EXEC_DISABLED
+    ))).toBe(true);
+    expect(bridge.isAuthenticated).toBe(true);
+
+    // Revoke stops terminals with AUTHORITY_REVOKED and kicks daemon
+    await podRebalancer.stopMachineExecution(db, [serverId], true);
+    expect(stopAllTerminalsSpy).toHaveBeenCalledWith(MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED);
+    expect(bridge.isAuthenticated).toBe(false);
   });
 
   it('returns unsupported when controlled daemon lacks machine.terminal.v1 capability', async () => {

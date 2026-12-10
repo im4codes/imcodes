@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import type WebSocket from 'ws';
 import type { Database } from '../db/client.js';
 import { describeActionPayload, gateMachineAction } from '../security/machine-action-gate.js';
@@ -38,6 +39,10 @@ export interface MachineTerminalRouterHooks {
   daemonGeneration(): number;
   sendDaemon(message: Record<string, unknown>, generation: number): boolean;
   sendBrowser(socket: WebSocket, message: Record<string, unknown>): void;
+  browserBufferedBytes?(socket: WebSocket): number;
+  daemonBufferedBytes?(): number;
+  browserBackpressureLimitBytes?: number;
+  daemonBackpressureLimitBytes?: number;
   authorizeTerminalOpen?(
     userId: string,
     open: MachineTerminalOpen,
@@ -47,7 +52,8 @@ export interface MachineTerminalRouterHooks {
 }
 
 interface MachineTerminalSessionRoute {
-  terminalId: string;
+  daemonTerminalId: string;
+  clientTerminalId: string;
   userId: string;
   socket: WebSocket;
   daemonGeneration: number;
@@ -59,7 +65,8 @@ interface MachineTerminalSessionRoute {
 const CLOSE_CLEANUP_TIMEOUT_MS = 3_000;
 
 export class MachineTerminalRouter {
-  private readonly sessions = new Map<string, MachineTerminalSessionRoute>();
+  private readonly routesByDaemonId = new Map<string, MachineTerminalSessionRoute>();
+  private readonly socketClientIndex = new Map<WebSocket, Map<string, string>>();
   private currentDaemonGeneration = 0;
 
   constructor(private readonly hooks: MachineTerminalRouterHooks) {}
@@ -69,7 +76,7 @@ export class MachineTerminalRouter {
   }
 
   activeSessionCount(): number {
-    return this.sessions.size;
+    return this.routesByDaemonId.size;
   }
 
   setDaemonGeneration(generation: number): void {
@@ -95,22 +102,23 @@ export class MachineTerminalRouter {
   }
 
   dropSocket(socket: WebSocket): void {
-    for (const [terminalId, route] of [...this.sessions]) {
+    this.socketClientIndex.delete(socket);
+    for (const route of [...this.routesByDaemonId.values()]) {
       if (route.socket !== socket) continue;
       this.clearRouteTimer(route);
-      this.sessions.delete(terminalId);
+      this.routesByDaemonId.delete(route.daemonTerminalId);
       if (route.state === 'opening' || route.state === 'active') {
         this.hooks.sendDaemon(
           {
             type: MACHINE_TERMINAL_MSG.CLOSE,
-            terminalId,
+            terminalId: route.daemonTerminalId,
             reason: 'browser_disconnected',
           },
           route.daemonGeneration,
         );
       }
       this.audit('machine_terminal.browser_disconnected', {
-        terminalId,
+        terminalId: route.daemonTerminalId,
         userId: route.userId,
         state: route.state,
       });
@@ -118,7 +126,7 @@ export class MachineTerminalRouter {
   }
 
   async revalidateUser(userId?: string): Promise<void> {
-    const candidates = [...this.sessions.values()].filter(
+    const candidates = [...this.routesByDaemonId.values()].filter(
       (route) => !userId || route.userId === userId,
     );
     if (candidates.length === 0) return;
@@ -127,7 +135,7 @@ export class MachineTerminalRouter {
     for (const uid of uniqueUsers) {
       const outcome = await this.evaluateRevalidationAccess(uid);
       if (outcome.allowed) continue;
-      for (const route of [...this.sessions.values()]) {
+      for (const route of [...this.routesByDaemonId.values()]) {
         if (route.userId !== uid) continue;
         this.revokeRoute(route, outcome.code);
       }
@@ -154,22 +162,9 @@ export class MachineTerminalRouter {
       }
 
       case MACHINE_TERMINAL_MSG.INPUT: {
-        const route = this.sessions.get(msg.terminalId);
-        if (!route) {
+        const route = this.resolveBrowserRoute(socket, msg.terminalId);
+        if (!route || route.userId !== userId) {
           this.sendError(socket, msg.terminalId, MACHINE_TERMINAL_ERROR.NOT_FOUND, 'terminal session not found');
-          return true;
-        }
-        if (route.socket !== socket || route.userId !== userId) {
-          this.audit('machine_terminal.input_denied_owner_mismatch', {
-            terminalId: msg.terminalId,
-            actorUserId: userId,
-          });
-          this.sendError(
-            socket,
-            msg.terminalId,
-            MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN,
-            'terminal session belongs to another connection',
-          );
           return true;
         }
         if (route.state === 'authorizing' || route.state === 'closing') {
@@ -181,61 +176,55 @@ export class MachineTerminalRouter {
           );
           return true;
         }
-        if (!this.hooks.sendDaemon(msg as unknown as Record<string, unknown>, route.daemonGeneration)) {
+        if (this.getDaemonBufferedBytes() >= this.daemonBackpressureLimitBytes()) {
+          this.audit('machine_terminal.input_backpressure', {
+            terminalId: route.daemonTerminalId,
+            userId,
+          });
+          this.sendError(
+            socket,
+            msg.terminalId,
+            MACHINE_TERMINAL_ERROR.BUSY,
+            'controlled node outbound buffer is congested',
+          );
+          return true;
+        }
+        if (!this.hooks.sendDaemon(
+          { ...(msg as unknown as Record<string, unknown>), terminalId: route.daemonTerminalId },
+          route.daemonGeneration,
+        )) {
           this.revokeRoute(route, MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED);
         }
         return true;
       }
 
       case MACHINE_TERMINAL_MSG.RESIZE: {
-        const route = this.sessions.get(msg.terminalId);
-        if (!route) {
+        const route = this.resolveBrowserRoute(socket, msg.terminalId);
+        if (!route || route.userId !== userId) {
           this.sendError(socket, msg.terminalId, MACHINE_TERMINAL_ERROR.NOT_FOUND, 'terminal session not found');
-          return true;
-        }
-        if (route.socket !== socket || route.userId !== userId) {
-          this.audit('machine_terminal.resize_denied_owner_mismatch', {
-            terminalId: msg.terminalId,
-            actorUserId: userId,
-          });
-          this.sendError(
-            socket,
-            msg.terminalId,
-            MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN,
-            'terminal session belongs to another connection',
-          );
           return true;
         }
         if (route.state === 'authorizing' || route.state === 'closing') {
           return true;
         }
-        if (!this.hooks.sendDaemon(msg as unknown as Record<string, unknown>, route.daemonGeneration)) {
+        if (!this.hooks.sendDaemon(
+          { ...(msg as unknown as Record<string, unknown>), terminalId: route.daemonTerminalId },
+          route.daemonGeneration,
+        )) {
           this.revokeRoute(route, MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED);
         }
         return true;
       }
 
       case MACHINE_TERMINAL_MSG.CLOSE: {
-        const route = this.sessions.get(msg.terminalId);
-        if (!route) {
+        const route = this.resolveBrowserRoute(socket, msg.terminalId);
+        if (!route || route.userId !== userId) {
           return true;
         }
-        if (route.socket !== socket || route.userId !== userId) {
-          this.audit('machine_terminal.close_denied_owner_mismatch', {
-            terminalId: msg.terminalId,
-            actorUserId: userId,
-          });
-          this.sendError(
-            socket,
-            msg.terminalId,
-            MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN,
-            'terminal session belongs to another connection',
-          );
-          return true;
-        }
+        this.removeSocketClientMapping(route);
         if (route.state === 'authorizing') {
           this.clearRouteTimer(route);
-          this.sessions.delete(msg.terminalId);
+          this.routesByDaemonId.delete(route.daemonTerminalId);
           return true;
         }
         if (route.state === 'closing') {
@@ -243,15 +232,15 @@ export class MachineTerminalRouter {
         }
         route.state = 'closing';
         const forwarded = this.hooks.sendDaemon(
-          msg as unknown as Record<string, unknown>,
+          { ...(msg as unknown as Record<string, unknown>), terminalId: route.daemonTerminalId },
           route.daemonGeneration,
         );
         if (!forwarded) {
           this.clearRouteTimer(route);
-          this.sessions.delete(msg.terminalId);
+          this.routesByDaemonId.delete(route.daemonTerminalId);
           this.hooks.sendBrowser(route.socket, {
             type: MACHINE_TERMINAL_MSG.EXIT,
-            terminalId: msg.terminalId,
+            terminalId: route.clientTerminalId,
             exitCode: null,
             reason: msg.reason ?? MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED,
           });
@@ -259,14 +248,14 @@ export class MachineTerminalRouter {
         }
         this.clearRouteTimer(route);
         route.closeTimer = setTimeout(() => {
-          const cur = this.sessions.get(msg.terminalId);
+          const cur = this.routesByDaemonId.get(route.daemonTerminalId);
           if (cur === route) {
-            this.sessions.delete(msg.terminalId);
+            this.routesByDaemonId.delete(route.daemonTerminalId);
           }
         }, CLOSE_CLEANUP_TIMEOUT_MS);
         route.closeTimer.unref?.();
         this.audit('machine_terminal.close_requested', {
-          terminalId: msg.terminalId,
+          terminalId: route.daemonTerminalId,
           userId,
         });
         return true;
@@ -288,22 +277,29 @@ export class MachineTerminalRouter {
     }
 
     const msg = validated.value;
-    const terminalId = msg.terminalId;
-    if (!terminalId) {
+    const daemonTerminalId = msg.terminalId;
+    if (!daemonTerminalId) {
       return true;
     }
-    const route = this.sessions.get(terminalId);
+    const route = this.routesByDaemonId.get(daemonTerminalId);
     if (!route || route.daemonGeneration !== generation) {
       return true;
     }
+
+    const clientFrame = {
+      ...(msg as unknown as Record<string, unknown>),
+      terminalId: route.clientTerminalId,
+    };
 
     if (msg.type === MACHINE_TERMINAL_MSG.OPENED) {
       if (route.state === 'opening') {
         route.state = 'active';
       }
-      this.hooks.sendBrowser(route.socket, msg as unknown as Record<string, unknown>);
+      if (route.state !== 'closing') {
+        this.hooks.sendBrowser(route.socket, clientFrame);
+      }
       this.audit('machine_terminal.opened', {
-        terminalId,
+        terminalId: daemonTerminalId,
         userId: route.userId,
         shell: msg.shell,
         cols: msg.cols,
@@ -313,18 +309,27 @@ export class MachineTerminalRouter {
     }
 
     if (msg.type === MACHINE_TERMINAL_MSG.OUTPUT) {
-      if (route.state !== 'closing') {
-        this.hooks.sendBrowser(route.socket, msg as unknown as Record<string, unknown>);
+      if (route.state === 'closing') {
+        return true;
       }
+      if (this.getBrowserBufferedBytes(route.socket) >= this.browserBackpressureLimitBytes()) {
+        this.revokeRoute(route, MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE);
+        return true;
+      }
+      this.hooks.sendBrowser(route.socket, clientFrame);
       return true;
     }
 
     if (msg.type === MACHINE_TERMINAL_MSG.EXIT) {
+      const wasClosing = route.state === 'closing';
       this.clearRouteTimer(route);
-      this.sessions.delete(terminalId);
-      this.hooks.sendBrowser(route.socket, msg as unknown as Record<string, unknown>);
+      this.removeSocketClientMapping(route);
+      this.routesByDaemonId.delete(daemonTerminalId);
+      if (!wasClosing) {
+        this.hooks.sendBrowser(route.socket, clientFrame);
+      }
       this.audit('machine_terminal.exit', {
-        terminalId,
+        terminalId: daemonTerminalId,
         userId: route.userId,
         ...(msg.exitCode !== null ? { exitCode: msg.exitCode } : {}),
         ...(msg.reason ? { reason: msg.reason } : {}),
@@ -335,11 +340,14 @@ export class MachineTerminalRouter {
     if (msg.type === MACHINE_TERMINAL_MSG.ERROR) {
       if (route.state === 'opening' || route.state === 'closing' || msg.code === MACHINE_TERMINAL_ERROR.NOT_FOUND) {
         this.clearRouteTimer(route);
-        this.sessions.delete(terminalId);
+        this.removeSocketClientMapping(route);
+        this.routesByDaemonId.delete(daemonTerminalId);
       }
-      this.hooks.sendBrowser(route.socket, msg as unknown as Record<string, unknown>);
+      if (route.state !== 'closing') {
+        this.hooks.sendBrowser(route.socket, clientFrame);
+      }
       this.audit('machine_terminal.daemon_error', {
-        terminalId,
+        terminalId: daemonTerminalId,
         userId: route.userId,
         code: msg.code,
       });
@@ -374,7 +382,7 @@ export class MachineTerminalRouter {
       );
       return;
     }
-    if (this.sessions.has(msg.terminalId)) {
+    if (this.socketClientIndex.get(socket)?.has(msg.terminalId)) {
       this.sendError(
         socket,
         msg.terminalId,
@@ -384,7 +392,7 @@ export class MachineTerminalRouter {
       );
       return;
     }
-    if (this.sessions.size >= MACHINE_TERMINAL_LIMITS.MAX_CONCURRENT_SESSIONS) {
+    if (this.routesByDaemonId.size >= MACHINE_TERMINAL_LIMITS.MAX_CONCURRENT_SESSIONS) {
       this.sendError(
         socket,
         msg.terminalId,
@@ -396,15 +404,23 @@ export class MachineTerminalRouter {
     }
 
     const generation = this.hooks.daemonGeneration();
+    const daemonTerminalId = `trm_${randomBytes(12).toString('hex')}`;
     const route: MachineTerminalSessionRoute = {
-      terminalId: msg.terminalId,
+      daemonTerminalId,
+      clientTerminalId: msg.terminalId,
       userId,
       socket,
       daemonGeneration: generation,
       state: 'authorizing',
       shell: msg.shell ?? 'default',
     };
-    this.sessions.set(msg.terminalId, route);
+    this.routesByDaemonId.set(daemonTerminalId, route);
+    let clientMap = this.socketClientIndex.get(socket);
+    if (!clientMap) {
+      clientMap = new Map();
+      this.socketClientIndex.set(socket, clientMap);
+    }
+    clientMap.set(msg.terminalId, daemonTerminalId);
 
     let decision: MachineTerminalAdmissionOutcome;
     try {
@@ -414,15 +430,16 @@ export class MachineTerminalRouter {
       decision = { allowed: false, code: MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN };
     }
 
-    const current = this.sessions.get(msg.terminalId);
+    const current = this.routesByDaemonId.get(daemonTerminalId);
     if (current !== route) {
-      // Closed/dropped during async DB admission check.
+      // Closed/stopped/dropped during async DB admission check.
       return;
     }
     if (!decision.allowed) {
-      this.sessions.delete(msg.terminalId);
+      this.removeSocketClientMapping(route);
+      this.routesByDaemonId.delete(daemonTerminalId);
       this.audit('machine_terminal.open_denied', {
-        terminalId: msg.terminalId,
+        terminalId: daemonTerminalId,
         userId,
         code: decision.code,
       });
@@ -431,7 +448,8 @@ export class MachineTerminalRouter {
     }
 
     if (!this.hooks.daemonAvailable() || this.hooks.daemonGeneration() !== generation) {
-      this.sessions.delete(msg.terminalId);
+      this.removeSocketClientMapping(route);
+      this.routesByDaemonId.delete(daemonTerminalId);
       this.sendError(
         socket,
         msg.terminalId,
@@ -443,9 +461,13 @@ export class MachineTerminalRouter {
     }
 
     route.state = 'opening';
-    const sent = this.hooks.sendDaemon(msg as unknown as Record<string, unknown>, generation);
+    const sent = this.hooks.sendDaemon(
+      { ...(msg as unknown as Record<string, unknown>), terminalId: daemonTerminalId },
+      generation,
+    );
     if (!sent) {
-      this.sessions.delete(msg.terminalId);
+      this.removeSocketClientMapping(route);
+      this.routesByDaemonId.delete(daemonTerminalId);
       this.sendError(
         socket,
         msg.terminalId,
@@ -457,7 +479,7 @@ export class MachineTerminalRouter {
     }
 
     this.audit('machine_terminal.open_forwarded', {
-      terminalId: msg.terminalId,
+      terminalId: daemonTerminalId,
       userId,
       shell: route.shell,
       cols: msg.cols,
@@ -541,11 +563,31 @@ export class MachineTerminalRouter {
     }
   }
 
+  private resolveBrowserRoute(
+    socket: WebSocket,
+    clientTerminalId: string,
+  ): MachineTerminalSessionRoute | undefined {
+    const daemonTerminalId = this.socketClientIndex.get(socket)?.get(clientTerminalId);
+    if (!daemonTerminalId) return undefined;
+    return this.routesByDaemonId.get(daemonTerminalId);
+  }
+
+  private removeSocketClientMapping(route: MachineTerminalSessionRoute): void {
+    const map = this.socketClientIndex.get(route.socket);
+    if (!map) return;
+    if (map.get(route.clientTerminalId) === route.daemonTerminalId) {
+      map.delete(route.clientTerminalId);
+      if (map.size === 0) {
+        this.socketClientIndex.delete(route.socket);
+      }
+    }
+  }
+
   private terminateRoutesWhere(
     pred: (route: MachineTerminalSessionRoute) => boolean,
     reason: MachineTerminalErrorCode | string,
   ): void {
-    for (const route of [...this.sessions.values()]) {
+    for (const route of [...this.routesByDaemonId.values()]) {
       if (!pred(route)) continue;
       this.revokeRoute(route, reason);
     }
@@ -557,12 +599,13 @@ export class MachineTerminalRouter {
   ): void {
     const prevState = route.state;
     this.clearRouteTimer(route);
-    this.sessions.delete(route.terminalId);
+    this.removeSocketClientMapping(route);
+    this.routesByDaemonId.delete(route.daemonTerminalId);
     if (prevState === 'opening' || prevState === 'active') {
       this.hooks.sendDaemon(
         {
           type: MACHINE_TERMINAL_MSG.CLOSE,
-          terminalId: route.terminalId,
+          terminalId: route.daemonTerminalId,
           reason: String(reason),
         },
         route.daemonGeneration,
@@ -571,18 +614,43 @@ export class MachineTerminalRouter {
     if (reason === MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED) {
       this.hooks.sendBrowser(route.socket, {
         type: MACHINE_TERMINAL_MSG.EXIT,
-        terminalId: route.terminalId,
+        terminalId: route.clientTerminalId,
         exitCode: null,
         reason,
       });
     } else {
-      this.sendError(route.socket, route.terminalId, reason, 'terminal session terminated');
+      this.sendError(route.socket, route.clientTerminalId, reason, 'terminal session terminated');
     }
     this.audit('machine_terminal.revoked', {
-      terminalId: route.terminalId,
+      terminalId: route.daemonTerminalId,
       userId: route.userId,
       reason: String(reason),
     });
+  }
+
+  private browserBackpressureLimitBytes(): number {
+    return (
+      this.hooks.browserBackpressureLimitBytes
+      ?? MACHINE_TERMINAL_LIMITS.SERVER_BROWSER_BACKPRESSURE_HIGH_WATER_BYTES
+    );
+  }
+
+  private daemonBackpressureLimitBytes(): number {
+    return (
+      this.hooks.daemonBackpressureLimitBytes
+      ?? MACHINE_TERMINAL_LIMITS.SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES
+    );
+  }
+
+  private getBrowserBufferedBytes(socket: WebSocket): number {
+    if (this.hooks.browserBufferedBytes) return this.hooks.browserBufferedBytes(socket);
+    const raw = (socket as { bufferedAmount?: unknown }).bufferedAmount;
+    return typeof raw === 'number' && Number.isFinite(raw) ? raw : 0;
+  }
+
+  private getDaemonBufferedBytes(): number {
+    if (this.hooks.daemonBufferedBytes) return this.hooks.daemonBufferedBytes();
+    return 0;
   }
 
   private sendError(

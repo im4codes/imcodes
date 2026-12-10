@@ -8,7 +8,7 @@ use crate::extension::RemoteDesktopBridge;
 use crate::file_transfer::{handle_file_message, FileTransferState};
 use crate::port_forward::manager::{ManagerOptions, PortForwardManager};
 use crate::service::{write_health_lease, write_liveness_lease};
-use crate::terminal::{MachineTerminalManager, MACHINE_TERMINAL_CAPABILITY};
+use crate::terminal::{MachineTerminalManager, MeteredTerminalFrame, MACHINE_TERMINAL_CAPABILITY};
 use crate::upgrade::UpgradeCoordinator;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -474,8 +474,10 @@ pub async fn run_ws_loop_with_state(
             Ok((ws_stream, _)) => {
                 let (mut ws_sink, mut ws_read) = ws_stream.split();
                 let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+                let (pty_out_tx, mut pty_out_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
                 let (auth_tx, auth_rx) = watch::channel(false);
                 let ws_buffered_bytes = Arc::new(AtomicUsize::new(0));
+                terminal_manager.bind_metered_sink(pty_out_tx, Arc::clone(&ws_buffered_bytes));
                 let pf_manager = match PortForwardManager::new(
                     cfg.state_dir.clone(),
                     out_tx.clone(),
@@ -501,6 +503,7 @@ pub async fn run_ws_loop_with_state(
                     bridge.on_disconnected();
                     exec_worker.cancel_all().await;
                     terminal_manager.close_all("ws_disconnected").await;
+                    terminal_manager.clear_metered_sink();
                     pf_manager.close_all("ws_disconnected").await;
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
@@ -519,6 +522,7 @@ pub async fn run_ws_loop_with_state(
                     bridge.on_disconnected();
                     exec_worker.cancel_all().await;
                     terminal_manager.close_all("ws_disconnected").await;
+                    terminal_manager.clear_metered_sink();
                     pf_manager.close_all("ws_disconnected").await;
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
@@ -538,6 +542,7 @@ pub async fn run_ws_loop_with_state(
 
                 loop {
                     tokio::select! {
+                        biased;
                         changed = shutdown_rx.changed() => {
                             if changed.is_ok() && *shutdown_rx.borrow() {
                                 let _ = auth_tx.send(false);
@@ -546,6 +551,7 @@ pub async fn run_ws_loop_with_state(
                                 let _ = ws_sink.close().await;
                                 exec_worker.cancel_all().await;
                                 terminal_manager.close_all("shutdown").await;
+                                terminal_manager.clear_metered_sink();
                                 pf_manager.close_all("shutdown").await;
                                 upgrader.wait_idle().await;
                                 return ConnectionExitReason::Shutdown;
@@ -601,6 +607,7 @@ pub async fn run_ws_loop_with_state(
                                     |cur| Some(cur.saturating_sub(text_len)),
                                 );
                                 pf_manager.notify_ws_flushed();
+                                terminal_manager.notify_ws_flushed();
                             }
                             if !*auth_rx.borrow() {
                                 continue;
@@ -609,6 +616,17 @@ pub async fn run_ws_loop_with_state(
                                 let _ = auth_tx.send(false);
                                 break;
                             }
+                        }
+                        Some(term_outbound) = pty_out_rx.recv() => {
+                            if !*auth_rx.borrow() {
+                                continue;
+                            }
+                            let text = term_outbound.payload.to_string();
+                            if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                                let _ = auth_tx.send(false);
+                                break;
+                            }
+                            drop(term_outbound);
                         }
                         _ = hb_interval.tick() => {
                             let _ = write_liveness_lease(&cfg);

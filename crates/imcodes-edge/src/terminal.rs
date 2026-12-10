@@ -4,9 +4,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use tokio::sync::{mpsc, watch, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::Duration;
 
 pub const MACHINE_TERMINAL_CAPABILITY: &str = "machine.terminal.v1";
@@ -22,10 +22,165 @@ pub const TERMINAL_INPUT_QUEUE_CAPACITY: usize = 256;
 pub const TERMINAL_MAX_ID_LEN: usize = 64;
 pub const TERMINAL_MAX_CWD_BYTES: usize = 4_096;
 pub const POST_EXIT_READER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+pub const TERMINAL_OUTPUT_MAX_BUFFERED_BYTES_PER_SESSION: usize = 512 * 1024;
+pub const TERMINAL_OUTPUT_MAX_BUFFERED_BYTES_TOTAL: usize = 2 * 1024 * 1024;
+pub const TERMINAL_BACKPRESSURE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_ALL_JOIN_TIMEOUT: Duration = Duration::from_secs(4);
+const TEARDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const WRITER_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug)]
+pub struct MeteredTerminalFrame {
+    pub payload: Value,
+    _permit: Option<OutputPermit>,
+}
+
+impl MeteredTerminalFrame {
+    pub fn control(payload: Value) -> Self {
+        Self {
+            payload,
+            _permit: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OutboundGateState {
+    total_bytes: usize,
+    per_session: HashMap<String, usize>,
+}
+
+#[derive(Debug)]
+struct TerminalOutboundGate {
+    session_limit: usize,
+    total_limit: usize,
+    wait_timeout: Duration,
+    ws_buffered_bytes: StdMutex<Option<Arc<AtomicUsize>>>,
+    state: StdMutex<OutboundGateState>,
+    cvar: Condvar,
+}
+
+impl TerminalOutboundGate {
+    fn new(session_limit: usize, total_limit: usize, wait_timeout: Duration) -> Self {
+        Self {
+            session_limit,
+            total_limit,
+            wait_timeout,
+            ws_buffered_bytes: StdMutex::new(None),
+            state: StdMutex::new(OutboundGateState {
+                total_bytes: 0,
+                per_session: HashMap::new(),
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn set_ws_buffered_bytes(&self, ws_buffered: Option<Arc<AtomicUsize>>) {
+        if let Ok(mut guard) = self.ws_buffered_bytes.lock() {
+            *guard = ws_buffered;
+        }
+        self.cvar.notify_all();
+    }
+
+    fn current_ws_buffered(&self) -> usize {
+        self.ws_buffered_bytes
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.load(Ordering::Acquire)))
+            .unwrap_or(0)
+    }
+
+    fn wake_all(&self) {
+        self.cvar.notify_all();
+    }
+
+    fn reserve_or_wait(
+        self: &Arc<Self>,
+        terminal_id: &str,
+        bytes: usize,
+        stop_reader: &AtomicBool,
+        auth_rx: &watch::Receiver<bool>,
+    ) -> Result<OutputPermit, ReserveError> {
+        let deadline = std::time::Instant::now() + self.wait_timeout;
+        let mut guard = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return Err(ReserveError::Stopped),
+        };
+        loop {
+            if stop_reader.load(Ordering::Acquire) || !*auth_rx.borrow() {
+                return Err(ReserveError::Stopped);
+            }
+            let session_cur = guard.per_session.get(terminal_id).copied().unwrap_or(0);
+            let ws_cur = self.current_ws_buffered();
+            let would_exceed_session = session_cur.saturating_add(bytes) > self.session_limit;
+            let would_exceed_total =
+                guard.total_bytes.saturating_add(ws_cur).saturating_add(bytes) > self.total_limit;
+            if !would_exceed_session && !would_exceed_total {
+                guard.total_bytes = guard.total_bytes.saturating_add(bytes);
+                guard
+                    .per_session
+                    .insert(terminal_id.to_string(), session_cur.saturating_add(bytes));
+                return Ok(OutputPermit {
+                    gate: Arc::clone(self),
+                    terminal_id: terminal_id.to_string(),
+                    bytes,
+                });
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(ReserveError::Backpressure);
+            }
+            let step = (deadline - now).min(Duration::from_millis(50));
+            let (next_guard, _) = match self.cvar.wait_timeout(guard, step) {
+                Ok(pair) => pair,
+                Err(_) => return Err(ReserveError::Stopped),
+            };
+            guard = next_guard;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OutputPermit {
+    gate: Arc<TerminalOutboundGate>,
+    terminal_id: String,
+    bytes: usize,
+}
+
+impl Drop for OutputPermit {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.gate.state.lock() {
+            guard.total_bytes = guard.total_bytes.saturating_sub(self.bytes);
+            if let Some(cur) = guard.per_session.get_mut(&self.terminal_id) {
+                *cur = cur.saturating_sub(self.bytes);
+                if *cur == 0 {
+                    guard.per_session.remove(&self.terminal_id);
+                }
+            }
+        }
+        self.gate.cvar.notify_all();
+    }
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum ReserveError {
+    Stopped,
+    Backpressure,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum ReaderStopReason {
+    Eof,
+    IoError,
+    Backpressure,
+}
 
 #[derive(Debug, Clone)]
 pub struct MachineTerminalManager {
     sessions: Arc<Mutex<HashMap<String, SessionSlot>>>,
+    tasks: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    metered_sink: Arc<StdMutex<Option<mpsc::UnboundedSender<MeteredTerminalFrame>>>>,
+    outbound_gate: Arc<TerminalOutboundGate>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,9 +204,55 @@ impl Default for MachineTerminalManager {
 
 impl MachineTerminalManager {
     pub fn new() -> Self {
+        Self::with_limits(
+            TERMINAL_OUTPUT_MAX_BUFFERED_BYTES_PER_SESSION,
+            TERMINAL_OUTPUT_MAX_BUFFERED_BYTES_TOTAL,
+            TERMINAL_BACKPRESSURE_WAIT_TIMEOUT,
+        )
+    }
+
+    pub fn with_limits(
+        session_limit: usize,
+        total_limit: usize,
+        backpressure_timeout: Duration,
+    ) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+            metered_sink: Arc::new(StdMutex::new(None)),
+            outbound_gate: Arc::new(TerminalOutboundGate::new(
+                session_limit,
+                total_limit,
+                backpressure_timeout,
+            )),
         }
+    }
+
+    pub fn bind_metered_sink(
+        &self,
+        pty_tx: mpsc::UnboundedSender<MeteredTerminalFrame>,
+        ws_buffered_bytes: Arc<AtomicUsize>,
+    ) {
+        if let Ok(mut guard) = self.metered_sink.lock() {
+            *guard = Some(pty_tx);
+        }
+        self.outbound_gate.set_ws_buffered_bytes(Some(ws_buffered_bytes));
+    }
+
+    pub fn clear_metered_sink(&self) {
+        if let Ok(mut guard) = self.metered_sink.lock() {
+            *guard = None;
+        }
+        self.outbound_gate.set_ws_buffered_bytes(None);
+    }
+
+    fn current_metered_sink(&self) -> Option<mpsc::UnboundedSender<MeteredTerminalFrame>> {
+        self.metered_sink.lock().ok().and_then(|g| g.clone())
+    }
+
+    #[allow(dead_code)]
+    pub fn notify_ws_flushed(&self) {
+        self.outbound_gate.wake_all();
     }
 
     #[allow(dead_code)]
@@ -73,6 +274,20 @@ impl MachineTerminalManager {
                     let _ = handle.close_tx.send(Some(reason.to_string()));
                 }
             }
+        }
+        self.outbound_gate.wake_all();
+
+        let handles: Vec<(String, tokio::task::JoinHandle<()>)> = {
+            let mut tasks = self.tasks.lock().await;
+            tasks.drain().collect()
+        };
+        let deadline = tokio::time::Instant::now() + CLOSE_ALL_JOIN_TIMEOUT;
+        for (_, mut handle) in handles {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(rem, &mut handle).await;
         }
     }
 
@@ -256,10 +471,14 @@ impl MachineTerminalManager {
 
         let manager = self.clone();
         let tid = terminal_id.clone();
+        let tid_task = terminal_id.clone();
         let req_id_clone = request_id.clone();
         let shell_label = resolved_shell.label.clone();
+        let metered_sink = self.current_metered_sink();
+        let gate = Arc::clone(&self.outbound_gate);
 
-        tokio::spawn(async move {
+        let mut tasks_guard = self.tasks.lock().await;
+        let supervisor = tokio::spawn(async move {
             let spawn_res = tokio::task::spawn_blocking(move || {
                 spawn_pty_session(&resolved_shell, cwd.as_deref(), cols, rows)
             })
@@ -269,6 +488,7 @@ impl MachineTerminalManager {
                 Ok(Ok(s)) => s,
                 Ok(Err((code, msg))) => {
                     manager.sessions.lock().await.remove(&tid);
+                    manager.tasks.lock().await.remove(&tid);
                     send_error(
                         &outbound_tx,
                         &auth_rx,
@@ -281,6 +501,7 @@ impl MachineTerminalManager {
                 }
                 Err(e) => {
                     manager.sessions.lock().await.remove(&tid);
+                    manager.tasks.lock().await.remove(&tid);
                     send_error(
                         &outbound_tx,
                         &auth_rx,
@@ -294,8 +515,9 @@ impl MachineTerminalManager {
             };
 
             if *cancel_open_rx.borrow() || !*auth_rx.borrow() {
-                spawned.terminate_sync();
+                let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
                 manager.sessions.lock().await.remove(&tid);
+                manager.tasks.lock().await.remove(&tid);
                 return;
             }
 
@@ -311,8 +533,9 @@ impl MachineTerminalManager {
                 let mut map = manager.sessions.lock().await;
                 if *cancel_open_rx.borrow() || !*auth_rx.borrow() || !map.contains_key(&tid) {
                     drop(map);
-                    spawned.terminate_sync();
+                    let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
                     manager.sessions.lock().await.remove(&tid);
+                    manager.tasks.lock().await.remove(&tid);
                     return;
                 }
                 map.insert(tid.clone(), SessionSlot::Active(handle));
@@ -332,12 +555,13 @@ impl MachineTerminalManager {
                 opened["requestId"] = json!(req);
             }
             if *auth_rx.borrow() && outbound_tx.send(opened).is_err() {
-                spawned.terminate_sync();
                 manager.sessions.lock().await.remove(&tid);
+                let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
+                manager.tasks.lock().await.remove(&tid);
                 return;
             }
 
-            // Start I/O threads strictly AFTER sending `machine.terminal.opened`
+            // Start I/O workers strictly AFTER sending `machine.terminal.opened`
             // so initial prompt output never races ahead of `opened`.
             let reader_file = spawned.reader.take().expect("pty reader present");
             let mut writer_file = spawned.writer.take().expect("pty writer present");
@@ -345,62 +569,107 @@ impl MachineTerminalManager {
             let resizer_for_kill = Arc::clone(&spawned.resizer);
             let kill_handle = spawned.killer.take().expect("pty killer present");
 
-            let writer_task = tokio::task::spawn_blocking(move || {
+            let mut writer_task = Some(tokio::task::spawn_blocking(move || {
                 while let Some(chunk) = input_rx.blocking_recv() {
                     if writer_file.write_all(&chunk).is_err() {
                         break;
                     }
                     let _ = writer_file.flush();
                 }
-            });
+                drop(writer_file);
+            }));
 
             let output_seq = Arc::new(AtomicU64::new(0));
             let stop_reader = Arc::new(AtomicBool::new(false));
             let stop_reader_flag = Arc::clone(&stop_reader);
             let tid_out = tid.clone();
             let out_tx_reader = outbound_tx.clone();
+            let metered_reader = metered_sink.clone();
+            let gate_reader = Arc::clone(&gate);
             let auth_rx_reader = auth_rx.clone();
-            let mut reader_task = tokio::task::spawn_blocking(move || {
+            let (reader_done_tx, mut reader_done_rx) = oneshot::channel::<ReaderStopReason>();
+
+            let mut reader_task = Some(tokio::task::spawn_blocking(move || {
                 let mut reader = reader_file;
                 let mut buf = vec![0u8; TERMINAL_OUTPUT_CHUNK_BYTES];
-                loop {
-                    if stop_reader_flag.load(Ordering::Relaxed) {
-                        break;
+                let reason = loop {
+                    if stop_reader_flag.load(Ordering::Acquire) || !*auth_rx_reader.borrow() {
+                        break ReaderStopReason::Eof;
                     }
                     match reader.read(&mut buf) {
-                        Ok(0) => break,
+                        Ok(0) => break ReaderStopReason::Eof,
                         Ok(n) => {
-                            if !*auth_rx_reader.borrow() {
-                                break;
+                            if stop_reader_flag.load(Ordering::Acquire) || !*auth_rx_reader.borrow()
+                            {
+                                break ReaderStopReason::Eof;
                             }
                             let seq = output_seq.fetch_add(1, Ordering::Relaxed) + 1;
                             let encoded = BASE64.encode(&buf[..n]);
-                            if out_tx_reader
-                                .send(json!({
-                                    "type": "machine.terminal.output",
-                                    "terminalId": tid_out,
-                                    "data": encoded,
-                                    "seq": seq,
-                                }))
-                                .is_err()
-                            {
-                                break;
+                            let frame = json!({
+                                "type": "machine.terminal.output",
+                                "terminalId": tid_out,
+                                "data": encoded,
+                                "seq": seq,
+                            });
+                            if let Some(ref pty_tx) = metered_reader {
+                                let charge = encoded.len().saturating_add(96);
+                                match gate_reader.reserve_or_wait(
+                                    &tid_out,
+                                    charge,
+                                    &stop_reader_flag,
+                                    &auth_rx_reader,
+                                ) {
+                                    Ok(permit) => {
+                                        if pty_tx
+                                            .send(MeteredTerminalFrame {
+                                                payload: frame,
+                                                _permit: Some(permit),
+                                            })
+                                            .is_err()
+                                        {
+                                            break ReaderStopReason::IoError;
+                                        }
+                                    }
+                                    Err(ReserveError::Backpressure) => {
+                                        break ReaderStopReason::Backpressure;
+                                    }
+                                    Err(ReserveError::Stopped) => {
+                                        break ReaderStopReason::Eof;
+                                    }
+                                }
+                            } else if out_tx_reader.send(frame).is_err() {
+                                break ReaderStopReason::IoError;
                             }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
+                        Err(_) => break ReaderStopReason::IoError,
                     }
+                };
+                let _ = reader_done_tx.send(reason);
+            }));
+
+            auth_rx.mark_unchanged();
+            let mut wait_task = Some(tokio::task::spawn_blocking(move || child_wait.wait()));
+
+            enum TerminationOrigin {
+                ChildExited(ExitStatusInfo),
+                ReaderEnded(ReaderStopReason),
+                CloseRequested(Option<String>),
+                AuthChanged(bool),
+            }
+
+            let origin = tokio::select! {
+                wait_res = async {
+                    match wait_task.as_mut() {
+                        Some(h) => h.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    wait_task = None;
+                    TerminationOrigin::ChildExited(wait_res.unwrap_or_default())
                 }
-            });
-
-            let mut wait_task = tokio::task::spawn_blocking(move || child_wait.wait());
-
-            let (exit_status, close_reason): (Option<ExitStatusInfo>, Option<String>) = tokio::select! {
-                wait_res = &mut wait_task => {
-                    let info = wait_res.unwrap_or_default();
-                    // Allow remaining buffered PTY bytes to flush before `exit`.
-                    let _ = tokio::time::timeout(POST_EXIT_READER_DRAIN_TIMEOUT, &mut reader_task).await;
-                    (Some(info), None)
+                reader_res = &mut reader_done_rx => {
+                    TerminationOrigin::ReaderEnded(reader_res.unwrap_or(ReaderStopReason::IoError))
                 }
                 changed = close_rx.changed() => {
                     let reason = if changed.is_ok() {
@@ -408,38 +677,109 @@ impl MachineTerminalManager {
                     } else {
                         Some("closed".to_string())
                     };
-                    stop_reader.store(true, Ordering::Relaxed);
-                    resizer_for_kill.close_handle();
-                    let _ = tokio::task::spawn_blocking(move || kill_handle.kill()).await;
-                    let info = tokio::time::timeout(Duration::from_secs(2), &mut wait_task)
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok());
-                    let _ = tokio::time::timeout(POST_EXIT_READER_DRAIN_TIMEOUT, &mut reader_task).await;
-                    (info, reason)
+                    TerminationOrigin::CloseRequested(reason)
                 }
-                changed = auth_rx.changed() => {
-                    if changed.is_ok() && !*auth_rx.borrow() {
-                        stop_reader.store(true, Ordering::Relaxed);
-                        resizer_for_kill.close_handle();
-                        let _ = tokio::task::spawn_blocking(move || kill_handle.kill()).await;
-                        let _ = tokio::time::timeout(Duration::from_secs(2), &mut wait_task).await;
-                        let _ = tokio::time::timeout(POST_EXIT_READER_DRAIN_TIMEOUT, &mut reader_task).await;
-                        (None, Some("authority_revoked".to_string()))
-                    } else {
-                        stop_reader.store(true, Ordering::Relaxed);
-                        resizer_for_kill.close_handle();
-                        let _ = tokio::task::spawn_blocking(move || kill_handle.kill()).await;
-                        (None, Some("auth_channel_closed".to_string()))
-                    }
+                revoked = wait_for_auth_loss(&mut auth_rx) => {
+                    TerminationOrigin::AuthChanged(revoked)
                 }
             };
 
-            stop_reader.store(true, Ordering::Relaxed);
-            resizer_for_kill.close_handle();
-            drop(writer_task);
-
+            // Remove session entry immediately so writer_task sees input_rx close
+            // and handle_input rejects subsequent frames without races.
             manager.sessions.lock().await.remove(&tid);
+
+            let (exit_status, close_reason): (Option<ExitStatusInfo>, Option<String>) = match origin
+            {
+                TerminationOrigin::ChildExited(info) => {
+                    // Briefly drain trailing buffered PTY bytes before reaping descendants/PTY handle.
+                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
+                    let r_kill = Arc::clone(&resizer_for_kill);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        kill_handle.kill(&r_kill);
+                        r_kill.close_handle();
+                    })
+                    .await;
+                    gate.wake_all();
+                    let _ = join_with_timeout(&mut writer_task, WRITER_JOIN_TIMEOUT).await;
+                    stop_reader.store(true, Ordering::Release);
+                    gate.wake_all();
+                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
+                    (Some(info), None)
+                }
+                TerminationOrigin::ReaderEnded(stop_why) => {
+                    if stop_why == ReaderStopReason::Backpressure {
+                        stop_reader.store(true, Ordering::Release);
+                        gate.wake_all();
+                        send_error(
+                            &outbound_tx,
+                            &auth_rx,
+                            Some(&tid),
+                            None,
+                            "output_backpressure",
+                            Some("terminal output backpressure limit exceeded"),
+                        );
+                    }
+                    let r_kill = Arc::clone(&resizer_for_kill);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        kill_handle.kill(&r_kill);
+                        r_kill.close_handle();
+                    })
+                    .await;
+                    let _ = join_with_timeout(&mut writer_task, WRITER_JOIN_TIMEOUT).await;
+                    let info = join_with_timeout(&mut wait_task, TEARDOWN_WAIT_TIMEOUT).await;
+                    stop_reader.store(true, Ordering::Release);
+                    gate.wake_all();
+                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
+                    let reason = match stop_why {
+                        ReaderStopReason::Backpressure => Some("output_backpressure".to_string()),
+                        ReaderStopReason::Eof => Some("eof".to_string()),
+                        ReaderStopReason::IoError => Some("io_error".to_string()),
+                    };
+                    (info, reason)
+                }
+                TerminationOrigin::CloseRequested(reason) => {
+                    gate.wake_all();
+                    let r_kill = Arc::clone(&resizer_for_kill);
+                    // Kill descendants FIRST and close PTY handle on a blocking thread while
+                    // reader_task is still able to drain (avoids ConPTY ClosePseudoConsole deadlock).
+                    let _ = tokio::task::spawn_blocking(move || {
+                        kill_handle.kill(&r_kill);
+                        r_kill.close_handle();
+                    })
+                    .await;
+                    let _ = join_with_timeout(&mut writer_task, WRITER_JOIN_TIMEOUT).await;
+                    let info = join_with_timeout(&mut wait_task, TEARDOWN_WAIT_TIMEOUT).await;
+                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
+                    stop_reader.store(true, Ordering::Release);
+                    gate.wake_all();
+                    let _ = join_with_timeout(&mut reader_task, Duration::from_millis(100)).await;
+                    (info, reason)
+                }
+                TerminationOrigin::AuthChanged(revoked) => {
+                    stop_reader.store(true, Ordering::Release);
+                    gate.wake_all();
+                    let r_kill = Arc::clone(&resizer_for_kill);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        kill_handle.kill(&r_kill);
+                        r_kill.close_handle();
+                    })
+                    .await;
+                    let _ = join_with_timeout(&mut writer_task, WRITER_JOIN_TIMEOUT).await;
+                    let _ = join_with_timeout(&mut wait_task, TEARDOWN_WAIT_TIMEOUT).await;
+                    let _ = join_with_timeout(&mut reader_task, POST_EXIT_READER_DRAIN_TIMEOUT).await;
+                    (
+                        None,
+                        Some(
+                            if revoked {
+                                "authority_revoked"
+                            } else {
+                                "auth_channel_closed"
+                            }
+                            .to_string(),
+                        ),
+                    )
+                }
+            };
 
             if *auth_rx.borrow() {
                 let mut exit_frame = json!({
@@ -453,9 +793,16 @@ impl MachineTerminalManager {
                 if let Some(reason) = close_reason {
                     exit_frame["reason"] = json!(reason);
                 }
-                let _ = outbound_tx.send(exit_frame);
+                if let Some(ref pty_tx) = metered_sink {
+                    let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
+                } else {
+                    let _ = outbound_tx.send(exit_frame);
+                }
             }
+
+            manager.tasks.lock().await.remove(&tid);
         });
+        tasks_guard.insert(tid_task, supervisor);
     }
 
     async fn handle_input(
@@ -510,15 +857,28 @@ impl MachineTerminalManager {
         let slot = { self.sessions.lock().await.get(terminal_id).cloned() };
         match slot {
             Some(SessionSlot::Active(handle)) => {
-                if handle.input_tx.try_send(decoded).is_err() {
-                    send_error(
-                        &outbound_tx,
-                        &auth_rx,
-                        Some(terminal_id),
-                        None,
-                        "io_error",
-                        Some("terminal input channel closed or saturated"),
-                    );
+                match handle.input_tx.try_send(decoded) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        send_error(
+                            &outbound_tx,
+                            &auth_rx,
+                            Some(terminal_id),
+                            None,
+                            "busy",
+                            Some("terminal input queue is saturated"),
+                        );
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        send_error(
+                            &outbound_tx,
+                            &auth_rx,
+                            Some(terminal_id),
+                            None,
+                            "io_error",
+                            Some("terminal input channel closed"),
+                        );
+                    }
                 }
             }
             Some(SessionSlot::Opening { .. }) => {
@@ -655,11 +1015,40 @@ impl MachineTerminalManager {
             }
             Some(SessionSlot::Active(handle)) => {
                 let _ = handle.close_tx.send(Some(reason));
+                self.outbound_gate.wake_all();
             }
-            None => {
-                // Idempotent close; ignore or emit exit only when active.
-            }
+            None => {}
         }
+    }
+}
+
+async fn wait_for_auth_loss(auth_rx: &mut watch::Receiver<bool>) -> bool {
+    if !*auth_rx.borrow_and_update() {
+        return true;
+    }
+    loop {
+        match auth_rx.changed().await {
+            Ok(()) => {
+                if !*auth_rx.borrow_and_update() {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+async fn join_with_timeout<T>(
+    slot: &mut Option<tokio::task::JoinHandle<T>>,
+    dur: Duration,
+) -> Option<T> {
+    let handle = slot.as_mut()?;
+    match tokio::time::timeout(dur, handle).await {
+        Ok(res) => {
+            *slot = None;
+            res.ok()
+        }
+        Err(_) => None,
     }
 }
 
@@ -824,10 +1213,10 @@ struct SpawnedPty {
 
 impl SpawnedPty {
     fn terminate_sync(&mut self) {
-        self.resizer.close_handle();
         if let Some(killer) = self.killer.take() {
-            killer.kill();
+            killer.kill(&self.resizer);
         }
+        self.resizer.close_handle();
         if let Some(mut waiter) = self.waiter.take() {
             let _ = waiter.wait();
         }
@@ -839,7 +1228,7 @@ trait ChildWaiter: Send {
 }
 
 trait ChildKiller: Send {
-    fn kill(self: Box<Self>);
+    fn kill(self: Box<Self>, resizer: &PtyResizer);
 }
 
 #[cfg(unix)]
@@ -874,6 +1263,17 @@ mod platform_pty {
             Ok(())
         }
 
+        pub fn foreground_pgid(&self) -> Option<libc::pid_t> {
+            let guard = self.fd.lock().ok()?;
+            let fd = guard.as_ref()?.as_raw_fd();
+            let pgid = unsafe { libc::tcgetpgrp(fd) };
+            if pgid > 0 {
+                Some(pgid)
+            } else {
+                None
+            }
+        }
+
         pub fn close_handle(&self) {
             if let Ok(mut guard) = self.fd.lock() {
                 let _ = guard.take();
@@ -899,45 +1299,129 @@ mod platform_pty {
         pid: u32,
     }
 
+    #[cfg(target_os = "linux")]
+    fn collect_session_pids_linux(session_id: i32) -> Vec<i32> {
+        let mut pids = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return pids;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(pid) = name_str.parse::<i32>() else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            // `/proc/<pid>/stat`: `pid (comm with spaces) state ppid pgrp session ...`
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let after = stat.get(rparen + 2..).unwrap_or("");
+            let mut fields = after.split_whitespace();
+            let _state = fields.next();
+            let _ppid = fields.next();
+            let _pgrp = fields.next();
+            if let Some(Ok(sid)) = fields.next().map(|s| s.parse::<i32>()) {
+                if sid == session_id {
+                    pids.push(pid);
+                }
+            }
+        }
+        pids
+    }
+
     impl ChildKiller for UnixChildKiller {
-        fn kill(self: Box<Self>) {
+        fn kill(self: Box<Self>, resizer: &PtyResizer) {
+            let sid = self.pid as libc::pid_t;
+            // Capture the PTY foreground job-control PGID before closing master fd.
+            let fg_pgid = resizer.foreground_pgid();
+            #[cfg(target_os = "linux")]
+            let session_pids = collect_session_pids_linux(sid as i32);
+
             unsafe {
-                libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
-                libc::kill(self.pid as libc::pid_t, libc::SIGKILL);
+                if let Some(fg) = fg_pgid {
+                    if fg != sid {
+                        libc::kill(-fg, libc::SIGKILL);
+                    }
+                }
+                libc::kill(-sid, libc::SIGKILL);
+                libc::kill(sid, libc::SIGKILL);
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                for p in session_pids {
+                    if p > 0 {
+                        unsafe {
+                            libc::kill(p as libc::pid_t, libc::SIGKILL);
+                        }
+                    }
+                }
             }
         }
     }
 
-    fn set_cloexec(fd: libc::c_int) {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
+    #[cfg(target_os = "linux")]
+    fn open_pty_pair_cloexec(ws: &libc::winsize) -> Result<(OwnedFd, OwnedFd), (&'static str, String)> {
+        let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        if master_raw < 0 {
+            return Err((
+                "spawn_failed",
+                format!("posix_openpt failed: {}", std::io::Error::last_os_error()),
+            ));
         }
+        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
+        if unsafe { libc::grantpt(master_fd.as_raw_fd()) } != 0 {
+            return Err((
+                "spawn_failed",
+                format!("grantpt failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        if unsafe { libc::unlockpt(master_fd.as_raw_fd()) } != 0 {
+            return Err((
+                "spawn_failed",
+                format!("unlockpt failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        let mut name_buf = [0 as libc::c_char; 256];
+        if unsafe { libc::ptsname_r(master_fd.as_raw_fd(), name_buf.as_mut_ptr(), name_buf.len()) } != 0 {
+            return Err((
+                "spawn_failed",
+                format!("ptsname_r failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        let slave_raw = unsafe {
+            libc::open(
+                name_buf.as_ptr(),
+                libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+            )
+        };
+        if slave_raw < 0 {
+            return Err((
+                "spawn_failed",
+                format!("open slave pty failed: {}", std::io::Error::last_os_error()),
+            ));
+        }
+        let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+        let _ = unsafe { libc::ioctl(master_fd.as_raw_fd(), libc::TIOCSWINSZ as _, ws) };
+        Ok((master_fd, slave_fd))
     }
 
-    pub fn spawn(
-        shell: &ShellSpec,
-        cwd: Option<&str>,
-        cols: u16,
-        rows: u16,
-    ) -> Result<SpawnedPty, (&'static str, String)> {
+    #[cfg(not(target_os = "linux"))]
+    fn open_pty_pair_cloexec(ws: &libc::winsize) -> Result<(OwnedFd, OwnedFd), (&'static str, String)> {
         let mut master_raw: libc::c_int = -1;
         let mut slave_raw: libc::c_int = -1;
-        let ws = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
         let rc = unsafe {
             libc::openpty(
                 &mut master_raw,
                 &mut slave_raw,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &ws,
+                ws,
             )
         };
         if rc != 0 {
@@ -946,12 +1430,33 @@ mod platform_pty {
                 format!("openpty failed: {}", std::io::Error::last_os_error()),
             ));
         }
+        unsafe {
+            for fd in [master_raw, slave_raw] {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Ok((
+            unsafe { OwnedFd::from_raw_fd(master_raw) },
+            unsafe { OwnedFd::from_raw_fd(slave_raw) },
+        ))
+    }
 
-        set_cloexec(master_raw);
-        set_cloexec(slave_raw);
-
-        let master_fd = unsafe { OwnedFd::from_raw_fd(master_raw) };
-        let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+    pub fn spawn(
+        shell: &ShellSpec,
+        cwd: Option<&str>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SpawnedPty, (&'static str, String)> {
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        let (master_fd, slave_fd) = open_pty_pair_cloexec(&ws)?;
 
         let reader_fd = master_fd
             .try_clone()
@@ -1028,8 +1533,69 @@ mod platform_pty {
     }
 }
 
+/// Transactional JobObject + CREATE_SUSPENDED + Assign + Resume helper so Windows
+/// process ownership failures ALWAYS roll back and terminate the child process.
+#[cfg(any(windows, test))]
+mod win_job_tx {
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct JobTxHandles<H> {
+        pub job: H,
+        pub process: H,
+    }
+
+    pub fn run_job_transaction<H, E, Cj, Sj, Sp, Asg, Res, Term, Cls>(
+        mut create_and_configure_job: Cj,
+        mut set_job_limits: Sj,
+        mut spawn_suspended: Sp,
+        mut assign_job: Asg,
+        mut resume_thread: Res,
+        mut terminate_process: Term,
+        mut close_handle: Cls,
+    ) -> Result<JobTxHandles<H>, E>
+    where
+        H: Copy,
+        Cj: FnMut() -> Result<H, E>,
+        Sj: FnMut(H) -> Result<(), E>,
+        Sp: FnMut() -> Result<(H, H), E>,
+        Asg: FnMut(H, H) -> Result<(), E>,
+        Res: FnMut(H) -> Result<(), E>,
+        Term: FnMut(H),
+        Cls: FnMut(H),
+    {
+        let job = create_and_configure_job()?;
+        if let Err(err) = set_job_limits(job) {
+            close_handle(job);
+            return Err(err);
+        }
+        let (process, thread) = match spawn_suspended() {
+            Ok(pair) => pair,
+            Err(err) => {
+                close_handle(job);
+                return Err(err);
+            }
+        };
+        if let Err(err) = assign_job(job, process) {
+            terminate_process(process);
+            close_handle(thread);
+            close_handle(process);
+            close_handle(job);
+            return Err(err);
+        }
+        if let Err(err) = resume_thread(thread) {
+            terminate_process(process);
+            close_handle(thread);
+            close_handle(process);
+            close_handle(job);
+            return Err(err);
+        }
+        close_handle(thread);
+        Ok(JobTxHandles { job, process })
+    }
+}
+
 #[cfg(windows)]
 mod platform_pty {
+    use super::win_job_tx::run_job_transaction;
     use super::*;
     use std::collections::BTreeMap;
     use std::ffi::c_void;
@@ -1046,6 +1612,7 @@ mod platform_pty {
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
     const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
+    const CREATE_SUSPENDED: DWORD = 0x0000_0004;
     const INFINITE: DWORD = 0xFFFF_FFFF;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
@@ -1182,6 +1749,7 @@ mod platform_pty {
             lp_startup_info: *const STARTUPINFOW,
             lp_process_information: *mut PROCESS_INFORMATION,
         ) -> BOOL;
+        fn ResumeThread(h_thread: HANDLE) -> DWORD;
         fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: DWORD) -> DWORD;
         fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut DWORD) -> BOOL;
         fn CreateJobObjectW(
@@ -1261,7 +1829,7 @@ mod platform_pty {
 
     struct WinChildWaiter {
         process: OwnedHandle,
-        _job: Option<OwnedHandle>,
+        _job: OwnedHandle,
     }
 
     impl ChildWaiter for WinChildWaiter {
@@ -1283,17 +1851,15 @@ mod platform_pty {
 
     struct WinChildKiller {
         process: HANDLE,
-        job: Option<HANDLE>,
+        job: HANDLE,
     }
     unsafe impl Send for WinChildKiller {}
 
     impl ChildKiller for WinChildKiller {
-        fn kill(self: Box<Self>) {
+        fn kill(self: Box<Self>, _resizer: &PtyResizer) {
             unsafe {
-                if let Some(job) = self.job {
-                    if !job.is_null() {
-                        TerminateJobObject(job, 1);
-                    }
+                if !self.job.is_null() {
+                    TerminateJobObject(self.job, 1);
                 }
                 if !self.process.is_null() {
                     TerminateProcess(self.process, 1);
@@ -1449,45 +2015,102 @@ mod platform_pty {
             si.startup_info.cb = std::mem::size_of::<STARTUPINFOEXW>() as DWORD;
             si.lp_attribute_list = attr_ptr;
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+            let mut spawned_pid: DWORD = 0;
 
-            if CreateProcessW(
-                ptr::null(),
-                cmdline_w.as_mut_ptr(),
-                ptr::null(),
-                ptr::null(),
-                0,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
-                env_block.as_ptr() as *const c_void,
-                cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-                &si.startup_info,
-                &mut pi,
-            ) == 0
-            {
-                return Err((
-                    "spawn_failed",
-                    format!("CreateProcessW failed: {}", std::io::Error::last_os_error()),
-                ));
-            }
-            if !pi.h_thread.is_null() {
-                CloseHandle(pi.h_thread);
-            }
+            let tx = run_job_transaction(
+                || {
+                    let job = CreateJobObjectW(ptr::null(), ptr::null());
+                    if job.is_null() {
+                        Err((
+                            "spawn_failed",
+                            format!("CreateJobObjectW failed: {}", std::io::Error::last_os_error()),
+                        ))
+                    } else {
+                        Ok(job)
+                    }
+                },
+                |job| {
+                    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+                    limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    if SetInformationJobObject(
+                        job,
+                        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                        &limits as *const _ as *const c_void,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
+                    ) == 0
+                    {
+                        Err((
+                            "spawn_failed",
+                            format!(
+                                "SetInformationJobObject failed: {}",
+                                std::io::Error::last_os_error()
+                            ),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    if CreateProcessW(
+                        ptr::null(),
+                        cmdline_w.as_mut_ptr(),
+                        ptr::null(),
+                        ptr::null(),
+                        0,
+                        EXTENDED_STARTUPINFO_PRESENT
+                            | CREATE_UNICODE_ENVIRONMENT
+                            | CREATE_SUSPENDED,
+                        env_block.as_ptr() as *const c_void,
+                        cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                        &si.startup_info,
+                        &mut pi,
+                    ) == 0
+                    {
+                        Err((
+                            "spawn_failed",
+                            format!("CreateProcessW failed: {}", std::io::Error::last_os_error()),
+                        ))
+                    } else {
+                        spawned_pid = pi.dw_process_id;
+                        Ok((pi.h_process, pi.h_thread))
+                    }
+                },
+                |job, process| {
+                    if AssignProcessToJobObject(job, process) == 0 {
+                        Err((
+                            "spawn_failed",
+                            format!(
+                                "AssignProcessToJobObject failed: {}",
+                                std::io::Error::last_os_error()
+                            ),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |thread| {
+                    if ResumeThread(thread) == u32::MAX {
+                        Err((
+                            "spawn_failed",
+                            format!("ResumeThread failed: {}", std::io::Error::last_os_error()),
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |process| {
+                    TerminateProcess(process, 1);
+                    WaitForSingleObject(process, 2_000);
+                },
+                |handle| {
+                    if !handle.is_null() {
+                        CloseHandle(handle);
+                    }
+                },
+            )?;
 
-            let proc_guard = OwnedHandle(pi.h_process);
-            let job_handle = CreateJobObjectW(ptr::null(), ptr::null());
-            let job_guard = if !job_handle.is_null() {
-                let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let _ = SetInformationJobObject(
-                    job_handle,
-                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-                    &limits as *const _ as *const c_void,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as DWORD,
-                );
-                let _ = AssignProcessToJobObject(job_handle, proc_guard.0);
-                Some(OwnedHandle(job_handle))
-            } else {
-                None
-            };
+            let job_guard = OwnedHandle(tx.job);
+            let proc_guard = OwnedHandle(tx.process);
 
             let out_read_raw = out_read_guard.0;
             std::mem::forget(out_read_guard);
@@ -1496,11 +2119,11 @@ mod platform_pty {
 
             let killer = Box::new(WinChildKiller {
                 process: proc_guard.0,
-                job: job_guard.as_ref().map(|j| j.0),
+                job: job_guard.0,
             });
 
             Ok(SpawnedPty {
-                pid: Some(pi.dw_process_id),
+                pid: Some(spawned_pid),
                 reader: Some(Box::new(std::fs::File::from_raw_handle(out_read_raw))),
                 writer: Some(Box::new(std::fs::File::from_raw_handle(in_write_raw))),
                 waiter: Some(Box::new(WinChildWaiter {
@@ -1520,6 +2143,7 @@ use platform_pty::{spawn as spawn_pty_session, PtyResizer};
 
 #[cfg(test)]
 mod tests {
+    use super::win_job_tx::run_job_transaction;
     use super::*;
 
     async fn recv_until<F>(rx: &mut mpsc::UnboundedReceiver<Value>, mut pred: F) -> Value
@@ -1537,6 +2161,107 @@ mod tests {
                 return msg;
             }
         }
+    }
+
+    async fn recv_metered_until<F>(
+        ctrl_rx: &mut mpsc::UnboundedReceiver<Value>,
+        pty_rx: &mut mpsc::UnboundedReceiver<MeteredTerminalFrame>,
+        mut pred: F,
+    ) -> Value
+    where
+        F: FnMut(&Value) -> bool,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let msg = tokio::time::timeout(rem, async {
+                tokio::select! {
+                    biased;
+                    Some(v) = ctrl_rx.recv() => v,
+                    Some(m) = pty_rx.recv() => m.payload,
+                }
+            })
+            .await
+            .expect("timed out waiting for terminal message");
+            if pred(&msg) {
+                return msg;
+            }
+        }
+    }
+
+    #[test]
+    fn win_job_transaction_rolls_back_and_terminates_unassigned_process_on_failure() {
+        // 1. SetInformationJobObject fails -> aborts BEFORE CreateProcessW, closes job handle.
+        let mut spawned = false;
+        let mut closed = Vec::new();
+        let res = run_job_transaction(
+            || Ok::<usize, &'static str>(10),
+            |_| Err("set_info_failed"),
+            || {
+                spawned = true;
+                Ok((20, 30))
+            },
+            |_, _| Ok(()),
+            |_| Ok(()),
+            |_| {},
+            |h| closed.push(h),
+        );
+        assert_eq!(res, Err("set_info_failed"));
+        assert!(!spawned);
+        assert_eq!(closed, vec![10]);
+
+        // 2. AssignProcessToJobObject fails -> terminates suspended process, closes thread/proc/job, NEVER resumes!
+        let mut terminated = Vec::new();
+        let mut resumed = false;
+        let mut closed = Vec::new();
+        let res = run_job_transaction(
+            || Ok::<usize, &'static str>(10),
+            |_| Ok(()),
+            || Ok((20, 30)),
+            |_, _| Err("assign_failed"),
+            |_| {
+                resumed = true;
+                Ok(())
+            },
+            |p| terminated.push(p),
+            |h| closed.push(h),
+        );
+        assert_eq!(res, Err("assign_failed"));
+        assert!(!resumed);
+        assert_eq!(terminated, vec![20]);
+        assert_eq!(closed, vec![30, 20, 10]);
+
+        // 3. ResumeThread fails -> terminates process and closes handles cleanly.
+        let mut terminated = Vec::new();
+        let mut closed = Vec::new();
+        let res = run_job_transaction(
+            || Ok::<usize, &'static str>(10),
+            |_| Ok(()),
+            || Ok((20, 30)),
+            |_, _| Ok(()),
+            |_| Err("resume_failed"),
+            |p| terminated.push(p),
+            |h| closed.push(h),
+        );
+        assert_eq!(res, Err("resume_failed"));
+        assert_eq!(terminated, vec![20]);
+        assert_eq!(closed, vec![30, 20, 10]);
+
+        // 4. Success returns job + process and closes only the thread handle.
+        let mut closed = Vec::new();
+        let ok = run_job_transaction(
+            || Ok::<usize, &'static str>(10),
+            |_| Ok(()),
+            || Ok((20, 30)),
+            |_, _| Ok(()),
+            |_| Ok(()),
+            |_| {},
+            |h| closed.push(h),
+        )
+        .unwrap();
+        assert_eq!(ok.job, 10);
+        assert_eq!(ok.process, 20);
+        assert_eq!(closed, vec![30]);
     }
 
     #[tokio::test]
@@ -1760,18 +2485,46 @@ mod tests {
         .await;
         assert_eq!(busy["code"], "busy");
 
-        // Explicit close kills sleep and emits exit
+        // Spawn a background descendant process inside cap-0 and verify close kills it
         mgr.dispatch(
             "machine.terminal.input",
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "cap-0",
-                "data": BASE64.encode(b"sleep 30\n"),
+                "data": BASE64.encode(b"sleep 60 & printf '__CPID__:%s:__END__\\n' \"$!\"\n"),
             }),
             tx.clone(),
             auth_rx.clone(),
         )
         .await;
+        let mut out_buf = Vec::new();
+        let _ = recv_until(&mut rx, |m| {
+            if m["type"] == "machine.terminal.output" && m["terminalId"] == "cap-0" {
+                let bytes = BASE64.decode(m["data"].as_str().unwrap()).unwrap();
+                out_buf.extend_from_slice(&bytes);
+                let text = String::from_utf8_lossy(&out_buf);
+                return text.split("__CPID__:").skip(1).any(|after| {
+                    after
+                        .split_once(":__END__")
+                        .is_some_and(|(num, _)| !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()))
+                });
+            }
+            false
+        })
+        .await;
+        let child_pid: i32 = String::from_utf8_lossy(&out_buf)
+            .split("__CPID__:")
+            .skip(1)
+            .find_map(|after| {
+                let (num, _) = after.split_once(":__END__")?;
+                if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+                    num.parse::<i32>().ok()
+                } else {
+                    None
+                }
+            })
+            .expect("captured child pid");
+
         mgr.dispatch(
             "machine.terminal.close",
             json!({
@@ -1789,21 +2542,124 @@ mod tests {
         .await;
         assert_eq!(closed_exit["reason"], "user_closed");
 
-        // Revoking auth tears down all remaining sessions silently without emitting frames post-revoke
-        let _ = auth_tx.send(false);
-        mgr.close_all("authority_revoked").await;
-        for _ in 0..50 {
-            if mgr.active_count().await == 0 {
+        // Verify background descendant process in PTY session was actually killed.
+        for _ in 0..30 {
+            if unsafe { libc::kill(child_pid, 0) } != 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert_eq!(mgr.active_count().await, 0);
+        assert_eq!(
+            unsafe { libc::kill(child_pid, 0) },
+            -1,
+            "descendant sleep pid {child_pid} should be reaped after terminal close"
+        );
+
+        // Repeated auth_tx.send(true) (simulating periodic heartbeat_ack) must keep terminal alive
+        let _ = auth_tx.send(true);
+        let _ = auth_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(mgr.active_count().await, MAX_CONCURRENT_TERMINALS - 1);
+
+        // close_all awaits complete teardown of all remaining sessions before returning
+        let _ = auth_tx.send(false);
+        mgr.close_all("authority_revoked").await;
+        assert_eq!(
+            mgr.active_count().await,
+            0,
+            "close_all must finish teardown synchronously before returning"
+        );
         while let Ok(msg) = rx.try_recv() {
             assert_ne!(
                 msg["type"], "machine.terminal.exit",
                 "no exit frame should emit after auth revocation"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn metered_backpressure_closes_stalled_pty_cleanly_without_unbounded_buffering() {
+        // Tiny budget (4 KiB) and short wait timeout (200ms) for deterministic test
+        let mgr = MachineTerminalManager::with_limits(
+            4 * 1024,
+            8 * 1024,
+            Duration::from_millis(200),
+        );
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (pty_tx, mut pty_rx) = mpsc::unbounded_channel();
+        let ws_buffered = Arc::new(AtomicUsize::new(0));
+        mgr.bind_metered_sink(pty_tx, Arc::clone(&ws_buffered));
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        mgr.dispatch(
+            "machine.terminal.open",
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "bp-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            }),
+            ctrl_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+
+        let opened = ctrl_rx.recv().await.unwrap();
+        assert_eq!(opened["type"], "machine.terminal.opened");
+
+        // Flood output while holding frames in pty_rx WITHOUT dropping them (stalled consumer!)
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "bp-1",
+                "data": BASE64.encode(b"i=0; while [ $i -lt 50 ]; do printf '%02000d\\n' $i; i=$((i+1)); done; sleep 10\n"),
+            }),
+            ctrl_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+
+        // Deliberately do NOT drop pty_rx frames; wait for supervisor backpressure error on ctrl_rx
+        let mut retained = Vec::new();
+        let bp_err = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                tokio::select! {
+                    Some(ctrl) = ctrl_rx.recv() => {
+                        if ctrl["type"] == "machine.terminal.error" && ctrl["code"] == "output_backpressure" {
+                            return ctrl;
+                        }
+                    }
+                    Some(frame) = pty_rx.recv() => {
+                        retained.push(frame);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("expected output_backpressure termination when outbound frames are held");
+
+        assert_eq!(bp_err["terminalId"], "bp-1");
+        let retained_bytes: usize = retained
+            .iter()
+            .filter_map(|f| f.payload.get("data").and_then(|v| v.as_str()))
+            .map(|s| s.len() + 96)
+            .sum();
+        assert!(
+            retained_bytes <= 4 * 1024,
+            "buffered bytes must never exceed session budget (4096), got {retained_bytes}"
+        );
+        drop(retained);
+
+        // Expect exit with output_backpressure and zero leaked sessions
+        let exit_msg = recv_metered_until(&mut ctrl_rx, &mut pty_rx, |m| {
+            m["type"] == "machine.terminal.exit" && m["terminalId"] == "bp-1"
+        })
+        .await;
+        assert_eq!(exit_msg["reason"], "output_backpressure");
+        mgr.close_all("done").await;
+        assert_eq!(mgr.active_count().await, 0);
     }
 }

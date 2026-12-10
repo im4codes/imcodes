@@ -7,6 +7,7 @@ import { abandonAllForTarget } from './machine-exec-registry.js';
 import { abandonAllComputerUseForTarget } from './computer-use-registry.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { REMOTE_DESKTOP_TERMINAL_REASON, type RemoteDesktopTerminalReason } from '../../../shared/remote-desktop.js';
+import { MACHINE_TERMINAL_ERROR, type MachineTerminalErrorCode } from '../../../shared/machine-terminal.js';
 
 /** PostgreSQL NOTIFY/LISTEN channel carrying daemon WS rebalance hints across pods. */
 export const DAEMON_REBALANCE_NOTIFY_CHANNEL = 'imcodes_daemon_rebalance';
@@ -116,6 +117,7 @@ interface MachineStopExecutionNotification {
 
 export interface RebalanceBridgeTarget {
   stopAllRemoteDesktop?: (reason: RemoteDesktopTerminalReason) => void;
+  stopAllMachineTerminals?: (reason: MachineTerminalErrorCode | string) => void;
   kickDaemon?: () => void;
   rebalanceDaemonConnection(minConnectionAgeMs?: number, requesterPodId?: string, now?: number): boolean;
   isFullDaemonConnected?: () => boolean;
@@ -528,7 +530,13 @@ export class DaemonPodRebalancer {
         ? REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED
         : REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED);
     } finally {
-      if (revoke) bridge.kickDaemon?.();
+      try {
+        bridge.stopAllMachineTerminals?.(revoke
+          ? MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED
+          : MACHINE_TERMINAL_ERROR.EXEC_DISABLED);
+      } finally {
+        if (revoke) bridge.kickDaemon?.();
+      }
     }
   }
 
