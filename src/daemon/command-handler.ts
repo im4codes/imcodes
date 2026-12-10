@@ -125,8 +125,10 @@ import { scanFsListSnapshot } from './fs-list-worker.js';
 import { FsGitStatusPoolError, getDefaultFsGitStatusWorkerPool, shouldUseFsGitStatusWorkerPool, __resetFsGitStatusWorkerPoolForTests } from './fs-git-status-pool.js';
 import {
   assertParticipantSubtreeSafe,
+  getUploadTargetFilenameCandidates,
   isParticipantSensitivePath,
   isParticipantSensitiveRealPath,
+  isParticipantUploadDestinationSensitive,
   isSharedParticipantActor,
   isSharedRestrictedReadActor,
 } from './participant-privacy-guard.js';
@@ -3161,99 +3163,10 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       void handleMemoryObservationPromote(cmd, serverLink);
       break;
     case 'file.upload':
-      void (async () => {
-        if (isSharedParticipantActor(cmd.sharedActor)) {
-          const destDir = typeof cmd.destinationDirectory === 'string' ? cmd.destinationDirectory : '';
-          const fileName = typeof cmd.sanitizedName === 'string' && cmd.sanitizedName
-            ? cmd.sanitizedName
-            : typeof cmd.originalName === 'string' ? cmd.originalName : '';
-          if (
-            (destDir && await isParticipantSensitiveRealPath(destDir))
-            || (destDir && fileName && await isParticipantSensitiveRealPath(nodePath.join(destDir, fileName)))
-          ) {
-            try {
-              serverLink.send({
-                type: 'file.upload_error',
-                uploadId: cmd.uploadId,
-                error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
-              });
-            } catch { /* ignore */ }
-            return;
-          }
-        }
-        if (typeof cmd.allowedRoot === 'string' && cmd.allowedRoot.trim()) {
-          const destDir = typeof cmd.destinationDirectory === 'string' ? cmd.destinationDirectory : '';
-          const sessionRoot = await resolveFsSessionRoot(cmd);
-          if (!sessionRoot.ok || !sessionRoot.realRoot) {
-            try {
-              serverLink.send({
-                type: 'file.upload_error',
-                uploadId: cmd.uploadId,
-                error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-              });
-            } catch { /* ignore */ }
-            return;
-          }
-          try {
-            const rawExpanded = destDir.startsWith('~') ? destDir.replace(/^~/, homedir()) : destDir;
-            const resolvedDest = nodePath.resolve(rawExpanded);
-            const realDest = await fsRealpath(resolvedDest);
-            if (!isPathAllowed(realDest)) {
-              try {
-                serverLink.send({
-                  type: 'file.upload_error',
-                  uploadId: cmd.uploadId,
-                  error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-                });
-              } catch { /* ignore */ }
-              return;
-            }
-            if (sessionRoot.allowedRootIsFile) {
-              const fileName = typeof cmd.sanitizedName === 'string' && cmd.sanitizedName
-                ? cmd.sanitizedName
-                : typeof cmd.originalName === 'string' ? cmd.originalName : '';
-              const targetBase = nodePath.basename(sessionRoot.realRoot);
-              const targetDir = nodePath.dirname(sessionRoot.realRoot);
-              const isAllowedStage = realDest === targetDir
-                && fileName.startsWith('.oo-stage-')
-                && fileName.endsWith(`-${targetBase}`);
-              const isExactFileTarget = realDest === targetDir && fileName === targetBase;
-              if (!isAllowedStage && !isExactFileTarget) {
-                try {
-                  serverLink.send({
-                    type: 'file.upload_error',
-                    uploadId: cmd.uploadId,
-                    error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-                  });
-                } catch { /* ignore */ }
-                return;
-              }
-            } else if (!isSameOrInsidePath(sessionRoot.realRoot, realDest)) {
-              try {
-                serverLink.send({
-                  type: 'file.upload_error',
-                  uploadId: cmd.uploadId,
-                  error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-                });
-              } catch { /* ignore */ }
-              return;
-            }
-          } catch {
-            try {
-              serverLink.send({
-                type: 'file.upload_error',
-                uploadId: cmd.uploadId,
-                error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
-              });
-            } catch { /* ignore */ }
-            return;
-          }
-        }
-        await handleFileUpload(cmd, serverLink);
-      })();
+      void handleValidatedFileUpload(cmd, serverLink, handleFileUpload);
       break;
     case 'file.upload_fetch':
-      void handleFileUploadFetch(cmd, serverLink);
+      void handleValidatedFileUpload(cmd, serverLink, handleFileUploadFetch);
       break;
     case 'file.download':
       void handleFileDownload(cmd, serverLink);
@@ -12436,6 +12349,112 @@ async function resolveFsSessionRoot(cmd: Record<string, unknown>): Promise<
   return { ok: true, realRoot: sessionRealRoot };
 }
 
+function getParticipantPrivacyCheckOpts(sessionRealRoot?: string): { cwd: string } {
+  return { cwd: sessionRealRoot ?? process.cwd() };
+}
+
+async function canonicalizePathForParticipantCheck(rawPath: string, baseCwd = process.cwd()): Promise<string> {
+  const expanded = rawPath.startsWith('~') ? rawPath.replace(/^~/, homedir()) : rawPath;
+  const resolved = nodePath.resolve(baseCwd, expanded);
+  try {
+    return await fsRealpath(resolved);
+  } catch {
+    let probe = nodePath.dirname(resolved);
+    const suffixParts: string[] = [nodePath.basename(resolved)];
+    while (true) {
+      try {
+        const realParent = await fsRealpath(probe);
+        return nodePath.join(realParent, ...suffixParts);
+      } catch {
+        const parent = nodePath.dirname(probe);
+        if (parent === probe) return resolved;
+        suffixParts.unshift(nodePath.basename(probe));
+        probe = parent;
+      }
+    }
+  }
+}
+
+function sendFileUploadError(serverLink: ServerLink, uploadId: unknown, error: string): void {
+  try {
+    serverLink.send({
+      type: 'file.upload_error',
+      uploadId,
+      error,
+    });
+  } catch { /* ignore */ }
+}
+
+async function handleValidatedFileUpload(
+  cmd: Record<string, unknown>,
+  serverLink: ServerLink,
+  executor: (cmd: Record<string, unknown>, serverLink: ServerLink) => Promise<void>,
+): Promise<void> {
+  const hasExplicitAllowedRoot = typeof cmd.allowedRoot === 'string' && cmd.allowedRoot.trim().length > 0;
+  const destDir = typeof cmd.destinationDirectory === 'string' ? cmd.destinationDirectory : '';
+  const isParticipant = isSharedParticipantActor(cmd.sharedActor);
+  const confinedDestination = hasExplicitAllowedRoot || (destDir.length > 0 && isNonServerSharedActor(cmd.sharedActor));
+  const sessionRoot = confinedDestination
+    ? await resolveFsSessionRoot(cmd)
+    : { ok: true as const, realRoot: undefined, allowedRootIsFile: undefined };
+
+  if (isParticipant) {
+    const checkCwd = sessionRoot.ok ? sessionRoot.realRoot : undefined;
+    if (await isParticipantUploadDestinationSensitive({
+      destinationDirectory: destDir,
+      originalName: cmd.originalName,
+      sanitizedName: cmd.sanitizedName,
+      cwd: checkCwd,
+    })) {
+      sendFileUploadError(serverLink, cmd.uploadId, FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
+      return;
+    }
+  }
+
+  if (confinedDestination) {
+    if (!sessionRoot.ok || !sessionRoot.realRoot || !destDir) {
+      sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+      return;
+    }
+    try {
+      const rawExpanded = destDir.startsWith('~') ? destDir.replace(/^~/, homedir()) : destDir;
+      const resolvedDest = nodePath.resolve(sessionRoot.realRoot, rawExpanded);
+      const realDest = await fsRealpath(resolvedDest);
+      if (!isPathAllowed(realDest)) {
+        sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+        return;
+      }
+      if (sessionRoot.allowedRootIsFile) {
+        const targetBase = nodePath.basename(sessionRoot.realRoot);
+        const targetDir = nodePath.dirname(sessionRoot.realRoot);
+        const candidates = getUploadTargetFilenameCandidates({
+          originalName: cmd.originalName,
+          sanitizedName: cmd.sanitizedName,
+        });
+        const allCandidatesAllowed = candidates.length > 0 && candidates.every((fileName) => {
+          const isAllowedStage = realDest === targetDir
+            && fileName.startsWith('.oo-stage-')
+            && fileName.endsWith(`-${targetBase}`);
+          const isExactFileTarget = realDest === targetDir && fileName === targetBase;
+          return isAllowedStage || isExactFileTarget;
+        });
+        if (!allCandidatesAllowed) {
+          sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+          return;
+        }
+      } else if (!isSameOrInsidePath(sessionRoot.realRoot, realDest)) {
+        sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+        return;
+      }
+    } catch {
+      sendFileUploadError(serverLink, cmd.uploadId, FS_READ_ERROR_CODES.FORBIDDEN_PATH);
+      return;
+    }
+  }
+
+  await executor(cmd, serverLink);
+}
+
 // ── P2P cancel/status handlers ────────────────────────────────────────────
 
 async function handleP2pCancel(cmd: Record<string, unknown>, serverLink: ServerLink): Promise<void> {
@@ -12708,7 +12727,7 @@ async function handleFileSearch(cmd: Record<string, unknown>, serverLink: Server
       try { serverLink.send({ type: 'file.search_response', requestId, results: [], error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
       return;
     }
-    if (isParticipant && projectDir !== FS_SESSION_ROOT_PATH && await isParticipantSensitiveRealPath(projectDir, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)) {
+    if (isParticipant && projectDir !== FS_SESSION_ROOT_PATH && await isParticipantSensitiveRealPath(projectDir, getParticipantPrivacyCheckOpts(sessionRoot.realRoot))) {
       try { serverLink.send({ type: 'file.search_response', requestId, results: [], error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
       return;
     }
@@ -13224,7 +13243,7 @@ async function handleFsList(cmd: Record<string, unknown>, serverLink: ServerLink
     try { serverLink.send({ type: 'fs.ls_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
     return;
   }
-  if (isParticipant && !isDrivesSentinel && rawPath !== FS_SESSION_ROOT_PATH && await isParticipantSensitiveRealPath(rawPath, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)) {
+  if (isParticipant && !isDrivesSentinel && rawPath !== FS_SESSION_ROOT_PATH && await isParticipantSensitiveRealPath(rawPath, getParticipantPrivacyCheckOpts(sessionRoot.realRoot))) {
     try { serverLink.send({ type: 'fs.ls_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
@@ -13338,7 +13357,7 @@ async function handleFsListInner(
       } catch {
         // Broken symlink or inaccessible entry inside scoped root — omit for scoped roots;
         // for unconfined participant browse, keep regular entries only if non-sensitive.
-        if (!sessionRealRoot && isParticipant && !(await isParticipantSensitiveRealPath(candidatePath))) {
+        if (!sessionRealRoot && isParticipant && !(await isParticipantSensitiveRealPath(candidatePath, getParticipantPrivacyCheckOpts(sessionRealRoot)))) {
           filtered.push(entry);
         }
       }
@@ -13373,7 +13392,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
     return;
   }
   const isChatFileReference = cmd.chatFileReference === true;
-  const cwdOpts = sessionRoot.ok && sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined;
+  const cwdOpts = getParticipantPrivacyCheckOpts(sessionRoot.ok ? sessionRoot.realRoot : undefined);
   const isSafeAuthorizedUploadPath = (candidate: string, allowedRoots: readonly string[]): boolean => {
     if (candidate.replace(/\\/g, '/').split('/').includes('..')) return false;
     const expanded = candidate.startsWith('~') ? candidate.replace(/^~/, homedir()) : candidate;
@@ -13434,7 +13453,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
     const deliverResolvedRead = async () => {
       // An uploads directory may be redirected to a separate volume. The
       // registered-upload exception must not depend on its lexical .imcodes name.
-      if (isParticipant && !allowExactRegisteredUpload && await isInsideCanonicalUploadRoot(realPath)) {
+      if (isParticipant && !allowExactRegisteredUpload && (await isParticipantSensitiveRealPath(realPath, cwdOpts) || await isInsideCanonicalUploadRoot(realPath))) {
         serverLink.send({
           type: 'fs.read_response', requestId, path: rawPath, status: 'error',
           error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
@@ -13628,7 +13647,7 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
       });
       return;
     }
-    if (await isParticipantSensitiveRealPath(rawPath)) {
+    if (await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
       try {
         serverLink.send({
           type: 'fs.read_response',
@@ -13642,7 +13661,8 @@ async function handleFsRead(cmd: Record<string, unknown>, serverLink: ServerLink
     }
   }
 
-  sendReadResult(rawPath);
+  const canonicalReadPath = await canonicalizePathForParticipantCheck(rawPath, cwdOpts.cwd);
+  sendReadResult(canonicalReadPath);
 }
 
 type GitStatusFile = { path: string; code: string; additions?: number; deletions?: number };
@@ -14412,7 +14432,8 @@ async function handleFsGitStatus(cmd: Record<string, unknown>, serverLink: Serve
     try { serverLink.send({ type: 'fs.git_status_response', requestId, path: rawPath, status: 'error', files: [], error: sessionRoot.error }); } catch { /* ignore */ }
     return;
   }
-  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)) {
+  const cwdOpts = getParticipantPrivacyCheckOpts(sessionRoot.realRoot);
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
     try { serverLink.send({ type: 'fs.git_status_response', requestId, path: rawPath, status: 'error', files: [], error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
@@ -14487,7 +14508,8 @@ async function handleFsGitDiff(cmd: Record<string, unknown>, serverLink: ServerL
     try { serverLink.send({ type: 'fs.git_diff_response', requestId, path: rawPath, status: 'error', error: sessionRoot.error }); } catch { /* ignore */ }
     return;
   }
-  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)) {
+  const cwdOpts = getParticipantPrivacyCheckOpts(sessionRoot.realRoot);
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
     try { serverLink.send({ type: 'fs.git_diff_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
@@ -14513,6 +14535,10 @@ async function handleFsGitDiff(cmd: Record<string, unknown>, serverLink: ServerL
       try { serverLink.send({ type: 'fs.git_diff_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
       return;
     }
+    if (isParticipant && isParticipantSensitivePath(allowedProbe, cwdOpts)) {
+      try { serverLink.send({ type: 'fs.git_diff_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+      return;
+    }
     const snapshot = await getFileGitDiffSnapshot(resolved);
     const diff = snapshot?.diff ?? '';
     // Untracked files: no diff (nothing meaningful to compare against)
@@ -14534,7 +14560,8 @@ async function handleFsMkdir(cmd: Record<string, unknown>, serverLink: ServerLin
     try { serverLink.send({ type: 'fs.mkdir_response', requestId, path: rawPath, status: 'error', error: sessionRoot.ok ? FS_READ_ERROR_CODES.FORBIDDEN_PATH : sessionRoot.error }); } catch { /* ignore */ }
     return;
   }
-  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)) {
+  const cwdOpts = getParticipantPrivacyCheckOpts(sessionRoot.realRoot);
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
     try { serverLink.send({ type: 'fs.mkdir_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
@@ -14546,6 +14573,10 @@ async function handleFsMkdir(cmd: Record<string, unknown>, serverLink: ServerLin
   const parent = nodePath.dirname(resolved);
   try {
     const realParent = await fsRealpath(parent);
+    if (isParticipant && isParticipantSensitivePath(nodePath.join(realParent, nodePath.basename(resolved)), cwdOpts)) {
+      try { serverLink.send({ type: 'fs.mkdir_response', requestId, path: rawPath, status: 'error', error: FS_READ_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
+      return;
+    }
     const allowed = isPathAllowed(realParent)
       && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, realParent));
     if (!allowed) {
@@ -14629,7 +14660,8 @@ async function handleFsWrite(cmd: Record<string, unknown>, serverLink: ServerLin
     try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: sessionRoot.error }); } catch { /* ignore */ }
     return;
   }
-  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)) {
+  const cwdOpts = getParticipantPrivacyCheckOpts(sessionRoot.realRoot);
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
     try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
@@ -14684,6 +14716,10 @@ async function handleFsWrite(cmd: Record<string, unknown>, serverLink: ServerLin
             && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, real));
           if (!allowed) {
             try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
+            return;
+          }
+          if (isParticipant && (isParticipantSensitivePath(real, cwdOpts) || await isInsideCanonicalUploadRoot(real))) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, resolvedPath: real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
             return;
           }
 
@@ -14804,6 +14840,16 @@ async function handleFsWrite(cmd: Record<string, unknown>, serverLink: ServerLin
             && (!sessionRoot.realRoot || isSameOrInsidePath(sessionRoot.realRoot, realParent));
           if (!allowed) {
             try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.FORBIDDEN_PATH }); } catch { /* ignore */ }
+            return;
+          }
+          if (
+            isParticipant
+            && (
+              isParticipantSensitivePath(nodePath.join(realParent, nodePath.basename(resolved)), cwdOpts)
+              || await isInsideCanonicalUploadRoot(realParent)
+            )
+          ) {
+            try { serverLink.send({ type: 'fs.write_response', requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
             return;
           }
           try {
@@ -14941,11 +14987,12 @@ async function handleFsRename(cmd: Record<string, unknown>, serverLink: ServerLi
     try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, status: 'error', error: sessionRoot.error }); } catch { /* ignore */ }
     return;
   }
+  const cwdOpts = getParticipantPrivacyCheckOpts(sessionRoot.realRoot);
   if (
     isParticipant
     && (
-      await isParticipantSensitiveRealPath(rawPath, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)
-      || await isParticipantSensitiveRealPath(rawNewPath, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)
+      await isParticipantSensitiveRealPath(rawPath, cwdOpts)
+      || await isParticipantSensitiveRealPath(rawNewPath, cwdOpts)
     )
   ) {
     try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
@@ -14984,11 +15031,11 @@ async function handleFsRename(cmd: Record<string, unknown>, serverLink: ServerLi
         isParticipant
         && (
           !(await assertParticipantSubtreeSafe(source.real, {
-            ...(sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : {}),
+            ...cwdOpts,
             projectedDestinationRoot: destination.resolved,
           }))
-          || isParticipantSensitivePath(destination.resolved, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)
-          || (overwrite && (await fsLstat(destination.resolved).then(() => true, () => false)) && !(await assertParticipantSubtreeSafe(destination.resolved, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)))
+          || isParticipantSensitivePath(destination.resolved, cwdOpts)
+          || (overwrite && (await fsLstat(destination.resolved).then(() => true, () => false)) && !(await assertParticipantSubtreeSafe(destination.resolved, cwdOpts)))
         )
       ) {
         try { serverLink.send({ type: FS_TRANSPORT_MSG.RENAME_RESPONSE, requestId, path: rawPath, newPath: rawNewPath, resolvedPath: source.real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
@@ -15147,7 +15194,8 @@ async function handleFsDelete(cmd: Record<string, unknown>, serverLink: ServerLi
     try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, status: 'error', error: sessionRoot.error }); } catch { /* ignore */ }
     return;
   }
-  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined)) {
+  const cwdOpts = getParticipantPrivacyCheckOpts(sessionRoot.realRoot);
+  if (isParticipant && await isParticipantSensitiveRealPath(rawPath, cwdOpts)) {
     try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
     return;
   }
@@ -15172,7 +15220,7 @@ async function handleFsDelete(cmd: Record<string, unknown>, serverLink: ServerLi
       }
       if (
         isParticipant
-        && !(await assertParticipantSubtreeSafe(target.real, sessionRoot.realRoot ? { cwd: sessionRoot.realRoot } : undefined))
+        && !(await assertParticipantSubtreeSafe(target.real, cwdOpts))
       ) {
         try { serverLink.send({ type: FS_TRANSPORT_MSG.DELETE_RESPONSE, requestId, path: rawPath, resolvedPath: target.real, status: 'error', error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN }); } catch { /* ignore */ }
         return;

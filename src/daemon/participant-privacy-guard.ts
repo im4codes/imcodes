@@ -247,6 +247,56 @@ export async function isParticipantSensitiveRealPath(
   return false;
 }
 
+/** Return distinct non-empty upload target filename candidates (`originalName`, `sanitizedName`). */
+export function getUploadTargetFilenameCandidates(input: {
+  originalName?: unknown;
+  sanitizedName?: unknown;
+}): string[] {
+  const candidates: string[] = [];
+  if (typeof input.originalName === 'string' && input.originalName.length > 0) {
+    candidates.push(input.originalName);
+  }
+  if (
+    typeof input.sanitizedName === 'string'
+    && input.sanitizedName.length > 0
+    && input.sanitizedName !== input.originalName
+  ) {
+    candidates.push(input.sanitizedName);
+  }
+  return candidates;
+}
+
+/**
+ * Validate that a participant upload targeting `destinationDirectory` does not touch a sensitive
+ * directory or resolve to a sensitive filename under either `originalName` or `sanitizedName`.
+ */
+export async function isParticipantUploadDestinationSensitive(input: {
+  destinationDirectory?: unknown;
+  originalName?: unknown;
+  sanitizedName?: unknown;
+  cwd?: string;
+  homeDir?: string;
+}): Promise<boolean> {
+  const destDir = typeof input.destinationDirectory === 'string' ? input.destinationDirectory : '';
+  if (!destDir) return false;
+  const checkOpts: SensitivePathCheckOptions = {
+    cwd: input.cwd ?? process.cwd(),
+    ...(input.homeDir ? { homeDir: input.homeDir } : {}),
+  };
+  if (await isParticipantSensitiveRealPath(destDir, checkOpts)) {
+    return true;
+  }
+  for (const candidate of getUploadTargetFilenameCandidates(input)) {
+    if (
+      isParticipantSensitivePath(candidate, checkOpts)
+      || await isParticipantSensitiveRealPath(path.join(destDir, candidate), checkOpts)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const MAX_TOOL_WALK_DEPTH = 6;
 
 function collectStringCandidates(value: unknown, out: string[], depth = 0): void {

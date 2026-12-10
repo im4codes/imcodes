@@ -8,8 +8,10 @@ import {
   evaluateParticipantToolAccess,
   findSensitivePathInToolRequest,
   getParticipantToolTurnEpoch,
+  getUploadTargetFilenameCandidates,
   isParticipantSensitivePath,
   isParticipantSensitiveRealPath,
+  isParticipantUploadDestinationSensitive,
   isSharedParticipantActor,
   recordPreEvaluatedParticipantToolDecision,
 } from '../../src/daemon/participant-privacy-guard.js';
@@ -496,6 +498,58 @@ describe('participant-privacy-guard', () => {
       expect(await assertParticipantSubtreeSafe(path.join(projectDir, 'staged-gh'), {
         ...opts,
         projectedDestinationRoot: path.join(projectDir, '.config'),
+      })).toBe(false);
+    });
+  });
+
+  describe('participant upload destination helpers', () => {
+    let rootDir: string;
+    let fakeHome: string;
+    let projectDir: string;
+
+    beforeEach(async () => {
+      rootDir = await mkdtemp(path.join(tmpdir(), 'imcodes-upload-guard-'));
+      fakeHome = path.join(rootDir, 'home');
+      projectDir = path.join(rootDir, 'project');
+      await mkdir(path.join(fakeHome, '.aws'), { recursive: true });
+      await mkdir(projectDir, { recursive: true });
+      await symlink(path.join(fakeHome, '.aws'), path.join(projectDir, 'leak-aws-dir'));
+    });
+
+    afterEach(async () => {
+      await rm(rootDir, { recursive: true, force: true });
+    });
+
+    it('collects distinct non-empty originalName and sanitizedName candidates and detects dotfile/symlink sensitivity', async () => {
+      expect(getUploadTargetFilenameCandidates({ originalName: '.npmrc', sanitizedName: '_npmrc' })).toEqual(['.npmrc', '_npmrc']);
+      expect(getUploadTargetFilenameCandidates({ originalName: 'note.txt', sanitizedName: 'note.txt' })).toEqual(['note.txt']);
+      expect(getUploadTargetFilenameCandidates({ originalName: '', sanitizedName: '_netrc' })).toEqual(['_netrc']);
+      expect(getUploadTargetFilenameCandidates({})).toEqual([]);
+
+      const opts = { homeDir: fakeHome, cwd: projectDir };
+      expect(await isParticipantUploadDestinationSensitive({
+        destinationDirectory: projectDir,
+        originalName: '.npmrc',
+        sanitizedName: '_npmrc',
+        ...opts,
+      })).toBe(true);
+      expect(await isParticipantUploadDestinationSensitive({
+        destinationDirectory: 'leak-aws-dir',
+        originalName: 'safe.txt',
+        sanitizedName: 'safe.txt',
+        ...opts,
+      })).toBe(true);
+      expect(await isParticipantUploadDestinationSensitive({
+        destinationDirectory: projectDir,
+        originalName: 'report.txt',
+        sanitizedName: 'report.txt',
+        ...opts,
+      })).toBe(false);
+      expect(await isParticipantUploadDestinationSensitive({
+        destinationDirectory: '',
+        originalName: '.npmrc',
+        sanitizedName: '_npmrc',
+        ...opts,
       })).toBe(false);
     });
   });
