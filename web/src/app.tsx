@@ -15391,6 +15391,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         e.preventDefault();
         e.stopPropagation();
+        markPinchHintUsed();
         setShowTaskMode((prev) => !prev);
         return;
       }
@@ -15618,7 +15619,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [isMobile, navigateServerByStep, navigateTabByStep]);
+  }, [isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep]);
 
   useEffect(() => {
     const onOpenSettings = () => {
@@ -16944,6 +16945,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       </button>
     );
   };
+
+  const taskModeOnboardingShortcutMac = isMacPlatform();
+  const taskModeOnboardingShortcutChord = !isMobile
+    ? (resolvedShortcutSlots.toggleTaskMode.primary ?? resolvedShortcutSlots.toggleTaskMode.secondary)
+    : null;
+  const taskModeOnboardingShortcutKeycaps = taskModeOnboardingShortcutChord
+    ? formatShortcutKeycaps(taskModeOnboardingShortcutChord, taskModeOnboardingShortcutMac)
+    : [];
+  const taskModeOnboardingShortcutLabel = taskModeOnboardingShortcutKeycaps.join(
+    taskModeOnboardingShortcutMac ? '' : '+',
+  );
+  const taskModeOnboardingHintToken = '__IMCODES_TASK_MODE_SHORTCUT__';
+  const taskModeOnboardingShortcutTemplate = !isMobile && taskModeOnboardingShortcutKeycaps.length > 0
+    ? trans('taskMode.shortcut_hint', { shortcut: taskModeOnboardingHintToken })
+    : '';
+  const showTaskModeOnboardingHint = Boolean(auth)
+    && hasRunningTask
+    && !showTaskMode
+    && !pinchHintUsed
+    && !hasBlockingComposerOverlay
+    && (isMobile ? pinchTouchSupported : taskModeOnboardingShortcutKeycaps.length > 0);
 
   return (
     <NodeGroupsNavContext.Provider value={openControlledNodes}>
@@ -18902,24 +18924,45 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         </div>
       )}
 
-      {Boolean(auth)
-        && hasRunningTask
-        && !showTaskMode
-        && pinchTouchSupported
-        && !pinchHintUsed
-        && !hasBlockingComposerOverlay && (
+      {showTaskModeOnboardingHint && (
         <button
           type="button"
-          class="pinch-task-mode-hint"
+          class={`pinch-task-mode-hint${isMobile ? '' : ' pinch-task-mode-hint--shortcut'}`}
           data-testid="pinch-task-mode-hint"
+          data-hint-mode={isMobile ? 'pinch' : 'shortcut'}
           onClick={markPinchHintUsed}
-          aria-label={trans('taskMode.pinch_hint')}
+          aria-label={isMobile
+            ? trans('taskMode.pinch_hint')
+            : trans('taskMode.shortcut_hint', { shortcut: taskModeOnboardingShortcutLabel })}
         >
-          <span class="pinch-task-mode-hint-icon" aria-hidden="true">
-            <span class="pinch-task-mode-hint-finger pinch-task-mode-hint-finger--left" />
-            <span class="pinch-task-mode-hint-finger pinch-task-mode-hint-finger--right" />
-          </span>
-          <span class="pinch-task-mode-hint-text">{trans('taskMode.pinch_hint')}</span>
+          {isMobile ? (
+            <>
+              <span class="pinch-task-mode-hint-icon" aria-hidden="true">
+                <span class="pinch-task-mode-hint-finger pinch-task-mode-hint-finger--left" />
+                <span class="pinch-task-mode-hint-finger pinch-task-mode-hint-finger--right" />
+              </span>
+              <span class="pinch-task-mode-hint-text">{trans('taskMode.pinch_hint')}</span>
+            </>
+          ) : (() => {
+            const tokenIndex = taskModeOnboardingShortcutTemplate.indexOf(taskModeOnboardingHintToken);
+            const prefix = tokenIndex >= 0
+              ? taskModeOnboardingShortcutTemplate.slice(0, tokenIndex).trim()
+              : '';
+            const suffix = tokenIndex >= 0
+              ? taskModeOnboardingShortcutTemplate.slice(tokenIndex + taskModeOnboardingHintToken.length).trim()
+              : taskModeOnboardingShortcutTemplate;
+            return (
+              <span class="pinch-task-mode-hint-text pinch-task-mode-hint-text--shortcut">
+                {prefix && <span>{prefix}</span>}
+                <span class="pinch-task-mode-hint-keys" data-testid="pinch-task-mode-hint-keys">
+                  {taskModeOnboardingShortcutKeycaps.map((cap, idx) => (
+                    <kbd key={`${cap}-${idx}`} class="pinch-task-mode-hint-kbd">{cap}</kbd>
+                  ))}
+                </span>
+                {suffix && <span>{suffix}</span>}
+              </span>
+            );
+          })()}
           <span class="pinch-task-mode-hint-dismiss" aria-hidden="true">×</span>
         </button>
       )}

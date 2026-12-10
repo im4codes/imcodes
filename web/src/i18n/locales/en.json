@@ -6298,6 +6298,7 @@
     "workspace_tab": "Workspace",
     "live_overview": "Live overview",
     "pinch_hint": "Pinch in for Task Mode",
+    "shortcut_hint": "Press {{shortcut}} for Task Mode",
     "pinch_keep_pinching": "Pinch further for Task Mode",
     "pinch_release_to_switch": "Trigger reached · Release to open Task Mode",
     "pinch_exit_keep": "Pinch further to return",

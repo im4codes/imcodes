@@ -166,8 +166,12 @@ function textComponent(name: string) {
   return () => name;
 }
 
-const auditStableT = vi.hoisted(() => (key: string, opt?: { defaultValue?: string }) => {
-  if (auditI18nKeys[key] !== undefined) return auditI18nKeys[key];
+const auditStableT = vi.hoisted(() => (key: string, opt?: Record<string, unknown> & { defaultValue?: string }) => {
+  if (auditI18nKeys[key] !== undefined) {
+    return auditI18nKeys[key].replace(/\{\{(\w+)\}\}/g, (match, name) => (
+      opt && opt[name] !== undefined ? String(opt[name]) : match
+    ));
+  }
   if (key.startsWith('enterprise.')) return opt?.defaultValue ?? key;
   if (key === 'mobile_menu.change_server') return opt?.defaultValue ?? '⇄ Switch Cloud Server';
   if (key === 'mobile_menu.home') return opt?.defaultValue ?? '← Home';
@@ -724,6 +728,12 @@ vi.mock('../src/pages/SettingsPage.js', () => ({
       </button>
       <button onClick={() => onChangeShortcutOverrides?.({ toggleTaskMode: 'Alt+t' })}>
         settings-toggle-task-mode-alt-t
+      </button>
+      <button onClick={() => onChangeShortcutOverrides?.({ toggleTaskMode: null, secondary: { toggleTaskMode: 'Ctrl+Alt+t' } })}>
+        settings-toggle-task-mode-secondary-only
+      </button>
+      <button onClick={() => onChangeShortcutOverrides?.({ toggleTaskMode: null, secondary: { toggleTaskMode: null } })}>
+        settings-toggle-task-mode-unbound
       </button>
       <button onClick={() => onChangeShortcutOverrides?.({ toggleRemoteDesktop: 'Alt+r' })}>
         settings-toggle-remote-desktop-alt-r
@@ -21782,7 +21792,10 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
   }, 20000);
 
   it('shows pinch onboarding hint while tasks are running on touch devices, toggles Task Mode on two-finger pinch, and hides hint permanently after use', async () => {
+    const origUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { value: 'iPhone', configurable: true });
     (window as { ontouchstart?: unknown }).ontouchstart = null;
+    auditI18nKeys['taskMode.pinch_hint'] = 'Pinch in for Task Mode';
 
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
@@ -21793,6 +21806,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     const { App } = await importApp();
     const view = render(<App />);
 
+    try {
     // Before any task is running, onboarding hint is not shown
     await screen.findByTestId('session-pane-deck_alpha_brain');
     expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();
@@ -21815,6 +21829,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
 
     const hintEl = await screen.findByTestId('pinch-task-mode-hint');
     expect(hintEl).toBeTruthy();
+    expect(hintEl.getAttribute('data-hint-mode')).toBe('pinch');
+    expect(hintEl.querySelector('.pinch-task-mode-hint-finger')).toBeTruthy();
+    expect(hintEl.textContent).toContain('Pinch in for Task Mode');
 
     // Helper dispatching realistic staged touch sequence (separating pinch move from final touchend so unmounts occur mid-touch)
     const dispatchPinchMove = async (target: Element) => {
@@ -21979,9 +21996,156 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     expect(await screen.findByTestId('global-task-mode-overlay')).toBeTruthy();
 
     view.unmount();
-    globalTaskModeStore.clearSessionState();
-    delete (window as { ontouchstart?: unknown }).ontouchstart;
-    localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { value: origUserAgent, configurable: true });
+      globalTaskModeStore.clearSessionState();
+      delete (window as { ontouchstart?: unknown }).ontouchstart;
+      localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
+    }
+  }, 20000);
+
+  it('shows PC shortcut onboarding hint instead of pinch hint on touchscreen desktops, respects custom and unbound overrides, and dismisses permanently on shortcut or click', async () => {
+    const origMaxTouchPointsDescriptor = Object.getOwnPropertyDescriptor(navigator, 'maxTouchPoints');
+    Object.defineProperty(navigator, 'maxTouchPoints', { value: 10, configurable: true });
+    (window as { ontouchstart?: unknown }).ontouchstart = null;
+    auditI18nKeys['taskMode.shortcut_hint'] = 'Press {{shortcut}} for Task Mode';
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { PINCH_TASK_MODE_HINT_USED_KEY } = await import('../src/task-mode-pinch-gesture.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();
+
+      const ws = await getActiveWsClient();
+      await act(async () => {
+        ws.emit({
+          type: 'session_list',
+          sessions: [{
+            name: 'deck_alpha_brain',
+            project: 'Alpha',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            runtimeType: 'process',
+            state: 'running',
+          }],
+        });
+      });
+
+      const hintEl = await screen.findByTestId('pinch-task-mode-hint');
+      expect(hintEl.getAttribute('data-hint-mode')).toBe('shortcut');
+      expect(hintEl.querySelector('.pinch-task-mode-hint-finger')).toBeNull();
+      expect(hintEl.textContent).not.toContain('Pinch');
+      expect(hintEl.textContent).toContain('Press');
+      expect(hintEl.textContent).toContain('for Task Mode');
+      const getCaps = () => Array.from(screen.getByTestId('pinch-task-mode-hint-keys').querySelectorAll('kbd')).map((el) => el.textContent);
+      expect(getCaps()).toEqual(['Ctrl', 'Shift', 'T']);
+      expect(hintEl.getAttribute('aria-label')).toBe('Press Ctrl+Shift+T for Task Mode');
+
+      // Custom primary override updates displayed keycaps
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByText('settings-toggle-task-mode-alt-t'));
+      fireEvent.click(screen.getByText('settings-back'));
+      await waitFor(() => expect(getCaps()).toEqual(['Alt', 'T']));
+
+      // Secondary-only binding falls back to secondary slot
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByText('settings-toggle-task-mode-secondary-only'));
+      fireEvent.click(screen.getByText('settings-back'));
+      await waitFor(() => expect(getCaps()).toEqual(['Ctrl', 'Alt', 'T']));
+
+      // Both primary and secondary explicitly unbound -> hides PC hint cleanly
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByText('settings-toggle-task-mode-unbound'));
+      fireEvent.click(screen.getByText('settings-back'));
+      await waitFor(() => expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull());
+
+      // Restore Alt+t binding -> hint reappears, then pressing Alt+t toggles Task Mode and dismisses permanently
+      fireEvent.click(screen.getByText('server-settings'));
+      fireEvent.click(await screen.findByText('settings-toggle-task-mode-alt-t'));
+      fireEvent.click(screen.getByText('settings-back'));
+      await waitFor(() => expect(getCaps()).toEqual(['Alt', 'T']));
+
+      const toggleShortcutEvt = new KeyboardEvent('keydown', {
+        key: 't',
+        code: 'KeyT',
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(toggleShortcutEvt);
+      expect(toggleShortcutEvt.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('global-task-mode-overlay')).toBeTruthy());
+      expect(localStorage.getItem(PINCH_TASK_MODE_HINT_USED_KEY)).toBe('1');
+      await waitFor(() => expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull());
+
+      // Closing Task Mode keeps the shortcut hint permanently dismissed
+      const exitShortcutEvt = new KeyboardEvent('keydown', {
+        key: 't',
+        code: 'KeyT',
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(exitShortcutEvt);
+      await waitFor(() => expect(screen.queryByTestId('global-task-mode-overlay')).toBeNull());
+      expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull();
+    } finally {
+      if (origMaxTouchPointsDescriptor) {
+        Object.defineProperty(navigator, 'maxTouchPoints', origMaxTouchPointsDescriptor);
+      } else {
+        delete (navigator as { maxTouchPoints?: number }).maxTouchPoints;
+      }
+      delete (window as { ontouchstart?: unknown }).ontouchstart;
+      globalTaskModeStore.clearSessionState();
+      localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
+      view.unmount();
+    }
+  }, 20000);
+
+  it('dismisses PC shortcut onboarding hint permanently when clicked', async () => {
+    auditI18nKeys['taskMode.shortcut_hint'] = 'Press {{shortcut}} for Task Mode';
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { globalTaskModeStore } = await import('../src/global-task-mode-store.js');
+    const { PINCH_TASK_MODE_HINT_USED_KEY } = await import('../src/task-mode-pinch-gesture.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+
+    try {
+      await screen.findByTestId('session-pane-deck_alpha_brain');
+      const ws = await getActiveWsClient();
+      await act(async () => {
+        ws.emit({
+          type: 'session_list',
+          sessions: [{
+            name: 'deck_alpha_brain',
+            project: 'Alpha',
+            role: 'brain',
+            agentType: 'codex-sdk',
+            runtimeType: 'process',
+            state: 'running',
+          }],
+        });
+      });
+      const hint = await screen.findByTestId('pinch-task-mode-hint');
+      expect(hint.getAttribute('data-hint-mode')).toBe('shortcut');
+      fireEvent.click(hint);
+      await waitFor(() => expect(screen.queryByTestId('pinch-task-mode-hint')).toBeNull());
+      expect(localStorage.getItem(PINCH_TASK_MODE_HINT_USED_KEY)).toBe('1');
+    } finally {
+      globalTaskModeStore.clearSessionState();
+      localStorage.removeItem(PINCH_TASK_MODE_HINT_USED_KEY);
+      view.unmount();
+    }
   }, 20000);
 
   it('toggles Task Mode via single-finger left-edge swipe in .chat-view without triggering mobile tab swipe, keeps non-edge swipe active, and exits smoothly', async () => {

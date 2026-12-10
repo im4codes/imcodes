@@ -30519,6 +30519,37 @@ html.native-ios-mac .global-task-mode-entry-btn {
   text-overflow: ellipsis;
 }
 
+.pinch-task-mode-hint-text--shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pinch-task-mode-hint-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.pinch-task-mode-hint-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-bottom-width: 2px;
+  background: rgba(255, 255, 255, 0.10);
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+}
+
 .pinch-task-mode-hint-dismiss {
   display: inline-flex;
   align-items: center;

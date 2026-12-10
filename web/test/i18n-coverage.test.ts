@@ -1483,6 +1483,7 @@ describe('generic i18n coverage guard', () => {
     const keys = [
       'taskMode.cite_node',
       'taskMode.cite_alias',
+      'taskMode.shortcut_hint',
       'alias.copy_link',
       'controlled_nodes.cite_action',
       'controlled_nodes.copy_link_action',
@@ -1496,6 +1497,7 @@ describe('generic i18n coverage guard', () => {
         expect(typeof val, `${locale}:${key}`).toBe('string');
         expect((val as string).trim().length, `${locale}:${key}`).toBeGreaterThan(0);
       }
+      expect(String(readPath(messages, 'taskMode.shortcut_hint'))).toContain('{{shortcut}}');
       expect(String(readPath(messages, 'controlled_nodes.link_copied'))).toContain('{{name}}');
     }
   });

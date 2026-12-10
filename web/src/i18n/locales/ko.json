@@ -6298,6 +6298,7 @@
     "workspace_tab": "작업 공간",
     "live_overview": "실시간 요약",
     "pinch_hint": "두 손가락으로 오므려 작업 모드 열기",
+    "shortcut_hint": "{{shortcut}} 눌러 작업 모드 열기",
     "pinch_keep_pinching": "계속 오므려 작업 모드로 전환",
     "pinch_release_to_switch": "트리거 도달 · 손을 떼면 작업 모드로 전환",
     "pinch_exit_keep": "계속 오므려 돌아가기",
