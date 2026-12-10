@@ -795,4 +795,119 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
       vi.useRealTimers();
     }
   });
+
+  it('scopes send-pending ownership to openSeq so close/reopen unblocks new capture and late old drain cannot clear new send owner', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'startWithoutPrompt' }] }],
+      });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const onSend = vi.fn(() => 'accepted' as const);
+      const onClose = vi.fn();
+      const mic = () => screen.getByRole('button', { name: 'voice.voice_input' });
+      const pointerOn = (el: HTMLElement, type: 'PointerDown' | 'PointerUp', id: number) => {
+        const eventName = ('on' + type.toLowerCase()) in el ? type.toLowerCase() : type;
+        const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: 90, clientY: 100 });
+        Object.defineProperty(ev, 'pointerId', { value: id });
+        fireEvent(el, ev);
+      };
+
+      let releaseOldStop!: () => void;
+      bridges.streaming.stop.mockImplementationOnce(() => new Promise<void>((resolve) => {
+        releaseOldStop = () => {
+          bridges.streaming.listeners.listeningState?.({ status: 'stopped' });
+          resolve();
+        };
+      }));
+
+      // Same VoiceOverlay instance kept mounted across open=true -> open=false -> open=true (mirrors SessionControls)
+      const view = render(
+        <VoiceOverlay open={false} autoStartListening={true} initialText="old deferred text" onSend={onSend} onClose={onClose} />,
+      );
+      view.rerender(
+        <VoiceOverlay open autoStartListening={true} initialText="old deferred text" onSend={onSend} onClose={onClose} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.start).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      // Double-tap enters handleSend() on old open and awaits releaseOldStop
+      pointerOn(mic(), 'PointerDown', 91);
+      pointerOn(mic(), 'PointerUp', 91);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(50);
+      pointerOn(mic(), 'PointerDown', 92);
+      pointerOn(mic(), 'PointerUp', 92);
+      fireEvent.click(mic(), { detail: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Close & reopen BEFORE releaseOldStop resolves
+      view.rerender(
+        <VoiceOverlay open={false} autoStartListening={false} initialText="" onSend={onSend} onClose={onClose} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      view.rerender(
+        <VoiceOverlay open autoStartListening={false} initialText="reopened text" onSend={onSend} onClose={onClose} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect((document.querySelector('textarea') as HTMLTextAreaElement | null)?.value).toBe('reopened text');
+
+      // Clicking mic on reopened overlay starts immediately even while releaseOldStop is still pending
+      bridges.streaming.startWithoutPrompt.mockClear();
+      bridges.streaming.start.mockClear();
+      pointerOn(mic(), 'PointerDown', 93);
+      pointerOn(mic(), 'PointerUp', 93);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      // Start a new deferred handleSend() in the reopened overlay while releaseOldStop is STILL pending
+      let releaseNewStop!: () => void;
+      bridges.streaming.stop.mockImplementationOnce(() => new Promise<void>((resolve) => {
+        releaseNewStop = () => {
+          bridges.streaming.listeners.listeningState?.({ status: 'stopped' });
+          resolve();
+        };
+      }));
+      pointerOn(mic(), 'PointerDown', 94);
+      pointerOn(mic(), 'PointerUp', 94);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(50);
+      pointerOn(mic(), 'PointerDown', 95);
+      pointerOn(mic(), 'PointerUp', 95);
+      fireEvent.click(mic(), { detail: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Late resolution of old drain must NOT trigger old onSend AND must NOT clear the new send owner lock
+      releaseOldStop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).not.toHaveBeenCalled();
+
+      // Stray tap while releaseNewStop is still pending must still be blocked by new send owner
+      bridges.streaming.startWithoutPrompt.mockClear();
+      bridges.streaming.start.mockClear();
+      pointerOn(mic(), 'PointerDown', 96);
+      pointerOn(mic(), 'PointerUp', 96);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.startWithoutPrompt).not.toHaveBeenCalled();
+      expect(bridges.streaming.start).not.toHaveBeenCalled();
+      expect(VoiceInput.isListening()).toBe(false);
+
+      // Resolving new stop completes reopened send cleanly
+      releaseNewStop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).toHaveBeenCalledTimes(1);
+      expect(onSend).toHaveBeenCalledWith('reopened text');
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

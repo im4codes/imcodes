@@ -279,7 +279,12 @@ export function VoiceOverlay({
   const stopErrorTokenRef = useRef<number | null>(null);
   const sessionErrorTokenRef = useRef<number | null>(null);
   const pendingFlushRef = useRef<{ token: number; promise: Promise<boolean> } | null>(null);
-  const voiceSendPendingRef = useRef(false);
+  const voiceSendOwnerRef = useRef<{ token: number; openSeq: number } | null>(null);
+  const voiceSendSeqRef = useRef(0);
+  const isVoiceSendPendingForCurrentOpen = useCallback(() => {
+    const owner = voiceSendOwnerRef.current;
+    return owner !== null && openRef.current && owner.openSeq === openSeqRef.current;
+  }, []);
   const voiceRetryPendingRef = useRef(false);
   const pendingResumeAfterStopRef = useRef(false);
   const pendingResumeWaiterRef = useRef<Promise<void> | null>(null);
@@ -497,6 +502,8 @@ export function VoiceOverlay({
     if (!open) {
       openRef.current = false;
       openSeqRef.current++;
+      voiceSendOwnerRef.current = null;
+      suppressMicClickRef.current = false;
       primeSeqRef.current++;
       activePrimeTokenRef.current = null;
       voicePolishTokenRef.current++;
@@ -512,6 +519,8 @@ export function VoiceOverlay({
     }
     openRef.current = true;
     openSeqRef.current++;
+    voiceSendOwnerRef.current = null;
+    suppressMicClickRef.current = false;
     primeSeqRef.current++;
     activePrimeTokenRef.current = null;
     micGesturePrimedRef.current = false;
@@ -630,6 +639,8 @@ export function VoiceOverlay({
       notepadRef.current = false;
       openRef.current = false;
       openSeqRef.current++;
+      voiceSendOwnerRef.current = null;
+      suppressMicClickRef.current = false;
       voicePolishTokenRef.current++;
       polishRequestCacheRef.current = null;
       lastAppliedPolishValueRef.current = null;
@@ -761,7 +772,7 @@ export function VoiceOverlay({
       || voicePolishTokenRef.current !== expectedPolishToken
       || notepadRef.current
       || reviewRef.current
-      || voiceSendPendingRef.current
+      || isVoiceSendPendingForCurrentOpen()
       || pendingResumeAfterStopRef.current
       || listeningRef.current
       || startingTokenRef.current !== null
@@ -785,7 +796,7 @@ export function VoiceOverlay({
       .then((polished) => {
         if (!openRef.current || openSeqRef.current !== expectedOpenSeq) return;
         if (voicePolishTokenRef.current !== expectedPolishToken) return;
-        if (notepadRef.current || reviewRef.current || voiceSendPendingRef.current) return;
+        if (notepadRef.current || reviewRef.current || isVoiceSendPendingForCurrentOpen()) return;
         if (listeningRef.current || startingTokenRef.current !== null || pendingFlushRef.current !== null) return;
         const liveTa = taRef.current;
         if (!liveTa || liveTa.value !== rawSnapshot) return;
@@ -818,7 +829,7 @@ export function VoiceOverlay({
         saveDraft();
       })
       .catch(() => {});
-  }, [requestPolishWithDedup, saveDraft, syncStreamMirror]);
+  }, [requestPolishWithDedup, saveDraft, syncStreamMirror, isVoiceSendPendingForCurrentOpen]);
 
   /** Start a new recognition session, inserting at given position */
   const startSession = useCallback(async (atPos: number) => {
@@ -922,7 +933,7 @@ export function VoiceOverlay({
         ) {
           if (notepadRef.current) {
             scheduleNotepadRestart();
-          } else if (wasActiveBeforeStop && !voiceSendPendingRef.current && hasNativeProPlugin()) {
+          } else if (wasActiveBeforeStop && !isVoiceSendPendingForCurrentOpen() && hasNativeProPlugin()) {
             const autoStopToken = token;
             const polishTokenAtStop = voicePolishTokenRef.current;
             const openSeqAtStop = openSeqRef.current;
@@ -937,7 +948,7 @@ export function VoiceOverlay({
                 || voicePolishTokenRef.current !== polishTokenAtStop
                 || notepadRef.current
                 || reviewRef.current
-                || voiceSendPendingRef.current
+                || isVoiceSendPendingForCurrentOpen()
                 || pendingResumeAfterStopRef.current
                 || micGesturePrimedRef.current
                 || listeningRef.current
@@ -1019,7 +1030,7 @@ export function VoiceOverlay({
         if (openRef.current) setStarting(false);
       }
     }
-  }, [commitAndStop, projectKey, scheduleBackgroundPolishIfIdle, setListeningState, cancelMicGesturePrime, clearPrimeCleanupTimer]);
+  }, [commitAndStop, projectKey, scheduleBackgroundPolishIfIdle, setListeningState, cancelMicGesturePrime, clearPrimeCleanupTimer, isVoiceSendPendingForCurrentOpen]);
 
   /** Recognizer ended a segment on its own in notepad mode: keep going at the end. */
   function scheduleNotepadRestart(): void {
@@ -1124,7 +1135,7 @@ export function VoiceOverlay({
   }, [clearRestartTimer, setListeningState, startSession]);
 
   const handleToggle = useCallback(async () => {
-    if (voiceSendPendingRef.current) {
+    if (isVoiceSendPendingForCurrentOpen()) {
       cancelMicGesturePrime();
       return;
     }
@@ -1160,7 +1171,7 @@ export function VoiceOverlay({
       const pos = ta ? (ta.selectionStart ?? ta.value.length) : 0;
       void startSession(pos);
     }
-  }, [startSession, commitAndStop, clearRestartTimer, openReview, scheduleBackgroundPolishIfIdle, cancelMicGesturePrime]);
+  }, [startSession, commitAndStop, clearRestartTimer, openReview, scheduleBackgroundPolishIfIdle, cancelMicGesturePrime, isVoiceSendPendingForCurrentOpen]);
 
   const handleNotepadToggle = useCallback(() => {
     const next = !notepadRef.current;
@@ -1304,15 +1315,16 @@ export function VoiceOverlay({
 
   const handleSend = useCallback(async () => {
     cancelMicGesturePrime();
-    if (voiceSendPendingRef.current) return;
+    if (isVoiceSendPendingForCurrentOpen()) return;
     if (notepadRef.current) {
       void openReview();
       return;
     }
-    voiceSendPendingRef.current = true;
+    const sendOpenSeq = openSeqRef.current;
+    const sendToken = ++voiceSendSeqRef.current;
+    voiceSendOwnerRef.current = { token: sendToken, openSeq: sendOpenSeq };
     pendingResumeAfterStopRef.current = false;
     voicePolishTokenRef.current++;
-    const sendOpenSeq = openSeqRef.current;
     try {
       clearRestartTimer();
       if (listeningRef.current || startingTokenRef.current !== null || restartTimerRef.current !== null || pendingFlushRef.current !== null) {
@@ -1327,8 +1339,12 @@ export function VoiceOverlay({
         if (draftActiveRef.current) settleDraft();
         onClose();
       }
-    } finally { voiceSendPendingRef.current = false; }
-  }, [onSend, onClose, openReview, commitAndStop, clearRestartTimer, settleDraft, cancelMicGesturePrime]);
+    } finally {
+      if (voiceSendOwnerRef.current?.token === sendToken) {
+        voiceSendOwnerRef.current = null;
+      }
+    }
+  }, [onSend, onClose, openReview, commitAndStop, clearRestartTimer, settleDraft, cancelMicGesturePrime, isVoiceSendPendingForCurrentOpen]);
 
   const endMicPress = useCallback((pointerId: number, cancelled = false) => {
     if (micPointerRef.current !== pointerId) return;
@@ -1512,6 +1528,12 @@ export function VoiceOverlay({
     stopErrorTokenRef.current = null;
     notepadRef.current = false;
     openSeqRef.current++;
+    voiceSendOwnerRef.current = null;
+    suppressMicClickRef.current = false;
+    flushingTokenRef.current = null;
+    stoppingTokenRef.current = null;
+    pendingFlushRef.current = null;
+    voiceRetryPendingRef.current = false;
     sessionTokenRef.current++;
     startingTokenRef.current = null;
     setStarting(false);
@@ -1847,7 +1869,7 @@ export function VoiceOverlay({
           style={{ touchAction: 'none' }}
           aria-label={t('voice.voice_input')}
           onPointerDown={(event) => {
-            if (event.button !== 0 || micPointerRef.current !== null || notepadRef.current || voiceSendPendingRef.current) return;
+            if (event.button !== 0 || micPointerRef.current !== null || notepadRef.current || isVoiceSendPendingForCurrentOpen()) return;
             clearPrimeCleanupTimer();
             if (micGesturePrimedRef.current) {
               cancelMicGesturePrime();
@@ -1907,7 +1929,7 @@ export function VoiceOverlay({
               cancelMicGesturePrime();
               return;
             }
-            if (voiceSendPendingRef.current) {
+            if (isVoiceSendPendingForCurrentOpen()) {
               lastMicTapRef.current = null;
               cancelMicGesturePrime();
               return;
