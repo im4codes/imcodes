@@ -134,6 +134,30 @@
         font-size: clamp(56px, 14vw, 96px);
       }
 
+      .splash-im-wrap {
+        position: relative;
+        display: inline-flex;
+        align-items: baseline;
+      }
+
+      .splash-logo-pro-crown {
+        display: none;
+        position: absolute;
+        top: -0.17em;
+        left: 50%;
+        width: 0.44em;
+        height: auto;
+        transform: translateX(-50%) rotate(-6deg);
+        transform-origin: center bottom;
+        pointer-events: none;
+        z-index: 3;
+        filter:
+          drop-shadow(0 2px 6px rgba(0, 0, 0, 0.68))
+          drop-shadow(0 0 12px rgba(245, 196, 81, 0.55));
+        opacity: 0;
+        animation: crownBoot 0.34s ease-out 0.14s forwards;
+      }
+
       /* "IM" — glitch decode */
       .splash-im {
         color: #e0f0ff;
@@ -272,12 +296,18 @@
         pointer-events: none;
         z-index: 1;
       }
+      html.pro-unlocked .splash-avatar-wrap {
+        margin-bottom: clamp(16px, 2.2vw, 24px);
+      }
       html.pro-unlocked .splash-avatar {
         filter:
           drop-shadow(0 0 18px rgba(245, 196, 81, 0.42))
           drop-shadow(0 10px 30px rgba(0, 0, 0, 0.5));
       }
       html.pro-unlocked .splash-pro-crown {
+        display: block;
+      }
+      html.pro-unlocked .splash-logo-pro-crown {
         display: block;
       }
       html.pro-unlocked .splash-pro-pill {
@@ -345,7 +375,28 @@
         <img class="splash-avatar" src="/imcodes-robot-avatar.png" alt="" aria-hidden="true" draggable="false" />
       </div>
       <div class="splash-logo">
-        <div class="splash-top"><span class="splash-im">IM</span><span class="splash-dot">.</span></div>
+        <div class="splash-top">
+          <span class="splash-im-wrap"><svg class="splash-logo-pro-crown" viewBox="0 0 40 28" fill="none" aria-hidden="true" focusable="false">
+              <defs>
+                <linearGradient id="splashLogoProCrownGrad" x1="6" y1="3" x2="34" y2="25" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#fef3c7" />
+                  <stop offset="45%" stop-color="#f5c451" />
+                  <stop offset="100%" stop-color="#b8832a" />
+                </linearGradient>
+              </defs>
+              <path
+                d="M7.5 21.5L4.5 9.2l8.5 5.4L20 5.2l7 9.4 8.5-5.4-3 12.3H7.5Z"
+                fill="url(#splashLogoProCrownGrad)"
+                stroke="#fde68a"
+                stroke-width="1.35"
+                stroke-linejoin="round"
+              />
+              <rect x="7.8" y="22.8" width="24.4" height="3.2" rx="1.6" fill="url(#splashLogoProCrownGrad)" stroke="#fde68a" stroke-width="0.9" />
+              <circle cx="4.5" cy="8.2" r="1.7" fill="#fef3c7" />
+              <circle cx="20" cy="4.2" r="2.1" fill="#fef3c7" />
+              <circle cx="35.5" cy="8.2" r="1.7" fill="#fef3c7" />
+            </svg><span class="splash-im">IM</span></span><span class="splash-dot">.</span>
+        </div>
         <span class="splash-codes">codes</span>
       </div>
       <div class="splash-sub">initializing</div>
