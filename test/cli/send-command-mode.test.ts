@@ -293,4 +293,35 @@ describe('imcodes send --command', () => {
     }
     exit.mockRestore();
   });
+
+  it('ordinary --force NEVER falls back to direct tmux when daemon hook is missing or fails, while non-force keeps legacy fallback', async () => {
+    const exit = exitSpy();
+
+    // 1. Missing hook port refuses --force without calling tmux sendKeys
+    mocks.hookPort.current = null;
+    await expect(run('--force', 'deck_beta_w1', 'cross hello')).rejects.toThrow('exit:1');
+    expect(errors.join('\n')).toContain('--force requires a running daemon hook server');
+    expect(mocks.sendKeys).not.toHaveBeenCalled();
+
+    // 2. Unreachable / failing hook request refuses --force without calling tmux sendKeys
+    errors.length = 0;
+    const dead = createServer();
+    await new Promise<void>((resolve) => dead.listen(0, '127.0.0.1', resolve));
+    mocks.hookPort.current = (dead.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => dead.close(() => resolve()));
+    await expect(run('--force', 'deck_beta_w1', 'cross hello')).rejects.toThrow('exit:1');
+    expect(errors.join('\n')).toContain('refusing direct tmux fallback for --force');
+    expect(mocks.sendKeys).not.toHaveBeenCalled();
+
+    // 3. Non-JSON 500 from hook also refuses --force without fallback
+    errors.length = 0;
+    mocks.hookPort.current = (server.address() as AddressInfo).port;
+    server.removeAllListeners('request');
+    server.on('request', (_req, res) => { res.writeHead(500); res.end('boom'); });
+    await expect(run('--force', 'deck_beta_w1', 'cross hello')).rejects.toThrow('exit:1');
+    expect(errors.join('\n')).toContain('refusing direct tmux fallback for --force');
+    expect(mocks.sendKeys).not.toHaveBeenCalled();
+
+    exit.mockRestore();
+  });
 });

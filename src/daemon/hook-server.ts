@@ -638,68 +638,77 @@ export function resolveTarget(
     return { ok: true, targets };
   }
 
-  // 1. Match by label (case-insensitive)
+  const callerProjectName = resolveEffectiveProjectName(fromRecord, allSessions);
+
+  // 1. Canonical exact session name ALWAYS takes priority over fuzzy label/agentType
+  // matches so a local alias can never intercept a canonical session target.
+  const exactSibling = siblings.find((s) => s.name === to);
+  if (exactSibling) return { ok: true, targets: [exactSibling] };
+
+  const exactCrossProject = allSessions.find((s) => (
+    s.name !== fromRecord.name
+    && s.state !== 'stopped'
+    && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
+    && s.name === to
+  ));
+  if (exactCrossProject) {
+    const restricted = isExecutionClone(exactCrossProject) || !isDiscoverableInterAgentSession(exactCrossProject);
+    if (options?.force === true) {
+      if (restricted) {
+        return { ok: false, error: 'cross-project --force cannot target execution clones or internal sessions', available: availableNames };
+      }
+      return { ok: true, targets: [exactCrossProject], crossProjectForced: true };
+    }
+    return {
+      ok: false,
+      error: restricted ? `target "${to}" is outside the caller project` : crossProjectRejectionHintCli(to),
+      available: availableNames,
+    };
+  }
+
+  // Same-project exact name that is not an addressable sibling (e.g. another main's child
+  // or hidden legacy worker): reject without letting a colliding local label steal it.
+  const exactSameProjectInaccessible = allSessions.some((s) => (
+    s.name !== fromRecord.name
+    && s.state !== 'stopped'
+    && resolveEffectiveProjectName(s, allSessions) === callerProjectName
+    && s.name === to
+  ));
+  if (exactSameProjectInaccessible) {
+    return { ok: false, error: `target "${to}" not found`, available: availableNames };
+  }
+
+  // 2. Match by label (case-insensitive, same-project siblings only)
   const byLabel = siblings.filter((s) => s.label && s.label.toLowerCase() === to.toLowerCase());
   if (byLabel.length === 1) return { ok: true, targets: [byLabel[0]] };
   if (byLabel.length > 1) {
     return { ok: false, error: `ambiguous target "${to}" matches ${byLabel.length} sessions`, available: availableNames };
   }
 
-  // 2. Match by session name (exact, siblings only — no cross-project)
-  const byName = siblings.filter((s) => s.name === to);
-  if (byName.length === 1) return { ok: true, targets: [byName[0]] };
-
-  // 3. Match by agent type
+  // 3. Match by agent type (same-project siblings only)
   const byType = siblings.filter((s) => s.agentType === to);
   if (byType.length === 1) return { ok: true, targets: [byType[0]] };
   if (byType.length > 1) {
     return { ok: false, error: `ambiguous target "${to}" matches ${byType.length} sessions by agent type`, available: availableNames };
   }
 
-  // 4. Cross-project detection & explicit --force exact-name resolution
-  const callerProjectName = resolveEffectiveProjectName(fromRecord, allSessions);
-  const crossProjectExact = allSessions.find((s) => (
+  // 4. Cross-project fuzzy label/agentType detection (never delivered even with --force)
+  const crossProjectFuzzy = allSessions.some((s) => (
     s.name !== fromRecord.name
     && s.state !== 'stopped'
     && !isExecutionClone(s)
     && isDiscoverableInterAgentSession(s)
     && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
-    && s.name === to
+    && ((s.label && s.label.toLowerCase() === to.toLowerCase()) || s.agentType === to)
   ));
-  const crossProjectRestrictedExact = !crossProjectExact
-    ? allSessions.some((s) => (
-        s.name !== fromRecord.name
-        && s.state !== 'stopped'
-        && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
-        && s.name === to
-        && (isExecutionClone(s) || !isDiscoverableInterAgentSession(s))
-      ))
-    : false;
-  const crossProjectFuzzy = !crossProjectExact
-    ? allSessions.some((s) => (
-        s.name !== fromRecord.name
-        && s.state !== 'stopped'
-        && !isExecutionClone(s)
-        && isDiscoverableInterAgentSession(s)
-        && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
-        && ((s.label && s.label.toLowerCase() === to.toLowerCase()) || s.agentType === to)
-      ))
-    : false;
-
-  if (options?.force === true) {
-    if (crossProjectExact) {
-      return { ok: true, targets: [crossProjectExact], crossProjectForced: true };
-    }
-    if (crossProjectRestrictedExact) {
-      return { ok: false, error: 'cross-project --force cannot target execution clones or internal sessions', available: availableNames };
-    }
-    if (crossProjectFuzzy) {
-      return { ok: false, error: 'cross-project --force requires an exact session name; label and agentType matching are not allowed across projects', available: availableNames };
-    }
-  } else if (crossProjectExact || crossProjectFuzzy) {
-    return { ok: false, error: crossProjectRejectionHintCli(to), available: availableNames };
-  } else if (crossProjectRestrictedExact) {
-    return { ok: false, error: `target "${to}" is outside the caller project`, available: availableNames };
+  if (crossProjectFuzzy) {
+    return {
+      ok: false,
+      error: options?.force === true
+        ? 'cross-project --force requires an exact session name; label and agentType matching are not allowed across projects'
+        : crossProjectRejectionHintCli(to),
+      available: availableNames,
+    };
   }
 
   return { ok: false, error: `target "${to}" not found`, available: availableNames };

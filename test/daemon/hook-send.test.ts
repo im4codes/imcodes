@@ -1843,5 +1843,58 @@ describe('Hook server /send endpoint', () => {
       expect(sendProcessSessionMessageForAutomationMock).toHaveBeenCalledTimes(1);
       expect(sendProcessSessionMessageForAutomationMock.mock.calls[0]?.[0]).toBe('deck_beta_brain');
     });
+
+    it('prefers canonical exact session names over colliding local labels on resolveTarget, /send, and /send-command', async () => {
+      const alphaBrain = makeSession({ name: 'deck_alpha_brain', projectName: 'alpha', role: 'brain', hookCredential: 'cred-alpha' });
+      const alphaCollidingWorker = makeSession({
+        name: 'deck_alpha_w1',
+        projectName: 'alpha',
+        role: 'w1',
+        label: 'deck_beta_brain',
+        agentType: 'deck_beta_brain',
+      });
+      const betaBrain = makeSession({
+        name: 'deck_beta_brain',
+        projectName: 'beta',
+        role: 'brain',
+        label: 'deck_alpha_w1',
+        projectDir: '/beta',
+      });
+      const allSessions = [alphaBrain, alphaCollidingWorker, betaBrain];
+      getSessionMock.mockImplementation((name: string) => allSessions.find((s) => s.name === name) ?? null);
+      listSessionsMock.mockReturnValue(allSessions as never);
+
+      // Default send to deck_beta_brain must reject as cross-project, NOT hit alphaCollidingWorker!
+      const denied = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'hello' });
+      expect(denied.status).toBe(404);
+      expect(String(denied.body.error)).toContain('--force');
+      expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
+
+      // Forced /send and /send-command deliver to canonical deck_beta_brain (NOT alphaCollidingWorker)
+      const forced = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'cross ok', force: true });
+      expect(forced.status).toBe(200);
+      expect(forced.body).toMatchObject({ ok: true, target: 'deck_beta_brain' });
+      expect(sendProcessSessionMessageForAutomationMock.mock.calls[0]?.[0]).toBe('deck_beta_brain');
+
+      const forcedCmd = await postRaw(
+        port,
+        SEND_COMMAND_HOOK_PATH,
+        JSON.stringify({ from: 'deck_alpha_brain', to: 'deck_beta_brain', message: ' /status ', force: true }),
+        'application/json',
+        { 'x-imcodes-hook-credential': 'cred-alpha' },
+      );
+      expect(forcedCmd.status).toBe(200);
+      expect(sendProcessSessionMessageForAutomationMock.mock.calls[1]).toEqual([
+        'deck_beta_brain',
+        '/status',
+        expect.objectContaining({ verbatim: true }),
+      ]);
+
+      // Same-project canonical deck_alpha_w1 wins cleanly even though betaBrain has label='deck_alpha_w1'
+      const localSame = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_alpha_w1', message: 'local ok', force: true });
+      expect(localSame.status).toBe(200);
+      expect(localSame.body).toMatchObject({ ok: true, target: 'deck_alpha_w1' });
+      expect(sendProcessSessionMessageForAutomationMock.mock.calls[2]?.[0]).toBe('deck_alpha_w1');
+    });
   });
 });

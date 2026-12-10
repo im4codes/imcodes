@@ -764,6 +764,10 @@ program
 
     // Try hook server IPC first (preferred — daemon handles target resolution, queuing, etc.)
     const hookPort = await resolveLiveHookPort();
+    if (!hookPort && opts.force) {
+      console.error('Error: --force requires a running daemon hook server; refusing direct tmux fallback.');
+      process.exit(1);
+    }
     if (hookPort) {
       const detectedFrom = await detectSenderSession().catch(() => '');
       const from = detectedFrom || IMCODES_EXTERNAL_CLI_SENDER;
@@ -808,12 +812,20 @@ program
           });
         }
       } catch (err) {
+        if (opts.force) {
+          console.error(`Error: daemon hook request failed (${err instanceof Error ? err.message : String(err)}); refusing direct tmux fallback for --force.`);
+          process.exit(1);
+        }
         // Hook server unavailable — fall back to direct tmux send
         logger.debug({ err }, 'Hook server unavailable, falling back to direct send');
       }
       if (res) {
         printSendResult(res);
         return;
+      }
+      if (opts.force) {
+        console.error('Error: daemon hook returned no response; refusing direct tmux fallback for --force.');
+        process.exit(1);
       }
     }
 

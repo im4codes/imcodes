@@ -1435,10 +1435,24 @@ export async function dispatchSendMessage(
   if (input.command === true) {
     return dispatchCommandSend(caller, callerProjectName, allSessions, input, d, deps);
   }
+  // Pre-resolve explicit non-autoProvision targets once using canonical-first
+  // scoping so /stop and cross-project metadata guards judge the ACTUAL resolved
+  // target (not a colliding fuzzy alias) before any task/clone/identity mutation.
+  const preResolvedTarget = input.task?.autoProvision !== true && !input.broadcast && input.target?.trim()
+    ? resolveScopedTargets(
+        { ...caller, projectName: callerProjectName },
+        input,
+        allSessions,
+        d.exactTargetOnly,
+        input.clone ? 'templateCandidate' : 'exactCreatorOnly',
+        true,
+      )
+    : null;
+
   // Transport command liveness contract (CLAUDE.md): /stop is urgent control and
   // must never ride the ordinary send queue or wrap in delegation envelopes.
   if (typeof input.message === 'string' && input.message.trim() === '/stop') {
-    if (input.force && hasCrossProjectTargetMatch(callerProjectName, input.target, allSessions)) {
+    if (input.force && preResolvedTarget?.ok && preResolvedTarget.crossProjectForced) {
       return {
         status: 'error',
         reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
@@ -1458,13 +1472,22 @@ export async function dispatchSendMessage(
       error: 'force cannot be combined with broadcast',
     };
   }
-  if (input.force && (input.task || input.audit || input.clone || input.identity)
-    && hasCrossProjectTargetMatch(callerProjectName, input.target, allSessions)) {
-    return {
-      status: 'error',
-      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
-      error: 'cross-project force cannot be combined with task, audit, clone, or identity metadata',
-    };
+  if (input.force && (input.task || input.audit || input.clone || input.identity)) {
+    if (preResolvedTarget?.ok && preResolvedTarget.crossProjectForced) {
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+        error: 'cross-project force cannot be combined with task, audit, clone, or identity metadata',
+      };
+    }
+    if (preResolvedTarget && !preResolvedTarget.ok) {
+      return { status: 'error', reason: preResolvedTarget.reason, error: preResolvedTarget.error };
+    }
+  }
+  if (preResolvedTarget && !preResolvedTarget.ok
+    && (preResolvedTarget.reason === MCP_ERROR_REASONS.IDENTITY_REJECTED
+      || preResolvedTarget.reason === MCP_ERROR_REASONS.SCOPE_FORBIDDEN)) {
+    return { status: 'error', reason: preResolvedTarget.reason, error: preResolvedTarget.error };
   }
   // New pairs-engine work has one authoritative creation route.  In
   // particular, do not let a Brain accidentally turn an ordinary
@@ -5833,12 +5856,22 @@ async function dispatchCommandSend(
   // Transport command liveness contract (CLAUDE.md): /stop is urgent control and
   // must never ride the ordinary send queue.
   if (text === '/stop') {
-    if (input.force && hasCrossProjectTargetMatch(callerProjectName, input.target, allSessions)) {
-      return {
-        status: 'error',
-        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
-        error: 'send_stop cannot target sessions outside the caller project',
-      };
+    if (input.force && !input.broadcast && input.target?.trim()) {
+      const stopTarget = resolveScopedTargets(
+        { ...caller, projectName: callerProjectName },
+        input,
+        allSessions,
+        d.exactTargetOnly,
+        'exactCreatorOnly',
+        true,
+      );
+      if (stopTarget.ok && stopTarget.crossProjectForced) {
+        return {
+          status: 'error',
+          reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+          error: 'send_stop cannot target sessions outside the caller project',
+        };
+      }
     }
     return dispatchSendStop(caller, {
       ...(input.target ? { target: input.target } : {}),
@@ -6396,20 +6429,6 @@ function canCallerControlExecutionClone(callerSessionName: string | null, clone:
  */
 type CloneTargeting = 'exclude' | 'exactCreatorOnly' | 'templateCandidate';
 
-function hasCrossProjectTargetMatch(
-  callerProjectName: string,
-  targetRaw: string | undefined,
-  allSessions: SessionRecord[],
-): boolean {
-  const target = String(targetRaw ?? '').trim();
-  if (!target) return false;
-  return allSessions.some((s) => (
-    s.state !== 'stopped'
-    && effectiveProjectName(s, allSessions) !== callerProjectName
-    && (s.name === target || s.label?.toLowerCase() === target.toLowerCase() || s.agentType === target)
-  ));
-}
-
 function resolveScopedTargets(
   caller: SendRuntimeCaller,
   input: SendMessageInput,
@@ -6429,60 +6448,72 @@ function resolveScopedTargets(
   }
 
   const target = String(input.target ?? '').trim();
-
-  // Normal (non-clone) sibling resolution — completely unchanged. `getSiblingSessions`
-  // already excludes execution clones, so neither the exact-name match nor the
-  // label/agentType fuzzy match can ever land on a clone here.
-  const matches = siblings.filter((s) => (
-    s.name === target
-    || (!exactTargetOnly && (s.label?.toLowerCase() === target.toLowerCase() || s.agentType === target))
-  ));
-  if (matches.length === 1) return { ok: true, targets: matches };
-  if (matches.length > 1) return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `ambiguous target "${target}"` };
-
   const callerProjectName = effectiveCallerProjectName(caller, allSessions) ?? caller.projectName;
 
-  // ── Execution-clone exact-match branches ──────────────────────────────────
-  // Reached only when no normal sibling matched. Clones are resolved by EXACT
-  // name only (never label/agentType) and only in the two addressable modes.
-  if (cloneTargeting !== 'exclude' && target.length > 0) {
-    const cloneMatch = allSessions.find((s) => (
-      s.name === target
-      && isExecutionClone(s)
+  // 1. Canonical exact session name ALWAYS takes priority over fuzzy label/agentType
+  // matches so a local alias can never hijack an exact target (same-project or forced cross-project).
+  if (target.length > 0) {
+    const exactSibling = siblings.find((s) => s.name === target);
+    if (exactSibling) return { ok: true, targets: [exactSibling] };
+
+    // Same-project execution clones (exact name, creator-only or clone-create template check).
+    if (cloneTargeting !== 'exclude') {
+      const cloneMatch = allSessions.find((s) => (
+        s.name === target
+        && isExecutionClone(s)
+        && s.name !== caller.sessionName
+        && effectiveProjectName(s, allSessions) === callerProjectName
+      ));
+      if (cloneMatch) {
+        if (cloneTargeting === 'exactCreatorOnly' && !canCallerControlExecutionClone(caller.sessionName, cloneMatch)) {
+          return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: `target is an execution clone the caller did not create (${EXECUTION_CLONE_ERROR_CODES.DESTROY_FORBIDDEN})` };
+        }
+        return { ok: true, targets: [cloneMatch] };
+      }
+    }
+
+    const exactCrossProject = allSessions.find((s) => (
+      s.state !== 'stopped'
       && s.name !== caller.sessionName
+      && s.name === target
+      && effectiveProjectName(s, allSessions) !== callerProjectName
+    ));
+    if (exactCrossProject) {
+      const restricted = isExecutionClone(exactCrossProject) || !isDiscoverableInterAgentSession(exactCrossProject);
+      if (allowCrossProjectForce && input.force === true) {
+        if (restricted) {
+          return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: 'cross-project force cannot target execution clones or internal sessions' };
+        }
+        return { ok: true, targets: [exactCrossProject], crossProjectForced: true };
+      }
+      return {
+        ok: false,
+        reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+        error: !restricted && allowCrossProjectForce ? CROSS_PROJECT_REJECTION_HINT_MCP : 'target is outside the caller project',
+      };
+    }
+
+    // Same-project exact name that is not an addressable sibling/clone (e.g. hidden legacy worker):
+    // do not fall back to a colliding label on another sibling.
+    const exactSameProjectInaccessible = allSessions.some((s) => (
+      s.state !== 'stopped'
+      && s.name !== caller.sessionName
+      && s.name === target
       && effectiveProjectName(s, allSessions) === callerProjectName
     ));
-    if (cloneMatch) {
-      if (cloneTargeting === 'exactCreatorOnly' && !canCallerControlExecutionClone(caller.sessionName, cloneMatch)) {
-        // Creator-only: a non-creator (even same-project) caller may not drive
-        // another run's clone worker. Reuse the scope-forbidden reason (the same
-        // authorization family `destroy_execution_clone` surfaces).
-        return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: `target is an execution clone the caller did not create (${EXECUTION_CLONE_ERROR_CODES.DESTROY_FORBIDDEN})` };
-      }
-      // `exactCreatorOnly` (authorized) → control the clone; `templateCandidate`
-      // → pass it through so the create path returns `clone_of_clone_forbidden`.
-      return { ok: true, targets: [cloneMatch] };
+    if (exactSameProjectInaccessible) {
+      return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `target "${target}" not found` };
     }
   }
 
-  const crossProjectExactMatch = target.length > 0
-    ? allSessions.find((s) => (
-        s.state !== 'stopped'
-        && !isExecutionClone(s)
-        && isDiscoverableInterAgentSession(s)
-        && effectiveProjectName(s, allSessions) !== callerProjectName
-        && s.name === target
-      ))
-    : undefined;
-  const crossProjectRestrictedMatch = target.length > 0 && !crossProjectExactMatch
-    ? allSessions.some((s) => (
-        s.state !== 'stopped'
-        && effectiveProjectName(s, allSessions) !== callerProjectName
-        && s.name === target
-        && (isExecutionClone(s) || !isDiscoverableInterAgentSession(s))
-      ))
-    : false;
-  const crossProjectFuzzyMatch = target.length > 0 && !exactTargetOnly && !crossProjectExactMatch
+  // 2. No canonical exact session match -> fuzzy label/agentType within same-project siblings only.
+  const fuzzyMatches = !exactTargetOnly && target.length > 0
+    ? siblings.filter((s) => s.label?.toLowerCase() === target.toLowerCase() || s.agentType === target)
+    : [];
+  if (fuzzyMatches.length === 1) return { ok: true, targets: fuzzyMatches };
+  if (fuzzyMatches.length > 1) return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `ambiguous target "${target}"` };
+
+  const crossProjectFuzzyMatch = target.length > 0 && !exactTargetOnly
     ? allSessions.some((s) => (
         s.state !== 'stopped'
         && !isExecutionClone(s)
@@ -6493,27 +6524,18 @@ function resolveScopedTargets(
     : false;
 
   if (allowCrossProjectForce && input.force === true) {
-    if (crossProjectExactMatch) {
-      return { ok: true, targets: [crossProjectExactMatch], crossProjectForced: true };
-    }
-    if (crossProjectRestrictedMatch) {
-      return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: 'cross-project force cannot target execution clones or internal sessions' };
-    }
     if (crossProjectFuzzyMatch) {
       return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: 'cross-project force requires an exact session name; label and agentType matching are not allowed across projects' };
     }
     return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `target "${target}" not found` };
   }
 
-  if (crossProjectExactMatch || crossProjectFuzzyMatch) {
+  if (crossProjectFuzzyMatch) {
     return {
       ok: false,
       reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
       error: allowCrossProjectForce ? CROSS_PROJECT_REJECTION_HINT_MCP : 'target is outside the caller project',
     };
-  }
-  if (crossProjectRestrictedMatch) {
-    return { ok: false, reason: MCP_ERROR_REASONS.IDENTITY_REJECTED, error: 'target is outside the caller project' };
   }
   return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `target "${target}" not found` };
 }

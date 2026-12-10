@@ -1705,6 +1705,108 @@ describe('send-tool', () => {
     expect(dispatchMessage).toHaveBeenCalledTimes(3);
   });
 
+  it('prefers canonical exact session names over colliding local or foreign labels across default rejection, forced normal/command, same-project delivery, and metadata guards', async () => {
+    const dispatchMessage = vi.fn().mockResolvedValue(undefined);
+    const localAliasCollision = session({
+      name: 'deck_alpha_w1',
+      projectName: 'alpha',
+      role: 'w1',
+      label: 'deck_beta_w1',
+    });
+    const localCanonical = session({
+      name: 'deck_alpha_w2',
+      projectName: 'alpha',
+      role: 'w2',
+      label: 'AlphaTwo',
+    });
+    const foreignCanonical = session({
+      name: 'deck_beta_w1',
+      projectName: 'beta',
+      role: 'w1',
+      projectDir: '/work/beta',
+      label: 'deck_alpha_w2',
+    });
+    const sessions = [
+      session({ name: 'deck_alpha_brain', projectName: 'alpha', role: 'brain' }),
+      localAliasCollision,
+      localCanonical,
+      foreignCanonical,
+    ];
+
+    // Even with exactTargetOnly=false, targeting canonical foreign name deck_beta_w1 must NOT hit localAliasCollision!
+    const denied = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: 'hello' }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+      exactTargetOnly: false,
+    });
+    expect(denied).toMatchObject({ status: 'error', reason: 'identity_rejected' });
+    expect(denied.status === 'error' ? denied.error : '').toContain('force=true');
+    expect(dispatchMessage).not.toHaveBeenCalled();
+
+    // With force=true (normal + command), canonical foreign deck_beta_w1 receives it (NOT deck_alpha_w1)
+    const forced = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: 'cross msg', force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+      exactTargetOnly: false,
+    });
+    expect(forced).toMatchObject({ status: 'accepted', deliveries: [{ target: 'deck_beta_w1' }] });
+    expect(dispatchMessage.mock.calls[0]?.[0].name).toBe('deck_beta_w1');
+
+    const forcedCmd = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: ' /compact ', command: true, force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+      exactTargetOnly: false,
+    });
+    expect(forcedCmd).toMatchObject({ status: 'accepted', deliveries: [{ target: 'deck_beta_w1' }] });
+    expect(dispatchMessage.mock.calls[1]?.[0].name).toBe('deck_beta_w1');
+    expect(dispatchMessage.mock.calls[1]?.[1]).toBe('/compact');
+
+    // Colliding local label must NOT prevent metadata guard from blocking cross-project task/clone/audit/identity
+    for (const extra of [
+      { task: { objective: 'bad cross task' } },
+      { clone: { kind: 'execution_clone' as const, ephemeral: true as const, parentRunId: 'run_1', parentStage: 'generic_execution' as const } },
+    ]) {
+      const metaDenied = await dispatchSendMessage(caller, {
+        target: 'deck_beta_w1',
+        message: 'blocked',
+        force: true,
+        ...extra,
+      }, {
+        listSessions: () => sessions,
+        dispatchMessage,
+        exactTargetOnly: false,
+      });
+      expect(metaDenied).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+    }
+
+    // Reverse collision: targeting canonical same-project deck_alpha_w2 when foreign session has label='deck_alpha_w2'
+    // still delivers to deck_alpha_w2 and is NOT misclassified as cross-project by metadata guards!
+    const sameProj = await dispatchSendMessage(caller, {
+      target: 'deck_alpha_w2',
+      message: 'same project exact',
+      force: true,
+      identity: { content: 'bad' }, // proves it reached same-project identity validation instead of false cross-project block
+    }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+      exactTargetOnly: false,
+    });
+    expect(sameProj).toMatchObject({ status: 'error', reason: 'validation_failed' });
+    expect(sameProj.status === 'error' ? sameProj.error : '').not.toContain('cross-project');
+
+    const sameProjDelivered = await dispatchSendMessage(caller, {
+      target: 'deck_alpha_w2',
+      message: 'same project ok',
+      force: true,
+    }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+      exactTargetOnly: false,
+    });
+    expect(sameProjDelivered).toMatchObject({ status: 'accepted', deliveries: [{ target: 'deck_alpha_w2' }] });
+    expect(dispatchMessage.mock.calls[2]?.[0].name).toBe('deck_alpha_w2');
+  });
+
   it('rejects unscoped reply and broadcast without dispatching', async () => {
     const dispatchMessage = vi.fn().mockResolvedValue(undefined);
 
