@@ -458,7 +458,7 @@ export function FloatingPanel({
           : isDesktopMaximized
             ? '2px solid rgba(255, 255, 255, 0.36)'
             : '1px solid rgba(255, 255, 255, 0.16)',
-        borderRadius: isFullViewportMaximized ? 0 : 10,
+        borderRadius: isFullViewportMaximized ? 0 : 14,
         boxShadow: isFullViewportMaximized
           ? 'none'
           : isDesktopMaximized

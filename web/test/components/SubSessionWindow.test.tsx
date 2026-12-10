@@ -1072,6 +1072,10 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
       expect(panel?.style.top).toBe('94px');
       expect(panel?.style.bottom).toBe('88px');
+      expect(panel?.style.left).toBe('4px');
+      expect(panel?.style.right).toBe('4px');
+      expect(panel?.style.width).toBe('calc(var(--imcodes-ui-vw, 100%) - 8px)');
+      expect(panel?.style.maxWidth).toBe('calc(var(--imcodes-ui-vw, 100%) - 8px)');
       expect(panel?.style.height).toBe(`calc(${viewportHeight - 94 - 88}px)`);
     } finally {
       unmount();

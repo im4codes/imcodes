@@ -17,11 +17,18 @@ const TEST_HTML = `<!doctype html>
 </html>`;
 
 function resolveChromiumExecutable(chromiumPkg: typeof import('playwright').chromium): string | null {
+  const override = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  if (override && existsSync(override)) return override;
   const bundled = chromiumPkg.executablePath();
   if (existsSync(bundled)) return bundled;
   if (process.platform === 'darwin') {
     const systemChrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
     if (existsSync(systemChrome)) return systemChrome;
+  }
+  if (process.platform === 'linux') {
+    for (const candidate of ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser']) {
+      if (existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
@@ -490,11 +497,15 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             }
           }
         }
+        const winRect = win.getBoundingClientRect();
         return {
           found: true,
           docOverflow: document.documentElement.scrollWidth > vw,
           winOverflow: win.scrollWidth > win.clientWidth + 1,
-          windowWidth: win.getBoundingClientRect().width,
+          windowWidth: winRect.width,
+          left: Math.round(winRect.left),
+          right: Math.round(winRect.right),
+          borderRadius: getComputedStyle(win).borderRadius,
           outOfBounds,
           overlaps,
           hasTools: Boolean(win.querySelector('.shortcut-btn-tools-wrapper')),
@@ -505,11 +516,18 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(subWinMobile.found).toBe(true);
       expect(subWinMobile.docOverflow).toBe(false);
       expect(subWinMobile.winOverflow).toBe(false);
-      expect(subWinMobile.windowWidth).toBe(390);
+      expect(subWinMobile.windowWidth).toBe(382);
+      expect(subWinMobile.left).toBe(4);
+      expect(subWinMobile.right).toBe(386);
+      expect(subWinMobile.borderRadius).toBe('14px');
       expect(subWinMobile.outOfBounds).toEqual([]);
       expect(subWinMobile.overlaps).toEqual([]);
       expect(subWinMobile.hasTools).toBe(false);
       expect(subWinMobile.hasModel).toBe(true);
+      const mobileSubWinShot = process.env.SUBWIN_MOBILE_SCREENSHOT_PATH;
+      if (mobileSubWinShot) {
+        await mobilePage.screenshot({ path: mobileSubWinShot });
+      }
 
       // Desktop 1280x800 check with SubSessionWindow floating
       const desktopPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -524,10 +542,11 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
       const desktopWin = await desktopPage.evaluate(() => {
         const win = document.querySelector('.subsession-window') as HTMLElement | null;
-        if (!win) return { found: false, winOverflow: false, hasTools: true, hasTargetMachine: false, hasStop: false };
+        if (!win) return { found: false, winOverflow: false, borderRadius: '', hasTools: true, hasTargetMachine: false, hasStop: false };
         return {
           found: true,
           winOverflow: win.scrollWidth > win.clientWidth + 1,
+          borderRadius: getComputedStyle(win).borderRadius,
           hasTools: Boolean(win.querySelector('.shortcut-btn-tools-wrapper')),
           hasTargetMachine: Boolean(win.querySelector('[data-testid="target-machine-btn"]')),
           hasStop: Boolean(win.querySelector('.shortcut-btn-stop')),
@@ -535,6 +554,11 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       });
       expect(desktopWin.found).toBe(true);
       expect(desktopWin.winOverflow).toBe(false);
+      expect(desktopWin.borderRadius).toBe('14px');
+      const desktopSubWinShot = process.env.SUBWIN_DESKTOP_SCREENSHOT_PATH;
+      if (desktopSubWinShot) {
+        await desktopPage.screenshot({ path: desktopSubWinShot });
+      }
       expect(desktopWin.hasTools).toBe(false);
       expect(desktopWin.hasTargetMachine).toBe(true);
       expect(desktopWin.hasStop).toBe(true);

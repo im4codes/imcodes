@@ -491,6 +491,7 @@ describe('FloatingPanel maximize integration', () => {
     expect(panel.style.top).toBe('80px');
     expect(panel.style.width).toBe('900px');
     expect(panel.style.height).toBe('640px');
+    expect(panel.style.borderRadius).toBe('14px');
 
     // Double-clicking the title bar invokes maximize toggle
     fireEvent.dblClick(document.querySelector('.floating-panel-titlebar')!);
@@ -549,5 +550,6 @@ describe('FloatingPanel maximize integration', () => {
     expect(panel.style.top).toBe('80px');
     expect(panel.style.width).toBe('900px');
     expect(panel.style.height).toBe('640px');
+    expect(panel.style.borderRadius).toBe('14px');
   });
 });
