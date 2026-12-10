@@ -7257,7 +7257,8 @@ mod tests {
         let (_auth_tx, auth_rx) = watch::channel(true);
         bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
 
-        let cap = "secret_capability_token_value_should_never_log";
+        let cap = "secret_cap_token_value_must_never_be_logged";
+        assert_eq!(cap.len(), crate::remote_desktop::REMOTE_DESKTOP_LIMIT_CAPABILITY_LEN);
         let rejected_sid_secret = "sid_secret_leak_payload_987";
         let rejected_type_secret = "remote_desktop.secret_type_cmd_leak_654";
         let mut prep1 = make_prepare("sid_diag_1");
@@ -7325,6 +7326,9 @@ mod tests {
             &out_tx,
             &auth_rx,
         ));
+        let bad2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(bad2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(bad2["requestId"], "req_bad_2");
 
         // Second PREPARE recycles idle worker and logs worker_recycled + prepare_sent
         assert!(bridge.dispatch_command(REMOTE_DESKTOP_MSG_PREPARE, &make_prepare("sid_diag_2"), &out_tx, &auth_rx));
