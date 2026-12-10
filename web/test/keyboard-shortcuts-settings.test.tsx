@@ -2,7 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import { SettingsPage } from '../src/pages/SettingsPage.js';
 import { KeyboardShortcutsSection } from '../src/components/KeyboardShortcutsSection.js';
 import { KEYBOARD_SHORTCUTS_PREF_KEY } from '../src/keyboard-shortcuts.js';
@@ -752,8 +752,11 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     expect(screen.queryByTestId('maintab-quick-conflict')).toBeNull();
   });
 
-  it('notifies the PC App Electron bridge when shortcut recording starts, ends, or unmounts', () => {
-    const setRecording = vi.fn().mockResolvedValue(true);
+  it('arms PC App suppression before entering active recording, releases on exit/unmount, and handles late/cancelled deferred acks safely', async () => {
+    let resolveDeferred!: (value: boolean) => void;
+    const setRecording = vi.fn(() => new Promise<boolean>((resolve) => {
+      resolveDeferred = resolve;
+    }));
     const runtime = window as unknown as { __IMCODES_PC_APP__?: unknown };
     const previousBridge = runtime.__IMCODES_PC_APP__;
     runtime.__IMCODES_PC_APP__ = {
@@ -764,16 +767,56 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
       const view = render(<KeyboardShortcutsSection isMacOverride={false} />);
       setRecording.mockClear();
 
-      // Single-slot recorder enters -> true, Escape cancels -> false
-      fireEvent.click(screen.getByTestId('shortcut-record-tabNext'));
+      // 1. Click single-slot recorder with deferred setRecording(true): UI stays unannounced (no data-shortcut-recording="true") until ack resolves true
+      const slotBtn = screen.getByTestId('shortcut-record-tabNext');
+      fireEvent.click(slotBtn);
       expect(setRecording).toHaveBeenCalledWith(true);
-      fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' });
-      expect(setRecording).toHaveBeenLastCalledWith(false);
+      expect(slotBtn.getAttribute('data-shortcut-arming')).toBe('true');
+      expect(slotBtn.getAttribute('data-shortcut-recording')).toBeNull();
+      expect(screen.queryByText('Press shortcut…')).toBeNull();
 
-      // Modifier-group recorder enters -> true, unmount while active -> cleans up with false
+      // Resolving ack transitions to active recording; recorded chord executes & restores setRecording(false)
+      await act(async () => {
+        resolveDeferred(true);
+      });
+      await waitFor(() => expect(slotBtn.getAttribute('data-shortcut-recording')).toBe('true'));
+      expect(slotBtn.getAttribute('data-shortcut-arming')).toBeNull();
+
+      fireEvent.keyDown(document, { key: 'r', code: 'KeyR', ctrlKey: true });
+      await waitFor(() => expect(slotBtn.getAttribute('data-shortcut-recording')).toBeNull());
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+      expect(slotBtn.textContent).toContain('Ctrl');
+      expect(slotBtn.textContent).toContain('R');
+
+      // 2. Cancel during deferred arming -> late true ack never activates recorder UI and rolls back setRecording(false)
       setRecording.mockClear();
+      let resolveCancelledAck!: (value: boolean) => void;
+      setRecording.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+        resolveCancelledAck = resolve;
+      }));
       fireEvent.click(screen.getByTestId('subsession-mod-record'));
       expect(setRecording).toHaveBeenCalledWith(true);
+      expect(screen.getByTestId('subsession-mod-record').getAttribute('data-shortcut-recording')).toBeNull();
+
+      fireEvent.click(screen.getByTestId('subsession-mod-cancel'));
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+
+      await act(async () => {
+        resolveCancelledAck(true);
+      });
+      expect(screen.getByTestId('subsession-mod-record').getAttribute('data-shortcut-recording')).toBeNull();
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+
+      // 3. Unmount while modifier recorder is active -> restores setRecording(false)
+      let resolveModAck!: (value: boolean) => void;
+      setRecording.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+        resolveModAck = resolve;
+      }));
+      fireEvent.click(screen.getByTestId('subsession-mod-record'));
+      await act(async () => {
+        resolveModAck(true);
+      });
+      await waitFor(() => expect(screen.getByTestId('subsession-mod-record').getAttribute('data-shortcut-recording')).toBe('true'));
       view.unmount();
       expect(setRecording).toHaveBeenLastCalledWith(false);
     } finally {
