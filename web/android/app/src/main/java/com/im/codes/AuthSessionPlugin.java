@@ -227,6 +227,8 @@ public class AuthSessionPlugin extends Plugin {
         @Nullable
         private CallHandle pendingCall;
         @Nullable
+        private Object pendingOwner;
+        @Nullable
         private String callbackScheme;
         private boolean callbackReceived;
         private int callGeneration;
@@ -285,6 +287,7 @@ public class AuthSessionPlugin extends Plugin {
         }
 
         int beginStart(
+                Object owner,
                 CallHandle call,
                 String url,
                 String nextScheme,
@@ -301,6 +304,7 @@ public class AuthSessionPlugin extends Plugin {
                 callGeneration += 1;
                 nextGen = callGeneration;
                 pendingCall = call;
+                pendingOwner = owner;
                 callbackScheme = nextScheme;
                 callbackReceived = false;
                 String attemptId = (explicitAttemptId != null && !explicitAttemptId.trim().isEmpty())
@@ -314,11 +318,36 @@ public class AuthSessionPlugin extends Plugin {
             return nextGen;
         }
 
+        void detachOwner(Object owner) {
+            synchronized (lock) {
+                if (pendingCall != null && pendingOwner == owner) {
+                    pendingCall = null;
+                    pendingOwner = null;
+                    callbackScheme = null;
+                    callbackReceived = false;
+                    callGeneration += 1;
+                }
+            }
+        }
+
+        void onOwnerLoaded(Object newOwner) {
+            synchronized (lock) {
+                if (pendingCall != null && pendingOwner != newOwner) {
+                    pendingCall = null;
+                    pendingOwner = null;
+                    callbackScheme = null;
+                    callbackReceived = false;
+                    callGeneration += 1;
+                }
+            }
+        }
+
         void onBrowserLaunchFailed(CallHandle call) {
             boolean shouldReject = false;
             synchronized (lock) {
                 if (pendingCall == call) {
                     pendingCall = null;
+                    pendingOwner = null;
                     callbackScheme = null;
                     callbackReceived = false;
                     callGeneration += 1;
@@ -346,6 +375,7 @@ public class AuthSessionPlugin extends Plugin {
                         callToResolve = pendingCall;
                         callbackReceived = true;
                         pendingCall = null;
+                        pendingOwner = null;
                         callbackScheme = null;
                         callGeneration += 1;
                         inMemoryColdCallback = null;
@@ -431,6 +461,7 @@ public class AuthSessionPlugin extends Plugin {
                 if (pendingCall == token.call && callGeneration == token.generation && !callbackReceived) {
                     toReject = pendingCall;
                     pendingCall = null;
+                    pendingOwner = null;
                     callbackScheme = null;
                     callbackReceived = false;
                     callGeneration += 1;
@@ -498,6 +529,24 @@ public class AuthSessionPlugin extends Plugin {
         return outcome != HandleOutcome.IGNORED;
     }
 
+    @Override
+    public void load() {
+        super.load();
+        Context context = getContext();
+        if (context != null) {
+            getSharedState(context).onOwnerLoaded(this);
+        }
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        Context context = getContext();
+        if (context != null) {
+            getSharedState(context).detachOwner(this);
+        }
+        super.handleOnDestroy();
+    }
+
     @PluginMethod
     public void start(PluginCall call) {
         String url = call.getString("url");
@@ -517,7 +566,7 @@ public class AuthSessionPlugin extends Plugin {
         String attemptId = call.getString("attemptId");
         AuthSessionState state = getSharedState(context);
         CallHandle handle = wrapCall(call);
-        state.beginStart(handle, url, nextScheme, attemptId, System.currentTimeMillis());
+        state.beginStart(this, handle, url, nextScheme, attemptId, System.currentTimeMillis());
 
         Uri uri = Uri.parse(url);
         if (launchCustomTab(uri) || launchBrowserIntent(uri)) {

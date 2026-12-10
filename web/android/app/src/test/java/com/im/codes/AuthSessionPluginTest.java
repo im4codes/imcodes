@@ -87,9 +87,11 @@ public class AuthSessionPluginTest {
         long t0 = 1_000_000L;
 
         // Process 1 started auth against server origin
+        Object originalOwner = new Object();
         AuthSessionPlugin.AuthSessionState originalProcess = new AuthSessionPlugin.AuthSessionState(sharedPrefs);
         RecordingCall originalCall = new RecordingCall();
         originalProcess.beginStart(
+                originalOwner,
                 originalCall,
                 "https://code.example.com:443/api/auth/passkey/native?callback=imcodes%3A%2F%2Fauth",
                 "imcodes",
@@ -129,6 +131,68 @@ public class AuthSessionPluginTest {
     }
 
     @Test
+    public void sameProcessActivityRecreation_detachesOldOwnerWithoutLosingSavedAttemptAndIgnoresDelayedOldTeardownAfterNewStart() {
+        InMemoryAttemptStore store = new InMemoryAttemptStore();
+        long t0 = 1_500_000L;
+        AuthSessionPlugin.AuthSessionState sharedState = new AuthSessionPlugin.AuthSessionState(store);
+
+        Object oldOwner = new Object();
+        RecordingCall oldCall = new RecordingCall();
+        sharedState.beginStart(
+                oldOwner,
+                oldCall,
+                "https://code.example.com/api/auth/passkey/native",
+                "imcodes",
+                "att-same-proc-1",
+                t0);
+        AuthSessionPlugin.AuthSessionState.ResumeToken oldResumeToken = sharedState.captureResumeToken();
+        assertNotNull(oldResumeToken);
+
+        // Old Activity destroys while process stays alive: detaches old CallHandle & invalidates resume token
+        // while keeping SavedAttempt intact for the recreated Activity.
+        sharedState.detachOwner(oldOwner);
+        sharedState.rejectIfResumeTokenMatches(
+                oldResumeToken,
+                "Authentication cancelled",
+                AuthSessionPlugin.ERROR_USER_CANCELLED);
+        assertEquals(0, oldCall.rejectedCodes.size());
+
+        // Callback arrives on recreated Activity using the same sharedState
+        String cbUrl = "imcodes://auth?nonce=same-proc-nonce";
+        assertEquals(
+                AuthSessionPlugin.HandleOutcome.RETAINED_COLD,
+                sharedState.handleIncomingUri(cbUrl, "imcodes", "auth", t0 + 200));
+        assertEquals(0, oldCall.resolved.size());
+
+        // New LoginPage consumes retained callback once
+        AuthSessionPlugin.ColdCallbackResult consumed = sharedState.consumeColdCallback("auth", t0 + 300);
+        assertNotNull(consumed);
+        assertEquals(cbUrl, consumed.url);
+        assertEquals("https://code.example.com", consumed.serverOrigin);
+        assertEquals("att-same-proc-1", consumed.attemptId);
+        assertNull(sharedState.consumeColdCallback("auth", t0 + 350));
+
+        // Control: new owner loads and starts call2 BEFORE delayed oldOwner teardown runs
+        Object newOwner = new Object();
+        sharedState.onOwnerLoaded(newOwner);
+        RecordingCall newCall = new RecordingCall();
+        sharedState.beginStart(
+                newOwner,
+                newCall,
+                "https://code.example.com/api/auth/passkey/native",
+                "imcodes",
+                "att-same-proc-2",
+                t0 + 400);
+        // Delayed old owner teardown must not cancel or detach newOwner's pending call
+        sharedState.detachOwner(oldOwner);
+        assertEquals(
+                AuthSessionPlugin.HandleOutcome.RESOLVED_WARM,
+                sharedState.handleIncomingUri("imcodes://auth?nonce=new-warm", "imcodes", "auth", t0 + 500));
+        assertEquals(1, newCall.resolved.size());
+        assertEquals("imcodes://auth?nonce=new-warm", newCall.resolved.get(0));
+    }
+
+    @Test
     public void staleColdOrUnsolicitedCallbacks_neverResolveUnrelatedLaterStart() {
         InMemoryAttemptStore store = new InMemoryAttemptStore();
         long t0 = 2_000_000L;
@@ -140,8 +204,9 @@ public class AuthSessionPluginTest {
                 state.handleIncomingUri("imcodes://auth?nonce=evil", "imcodes", "auth", t0));
 
         // Start 1 dies, cold callback retained
+        Object owner1 = new Object();
         RecordingCall call1 = new RecordingCall();
-        state.beginStart(call1, "https://a.example.com/api/auth/passkey/native", "imcodes", "att-1", t0);
+        state.beginStart(owner1, call1, "https://a.example.com/api/auth/passkey/native", "imcodes", "att-1", t0);
         AuthSessionPlugin.AuthSessionState recreated = new AuthSessionPlugin.AuthSessionState(store);
         assertEquals(
                 AuthSessionPlugin.HandleOutcome.RETAINED_COLD,
@@ -149,8 +214,9 @@ public class AuthSessionPluginTest {
 
         // User starts a new unrelated manual login before consuming old callback:
         // stale cold callback must be cleared and NOT resolve call2
+        Object owner2 = new Object();
         RecordingCall call2 = new RecordingCall();
-        recreated.beginStart(call2, "https://b.example.com/api/auth/passkey/native", "imcodes", "att-2", t0 + 200);
+        recreated.beginStart(owner2, call2, "https://b.example.com/api/auth/passkey/native", "imcodes", "att-2", t0 + 200);
         assertEquals(0, call2.resolved.size());
         assertNull(recreated.consumeColdCallback("auth", t0 + 250));
 
@@ -167,14 +233,15 @@ public class AuthSessionPluginTest {
         InMemoryAttemptStore store = new InMemoryAttemptStore();
         long t0 = 3_000_000L;
         AuthSessionPlugin.AuthSessionState state = new AuthSessionPlugin.AuthSessionState(store);
+        Object owner = new Object();
 
         RecordingCall call1 = new RecordingCall();
-        state.beginStart(call1, "https://a.example.com/auth", "imcodes", "att-1", t0);
+        state.beginStart(owner, call1, "https://a.example.com/auth", "imcodes", "att-1", t0);
         AuthSessionPlugin.AuthSessionState.ResumeToken staleToken = state.captureResumeToken();
         assertNotNull(staleToken);
 
         RecordingCall call2 = new RecordingCall();
-        state.beginStart(call2, "https://a.example.com/auth", "imcodes", "att-2", t0 + 50);
+        state.beginStart(owner, call2, "https://a.example.com/auth", "imcodes", "att-2", t0 + 50);
 
         assertEquals(1, call1.rejectedCodes.size());
         assertEquals(AuthSessionPlugin.ERROR_USER_CANCELLED, call1.rejectedCodes.get(0));
