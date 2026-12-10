@@ -594,7 +594,9 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
                     XCTAssertEqual(activeTapOwner, owner)
                     reinstallCount += 1
                 },
-                abortStaleCapture: { abortCount += 1 }
+                scheduleRetry: { _ in XCTFail("Unexpected retry after success") },
+                abortStaleCapture: { abortCount += 1 },
+                failActiveCapture: { detail in XCTFail("Unexpected failure: \(detail)") }
             )
             XCTAssertEqual(outcome1, .rebuilt)
             XCTAssertEqual(cycleFlags, [false])
@@ -621,7 +623,9 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
                     XCTAssertEqual(activeTapOwner, owner)
                     reinstallCount += 1
                 },
-                abortStaleCapture: { abortCount += 1 }
+                scheduleRetry: { _ in XCTFail("Unexpected retry after success") },
+                abortStaleCapture: { abortCount += 1 },
+                failActiveCapture: { detail in XCTFail("Unexpected failure: \(detail)") }
             )
             XCTAssertEqual(outcome2, .rebuilt)
             XCTAssertEqual(cycleFlags, [false, true])
@@ -662,9 +666,11 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
             reinstallTap: {
                 reinstallCount += 1
             },
+            scheduleRetry: { _ in XCTFail("Unexpected retry when inactive") },
             abortStaleCapture: {
                 abortCount += 1
-            }
+            },
+            failActiveCapture: { detail in XCTFail("Unexpected failure when inactive: \(detail)") }
         )
         XCTAssertEqual(outcome, .abortedInactiveAfterPrepare)
         XCTAssertEqual(reinstallCount, 0)
@@ -673,5 +679,209 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         // Watchdog was cleared for owner; late zero buffers after abort cannot re-trigger.
         XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
         XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+    }
+
+    func testZeroPcmRebuildCoordinatorRecoversOnAttempt2WhenAttempt1PrepareOrReinstallThrows() {
+        for throwInPrepare in [true, false] {
+            let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_000, minimumZeroCallbacks: 2, maxRebuilds: 2)
+            let owner: UInt64 = throwInPrepare ? 301 : 302
+            watchdog.beginCapture(owner: owner)
+
+            let zeros = [Float](repeating: 0, count: 600)
+            XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+            guard case .triggerRebuild(let attempt1) = watchdog.observe(samples: zeros, owner: owner) else {
+                return XCTFail("Expected attempt 1 triggerRebuild")
+            }
+
+            var scheduledNext: Int?
+            var cycleFlags: [Bool] = []
+            var reinstallCount = 0
+            var failDetails: [String] = []
+            var callCount = 0
+
+            let outcome1 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: owner,
+                attempt: attempt1,
+                watchdog: watchdog,
+                isStillActive: { true },
+                prepareEngineAndSession: { cycleSessionFirst in
+                    callCount += 1
+                    cycleFlags.append(cycleSessionFirst)
+                    if throwInPrepare && callCount == 1 {
+                        throw NSError(domain: "StreamingSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone format unavailable"])
+                    }
+                },
+                reinstallTap: {
+                    reinstallCount += 1
+                    if !throwInPrepare && callCount == 1 {
+                        throw NSError(domain: "StreamingSpeech", code: 2, userInfo: [NSLocalizedDescriptionKey: "AVAudioEngine start failed"])
+                    }
+                },
+                scheduleRetry: { nextAttempt in
+                    scheduledNext = nextAttempt
+                },
+                abortStaleCapture: { XCTFail("Unexpected stale abort") },
+                failActiveCapture: { detail in failDetails.append(detail) }
+            )
+
+            // Must automatically schedule attempt 2 without waiting for any PCM callbacks, while emitting no terminal error yet.
+            guard case .scheduledRetry(let nextAttempt, _) = outcome1 else {
+                return XCTFail("Expected scheduledRetry on attempt 1 throw (throwInPrepare=\(throwInPrepare)), got \(outcome1)")
+            }
+            XCTAssertEqual(nextAttempt, 2)
+            XCTAssertEqual(scheduledNext, 2)
+            XCTAssertTrue(failDetails.isEmpty)
+
+            // Execute scheduled attempt 2 -> must cycle session and recover tap cleanly.
+            let outcome2 = ZeroPcmRebuildCoordinator.executeRebuild(
+                owner: owner,
+                attempt: nextAttempt,
+                watchdog: watchdog,
+                isStillActive: { true },
+                prepareEngineAndSession: { cycleSessionFirst in
+                    callCount += 1
+                    cycleFlags.append(cycleSessionFirst)
+                },
+                reinstallTap: {
+                    reinstallCount += 1
+                },
+                scheduleRetry: { _ in XCTFail("Unexpected attempt 3") },
+                abortStaleCapture: { XCTFail("Unexpected stale abort") },
+                failActiveCapture: { detail in failDetails.append(detail) }
+            )
+            XCTAssertEqual(outcome2, .rebuilt)
+            XCTAssertEqual(cycleFlags, [false, true])
+            XCTAssertEqual(reinstallCount, throwInPrepare ? 1 : 2)
+            XCTAssertTrue(failDetails.isEmpty)
+        }
+    }
+
+    func testZeroPcmRebuildCoordinatorFailsCleanlyAndTearsDownWhenBothAttemptsThrow() {
+        let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_000, minimumZeroCallbacks: 2, maxRebuilds: 2)
+        let owner: UInt64 = 404
+        watchdog.beginCapture(owner: owner)
+
+        let zeros = [Float](repeating: 0, count: 600)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        guard case .triggerRebuild(let attempt1) = watchdog.observe(samples: zeros, owner: owner) else {
+            return XCTFail("Expected attempt 1 triggerRebuild")
+        }
+
+        var active = true
+        var scheduled: [Int] = []
+        var failDetails: [String] = []
+        let expectedError = NSError(domain: "StreamingSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Microphone format unavailable"])
+
+        let outcome1 = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: attempt1,
+            watchdog: watchdog,
+            isStillActive: { active },
+            prepareEngineAndSession: { _ in throw expectedError },
+            reinstallTap: { XCTFail("Should not reinstall after prepare throw") },
+            scheduleRetry: { scheduled.append($0) },
+            abortStaleCapture: { XCTFail("Should not stale-abort while active") },
+            failActiveCapture: { failDetails.append($0) }
+        )
+        XCTAssertEqual(outcome1, .scheduledRetry(nextAttempt: 2, detail: "Microphone format unavailable"))
+        XCTAssertEqual(scheduled, [2])
+        XCTAssertTrue(failDetails.isEmpty)
+
+        // Attempt 2 also throws -> budget exhausted -> tears down active capture and emits terminal failure cleanly.
+        let outcome2 = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: 2,
+            watchdog: watchdog,
+            isStillActive: { active },
+            prepareEngineAndSession: { _ in },
+            reinstallTap: { throw NSError(domain: "StreamingSpeech", code: 2, userInfo: [NSLocalizedDescriptionKey: "RemoteIO start error"]) },
+            scheduleRetry: { scheduled.append($0) },
+            abortStaleCapture: { XCTFail("Should call failActiveCapture when still active") },
+            failActiveCapture: { detail in
+                failDetails.append(detail)
+                active = false
+            }
+        )
+        XCTAssertEqual(outcome2, .exhaustedFailed("RemoteIO start error"))
+        XCTAssertEqual(scheduled, [2])
+        XCTAssertEqual(failDetails, ["RemoteIO start error"])
+        XCTAssertFalse(active)
+        // Watchdog cleared; no late retry triggers possible.
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+    }
+
+    func testZeroPcmRebuildCoordinatorStopsRetryingAndEmitsNoErrorWhenCancelledMidFailureOrBeforeRetry() {
+        let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1_000, minimumZeroCallbacks: 2, maxRebuilds: 2)
+        let owner: UInt64 = 505
+        watchdog.beginCapture(owner: owner)
+
+        let zeros = [Float](repeating: 0, count: 600)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: owner), .none)
+        guard case .triggerRebuild(let attempt1) = watchdog.observe(samples: zeros, owner: owner) else {
+            return XCTFail("Expected attempt 1 triggerRebuild")
+        }
+
+        // Case A: stopped or replaced by new owner right before prepare throws -> aborts without retry or error.
+        var active = true
+        var abortCount = 0
+        var failCount = 0
+        var scheduled: [Int] = []
+        let outcomeA = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: owner,
+            attempt: attempt1,
+            watchdog: watchdog,
+            isStillActive: { active },
+            prepareEngineAndSession: { _ in
+                active = false
+                throw NSError(domain: "StreamingSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Interrupted"])
+            },
+            reinstallTap: {},
+            scheduleRetry: { scheduled.append($0) },
+            abortStaleCapture: { abortCount += 1 },
+            failActiveCapture: { _ in failCount += 1 }
+        )
+        XCTAssertEqual(outcomeA, .abortedInactiveAfterFailure)
+        XCTAssertEqual(abortCount, 1)
+        XCTAssertEqual(failCount, 0)
+        XCTAssertTrue(scheduled.isEmpty)
+
+        // Case B: attempt 1 schedules attempt 2, then user stops / starts new session before attempt 2 runs -> attempt 2 cancels immediately.
+        let ownerB: UInt64 = 506
+        watchdog.beginCapture(owner: ownerB)
+        XCTAssertEqual(watchdog.observe(samples: zeros, owner: ownerB), .none)
+        guard case .triggerRebuild(let attemptB1) = watchdog.observe(samples: zeros, owner: ownerB) else {
+            return XCTFail("Expected attempt B1 triggerRebuild")
+        }
+        var activeB = true
+        let outcomeB1 = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: ownerB,
+            attempt: attemptB1,
+            watchdog: watchdog,
+            isStillActive: { activeB },
+            prepareEngineAndSession: { _ in
+                throw NSError(domain: "StreamingSpeech", code: 1, userInfo: [NSLocalizedDescriptionKey: "Transient busy"])
+            },
+            reinstallTap: {},
+            scheduleRetry: { scheduled.append($0) },
+            abortStaleCapture: { abortCount += 1 },
+            failActiveCapture: { _ in failCount += 1 }
+        )
+        XCTAssertEqual(outcomeB1, .scheduledRetry(nextAttempt: 2, detail: "Transient busy"))
+
+        activeB = false
+        let outcomeB2 = ZeroPcmRebuildCoordinator.executeRebuild(
+            owner: ownerB,
+            attempt: 2,
+            watchdog: watchdog,
+            isStillActive: { activeB },
+            prepareEngineAndSession: { _ in XCTFail("Should not prepare cancelled owner") },
+            reinstallTap: { XCTFail("Should not reinstall cancelled owner") },
+            scheduleRetry: { _ in XCTFail("Should not retry cancelled owner") },
+            abortStaleCapture: { abortCount += 1 },
+            failActiveCapture: { _ in failCount += 1 }
+        )
+        XCTAssertEqual(outcomeB2, .abortedInactiveBeforePrepare)
+        XCTAssertEqual(failCount, 0)
     }
 }

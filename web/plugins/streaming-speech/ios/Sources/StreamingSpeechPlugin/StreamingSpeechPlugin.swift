@@ -1192,19 +1192,36 @@ final class ZeroPcmTapWatchdog {
         consecutiveZeroSamples = 0
         consecutiveZeroCallbacks = 0
     }
+
+    func beginNextRetryAfterFailure(owner: UInt64) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeOwner == owner, owner != 0, !hasObservedNonZero, rebuildAttempts < maxRebuilds else {
+            rebuildPending = false
+            return nil
+        }
+        rebuildAttempts += 1
+        rebuildPending = true
+        consecutiveZeroSamples = 0
+        consecutiveZeroCallbacks = 0
+        return rebuildAttempts
+    }
 }
 
 enum ZeroPcmRebuildOutcome: Equatable {
     case rebuilt
+    case scheduledRetry(nextAttempt: Int, detail: String)
+    case exhaustedFailed(String)
     case abortedInactiveBeforePrepare
     case abortedInactiveAfterPrepare
     case abortedInactiveAfterReinstall
-    case failed(String)
+    case abortedInactiveAfterFailure
 }
 
 /// Pure-Foundation rebuild lifecycle coordinator so XCTests can exercise the exact
 /// live state transitions (owner preservation, watchdog budget retention, attempt-2
-/// session cycling, and mid-rebuild cancellation/background abort) without AVAudioEngine.
+/// session cycling, retry on prepare/install throw, exhausted error teardown, and
+/// mid-rebuild cancellation/background abort) without AVAudioEngine.
 enum ZeroPcmRebuildCoordinator {
     static func executeRebuild(
         owner: UInt64,
@@ -1213,7 +1230,9 @@ enum ZeroPcmRebuildCoordinator {
         isStillActive: () -> Bool,
         prepareEngineAndSession: (_ cycleSessionFirst: Bool) throws -> Void,
         reinstallTap: () throws -> Void,
-        abortStaleCapture: () -> Void
+        scheduleRetry: (_ nextAttempt: Int) -> Void,
+        abortStaleCapture: () -> Void,
+        failActiveCapture: (_ detail: String) -> Void
     ) -> ZeroPcmRebuildOutcome {
         guard isStillActive() else {
             watchdog.clear(owner: owner)
@@ -1236,8 +1255,19 @@ enum ZeroPcmRebuildCoordinator {
             watchdog.finishRebuildAttempt(owner: owner, succeeded: true)
             return .rebuilt
         } catch {
-            watchdog.finishRebuildAttempt(owner: owner, succeeded: false)
-            return .failed(error.localizedDescription)
+            let detail = error.localizedDescription
+            guard isStillActive() else {
+                watchdog.clear(owner: owner)
+                abortStaleCapture()
+                return .abortedInactiveAfterFailure
+            }
+            if let nextAttempt = watchdog.beginNextRetryAfterFailure(owner: owner) {
+                scheduleRetry(nextAttempt)
+                return .scheduledRetry(nextAttempt: nextAttempt, detail: detail)
+            }
+            watchdog.clear(owner: owner)
+            failActiveCapture(detail)
+            return .exhaustedFailed(detail)
         }
     }
 }
@@ -3363,12 +3393,52 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     try self.installTapAndStartOnAudioQueue(owner: owner, resetWatchdogBudget: false)
                 }
             },
+            scheduleRetry: { nextAttempt in
+                self.scheduleZeroPcmRebuildOnAudioQueue(kind: kind, owner: owner, attempt: nextAttempt)
+            },
             abortStaleCapture: {
-                self.stopCaptureAudioOnAudioQueue(deactivateSession: false, forceTeardown: false)
+                let ownsTap = (kind == .rawPcm && self.activeRawPcmTapOwner == owner)
+                    || (kind == .asr && self.activeAsrTapOwner == owner)
+                if ownsTap {
+                    self.stopCaptureAudioOnAudioQueue(deactivateSession: false, forceTeardown: false)
+                }
+            },
+            failActiveCapture: { detail in
+                let message = detail.isEmpty ? "Microphone audio rebuild failed" : detail
+                switch kind {
+                case .rawPcm:
+                    self.rawPcmStream.invalidateIfCurrent(owner: owner)
+                    if self.activeRawPcmTapOwner == owner {
+                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+                    }
+                    DispatchQueue.main.async {
+                        if self.activeMainOwner == 0,
+                           !self.isRawPcmCaptureActive,
+                           !self.rawPcmStartController.hasPendingStart {
+                            SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+                        }
+                        self.notifyListeners("recognitionError", data: ["message": message])
+                    }
+                case .asr:
+                    if self.activeAsrTapOwner == owner {
+                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+                    }
+                    self.coordinator.failCapture(owner: owner, message: message) { [weak self] in
+                        DispatchQueue.main.async {
+                            guard let self = self, self.activeMainOwner == owner else { return }
+                            self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+                        }
+                    }
+                }
             }
         )
-        if case .failed(let detail) = outcome {
-            CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild failed: \(detail)")
+        switch outcome {
+        case .rebuilt, .abortedInactiveBeforePrepare, .abortedInactiveAfterPrepare, .abortedInactiveAfterReinstall, .abortedInactiveAfterFailure:
+            break
+        case .scheduledRetry(let nextAttempt, let detail):
+            CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild attempt \(attempt) failed (\(detail)); scheduling attempt \(nextAttempt)")
+        case .exhaustedFailed(let detail):
+            CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild exhausted after attempt \(attempt): \(detail)")
         }
     }
 
