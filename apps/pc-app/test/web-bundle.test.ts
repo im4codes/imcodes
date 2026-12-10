@@ -6,7 +6,12 @@ import path from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
-import { createPcAppShell, type ShellWindowLike } from '../src/shell.js';
+import {
+  buildProtocolBypassRequest,
+  createPcAppShell,
+  type ProtocolBypassRequestLike,
+  type ShellWindowLike,
+} from '../src/shell.js';
 import type { PcAppIpcMainLike } from '../src/voice-ipc.js';
 import { APP_CSP_DIRECTIVES, buildAppContentSecurityPolicy } from '../../../shared/app-content-security-policy.js';
 import {
@@ -741,6 +746,219 @@ describe('PC App pre-downloaded web bundle manager & protocol serving', () => {
     rmSync(statePath, { recursive: true, force: true });
     writeFileSync(statePath, savedStateText);
     expect(shell.webBundle.resolveBundleAsset(origin, '/assets/v1.js')).not.toBeNull();
+
+    await shell.dispose();
+  });
+
+  it('restores Origin from initiatorOrigin on bypassed mutations without spoofing cross-origin or breaking GET/navigate/no-cors', async () => {
+    const origin = 'https://app.example.com';
+    const crossOrigin = 'https://other.example.net';
+
+    // 1. Same-origin POST with JSON body, Cookie, and X-CSRF-Token
+    const sameOriginPost = Object.assign(
+      new Request(`${origin}/api/invites/accept`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: 'imcodes_session=abc',
+          'X-CSRF-Token': 'tok-123',
+        },
+        body: JSON.stringify({ id: 'inv_1' }),
+        credentials: 'include',
+        redirect: 'manual',
+      }),
+      { initiatorOrigin: origin },
+    ) as ProtocolBypassRequestLike;
+
+    const forwardedPost = buildProtocolBypassRequest(sameOriginPost);
+    expect(forwardedPost).not.toBe(sameOriginPost);
+    expect(forwardedPost.headers.get('origin')).toBe(origin);
+    expect(forwardedPost.headers.get('cookie')).toBe('imcodes_session=abc');
+    expect(forwardedPost.headers.get('x-csrf-token')).toBe('tok-123');
+    expect(forwardedPost.credentials).toBe('include');
+    expect(forwardedPost.redirect).toBe('manual');
+    expect(await forwardedPost.text()).toBe('{"id":"inv_1"}');
+
+    // 2. Empty POST (body === null), PUT, PATCH, DELETE
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      const emptyReq = Object.assign(
+        new Request(`${origin}/api/item`, { method }),
+        { initiatorOrigin: origin },
+      ) as ProtocolBypassRequestLike;
+      const built = buildProtocolBypassRequest(emptyReq);
+      expect(built.headers.get('origin')).toBe(origin);
+      expect(built.body).toBeNull();
+    }
+
+    // 3. Streaming ReadableStream body under mode='no-cors' and mode='navigate' must not throw
+    for (const mode of ['no-cors', 'navigate'] as const) {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('stream=1'));
+          controller.close();
+        },
+      });
+      const req = Object.defineProperties(
+        new Request(`${origin}/api/form`, {
+          method: 'POST',
+          body: stream,
+          duplex: 'half',
+        } as RequestInit & { duplex: 'half' }),
+        {
+          mode: { value: mode, configurable: true },
+          initiatorOrigin: { value: origin, configurable: true },
+        },
+      ) as ProtocolBypassRequestLike;
+      const built = buildProtocolBypassRequest(req);
+      expect(built.headers.get('origin')).toBe(origin);
+      expect(await built.text()).toBe('stream=1');
+    }
+
+    // 4. FormData POST
+    const form = new FormData();
+    form.append('name', 'hello');
+    const formReq = Object.assign(
+      new Request(`${origin}/api/upload`, { method: 'POST', body: form }),
+      { initiatorOrigin: origin },
+    ) as ProtocolBypassRequestLike;
+    const builtForm = buildProtocolBypassRequest(formReq);
+    expect(builtForm.headers.get('origin')).toBe(origin);
+    expect((await builtForm.formData()).get('name')).toBe('hello');
+
+    // 5. Cross-origin iframe POST preserves cross initiatorOrigin (never spoofed to target origin)
+    const crossPost = Object.assign(
+      new Request(`${origin}/api/invites/accept`, { method: 'POST', body: 'x' }),
+      { initiatorOrigin: crossOrigin },
+    ) as ProtocolBypassRequestLike;
+    const builtCross = buildProtocolBypassRequest(crossPost);
+    expect(builtCross.headers.get('origin')).toBe(crossOrigin);
+
+    // 6. Sandboxed / opaque 'null' initiator preserves 'null' (never rewritten to target origin)
+    const opaquePost = Object.assign(
+      new Request(`${origin}/api/invites/accept`, { method: 'POST', body: 'x' }),
+      { initiatorOrigin: 'null' },
+    ) as ProtocolBypassRequestLike;
+    const builtOpaque = buildProtocolBypassRequest(opaquePost);
+    expect(builtOpaque.headers.get('origin')).toBe('null');
+
+    // 7. Existing Origin header, missing initiatorOrigin, GET, and HEAD pass through unchanged
+    const existingOrigin = Object.assign(
+      new Request(`${origin}/api/invites/accept`, {
+        method: 'POST',
+        headers: { Origin: 'https://explicit.example.org' },
+      }),
+      { initiatorOrigin: origin },
+    ) as ProtocolBypassRequestLike;
+    expect(buildProtocolBypassRequest(existingOrigin)).toBe(existingOrigin);
+
+    const missingInitiator = new Request(`${origin}/api/invites/accept`, {
+      method: 'POST',
+    }) as ProtocolBypassRequestLike;
+    expect(buildProtocolBypassRequest(missingInitiator)).toBe(missingInitiator);
+
+    const getCross = Object.assign(
+      new Request(`${crossOrigin}/frame`, { method: 'GET', mode: 'cors' }),
+      { initiatorOrigin: origin },
+    ) as ProtocolBypassRequestLike;
+    expect(buildProtocolBypassRequest(getCross)).toBe(getCross);
+
+    const headReq = Object.assign(
+      new Request(`${origin}/health`, { method: 'HEAD' }),
+      { initiatorOrigin: origin },
+    ) as ProtocolBypassRequestLike;
+    expect(buildProtocolBypassRequest(headReq)).toBe(headReq);
+
+    // 8. OPTIONS preflight: cross-origin restores Origin, same-origin passes through
+    const optionsCross = Object.assign(
+      new Request(`${origin}/api/item`, { method: 'OPTIONS' }),
+      { initiatorOrigin: crossOrigin },
+    ) as ProtocolBypassRequestLike;
+    expect(buildProtocolBypassRequest(optionsCross).headers.get('origin')).toBe(crossOrigin);
+
+    const optionsSame = Object.assign(
+      new Request(`${origin}/api/item`, { method: 'OPTIONS' }),
+      { initiatorOrigin: origin },
+    ) as ProtocolBypassRequestLike;
+    expect(buildProtocolBypassRequest(optionsSame)).toBe(optionsSame);
+
+    // 9. Integration through createPcAppShell's protocol.handle('https', ...)
+    const protocolHandlers = new Map<string, (req: Request) => Response | Promise<Response>>();
+    const sessionFetch = vi.fn(async (_req: Request, _opts?: unknown) => new Response('ok', { status: 200 }));
+    const win: ShellWindowLike = {
+      isDestroyed: () => false,
+      on: vi.fn(),
+      loadURL: vi.fn(async () => {}),
+      webContents: Object.assign(new EventEmitter(), {
+        getURL: () => `${origin}/`,
+        setWindowOpenHandler: vi.fn(),
+        reload: vi.fn(),
+        reloadIgnoringCache: vi.fn(),
+        toggleDevTools: vi.fn(),
+        session: Object.assign(new EventEmitter(), {
+          setPermissionRequestHandler: vi.fn(),
+          setPermissionCheckHandler: vi.fn(),
+          protocol: {
+            handle: (scheme: string, handler: (req: Request) => Response | Promise<Response>) => {
+              protocolHandlers.set(scheme, handler);
+            },
+          },
+          fetch: sessionFetch,
+        }),
+      }),
+    };
+
+    const shell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      createMainWindow: () => win,
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      createIpcMain: () => ({ handle: vi.fn(), removeHandler: vi.fn() }) as unknown as PcAppIpcMainLike,
+      setApplicationMenu: vi.fn(),
+      openExternal: vi.fn(),
+      showSaveDialogSync: vi.fn(() => undefined),
+      showMessageBox: vi.fn(async () => ({ response: 0 })),
+      promptAddServer: vi.fn(async () => null),
+      registerShortcuts: false,
+      allowInsecureHttp: false,
+      webBundleDeps: {
+        cooldownMs: 0,
+        fetchImpl: vi.fn(async () => new Response(null, { status: 404 })) as unknown as typeof fetch,
+      },
+    });
+
+    await shell.addAndSelectServer(origin, 'Test');
+    const httpsHandler = protocolHandlers.get('https');
+    expect(httpsHandler).toBeDefined();
+
+    await httpsHandler!(
+      Object.assign(
+        new Request(`${origin}/api/invites/accept`, {
+          method: 'POST',
+          headers: { Cookie: 'imcodes_session=s1', 'X-CSRF-Token': 'c1' },
+          body: '{}',
+        }),
+        { initiatorOrigin: origin },
+      ),
+    );
+    expect(sessionFetch).toHaveBeenCalledTimes(1);
+    const [forwarded1, opts1] = sessionFetch.mock.calls[0]!;
+    expect(forwarded1.headers.get('origin')).toBe(origin);
+    expect(forwarded1.headers.get('cookie')).toBe('imcodes_session=s1');
+    expect(forwarded1.headers.get('x-csrf-token')).toBe('c1');
+    expect(opts1).toEqual({ bypassCustomProtocolHandlers: true });
+
+    await httpsHandler!(
+      Object.assign(
+        new Request(`${origin}/api/invites/accept`, { method: 'POST', body: '{}' }),
+        { initiatorOrigin: crossOrigin },
+      ),
+    );
+    expect(sessionFetch).toHaveBeenCalledTimes(2);
+    const [forwarded2] = sessionFetch.mock.calls[1]!;
+    expect(forwarded2.headers.get('origin')).toBe(crossOrigin);
 
     await shell.dispose();
   });

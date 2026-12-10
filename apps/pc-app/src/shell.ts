@@ -130,6 +130,63 @@ export interface ShellWindowLike extends TrustedWindowLike {
   };
 }
 
+export type ProtocolBypassRequestLike = Request & { initiatorOrigin?: string | null };
+
+/**
+ * Reconstructs a `ses.fetch(..., { bypassCustomProtocolHandlers: true })` request
+ * preserving Chromium's verified `initiatorOrigin` as the `Origin` header.
+ * Electron constructs `protocol.handle` `GlobalRequest` objects with `Origin` missing
+ * and exposes the true page/frame origin on `request.initiatorOrigin` instead.
+ */
+export function buildProtocolBypassRequest(request: ProtocolBypassRequestLike): Request {
+  if (request.headers.has('origin')) {
+    return request;
+  }
+  const initiatorOrigin = request.initiatorOrigin;
+  if (typeof initiatorOrigin !== 'string' || initiatorOrigin.length === 0) {
+    return request;
+  }
+
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD') {
+    return request;
+  }
+
+  let targetOrigin = '';
+  try {
+    targetOrigin = new URL(request.url).origin;
+  } catch {
+    // Malformed URL falls through to method check only.
+  }
+
+  const isNonSafeMethod = method !== 'OPTIONS';
+  const isCrossOriginPreflight = method === 'OPTIONS'
+    && targetOrigin.length > 0
+    && initiatorOrigin !== targetOrigin;
+
+  if (!isNonSafeMethod && !isCrossOriginPreflight) {
+    return request;
+  }
+
+  const headers = new Headers(request.headers);
+  headers.set('origin', initiatorOrigin);
+
+  const init: RequestInit & { duplex?: 'half' } = {
+    method: request.method,
+    headers,
+    credentials: request.credentials,
+    redirect: request.redirect,
+  };
+  if (request.mode !== 'navigate' && request.mode !== 'no-cors') {
+    init.mode = request.mode;
+  }
+  if (request.body !== null && method !== 'GET' && method !== 'HEAD') {
+    init.body = request.body;
+    init.duplex = 'half';
+  }
+  return new Request(request.url, init);
+}
+
 export interface PcAppShellDeps {
   platform: NodeJS.Platform;
   appName: string;
@@ -881,7 +938,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     ) {
       protocolHookedSessions.add(ses);
       const handleProtocolRequest = async (request: Request): Promise<Response> => {
-        const bypass = () => sesFetch.call(ses, request, { bypassCustomProtocolHandlers: true });
+        const bypass = () =>
+          sesFetch.call(ses, buildProtocolBypassRequest(request as ProtocolBypassRequestLike), {
+            bypassCustomProtocolHandlers: true,
+          });
         if (bypassLocalBundleOnce) {
           return bypass();
         }
