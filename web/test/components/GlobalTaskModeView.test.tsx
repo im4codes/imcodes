@@ -2063,7 +2063,7 @@ describe('GlobalTaskModeView', () => {
             serverName: 'extremely-long-server-hostname-01',
             serverOnline: true,
             projectName: 'imcodes',
-            brainSession: 'deck_very_long_brain_session_name',
+            brainSession: 'deck_no_check_brain',
             brainLabel: 'Extremely Long Brain Label Name',
             taskId: 'tsk_no_check',
             title: 'No checklist task',
@@ -5209,5 +5209,139 @@ describe('GlobalTaskModeView', () => {
     expect(modalProgress.querySelector('.global-task-brief-hud-audit-text')).toBeNull();
     expect(modalProgress.querySelector('.global-task-brief-hud-audit-bar')).toBeNull();
     expect(modalProgress.querySelector('.global-task-brief-hud-pct')?.textContent?.trim()).toBe('100%');
+  });
+
+  it('prevents Brain preview cross-talk across unrelated tasks sharing a brainSession while attributing task-specific replies', async () => {
+    const { ws } = await mountWithSnapshot();
+    const now = Date.now();
+
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.SNAPSHOT,
+        ts: now,
+        servers: [{ id: 'srv-1', name: 'M3-Mac', online: true }],
+        brains: [],
+        tasks: [
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_tab_flash',
+            title: '切换 tab 时停止会话延迟闪烁',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 1, audited: 0 },
+            liveSummary: 'Removing tab switch flash timer',
+            createdAt: now - 10_000,
+            updatedAt: now - 100,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_old_proc',
+            title: '升级旧进程残留',
+            status: 'working',
+            flags: [],
+            round: 1,
+            checklist: { total: 2, implemented: 0, audited: 0 },
+            liveSummary: 'Checking daemon reaper PIDs',
+            createdAt: now - 10_000,
+            updatedAt: now - 200,
+            isTerminal: false,
+            needsAttention: false,
+          },
+          {
+            serverId: 'srv-1',
+            serverName: 'M3-Mac',
+            serverOnline: true,
+            projectName: 'imcodes',
+            brainSession: 'deck_cd_brain',
+            brainLabel: 'Main',
+            taskId: 'tsk_voice_cap',
+            title: 'iOS 语音采集',
+            status: 'done',
+            flags: [],
+            round: 1,
+            checklist: { total: 1, implemented: 1, audited: 1 },
+            createdAt: now - 20_000,
+            updatedAt: now - 5_000,
+            isTerminal: true,
+            needsAttention: false,
+          },
+        ],
+      });
+    });
+
+    // 1. Generic/unmatched Brain message when 2 active tasks share deck_cd_brain -> NO card renders cross-talk preview
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+        event: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          eventId: 'evt-generic-1',
+          text: '已推送最新构建等待反馈。',
+          ts: now + 100,
+        },
+      });
+    });
+
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_tab_flash')).toBeNull();
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_old_proc')).toBeNull();
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_voice_cap')).toBeNull();
+
+    // 2. Targeted Brain message referencing one task by title -> ONLY that card renders the Brain preview
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+        event: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          eventId: 'evt-targeted-2',
+          text: '「切换 tab 时停止会话延迟闪烁」已合入 dev 并推送。',
+          ts: now + 200,
+        },
+      });
+    });
+
+    expect(screen.getByTestId('task-mode-brain-preview-tsk_tab_flash').textContent).toContain('切换 tab 时停止会话延迟闪烁');
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_old_proc')).toBeNull();
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_voice_cap')).toBeNull();
+
+    // 3. Targeted Brain message by exact taskId -> attributes solely to that card
+    await act(async () => {
+      ws.simulateMessage({
+        type: GLOBAL_TASK_MODE_MSG.BRAIN_TEXT,
+        event: {
+          serverId: 'srv-1',
+          serverName: 'M3-Mac',
+          sessionName: 'deck_cd_brain',
+          projectName: 'imcodes',
+          eventId: 'evt-targeted-3',
+          text: 'Task tsk_old_proc verified on Ubuntu.',
+          ts: now + 300,
+        },
+      });
+    });
+
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_tab_flash')).toBeNull();
+    const matchedPreview = screen.getByTestId('task-mode-brain-preview-tsk_old_proc');
+    expect(matchedPreview.textContent).toContain('Task verified on Ubuntu.');
+    expect(matchedPreview.querySelector('.global-task-brain-preview-text')?.getAttribute('title')).toBe('Task tsk_old_proc verified on Ubuntu.');
+    expect(screen.queryByTestId('task-mode-brain-preview-tsk_voice_cap')).toBeNull();
   });
 });
