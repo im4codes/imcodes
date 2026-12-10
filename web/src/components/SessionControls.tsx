@@ -10907,49 +10907,31 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (voiceHoldTxRef.current?.settled) {
       voiceHoldTxRef.current = null;
     }
-    let previous = voiceHoldTxRef.current;
-    clearVoiceHoldTimers(previous?.drainPromise != null);
-    const previousHasRecoverableAudio = hasRecoverableVoiceHoldData(previous);
-    if (
-      previous
-      && !previous.settled
-      && !previousHasRecoverableAudio
-      && previous.phase !== 'failed'
-      && previous.error === null
-    ) {
-      retireOrphanedVoiceHold({ preservePendingPointer: true });
-      previous = voiceHoldTxRef.current;
-    }
-    if (previous?.drainPromise && didPrimeVoiceGestureRef.current) {
-      // Keep the new pre-roll and pointer independent of the previous transcript.
-      // A release or cancel invalidates this pointer before it can adopt the prime.
-      ptr.waitingForDrain = true;
-      const resume = () => {
-        if (voiceHoldPointerRef.current !== ptr) return;
-        ptr.waitingForDrain = false;
-        activate(ptr, ptr.slideIntentDx ?? initialDx, captureTarget);
-      };
-      void previous.drainPromise.then(resume, resume);
-      return;
+    const previous = voiceHoldTxRef.current;
+    clearVoiceHoldTimers(false);
+    if (previous) {
+      if (!previous.settled) {
+        rescueVoiceHoldToComposer(previous, true);
+        previous.settled = true;
+        previous.phase = 'settled';
+        previous.interruptDrain?.();
+      }
+      if (voiceHoldTxRef.current === previous) {
+        voiceHoldTxRef.current = null;
+      }
+      closeVoiceHoldHud();
     }
     pendingMobileInitialEndFocusRef.current = null;
     didPrimeVoiceGestureRef.current = false;
     setComposerVoicePending(false);
-    if (!mountedRef.current || inputDisabledRef.current || voiceOpenRef.current || previous !== null) {
+    if (!mountedRef.current || inputDisabledRef.current || voiceOpenRef.current) {
       voiceHoldPointerRef.current = null;
       clearComposerVoiceWindowListeners();
-      if (mountedRef.current && !inputDisabledRef.current && !voiceOpenRef.current) {
-        if (previous !== null) {
-          setVoiceHoldError('Previous voice input is still finishing');
-        }
-        fallbackToComposerClick(ptr.pointerType);
-      } else {
-        cancelVoiceInputGesturePrime();
-        clearComposerVoiceTouchLock(
-          divRef.current,
-          inputDisabledRef.current || (voiceHoldReadyRef.current && !composerFocusedRef.current),
-        );
-      }
+      cancelVoiceInputGesturePrime();
+      clearComposerVoiceTouchLock(
+        divRef.current,
+        inputDisabledRef.current || (voiceHoldReadyRef.current && !composerFocusedRef.current),
+      );
       return;
     }
     setVoiceHoldError((prev) => (prev === null ? prev : null));
@@ -11379,8 +11361,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const prior = voiceHoldTxRef.current;
     const activeAbortDrain = voiceHoldAbortDrainRef.current;
     const canPrimeForHold = (tx: typeof voiceHoldTxRef.current): boolean =>
-      voiceHoldAbortDrainRef.current === null
-      && (!tx || tx.phase === 'draining' || tx.phase === 'dropping' || tx.phase === 'settled' || tx.phase === 'failed');
+      !tx || tx.phase === 'draining' || tx.phase === 'dropping' || tx.phase === 'settled' || tx.phase === 'failed';
     if (canPrimeForHold(prior) && shouldPrimeVoiceInputOnPointerDown()) {
       didPrimeVoiceGestureRef.current = primeVoiceInputGesture({
         deferAudioPause: true,

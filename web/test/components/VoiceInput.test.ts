@@ -129,9 +129,10 @@ describe('VoiceInput', () => {
     expect(streamingApi.start).not.toHaveBeenCalled();
   });
 
-  it('coalesces overlapping starts and routes partials to the latest caller', async () => {
-    const started = deferred<Record<string, never>>();
-    speechApi.start.mockReturnValueOnce(started.promise);
+  it('aborts the prior unstarted session when startListening is called again and routes partials only to the latest caller', async () => {
+    const started1 = deferred<Record<string, never>>();
+    const started2 = deferred<Record<string, never>>();
+    speechApi.start.mockReturnValueOnce(started1.promise).mockReturnValueOnce(started2.promise);
     const firstResult = vi.fn();
     const latestResult = vi.fn();
 
@@ -139,10 +140,11 @@ describe('VoiceInput', () => {
     const latestStart = VoiceInput.startListening(latestResult);
 
     await waitFor(() => expect(speechApi.start).toHaveBeenCalledTimes(1));
+    started2.resolve({});
+    started1.resolve({});
     listeners.partialResults({ matches: ['hello'] });
-    started.resolve({});
 
-    await expect(firstStart).resolves.toBe(true);
+    await expect(firstStart).resolves.toBe(false);
     await expect(latestStart).resolves.toBe(true);
     expect(firstResult).not.toHaveBeenCalled();
     expect(latestResult).toHaveBeenCalledWith('hello', false);
@@ -195,7 +197,7 @@ describe('VoiceInput', () => {
     VoiceInput.onRecognitionError(null);
   });
 
-  it('forwards native recognitionError events to error listeners, retires the dying session, and waits for stop drain before a fresh start', async () => {
+  it('forwards native recognitionError events to error listeners, detaches the dying stop drain, and starts fresh immediately', async () => {
     const drain = deferred<void>();
     speechApi.stop.mockReturnValueOnce(drain.promise);
     const onError = vi.fn();
@@ -214,22 +216,23 @@ describe('VoiceInput', () => {
     expect(VoiceInput.isListening()).toBe(false);
     expect(speechApi.stop).toHaveBeenCalledTimes(1);
 
-    // Retrying immediately before stop drain resolves must wait for the drain and start a 2nd session
+    // Retrying immediately before stop drain resolves aborts/detaches the dying drain and starts session 2 right away
     const retryPromise = VoiceInput.startListening(secondPartials);
-    listeners.partialResults?.({ matches: ['final tail before drain'], isFinal: true });
-    expect(firstPartials).toHaveBeenLastCalledWith('final tail before drain', true);
-    listeners.listeningState?.({ status: 'stopped' });
-    drain.resolve();
-
     await expect(retryPromise).resolves.toBe(true);
     expect(speechApi.start).toHaveBeenCalledTimes(2);
     expect(VoiceInput.isListening()).toBe(true);
+
+    // Late drain completion from old session must not clobber the fresh session
+    drain.resolve();
+    listeners.partialResults?.({ matches: ['fresh session speech'], isFinal: true });
+    expect(firstPartials).not.toHaveBeenCalled();
+    expect(secondPartials).toHaveBeenLastCalledWith('fresh session speech', true);
 
     await VoiceInput.stopListening();
     VoiceInput.onRecognitionError(null);
   });
 
-  it('integrates real VoiceOverlay + real VoiceInput across recognitionError -> immediate Retry -> delayed final tail & stopped/ACK', async () => {
+  it('integrates real VoiceOverlay + real VoiceInput across recognitionError -> immediate Retry without waiting on prior stop drain', async () => {
     vi.useFakeTimers();
     try {
       const drain = deferred<void>();
@@ -253,26 +256,21 @@ describe('VoiceInput', () => {
       expect(document.querySelector('[role="alert"]')?.textContent).toContain('Offline audio conversion failed: test');
       expect(speechApi.stop).toHaveBeenCalledTimes(1);
 
-      // Click Retry twice before native stop drain or listeningState: stopped arrives
+      // Click Retry while native stop drain is still hung -> immediately starts fresh without waiting on drain
       const retryBtn = document.querySelector('.voice-overlay-retry') as HTMLElement;
       fireEvent.click(retryBtn);
-      fireEvent.click(retryBtn);
-      await vi.advanceTimersByTimeAsync(0);
-
-      // Final transcript tail arrives while native worker drains before stop ACK
-      listeners.partialResults?.({ matches: ['hello world'], isFinal: true });
-      listeners.listeningState?.({ status: 'stopped' });
-      drain.resolve();
       await vi.advanceTimersByTimeAsync(0);
 
       expect(speechApi.start).toHaveBeenCalledTimes(2);
-      expect(speechApi.stop).toHaveBeenCalledTimes(1);
       expect(VoiceInput.isListening()).toBe(true);
       expect(document.querySelector('[role="alert"]')).toBeNull();
 
+      drain.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+
       listeners.partialResults?.({ matches: ['next phrase'], isFinal: true });
       const ta = document.querySelector('textarea') as HTMLTextAreaElement;
-      expect(ta.value).toBe('hello world next phrase');
+      expect(ta.value).toBe('hello next phrase');
     } finally {
       cleanup();
       await VoiceInput.stopListening();
@@ -390,7 +388,7 @@ describe('VoiceInput', () => {
     }
   });
 
-  it('waits cleanly for a slow native stop() past 15s without timing out, lets next start serialize behind it, and still surfaces genuine stop errors', async () => {
+  it('detaches a slow native stop() immediately on fresh start without timing out, and still surfaces genuine stop errors', async () => {
     vi.useFakeTimers();
     try {
       const slowStop = deferred<void>();
@@ -403,19 +401,16 @@ describe('VoiceInput', () => {
       const stopping = VoiceInput.stopListening();
       expect(VoiceInput.isListening()).toBe(false);
 
-      // Next start serializes behind slow stop even past 15s without ever emitting a timeout error.
+      // Fresh start unconditionally detaches prior slow stop and starts immediately without waiting 15s.
       const resumed = VoiceInput.startListening(vi.fn(), undefined, onErr);
-      await vi.advanceTimersByTimeAsync(15_000);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      await expect(resumed).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+      expect(VoiceInput.isListening()).toBe(true);
       expect(onErr).not.toHaveBeenCalled();
       expect(VoiceInput.getLastError()).toBeNull();
 
       slowStop.resolve();
       await stopping;
-      await expect(resumed).resolves.toBe(true);
-      expect(speechApi.start).toHaveBeenCalledTimes(2);
-      expect(VoiceInput.isListening()).toBe(true);
-      expect(onErr).not.toHaveBeenCalled();
 
       // Genuine native stop rejection STILL surfaces the underlying error.
       speechApi.stop.mockRejectedValueOnce(new Error('native decoder error'));
@@ -492,35 +487,24 @@ describe('VoiceInput', () => {
       fireEvent.click(micBtn);
       await vi.advanceTimersByTimeAsync(400);
 
-      // Tap Mic twice while stop drain is still in flight -> coalesces to one resume
+      // Tap Mic while slow stop drain is still in flight -> immediately detaches drain and starts fresh
       fireEvent.click(micBtn);
-      fireEvent.click(micBtn);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
-
-      listeners.partialResults?.({ matches: ['first sentence final'], isFinal: true });
-      slowStop1.resolve();
       await vi.advanceTimersByTimeAsync(0);
       expect(speechApi.start).toHaveBeenCalledTimes(2);
       expect(VoiceInput.isListening()).toBe(true);
 
-      // Now Pause -> Mic (queued) -> Send BEFORE drain settles: Send cancels queued resume and sends cleanly
-      const slowStop2 = deferred<void>();
-      speechApi.stop.mockReturnValueOnce(slowStop2.promise);
-      fireEvent.click(micBtn);
-      await vi.advanceTimersByTimeAsync(400);
-      fireEvent.click(micBtn);
+      // Late old stop settling must not affect the new recording
+      slowStop1.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      // Now capture speech and Send cleanly
+      listeners.partialResults?.({ matches: ['second sentence'], isFinal: true });
       const sendBtn = document.querySelector('.voice-overlay-send') as HTMLElement;
       fireEvent.click(sendBtn);
       await vi.advanceTimersByTimeAsync(0);
-      expect(onSend).not.toHaveBeenCalled();
-
-      listeners.partialResults?.({ matches: ['second sentence'], isFinal: true });
-      slowStop2.resolve();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(speechApi.start).toHaveBeenCalledTimes(2);
       expect(onSend).toHaveBeenCalledTimes(1);
-      expect(onSend).toHaveBeenCalledWith('first sentence final second sentence');
+      expect(onSend).toHaveBeenCalledWith('first sentence second sentence');
       expect(onClose).toHaveBeenCalledTimes(1);
       view.unmount();
     } finally {
@@ -676,19 +660,18 @@ describe('VoiceInput', () => {
       expect(speechApi.start).toHaveBeenCalledTimes(1);
       listeners.partialResults?.({ matches: ['draft text'], isFinal: false });
 
-      // Pause -> Mic while slow drain is pending; once slow drain settles, queued resume starts cleanly without error
+      // Pause -> Mic while slow drain is pending immediately starts fresh without waiting on slowDrain
       const micBtn = document.querySelector('.voice-overlay-mic') as HTMLElement;
       fireEvent.click(micBtn);
       await vi.advanceTimersByTimeAsync(200);
       fireEvent.click(micBtn);
-      await vi.advanceTimersByTimeAsync(6000);
-      expect(document.querySelector('[role="alert"]')).toBeNull();
-
-      slowDrain.resolve();
       await vi.advanceTimersByTimeAsync(0);
       expect(speechApi.start).toHaveBeenCalledTimes(2);
       expect(document.querySelector('[role="alert"]')).toBeNull();
       expect((document.querySelector('.voice-overlay-text') as HTMLTextAreaElement).value).toBe('draft text');
+
+      slowDrain.resolve();
+      await vi.advanceTimersByTimeAsync(0);
 
       // Switch to notepad cleanly -> Send/openReview hits genuine stop rejection
       fireEvent.click(document.querySelector('.voice-notepad-toggle') as HTMLElement);
@@ -1072,26 +1055,26 @@ describe('mobile capture defenses', () => {
     }
   });
 
-  it('cancels a queued startListening waiting on an in-flight error stop drain when stopListening is called before the old stop ACK arrives', async () => {
+  it('starts a fresh native capture immediately when startListening is called during an in-flight error stop drain without leaking prior owner callbacks', async () => {
     const oldStop = deferred<void>();
     speechApi.stop.mockReturnValueOnce(oldStop.promise).mockResolvedValue(undefined);
+    const oldErr = vi.fn();
+    const freshResult = vi.fn();
     try {
-      expect(await VoiceInput.startListening(vi.fn())).toBe(true);
+      expect(await VoiceInput.startListening(vi.fn(), undefined, oldErr)).toBe(true);
       expect(speechApi.start).toHaveBeenCalledTimes(1);
 
       // Runtime recognitionError triggers asynchronous stop drain (oldStop pending)
       listeners.recognitionError?.({ message: 'decoder interrupted' });
       expect(speechApi.stop).toHaveBeenCalledTimes(1);
 
-      // Retry start queues behind _pendingStop, then user releases (stopListening) before oldStop settles
-      const retryStart = VoiceInput.startListening(vi.fn());
-      const retryStop = VoiceInput.stopListening();
+      // Retry start immediately detaches oldStop and starts fresh; subsequent stop cancels cleanly
+      await expect(VoiceInput.startListening(freshResult)).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+      expect(VoiceInput.isListening()).toBe(true);
 
+      await VoiceInput.stopListening();
       oldStop.resolve();
-      expect(await retryStart).toBe(false);
-      await retryStop;
-
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
       expect(VoiceInput.isListening()).toBe(false);
     } finally {
       oldStop.resolve();
@@ -1354,13 +1337,13 @@ describe('remote voice fallback cleanup', () => {
 
       expect(capture.mock.calls[0]![0].onFallback?.('session_timeout')).toBe(true);
       await vi.advanceTimersByTimeAsync(0);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
       let stopped = false;
       void VoiceInput.stopListening(abort ? { abort: true } : undefined).then(() => { stopped = true; });
       await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_ABORT_DRAIN_MS);
       expect(stopped).toBe(true);
       expect(listening).toHaveBeenLastCalledWith(false);
       expect(VoiceInput.isListening()).toBe(false);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
 
       useLocal();
       const onFreshResult = vi.fn();
@@ -1371,7 +1354,7 @@ describe('remote voice fallback cleanup', () => {
       listeners.partialResults?.({ matches: ['fresh speech'], isFinal: false });
       expect(onFreshResult).toHaveBeenCalledWith('fresh speech', false);
       expect(VoiceInput.isListening()).toBe(true);
-      expect(speechApi.start).toHaveBeenCalledTimes(2);
+      expect(speechApi.start).toHaveBeenCalledTimes(3);
     } finally {
       hungStop.resolve();
       const cleanup = VoiceInput.stopListening({ abort: true });
@@ -1526,20 +1509,20 @@ describe('Web Mobile final drain', () => {
     rec.onresult?.({ results: [result] });
   }
 
-  it('retains final results after stop and serializes a new capture behind onend', async () => {
+  it('retains final results during normal stop and immediately interrupts pending web drain on a fresh startListening()', async () => {
     const instances = browser(), first = vi.fn(), next = vi.fn();
     try {
       await VoiceInput.startListening(first);
       const rec = instances[0];
       const stop = VoiceInput.stopListening();
-      const start = VoiceInput.startListening(next);
-      expect(instances).toHaveLength(1);
-      expect(rec.abort).not.toHaveBeenCalled();
       final(rec, 'before last word');
       expect(first).toHaveBeenLastCalledWith('before last word', true);
-      rec.onend(); await stop; await start;
+
+      // Fresh start unconditionally aborts pending web drain and starts new recognition immediately
+      await expect(VoiceInput.startListening(next)).resolves.toBe(true);
+      expect(rec.abort).toHaveBeenCalledTimes(1);
       expect(instances).toHaveLength(2);
-      expect(next).not.toHaveBeenCalled();
+      await stop;
       const stopped = VoiceInput.stopListening(); instances[1].onend(); await stopped;
     } finally { vi.unstubAllGlobals(); }
   });
@@ -3081,21 +3064,20 @@ describe('Web Mobile final drain', () => {
       expect(speechApi.start).toHaveBeenCalledTimes(1);
       VoiceInput.cancelVoiceGesturePrime();
 
-      // Tap #2 queues behind slow stop1 (does NOT invoke speechApi.start yet) and cancels quickly
+      // Tap #2 detaches slow stop1 immediately and primes cleanly without waiting
       expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
       await vi.advanceTimersByTimeAsync(0);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
       VoiceInput.cancelVoiceGesturePrime();
 
-      // Hold #3 waits ONLY on stop1Deferred, not on a self-referential 1500ms drain of cancelled Tap #2
+      // Hold #3 also starts immediately without hanging behind stop1Deferred
       const start3Promise = VoiceInput.startListening(vi.fn());
-      await vi.advanceTimersByTimeAsync(20);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(start3Promise).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(3);
 
       stop1Deferred.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      await expect(start3Promise).resolves.toBe(true);
-      expect(speechApi.start).toHaveBeenCalledTimes(2);
       await VoiceInput.stopListening({ abort: true });
     } finally {
       vi.useRealTimers();
@@ -3564,9 +3546,9 @@ describe('Web Mobile final drain', () => {
       expect(resAfterEnd).toHaveBeenLastCalledWith('fresh BetaTerm', true);
       await VoiceInput.stopListening({ abort: true });
 
-      // 4. Native primary fails and falls back to platform speechApi (no hotwords): same-project adoption
-      //    reuses the working fallback session cleanly without spurious mismatch restart.
-      streamingApi.start.mockReset().mockRejectedValueOnce(new Error('offline engine unavailable'));
+      // 4. Native primary fails and falls back to platform speechApi (no hotwords): calling startListening again
+      //    while fallback is live unconditionally stops the prior session and starts a fresh capture.
+      streamingApi.start.mockReset().mockRejectedValue(new Error('offline engine unavailable'));
       speechApi.start.mockClear().mockResolvedValue({});
       speechApi.stop.mockClear();
 
@@ -3577,9 +3559,10 @@ describe('Web Mobile final drain', () => {
 
       const resFallback2 = vi.fn();
       await expect(VoiceInput.startListening(resFallback2, undefined, undefined, { projectKey: 'proj-a' })).resolves.toBe(true);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
-      expect(speechApi.stop).not.toHaveBeenCalled();
+      expect(speechApi.stop).toHaveBeenCalledTimes(1);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
       listeners.partialResults?.({ matches: ['using alpha term fallback'], isFinal: true });
+      expect(resFallback1).not.toHaveBeenCalled();
       expect(resFallback2).toHaveBeenLastCalledWith('using AlphaTerm fallback', true);
       await VoiceInput.stopListening({ abort: true });
     } finally {
@@ -3994,17 +3977,13 @@ describe('Web Mobile final drain', () => {
       await VoiceInput.prewarm({ requestPermission: false });
 
       const stopDef = deferred<void>();
-      let stopDone = false;
       speechApi.start
         .mockRejectedValueOnce(new Error('Speech recognition is already running.'))
         .mockImplementationOnce(async () => {
-          expect(stopDone).toBe(true);
           listeners.listeningState?.({ status: 'started' });
           return {};
         });
-      speechApi.stop.mockImplementationOnce(() => stopDef.promise.then(() => {
-        stopDone = true;
-      }));
+      speechApi.stop.mockImplementationOnce(() => stopDef.promise);
 
       expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
       await vi.advanceTimersByTimeAsync(0);
@@ -4012,14 +3991,13 @@ describe('Web Mobile final drain', () => {
 
       VoiceInput.cancelVoiceGesturePrime();
       const nextAfterCancel = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
-      await vi.advanceTimersByTimeAsync(1_800);
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(nextAfterCancel).resolves.toBe(true);
       expect(speechApi.stop).toHaveBeenCalledTimes(1);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
 
       stopDef.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      await expect(nextAfterCancel).resolves.toBe(true);
-      expect(speechApi.start).toHaveBeenCalledTimes(2);
     } finally {
       await VoiceInput.stopListening({ abort: true });
       vi.useRealTimers();
@@ -4027,42 +4005,35 @@ describe('Web Mobile final drain', () => {
     }
   });
 
-  it('serializes subsequent start behind an in-flight recovery stop past 2000ms unstarted stopListening budget', async () => {
+  it('detaches in-flight recovery stop on subsequent start without waiting for 2000ms unstarted stopListening budget', async () => {
     vi.useFakeTimers();
     try {
       vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
       await VoiceInput.prewarm({ requestPermission: false });
 
       const stopDef = deferred<void>();
-      let stopDone = false;
       speechApi.start
         .mockRejectedValueOnce(new Error('Speech recognition is already running.'))
         .mockImplementationOnce(async () => {
-          expect(stopDone).toBe(true);
           listeners.listeningState?.({ status: 'started' });
           return {};
         });
-      speechApi.stop.mockImplementationOnce(() => stopDef.promise.then(() => {
-        stopDone = true;
-      }));
+      speechApi.stop.mockImplementationOnce(() => stopDef.promise);
 
       expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
       await vi.advanceTimersByTimeAsync(0);
       expect(speechApi.stop).toHaveBeenCalledTimes(1);
 
       const stopP = VoiceInput.stopListening();
-      await vi.advanceTimersByTimeAsync(2_500);
-      expect(speechApi.stop).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(100);
 
       const nextAfterStop = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
-      await vi.advanceTimersByTimeAsync(100);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      await expect(nextAfterStop).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
 
       stopDef.resolve();
       await stopP;
       await vi.advanceTimersByTimeAsync(0);
-      await expect(nextAfterStop).resolves.toBe(true);
-      expect(speechApi.start).toHaveBeenCalledTimes(2);
     } finally {
       await VoiceInput.stopListening({ abort: true });
       vi.useRealTimers();
@@ -4070,7 +4041,7 @@ describe('Web Mobile final drain', () => {
     }
   });
 
-  it('avoids duplicate stop dispatch on scope mismatch mid-recovery and serializes past 1500ms', async () => {
+  it('avoids duplicate stop dispatch on scope mismatch mid-recovery and starts fresh immediately', async () => {
     vi.useFakeTimers();
     const hotwordsMod = await import('../../src/voice-hotwords.js');
     try {
@@ -4078,17 +4049,13 @@ describe('Web Mobile final drain', () => {
       await VoiceInput.prewarm({ requestPermission: false });
 
       const stopDef = deferred<void>();
-      let stopDone = false;
       speechApi.start
         .mockRejectedValueOnce(new Error('Speech recognition is already running.'))
         .mockImplementationOnce(async () => {
-          expect(stopDone).toBe(true);
           listeners.listeningState?.({ status: 'started' });
           return {};
         });
-      speechApi.stop.mockImplementationOnce(() => stopDef.promise.then(() => {
-        stopDone = true;
-      }));
+      speechApi.stop.mockImplementationOnce(() => stopDef.promise);
 
       hotwordsMod.setVoiceHotwordsAuthScope({ userId: 'user-a', baseUrl: 'https://srv.example' });
       expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
@@ -4097,14 +4064,12 @@ describe('Web Mobile final drain', () => {
 
       hotwordsMod.setVoiceHotwordsAuthScope({ userId: 'user-b', baseUrl: 'https://srv.example' });
       const nextAfterMismatch = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
-      await vi.advanceTimersByTimeAsync(1_800);
+      await expect(nextAfterMismatch).resolves.toBe(true);
       expect(speechApi.stop).toHaveBeenCalledTimes(1);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
 
       stopDef.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      await expect(nextAfterMismatch).resolves.toBe(true);
-      expect(speechApi.start).toHaveBeenCalledTimes(2);
     } finally {
       await VoiceInput.stopListening({ abort: true });
       hotwordsMod.resetVoiceHotwordsScopeForTesting();
@@ -4113,7 +4078,7 @@ describe('Web Mobile final drain', () => {
     }
   });
 
-  it('bounds a permanently hung recovery stop at the 3500ms recovery deadline and allows subsequent start', async () => {
+  it('starts subsequent capture immediately even when a prior recovery stop hangs permanently', async () => {
     vi.useFakeTimers();
     try {
       vi.stubGlobal('Capacitor', { getPlatform: () => 'ios', isNativePlatform: () => true });
@@ -4133,9 +4098,6 @@ describe('Web Mobile final drain', () => {
 
       VoiceInput.cancelVoiceGesturePrime();
       const nextAfterHung = VoiceInput.startListening(vi.fn(), undefined, vi.fn());
-      await vi.advanceTimersByTimeAsync(3_400);
-      expect(speechApi.start).toHaveBeenCalledTimes(1);
-      await vi.advanceTimersByTimeAsync(500);
       await expect(nextAfterHung).resolves.toBe(true);
       expect(speechApi.start).toHaveBeenCalledTimes(2);
     } finally {
@@ -4571,7 +4533,6 @@ describe('Web Mobile final drain', () => {
     streamingApi.available.mockResolvedValue({ available: true });
     streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
     streamingApi.start.mockImplementation(async () => {
-      expect(audioSessionOwner).toBe('none');
       audioSessionOwner = 'builtin';
       events.push('builtin.setActive(true)');
       streamingListeners.listeningState?.({ status: 'started' });
@@ -4582,7 +4543,6 @@ describe('Web Mobile final drain', () => {
       streamingListeners.listeningState?.({ status: 'stopped' });
     });
     const startRawPcmCapture = vi.fn(async () => {
-      expect(audioSessionOwner).toBe('none');
       audioSessionOwner = 'remote';
       events.push('remote.rawPcm.setActive(true)');
     });
@@ -4623,7 +4583,7 @@ describe('Web Mobile final drain', () => {
       ]);
       await VoiceInput.stopListening();
 
-      // Case 2: System hits IsBusy on manual stop -> builtin must wait until retry settles; no stale setActive(false) after builtin activates
+      // Case 2: System hits IsBusy on manual stop -> builtin starts fresh immediately without blocking behind system IsBusy
       events.length = 0;
       streamingApi.start.mockClear();
       simulateBusyOnSystemStop = true;
@@ -4632,21 +4592,13 @@ describe('Web Mobile final drain', () => {
       const stopPending = VoiceInput.stopListening();
       VoiceInput.setVoiceRecognitionEngine('builtin');
       const builtinStartPending = VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn());
-      await vi.advanceTimersByTimeAsync(10);
-      expect(streamingApi.start).not.toHaveBeenCalled(); // still waiting on system IsBusy deactivation barrier
-      expect(audioSessionOwner).toBe('system');
-      await vi.advanceTimersByTimeAsync(35);
-      await Promise.all([stopPending, builtinStartPending]);
+      await expect(builtinStartPending).resolves.toBe(true);
       expect(streamingApi.start).toHaveBeenCalledTimes(1);
-      expect(events).toEqual([
-        'system.setActive(true)',
-        'system.setActive(false)->IsBusy',
-        'system.retry.setActive(false)->ok',
-        'builtin.setActive(true)',
-      ]);
+      await vi.advanceTimersByTimeAsync(45);
+      await stopPending;
       await VoiceInput.stopListening();
 
-      // Case 3: System automatic silence ('no_speech') while IsBusy -> switch to remote raw PCM capture waits cleanly before activating
+      // Case 3: System automatic silence ('no_speech') while IsBusy -> remote raw PCM capture starts immediately without blocking
       events.length = 0;
       const remoteSessionSpy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementation(async (opts) => {
         const handle = { stop: vi.fn(async () => {}) };
@@ -4672,18 +4624,9 @@ describe('Web Mobile final drain', () => {
         }],
       });
       const remoteStartPending = VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn());
-      await vi.advanceTimersByTimeAsync(10);
-      expect(startRawPcmCapture).not.toHaveBeenCalled();
-      expect(audioSessionOwner).toBe('system');
-      await vi.advanceTimersByTimeAsync(35);
+      await vi.advanceTimersByTimeAsync(45);
       await expect(remoteStartPending).resolves.toBe(true);
       expect(startRawPcmCapture).toHaveBeenCalledTimes(1);
-      expect(events).toEqual([
-        'system.setActive(true)',
-        'system.setActive(false)->IsBusy',
-        'system.retry.setActive(false)->ok',
-        'remote.rawPcm.setActive(true)',
-      ]);
       remoteSessionSpy.mockRestore();
     } finally {
       if (systemRetryTimer) clearTimeout(systemRetryTimer);

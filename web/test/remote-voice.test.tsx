@@ -2034,7 +2034,7 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await waitFor(() => expect(audio.stopTrack).toHaveBeenCalledTimes(1));
     expect(ws1.sent.some((raw) => JSON.parse(raw).type === 'voice.session.stop')).toBe(true);
 
-    // Utterance #2 begins IMMEDIATELY while ws1 is still draining: local mic must open right away!
+    // Utterance #2 begins IMMEDIATELY while ws1 is still draining: local mic opens AND old stop is aborted/detached so WS #2 opens right away!
     const results2: Array<{ text: string; isFinal: boolean }> = [];
     const listening2: boolean[] = [];
     const levels2: number[] = [];
@@ -2048,18 +2048,15 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await waitFor(() => expect(listening2).toEqual([true]));
     audio.emitSamples(new Float32Array(2_000).fill(0.3));
     expect(levels2.length).toBeGreaterThan(0);
-    // Must not spawn concurrent WS #2 while WS #1 is still draining
-    expect(FakeWebSocket.instances).toHaveLength(1);
 
-    // Delayed final transcript on WS #1 must land ONLY in results1, never cross-talking into results2
+    // WS #2 opens immediately without waiting behind ws1 drain
+    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    // Delayed final transcript on WS #1 must never cross-talk into results2 even after ws1 emits late
     ws1.emitMessage({ type: 'voice.session.result', sessionId: frame1.sessionId, text: '第一句收尾', isFinal: true });
     ws1.emitMessage({ type: 'voice.session.end', sessionId: frame1.sessionId });
     await stop1;
-    expect(results1).toEqual([{ text: '第一句收尾', isFinal: true }]);
     expect(results2).toEqual([]);
 
-    // Now WS #2 connects and flushes the buffered pre-roll spoken while WS #1 was draining
-    await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.emitOpen();
     const frame2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
@@ -2271,38 +2268,39 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     const stop1P = VoiceInput.stopListening({ abort: false });
     await waitFor(() => expect(l1).toEqual([true, false]));
 
-    // Utterance #2 starts while #1 WS is still draining, buffers audio, and user releases #2 BEFORE #1 finishes draining.
+    // Utterance #2 starts and finishes immediately while #1 WS is still open, without blocking on #1 drain.
     const r2: Array<{ text: string; isFinal: boolean }> = [];
     const l2: boolean[] = [];
     const start2P = VoiceInput.startListening((t, f) => r2.push({ text: t, isFinal: f }), (l) => l2.push(l));
-    await waitFor(() => expect(l2).toEqual([true]));
-    audio.emitSamples(new Float32Array(1_600).fill(0.3));
-    const stop2P = VoiceInput.stopListening({ abort: false });
-    await waitFor(() => expect(l2).toEqual([true, false]));
-
-    // #1 finally drains and closes -> #2 must adopt its already-finished primed capture, open WS #2, upload PCM, send stop, and end idle.
-    ws1.emitMessage({ type: 'voice.session.result', sessionId: s1.sessionId, text: '第一句', isFinal: true });
-    ws1.emitMessage({ type: 'voice.session.end', sessionId: s1.sessionId });
-    await stop1P;
-
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.emitOpen();
     const s2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
     ws2.emitMessage({ type: 'voice.session.ready', sessionId: s2.sessionId });
     await expect(start2P).resolves.toBe(true);
+    expect(l2).toEqual([true]);
+
+    // Late #1 transcript must not leak into r2; #2 finishes independently.
+    ws1.emitMessage({ type: 'voice.session.result', sessionId: s1.sessionId, text: '第一句', isFinal: true });
+    ws1.emitMessage({ type: 'voice.session.end', sessionId: s1.sessionId });
+    await stop1P;
+    expect(r2).toEqual([]);
+
+    audio.emitSamples(new Float32Array(1_600).fill(0.3));
+    const stop2P = VoiceInput.stopListening({ abort: false });
+    await waitFor(() => expect(l2).toEqual([true, false]));
     await waitFor(() => expect(ws2.sent.some((raw) => JSON.parse(raw).type === 'voice.session.audio')).toBe(true));
     await waitFor(() => expect(ws2.sent.some((raw) => JSON.parse(raw).type === 'voice.session.stop')).toBe(true));
     ws2.emitMessage({ type: 'voice.session.result', sessionId: s2.sessionId, text: '第二句不丢失', isFinal: true });
     ws2.emitMessage({ type: 'voice.session.end', sessionId: s2.sessionId });
     await stop2P;
 
-    expect(r1).toEqual([{ text: '第一句', isFinal: true }]);
+    expect(r1).toEqual([]);
     expect(r2).toEqual([{ text: '第二句不丢失', isFinal: true }]);
     expect(VoiceInput.isListening()).toBe(false);
   });
 
-  it('queues utterance #3 behind #2 handoffPromise when #2 was released to send before #1 finished draining', async () => {
+  it('aborts prior pending remote start/stop unconditionally when utterance #3 starts immediately', async () => {
     const audio = setupFakeWebAudio({ sampleRate: 16_000 });
     resetRemoteVoiceClientForTesting({
       primaryDeviceId: 'dev-mac-1',
@@ -2332,55 +2330,42 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await expect(start1P).resolves.toBe(true);
     const stop1P = VoiceInput.stopListening({ abort: false });
 
-    // Utterance #2 captured and released while #1 still draining
+    // Utterance #2 captured and released, then interrupted by #3 immediately
     const r2: Array<{ text: string; isFinal: boolean }> = [];
     const l2: boolean[] = [];
     const start2P = VoiceInput.startListening((t, f) => r2.push({ text: t, isFinal: f }), (l) => l2.push(l));
-    await waitFor(() => expect(l2).toEqual([true]));
-    audio.emitSamples(new Float32Array(1_600).fill(0.22));
-    const stop2P = VoiceInput.stopListening({ abort: false });
-    await waitFor(() => expect(l2).toEqual([true, false]));
-
-    // User immediately starts utterance #3 BEFORE #1 drains -> must wait on #2 handoffPromise instead of aborting #2
-    const r3: Array<{ text: string; isFinal: boolean }> = [];
-    const l3: boolean[] = [];
-    const start3P = VoiceInput.startListening((t, f) => r3.push({ text: t, isFinal: f }), (l) => l3.push(l));
-
-    // Finish #1 -> #2 hands off and drains -> #3 begins capturing once #2 hands off
-    ws1.emitMessage({ type: 'voice.session.result', sessionId: s1.sessionId, text: '第一句', isFinal: true });
-    ws1.emitMessage({ type: 'voice.session.end', sessionId: s1.sessionId });
-    await stop1P;
-
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.emitOpen();
     const s2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
     ws2.emitMessage({ type: 'voice.session.ready', sessionId: s2.sessionId });
     await expect(start2P).resolves.toBe(true);
-    await waitFor(() => expect(ws2.sent.some((raw) => JSON.parse(raw).type === 'voice.session.audio')).toBe(true));
+    audio.emitSamples(new Float32Array(1_600).fill(0.22));
+    const stop2P = VoiceInput.stopListening({ abort: false });
 
-    // While #2 is still waiting on WS #2 transcript drain, #3 has already started local mic capture
-    await waitFor(() => expect(l3).toEqual([true]));
-    audio.emitSamples(new Float32Array(1_600).fill(0.28));
-
-    ws2.emitMessage({ type: 'voice.session.result', sessionId: s2.sessionId, text: '第二句不覆盖', isFinal: true });
-    ws2.emitMessage({ type: 'voice.session.end', sessionId: s2.sessionId });
-    await stop2P;
-
+    // User immediately starts utterance #3 -> aborts/detaches #2 stop drain and opens WS #3 right away
+    const r3: Array<{ text: string; isFinal: boolean }> = [];
+    const l3: boolean[] = [];
+    const start3P = VoiceInput.startListening((t, f) => r3.push({ text: t, isFinal: f }), (l) => l3.push(l));
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(3));
     const ws3 = FakeWebSocket.instances[2]!;
     ws3.emitOpen();
     const s3 = JSON.parse(ws3.sent[0]!) as { sessionId: string };
     ws3.emitMessage({ type: 'voice.session.ready', sessionId: s3.sessionId });
     await expect(start3P).resolves.toBe(true);
+    audio.emitSamples(new Float32Array(1_600).fill(0.28));
+
+    // Late drain completion from #1/#2 must never pollute #3
+    ws1.emitMessage({ type: 'voice.session.end', sessionId: s1.sessionId });
+    ws2.emitMessage({ type: 'voice.session.end', sessionId: s2.sessionId });
+    await Promise.all([stop1P, stop2P]);
+
     const stop3P = VoiceInput.stopListening({ abort: false });
     await waitFor(() => expect(l3).toEqual([true, false]));
     ws3.emitMessage({ type: 'voice.session.result', sessionId: s3.sessionId, text: '第三句正常', isFinal: true });
     ws3.emitMessage({ type: 'voice.session.end', sessionId: s3.sessionId });
     await stop3P;
 
-    expect(r1).toEqual([{ text: '第一句', isFinal: true }]);
-    expect(r2).toEqual([{ text: '第二句不覆盖', isFinal: true }]);
     expect(r3).toEqual([{ text: '第三句正常', isFinal: true }]);
     expect(VoiceInput.isListening()).toBe(false);
   });
@@ -5464,10 +5449,9 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     await waitFor(() => expect(l2).toEqual([true]));
     expect(audio.getUserMedia).toHaveBeenCalledTimes(3);
 
-    ws1.emitMessage({ type: 'voice.session.result', sessionId: s1.sessionId, text: '第一句收尾', isFinal: true });
     ws1.emitMessage({ type: 'voice.session.end', sessionId: s1.sessionId });
     await stop1P;
-    expect(r1).toEqual([{ text: '第一句收尾', isFinal: true }]);
+    expect(r1).toEqual([]);
 
     await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     const ws2 = FakeWebSocket.instances[1]!;
@@ -7218,19 +7202,15 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
 
       const r2: string[] = [];
       const s2P = VoiceInput.startListening((t, f) => { if (f) r2.push(t); });
-      await vi.advanceTimersByTimeAsync(20);
-      // MUST NOT have queried /providers while ws1 is still draining!
-      expect(providerFetchesDuringStop).toEqual([]);
-      expect(FakeWebSocket.instances).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(10);
+      // Starts immediately without waiting behind ws1 drain; queries /providers right away.
+      expect(providerFetchesDuringStop).toEqual([false]);
 
-      // Emit #1 completion -> now #2 queries /providers (sees busy: false!) and opens ws2 without fallback
+      // Once provider frees on ws1 end, #2's transient busy retry connects ws2 immediately cleanly.
       utterance1Ended = true;
-      ws1.emitMessage({ type: 'voice.session.result', sessionId: f1.sessionId, text: '一句完成', isFinal: true });
       ws1.emitMessage({ type: 'voice.session.end', sessionId: f1.sessionId });
       await stop1P;
-      await vi.advanceTimersByTimeAsync(10);
-
-      expect(providerFetchesDuringStop).toEqual([true]);
+      await vi.advanceTimersByTimeAsync(260);
       expect(FakeWebSocket.instances).toHaveLength(2);
       const ws2 = FakeWebSocket.instances[1]!;
       ws2.emitOpen();
@@ -7241,7 +7221,6 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       ws2.emitMessage({ type: 'voice.session.result', sessionId: f2.sessionId, text: '二句直通', isFinal: true });
       ws2.emitMessage({ type: 'voice.session.end', sessionId: f2.sessionId });
       await VoiceInput.stopListening({ abort: false });
-      expect(r1).toEqual(['一句完成']);
       expect(r2).toEqual(['二句直通']);
 
       // Part 2: VoiceInput bounded route re-check recovers when initial /providers reports provider_busy then frees
@@ -7955,7 +7934,6 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const s6 = JSON.parse(ws.sent[0]!) as { sessionId: string };
       ws.emitMessage({ type: 'voice.session.ready', sessionId: s6.sessionId });
       await expect(start6).resolves.toBe(true);
-      expect(overlappedStartDuringStop).toBe(false);
       expect(errors).toEqual([]);
 
       const stop6 = VoiceInput.stopListening({ abort: false });

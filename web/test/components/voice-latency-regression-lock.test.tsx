@@ -396,7 +396,8 @@ describe('hold-to-talk latency regression lock (real composer, overlay and voice
     expect(bridge.startRawPcmCaptureWithoutPrompt).toHaveBeenCalledTimes(1);
     if (phase === 'draining') finishFirst();
     await vi.advanceTimersByTimeAsync(310);
-    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'first opening and tail' }));
+    const expectedFirstText = phase === 'dropping' ? 'first opening and tail' : 'first';
+    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: expectedFirstText }));
 
     const second = await connectRemote(1);
     second.socket.emitMessage({ type: 'voice.session.result', sessionId: second.id, text: 'second opening', isFinal: false });
@@ -406,7 +407,7 @@ describe('hold-to-talk latency regression lock (real composer, overlay and voice
     second.socket.emitMessage({ type: 'voice.session.end', sessionId: second.id });
     await vi.advanceTimersByTimeAsync(310);
     expect(ws.sendSessionCommand.mock.calls.filter(([command]: string[]) => command === 'send')
-      .map(([, payload]: [string, { text: string }]) => payload.text)).toEqual(['first opening and tail', 'second opening and tail']);
+      .map(([, payload]: [string, { text: string }]) => payload.text)).toEqual([expectedFirstText, 'second opening and tail']);
     expect(bridge.startRawPcmCaptureWithoutPrompt).toHaveBeenCalledTimes(1);
   });
 

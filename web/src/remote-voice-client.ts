@@ -135,6 +135,11 @@ export function isPendingRemoteNativeMicRelease(): boolean {
   return _pendingNativeRawPcmStopPromise !== null;
 }
 
+/** Detach any tracked prior native raw PCM stop promise so a fresh voice start never blocks behind it. */
+export function clearPendingRemoteNativeMicRelease(): void {
+  _pendingNativeRawPcmStopPromise = null;
+}
+
 function invokeTrackedNativeRawPcmStop(bridge: NativeRawPcmCapture): Promise<void> {
   let rawStop: Promise<unknown>;
   try {

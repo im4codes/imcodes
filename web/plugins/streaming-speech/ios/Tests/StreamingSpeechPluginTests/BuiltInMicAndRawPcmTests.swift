@@ -480,4 +480,73 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
             )
         )
     }
+
+    func testZeroPcmTapWatchdogTriggersBoundedRebuildOnlyForInitialAllZeroAudio() {
+        let watchdog = ZeroPcmTapWatchdog()
+        let zero200ms = [Float](repeating: 0.0, count: 3200)
+        let negZero200ms = [Float](repeating: -0.0, count: 3200)
+
+        // Mismatched / cleared owner never triggers.
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+
+        // Owner 1 begins capture: first 200ms exact zeros -> not yet >= 400ms.
+        watchdog.beginCapture(owner: 1)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        // Reaches 400ms (>= 6400 zero samples across >= 2 callbacks) -> attempt 1.
+        XCTAssertEqual(watchdog.observe(samples: negZero200ms, owner: 1), .triggerRebuild(attempt: 1))
+        // Duplicate callbacks while rebuild is in flight are coalesced.
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+
+        // Complete attempt 1 -> next 400ms zeros triggers bounded attempt 2.
+        watchdog.finishRebuildAttempt(owner: 1, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .triggerRebuild(attempt: 2))
+
+        // After maxRebuilds (2), further exact-zero callbacks are bounded and do not loop.
+        watchdog.finishRebuildAttempt(owner: 1, succeeded: false)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 1), .none)
+
+        // Owner 2 begins a fresh capture with quiet-room tiny non-zero samples -> never triggers,
+        // including during subsequent long post-speech exact-zero silence.
+        watchdog.beginCapture(owner: 2)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        let quietMicFloor: [Float] = Array(repeating: 0.0, count: 3199) + [1e-5]
+        XCTAssertEqual(watchdog.observe(samples: quietMicFloor, owner: 2), .none)
+        for _ in 0..<10 {
+            XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        }
+
+        // Active route change re-arms zero-detection for the restarted tap without resetting attempt cap.
+        watchdog.noteTapRestarted(owner: 2)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .triggerRebuild(attempt: 1))
+        watchdog.finishRebuildAttempt(owner: 2, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .triggerRebuild(attempt: 2))
+        watchdog.finishRebuildAttempt(owner: 2, succeeded: true)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+        XCTAssertEqual(watchdog.observe(samples: zero200ms, owner: 2), .none)
+
+        // Single huge zero callback (< minimumZeroCallbacks=2) waits for 2nd callback.
+        watchdog.beginCapture(owner: 3)
+        let single800ms = [Float](repeating: 0.0, count: 12_800)
+        XCTAssertEqual(watchdog.observe(samples: single800ms, owner: 3), .none)
+        XCTAssertEqual(watchdog.observe(samples: [0.0], owner: 3), .triggerRebuild(attempt: 1))
+    }
+
+    func testRawPcmCaptureStreamIsActiveSessionStopsImmediatelyOnFlushStopAdmission() {
+        let stream = RawPcmCaptureStream(dispatchMain: { $0() })
+        let owner = stream.beginNextSession()
+        XCTAssertNotNil(owner)
+        guard let owner else { return }
+        XCTAssertTrue(stream.isActiveSession(owner: owner))
+        XCTAssertFalse(stream.isActiveSession(owner: owner + 1))
+
+        let stoppedOwner = stream.beginStopAdmission(flush: true)
+        XCTAssertEqual(stoppedOwner, owner)
+        XCTAssertFalse(stream.isActiveSession(owner: owner))
+    }
 }

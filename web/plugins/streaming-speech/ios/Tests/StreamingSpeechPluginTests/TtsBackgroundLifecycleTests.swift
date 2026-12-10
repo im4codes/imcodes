@@ -440,4 +440,83 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
             XCTAssertFalse(coordinator.hasPendingWarmHold)
         }
     }
+
+    func testStaleEngineInvalidationPolicyCoversPrewarmStoppedAndRouteChanges() {
+        // No engine -> nothing to invalidate.
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldInvalidateExistingEngineOnCaptureStart(
+                audioSessionWasActive: false,
+                engineExists: false,
+                tapInstalled: false,
+                engineRunning: false,
+                engineMarkedStale: false
+            )
+        )
+        // Engine created while AVAudioSession was inactive (e.g. prewarm or after deactivation) -> must invalidate.
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldInvalidateExistingEngineOnCaptureStart(
+                audioSessionWasActive: false,
+                engineExists: true,
+                tapInstalled: false,
+                engineRunning: false,
+                engineMarkedStale: false
+            )
+        )
+        // Stopped engine across foreground warm-hold -> must invalidate before next capture.
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldInvalidateExistingEngineOnCaptureStart(
+                audioSessionWasActive: true,
+                engineExists: true,
+                tapInstalled: false,
+                engineRunning: false,
+                engineMarkedStale: false
+            )
+        )
+        // Engine marked stale by interruption / background notification -> must invalidate.
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldInvalidateExistingEngineOnCaptureStart(
+                audioSessionWasActive: true,
+                engineExists: true,
+                tapInstalled: true,
+                engineRunning: true,
+                engineMarkedStale: true
+            )
+        )
+
+        // Idle route change invalidates cached engine even while session is inactive; active healthy built-in tap skips self-echo override.
+        XCTAssertTrue(
+            BuiltInMicRoutePolicy.shouldInvalidateIdleEngineOnRouteChange(
+                hasActiveTap: false,
+                reasonRawValue: 3, // categoryChange
+                routeChangedFromBuiltIn: false
+            )
+        )
+        XCTAssertFalse(
+            BuiltInMicRoutePolicy.shouldRestartActiveTapOnRouteChange(
+                hasActiveTap: true,
+                reasonRawValue: 4, // override self-echo
+                routeChangedFromBuiltIn: false,
+                formatChanged: false,
+                engineRunning: true
+            )
+        )
+        XCTAssertTrue(
+            BuiltInMicRoutePolicy.shouldRestartActiveTapOnRouteChange(
+                hasActiveTap: true,
+                reasonRawValue: 4,
+                routeChangedFromBuiltIn: true,
+                formatChanged: false,
+                engineRunning: true
+            )
+        )
+        XCTAssertTrue(
+            BuiltInMicRoutePolicy.shouldRestartActiveTapOnRouteChange(
+                hasActiveTap: true,
+                reasonRawValue: 6, // wakeFromSleep
+                routeChangedFromBuiltIn: false,
+                formatChanged: false,
+                engineRunning: false
+            )
+        )
+    }
 }

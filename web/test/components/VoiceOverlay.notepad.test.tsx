@@ -815,24 +815,21 @@ describe('VoiceOverlay mobile microphone gestures', () => {
     expect(document.querySelector('.voice-overlay-error')?.textContent).toContain('voice.error:Offline audio conversion failed');
     expect(voiceApi.stopListening).toHaveBeenCalledTimes(1);
 
-    // Clicking retry twice while drain is still in flight coalesces and waits for final tail + drain ACK
+    // Clicking retry while drain is still in flight immediately detaches the stuck drain and starts fresh
     const retryBtn = document.querySelector('.voice-overlay-retry') as HTMLElement;
     fireEvent.click(retryBtn);
-    fireEvent.click(retryBtn);
     await vi.advanceTimersByTimeAsync(0);
-    expect(voiceApi.startListening).toHaveBeenCalledTimes(2);
+    expect(voiceApi.startListening).toHaveBeenCalledTimes(3);
+    expect(document.querySelector('.voice-overlay-error')).toBeNull();
+    expect(document.querySelector('.voice-overlay-status')?.textContent).toContain('voice.listening');
 
-    // Final tail arrives during drain before stop resolves, followed by delayed listeningState(false)
-    voiceApi.partialHandler?.('first segment tail');
+    // Old drain settling after fresh start must not clobber the active session
     voiceApi.listeningHandler?.(false);
     releaseDrain();
     await vi.advanceTimersByTimeAsync(0);
 
-    expect(voiceApi.startListening).toHaveBeenCalledTimes(3);
-    expect(document.querySelector('.voice-overlay-error')).toBeNull();
-    expect(document.querySelector('.voice-overlay-status')?.textContent).toContain('voice.listening');
     voiceApi.partialHandler?.('second segment');
-    expect(textarea().value).toBe('first segment tail second segment');
+    expect(textarea().value).toBe('first segment second segment');
   });
 
   it('never auto-focuses the textarea on open or partial streaming so the soft keyboard never occludes the Send button', async () => {

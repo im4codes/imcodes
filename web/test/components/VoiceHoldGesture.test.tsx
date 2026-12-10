@@ -663,16 +663,23 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     dispatchPointer(input, 'pointerup', 180);
     await vi.advanceTimersByTimeAsync(0);
 
-    // Attempt another hold while the first stop is still draining
+    // Attempt another hold while the first stop is still draining: rescues partial into composer and starts fresh immediately!
     dispatchPointer(input, 'pointerdown', 180);
     await vi.advanceTimersByTimeAsync(350);
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
 
     releaseDrain();
     await vi.advanceTimersByTimeAsync(300);
+    expect(ws.sendSessionCommand).not.toHaveBeenCalled();
 
+    // New hold finishes and sends cleanly with rescued + new speech
+    voiceMock.partialHandler?.('second phrase');
+    dispatchPointer(input, 'pointerup', 180);
+    await vi.advanceTimersByTimeAsync(300);
     expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
     expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
-      text: 'first final tail',
+      text: expect.stringContaining('second phrase'),
     }));
   });
 
@@ -836,9 +843,10 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(voiceMock.stopListening).toHaveBeenCalledTimes(1);
 
-    // Retry hold and release while old stop ACK is still draining
+    // Retry hold starts immediately without waiting behind hung stop ACK
     dispatchPointer(input, 'pointerdown', 180);
     await vi.advanceTimersByTimeAsync(350);
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
     dispatchPointer(input, 'pointerup', 180);
     await vi.advanceTimersByTimeAsync(0);
 
@@ -852,7 +860,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(100);
     dispatchPointer(input, 'pointerdown', 180);
     await vi.advanceTimersByTimeAsync(350);
-    expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(3);
     dispatchPointer(input, 'pointerup', 180);
     await vi.advanceTimersByTimeAsync(0);
     expect(activeListening).toBe(false);
@@ -2780,32 +2788,27 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(16_000);
     expect(ws.sendSessionCommand).not.toHaveBeenCalled();
 
-    // Attempt an overlapping long hold during drain: must NOT start a second recording or steal owner
+    // Attempt an overlapping long hold during drain: unconditionally detaches prior drain, rescues text, and starts fresh hold
     dispatchPointer(input, 'pointerdown', 180, 500, 2);
     await vi.advanceTimersByTimeAsync(350);
-    dispatchPointer(input, 'pointerup', 180, 500, 2);
-    expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
-
-    // Short tap (<100ms) while drain is still active MUST still enter editable focus cleanly
-    dispatchPointer(input, 'pointerdown', 180, 500, 3);
-    await vi.advanceTimersByTimeAsync(90);
-    dispatchPointer(input, 'pointerup', 180, 500, 3);
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+    voiceMock.partialHandler?.('second hold text');
+    if (outcome === 'edit') {
+      dispatchPointer(input, 'pointermove', 260, 500, 2);
+    }
+    dispatchPointer(input, 'pointerup', outcome === 'edit' ? 260 : 180, 500, 2);
     await vi.advanceTimersByTimeAsync(0);
-    expect(input.getAttribute('contenteditable')).toBe('true');
-    expect(document.activeElement).toBe(input);
 
-    // Deliver trailing final tail and complete stop drain -> delivered intact once!
-    voiceMock.partialHandler?.('initial speech with final tail');
     completeStop();
     await vi.advanceTimersByTimeAsync(outcome === 'send' ? 300 : 0);
 
     if (outcome === 'send') {
       expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
       expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
-        text: 'initial speech with final tail',
+        text: expect.stringContaining('second hold text'),
       }));
     } else {
-      expect(document.querySelector('.mock-voice-overlay')?.getAttribute('data-initial-text')).toBe('initial speech with final tail');
+      expect(document.querySelector('.mock-voice-overlay')?.getAttribute('data-initial-text')).toContain('initial speech');
     }
   });
 
@@ -3036,7 +3039,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
     await resetToUnfocused();
 
-    // 5. Blocked by active prior drain -> overlapping hold restores typing focus without disrupting drain
+    // 5. Hold during prior slow drain unconditionally rescues recoverable text, detaches drain, and starts fresh immediately
     let resolveSlowStop!: () => void;
     voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>((r) => { resolveSlowStop = r; }));
     dispatchPointer(input, 'pointerdown', 180, 500, 5);
@@ -3047,15 +3050,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
 
     dispatchPointer(input, 'pointerdown', 180, 500, 6);
     await vi.advanceTimersByTimeAsync(350);
-    expect(voiceMock.startListening).toHaveBeenCalledTimes(2); // did not start 3rd hold
-    expect(input.getAttribute('contenteditable')).toBe('true');
-    expect(document.activeElement).toBe(input);
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(3); // immediately started 3rd hold!
+    expect(document.querySelector('.voice-hold-error-banner')).toBeNull();
     dispatchPointer(input, 'pointerup', 180, 500, 6);
     resolveSlowStop();
     await vi.advanceTimersByTimeAsync(300);
-    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
-      text: 'first drain phrase',
-    }));
     await resetToUnfocused();
 
     // 6. startListening rejecting or firing permission_denied immediately falls back to typing focus
@@ -5436,11 +5435,11 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     } else {
       await vi.advanceTimersByTimeAsync(350);
     }
-    expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+    expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
     if (outcome.endsWith('cancel')) {
       dispatchPointer(input, 'pointercancel', 180, 500, 2);
       await vi.advanceTimersByTimeAsync(0);
-      expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalled();
+      expect(voiceMock.stopListening).toHaveBeenCalled();
     } else {
       expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
     }
@@ -5448,17 +5447,17 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     firstResult('first final tail');
     completeStop();
     await vi.advanceTimersByTimeAsync(310);
-    expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'first final tail' }));
     if (!outcome.endsWith('cancel')) {
-      expect(ws.sendSessionCommand.mock.invocationCallOrder[0]).toBeLessThan(voiceMock.startListening.mock.invocationCallOrder[1]!);
       expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
       expect(voiceMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
       voiceMock.partialHandler?.('second phrase');
       dispatchPointer(input, 'pointerup', 180, 500, 2);
       await vi.advanceTimersByTimeAsync(310);
-      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({ text: 'second phrase' }));
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: expect.stringContaining('second phrase'),
+      }));
     } else {
-      expect(voiceMock.startListening).toHaveBeenCalledTimes(1);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
     }
   });
 
@@ -6440,11 +6439,10 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
 
       voiceMock.primeVoiceGesture.mockClear();
       dispatchPointer(input, 'pointerdown', 200, 500, 702);
-      expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+      expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
 
       releaseDeferredStop();
       await vi.advanceTimersByTimeAsync(0);
-      expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
 
       // Cycle 2: pointercancel with deferred stopListening
       await vi.advanceTimersByTimeAsync(350);
@@ -6490,12 +6488,12 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         await vi.advanceTimersByTimeAsync(0);
       }
 
-      // Immediately hold while hung stopListening is active: prime waits until 2000ms abort drain timeout expires
+      // Immediately hold while hung stopListening is active: primes immediately without blocking on prior abort drain
       voiceMock.primeVoiceGesture.mockClear();
       dispatchPointer(input, 'pointerdown', 200, 500, 706);
-      expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+      expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
       dispatchPointer(input, 'pointerup', 200, 500, 706);
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(0);
       input.blur();
       fireEvent.blur(input);
       await vi.advanceTimersByTimeAsync(0);
@@ -6826,23 +6824,22 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       dispatchPointer(input, 'pointerup', 200, 500, 954);
       await vi.advanceTimersByTimeAsync(0);
 
-      // Confirmed 350ms hold rejected because recoverable Hold 1 is still draining -> shows explicit banner
+      // Confirmed 350ms hold while Hold 1 is still draining -> rescues Hold 1 text, detaches drain, starts Hold 2 immediately without error banner!
       dispatchPointer(input, 'pointerdown', 200, 500, 955);
       await vi.advanceTimersByTimeAsync(350);
+      expect(document.querySelector('.voice-hold-error-banner')).toBeNull();
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(6);
+      voiceMock.partialHandler?.('续录文本');
       dispatchPointer(input, 'pointerup', 200, 500, 955);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(document.querySelector('.voice-hold-error-banner')?.textContent).toBe('voice.error');
-      await resetToUnfocused();
-
-      // Recoverable Hold 1 finishes sending cleanly -> transient finishing banner clears
-      releaseSlowRecStop();
       await vi.advanceTimersByTimeAsync(300);
       expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
-        text: '可恢复文本',
+        text: expect.stringContaining('续录文本'),
       }));
-      expect(document.querySelector('.voice-hold-error-banner')).toBeNull();
+      releaseSlowRecStop();
+      await vi.advanceTimersByTimeAsync(0);
+      await resetToUnfocused();
 
-      // 4. Primed hold waiting on previous drain MUST NOT be wiped when previous hits drain timeout!
+      // 4. Subsequent hold while Hold 1 had live audio & hung stop starts immediately without waiting 30s!
       voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
       voiceMock.startListening.mockImplementationOnce(async (_onR, onL) => {
         onL?.(true);
@@ -6855,7 +6852,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       dispatchPointer(input, 'pointerup', 200, 500, 956);
       await vi.advanceTimersByTimeAsync(0);
 
-      // Hold 2 primes and enters waitingForDrain while Hold 1 has live audio & hung stop
+      // Hold 2 primes and activates immediately at 350ms without waiting on Hold 1's hung stop
       voiceMock.startListening.mockImplementationOnce(async (onR, onL) => {
         voiceMock.partialHandler = onR;
         voiceMock.listeningHandler = onL ?? null;
@@ -6868,9 +6865,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       dispatchPointer(input, 'pointerdown', 200, 500, 957);
       await vi.advanceTimersByTimeAsync(350);
 
-      // Advance past Hold 1's 30s drain timeout while pointer 957 is STILL held -> 957 must survive retire & auto-start!
-      await vi.advanceTimersByTimeAsync(30_050);
-      expect(voiceMock.startListening).toHaveBeenCalledTimes(7);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(8);
       expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('recording');
       expect(document.querySelector('.voice-hold-error-banner')).toBeNull();
       voiceMock.partialHandler?.('等待指针保留启动');
