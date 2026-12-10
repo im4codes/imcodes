@@ -9,6 +9,8 @@ export interface StreamingSpeechRawPcmEvent {
   level: number;
   /** Monotonic native raw-PCM capture owner ID when provided by the plugin. */
   owner?: number;
+  /** Caller-supplied per-attempt capture token echoed by the native plugin. */
+  captureToken?: string;
   /** Fatal native raw-PCM rebuild/capture error when the capture terminates abnormally. */
   error?: string;
 }

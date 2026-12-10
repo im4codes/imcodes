@@ -884,4 +884,24 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         XCTAssertEqual(outcomeB2, .abortedInactiveBeforePrepare)
         XCTAssertEqual(failCount, 0)
     }
+
+    func testRawPcmCaptureStreamPreservesPerAttemptCaptureTokenAcrossNormalAndFatalInvalidation() {
+        let stream = RawPcmCaptureStream(dispatchMain: { $0() })
+        guard let owner1 = stream.beginNextSession(captureToken: "tok_attempt_1") else {
+            return XCTFail("Expected owner1")
+        }
+        XCTAssertEqual(stream.captureToken(for: owner1), "tok_attempt_1")
+
+        // Fatal invalidation clears active admission but retains token lookup so async error delivery still stamps owner1 + tok_attempt_1.
+        stream.invalidateIfCurrent(owner: owner1)
+        XCTAssertFalse(stream.isActiveSession(owner: owner1))
+        XCTAssertEqual(stream.captureToken(for: owner1), "tok_attempt_1")
+
+        guard let owner2 = stream.beginNextSession(captureToken: "tok_attempt_2") else {
+            return XCTFail("Expected owner2")
+        }
+        XCTAssertNotEqual(owner2, owner1)
+        XCTAssertEqual(stream.captureToken(for: owner2), "tok_attempt_2")
+        XCTAssertEqual(stream.captureToken(for: owner1), "tok_attempt_1")
+    }
 }

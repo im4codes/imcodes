@@ -962,9 +962,26 @@ interface NativeCaptureState {
   bridge: NativeRawPcmCapture;
   listenerPromise: Promise<{ remove: () => Promise<void> }> | null;
   attemptSeq?: number;
+  captureToken: string;
+  minNativeOwner: number;
   nativeOwner?: number;
   stopped?: boolean;
   drainingStop?: boolean;
+}
+
+function createNativeCaptureState(bridge: NativeRawPcmCapture): NativeCaptureState {
+  const attemptSeq = ++_nativeRawPcmAttemptSeq;
+  return {
+    bridge,
+    listenerPromise: null,
+    attemptSeq,
+    captureToken: `raw_${attemptSeq}_${Math.random().toString(36).slice(2, 8)}`,
+    minNativeOwner: _highestObservedNativeRawPcmOwner,
+  };
+}
+
+function isNativeRawPcmHardwareFatalReason(reason: string | null | undefined): boolean {
+  return typeof reason === 'string' && /^native_raw_pcm_capture_failed:/i.test(reason);
 }
 
 function handleIncomingNativeRawPcmEvent(
@@ -983,11 +1000,15 @@ function handleIncomingNativeRawPcmEvent(
   ) {
     return;
   }
+  if (typeof ev.captureToken === 'string' && ev.captureToken.length > 0 && ev.captureToken !== nativeState.captureToken) {
+    return;
+  }
   if (typeof ev.owner === 'number' && Number.isFinite(ev.owner)) {
-    if (nativeState.nativeOwner !== undefined && ev.owner !== nativeState.nativeOwner) {
-      return;
-    }
-    if (ev.owner < _highestObservedNativeRawPcmOwner) {
+    if (nativeState.nativeOwner !== undefined) {
+      if (ev.owner !== nativeState.nativeOwner) {
+        return;
+      }
+    } else if (ev.owner <= nativeState.minNativeOwner || ev.owner < _highestObservedNativeRawPcmOwner) {
       return;
     }
     nativeState.nativeOwner = ev.owner;
@@ -1149,12 +1170,23 @@ async function startNativeRawPcmCaptureWithTimeout(
     // listener handle acknowledgement to come back to JavaScript.
     const listener = bridge.addListener(STREAMING_SPEECH_RAW_PCM_EVENT, onChunk);
     nativeState.listenerPromise = listener;
-    const start = bridge.startRawPcmCaptureWithoutPrompt!();
-    await withBoundedTimeout(
+    const start = bridge.startRawPcmCaptureWithoutPrompt!({ captureToken: nativeState.captureToken });
+    const [, startResult] = await withBoundedTimeout(
       Promise.all([listener, start]),
       REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS,
       NATIVE_RAW_PCM_START_TIMEOUT_ERROR,
     );
+    if (
+      startResult
+      && typeof startResult === 'object'
+      && typeof startResult.owner === 'number'
+      && Number.isFinite(startResult.owner)
+    ) {
+      nativeState.nativeOwner = startResult.owner;
+      if (startResult.owner > _highestObservedNativeRawPcmOwner) {
+        _highestObservedNativeRawPcmOwner = startResult.owner;
+      }
+    }
     return true;
   }
   if (!allowPrompt && typeof bridge.checkPermissions === 'function') {
@@ -1178,11 +1210,22 @@ async function startNativeRawPcmCaptureWithTimeout(
     NATIVE_RAW_PCM_START_TIMEOUT_ERROR,
   );
   if (!shouldStart()) return false;
-  await withBoundedTimeout(
-    nativeState.bridge.startRawPcmCapture(),
+  const startResult = await withBoundedTimeout(
+    nativeState.bridge.startRawPcmCapture({ captureToken: nativeState.captureToken }),
     REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS,
     NATIVE_RAW_PCM_START_TIMEOUT_ERROR,
   );
+  if (
+    startResult
+    && typeof startResult === 'object'
+    && typeof startResult.owner === 'number'
+    && Number.isFinite(startResult.owner)
+  ) {
+    nativeState.nativeOwner = startResult.owner;
+    if (startResult.owner > _highestObservedNativeRawPcmOwner) {
+      _highestObservedNativeRawPcmOwner = startResult.owner;
+    }
+  }
   return true;
 }
 
@@ -1554,7 +1597,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
     webAttempted: false,
     graph: null,
     native: nativeCapture
-      ? { bridge: nativeCapture, listenerPromise: null, attemptSeq: ++_nativeRawPcmAttemptSeq }
+      ? createNativeCaptureState(nativeCapture)
       : null,
     pcmQueue: [],
     hasLevel: false,
@@ -1693,22 +1736,19 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
             prime.failedReason = reason;
             prime.failedPermission = permissionDenied;
             prime.native = null;
-            if (_primedCapture === prime && !prime.adopted) {
-              _primedCapture = null;
-            }
-            if (!prime.adopted) {
-              prime.cancelled = true;
-            }
-            if (!prime.cancelled) {
-              if (prime.adopted) {
-                if (prime.sink.onError) {
-                  prime.sink.onError(reason);
-                } else {
-                  prime.onAdoptedError?.(reason);
-                }
-              } else {
-                prime.onError?.(reason, permissionDenied);
-              }
+            prime.sink.active = false;
+            prime.captureEnded = true;
+            if (prime.adopted) {
+              const onError = prime.sink.onError ?? prime.onAdoptedError;
+              prime.sink.onError = undefined;
+              prime.onAdoptedError = null;
+              onError?.(reason);
+            } else {
+              const onError = prime.onError;
+              prime.onError = null;
+              prime.onCaptureStarted = null;
+              prime.onLevel = null;
+              onError?.(reason, permissionDenied);
             }
           },
         );
@@ -1717,10 +1757,10 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
       allowPrompt,
     )
       .then(async (started) => {
-        if (!started || prime.cancelled) {
+        if (!started || prime.cancelled || prime.failedReason !== null) {
           void teardownNativeCapture(nativeState, false, Boolean(started));
           prime.native = null;
-          if (prime.cancelled) {
+          if (prime.cancelled || prime.failedReason !== null) {
             return null;
           }
           if (prime.stopOnReady) {
@@ -2647,7 +2687,7 @@ export async function startRemoteVoiceSession(
       const primeErr = candidatePrime.failedReason;
       const primePermDenied = candidatePrime.failedPermission;
       _primedCapture = null;
-      if (primePermDenied) {
+      if (primePermDenied || isNativeRawPcmHardwareFatalReason(primeErr)) {
         opts.signal?.removeEventListener('abort', onAbortSignal);
         markMicReleased();
         return { ok: false, cancelled: false, reason: primeErr };
@@ -2669,7 +2709,13 @@ export async function startRemoteVoiceSession(
           if (cancelled || terminated || setupFailed || stoppedByCaller) {
             return;
           }
-          if (candidatePrime.native === null && !candidatePrime.webAttempted && canWebAudio && !candidatePrime.failedPermission) {
+          if (
+            !isNativeRawPcmHardwareFatalReason(reason)
+            && candidatePrime.native === null
+            && !candidatePrime.webAttempted
+            && canWebAudio
+            && !candidatePrime.failedPermission
+          ) {
             adoptedPrime = null;
             nativeFallbackPromise = startWebFallbackCapture();
             return;
@@ -2687,11 +2733,7 @@ export async function startRemoteVoiceSession(
         onFrame: onSessionFrame,
         onError: failAudioSetup,
       };
-      const nativeState: NativeCaptureState = {
-        bridge: nativeCapture,
-        listenerPromise: null,
-        attemptSeq: ++_nativeRawPcmAttemptSeq,
-      };
+      const nativeState: NativeCaptureState = createNativeCaptureState(nativeCapture);
       const pendingEntry: { state: NativeCaptureState; sink: AudioFrameSink; promise: Promise<unknown> } = {
         state: nativeState,
         sink: directSink,

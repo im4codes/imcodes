@@ -4305,9 +4305,13 @@ export async function startListening(
           eager.failedPermission = Boolean(isPermissionDenied);
           if (eager.listeningNotified) {
             eager.listeningNotified = false;
-            _listening = false;
-            syncTtsVoiceSuppression();
+            clearListeningIfNoNewerCapture(startIntent, startFreshEpoch);
             eager.onListeningChange?.(false);
+          }
+          if (eager.failedPermission || /^native_raw_pcm_capture_failed:/i.test(reason)) {
+            eager.wakeBusyDrainWait?.();
+            eager.retryAbortCtrl.abort();
+            eager.abortCtrl.abort();
           }
         },
       });
@@ -4385,6 +4389,37 @@ export async function startListening(
       return finalizeAbortedEagerBeforeRoute();
     }
 
+    const fatalPrimeBeforeRoute =
+      eager.failedReason
+      && (eager.failedPermission || /^native_raw_pcm_capture_failed:/i.test(eager.failedReason))
+        ? eager.failedReason
+        : null;
+    if (fatalPrimeBeforeRoute) {
+      if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+      cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
+      if (eager.listeningNotified) {
+        eager.listeningNotified = false;
+        clearListeningIfNoNewerCapture(startIntent, startFreshEpoch);
+        eager.onListeningChange?.(false);
+      }
+      if (
+        startIntent === _latestStartIntent
+        && startFreshEpoch === _freshStartEpoch
+        && !_activeOwner
+        && !_listening
+        && !_pendingStart
+        && !_activeRemoteSession
+        && !_pendingRemoteStart
+      ) {
+        setActiveVoiceService(null);
+      }
+      _lastError = fatalPrimeBeforeRoute;
+      (onError ?? _onError)?.(fatalPrimeBeforeRoute);
+      eager.resolveHandoff();
+      eager.resolveDone();
+      return false;
+    }
+
     if (route.route === 'remote') {
       setActiveVoiceService(buildRemoteActiveService(route.provider));
       const owner = createCaptureOwner(onResult, onListeningChange, onError, compiledHotwords, sessionCtx.scope);
@@ -4409,9 +4444,11 @@ export async function startListening(
       _pendingRemoteAbort = abortCtrl;
       let captureStarted = false;
 
-      const failedPermissionReason = eager.failedPermission && eager.failedReason
-        ? eager.failedReason
-        : null;
+      const fatalPrimeBeforeSession =
+        eager.failedReason
+        && (eager.failedPermission || /^native_raw_pcm_capture_failed:/i.test(eager.failedReason))
+          ? eager.failedReason
+          : null;
       const buildRemoteStartPayload = () => {
         if (!isVoiceHotwordsScopeValid(sessionCtx.scope)) {
           return { valid: false };
@@ -4552,8 +4589,8 @@ export async function startListening(
         return true;
       };
       const initialStartPayload = buildRemoteStartPayload();
-      const res = failedPermissionReason
-        ? (cancelRemoteVoiceCapturePrime(eager.primeOwnerToken), { ok: false as const, cancelled: false, reason: failedPermissionReason })
+      const res = fatalPrimeBeforeSession
+        ? (cancelRemoteVoiceCapturePrime(eager.primeOwnerToken), { ok: false as const, cancelled: false, reason: fatalPrimeBeforeSession })
         : !initialStartPayload.valid
           ? (cancelRemoteVoiceCapturePrime(eager.primeOwnerToken), { ok: false as const, cancelled: true, reason: 'auth_scope_changed' })
           : await startRemoteVoiceSession({
@@ -4818,11 +4855,17 @@ export async function startListening(
       owner.resolvePreReadyWait?.();
       const hadNotifiedListening = Boolean(eager.listeningNotified || owner.notifiedListening);
       const localAvail = isLocalAvailable();
-      setRemoteVoiceFallbackNotice(res.reason || 'provider_offline');
-      if (!localAvail) {
+      const isHardwareCaptureFatal = /^native_raw_pcm_capture_failed:/i.test(res.reason ?? '');
+      if (!isHardwareCaptureFatal) {
+        setRemoteVoiceFallbackNotice(res.reason || 'provider_offline');
+      }
+      if (!localAvail || isHardwareCaptureFatal) {
         const msg = res.reason || 'provider_offline';
         _lastError = msg;
         (onError ?? _onError)?.(msg);
+        if (hadNotifiedListening) {
+          setOwnerListening(owner, false);
+        }
         _listening = false;
         retireOwner(owner, true, false);
         eager.resolveHandoff();

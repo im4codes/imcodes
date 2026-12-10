@@ -575,9 +575,17 @@ final class RawPcmCaptureStream {
     private var emittableOwner: UInt64 = 0
     private var inFlightCallbacks: [UInt64: Int] = [:]
     private var drainWaiters: [UInt64: [DispatchSemaphore]] = [:]
+    private var captureTokensByOwner: [UInt64: String] = [:]
 
     init(dispatchMain: @escaping MainDispatcher = { DispatchQueue.main.async(execute: $0) }) {
         self.dispatchMain = dispatchMain
+    }
+
+    func captureToken(for owner: UInt64) -> String? {
+        guard owner != 0 else { return nil }
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return captureTokensByOwner[owner]
     }
 
     var activeOwner: UInt64 {
@@ -598,8 +606,25 @@ final class RawPcmCaptureStream {
         return emittableOwner
     }
 
+    private func storeCaptureTokenLocked(_ captureToken: String?, for owner: UInt64) {
+        if let captureToken, !captureToken.isEmpty {
+            captureTokensByOwner[owner] = captureToken
+        } else {
+            captureTokensByOwner.removeValue(forKey: owner)
+        }
+        if captureTokensByOwner.count > 16 {
+            let staleOwners = captureTokensByOwner.keys.sorted().dropLast(8)
+            for oldOwner in staleOwners {
+                captureTokensByOwner.removeValue(forKey: oldOwner)
+            }
+        }
+    }
+
     @discardableResult
-    func beginNextSession(unlessCancelled: () -> Bool = { true }) -> UInt64? {
+    func beginNextSession(
+        captureToken: String? = nil,
+        unlessCancelled: () -> Bool = { true }
+    ) -> UInt64? {
         let waitersToWake: [DispatchSemaphore]
         encodeLock.lock()
         stateLock.lock()
@@ -613,6 +638,7 @@ final class RawPcmCaptureStream {
         admittedOwner = owner
         acceptingCallbacks = true
         emittableOwner = owner
+        storeCaptureTokenLocked(captureToken, for: owner)
         encoder.reset()
         waitersToWake = drainWaiters.values.flatMap { $0 }
         drainWaiters.removeAll()
@@ -624,13 +650,16 @@ final class RawPcmCaptureStream {
         return owner
     }
 
-    func beginSession(owner: UInt64) {
+    func beginSession(owner: UInt64, captureToken: String? = nil) {
         let waitersToWake: [DispatchSemaphore]
         encodeLock.lock()
         stateLock.lock()
         admittedOwner = owner
         acceptingCallbacks = owner != 0
         emittableOwner = owner
+        if owner != 0 {
+            storeCaptureTokenLocked(captureToken, for: owner)
+        }
         encoder.reset()
         waitersToWake = drainWaiters.values.flatMap { $0 }
         drainWaiters.removeAll()
@@ -3112,6 +3141,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     private func startRawPcmCapture(_ call: CAPPluginCall, allowPrompt: Bool) {
+        let rawToken = call.getString("captureToken")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let captureToken = (rawToken?.isEmpty == false) ? rawToken : nil
         DispatchQueue.main.async {
             guard UIApplication.shared.applicationState != .background else {
                 call.reject("Speech requires a foreground app"); return
@@ -3181,7 +3212,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     var startedOwner: UInt64? = nil
                     do {
                         try self.activateAudioSessionForCaptureOnAudioQueue()
-                        let owner = self.rawPcmStream.beginNextSession {
+                        let owner = self.rawPcmStream.beginNextSession(captureToken: captureToken) {
                             startController.isExpected(token: startToken)
                         }
                         guard let owner = owner else { return }
@@ -3200,7 +3231,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         }
                         DispatchQueue.main.async {
                             if let settled = startController.takePendingIfCurrent(token: startToken) {
-                                settled.resolve()
+                                var result: [String: Any] = ["owner": Int(owner)]
+                                if let captureToken {
+                                    result["captureToken"] = captureToken
+                                }
+                                settled.resolve(result)
                             }
                         }
                     } catch {
@@ -3325,11 +3360,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             }
             self.rawPcmStream.finishStopAndFlush(owner: capturedOwner, flush: flush) { tail in
                 if let tail = tail {
-                    self.notifyListeners("rawPcmChunk", data: [
-                        "pcmBase64": tail.pcmBase64,
-                        "level": tail.level,
-                        "owner": Int(capturedOwner),
-                    ])
+                    self.emitRawPcmChunk(
+                        pcmBase64: tail.pcmBase64,
+                        level: tail.level,
+                        owner: capturedOwner,
+                        captureToken: self.rawPcmStream.captureToken(for: capturedOwner)
+                    )
                 }
                 call?.resolve()
             }
@@ -3411,6 +3447,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 let message = detail.isEmpty ? "Microphone audio rebuild failed" : detail
                 switch kind {
                 case .rawPcm:
+                    let captureToken = self.rawPcmStream.captureToken(for: owner)
                     self.rawPcmStream.invalidateIfCurrent(owner: owner)
                     if self.activeRawPcmTapOwner == owner {
                         self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
@@ -3426,12 +3463,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         guard currentEmittable == 0 || currentEmittable == owner else {
                             return
                         }
-                        self.notifyListeners("rawPcmChunk", data: [
-                            "pcmBase64": "",
-                            "level": 0.0,
-                            "owner": Int(owner),
-                            "error": message,
-                        ])
+                        self.emitRawPcmChunk(
+                            pcmBase64: "",
+                            level: 0.0,
+                            owner: owner,
+                            captureToken: captureToken,
+                            error: message
+                        )
                     }
                 case .asr:
                     if self.activeAsrTapOwner == owner {
@@ -3456,6 +3494,27 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
     }
 
+    private func emitRawPcmChunk(
+        pcmBase64: String,
+        level: Double,
+        owner: UInt64,
+        captureToken: String?,
+        error: String? = nil
+    ) {
+        var data: [String: Any] = [
+            "pcmBase64": pcmBase64,
+            "level": level,
+            "owner": Int(owner),
+        ]
+        if let captureToken, !captureToken.isEmpty {
+            data["captureToken"] = captureToken
+        }
+        if let error, !error.isEmpty {
+            data["error"] = error
+        }
+        notifyListeners("rawPcmChunk", data: data)
+    }
+
     private func consumeRawPcm(_ buffer: AVAudioPCMBuffer, owner: UInt64, converter: AVAudioConverter, mono: AVAudioFormat) {
         guard rawPcmStream.admitCallback(owner: owner) else {
             return
@@ -3465,14 +3524,16 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
            case .triggerRebuild(let attempt) = rawPcmZeroWatchdog.observe(samples: samples, owner: owner) {
             scheduleZeroPcmRebuildOnAudioQueue(kind: .rawPcm, owner: owner, attempt: attempt)
         }
+        let captureToken = rawPcmStream.captureToken(for: owner)
         rawPcmStream.finishCallback(owner: owner, samples: samples) { [weak self] chunks in
             guard let self = self else { return }
             for chunk in chunks {
-                self.notifyListeners("rawPcmChunk", data: [
-                    "pcmBase64": chunk.pcmBase64,
-                    "level": chunk.level,
-                    "owner": Int(owner),
-                ])
+                self.emitRawPcmChunk(
+                    pcmBase64: chunk.pcmBase64,
+                    level: chunk.level,
+                    owner: owner,
+                    captureToken: captureToken
+                )
             }
         }
     }
