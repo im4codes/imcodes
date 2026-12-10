@@ -2199,10 +2199,13 @@ describe('App shell', () => {
       await waitFor(() => {
         expect(document.documentElement.style.getPropertyValue('--vvh')).toBe('720px');
       });
+      await new Promise((r) => setTimeout(r, 250));
 
       // Pure offsetTop jitter at unchanged visualViewport.height coalesces scrollTo(0, 0) to one rAF
       // without firing synchronously per scroll event or re-triggering when already at 0.
-      const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+      const scrollToSpy = vi.spyOn(window, 'scrollTo').mockImplementation((_x?: number | ScrollToOptions, _y?: number) => {
+        visualViewport.offsetTop = 0;
+      });
       try {
         scrollToSpy.mockClear();
         visualViewport.offsetTop = 0;
@@ -2219,6 +2222,8 @@ describe('App shell', () => {
           expect(scrollToSpy).toHaveBeenCalledTimes(1);
           expect(scrollToSpy).toHaveBeenCalledWith(0, 0);
         });
+        await new Promise((r) => setTimeout(r, 250));
+        expect(scrollToSpy).toHaveBeenCalledTimes(1);
       } finally {
         scrollToSpy.mockRestore();
       }
