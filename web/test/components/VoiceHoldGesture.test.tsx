@@ -6343,4 +6343,65 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(voiceMock.cancelVoiceGesturePrime).toHaveBeenCalled();
   });
+
+  it('recovers immediately after 6 consecutive hold-to-talk cancel cycles and completes a 7th hold-to-send', async () => {
+    vi.useFakeTimers();
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      for (let i = 0; i < 6; i += 1) {
+        const ptrId = 500 + i;
+        dispatchPointer(input, 'pointerdown', 200, 500, ptrId);
+        await vi.advanceTimersByTimeAsync(350);
+        // Simulate active recording on alternating cycles to exercise both pre-recording and active cancels.
+        if (i % 2 === 1) {
+          voiceMock.listeningHandler?.(true);
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        dispatchPointer(input, 'pointermove', 60, 500, ptrId);
+        await vi.advanceTimersByTimeAsync(0);
+        dispatchPointer(input, 'pointerup', 60, 500, ptrId);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(document.querySelector('.voice-hold-hud')).toBeNull();
+
+        if (i % 2 === 0) {
+          input.blur();
+          fireEvent.blur(input);
+          await vi.advanceTimersByTimeAsync(0);
+        }
+      }
+
+      expect(voiceMock.stopListening).toHaveBeenCalledTimes(6);
+      for (const call of voiceMock.stopListening.mock.calls) {
+        expect(call[0]).toEqual({ abort: true });
+      }
+
+      // 7th hold starts cleanly, recognizes speech, and sends on release
+      dispatchPointer(input, 'pointerdown', 200, 500, 599);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(7);
+      voiceMock.listeningHandler?.(true);
+      voiceMock.partialHandler?.('第七次正常发送');
+      dispatchPointer(input, 'pointerup', 200, 500, 599);
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '第七次正常发送',
+      }));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

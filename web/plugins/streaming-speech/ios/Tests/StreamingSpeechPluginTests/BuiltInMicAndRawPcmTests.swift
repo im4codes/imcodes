@@ -404,4 +404,80 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         XCTAssertFalse(leakedOwner2)
         XCTAssertEqual(stream.activeOwner, owner3)
     }
+
+    func testStaleAsrEndCaptureAndRawPcmStopNeverTeardownNewerAudioOwner() {
+        // 1. Stale ASR startSpeech failure cannot teardown a newer activeMainOwner
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldTeardownStartSpeechFailure(
+                activeMainOwner: 2,
+                expectedOwner: 1
+            )
+        )
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldTeardownStartSpeechFailure(
+                activeMainOwner: 2,
+                expectedOwner: 2
+            )
+        )
+
+        // 2. Stale ASR endCapture cannot stop audio while raw PCM owns the tap or has pending start
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                activeRawPcmTapOwner: 3,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: true,
+                hasPendingRawPcmStart: false
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: true
+            )
+        )
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false
+            )
+        )
+
+        // 3. Stale/empty raw PCM stop cannot stop audio when ASR or a newer raw PCM owner holds the tap
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: 4,
+                activeRawPcmTapOwner: nil,
+                capturedOwner: 0
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 5,
+                capturedOwner: 4
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 5,
+                capturedOwner: 0
+            )
+        )
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 5,
+                capturedOwner: 5
+            )
+        )
+    }
 }

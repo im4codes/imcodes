@@ -1405,6 +1405,80 @@ describe('remote voice fallback cleanup', () => {
       vi.restoreAllMocks();
     }
   });
+
+  it('recovers immediately after 6 consecutive remote abort cycles across eager/active holds', async () => {
+    const stopRemote = vi.fn(async () => {});
+    const { useLocal } = await mockRemoteCapture(stopRemote);
+    try {
+      for (let i = 0; i < 6; i += 1) {
+        const p = VoiceInput.startListening(vi.fn());
+        if (i >= 3) {
+          await p;
+        }
+        await VoiceInput.stopListening({ abort: true });
+        await p.catch(() => false);
+        expect(VoiceInput.isListening()).toBe(false);
+      }
+      useLocal();
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      expect(VoiceInput.isListening()).toBe(true);
+      await VoiceInput.stopListening({ abort: true });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('recovers immediately after 6 consecutive local native StreamingSpeech abort cycles', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    streamingApi.startWithoutPrompt.mockImplementation(async () => {
+      listeners.listeningState?.({ status: 'started' });
+      return {};
+    });
+    streamingApi.stop.mockImplementation(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      listeners.listeningState?.({ status: 'stopped' });
+    });
+    (globalThis as any).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'ios',
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [{
+        name: 'StreamingSpeech',
+        methods: [
+          { name: 'available' },
+          { name: 'checkPermissions' },
+          { name: 'prewarm' },
+          { name: 'start' },
+          { name: 'startWithoutPrompt' },
+          { name: 'stop' },
+        ],
+      }],
+    };
+    try {
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      for (let i = 0; i < 6; i += 1) {
+        const p = VoiceInput.startListening(vi.fn());
+        await p;
+        await Promise.all([
+          VoiceInput.stopListening({ abort: true }),
+          ...(i === 5 ? [VoiceInput.stopListening({ abort: true })] : []),
+        ]);
+        expect(VoiceInput.isListening()).toBe(false);
+      }
+
+      const finalResults: Array<{ text: string; isFinal: boolean }> = [];
+      const ok = await VoiceInput.startListening((text, isFinal) => finalResults.push({ text, isFinal }));
+      expect(ok).toBe(true);
+      expect(VoiceInput.isListening()).toBe(true);
+      listeners.partialResults?.({ matches: ['第七次语音输入正常'], isFinal: true });
+      expect(finalResults).toEqual([{ text: '第七次语音输入正常', isFinal: true }]);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      (globalThis as any).Capacitor = origCap;
+      vi.restoreAllMocks();
+    }
+  });
 });
 
 describe('Web Mobile final drain', () => {

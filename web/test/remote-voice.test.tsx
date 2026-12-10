@@ -7755,4 +7755,223 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
     }
   });
+
+  it('wakes blocked startRemoteSession and stopRemoteSession(abort=false) immediately on out-of-band voice.session.abort across 5 cycles', async () => {
+    let ipcListener: ((ev: any) => void) | null = null;
+    const currentInfo = {
+      deviceId: 'dev-mac-abort',
+      model: 'qwen3-1.7b',
+      modelLabel: 'Qwen3-ASR 1.7B',
+      ready: true,
+      busy: false,
+    };
+    const pendingStarts = new Map<string, { cancel: () => void }>();
+    const pendingStops = new Map<string, { cancel: () => void }>();
+    const completedStarts: string[] = [];
+
+    const controller = new RemoteVoiceProviderController({
+      isSupported: () => true,
+      getWsBaseUrl: () => 'https://relay.example',
+      fetchTicket: async () => ({ ticket: 't-oob-abort' }),
+      getBridge: () => ({
+        voice: {
+          getRemoteProviderInfo: async () => currentInfo,
+          startRemoteSession: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+            if (sessionId.startsWith('blocked-start-')) {
+              await new Promise<void>((resolve) => {
+                pendingStarts.set(sessionId, { cancel: resolve });
+              });
+              return { ok: false, error: 'cancelled' };
+            }
+            completedStarts.push(sessionId);
+            ipcListener?.({ type: 'voice.session.ready', sessionId });
+            return { ok: true };
+          }),
+          pushRemotePcm: vi.fn(async () => ({ ok: true })),
+          stopRemoteSession: vi.fn(async ({ sessionId, abort }: { sessionId: string; abort?: boolean }) => {
+            if (abort) {
+              const s = pendingStarts.get(sessionId);
+              if (s) {
+                pendingStarts.delete(sessionId);
+                s.cancel();
+              }
+              const st = pendingStops.get(sessionId);
+              if (st) {
+                pendingStops.delete(sessionId);
+                st.cancel();
+              }
+              if (sessionId === '*') {
+                for (const entry of pendingStarts.values()) entry.cancel();
+                for (const entry of pendingStops.values()) entry.cancel();
+                pendingStarts.clear();
+                pendingStops.clear();
+              }
+              return { ok: true };
+            }
+            // Simulate a slow finalize drain waiting on worker end (45s in production).
+            await new Promise<void>((resolve) => {
+              pendingStops.set(sessionId, { cancel: resolve });
+            });
+            return { ok: true };
+          }),
+          subscribeRemoteEvents: (cb) => {
+            ipcListener = cb;
+            return () => { ipcListener = null; };
+          },
+        },
+      }),
+    });
+
+    try {
+      FakeWebSocket.instances.length = 0;
+      await controller.start();
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+
+      // 3 cycles blocking on slow startRemoteSession -> immediate abort -> unblocks immediately
+      for (let i = 0; i < 3; i += 1) {
+        const sid = `blocked-start-${i}`;
+        ws.emitMessage({ type: 'voice.session.start', sessionId: sid });
+        await waitFor(() => expect(pendingStarts.has(sid)).toBe(true));
+        ws.emitMessage({ type: 'voice.session.abort', sessionId: sid });
+        await waitFor(() => expect(pendingStarts.has(sid)).toBe(false));
+      }
+
+      // 3 cycles blocking on stop(abort=false) -> immediate abort wakes stop immediately
+      for (let i = 0; i < 3; i += 1) {
+        const sid = `blocked-stop-${i}`;
+        ws.emitMessage({ type: 'voice.session.start', sessionId: sid });
+        await waitFor(() => expect(completedStarts).toContain(sid));
+        ws.emitMessage({ type: 'voice.session.stop', sessionId: sid });
+        await waitFor(() => expect(pendingStops.has(sid)).toBe(true));
+        ws.emitMessage({ type: 'voice.session.abort', sessionId: sid });
+        await waitFor(() => expect(pendingStops.has(sid)).toBe(false));
+      }
+
+      // 7th clean session starts cleanly without error or busy deadlock
+      ws.emitMessage({ type: 'voice.session.start', sessionId: 'clean-after-aborts' });
+      await waitFor(() => expect(completedStarts).toContain('clean-after-aborts'));
+      expect(ws.sent.some((raw) => {
+        const f = JSON.parse(raw) as { type?: string; sessionId?: string };
+        return f.type === 'voice.session.ready' && f.sessionId === 'clean-after-aborts';
+      })).toBe(true);
+    } finally {
+      controller.stop();
+    }
+  });
+
+  it('serializes native raw PCM stopRawPcmCapture before starting the next raw PCM capture across 5 rapid cancel cycles', async () => {
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [
+        {
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'available' },
+            { name: 'checkPermissions' },
+            { name: 'requestPermissions' },
+            { name: 'startRawPcmCapture' },
+            { name: 'startRawPcmCaptureWithoutPrompt' },
+            { name: 'stopRawPcmCapture' },
+          ],
+        },
+      ],
+    });
+    let pendingStopResolve: (() => void) | null = null;
+    let activeNative = false;
+    let overlappedStartDuringStop = false;
+    const startRawPcmCaptureWithoutPrompt = vi.fn(async () => {
+      if (pendingStopResolve !== null) {
+        overlappedStartDuringStop = true;
+      }
+      activeNative = true;
+    });
+    const stopRawPcmCapture = vi.fn(async () => {
+      if (!activeNative) return;
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          activeNative = false;
+          if (pendingStopResolve === done) pendingStopResolve = null;
+          resolve();
+        };
+        pendingStopResolve = done;
+        setTimeout(done, 15);
+      });
+    });
+    const prevCheckPermissions = (streamingBridge as Record<string, unknown>).checkPermissions;
+    const prevAvailable = (streamingBridge as Record<string, unknown>).available;
+    const checkPermissions = vi.fn(async () => ({ speechRecognition: 'granted' as const }));
+    const available = vi.fn(async () => ({ available: true }));
+    Object.assign(streamingBridge, {
+      available,
+      startRawPcmCapture: vi.fn(async () => {}),
+      startRawPcmCaptureWithoutPrompt,
+      stopRawPcmCapture,
+      checkPermissions,
+    });
+
+    try {
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-raw',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'dev-mac-raw', displayName: 'Mac Studio', model: 'qwen3-1.7b', modelLabel: 'Qwen3-ASR 1.7B', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      streamingBridge.listeners.rawPcmChunk = undefined;
+      await probeRemoteMicPermission();
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      // Prime & cancel 5 times rapidly while stopRawPcmCapture is async
+      for (let i = 0; i < 5; i += 1) {
+        const primed = VoiceInput.primeVoiceGesture();
+        expect(primed).toBe(true);
+        await waitFor(() => expect(startRawPcmCaptureWithoutPrompt).toHaveBeenCalledTimes(i + 1));
+        VoiceInput.cancelVoiceGesturePrime();
+        expect(stopRawPcmCapture).toHaveBeenCalledTimes(i + 1);
+      }
+
+      // Immediately start 6th remote session -> must wait cleanly for pending stop and succeed with transcript!
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-raw-after-cancels' });
+      const results: Array<{ text: string; isFinal: boolean }> = [];
+      const errors: string[] = [];
+      const start6 = VoiceInput.startListening(
+        (t, f) => results.push({ text: t, isFinal: f }),
+        undefined,
+        (err) => errors.push(err),
+      );
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      const s6 = JSON.parse(ws.sent[0]!) as { sessionId: string };
+      ws.emitMessage({ type: 'voice.session.ready', sessionId: s6.sessionId });
+      await expect(start6).resolves.toBe(true);
+      expect(overlappedStartDuringStop).toBe(false);
+      expect(errors).toEqual([]);
+
+      const stop6 = VoiceInput.stopListening({ abort: false });
+      ws.emitMessage({ type: 'voice.session.result', sessionId: s6.sessionId, text: '连续取消后正常识别', isFinal: true });
+      ws.emitMessage({ type: 'voice.session.end', sessionId: s6.sessionId });
+      await stop6;
+      expect(results).toEqual([{ text: '连续取消后正常识别', isFinal: true }]);
+    } finally {
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;
+      delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+      if (prevAvailable !== undefined) {
+        (streamingBridge as Record<string, unknown>).available = prevAvailable;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).available;
+      }
+      if (prevCheckPermissions !== undefined) {
+        (streamingBridge as Record<string, unknown>).checkPermissions = prevCheckPermissions;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).checkPermissions;
+      }
+    }
+  });
 });

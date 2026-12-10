@@ -65,6 +65,7 @@ import { getTtsState, isTtsVoiceCaptureActive, setTtsVoiceCaptureActive, stopSpe
 export { normalizeVoiceWaveformLevel } from '../voice-waveform.js';
 import {
   REMOTE_VOICE_CLIENT_HTTP_ASR_STOP_DRAIN_MS,
+  awaitPendingRemoteNativeMicRelease,
   cancelRemoteVoiceCapturePrime,
   canPrimeRemoteMicWithoutPrompt,
   clearRemoteVoiceFallbackNotice,
@@ -77,6 +78,7 @@ import {
   hasOnlinePrimaryRemoteProvider,
   hasRemoteVoiceCapturePrime,
   invalidateRemoteMicPermissionCache,
+  isPendingRemoteNativeMicRelease,
   isRemoteMicPermissionKnownGranted,
   isWebMicPermissionKnownGranted,
   markNativeRawPcmPermissionKnownGranted,
@@ -3388,12 +3390,18 @@ function primeNativeGesture(options?: { deferAudioPause?: boolean; projectKey?: 
     handles: [],
   };
   const predecessorStop = _pendingStop;
-  const startPromise = predecessorStop
+  const needRemoteNativeRelease = isPendingRemoteNativeMicRelease();
+  const startPromise = (predecessorStop || needRemoteNativeRelease)
     ? (async () => {
-        try {
-          await withTimeout(predecessorStop, _pendingStopMaxWaitMs, 'Previous voice stop timed out');
-        } catch {
-          // Wait only on the predecessor stop captured when priming began (never self-cycle).
+        if (needRemoteNativeRelease) {
+          await awaitPendingRemoteNativeMicRelease().catch(() => {});
+        }
+        if (predecessorStop) {
+          try {
+            await withTimeout(predecessorStop, _pendingStopMaxWaitMs, 'Previous voice stop timed out');
+          } catch {
+            // Wait only on the predecessor stop captured when priming began (never self-cycle).
+          }
         }
         if (
           session.aborted
@@ -3916,15 +3924,29 @@ function beginPendingRemoteStop(
   let abortedStop = abort;
   let interruptStop!: () => void;
   const interrupted = new Promise<void>((resolve) => { interruptStop = resolve; });
+  const waitForAbortMicRelease = (): Promise<void> => {
+    if (!isPendingRemoteNativeMicRelease()) return Promise.resolve();
+    return withTimeout(
+      awaitPendingRemoteNativeMicRelease().catch(() => {}),
+      NATIVE_ABORT_DRAIN_MS,
+      'Remote voice abort timed out',
+    ).catch(() => {});
+  };
   const work = (async () => {
     await handle.stop(abort);
+    if (abort) {
+      await waitForAbortMicRelease();
+    }
     if (!abortedStop && owner.pendingPreReadyWait) await owner.pendingPreReadyWait;
     if (!abortedStop && owner.pendingFallback) await owner.pendingFallback.promise;
   })();
   let stopping!: Promise<void>;
   stopping = (abort
     ? withTimeout(work, NATIVE_ABORT_DRAIN_MS, 'Remote voice abort timed out').catch(() => {})
-    : Promise.race([work, interrupted]))
+    : Promise.race([
+        work,
+        interrupted.then(() => waitForAbortMicRelease()),
+      ]))
     .finally(() => {
       if (_generation === generation) {
         _generation++;
@@ -3939,12 +3961,18 @@ function beginPendingRemoteStop(
     });
   _pendingRemoteStop = stopping;
   _pendingRemoteStopMicDone = false;
-  _pendingRemoteStopMicReleased = (micReleased ? micReleased.catch(() => {}) : stopping.catch(() => {}))
-    .finally(() => {
-      if (_pendingRemoteStop === stopping) {
-        _pendingRemoteStopMicDone = true;
-      }
-    });
+  _pendingRemoteStopMicReleased = (
+    micReleased
+      ? Promise.all([
+          micReleased.catch(() => {}),
+          awaitPendingRemoteNativeMicRelease().catch(() => {}),
+        ]).then(() => undefined)
+      : stopping.catch(() => {})
+  ).finally(() => {
+    if (_pendingRemoteStop === stopping) {
+      _pendingRemoteStopMicDone = true;
+    }
+  });
   _pendingRemoteStopAbort = () => {
     if (abortedStop) return;
     abortedStop = true;
@@ -3953,8 +3981,8 @@ function beginPendingRemoteStop(
       _generation++;
     }
     retireOwner(owner);
+    void Promise.resolve(handle.stop(true)).catch(() => {});
     interruptStop();
-    void (async () => { await handle.stop(true); })().catch(() => {});
   };
   return stopping;
 }
@@ -5092,10 +5120,16 @@ async function startLocalListening(
       return false;
     }
   }
-  if (_pendingRemoteStop && !_pendingRemoteStopMicDone && !handoffRecovery) {
-    const micWait = _pendingRemoteStopMicReleased ?? _pendingRemoteStop;
+  if ((_pendingRemoteStop && !_pendingRemoteStopMicDone && !handoffRecovery) || isPendingRemoteNativeMicRelease()) {
+    const waits: Promise<unknown>[] = [];
+    if (_pendingRemoteStop && !_pendingRemoteStopMicDone && !handoffRecovery) {
+      waits.push(_pendingRemoteStopMicReleased ?? _pendingRemoteStop);
+    }
+    if (isPendingRemoteNativeMicRelease()) {
+      waits.push(awaitPendingRemoteNativeMicRelease());
+    }
     try {
-      await withTimeout(micWait, NATIVE_ABORT_DRAIN_MS, 'Previous remote voice mic release timed out');
+      await withTimeout(Promise.all(waits), NATIVE_ABORT_DRAIN_MS, 'Previous remote voice mic release timed out');
     } catch {
       // Bound wait so stuck remote drain cannot block new local capture forever
     }
@@ -5364,6 +5398,18 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
       _pendingRemoteStopAbort?.();
     }
     await _pendingRemoteStop;
+    await awaitPendingRemoteNativeMicRelease().catch(() => {});
+    return;
+  }
+  if (
+    abort
+    && activePendingRemote
+    && !_pendingStart
+    && !_nativeSession
+    && !_webSession
+    && !_pendingStop
+  ) {
+    await awaitPendingRemoteNativeMicRelease().catch(() => {});
     return;
   }
 
@@ -5390,6 +5436,10 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     const startPromise = pendingEntry?.promise ?? null;
     _pendingStart = null;
     const session = _nativeSession ?? pendingEntry?.session ?? null;
+    if (!session && !startPromise && _pendingStop) {
+      await _pendingStop;
+      return;
+    }
     const shouldStopNative = shouldStopNativeSessionOnAbort(
       session,
       Boolean(_listening || startPromise || _pendingStop),

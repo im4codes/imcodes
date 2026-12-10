@@ -60,6 +60,7 @@ export class RemoteVoiceProviderController {
   private lastActivityAt = 0;
   private frameQueueState: { queue: Promise<void>; depth: number } = { queue: Promise.resolve(), depth: 0 };
   private frameEnqueueSeq = 0;
+  private abortedAllUntilSeq = 0;
   private abortedUntilSeqBySession = new Map<string, number>();
 
   constructor(deps: RemoteVoiceProviderDeps = {}) {
@@ -95,6 +96,7 @@ export class RemoteVoiceProviderController {
 
   private detachSocket(options?: { closeCode?: number; closeReason?: string }): void {
     this.clearTimers();
+    this.abortedAllUntilSeq = 0;
     this.abortedUntilSeqBySession.clear();
     this.frameQueueState = { queue: Promise.resolve(), depth: 0 };
     const ws = this.ws;
@@ -215,13 +217,30 @@ export class RemoteVoiceProviderController {
 
     const seq = ++this.frameEnqueueSeq;
     const sid = 'sessionId' in parsed && typeof parsed.sessionId === 'string' ? parsed.sessionId : '';
-    if (parsed.type === 'voice.session.abort' && sid) {
-      this.abortedUntilSeqBySession.set(sid, seq);
+    const state = this.frameQueueState;
+    const queueWasBusy = state.depth > 0;
+    if (parsed.type === 'voice.session.abort') {
+      if (sid === '*') {
+        this.abortedAllUntilSeq = seq;
+        this.activeSessionId = null;
+      } else if (sid) {
+        this.abortedUntilSeqBySession.set(sid, seq);
+        if (this.activeSessionId === sid) {
+          this.activeSessionId = null;
+        }
+      }
+      // Wake any in-flight startRemoteSession / stopRemoteSession(abort=false) that may be
+      // blocking frameQueueState.queue so abort never deadlocks behind a 1s..45s drain/start.
+      if (queueWasBusy && sid) {
+        const bridge = this.getVoiceBridge();
+        if (bridge) {
+          void bridge.stopRemoteSession?.({ sessionId: sid, abort: true }).catch(() => {});
+        }
+      }
     }
 
     // Serialize all stateful session frames per connection generation so start, audio chunks,
     // stop, and abort always execute in strict wire order against Electron voice-ipc.
-    const state = this.frameQueueState;
     state.depth += 1;
     const run = async (): Promise<void> => {
       try {
@@ -253,7 +272,9 @@ export class RemoteVoiceProviderController {
     if (!voice) return;
 
     const sid = 'sessionId' in parsed && typeof parsed.sessionId === 'string' ? parsed.sessionId : '';
-    const abortedUntilSeq = sid ? (this.abortedUntilSeqBySession.get(sid) ?? 0) : 0;
+    const abortedUntilSeq = sid
+      ? Math.max(this.abortedUntilSeqBySession.get(sid) ?? 0, this.abortedAllUntilSeq)
+      : this.abortedAllUntilSeq;
     if (
       (parsed.type === 'voice.session.start' || parsed.type === 'voice.session.audio' || parsed.type === 'voice.session.stop')
       && abortedUntilSeq > seq
@@ -312,7 +333,7 @@ export class RemoteVoiceProviderController {
       if (sid && this.abortedUntilSeqBySession.get(sid) === seq) {
         this.abortedUntilSeqBySession.delete(sid);
       }
-      if (this.activeSessionId === parsed.sessionId) {
+      if (parsed.sessionId === '*' || this.activeSessionId === parsed.sessionId) {
         this.activeSessionId = null;
       }
       await voice.stopRemoteSession?.({ sessionId: parsed.sessionId, abort: true }).catch(() => {});

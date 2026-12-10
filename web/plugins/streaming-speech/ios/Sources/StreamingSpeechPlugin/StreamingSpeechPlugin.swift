@@ -288,6 +288,31 @@ enum RawPcmCaptureLifecyclePolicy {
             && !isTtsActive
             && !hasPendingTtsGrace
     }
+
+    static func shouldStopAudioOnAsrEndCapture(
+        activeRawPcmTapOwner: UInt64?,
+        isRawPcmCaptureActive: Bool,
+        hasPendingRawPcmStart: Bool
+    ) -> Bool {
+        activeRawPcmTapOwner == nil && !isRawPcmCaptureActive && !hasPendingRawPcmStart
+    }
+
+    static func shouldStopAudioOnRawPcmStop(
+        activeAsrTapOwner: UInt64?,
+        activeRawPcmTapOwner: UInt64?,
+        capturedOwner: UInt64
+    ) -> Bool {
+        guard activeAsrTapOwner == nil else { return false }
+        guard let activeTap = activeRawPcmTapOwner else { return true }
+        return capturedOwner != 0 && activeTap == capturedOwner
+    }
+
+    static func shouldTeardownStartSpeechFailure(
+        activeMainOwner: UInt64,
+        expectedOwner: UInt64
+    ) -> Bool {
+        activeMainOwner == expectedOwner
+    }
 }
 
 /// Synchronizes raw PCM tap callback admission, 16 kHz Int16 encoding, ordered main-queue
@@ -2255,10 +2280,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         if self.startingCall === expectedCall {
                             self.settleStartingCall(errorMessage: "Microphone permission denied")
                         }
-                        if self.activeMainOwner == owner {
+                        if RawPcmCaptureLifecyclePolicy.shouldTeardownStartSpeechFailure(
+                            activeMainOwner: self.activeMainOwner,
+                            expectedOwner: owner
+                        ) {
                             self.activeMainOwner = 0
+                            self.endCapture(nil, deactivateSession: true, allowWarmHold: false)
                         }
-                        self.endCapture(nil, deactivateSession: true, allowWarmHold: false)
                     }
                     return
                 }
@@ -2291,17 +2319,23 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     // while SpeechInbox still drops warmupSamples before feeding gain/window/levels.
                     self.coordinator.markStarted(owner: owner)
                 } catch {
+                    let shouldStopAudio = self.coordinator.isCurrent(owner) || self.activeAsrTapOwner == owner
                     self.coordinator.cancelStartSetup(owner: owner)
-                    self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true)
+                    if shouldStopAudio {
+                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true)
+                    }
                     DispatchQueue.main.async {
-                        self.cancelWarmupWatchdog()
                         if self.startingCall === expectedCall {
+                            self.cancelWarmupWatchdog()
                             self.startingCall = nil
                         }
-                        if self.activeMainOwner == owner {
+                        if RawPcmCaptureLifecyclePolicy.shouldTeardownStartSpeechFailure(
+                            activeMainOwner: self.activeMainOwner,
+                            expectedOwner: owner
+                        ) {
                             self.activeMainOwner = 0
+                            self.endCapture(nil, deactivateSession: false)
                         }
-                        self.endCapture(nil, deactivateSession: false)
                         call.reject("Offline speech could not start", nil, error)
                     }
                 }
@@ -2776,7 +2810,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 DispatchQueue.main.async { call?.resolve() }
                 return
             }
-            if self.activeAsrTapOwner == nil {
+            if RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+                activeAsrTapOwner: self.activeAsrTapOwner,
+                activeRawPcmTapOwner: self.activeRawPcmTapOwner,
+                capturedOwner: capturedOwner
+            ) {
                 self.stopCaptureAudioOnAudioQueue(deactivateSession: deactivateSession, forceTeardown: forceTeardown, allowWarmHold: allowWarmHold)
             }
             self.rawPcmStream.finishStopAndFlush(owner: capturedOwner, flush: flush) { tail in
@@ -3034,7 +3072,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private func endCapture(_ call: CAPPluginCall?, deactivateSession: Bool = true, forceTeardown: Bool = false, allowWarmHold: Bool = true) {
         cancelWarmupWatchdog()
         activeMainOwner = 0
-        SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+        if !isRawPcmCaptureActive && !rawPcmStartController.hasPendingStart {
+            SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+        }
         coordinator.endCapture(
             stopCompletion: call.map { c in
                 { errorMsg in
@@ -3044,7 +3084,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             },
             stopAudio: {
                 audioQueue.async { [weak self] in
-                    self?.stopCaptureAudioOnAudioQueue(deactivateSession: deactivateSession, forceTeardown: forceTeardown, allowWarmHold: allowWarmHold)
+                    guard let self = self else { return }
+                    guard RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
+                        activeRawPcmTapOwner: self.activeRawPcmTapOwner,
+                        isRawPcmCaptureActive: self.isRawPcmCaptureActive,
+                        hasPendingRawPcmStart: self.rawPcmStartController.hasPendingStart
+                    ) else {
+                        return
+                    }
+                    self.stopCaptureAudioOnAudioQueue(deactivateSession: deactivateSession, forceTeardown: forceTeardown, allowWarmHold: allowWarmHold)
                 }
             }
         )
