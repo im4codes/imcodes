@@ -3583,12 +3583,18 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     && canPinNow
     && !isPureScrollCommit
     && !suppressBottomProjectionForZeroScrollRef.current
-    && (domScrollTop === 0 || itemsChangedThisCommit || scrollTopRef.current > maxEstimatedTop)
+    && (
+      domScrollTop === 0
+      || itemsChangedThisCommit
+      || (hasMeasuredRoot && domScrollTop > Math.max(0, rootEl!.scrollHeight - rootEl!.clientHeight) + 1)
+    )
   ) {
     // Non-scroll commit (e.g. reload, newest-first chunked prepend, compaction
     // shrink, or domScrollTop=0 while following): project directly to the bottom
     // slice so the matching layout effect pins scrollTop before paint without
-    // transiently mounting older history rows.
+    // transiently mounting older history rows. Never compare DOM scrollTop against
+    // maxEstimatedTop, which under-estimates unmeasured rows and ping-pongs
+    // scrollTopRef against root.scrollTop until layout passes are exhausted.
     scrollTopRef.current = maxEstimatedTop;
     viewportTop = maxEstimatedTop - biasRef.current;
     projectedBottom = maxEstimatedTop > 0;

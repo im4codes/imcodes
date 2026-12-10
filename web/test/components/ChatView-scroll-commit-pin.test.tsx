@@ -2506,4 +2506,110 @@ describe('ChatView — scroll ownership across commits', () => {
       textarea.remove();
     }
   });
+
+  it('keeps reader upward scroll anchored when measured tail rows exceed unmeasured row estimate at mount and unmounts tail on scrollTop=0', async () => {
+    vi.useFakeTimers();
+    try {
+      applyUiScale(100);
+      geometry.scrollTop = 0;
+      geometry.scrollHeight = 4000;
+      geometry.clientHeight = 200;
+      geometry.aboveShift = 0;
+      geometry.spacerBase = 0;
+      let tailHeight = 100;
+      vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+        const el = this as HTMLElement;
+        if (!el.isConnected) return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) } as DOMRect;
+        if (isChatView(el)) return { x: 0, y: 0, top: 0, left: 0, right: 360, bottom: 200, width: 360, height: 200, toJSON: () => ({}) } as DOMRect;
+        const eventId = el.getAttribute?.('data-event-id');
+        if (eventId) {
+          const idx = Number(eventId.replace('evt-', ''));
+          const h = idx === 39 ? tailHeight : 100;
+          const top = idx * 100 + geometry.aboveShift + topOffsetDelta(el) - geometry.scrollTop;
+          return { x: 0, y: top, top, left: 0, right: 360, bottom: top + h, width: 360, height: h, toJSON: () => ({}) } as DOMRect;
+        }
+        if (el.dataset?.virtualKey) {
+          const inner = el.querySelector?.('[data-event-id]')?.getAttribute('data-event-id');
+          const idx = inner ? Number(inner.replace('evt-', '')) : 0;
+          const h = idx === 39 ? tailHeight : 100;
+          const top = idx * 100 + geometry.aboveShift + topOffsetDelta(el) - geometry.scrollTop;
+          return { x: 0, y: top, top, left: 0, right: 360, bottom: top + h, width: 360, height: h, toJSON: () => ({}) } as DOMRect;
+        }
+        return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) } as DOMRect;
+      });
+
+      const view = render(<ChatView events={events(40) as never} loading={false} hasOlderHistory={false} sessionId={`${SESSION}-no-exhaust`} visible={true} />);
+      await act(async () => { vi.advanceTimersByTime(40); });
+      flushFrames();
+      const scrollEl = view.container.querySelector('.chat-view') as HTMLDivElement;
+
+      geometry.scrollTop = 1800;
+      fireEvent.wheel(scrollEl, { deltaY: -120 });
+      fireEvent.scroll(scrollEl);
+      flushFrames();
+      recordTopOffsetBaseline(scrollEl);
+
+      geometry.scrollTop = 1500;
+      fireEvent.wheel(scrollEl, { deltaY: -120 });
+      fireEvent.scroll(scrollEl);
+      flushFrames();
+      await act(async () => { vi.advanceTimersByTime(220); });
+      flushFrames();
+
+      expect(topOffsetDelta(scrollEl.querySelector('[data-event-id]')!)).toBe(0);
+      expect(geometry.scrollTop).toBe(1500);
+
+      // Tail grows while reader is scrolled up, then scrolling straight to top (scrollTop = 0) unmounts tail rows cleanly.
+      tailHeight = 400;
+      geometry.scrollHeight = 4300;
+      const tailRow = scrollEl.querySelector('[data-virtual-key="evt-39"]') as HTMLElement | null;
+      if (tailRow) deliverResize([tailRow]);
+      geometry.scrollTop = 0;
+      fireEvent.scroll(scrollEl);
+      flushFrames();
+
+      expect(scrollEl.querySelector('[data-event-id="evt-39"]')).toBeNull();
+      expect(scrollEl.querySelector('[data-event-id="evt-0"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('re-projects to the bottom slice when content shrinks so domScrollTop exceeds actual maxTop while following', async () => {
+    let rowHeight = 100;
+    const { view, scrollEl, geometry: g } = await mountPinned(40);
+    g.scrollHeight = 4000;
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const el = this as HTMLElement;
+      if (!el.isConnected) return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) } as DOMRect;
+      if (isChatView(el)) return { x: 0, y: 0, top: 0, left: 0, right: 360, bottom: 200, width: 360, height: 200, toJSON: () => ({}) } as DOMRect;
+      const eventId = el.getAttribute?.('data-event-id');
+      if (eventId) {
+        const top = Number(eventId.replace('evt-', '')) * rowHeight + g.aboveShift + topOffsetDelta(el) - g.scrollTop;
+        return { x: 0, y: top, top, left: 0, right: 360, bottom: top + rowHeight, width: 360, height: rowHeight, toJSON: () => ({}) } as DOMRect;
+      }
+      if (el.dataset?.virtualKey) {
+        const inner = el.querySelector?.('[data-event-id]')?.getAttribute('data-event-id');
+        const idx = inner ? Number(inner.replace('evt-', '')) : 0;
+        const top = idx * rowHeight + g.aboveShift + topOffsetDelta(el) - g.scrollTop;
+        return { x: 0, y: top, top, left: 0, right: 360, bottom: top + rowHeight, width: 360, height: rowHeight, toJSON: () => ({}) } as DOMRect;
+      }
+      return { x: 0, y: 0, top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    g.scrollTop = 3800;
+
+    // Simulate content shrinkage without key replacement while domScrollTop is still stale above the new maxTop.
+    rowHeight = 20;
+    g.scrollHeight = 800;
+    const shrinkEvents = events(40).map((ev, i) => (
+      i === 39 ? { ...ev, payload: { text: 'compacted', streaming: false } } : ev
+    ));
+    act(() => {
+      view.rerender(<ChatView events={shrinkEvents as never} loading={false} hasOlderHistory={false} sessionId={SESSION} visible={true} />);
+    });
+    flushFrames();
+
+    expect(g.scrollTop).toBe(600);
+    expect(scrollEl.querySelector('[data-event-id="evt-39"]')).not.toBeNull();
+  });
 });
