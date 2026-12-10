@@ -3496,7 +3496,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     private func emitRawPcmChunk(
         pcmBase64: String,
-        level: Double,
+        level: Float,
         owner: UInt64,
         captureToken: String?,
         error: String? = nil
