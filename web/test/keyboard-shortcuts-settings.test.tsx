@@ -751,4 +751,33 @@ describe('SettingsPage shortcuts tab & interactive key recorder', () => {
     expect(screen.queryByTestId('shortcut-conflict-tabNext')).toBeNull();
     expect(screen.queryByTestId('maintab-quick-conflict')).toBeNull();
   });
+
+  it('notifies the PC App Electron bridge when shortcut recording starts, ends, or unmounts', () => {
+    const setRecording = vi.fn().mockResolvedValue(true);
+    const runtime = window as unknown as { __IMCODES_PC_APP__?: unknown };
+    const previousBridge = runtime.__IMCODES_PC_APP__;
+    runtime.__IMCODES_PC_APP__ = {
+      isElectron: true,
+      shortcuts: { setRecording },
+    };
+    try {
+      const view = render(<KeyboardShortcutsSection isMacOverride={false} />);
+      setRecording.mockClear();
+
+      // Single-slot recorder enters -> true, Escape cancels -> false
+      fireEvent.click(screen.getByTestId('shortcut-record-tabNext'));
+      expect(setRecording).toHaveBeenCalledWith(true);
+      fireEvent.keyDown(document, { key: 'Escape', code: 'Escape' });
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+
+      // Modifier-group recorder enters -> true, unmount while active -> cleans up with false
+      setRecording.mockClear();
+      fireEvent.click(screen.getByTestId('subsession-mod-record'));
+      expect(setRecording).toHaveBeenCalledWith(true);
+      view.unmount();
+      expect(setRecording).toHaveBeenLastCalledWith(false);
+    } finally {
+      runtime.__IMCODES_PC_APP__ = previousBridge;
+    }
+  });
 });

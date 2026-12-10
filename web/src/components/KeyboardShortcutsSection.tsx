@@ -43,6 +43,7 @@ import {
   type ShortcutSlotTarget,
 } from '../keyboard-shortcuts.js';
 import { useSyncedPreference } from '../hooks/useSyncedPreference.js';
+import { getPcAppBridge } from '../native-platform.js';
 
 export interface KeyboardShortcutsSectionProps {
   overrides?: KeyboardShortcutOverrides;
@@ -168,6 +169,18 @@ function KeyboardShortcutsSectionInner({
   const recorderContainerRef = useRef<HTMLDivElement | null>(null);
   const modifierRecorderContainerRef = useRef<HTMLDivElement | null>(null);
   const peakModifiersRef = useRef<Set<ShortcutModifierKey>>(new Set());
+  const isAnyShortcutRecording = Boolean(recordingTarget || recordingModifierGroup);
+
+  useEffect(() => {
+    const setRecording = getPcAppBridge()?.shortcuts?.setRecording;
+    if (typeof setRecording !== 'function') return;
+    void Promise.resolve(setRecording(isAnyShortcutRecording)).catch(() => {});
+    return () => {
+      if (isAnyShortcutRecording) {
+        void Promise.resolve(setRecording(false)).catch(() => {});
+      }
+    };
+  }, [isAnyShortcutRecording]);
 
   const subSessionModifiers = useMemo(
     () => resolveSubSessionQuickModifiers(cleanOverrides),

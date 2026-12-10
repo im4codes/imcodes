@@ -11692,28 +11692,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     return () => document.removeEventListener('paste', handler);
   }, [activeSession, connected, defaultViewMode]);
 
-  // Ctrl+B (Cmd+B on Mac) — toggle sidebar collapse (desktop only, capture priority over xterm)
-  useEffect(() => {
-    if (isMobile) return;
-    const handler = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || isImeComposingKeyEvent(e)) return;
-      if (!matchesSidebarToggleShortcut(e)) return;
-      if (!canHandleSidebarToggleShortcut(e.target, document.activeElement, {
-        isMobile,
-        isComposing: isImeComposingKeyEvent(e),
-        hasBlockingOverlay: hasBlockingNavigationOverlayRef.current,
-      })) {
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation?.();
-      handleToggleSidebar();
-    };
-    window.addEventListener('keydown', handler, true);
-    return () => window.removeEventListener('keydown', handler, true);
-  }, [isMobile, handleToggleSidebar]);
-
   // Mobile sidebar: drag-follow gesture system.
   // - Swipe right from left edge → panel follows finger → snap open/closed on release
   // - When open, swipe left on panel/backdrop → follows finger → snap closed
@@ -15427,7 +15405,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const mainTabMatch = matched || quickSubMatch || pairSplitMatch
         ? null
         : matchMainTabQuickShortcut(e, resolvedMainTabQuickModifiersRef.current);
-      if (!matched && !quickSubMatch && !pairSplitMatch && !mainTabMatch) return;
+      if (!matched && !quickSubMatch && !pairSplitMatch && !mainTabMatch) {
+        if (matchesSidebarToggleShortcut(e, isMacPlatform())) {
+          if (!canHandleSidebarToggleShortcut(e.target, document.activeElement, {
+            isMobile,
+            isComposing: isImeComposingKeyEvent(e),
+            hasBlockingOverlay: hasBlockingNavigationOverlayRef.current,
+          })) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          e.stopImmediatePropagation?.();
+          handleToggleSidebar();
+        }
+        return;
+      }
 
       if (matched?.action === 'subSessionCloseAll') {
         if (!canHandleReturnToMainWindowShortcut(e.target, document.activeElement, {
@@ -15691,7 +15684,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       window.removeEventListener('keyup', onKeyUp, true);
       window.removeEventListener('blur', onBlur);
     };
-  }, [isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep]);
+  }, [handleToggleSidebar, isMobile, markPinchHintUsed, navigateServerByStep, navigateTabByStep]);
 
   useEffect(() => {
     const onOpenSettings = () => {
@@ -15702,6 +15695,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (e.defaultPrevented || !authRef.current) return;
       const isComposing = isImeComposingKeyEvent(e);
       if (!matchesOpenSettingsShortcut(e, isMacPlatform())) return;
+      if (
+        matchNavigationShortcutBinding(e, resolvedShortcutSlotsRef.current)
+        || matchSubSessionQuickShortcut(e, resolvedSubSessionQuickModifiersRef.current)
+        || matchTaskPairSplitQuickShortcut(e, resolvedTaskPairSplitModifiersRef.current)
+        || matchMainTabQuickShortcut(e, resolvedMainTabQuickModifiersRef.current)
+      ) {
+        return;
+      }
       if (!canHandleOpenSettingsShortcut(e.target, document.activeElement, { isComposing })) return;
       e.preventDefault();
       e.stopPropagation();

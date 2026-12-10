@@ -89,6 +89,10 @@ import {
 
 export const DOCS_HELP_URL = 'https://docs.im.codes';
 
+export const PC_APP_SHORTCUTS_CHANNELS = Object.freeze({
+  setRecording: 'imcodes:pc-shortcuts:set-recording',
+} as const);
+
 export interface ShellWindowLike extends TrustedWindowLike {
   on(event: 'closed', listener: () => void): unknown;
   isMinimized?(): boolean;
@@ -134,6 +138,7 @@ export interface ShellWindowLike extends TrustedWindowLike {
     reload(): void;
     reloadIgnoringCache(): void;
     toggleDevTools(): void;
+    setIgnoreMenuShortcuts?(ignore: boolean): void;
     executeJavaScript?(code: string, userGesture?: boolean): Promise<unknown>;
     send?(channel: string, ...args: unknown[]): void;
   };
@@ -381,8 +386,22 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     }
   };
 
+  let shortcutRecordingActive = false;
+  const applyShortcutRecordingState = (active: boolean) => {
+    const next = Boolean(active);
+    shortcutRecordingActive = next;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.setIgnoreMenuShortcuts?.(next);
+      } catch {
+        // Ignore mock or disposed webContents without setIgnoreMenuShortcuts.
+      }
+    }
+  };
+
   const selectTrustedServer = async (origin: string): Promise<string> => {
     bypassLocalBundleOnce = false;
+    applyShortcutRecordingState(false);
     try {
       webBundle.promotePendingForOrigin(origin);
     } catch {
@@ -401,6 +420,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     extra?: Pick<WelcomeDataUrlOptions, 'initialUrl' | 'initialLabel' | 'errorMessage'>,
   ) => {
     bypassLocalBundleOnce = false;
+    applyShortcutRecordingState(false);
     localNodeControllerRef?.invalidateOriginContext();
     controller.clearActiveOrigin();
     await win.loadURL(
@@ -888,6 +908,17 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     tcpTunnelController.registerIpc(deps.ipcMain);
     localNodeController.registerIpc(deps.ipcMain);
     webBundle.registerIpc(deps.ipcMain, isTrustedMainWindowTopFrameSender);
+    deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
+    deps.ipcMain.handle(
+      PC_APP_SHORTCUTS_CHANNELS.setRecording,
+      async (event: PcAppIpcInvokeEventLike, recording: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event) || typeof recording !== 'boolean') {
+          return false;
+        }
+        applyShortcutRecordingState(recording);
+        return true;
+      },
+    );
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -1113,7 +1144,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       }
     });
 
+    let altGraphDown = false;
     win.webContents.on('did-navigate', () => {
+      altGraphDown = false;
+      applyShortcutRecordingState(false);
       controller.notifyDidNavigate();
       deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
@@ -1166,6 +1200,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     );
 
     win.webContents.on('focus', () => {
+      altGraphDown = false;
       if (win.isDestroyed()) return;
       if (win.isMinimized?.()) {
         win.restore?.();
@@ -1173,7 +1208,16 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     win.webContents.on('before-input-event', (event, input) => {
-      const action = matchPcAppMenuShortcut(input, deps.platform);
+      if (input.type === 'keyDown' && input.key === 'AltGraph') {
+        altGraphDown = true;
+        return;
+      }
+      if (input.type === 'keyUp' && (input.key === 'AltGraph' || input.code === 'AltRight' || !input.alt)) {
+        altGraphDown = false;
+        return;
+      }
+      if (shortcutRecordingActive) return;
+      const action = matchPcAppMenuShortcut(input, deps.platform, { altGraphActive: altGraphDown });
       if (!action) return;
       if (action === 'open-settings' && !controller.currentTrustedOrigin()) {
         return;
@@ -1221,6 +1265,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     win.on('closed', () => {
+      altGraphDown = false;
+      shortcutRecordingActive = false;
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();
@@ -1277,7 +1323,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         tcpTunnelController.unregisterIpc(deps.ipcMain);
         localNodeController.unregisterIpc(deps.ipcMain);
         webBundle.unregisterIpc(deps.ipcMain);
+        deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
       }
+      applyShortcutRecordingState(false);
     })();
     return disposePromise;
   };

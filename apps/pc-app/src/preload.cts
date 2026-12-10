@@ -78,6 +78,10 @@ const DEEP_LINK_CHANNELS = {
   openEvent: 'imcodes:pc-deep-link:open',
 } as const;
 
+const SHORTCUTS_CHANNELS = {
+  setRecording: 'imcodes:pc-shortcuts:set-recording',
+} as const;
+
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
 const isHttpContext = currentProtocol === 'https:' || currentProtocol === 'http:';
 
@@ -273,6 +277,7 @@ if (isHttpContext) {
   };
   const teardownDeepLinkListeners = () => {
     pendingAckSeqsByUrl.clear();
+    void ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRecording, false).catch(() => {});
     if (!deepLinkIpcAttached) return;
     deepLinkIpcAttached = false;
     deepLinkListeners.clear();
@@ -321,6 +326,11 @@ if (isHttpContext) {
     },
   });
 
+  const shortcutsBridge = Object.freeze({
+    setRecording: (recording: boolean) =>
+      ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRecording, Boolean(recording)).catch(() => false),
+  });
+
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'
     ? process.env.IMCODES_PC_APP_VERSION.trim()
     : '';
@@ -339,5 +349,6 @@ if (isHttpContext) {
     localNode: localNodeBridge,
     webBundle: webBundleBridge,
     deepLink: deepLinkBridge,
+    shortcuts: shortcutsBridge,
   }));
 }

@@ -1542,9 +1542,11 @@ describe('keyboard-shortcuts core helpers', () => {
     document.body.appendChild(xterm);
     xtermTa.focus();
 
-    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false })).toBe(true);
-    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false })).toBe(true);
-    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true })).toBe(false);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, false)).toBe(true);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false }, false)).toBe(false);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: false, metaKey: true, altKey: false, shiftKey: false }, true)).toBe(true);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: false }, true)).toBe(false);
+    expect(matchesSidebarToggleShortcut({ key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, altKey: false, shiftKey: true }, false)).toBe(false);
     expect(canHandleSidebarToggleShortcut(xtermTa, xtermTa, { isMobile: false, hasBlockingOverlay: false })).toBe(true);
 
     // Non-xterm textarea, Remote Desktop surface, and shortcut recorder remain blocked
@@ -1602,6 +1604,15 @@ describe('keyboard-shortcuts core helpers', () => {
     recorder.remove();
 
     setActiveAppShortcutConfig(null);
+    // On macOS, fixed sidebar toggle reserves Cmd+B while leaving Ctrl+B free for emacs/shell cursor-backward
+    const origNavPlatform = navigator.platform;
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    try {
+      expect(matchesReservedAppShortcutForTerminal({ key: 'b', code: 'KeyB', altKey: false, ctrlKey: true, shiftKey: false, metaKey: false, target: xtermTa } as unknown as KeyboardEvent)).toBe(false);
+      expect(matchesReservedAppShortcutForTerminal({ key: 'b', code: 'KeyB', altKey: false, ctrlKey: false, shiftKey: false, metaKey: true, target: xtermTa } as unknown as KeyboardEvent)).toBe(true);
+    } finally {
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: origNavPlatform });
+    }
     xterm.remove();
   });
 });

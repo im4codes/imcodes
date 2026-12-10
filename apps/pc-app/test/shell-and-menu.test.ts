@@ -10,7 +10,7 @@ import { buildAppMenuTemplate, matchPcAppMenuShortcut, type MenuItemOptionsLike 
 import { MAIN_WINDOW_WEB_PREFERENCES } from '../src/security.js';
 import { buildWelcomeDataUrl, openAddServerPrompt } from '../src/server-prompt.js';
 import { MIC_TEST_OVERLAY_ID } from '../src/mic-test.js';
-import { createPcAppShell, type ShellWindowLike } from '../src/shell.js';
+import { PC_APP_SHORTCUTS_CHANNELS, createPcAppShell, type ShellWindowLike } from '../src/shell.js';
 import type { PcAppRemoteVoiceEvent, PcAppSpeechModelManifest, PcAppSpeechVariant } from '../src/voice-ipc.js';
 
 function createFakeShellWindow(opts: {
@@ -40,6 +40,7 @@ function createFakeShellWindow(opts: {
     reload: vi.fn(),
     reloadIgnoringCache: vi.fn(),
     toggleDevTools: vi.fn(),
+    setIgnoreMenuShortcuts: vi.fn(),
     executeJavaScript: vi.fn(async () => undefined),
     session,
   });
@@ -1785,6 +1786,126 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'c', code: 'KeyC', control: true }, 'win32')).toBeNull();
     expect(matchPcAppMenuShortcut({ type: 'keyUp', key: 'r', code: 'KeyR', control: true }, 'win32')).toBeNull();
     expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'Process', code: 'KeyS', control: true, shift: true, isComposing: true }, 'win32')).toBeNull();
+
+    // Windows/Linux AltGr (`Ctrl+Alt` + KeyI producing composed text or AltGraph modifier) must NOT trigger DevTools
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: '→', code: 'KeyI', control: true, alt: true }, 'win32')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'í', code: 'KeyI', control: true, alt: true }, 'linux')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true, modifiers: ['control', 'alt', 'altgr'] }, 'win32')).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true }, 'win32', { altGraphActive: true })).toBeNull();
+    expect(matchPcAppMenuShortcut({ type: 'keyDown', key: 'AltGraph', code: 'AltRight', control: true, alt: true }, 'win32')).toBeNull();
+  });
+
+  it('suspends native before-input-event and menu shortcuts during shortcut recording, restores on exit/navigation, and ignores Win32 AltGraph lifecycle', async () => {
+    let createdWin!: ReturnType<typeof createFakeShellWindow>;
+    const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
+    const fakeIpcMain = {
+      handle: vi.fn((channel: string, listener: (event: unknown, ...args: unknown[]) => unknown) => {
+        handlers.set(channel, listener);
+      }),
+      removeHandler: vi.fn((channel: string) => {
+        handlers.delete(channel);
+      }),
+    };
+    const promptAddServer = vi.fn().mockResolvedValue(null);
+    const onOpenSettings = vi.fn();
+
+    const shell = createPcAppShell({
+      platform: 'win32',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain: fakeIpcMain,
+      createMainWindow: (opts) => {
+        createdWin = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const topFrame = {
+          get url() {
+            return createdWin.webContents.getURL();
+          },
+          isDestroyed: () => false,
+          parent: null,
+        };
+        (createdWin.webContents as { mainFrame?: unknown }).mainFrame = topFrame;
+        return createdWin;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      promptAddServer,
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+      onOpenSettings,
+    });
+
+    await shell.ensureWindow();
+    await shell.addAndSelectServer('https://deck.example.com', 'Main Server');
+    const setRecordingHandler = handlers.get(PC_APP_SHORTCUTS_CHANNELS.setRecording);
+    expect(setRecordingHandler).toBeDefined();
+
+    // Untrusted/non-top-frame IPC caller is rejected without suspending menu shortcuts
+    const untrustedResult = await setRecordingHandler!(
+      { sender: { id: 'other' }, senderFrame: { id: 'subframe' } },
+      true,
+    );
+    expect(untrustedResult).toBe(false);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).not.toHaveBeenCalledWith(true);
+
+    // Trusted top-frame enters recording -> menu shortcuts ignored & before-input-event passes combos to DOM recorder
+    const trustedEvent = {
+      sender: createdWin.webContents,
+      senderFrame: (createdWin.webContents as { mainFrame?: unknown }).mainFrame,
+    };
+    expect(await setRecordingHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenCalledWith(true);
+
+    const recAddEvent = { preventDefault: vi.fn() };
+    const recCommaEvent = { preventDefault: vi.fn() };
+    const recReloadEvent = { preventDefault: vi.fn() };
+    const recSwitchEvent = { preventDefault: vi.fn() };
+    const recDevToolsEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', recAddEvent, { type: 'keyDown', key: 'N', code: 'KeyN', control: true, shift: true });
+    createdWin.webContentsEmitter.emit('before-input-event', recCommaEvent, { type: 'keyDown', key: ',', code: 'Comma', control: true });
+    createdWin.webContentsEmitter.emit('before-input-event', recReloadEvent, { type: 'keyDown', key: 'r', code: 'KeyR', control: true });
+    createdWin.webContentsEmitter.emit('before-input-event', recSwitchEvent, { type: 'keyDown', key: 'S', code: 'KeyS', control: true, shift: true });
+    createdWin.webContentsEmitter.emit('before-input-event', recDevToolsEvent, { type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true });
+    expect(recAddEvent.preventDefault).not.toHaveBeenCalled();
+    expect(recCommaEvent.preventDefault).not.toHaveBeenCalled();
+    expect(recReloadEvent.preventDefault).not.toHaveBeenCalled();
+    expect(recSwitchEvent.preventDefault).not.toHaveBeenCalled();
+    expect(recDevToolsEvent.preventDefault).not.toHaveBeenCalled();
+    expect(promptAddServer).not.toHaveBeenCalled();
+    expect(onOpenSettings).not.toHaveBeenCalled();
+    expect(createdWin.webContents.reload).not.toHaveBeenCalled();
+    expect(createdWin.webContents.toggleDevTools).not.toHaveBeenCalled();
+
+    // Exiting recording restores native shortcuts cleanly and same keys execute immediately
+    expect(await setRecordingHandler!(trustedEvent, false)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    const activeReloadEvent = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', activeReloadEvent, { type: 'keyDown', key: 'r', code: 'KeyR', control: true });
+    expect(activeReloadEvent.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.reload).toHaveBeenCalledOnce();
+
+    // Navigating away while recording resets recording state automatically
+    expect(await setRecordingHandler!(trustedEvent, true)).toBe(true);
+    createdWin.webContentsEmitter.emit('did-navigate');
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    // AltGraph key lifecycle (keyDown AltGraph -> keyDown KeyI -> keyUp AltGraph) never toggles DevTools
+    createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyDown', key: 'AltGraph', code: 'AltRight', control: true, alt: true });
+    const altGrI = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', altGrI, { type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true });
+    expect(altGrI.preventDefault).not.toHaveBeenCalled();
+    expect(createdWin.webContents.toggleDevTools).not.toHaveBeenCalled();
+    createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyUp', key: 'AltGraph', code: 'AltRight' });
+
+    // Real Ctrl+Alt+i afterwards opens DevTools
+    const realDevTools = { preventDefault: vi.fn() };
+    createdWin.webContentsEmitter.emit('before-input-event', realDevTools, { type: 'keyDown', key: 'i', code: 'KeyI', control: true, alt: true });
+    expect(realDevTools.preventDefault).toHaveBeenCalledOnce();
+    expect(createdWin.webContents.toggleDevTools).toHaveBeenCalledOnce();
+
+    await shell.dispose();
   });
 
   it('executes PC App shortcuts at highest priority via webContents before-input-event and respects open-settings origin guard', async () => {

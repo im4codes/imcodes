@@ -971,10 +971,12 @@ export function matchesSidebarToggleShortcut(
     isComposing?: boolean;
     keyCode?: number;
   },
+  isMac = isMacPlatform(),
 ): boolean {
-  if (e.isComposing || e.keyCode === 229) return false;
-  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return false;
-  return e.key.toLowerCase() === 'b' || e.code === 'KeyB';
+  if (isImeComposingKeyEvent(e)) return false;
+  if (e.altKey || e.shiftKey) return false;
+  if (isMac ? (!e.metaKey || e.ctrlKey) : (!e.ctrlKey || e.metaKey)) return false;
+  return (typeof e.key === 'string' && e.key.toLowerCase() === 'b') || e.code === 'KeyB';
 }
 
 /**
@@ -1051,22 +1053,7 @@ export function matchesReservedAppShortcutForTerminal(
   const activeElement = doc?.activeElement ?? null;
   const target = e.target ?? null;
 
-  if (matchesOpenSettingsShortcut(e, isMacPlatform())) {
-    return canHandleOpenSettingsShortcut(target, activeElement, { isComposing });
-  }
-
   const cfg = getEffectiveAppShortcutConfig();
-  if (
-    matchesSidebarToggleShortcut(e)
-    && canHandleSidebarToggleShortcut(target, activeElement, {
-      isMobile: cfg.isMobile,
-      isComposing,
-      hasBlockingOverlay: cfg.hasBlockingOverlay,
-    })
-  ) {
-    return true;
-  }
-
   const keyEventForMatch = {
     key: e.key,
     code: e.code,
@@ -1107,15 +1094,31 @@ export function matchesReservedAppShortcutForTerminal(
   }
 
   if (
-    matchSubSessionQuickShortcut(e, cfg.subSessionQuickModifiers)
-    || matchTaskPairSplitQuickShortcut(e, cfg.taskPairSplitModifiers)
-    || matchMainTabQuickShortcut(e, cfg.mainTabQuickModifiers)
+    matchSubSessionQuickShortcut(keyEventForMatch, cfg.subSessionQuickModifiers)
+    || matchTaskPairSplitQuickShortcut(keyEventForMatch, cfg.taskPairSplitModifiers)
+    || matchMainTabQuickShortcut(keyEventForMatch, cfg.mainTabQuickModifiers)
   ) {
     return canHandleGlobalNavigationShortcut(target, activeElement, {
       hasBlockingOverlay: cfg.hasBlockingOverlay,
       isMobile: cfg.isMobile,
       isComposing,
     });
+  }
+
+  const isMac = isMacPlatform();
+  if (matchesOpenSettingsShortcut(keyEventForMatch, isMac)) {
+    return canHandleOpenSettingsShortcut(target, activeElement, { isComposing });
+  }
+
+  if (
+    matchesSidebarToggleShortcut(keyEventForMatch, isMac)
+    && canHandleSidebarToggleShortcut(target, activeElement, {
+      isMobile: cfg.isMobile,
+      isComposing,
+      hasBlockingOverlay: cfg.hasBlockingOverlay,
+    })
+  ) {
+    return true;
   }
 
   return false;

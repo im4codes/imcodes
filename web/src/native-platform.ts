@@ -230,6 +230,10 @@ export interface PcAppWebBundleBridge {
   subscribe?: (listener: (status: PcAppWebBundleStatus) => void) => () => void;
 }
 
+export interface PcAppShortcutsBridge {
+  setRecording?: (recording: boolean) => Promise<boolean | void> | void;
+}
+
 export interface PcAppBridge {
   platform?: string;
   isElectron?: boolean;
@@ -242,6 +246,7 @@ export interface PcAppBridge {
   localNode?: PcAppLocalNodeBridge;
   webBundle?: PcAppWebBundleBridge;
   deepLink?: PcAppDeepLinkBridge;
+  shortcuts?: PcAppShortcutsBridge;
   voice?: {
     isNativeSpeechSupported?: () => boolean;
     getPermissions?: () => Promise<PcAppVoicePermissions>;

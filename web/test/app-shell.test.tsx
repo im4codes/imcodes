@@ -12585,6 +12585,90 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 20_000);
 
+  it('keeps macOS Ctrl+B reaching .xterm shell while Cmd+B toggles sidebar, and lets configured Ctrl+B nav bindings take priority over fixed sidebar toggle', async () => {
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') return { id: 'user-1' };
+      if (path === '/api/server') {
+        return {
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now() }],
+        };
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return {
+          sessions: [
+            { name: 'deck_alpha_brain', project_name: 'alpha', role: 'brain', agent_type: 'claude-code-sdk', runtime_type: 'transport', state: 'idle' },
+            { name: 'deck_beta_brain', project_name: 'beta', role: 'brain', agent_type: 'codex-sdk', runtime_type: 'transport', state: 'idle' },
+          ],
+        };
+      }
+      if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+      return {};
+    });
+
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const originalPlatform = navigator.platform;
+    // 1. macOS: Ctrl+B must NOT toggle sidebar (stays free for shell backward-char), Cmd+B DOES toggle sidebar
+    Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+    try {
+      const { App } = await importApp();
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+
+      const xtermWrap = document.createElement('div');
+      xtermWrap.className = 'xterm';
+      const xtermTa = document.createElement('textarea');
+      xtermTa.className = 'xterm-helper-textarea';
+      xtermWrap.appendChild(xtermTa);
+      document.body.appendChild(xtermWrap);
+      xtermTa.focus();
+
+      const macCtrlB = new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(macCtrlB);
+      expect(macCtrlB.defaultPrevented).toBe(false);
+      expect(screen.getByTestId('sidebar-panel').getAttribute('data-collapsed')).toBe('false');
+
+      const macCmdB = new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: false, metaKey: true, bubbles: true, cancelable: true });
+      xtermTa.dispatchEvent(macCmdB);
+      expect(macCmdB.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('sidebar-panel').getAttribute('data-collapsed')).toBe('true'));
+
+      xtermWrap.remove();
+      cleanup();
+
+      // 2. Win32 with custom tabNext='Ctrl+b': Ctrl+B executes tabNext (alpha -> beta) and does NOT toggle sidebar
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+      syncedPrefs.enabled = true;
+      syncedPrefs.get.mockResolvedValue({ value: JSON.stringify({ v: { tabNext: 'Ctrl+b' }, t: Date.now() }) });
+      syncedPrefs.save.mockResolvedValue(undefined);
+      localStorage.setItem('rcc_sync_keyboard_shortcuts_v1', JSON.stringify({ v: { tabNext: 'Ctrl+b' }, t: Date.now() }));
+      render(<App />);
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(screen.getByTestId('sidebar-panel').getAttribute('data-collapsed')).toBe('false');
+
+      const winXtermWrap = document.createElement('div');
+      winXtermWrap.className = 'xterm';
+      const winXtermTa = document.createElement('textarea');
+      winXtermTa.className = 'xterm-helper-textarea';
+      winXtermWrap.appendChild(winXtermTa);
+      document.body.appendChild(winXtermWrap);
+      winXtermTa.focus();
+
+      const configuredCtrlB = new KeyboardEvent('keydown', { key: 'b', code: 'KeyB', ctrlKey: true, metaKey: false, bubbles: true, cancelable: true });
+      winXtermTa.dispatchEvent(configuredCtrlB);
+      expect(configuredCtrlB.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId('session-pane-deck_beta_brain').getAttribute('data-is-active')).toBe('true'));
+      expect(screen.getByTestId('sidebar-panel').getAttribute('data-collapsed')).toBe('false');
+
+      winXtermWrap.remove();
+    } finally {
+      syncedPrefs.enabled = false;
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+    }
+  }, 20_000);
+
   it('triggers subSessionCloseAll in Remote Desktop (windowed & fullscreen), Remote Desktop Wall, and floating panel inputs, minimizing supported windows and closing overlays while keeping nav shortcuts blocked', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-1');
