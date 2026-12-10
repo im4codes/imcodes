@@ -19,31 +19,47 @@ import { render, screen, fireEvent, act, cleanup } from '@testing-library/preact
 
 // ── Mocks ────────────────────────────────────────────────────────────────────
 
+const { cmUpdateListeners, mockEditorViews } = vi.hoisted(() => ({
+  cmUpdateListeners: [] as Array<(update: { docChanged: boolean; state: { doc: { toString: () => string; length: number } } }) => void>,
+  mockEditorViews: [] as Array<{ docText: string; dispatch: ReturnType<typeof vi.fn> }>,
+}));
+
 // Mock CodeMirror to prevent heavy imports in jsdom
 vi.mock('codemirror', () => {
-  const mockView = {
-    state: {
-      doc: { toString: () => '', length: 0 },
-      replaceSelection: vi.fn((text: string) => ({ changes: { from: 0, to: 0, insert: text } })),
-    },
-    dispatch: vi.fn(),
-    destroy: vi.fn(),
-    focus: vi.fn(),
-  };
   class MockEditorView {
-    state = mockView.state;
-    dispatch = mockView.dispatch;
-    destroy = mockView.destroy;
-    focus = mockView.focus;
-    constructor(_config: any) {}
+    docText = '';
+    state = {
+      doc: { toString: () => this.docText, length: 0 },
+      replaceSelection: vi.fn((text: string) => ({ changes: { from: 0, to: 0, insert: text } })),
+    };
+    dispatch = vi.fn((spec?: { changes?: { insert?: string } }) => {
+      if (spec?.changes && typeof spec.changes.insert === 'string') {
+        this.docText = spec.changes.insert;
+        this.state.doc.length = this.docText.length;
+      }
+    });
+    destroy = vi.fn();
+    focus = vi.fn();
+    constructor(config: any) {
+      if (typeof config?.state?.doc?.toString === 'function') {
+        this.docText = config.state.doc.toString();
+        this.state.doc.length = this.docText.length;
+      }
+      mockEditorViews.push(this);
+    }
     static theme() { return []; }
     static domEventHandlers() { return []; }
-    static updateListener = { of: () => [] };
+    static updateListener = {
+      of: (cb: (update: { docChanged: boolean; state: { doc: { toString: () => string; length: number } } }) => void) => {
+        cmUpdateListeners.push(cb);
+        return [];
+      },
+    };
   }
   return { EditorView: MockEditorView, basicSetup: [] };
 });
 vi.mock('@codemirror/state', () => ({
-  EditorState: { create: () => ({ doc: { toString: () => '', length: 0 } }) },
+  EditorState: { create: (cfg?: { doc?: string }) => ({ doc: { toString: () => cfg?.doc ?? '', length: (cfg?.doc ?? '').length } }) },
 }));
 vi.mock('@codemirror/theme-one-dark', () => ({ oneDark: [] }));
 vi.mock('@codemirror/lang-javascript', () => ({ javascript: () => [] }));
@@ -72,7 +88,11 @@ vi.mock('react-i18next', () => {
 import { FileEditor, FileEditorContent } from '../src/components/FileEditor.js';
 import type { ServerMessage } from '../src/ws-client.js';
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  cmUpdateListeners.length = 0;
+  mockEditorViews.length = 0;
+});
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -538,6 +558,230 @@ describe('FileEditorContent', () => {
       const msg = { status: 'ok' as const, mtime: 6000 };
       if (msg.status === 'ok' && msg.mtime) onSaved(msg.mtime);
       expect(onSaved).toHaveBeenCalledWith(6000);
+    });
+  });
+
+  describe('paired FileEditor + FileEditorContent integration regressions', () => {
+    function emitDocEdit(nextText: string) {
+      const view = mockEditorViews.at(-1)!;
+      const listener = cmUpdateListeners.at(-1)!;
+      view.docText = nextText;
+      view.state.doc.length = nextText.length;
+      act(() => {
+        listener({ docChanged: true, state: { doc: { toString: () => nextText, length: nextText.length } } });
+      });
+    }
+
+    it('opens conflict dialog in FileEditorContent on toolbar and Cmd+S conflict and resolves Keep mine / Use disk version', () => {
+      const ws = makeWs();
+      let reqCounter = 0;
+      ws.fsWriteFile.mockImplementation(() => `req-int-${++reqCounter}`);
+      const { onMessage, dispatch } = makeOnMessage();
+      const onSaved = vi.fn();
+      const onMtimeUpdate = vi.fn();
+      const onContentChange = vi.fn();
+      const onDirtyChange = vi.fn();
+
+      function Harness() {
+        const [content] = [ 'initial text' ];
+        const [currentContent, setCurrentContent] = (['', () => {}] as any);
+        void content; void currentContent; void setCurrentContent;
+        return null;
+      }
+      void Harness;
+
+      const { rerender } = render(
+        <div>
+          <FileEditor
+            ws={ws as any}
+            path="/file.txt"
+            content="initial text"
+            currentContent="edited v1"
+            mtime={1000}
+            isDirty={true}
+            sessionName="sess-a"
+            onClose={vi.fn()}
+            onSaved={onSaved}
+            onMessage={onMessage}
+          />
+          <FileEditorContent
+            ws={ws as any}
+            path="/file.txt"
+            content="initial text"
+            mtime={1000}
+            sessionName="sess-a"
+            onMessage={onMessage}
+            onDirtyChange={onDirtyChange}
+            onContentChange={onContentChange}
+            onSaved={onSaved}
+            onMtimeUpdate={onMtimeUpdate}
+          />
+        </div>,
+      );
+
+      emitDocEdit('edited v1');
+      // Toolbar save -> conflict
+      fireEvent.click(screen.getByText('fileBrowser.save'));
+      expect(ws.fsWriteFile).toHaveBeenCalledWith('/file.txt', 'edited v1', { expectedMtime: 1000, sessionName: 'sess-a' });
+      act(() => {
+        dispatch({
+          type: 'fs.write_response',
+          requestId: 'req-int-1',
+          path: '/file.txt',
+          status: 'conflict',
+          diskContent: 'disk text',
+          diskMtime: 2000,
+        } as any);
+      });
+
+      expect(screen.getByText('fileBrowser.conflictKeepMine')).toBeTruthy();
+      expect(screen.getByText('fileBrowser.conflictUseDisk')).toBeTruthy();
+
+      // Clicking "Keep mine" force-writes without expectedMtime and updates baseline on ok
+      fireEvent.click(screen.getByText('fileBrowser.conflictKeepMine'));
+      expect(ws.fsWriteFile).toHaveBeenNthCalledWith(2, '/file.txt', 'edited v1', { sessionName: 'sess-a' });
+      act(() => {
+        dispatch({
+          type: 'fs.write_response',
+          requestId: 'req-int-2',
+          path: '/file.txt',
+          status: 'ok',
+          mtime: 3000,
+        } as any);
+      });
+      expect(onSaved).toHaveBeenCalledWith(3000);
+      expect(screen.queryByText('fileBrowser.conflictKeepMine')).toBeNull();
+
+      // Update props to reflect new saved mtime and trigger another conflict via Cmd+S, then click "Use disk version"
+      emitDocEdit('edited v2');
+      rerender(
+        <div>
+          <FileEditor
+            ws={ws as any}
+            path="/file.txt"
+            content="edited v1"
+            currentContent="edited v2"
+            mtime={3000}
+            isDirty={true}
+            sessionName="sess-b"
+            onClose={vi.fn()}
+            onSaved={onSaved}
+            onMessage={onMessage}
+          />
+          <FileEditorContent
+            ws={ws as any}
+            path="/file.txt"
+            content="edited v1"
+            mtime={3000}
+            sessionName="sess-b"
+            onMessage={onMessage}
+            onDirtyChange={onDirtyChange}
+            onContentChange={onContentChange}
+            onSaved={onSaved}
+            onMtimeUpdate={onMtimeUpdate}
+          />
+        </div>,
+      );
+      fireEvent.keyDown(window, { key: 's', metaKey: true });
+      expect(ws.fsWriteFile).toHaveBeenNthCalledWith(3, '/file.txt', 'edited v2', { expectedMtime: 3000, sessionName: 'sess-b' });
+      // Repeated Cmd+S while already saving does not double-write
+      fireEvent.keyDown(window, { key: 's', metaKey: true });
+      expect(ws.fsWriteFile).toHaveBeenCalledTimes(3);
+
+      act(() => {
+        dispatch({
+          type: 'fs.write_response',
+          requestId: 'req-int-3',
+          path: '/file.txt',
+          status: 'conflict',
+          diskContent: 'server v4',
+          diskMtime: 4000,
+        } as any);
+      });
+      expect(screen.getByText('fileBrowser.conflictUseDisk')).toBeTruthy();
+      fireEvent.click(screen.getByText('fileBrowser.conflictUseDisk'));
+      expect(onMtimeUpdate).toHaveBeenCalledWith(4000, 'server v4');
+      expect(onContentChange).toHaveBeenLastCalledWith('server v4');
+      expect(onDirtyChange).toHaveBeenLastCalledWith(false);
+    });
+
+    it('compares subsequent edits against updated saved baseline after save (not stale mount content)', () => {
+      const ws = makeWs();
+      ws.fsWriteFile.mockReturnValue('req-base-1');
+      const { onMessage, dispatch } = makeOnMessage();
+      const dirtyStates: boolean[] = [];
+
+      const { rerender } = render(
+        <div>
+          <FileEditor
+            ws={ws as any}
+            path="/file.txt"
+            content="v0"
+            currentContent="v1"
+            mtime={1000}
+            isDirty={true}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+            onMessage={onMessage}
+          />
+          <FileEditorContent
+            ws={ws as any}
+            path="/file.txt"
+            content="v0"
+            mtime={1000}
+            onMessage={onMessage}
+            onDirtyChange={(d) => dirtyStates.push(d)}
+            onContentChange={vi.fn()}
+          />
+        </div>,
+      );
+
+      emitDocEdit('v1');
+      expect(dirtyStates.at(-1)).toBe(true);
+
+      fireEvent.click(screen.getByText('fileBrowser.save'));
+      act(() => {
+        dispatch({ type: 'fs.write_response', requestId: 'req-base-1', path: '/file.txt', status: 'ok', mtime: 2000 } as any);
+      });
+      expect(dirtyStates.at(-1)).toBe(false);
+
+      // Edit further -> dirty; revert to 'v0' (original mount text) -> STILL dirty because saved baseline is 'v1'
+      emitDocEdit('v2');
+      expect(dirtyStates.at(-1)).toBe(true);
+      emitDocEdit('v0');
+      expect(dirtyStates.at(-1)).toBe(true);
+      // Revert back to saved baseline 'v1' -> clean
+      emitDocEdit('v1');
+      expect(dirtyStates.at(-1)).toBe(false);
+
+      // Switching path resets dirty state
+      emitDocEdit('unsaved-on-file1');
+      expect(dirtyStates.at(-1)).toBe(true);
+      rerender(
+        <div>
+          <FileEditor
+            ws={ws as any}
+            path="/other.txt"
+            content="other-init"
+            currentContent="other-init"
+            mtime={1000}
+            isDirty={false}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+            onMessage={onMessage}
+          />
+          <FileEditorContent
+            ws={ws as any}
+            path="/other.txt"
+            content="other-init"
+            mtime={1000}
+            onMessage={onMessage}
+            onDirtyChange={(d) => dirtyStates.push(d)}
+            onContentChange={vi.fn()}
+          />
+        </div>,
+      );
+      expect(dirtyStates.at(-1)).toBe(false);
     });
   });
 });

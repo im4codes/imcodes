@@ -2783,4 +2783,125 @@ describe('SharedContextManagementPanel', () => {
     fireEvent.click(screen.getByText('sharedContext.management.tabs.skills'));
     await flush();
   });
+
+  it('cleans up one-shot archive/restore/delete ws.onMessage listeners on timeout, unmount, and offline without stranding deletingMemoryIds', async () => {
+    vi.useFakeTimers();
+    const sent: Array<Record<string, unknown>> = [];
+    const messageHandlers = new Set<(msg: Record<string, unknown>) => void>();
+    const ws = {
+      connected: true,
+      send: vi.fn((msg: Record<string, unknown>) => { sent.push(msg); }),
+      onMessage: (handler: (msg: Record<string, unknown>) => void) => {
+        messageHandlers.add(handler);
+        return () => { messageHandlers.delete(handler); };
+      },
+    };
+
+    const view = render(<SharedContextManagementPanel serverId="srv-1" ws={ws as never} />);
+    await flush();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('sharedContext.management.tabs.memory'));
+    });
+
+    // Enable showArchived so both active (Archive) and archived (Restore) records render
+    const showArchivedToggle = screen.getByText('sharedContext.management.memoryShowArchived');
+    await act(async () => {
+      fireEvent.click(showArchivedToggle);
+    });
+
+    const localQuery = [...sent].reverse().find((m) => m.type === MEMORY_WS.PERSONAL_QUERY);
+    expect(localQuery).toBeDefined();
+
+    await act(async () => {
+      for (const h of [...messageHandlers]) {
+        h({
+          type: MEMORY_WS.PERSONAL_RESPONSE,
+          requestId: localQuery?.requestId,
+          stats: {
+            totalRecords: 2, matchedRecords: 2, recentSummaryCount: 2,
+            durableCandidateCount: 0, projectCount: 1, stagedEventCount: 0,
+            dirtyTargetCount: 0, pendingJobCount: 0,
+          },
+          records: [
+            {
+              id: 'rec-active',
+              scope: 'personal',
+              status: 'active',
+              projectId: 'github.com/acme/repo',
+              summary: 'Active memory',
+              projectionClass: 'recent_summary',
+              sourceEventCount: 1,
+              updatedAt: 1700000000000,
+            },
+            {
+              id: 'rec-archived',
+              scope: 'personal',
+              status: 'archived',
+              projectId: 'github.com/acme/repo',
+              summary: 'Archived memory',
+              projectionClass: 'recent_summary',
+              sourceEventCount: 1,
+              updatedAt: 1700000000001,
+            },
+          ],
+          pendingRecords: [],
+        });
+      }
+    });
+
+    expect(screen.getByText('Active memory')).toBeTruthy();
+    expect(screen.getByText('Archived memory')).toBeTruthy();
+
+    const baseHandlerCount = messageHandlers.size;
+
+    // 1. Timeout on Delete clears deletingMemoryIds and removes one-shot listener
+    const deleteBtns = screen.getAllByText('sharedContext.management.memoryDelete') as HTMLButtonElement[];
+    await act(async () => {
+      fireEvent.click(deleteBtns[0]);
+    });
+    expect(deleteBtns[0].disabled).toBe(true);
+    expect(messageHandlers.size).toBe(baseHandlerCount + 1);
+
+    await act(async () => {
+      vi.advanceTimersByTime(8000);
+    });
+    expect(messageHandlers.size).toBe(baseHandlerCount);
+    expect(deleteBtns[0].disabled).toBe(false);
+
+    // 2. Timeout on Archive and Restore cleans up listeners
+    await act(async () => {
+      fireEvent.click(screen.getByText('sharedContext.management.memoryArchive'));
+      fireEvent.click(screen.getByText('sharedContext.management.memoryRestore'));
+    });
+    expect(messageHandlers.size).toBe(baseHandlerCount + 2);
+    await act(async () => {
+      vi.advanceTimersByTime(8000);
+    });
+    expect(messageHandlers.size).toBe(baseHandlerCount);
+
+    // 3. Offline ws.connected === false refuses one-shot requests without registering listeners or locking delete button
+    ws.connected = false;
+    const sentBeforeOffline = sent.length;
+    await act(async () => {
+      fireEvent.click(screen.getByText('sharedContext.management.memoryArchive'));
+      fireEvent.click(screen.getByText('sharedContext.management.memoryRestore'));
+      fireEvent.click(deleteBtns[0]);
+    });
+    expect(sent.length).toBe(sentBeforeOffline);
+    expect(messageHandlers.size).toBe(baseHandlerCount);
+    expect(deleteBtns[0].disabled).toBe(false);
+
+    // 4. Unmounting while archive/restore/delete are pending removes ALL listeners (size -> 0)
+    ws.connected = true;
+    await act(async () => {
+      fireEvent.click(screen.getByText('sharedContext.management.memoryArchive'));
+      fireEvent.click(screen.getByText('sharedContext.management.memoryRestore'));
+      fireEvent.click(deleteBtns[0]);
+    });
+    expect(messageHandlers.size).toBe(baseHandlerCount + 3);
+    view.unmount();
+    expect(messageHandlers.size).toBe(0);
+    vi.useRealTimers();
+  });
 });

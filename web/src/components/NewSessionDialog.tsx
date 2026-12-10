@@ -377,42 +377,51 @@ export function NewSessionDialog({
   // Load saved shell preference — will be validated against daemon's detected list later
   const defaultShellPref = usePref<string>(PREF_KEY_DEFAULT_SHELL, { parse: parseString });
   const savedShellPref = defaultShellPref.value;
+  const savedShellPrefRef = useRef(savedShellPref);
+  savedShellPrefRef.current = savedShellPref;
+  const wsConnected = Boolean(ws?.connected);
 
   useEffect(() => {
-    if (!ws) return;
-    const unsub = typeof ws.onMessage === "function"
-      ? ws.onMessage((msg) => {
-          if (msg.type === "subsession.shells") {
-            const list = msg.shells as string[];
-            setShells(list);
-            // Use saved preference only if daemon actually has that shell; otherwise pick first detected
-            const preferred = savedShellPref;
-            if (preferred && list.includes(preferred)) {
-              setShellBin(preferred);
-            } else {
-              setShellBin(list[0] ?? "");
-            }
-          }
-          if (msg.type === AGENT_AVAILABILITY_MSG.RESULT) {
-            if (typeof msg.checkedAt === "number" && msg.checkedAt < lastAvailabilityCheckedAtRef.current) {
-              return;
-            }
-            if (typeof msg.checkedAt === "number") {
-              lastAvailabilityCheckedAtRef.current = msg.checkedAt;
-            }
-            const nextMap = msg.agents ?? {};
-            setAgentAvailability(nextMap);
-            setDetectingAgents(false);
-          }
-          // Listen for openclaw remote session list response
-          const raw = msg as unknown as Record<string, unknown>;
-          if (raw["type"] === "openclaw.sessions_response") {
-            const sessions = raw["sessions"] as RemoteSession[] | undefined;
-            setOcRemoteSessions(sessions ?? []);
-            setOcLoadingSessions(false);
-          }
-        })
-      : undefined;
+    setOcRemoteSessions([]);
+    if (!ws || typeof ws.onMessage !== "function") return;
+    return ws.onMessage((msg) => {
+      if (msg.type === "subsession.shells") {
+        const list = msg.shells as string[];
+        setShells(list);
+        // Use saved preference only if daemon actually has that shell; otherwise pick first detected
+        const preferred = savedShellPrefRef.current;
+        if (preferred && list.includes(preferred)) {
+          setShellBin(preferred);
+        } else {
+          setShellBin(list[0] ?? "");
+        }
+      }
+      if (msg.type === AGENT_AVAILABILITY_MSG.RESULT) {
+        if (typeof msg.checkedAt === "number" && msg.checkedAt < lastAvailabilityCheckedAtRef.current) {
+          return;
+        }
+        if (typeof msg.checkedAt === "number") {
+          lastAvailabilityCheckedAtRef.current = msg.checkedAt;
+        }
+        const nextMap = msg.agents ?? {};
+        setAgentAvailability(nextMap);
+        setDetectingAgents(false);
+      }
+      // Listen for openclaw remote session list response
+      const raw = msg as unknown as Record<string, unknown>;
+      if (raw["type"] === "openclaw.sessions_response") {
+        const sessions = raw["sessions"] as RemoteSession[] | undefined;
+        setOcRemoteSessions(sessions ?? []);
+        setOcLoadingSessions(false);
+      }
+    });
+  }, [ws]);
+
+  useEffect(() => {
+    if (!ws || !wsConnected) {
+      setDetectingAgents(false);
+      return;
+    }
     ws.subSessionDetectShells?.();
     if (typeof ws.detectAgents === "function") {
       setDetectingAgents(true);
@@ -422,13 +431,7 @@ export function NewSessionDialog({
         setDetectingAgents(false);
       }
     }
-    return () => {
-      unsub?.();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ws]);
-
-  const wsConnected = Boolean(ws?.connected);
+  }, [ws, wsConnected]);
 
   useEffect(() => {
     const owner: ConnectionOwner = { ws, serverId };
@@ -559,19 +562,26 @@ export function NewSessionDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentAvailability, agentType, customProviderSdk, incognito]);
 
-  // Fetch remote sessions when bind mode is selected
+  // Fetch remote sessions when bind mode is selected and WS is connected
   useEffect(() => {
-    if (agentType !== "openclaw" || ocMode !== "bind" || !ws) return;
-    setOcLoadingSessions(true);
-    setOcRemoteSessions([]);
-    if (typeof ws.send === "function") {
-      try {
-        ws.send({ type: "openclaw.list_sessions" });
-      } catch {
-        setOcLoadingSessions(false);
-      }
+    if (agentType !== "openclaw" || ocMode !== "bind" || !ws || !wsConnected) {
+      setOcLoadingSessions(false);
+      return;
     }
-  }, [agentType, ocMode, ws]);
+    if (typeof ws.send !== "function") {
+      setOcLoadingSessions(false);
+      return;
+    }
+    setOcLoadingSessions(true);
+    const timer = setTimeout(() => setOcLoadingSessions(false), 8_000);
+    try {
+      ws.send({ type: "openclaw.list_sessions" });
+    } catch {
+      clearTimeout(timer);
+      setOcLoadingSessions(false);
+    }
+    return () => clearTimeout(timer);
+  }, [agentType, ocMode, ws, wsConnected]);
 
   // Auto-generate a session key when switching to openclaw new mode
   useEffect(() => {
@@ -1755,7 +1765,7 @@ export function NewSessionDialog({
             {ocMode === "bind" ? (
               <div class="form-group">
                 <label>{t("session.selectSession")}</label>
-                {ocLoadingSessions ? (
+                {ocLoadingSessions && ocRemoteSessions.length === 0 ? (
                   <div
                     style={{ fontSize: 13, color: "#64748b", padding: "8px 0" }}
                   >

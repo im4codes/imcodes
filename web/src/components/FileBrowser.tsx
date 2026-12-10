@@ -827,6 +827,8 @@ export function FileBrowser({
   const [editDirty, setEditDirty] = useState(false);
   const [editContent, setEditContent] = useState('');
   const editDirtyRef = useRef(false);
+  const editContentRef = useRef(editContent);
+  editContentRef.current = editContent;
   // Keep ref in sync with state
   useEffect(() => { editDirtyRef.current = editDirty; }, [editDirty]);
   const [originalMtime, setOriginalMtime] = useState<number | undefined>(undefined);
@@ -961,10 +963,13 @@ export function FileBrowser({
     void prewarmOnlyOfficeComponents();
   }, [externalShareToken, mode, serverId, activeSharedDocServerId]);
 
+  const pendingHandleReadCleanupsRef = useRef(new Set<() => void>());
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      for (const cancel of [...pendingHandleReadCleanupsRef.current]) cancel();
+      pendingHandleReadCleanupsRef.current.clear();
       pendingRef.current.clear();
       pendingReadRef.current.clear();
       pendingGitStatusRef.current.clear();
@@ -2618,12 +2623,52 @@ export function FileBrowser({
         releasePickingLock();
       }
       const fetchHandleFromRead = () => new Promise<string>((resolve, reject) => {
-        const requestId = scopedSessionName ? ws.fsReadFile(selectedPath, scopedSessionName) : ws.fsReadFile(selectedPath);
-        const timer = setTimeout(() => reject(new Error('timeout')), 10_000);
-        const off = ws.onMessage((m) => {
+        if (ws.connected === false) {
+          reject(new Error('offline'));
+          return;
+        }
+        let requestId: string;
+        try {
+          requestId = scopedSessionName ? ws.fsReadFile(selectedPath, scopedSessionName) : ws.fsReadFile(selectedPath);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        let settled = false;
+        let off: (() => void) | undefined;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const onUnmount = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          off?.();
+          off = undefined;
+          reject(new Error('unmounted'));
+        };
+        const cleanup = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          pendingHandleReadCleanupsRef.current.delete(onUnmount);
+          off?.();
+          off = undefined;
+        };
+        pendingHandleReadCleanupsRef.current.add(onUnmount);
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('timeout'));
+        }, 10_000);
+        off = ws.onMessage((m) => {
+          if (settled) return;
           if (m.type !== 'fs.read_response' || !('requestId' in m) || m.requestId !== requestId) return;
-          off();
-          clearTimeout(timer);
+          settled = true;
+          cleanup();
           if ('downloadId' in m && typeof m.downloadId === 'string') resolve(m.downloadId);
           else reject(new Error('no_handle'));
         });
@@ -3053,11 +3098,21 @@ export function FileBrowser({
         navSearchTimerRef.current = null;
       }
       navSearchRequestIdRef.current = null;
+      setNavSearchState((prev) => (prev.status === 'loading' ? { status: 'idle', results: prev.results } : prev));
       return;
     }
     if (navSearchComposingRef.current) return;
     const timer = setTimeout(() => {
       if (navSearchComposingRef.current || !mountedRef.current) return;
+      if (ws.connected === false || typeof ws.send !== 'function') {
+        if (navSearchTimerRef.current !== null) {
+          clearTimeout(navSearchTimerRef.current);
+          navSearchTimerRef.current = null;
+        }
+        navSearchRequestIdRef.current = null;
+        setNavSearchState((prev) => (prev.status === 'loading' ? { status: 'idle', results: prev.results } : prev));
+        return;
+      }
       const basePath = currentLabelRef.current;
       const requestId = `fbs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       navSearchRequestIdRef.current = requestId;
@@ -3607,8 +3662,9 @@ export function FileBrowser({
               onSaved={(newMtime) => {
                 setOriginalMtime(newMtime);
                 setEditDirty(false);
+                const nextContent = editContentRef.current;
                 setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
-                  ? { ...prev, content: editContent, diff: undefined, diffHtml: undefined }
+                  ? { ...prev, content: nextContent, diff: undefined, diffHtml: undefined }
                   : prev);
               }}
               onMessage={onEditorMessage}
@@ -3822,11 +3878,21 @@ export function FileBrowser({
               onSaved={(newMtime) => {
                 setOriginalMtime(newMtime);
                 setEditDirty(false);
+                const nextContent = editContentRef.current;
                 setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
-                  ? { ...prev, content: editContent, diff: undefined, diffHtml: undefined }
+                  ? { ...prev, content: nextContent, diff: undefined, diffHtml: undefined }
                   : prev);
               }}
-              onMtimeUpdate={setOriginalMtime}
+              onMtimeUpdate={(newMtime, diskContent) => {
+                setOriginalMtime(newMtime);
+                if (diskContent !== undefined) {
+                  editContentRef.current = diskContent;
+                  setEditContent(diskContent);
+                  setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
+                    ? { ...prev, content: diskContent, diff: undefined, diffHtml: undefined }
+                    : prev);
+                }
+              }}
             />
           </Suspense>
         )}
