@@ -964,17 +964,19 @@ interface NativeCaptureState {
   attemptSeq?: number;
   nativeOwner?: number;
   stopped?: boolean;
+  drainingStop?: boolean;
 }
 
 function handleIncomingNativeRawPcmEvent(
   ev: StreamingSpeechRawPcmEvent,
   nativeState: NativeCaptureState,
   sink: AudioFrameSink,
-  isActive: () => boolean,
+  isChunkActive: () => boolean,
+  isErrorActive: () => boolean,
   onTerminalError: (reason: string) => void,
 ): void {
   if (
-    !isActive()
+    !isChunkActive()
     || !sink.active
     || nativeState.stopped
     || (nativeState.attemptSeq !== undefined && nativeState.attemptSeq !== _nativeRawPcmAttemptSeq)
@@ -995,6 +997,9 @@ function handleIncomingNativeRawPcmEvent(
   }
   const errorDetail = typeof ev.error === 'string' ? ev.error.trim() : '';
   if (errorDetail.length > 0) {
+    if (!isErrorActive()) {
+      return;
+    }
     sink.active = false;
     void teardownNativeCapture(nativeState, false);
     onTerminalError(errorDetail);
@@ -1199,16 +1204,30 @@ async function teardownNativeCapture(
     }
     return;
   }
-  native.stopped = true;
-  const listenerPromise = native.listenerPromise;
+  if (native.drainingStop) {
+    if (!awaitStop) {
+      native.stopped = true;
+      native.drainingStop = false;
+      const listenerPromise = native.listenerPromise;
+      native.listenerPromise = null;
+      removeNativeListener(listenerPromise);
+    }
+    return;
+  }
   if (isSupersededAttempt) {
+    native.stopped = true;
+    const listenerPromise = native.listenerPromise;
     native.listenerPromise = null;
     removeNativeListener(listenerPromise);
     return;
   }
   if (awaitStop) {
+    native.drainingStop = true;
     await invokeTrackedNativeRawPcmStop(native.bridge);
     await Promise.resolve();
+    native.drainingStop = false;
+    native.stopped = true;
+    const listenerPromise = native.listenerPromise;
     native.listenerPromise = null;
     if (listenerPromise) {
       try {
@@ -1226,6 +1245,8 @@ async function teardownNativeCapture(
     }
     return;
   }
+  native.stopped = true;
+  const listenerPromise = native.listenerPromise;
   native.listenerPromise = null;
   removeNativeListener(listenerPromise);
   await invokeTrackedNativeRawPcmStop(native.bridge);
@@ -1661,6 +1682,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
           ev,
           nativeState,
           prime.sink,
+          () => !prime.cancelled,
           () => !prime.cancelled,
           (detail) => {
             const permissionDenied = isMicPermissionDeniedError({ message: detail });
@@ -2683,6 +2705,7 @@ export async function startRemoteVoiceSession(
             ev,
             nativeState,
             directSink,
+            () => !cancelled,
             () => !(cancelled || terminated || setupFailed || stoppedByCaller),
             (detail) => {
               const permissionDenied = isMicPermissionDeniedError({ message: detail });
