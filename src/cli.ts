@@ -655,7 +655,8 @@ program
   .option('--reply', 'Route the target response back automatically; no polling needed')
   .option('--no-reply', 'Disable automatic reply instruction (default)')
   .option('--command', 'Command mode: deliver exactly the given text (trimmed) with no sender line, context, files, reply instruction or task/pair binding. Not combinable with --reply or --files. `/stop` stops the target. Command mode uses the daemon hook only: it never falls back to direct tmux input, and fails non-zero if the hook cannot be used.')
-  .action(async (target: string | undefined, messageParts: string[] | undefined, opts: { files?: string; all?: boolean; type?: string; list?: boolean; reply?: boolean; command?: boolean }) => {
+  .option('--force', 'Allow sending to an exact active session outside your project (use only with a sufficient reason)')
+  .action(async (target: string | undefined, messageParts: string[] | undefined, opts: { files?: string; all?: boolean; type?: string; list?: boolean; reply?: boolean; command?: boolean; force?: boolean }) => {
     const { detectSenderSession } = await import('./util/detect-session.js');
 
     // ── --list mode: show available siblings ───────────────────────────────
@@ -729,6 +730,10 @@ program
       console.error('Error: message is required.');
       process.exit(1);
     }
+    if (opts.force && (opts.all || opts.type)) {
+      console.error('Error: --force requires an exact target session and cannot be combined with --all or --type.');
+      process.exit(1);
+    }
 
     // Parse --files into array
     const files = opts.files ? opts.files.split(',').map((f) => f.trim()).filter(Boolean) : undefined;
@@ -751,6 +756,7 @@ program
         all: opts.all,
         type: opts.type,
         target: resolvedTarget,
+        force: opts.force,
       });
       return;
     }
@@ -797,6 +803,7 @@ program
             message,
             ...(files ? { files } : {}),
             ...(opts.reply ? { reply: true } : {}),
+            ...(opts.force ? { force: true } : {}),
             depth: 0,
           });
         }

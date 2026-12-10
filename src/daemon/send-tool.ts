@@ -26,6 +26,7 @@ import {
 } from '../../shared/supervision-task-identity.js';
 import { createHash } from 'node:crypto';
 import { sendCommandText, validateSendCommandRequest } from '../../shared/send-command-mode.js';
+import { CROSS_PROJECT_REJECTION_HINT_MCP } from '../../shared/cross-project-send.js';
 import {
   createSendDispatchId,
   createSendMessageId,
@@ -369,6 +370,8 @@ export interface SendMessageInput {
    */
   command?: boolean;
   broadcast?: boolean;
+  /** Allow sending to an exact live target outside the caller project. */
+  force?: boolean;
   idempotencyKey?: string;
   /** Defaults to append; queue explicitly preserves ordinary durable FIFO. */
   deliveryMode?: MemoryMcpSendDeliveryMode;
@@ -746,6 +749,8 @@ export interface CronSendDispatchInput {
   message: string;
   reply?: boolean;
   broadcast?: boolean;
+  /** Allow sending to an exact live target outside the caller project. */
+  force?: boolean;
   idempotencyKey?: string;
   ownerMachineAuthority?: string;
   sharedActor?: SharedActorEnvelope;
@@ -1433,11 +1438,33 @@ export async function dispatchSendMessage(
   // Transport command liveness contract (CLAUDE.md): /stop is urgent control and
   // must never ride the ordinary send queue or wrap in delegation envelopes.
   if (typeof input.message === 'string' && input.message.trim() === '/stop') {
+    if (input.force && hasCrossProjectTargetMatch(callerProjectName, input.target, allSessions)) {
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+        error: 'send_stop cannot target sessions outside the caller project',
+      };
+    }
     return dispatchSendStop(caller, {
       ...(input.target ? { target: input.target } : {}),
       ...(input.broadcast ? { broadcast: true } : {}),
       ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
     }, deps);
+  }
+  if (input.force && input.broadcast) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+      error: 'force cannot be combined with broadcast',
+    };
+  }
+  if (input.force && (input.task || input.audit || input.clone || input.identity)
+    && hasCrossProjectTargetMatch(callerProjectName, input.target, allSessions)) {
+    return {
+      status: 'error',
+      reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+      error: 'cross-project force cannot be combined with task, audit, clone, or identity metadata',
+    };
   }
   // New pairs-engine work has one authoritative creation route.  In
   // particular, do not let a Brain accidentally turn an ordinary
@@ -1705,7 +1732,7 @@ export async function dispatchSendMessage(
     : autoProvision
       ? `@pool:${input.audit ? 'audit' : input.task?.executionPool ?? 'primary'}:${input.task?.requestedExecutionType?.capabilityId ?? '*'}:${input.identity ? createHash('sha256').update(input.identity.content).digest('hex') : '*'}`
       : input.target ?? '';
-  const cacheKey = idempotencyKey ? `${caller.userId}\0${caller.sessionName}\0${idempotencyTarget}\0${idempotencyKey}` : '';
+  const cacheKey = idempotencyKey ? `${caller.userId}\0${caller.sessionName}\0${idempotencyTarget}\0${input.force === true ? 'force' : ''}\0${idempotencyKey}` : '';
   const now = d.now();
   const ensureAssignmentWorktree = async (
     taskId: string,
@@ -1840,8 +1867,26 @@ export async function dispatchSendMessage(
   // execution clone, but ONLY for that clone's creator (`exactCreatorOnly`).
   // Clones are never matched by label/agentType; normal sibling resolution is
   // unchanged (clones are excluded from the discoverable sibling set).
-  const targets = resolveScopedTargets({ ...caller, projectName: callerProjectName }, resolvedInput, allSessions, d.exactTargetOnly, 'exactCreatorOnly');
+  const targets = resolveScopedTargets(
+    { ...caller, projectName: callerProjectName },
+    resolvedInput,
+    allSessions,
+    d.exactTargetOnly,
+    'exactCreatorOnly',
+    true,
+  );
   if (!targets.ok) return { status: 'error', reason: targets.reason, error: targets.error };
+  if (targets.crossProjectForced) {
+    logger.info(
+      {
+        caller: caller.sessionName,
+        callerProject: callerProjectName,
+        target: targets.targets[0]?.name,
+        targetProject: targets.targets[0] ? effectiveProjectName(targets.targets[0], allSessions) : undefined,
+      },
+      'Cross-project send allowed via force=true',
+    );
+  }
 
   // ── Control-plane auditPolicy bind ─────────────────────────────────────
   //
@@ -3094,6 +3139,7 @@ export async function dispatchSendMessage(
           ? { queueSupervisionReference: input.internalQueueSupervisionReference }
           : {}),
         deliveryMode: input.deliveryMode ?? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
+        ...(targets.crossProjectForced ? { force: true } : {}),
         ...(input.emergency ? { emergency: true } : {}),
         ...(deps?.cancelSession ? { cancelSession: deps.cancelSession } : {}),
         ...(supervisedTaskId && supervisedAssignmentId
@@ -5734,6 +5780,8 @@ export async function dispatchDestroyExecutionClone(
 export interface SendStopInput {
   target?: string;
   broadcast?: boolean;
+  /** Allow sending to an exact live target outside the caller project. */
+  force?: boolean;
   idempotencyKey?: string;
 }
 
@@ -5771,6 +5819,9 @@ async function dispatchCommandSend(
   if (!input.target && !input.broadcast) {
     return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: 'target is required unless broadcast is true' };
   }
+  if (input.force && input.broadcast) {
+    return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: 'force cannot be combined with broadcast' };
+  }
   if (input.deliveryMode !== undefined
     && !Object.values(MEMORY_MCP_SEND_DELIVERY_MODES).includes(input.deliveryMode)) {
     return { status: 'error', reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: 'deliveryMode is invalid' };
@@ -5782,6 +5833,13 @@ async function dispatchCommandSend(
   // Transport command liveness contract (CLAUDE.md): /stop is urgent control and
   // must never ride the ordinary send queue.
   if (text === '/stop') {
+    if (input.force && hasCrossProjectTargetMatch(callerProjectName, input.target, allSessions)) {
+      return {
+        status: 'error',
+        reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN,
+        error: 'send_stop cannot target sessions outside the caller project',
+      };
+    }
     return dispatchSendStop(caller, {
       ...(input.target ? { target: input.target } : {}),
       ...(input.broadcast ? { broadcast: true } : {}),
@@ -5791,7 +5849,7 @@ async function dispatchCommandSend(
 
   const idempotencyKey = typeof input.idempotencyKey === 'string' ? input.idempotencyKey.trim() : '';
   const idempotencyTarget = input.broadcast ? '*' : input.target ?? '';
-  const cacheKey = idempotencyKey ? `${caller.userId}\0${caller.sessionName}\0command\0${idempotencyTarget}\0${idempotencyKey}` : '';
+  const cacheKey = idempotencyKey ? `${caller.userId}\0${caller.sessionName}\0command\0${idempotencyTarget}\0${input.force === true ? 'force' : ''}\0${idempotencyKey}` : '';
   const now = d.now();
   if (cacheKey) {
     const cached = idempotencyCache.get(cacheKey);
@@ -5799,8 +5857,20 @@ async function dispatchCommandSend(
     if (cached) idempotencyCache.delete(cacheKey);
   }
 
-  const targets = resolveScopedTargets({ ...caller, projectName: callerProjectName }, input, allSessions, d.exactTargetOnly, 'exactCreatorOnly');
+  const targets = resolveScopedTargets({ ...caller, projectName: callerProjectName }, input, allSessions, d.exactTargetOnly, 'exactCreatorOnly', true);
   if (!targets.ok) return { status: 'error', reason: targets.reason, error: targets.error };
+  if (targets.crossProjectForced) {
+    logger.info(
+      {
+        caller: caller.sessionName,
+        callerProject: callerProjectName,
+        target: targets.targets[0]?.name,
+        targetProject: targets.targets[0] ? effectiveProjectName(targets.targets[0], allSessions) : undefined,
+        command: true,
+      },
+      'Cross-project command send allowed via force=true',
+    );
+  }
   const gate = evaluateDelegationAdmission(allSessions, targets.targets, now, { newWorkload: false });
   if (gate.dispatchable.length === 0 && gate.blocked.length > 0) {
     const refusal = buildDelegationRefusal(
@@ -5831,6 +5901,7 @@ async function dispatchCommandSend(
         messageOrigin: CHAT_MESSAGE_ORIGINS.AGENT,
         deliveryMode: input.deliveryMode ?? MEMORY_MCP_SEND_DELIVERY_MODES.APPEND,
         command: true,
+        ...(targets.crossProjectForced ? { force: true } : {}),
         ...(input.emergency ? { emergency: true } : {}),
         ...(deps?.cancelSession ? { cancelSession: deps.cancelSession } : {}),
         ...(input.internalSharedActor?.effectiveActorRole === 'participant'
@@ -6325,15 +6396,33 @@ function canCallerControlExecutionClone(callerSessionName: string | null, clone:
  */
 type CloneTargeting = 'exclude' | 'exactCreatorOnly' | 'templateCandidate';
 
+function hasCrossProjectTargetMatch(
+  callerProjectName: string,
+  targetRaw: string | undefined,
+  allSessions: SessionRecord[],
+): boolean {
+  const target = String(targetRaw ?? '').trim();
+  if (!target) return false;
+  return allSessions.some((s) => (
+    s.state !== 'stopped'
+    && effectiveProjectName(s, allSessions) !== callerProjectName
+    && (s.name === target || s.label?.toLowerCase() === target.toLowerCase() || s.agentType === target)
+  ));
+}
+
 function resolveScopedTargets(
   caller: SendRuntimeCaller,
   input: SendMessageInput,
   allSessions: SessionRecord[],
   exactTargetOnly = false,
   cloneTargeting: CloneTargeting = 'exclude',
-): { ok: true; targets: SessionRecord[] } | { ok: false; reason: SendToolErrorReason; error: string } {
+  allowCrossProjectForce = false,
+): { ok: true; targets: SessionRecord[]; crossProjectForced?: true } | { ok: false; reason: SendToolErrorReason; error: string } {
   const siblings = getSiblingSessions(caller, allSessions);
   if (input.broadcast) {
+    if (input.force) {
+      return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: 'force cannot be combined with broadcast' };
+    }
     // Broadcast always uses the discoverable set (clones excluded).
     if (siblings.length === 0) return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: 'no sibling sessions found' };
     return { ok: true, targets: siblings.slice(0, MAX_BROADCAST_RECIPIENTS) };
@@ -6351,11 +6440,12 @@ function resolveScopedTargets(
   if (matches.length === 1) return { ok: true, targets: matches };
   if (matches.length > 1) return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `ambiguous target "${target}"` };
 
+  const callerProjectName = effectiveCallerProjectName(caller, allSessions) ?? caller.projectName;
+
   // ── Execution-clone exact-match branches ──────────────────────────────────
   // Reached only when no normal sibling matched. Clones are resolved by EXACT
   // name only (never label/agentType) and only in the two addressable modes.
   if (cloneTargeting !== 'exclude' && target.length > 0) {
-    const callerProjectName = effectiveCallerProjectName(caller, allSessions);
     const cloneMatch = allSessions.find((s) => (
       s.name === target
       && isExecutionClone(s)
@@ -6375,12 +6465,56 @@ function resolveScopedTargets(
     }
   }
 
-  const crossProjectMatch = allSessions.some((s) => (
-    s.state !== 'stopped'
-    && effectiveProjectName(s, allSessions) !== caller.projectName
-    && (s.name === target || (!exactTargetOnly && (s.label?.toLowerCase() === target.toLowerCase() || s.agentType === target)))
-  ));
-  if (crossProjectMatch) return { ok: false, reason: MCP_ERROR_REASONS.IDENTITY_REJECTED, error: 'target is outside the caller project' };
+  const crossProjectExactMatch = target.length > 0
+    ? allSessions.find((s) => (
+        s.state !== 'stopped'
+        && !isExecutionClone(s)
+        && isDiscoverableInterAgentSession(s)
+        && effectiveProjectName(s, allSessions) !== callerProjectName
+        && s.name === target
+      ))
+    : undefined;
+  const crossProjectRestrictedMatch = target.length > 0 && !crossProjectExactMatch
+    ? allSessions.some((s) => (
+        s.state !== 'stopped'
+        && effectiveProjectName(s, allSessions) !== callerProjectName
+        && s.name === target
+        && (isExecutionClone(s) || !isDiscoverableInterAgentSession(s))
+      ))
+    : false;
+  const crossProjectFuzzyMatch = target.length > 0 && !exactTargetOnly && !crossProjectExactMatch
+    ? allSessions.some((s) => (
+        s.state !== 'stopped'
+        && !isExecutionClone(s)
+        && isDiscoverableInterAgentSession(s)
+        && effectiveProjectName(s, allSessions) !== callerProjectName
+        && (s.label?.toLowerCase() === target.toLowerCase() || s.agentType === target)
+      ))
+    : false;
+
+  if (allowCrossProjectForce && input.force === true) {
+    if (crossProjectExactMatch) {
+      return { ok: true, targets: [crossProjectExactMatch], crossProjectForced: true };
+    }
+    if (crossProjectRestrictedMatch) {
+      return { ok: false, reason: MCP_ERROR_REASONS.SCOPE_FORBIDDEN, error: 'cross-project force cannot target execution clones or internal sessions' };
+    }
+    if (crossProjectFuzzyMatch) {
+      return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: 'cross-project force requires an exact session name; label and agentType matching are not allowed across projects' };
+    }
+    return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `target "${target}" not found` };
+  }
+
+  if (crossProjectExactMatch || crossProjectFuzzyMatch) {
+    return {
+      ok: false,
+      reason: MCP_ERROR_REASONS.IDENTITY_REJECTED,
+      error: allowCrossProjectForce ? CROSS_PROJECT_REJECTION_HINT_MCP : 'target is outside the caller project',
+    };
+  }
+  if (crossProjectRestrictedMatch) {
+    return { ok: false, reason: MCP_ERROR_REASONS.IDENTITY_REJECTED, error: 'target is outside the caller project' };
+  }
   return { ok: false, reason: MCP_ERROR_REASONS.VALIDATION_FAILED, error: `target "${target}" not found` };
 }
 

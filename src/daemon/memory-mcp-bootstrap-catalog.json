@@ -827,6 +827,10 @@
           "broadcast": {
             "type": "boolean"
           },
+          "force": {
+            "description": "Allow sending to an exact live target in another project; use only with a sufficient reason.",
+            "type": "boolean"
+          },
           "idempotencyKey": {
             "type": "string"
           },
@@ -1085,6 +1089,10 @@
             "additionalProperties": false
           },
           "broadcast": {
+            "type": "boolean"
+          },
+          "force": {
+            "description": "Allow sending to an exact live target in another project; use only with a sufficient reason.",
             "type": "boolean"
           },
           "idempotencyKey": {
@@ -3497,6 +3505,10 @@
           "broadcast": {
             "type": "boolean"
           },
+          "force": {
+            "description": "Allow sending to an exact live target in another project; use only with a sufficient reason.",
+            "type": "boolean"
+          },
           "idempotencyKey": {
             "type": "string"
           },
@@ -3755,6 +3767,10 @@
             "additionalProperties": false
           },
           "broadcast": {
+            "type": "boolean"
+          },
+          "force": {
+            "description": "Allow sending to an exact live target in another project; use only with a sufficient reason.",
             "type": "boolean"
           },
           "idempotencyKey": {

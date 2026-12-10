@@ -264,8 +264,33 @@ describe('imcodes send --command', () => {
     const send = createProgram().commands.find((command) => command.name() === 'send')!;
     const help = send.helpInformation().replace(/\s+/g, ' ');
     expect(help).toContain(SEND_COMMAND_CLI_FLAG);
+    expect(help).toContain('--force');
     expect(help).toMatch(/exactly the given text/);
     expect(help).toMatch(/never falls back to direct tmux input/);
     expect(help).toMatch(/ordinary send falls back to direct tmux/);
+  });
+
+  it('forwards --force on ordinary /send and --command /send-command, surfaces 404 ok:false cross-project refusals, and blocks --force with --all/--type', async () => {
+    await run('--force', 'deck_beta_w1', 'cross hello');
+    await run(SEND_COMMAND_CLI_FLAG, '--force', 'deck_beta_w1', ' /compact ');
+    expect(seen).toEqual([
+      { path: '/send', body: { from: 'deck_proj_brain', to: 'deck_beta_w1', message: 'cross hello', force: true, depth: 0 } },
+      { path: SEND_COMMAND_HOOK_PATH, body: { from: 'deck_proj_brain', to: 'deck_beta_w1', message: '/compact', force: true, depth: 0 } },
+    ]);
+
+    seen.length = 0;
+    respond = () => ({ status: 404, body: { ok: false, error: 'target "deck_beta_w1" is outside the caller project; pass --force only if you have a sufficient reason to send across projects', available: [] } });
+    const exit = exitSpy();
+    await expect(run(SEND_COMMAND_CLI_FLAG, 'deck_beta_w1', '/compact')).rejects.toThrow('exit:1');
+    expect(errors.join('\n')).toContain('--force');
+    expect(errors.join('\n')).not.toContain(SEND_COMMAND_ERRORS.UNSUPPORTED_DAEMON);
+    expect(mocks.sendKeys).not.toHaveBeenCalled();
+
+    for (const args of [['--force', '--all', 'hi'], ['--force', '--type', 'codex', 'hi'], [SEND_COMMAND_CLI_FLAG, '--force', '--all', '/compact']]) {
+      seen.length = 0;
+      await expect(run(...args)).rejects.toThrow('exit:1');
+      expect(seen).toEqual([]);
+    }
+    exit.mockRestore();
   });
 });

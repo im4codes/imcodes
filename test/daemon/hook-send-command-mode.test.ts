@@ -237,4 +237,30 @@ describe('hook-server /send-command', () => {
       'deck_sub_cmdproc', '/compact', expect.objectContaining({ verbatim: true }),
     );
   });
+
+  it('rejects cross-project /send-command without force, delivers verbatim with force=true, and still blocks /stop across projects', async () => {
+    const foreign = makeSession({ name: 'deck_beta_brain', projectName: 'beta', role: 'brain', agentType: 'codex', projectDir: '/work/beta' });
+    const allWithForeign = [...all, foreign];
+    getSessionMock.mockImplementation((name: string) => allWithForeign.find((entry) => entry.name === name) ?? null);
+    listSessionsMock.mockReturnValue(allWithForeign as never);
+
+    const denied = await post(port, SEND_COMMAND_HOOK_PATH, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: '/compact' });
+    expect(denied.status).toBe(404);
+    expect(String(denied.body.error)).toContain('outside the caller project');
+    expect(String(denied.body.error)).toContain('--force');
+    expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
+
+    const stopDenied = await post(port, SEND_COMMAND_HOOK_PATH, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: '/stop', force: true });
+    expect(stopDenied.status).toBe(403);
+    expect(stopSessionNowMock).not.toHaveBeenCalled();
+
+    const allowed = await post(port, SEND_COMMAND_HOOK_PATH, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: ' \n/compact\n ', force: true });
+    expect(allowed.status).toBe(200);
+    expect(allowed.body).toMatchObject({ ok: true, delivered: true, target: 'deck_beta_brain' });
+    expect(sendProcessSessionMessageForAutomationMock).toHaveBeenCalledWith(
+      'deck_beta_brain',
+      '/compact',
+      expect.objectContaining({ verbatim: true }),
+    );
+  });
 });

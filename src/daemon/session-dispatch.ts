@@ -113,6 +113,8 @@ export interface SessionDispatchMessageOptions {
   command?: true;
   /** Emergency steering: auto-stops busy targets that cannot append before delivering this message. */
   emergency?: boolean;
+  /** Cross-project forced send authorization (shared/cross-project-send.ts). */
+  force?: boolean;
   /** Injected cancel hook for testability / explicit cancel delegation. */
   cancelSession?: (target: SessionRecord) => Promise<boolean> | boolean;
 }

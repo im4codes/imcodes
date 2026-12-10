@@ -32,6 +32,7 @@ import {
 import { installMcpErrorResultBoundary } from './mcp-error-result-boundary.js';
 import { withPairsLegacyTools } from './task-pairs/legacy-tools.js';
 import { SEND_COMMAND_FIELD } from '../../shared/send-command-mode.js';
+import { CROSS_PROJECT_FORCE_DESCRIPTION, CROSS_PROJECT_FORCE_FIELD } from '../../shared/cross-project-send.js';
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
 import { taskPairAutomation } from './task-pairs/scheduler.js';
@@ -3161,7 +3162,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
   const handleSendMessage: MemoryMcpToolHandler = async (input) => {
     const sessions = await sendSessions();
     const effectiveProjectRoot = sendIdentityProjectRoot(caller, sessions);
-    const args = pickAllowedMcpArgs(input, ['target', 'message', 'files', 'reply', 'command', 'audit', 'task', 'identity', 'broadcast', 'idempotencyKey', 'deliveryMode', 'clone', 'emergency', 'enmergency', 'enmergacy']);
+    const args = pickAllowedMcpArgs(input, ['target', 'message', 'files', 'reply', 'command', 'audit', 'task', 'identity', 'broadcast', 'idempotencyKey', 'deliveryMode', 'clone', 'emergency', 'enmergency', 'enmergacy', CROSS_PROJECT_FORCE_FIELD]);
     const clone = parseCloneArg(args.clone);
     if (clone === 'invalid') return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'clone request is invalid');
     const audit = parseAuditArg(args.audit);
@@ -3188,6 +3189,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
       ...(task ? { task } : {}),
       ...(identity ? { identity } : {}),
       broadcast: boolArg(args, 'broadcast'),
+      ...(boolArg(args, CROSS_PROJECT_FORCE_FIELD) === true ? { force: true } : {}),
       idempotencyKey: stringArg(args, 'idempotencyKey'),
       ...(deliveryMode ? { deliveryMode } : {}),
       ...(clone ? { clone } : {}),
@@ -6542,6 +6544,7 @@ const sendMessageInputSchema = z.object({
     strictCrossVendor: z.literal(true).optional().describe('Cross-vendor only.'),
   }).strict().optional().describe('Needs reply+target.'),
   broadcast: z.boolean().optional(),
+  force: z.boolean().optional().describe(CROSS_PROJECT_FORCE_DESCRIPTION),
   idempotencyKey: z.string().optional(),
   clone: z.object({
     kind: z.literal(EXECUTION_CLONE_KIND),

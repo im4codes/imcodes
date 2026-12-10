@@ -1796,5 +1796,52 @@ describe('Hook server /send endpoint', () => {
         await closeHookServer(custom.server).catch(() => {});
       }
     });
+
+    it('rejects cross-project /send by default with --force hint and allows exact live non-clone targets with force=true', async () => {
+      const alphaBrain = makeSession({ name: 'deck_alpha_brain', projectName: 'alpha', role: 'brain', hookCredential: 'cred-alpha' });
+      const betaBrain = makeSession({ name: 'deck_beta_brain', projectName: 'beta', role: 'brain', label: 'BetaBrain', agentType: 'gemini', projectDir: '/beta' });
+      const betaStopped = makeSession({ name: 'deck_beta_stopped', projectName: 'beta', role: 'w1', state: 'stopped', projectDir: '/beta' });
+      const betaClone = makeSession({
+        name: 'deck_beta_clone',
+        projectName: 'beta',
+        role: 'w2',
+        projectDir: '/beta',
+        executionCloneMetadata: { kind: 'execution_clone', createdBySessionName: 'deck_beta_brain' },
+      });
+      const allSessions = [alphaBrain, betaBrain, betaStopped, betaClone];
+      getSessionMock.mockImplementation((name: string) => allSessions.find((s) => s.name === name) ?? null);
+      listSessionsMock.mockReturnValue(allSessions as never);
+
+      // Default cross-project send rejected with --force + sufficient reason hint
+      const denied = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'hello' });
+      expect(denied.status).toBe(404);
+      expect(String(denied.body.error)).toContain('outside the caller project');
+      expect(String(denied.body.error)).toContain('--force');
+      expect(String(denied.body.error)).toContain('sufficient reason');
+      expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
+
+      // Fuzzy label/agentType, stopped, clone, --all, supervision, and /stop stay blocked with force=true
+      for (const [body, expectedStatus] of [
+        [{ from: 'deck_alpha_brain', to: 'BetaBrain', message: 'hi', force: true }, 404],
+        [{ from: 'deck_alpha_brain', to: 'gemini', message: 'hi', force: true }, 404],
+        [{ from: 'deck_alpha_brain', to: 'deck_beta_stopped', message: 'hi', force: true }, 404],
+        [{ from: 'deck_alpha_brain', to: 'deck_beta_clone', message: 'hi', force: true }, 404],
+        [{ from: 'deck_alpha_brain', to: '*', message: 'hi', force: true }, 400],
+        [{ from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'hi', force: true, supervision: { taskId: 't1', assignmentId: 'a1' } }, 400],
+        [{ from: 'deck_alpha_brain', to: 'deck_beta_brain', message: '/stop', force: true }, 403],
+      ] as const) {
+        const res = await postSend(port, body);
+        expect(res.status, JSON.stringify(body)).toBe(expectedStatus);
+      }
+      expect(sendProcessSessionMessageForAutomationMock).not.toHaveBeenCalled();
+      expect(stopSessionNowMock).not.toHaveBeenCalled();
+
+      // Exact live discoverable non-clone cross-project target succeeds with force=true
+      const allowed = await postSend(port, { from: 'deck_alpha_brain', to: 'deck_beta_brain', message: 'cross alert', force: true });
+      expect(allowed.status).toBe(200);
+      expect(allowed.body).toMatchObject({ ok: true, delivered: true, target: 'deck_beta_brain' });
+      expect(sendProcessSessionMessageForAutomationMock).toHaveBeenCalledTimes(1);
+      expect(sendProcessSessionMessageForAutomationMock.mock.calls[0]?.[0]).toBe('deck_beta_brain');
+    });
   });
 });

@@ -1552,18 +1552,157 @@ describe('send-tool', () => {
     });
   });
 
-  it('rejects cross-project targets with identity_rejected', async () => {
+  it('rejects cross-project targets with identity_rejected and hints force=true, while allowing force=true only for exact live discoverable non-clone targets without metadata/broadcast/stop', async () => {
     const dispatchMessage = vi.fn().mockResolvedValue(undefined);
-    const result = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: 'hello' }, {
-      listSessions: () => [
-        session({ name: 'deck_alpha_brain', projectName: 'alpha', role: 'brain' }),
-        session({ name: 'deck_beta_w1', projectName: 'beta', role: 'w1', projectDir: '/work/beta' }),
-      ],
+    const cancelSession = vi.fn().mockResolvedValue(true);
+    const foreignClone = session({
+      name: 'deck_beta_clone1',
+      projectName: 'beta',
+      role: 'w2',
+      projectDir: '/work/beta',
+      executionCloneMetadata: { kind: 'execution_clone', createdBySessionName: 'deck_beta_brain' },
+    });
+    const foreignHidden = session({
+      name: 'deck_beta_w3',
+      projectName: 'beta',
+      role: 'w3',
+      projectDir: '/work/beta',
+    });
+    const foreignStopped = session({
+      name: 'deck_beta_stopped',
+      projectName: 'beta',
+      role: 'w4',
+      projectDir: '/work/beta',
+      state: 'stopped',
+    });
+    const sessions = [
+      session({ name: 'deck_alpha_brain', projectName: 'alpha', role: 'brain' }),
+      session({ name: 'deck_alpha_w1', projectName: 'alpha', role: 'w1', label: 'AlphaWorker' }),
+      session({ name: 'deck_beta_w1', projectName: 'beta', role: 'w1', projectDir: '/work/beta', label: 'BetaBrain' }),
+      foreignClone,
+      foreignHidden,
+      foreignStopped,
+    ];
+
+    // 1. Default cross-project send (normal + command) rejects with identity_rejected + force=true hint
+    const denied = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: 'hello' }, {
+      listSessions: () => sessions,
       dispatchMessage,
     });
+    expect(denied).toMatchObject({ status: 'error', reason: 'identity_rejected' });
+    expect(denied.status === 'error' ? denied.error : '').toContain('force=true');
+    expect(denied.status === 'error' ? denied.error : '').toContain('sufficient reason');
 
-    expect(result).toMatchObject({ status: 'error', reason: 'identity_rejected' });
+    const deniedCmd = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: ' /compact ', command: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+    });
+    expect(deniedCmd).toMatchObject({ status: 'error', reason: 'identity_rejected' });
+    expect(deniedCmd.status === 'error' ? deniedCmd.error : '').toContain('force=true');
     expect(dispatchMessage).not.toHaveBeenCalled();
+
+    // 2. listSendTargets still never discovers cross-project sessions
+    const targetList = listSendTargets(caller, {}, { listSessions: () => sessions });
+    expect(targetList.status).toBe('ok');
+    if (targetList.status === 'ok') {
+      expect(targetList.items.map((item) => item.sessionName)).toEqual(['deck_alpha_w1']);
+    }
+
+    // 3. Cross-project force=true delivers to exact live discoverable non-clone target immediately (no reason needed)
+    const forced = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: 'sync alert', force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+    });
+    expect(forced).toMatchObject({
+      status: 'accepted',
+      deliveries: [{ target: 'deck_beta_w1', status: 'delivered' }],
+    });
+    expect(dispatchMessage).toHaveBeenCalledTimes(1);
+    expect(dispatchMessage.mock.calls[0]?.[2]).toMatchObject({ force: true });
+
+    // 4. Cross-project command=true + force=true delivers message.trim() verbatim
+    const forcedCmd = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: '\n  /status  \n', command: true, force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+    });
+    expect(forcedCmd).toMatchObject({
+      status: 'accepted',
+      deliveries: [{ target: 'deck_beta_w1', status: 'delivered' }],
+    });
+    expect(dispatchMessage.mock.calls[1]?.[1]).toBe('/status');
+    expect(dispatchMessage.mock.calls[1]?.[2]).toMatchObject({ command: true, force: true });
+
+    // 5. Same-project force=true works normally
+    const sameProjectForced = await dispatchSendMessage(caller, { target: 'deck_alpha_w1', message: 'same', force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+    });
+    expect(sameProjectForced).toMatchObject({
+      status: 'accepted',
+      deliveries: [{ target: 'deck_alpha_w1', status: 'delivered' }],
+    });
+
+    // 6. Fuzzy label/agentType, stopped, clones, hidden internals, broadcast, /stop, and task/audit/clone/identity stay blocked
+    const fuzzyDenied = await dispatchSendMessage(caller, { target: 'BetaBrain', message: 'hi', force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+    });
+    expect(fuzzyDenied).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+    const stoppedDenied = await dispatchSendMessage(caller, { target: 'deck_beta_stopped', message: 'hi', force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+    });
+    expect(stoppedDenied).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+    for (const restricted of ['deck_beta_clone1', 'deck_beta_w3']) {
+      const res = await dispatchSendMessage(caller, { target: restricted, message: 'hi', force: true }, {
+        listSessions: () => sessions,
+        dispatchMessage,
+      });
+      expect(res, restricted).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+    }
+
+    const broadcastDenied = await dispatchSendMessage(caller, { broadcast: true, message: 'hi', force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+    });
+    expect(broadcastDenied).toMatchObject({ status: 'error', reason: 'validation_failed' });
+
+    const stopDenied = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: '/stop', force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+      cancelSession,
+    });
+    expect(stopDenied).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+    expect(cancelSession).not.toHaveBeenCalled();
+
+    const stopCmdDenied = await dispatchSendMessage(caller, { target: 'deck_beta_w1', message: '/stop', command: true, force: true }, {
+      listSessions: () => sessions,
+      dispatchMessage,
+      cancelSession,
+    });
+    expect(stopCmdDenied).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+    expect(cancelSession).not.toHaveBeenCalled();
+
+    for (const extra of [
+      { task: { objective: 'cross-task' } },
+      { reply: true, audit: { kind: 'supervision_audit' as const, attemptId: 'att_1', auditedSessionName: 'deck_beta_w1' } },
+      { clone: { kind: 'execution_clone' as const, ephemeral: true as const, parentRunId: 'run_1', parentStage: 'generic_execution' as const } },
+      { identity: { content: 'bad' } },
+    ]) {
+      const metaDenied = await dispatchSendMessage(caller, {
+        target: 'deck_beta_w1',
+        message: 'hi',
+        force: true,
+        ...extra,
+      }, {
+        listSessions: () => sessions,
+        dispatchMessage,
+      });
+      expect(metaDenied).toMatchObject({ status: 'error', reason: 'scope_forbidden' });
+    }
+    expect(dispatchMessage).toHaveBeenCalledTimes(3);
   });
 
   it('rejects unscoped reply and broadcast without dispatching', async () => {

@@ -78,7 +78,7 @@ vi.mock('../../src/daemon/execution-clone-limits-resolver.js', () => ({
 
 const namespace = { scope: 'user_private', userId: 'user-1', projectId: 'repo-1' };
 
-async function writeSessionStore(home: string, options: { includeLatePeer?: boolean } = {}): Promise<void> {
+async function writeSessionStore(home: string, options: { includeLatePeer?: boolean; includeForeignBrain?: boolean } = {}): Promise<void> {
   const imcodesDir = join(home, '.imcodes');
   await mkdir(imcodesDir, { recursive: true });
   const now = Date.now();
@@ -145,6 +145,22 @@ async function writeSessionStore(home: string, options: { includeLatePeer?: bool
           parentSession: 'deck_proj_brain',
           runtimeType: 'transport',
           label: 'Late',
+        },
+      } : {}),
+      ...(options.includeForeignBrain ? {
+        deck_other_brain: {
+          name: 'deck_other_brain',
+          projectName: 'other',
+          role: 'brain',
+          agentType: 'codex-sdk',
+          projectDir: join(home, 'other'),
+          state: 'idle',
+          restarts: 0,
+          restartTimestamps: [],
+          createdAt: now,
+          updatedAt: now,
+          runtimeType: 'transport',
+          label: 'OtherBrain',
         },
       } : {}),
     },
@@ -1387,6 +1403,85 @@ describe('memory MCP stdio server', () => {
       const refused = await callLazyTool(client, 'send_message', { target: 'deck_sub_peer', message: '/compact', command: true });
       expect(JSON.stringify(refused.structuredContent ?? refused)).toContain(SEND_COMMAND_ERRORS.UNSUPPORTED_DAEMON);
       expect(seen.map((entry) => entry.url)).toEqual([SEND_COMMAND_HOOK_PATH]);
+    } finally {
+      await client.close();
+      await new Promise<void>((resolve, reject) => hookServer.close((err) => (err ? reject(err) : resolve())));
+    }
+  });
+
+  it('stdio send_message & send_im_message reject cross-project by default with force=true hint and forward force:true to /send and /send-command', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'imcodes-mcp-cross-force-'));
+    await writeSessionStore(home, { includeForeignBrain: true });
+    const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const hookServer = createServer((req, res) => {
+      if (req.method !== 'POST' || (req.url !== '/send' && req.url !== SEND_COMMAND_HOOK_PATH)) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        seen.push({ url: req.url ?? '', body });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, delivered: true, target: body.to }));
+      });
+    });
+    await new Promise<void>((resolve) => hookServer.listen(0, '127.0.0.1', resolve));
+    const address = hookServer.address();
+    if (!address || typeof address === 'string') throw new Error('expected TCP address');
+    await writeFile(join(home, '.imcodes', 'hook-port'), String(address.port), 'utf8');
+
+    const client = new Client({ name: 'memory-mcp-cross-force-test', version: '0.1.0' });
+    const transport = new StdioClientTransport({
+      command: process.execPath,
+      args: ['--import', 'tsx', 'src/index.ts', 'memory', 'mcp'],
+      cwd: process.cwd(),
+      env: mcpEnv(home),
+      stderr: 'pipe',
+    });
+    try {
+      await client.connect(transport);
+      const denied = await callLazyTool(client, 'send_message', {
+        target: 'deck_other_brain',
+        message: 'blocked by default',
+      });
+      expect(denied.structuredContent).toMatchObject({ status: 'error', reason: 'identity_rejected' });
+      expect(JSON.stringify(denied.structuredContent ?? denied)).toContain('force=true');
+      expect(seen).toEqual([]);
+
+      const forced = await callLazyTool(client, 'send_im_message', {
+        target: 'deck_other_brain',
+        message: 'cross alert',
+        force: true,
+      });
+      expect(forced.structuredContent).toMatchObject({
+        status: 'accepted',
+        deliveries: [expect.objectContaining({ target: 'deck_other_brain', status: 'delivered' })],
+      });
+
+      const forcedCmd = await callLazyTool(client, 'send_message', {
+        target: 'deck_other_brain',
+        message: ' /status ',
+        command: true,
+        force: true,
+      });
+      expect(forcedCmd.structuredContent).toMatchObject({
+        status: 'accepted',
+        deliveries: [expect.objectContaining({ target: 'deck_other_brain', status: 'delivered' })],
+      });
+
+      expect(seen).toHaveLength(2);
+      expect(seen[0]).toEqual({
+        url: '/send',
+        body: expect.objectContaining({ from: 'deck_sub_worker', to: 'deck_other_brain', force: true }),
+      });
+      expect(seen[1]).toEqual({
+        url: SEND_COMMAND_HOOK_PATH,
+        body: { from: 'deck_sub_worker', to: 'deck_other_brain', message: '/status', depth: 0, force: true, deliveryMode: 'append' },
+      });
     } finally {
       await client.close();
       await new Promise<void>((resolve, reject) => hookServer.close((err) => (err ? reject(err) : resolve())));

@@ -1181,6 +1181,7 @@ export function mergeDefaultToolDeps(
             message,
             depth: 0,
             ...(options.emergency ? { emergency: true } : {}),
+            ...(options.force ? { force: true } : {}),
             ...(options.deliveryMode ? { deliveryMode: options.deliveryMode } : {}),
             ...(options.supervision ? {
               supervision: options.supervision,

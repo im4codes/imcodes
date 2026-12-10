@@ -47,9 +47,11 @@ import {
   verifyCliControlExternalTurnBypassable,
   type CliControlVerifyResult,
 } from './cli-control-state.js';
-import { isDiscoverableInterAgentSession } from '../../shared/session-scope.js';
+import { isDiscoverableInterAgentSession, resolveEffectiveProjectName } from '../../shared/session-scope.js';
+import { isExecutionClone } from './execution-clone.js';
 import { dispatchHookSend } from './send-tool.js';
 import { SEND_COMMAND_HOOK_PATH, validateSendCommandRequest } from '../../shared/send-command-mode.js';
+import { crossProjectRejectionHintCli } from '../../shared/cross-project-send.js';
 import {
   DEFAULT_HOOK_PORT,
   HOOK_BIND_RETRY_SPAN,
@@ -366,6 +368,7 @@ function extractToolSummary(tool: string, input?: Record<string, unknown>): stri
 export type ResolveResult = {
   ok: true;
   targets: SessionRecord[];
+  crossProjectForced?: true;
 } | {
   ok: false;
   error: string;
@@ -587,6 +590,7 @@ export function resolveTarget(
   from: string,
   to: string,
   preResolvedFromRecord?: SessionRecord | null | 'ambiguous',
+  options?: { force?: boolean },
 ): ResolveResult {
   const allSessions = listSessions();
   const fromRecord = preResolvedFromRecord !== undefined
@@ -624,6 +628,9 @@ export function resolveTarget(
   const availableNames = siblings.map((s) => s.label || s.name);
 
   if (to === '*' || to === '--all') {
+    if (options?.force) {
+      return { ok: false, error: '--force cannot be combined with --all broadcast', available: availableNames };
+    }
     const targets = siblings.slice(0, MAX_BROADCAST_RECIPIENTS);
     if (targets.length === 0) {
       return { ok: false, error: 'no sibling sessions found', available: availableNames };
@@ -647,6 +654,52 @@ export function resolveTarget(
   if (byType.length === 1) return { ok: true, targets: [byType[0]] };
   if (byType.length > 1) {
     return { ok: false, error: `ambiguous target "${to}" matches ${byType.length} sessions by agent type`, available: availableNames };
+  }
+
+  // 4. Cross-project detection & explicit --force exact-name resolution
+  const callerProjectName = resolveEffectiveProjectName(fromRecord, allSessions);
+  const crossProjectExact = allSessions.find((s) => (
+    s.name !== fromRecord.name
+    && s.state !== 'stopped'
+    && !isExecutionClone(s)
+    && isDiscoverableInterAgentSession(s)
+    && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
+    && s.name === to
+  ));
+  const crossProjectRestrictedExact = !crossProjectExact
+    ? allSessions.some((s) => (
+        s.name !== fromRecord.name
+        && s.state !== 'stopped'
+        && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
+        && s.name === to
+        && (isExecutionClone(s) || !isDiscoverableInterAgentSession(s))
+      ))
+    : false;
+  const crossProjectFuzzy = !crossProjectExact
+    ? allSessions.some((s) => (
+        s.name !== fromRecord.name
+        && s.state !== 'stopped'
+        && !isExecutionClone(s)
+        && isDiscoverableInterAgentSession(s)
+        && resolveEffectiveProjectName(s, allSessions) !== callerProjectName
+        && ((s.label && s.label.toLowerCase() === to.toLowerCase()) || s.agentType === to)
+      ))
+    : false;
+
+  if (options?.force === true) {
+    if (crossProjectExact) {
+      return { ok: true, targets: [crossProjectExact], crossProjectForced: true };
+    }
+    if (crossProjectRestrictedExact) {
+      return { ok: false, error: 'cross-project --force cannot target execution clones or internal sessions', available: availableNames };
+    }
+    if (crossProjectFuzzy) {
+      return { ok: false, error: 'cross-project --force requires an exact session name; label and agentType matching are not allowed across projects', available: availableNames };
+    }
+  } else if (crossProjectExact || crossProjectFuzzy) {
+    return { ok: false, error: crossProjectRejectionHintCli(to), available: availableNames };
+  } else if (crossProjectRestrictedExact) {
+    return { ok: false, error: `target "${to}" is outside the caller project`, available: availableNames };
   }
 
   return { ok: false, error: `target "${to}" not found`, available: availableNames };
@@ -836,6 +889,7 @@ interface SendRequest {
   context?: string;
   depth?: number;
   reply?: boolean;
+  force?: boolean;
   /** Only meaningful on SEND_COMMAND_HOOK_PATH; rejected on `/send` (see handleSend). */
   command?: boolean;
   deliveryMode?: MemoryMcpSendDeliveryMode;
@@ -929,13 +983,26 @@ async function handleSend(
       ? 'ambiguous'
       : null;
 
+  if (body.force === true && (to === '*' || to === '--all' || body.supervision !== undefined)) {
+    return { status: 400, body: { ok: false, error: '--force requires one exact non-supervised target session' } };
+  }
+
   // Resolve target
-  const result = resolveTarget(canonicalFrom, to, resolvedSenderArg);
+  const result = resolveTarget(canonicalFrom, to, resolvedSenderArg, { force: body.force === true });
   if (!result.ok) {
     return { status: 404, body: { ok: false, error: result.error, available: result.available } };
   }
   if (body.supervision && result.targets.length !== 1) {
     return { status: 400, body: { ok: false, error: 'supervision binding requires one exact target' } };
+  }
+  if (result.crossProjectForced) {
+    if (message.trim() === '/stop') {
+      return { status: 403, body: { ok: false, error: 'cross-project --force cannot be used with /stop' } };
+    }
+    logger.info(
+      { from: canonicalFrom, target: result.targets[0]?.name, commandMode },
+      'Cross-project hook send allowed via --force',
+    );
   }
 
   // Transport command liveness mandate (CLAUDE.md): `/stop` is a CONTROL

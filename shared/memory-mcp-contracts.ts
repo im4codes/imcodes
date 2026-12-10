@@ -3,6 +3,7 @@ import { TASK_PAIR_MAX_DEPENDENCIES, TASK_PAIR_PAUSE_MODES } from './task-pair-s
 import { TASK_PAIR_TITLE_ACCESS_MAX_USERS, TASK_PAIR_TITLE_ACCESS_MAX_USER_CHARS } from './task-pair-title-access.js';
 import { MCP_ERROR_REASONS, isRecoverableMcpErrorReason, type MCPErrorReason } from './memory-mcp-errors.js';
 import { SEND_COMMAND_DESCRIPTION } from './send-command-mode.js';
+import { CROSS_PROJECT_FORCE_DESCRIPTION } from './cross-project-send.js';
 import { MEMORY_FEATURE_FLAGS_BY_NAME } from './feature-flags.js';
 import { MCP_FEATURE_FLAGS_BY_NAME } from './memory-mcp-feature-flags.js';
 import { MEMORY_MCP_SOURCE_FIELDS } from './memory-mcp-provenance.js';
@@ -588,6 +589,7 @@ const SEND_MESSAGE_INPUT_SCHEMA = objectSchema({
     description: 'automatic-supervision metadata (requires reply=true, exact target, no broadcast/clone).',
   },
   broadcast: booleanSchema('Send to all siblings in project (only when asked for every/all sessions).'),
+  force: booleanSchema(CROSS_PROJECT_FORCE_DESCRIPTION),
   idempotencyKey: stringSchema(`Retry key (${MEMORY_MCP_CAPS.SEND_MESSAGE_IDEMPOTENCY_WINDOW_MS} ms dedup window).`),
   clone: {
     ...objectSchema({
