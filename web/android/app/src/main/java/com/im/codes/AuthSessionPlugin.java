@@ -29,17 +29,24 @@ public class AuthSessionPlugin extends Plugin {
     private PluginCall pendingCall;
     private String callbackScheme;
     private boolean callbackReceived;
+    private int callGeneration;
 
     @PluginMethod
     public void start(PluginCall call) {
         String url = call.getString("url");
-        callbackScheme = call.getString("callbackScheme");
+        String nextScheme = call.getString("callbackScheme");
 
-        if (url == null || callbackScheme == null) {
+        if (url == null || nextScheme == null) {
             call.reject("Missing url or callbackScheme", ERROR_MISSING_PARAMETERS);
             return;
         }
 
+        if (pendingCall != null) {
+            rejectPendingCall("Superseded by new authentication request", ERROR_USER_CANCELLED);
+        }
+
+        callGeneration += 1;
+        callbackScheme = nextScheme;
         pendingCall = call;
         callbackReceived = false;
 
@@ -49,8 +56,12 @@ public class AuthSessionPlugin extends Plugin {
             return;
         }
 
-        pendingCall = null;
-        callbackReceived = false;
+        if (pendingCall == call) {
+            pendingCall = null;
+            callbackScheme = null;
+            callbackReceived = false;
+            callGeneration += 1;
+        }
         call.reject("No browser available for authentication", ERROR_NO_BROWSER_AVAILABLE);
     }
 
@@ -88,7 +99,9 @@ public class AuthSessionPlugin extends Plugin {
         if (pendingCall != null) {
             PluginCall currentCall = pendingCall;
             pendingCall = null;
+            callbackScheme = null;
             callbackReceived = false;
+            callGeneration += 1;
             currentCall.reject(message, code);
         }
     }
@@ -99,11 +112,14 @@ public class AuthSessionPlugin extends Plugin {
     public void handleCallback(Uri uri) {
         if (pendingCall == null) return;
         if (uri != null && uri.getScheme() != null && uri.getScheme().equals(callbackScheme)) {
+            PluginCall currentCall = pendingCall;
             callbackReceived = true;
+            pendingCall = null;
+            callbackScheme = null;
+            callGeneration += 1;
             JSObject ret = new JSObject();
             ret.put("url", uri.toString());
-            pendingCall.resolve(ret);
-            pendingCall = null;
+            currentCall.resolve(ret);
             callbackReceived = false;
         }
     }
@@ -116,9 +132,14 @@ public class AuthSessionPlugin extends Plugin {
         super.handleOnResume();
         // Give a small delay — if handleCallback fires from onNewIntent, it will
         // resolve before this timer. If user just pressed back, we reject.
-        if (pendingCall != null && !callbackReceived) {
+        final PluginCall currentCall = pendingCall;
+        final int currentGeneration = callGeneration;
+        if (currentCall != null && !callbackReceived) {
+            if (getBridge() == null || getBridge().getWebView() == null) {
+                return;
+            }
             getBridge().getWebView().postDelayed(() -> {
-                if (pendingCall != null && !callbackReceived) {
+                if (pendingCall == currentCall && callGeneration == currentGeneration && !callbackReceived) {
                     rejectPendingCall("Authentication cancelled", ERROR_USER_CANCELLED);
                 }
             }, CALLBACK_TIMEOUT_MS);

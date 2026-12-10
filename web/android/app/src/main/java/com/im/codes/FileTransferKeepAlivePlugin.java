@@ -12,18 +12,22 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 /**
  * Capacitor plugin bridging active WebView uploads to FileTransferForegroundService
  * and keeping WebView JS timers running while backgrounded during an upload.
  */
 @CapacitorPlugin(name = "FileTransferKeepAlive")
 public class FileTransferKeepAlivePlugin extends Plugin {
+    private static final AtomicInteger KEEP_ALIVE_GENERATION = new AtomicInteger(0);
     private static volatile boolean keepAliveActive = false;
 
     @PluginMethod
     public void start(PluginCall call) {
         Context context = getContext();
         if (context == null) {
+            keepAliveActive = false;
             JSObject ret = new JSObject();
             ret.put("started", false);
             call.resolve(ret);
@@ -31,13 +35,28 @@ public class FileTransferKeepAlivePlugin extends Plugin {
         }
         String title = call.getString("title");
         String text = call.getString("text");
-        keepAliveActive = true;
+        final int startGen = KEEP_ALIVE_GENERATION.incrementAndGet();
 
         Runnable startTask = () -> {
-            resumeWebViewTimers(getBridge());
+            if (KEEP_ALIVE_GENERATION.get() != startGen) {
+                JSObject ret = new JSObject();
+                ret.put("started", false);
+                call.resolve(ret);
+                return;
+            }
             boolean started = FileTransferForegroundService.start(context, title, text);
+            boolean active = started && KEEP_ALIVE_GENERATION.get() == startGen;
+            if (active) {
+                keepAliveActive = true;
+                resumeWebViewTimers(getBridge());
+            } else {
+                keepAliveActive = false;
+                if (started) {
+                    FileTransferForegroundService.stop(context);
+                }
+            }
             JSObject ret = new JSObject();
-            ret.put("started", started);
+            ret.put("started", active);
             call.resolve(ret);
         };
 
@@ -50,6 +69,7 @@ public class FileTransferKeepAlivePlugin extends Plugin {
 
     @PluginMethod
     public void stop(PluginCall call) {
+        KEEP_ALIVE_GENERATION.incrementAndGet();
         keepAliveActive = false;
         Context context = getContext();
         if (context != null) {
@@ -75,6 +95,7 @@ public class FileTransferKeepAlivePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        KEEP_ALIVE_GENERATION.incrementAndGet();
         keepAliveActive = false;
         Context context = getContext();
         if (context != null) {

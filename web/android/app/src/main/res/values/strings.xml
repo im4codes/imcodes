@@ -13,6 +13,7 @@
     <string name="bg_push_notification_text_connecting">Connecting to push stream…</string>
     <string name="bg_push_notification_text_connected">Connected — receiving notifications</string>
     <string name="bg_push_notification_text_waiting_network">Waiting for network</string>
+    <string name="bg_push_notification_text_auth_error">Authentication expired — sign in again</string>
     <string name="notification_action_approve_recommended">Approve Recommended</string>
     <string name="notification_action_reply">Reply</string>
     <string name="notification_action_reply_hint">Type a reply…</string>

@@ -6,6 +6,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.util.Log;
@@ -27,6 +29,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 @CapacitorPlugin(name = "ShareReceiver")
 public class ShareReceiverPlugin extends Plugin {
@@ -35,6 +39,12 @@ public class ShareReceiverPlugin extends Plugin {
 
     private static final List<JSObject> PENDING_SHARES = new ArrayList<>();
     private static WeakReference<ShareReceiverPlugin> activeInstanceRef = new WeakReference<>(null);
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    private static final ExecutorService SHARE_EXECUTOR = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "imcodes-share-reader");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     @Override
     public void load() {
@@ -104,6 +114,33 @@ public class ShareReceiverPlugin extends Plugin {
         intent.removeExtra(Intent.EXTRA_TEXT);
         intent.setClipData(null);
 
+        boolean hasText = sharedText != null && !sharedText.isEmpty();
+        if (uris.isEmpty() && !hasText) {
+            return false;
+        }
+
+        if (uris.isEmpty()) {
+            JSObject payload = new JSObject();
+            payload.put("id", UUID.randomUUID().toString());
+            payload.put("files", new JSArray());
+            payload.put("text", sharedText);
+            dispatchOrEnqueue(payload);
+            return true;
+        }
+
+        final Context appContext = context.getApplicationContext() != null
+                ? context.getApplicationContext()
+                : context;
+        final List<Uri> uriSnapshot = new ArrayList<>(uris);
+        SHARE_EXECUTOR.execute(() -> processShareUris(appContext, uriSnapshot, sharedText, hasText));
+        return true;
+    }
+
+    private static void processShareUris(
+            Context context,
+            List<Uri> uris,
+            String sharedText,
+            boolean hasText) {
         JSArray filesArray = new JSArray();
         String errorCode = null;
         long totalBytesRead = 0L;
@@ -127,8 +164,7 @@ public class ShareReceiverPlugin extends Plugin {
                 boolean tooLarge = false;
                 while ((read = in.read(buffer)) != -1) {
                     fileBytes += read;
-                    totalBytesRead += read;
-                    if (fileBytes > MAX_SHARE_BYTES || totalBytesRead > MAX_SHARE_BYTES) {
+                    if (fileBytes > MAX_SHARE_BYTES || totalBytesRead + fileBytes > MAX_SHARE_BYTES) {
                         tooLarge = true;
                         break;
                     }
@@ -139,13 +175,14 @@ public class ShareReceiverPlugin extends Plugin {
                     continue;
                 }
                 byte[] bytes = out.toByteArray();
+                totalBytesRead += bytes.length;
                 JSObject fileObj = new JSObject();
                 fileObj.put("name", meta.name);
                 fileObj.put("mimeType", meta.mimeType);
                 fileObj.put("size", bytes.length);
                 fileObj.put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP));
                 filesArray.put(fileObj);
-            } catch ( Throwable t ) {
+            } catch (Throwable t) {
                 Log.w(TAG, "Failed to read shared URI: " + uri, t);
                 if (errorCode == null) {
                     errorCode = "read_failed";
@@ -153,9 +190,8 @@ public class ShareReceiverPlugin extends Plugin {
             }
         }
 
-        boolean hasText = sharedText != null && !sharedText.isEmpty();
         if (filesArray.length() == 0 && !hasText && errorCode == null) {
-            return false;
+            return;
         }
 
         JSObject payload = new JSObject();
@@ -168,8 +204,7 @@ public class ShareReceiverPlugin extends Plugin {
             payload.put("error", errorCode);
         }
 
-        dispatchOrEnqueue(payload);
-        return true;
+        MAIN_HANDLER.post(() -> dispatchOrEnqueue(payload));
     }
 
     private static void dispatchOrEnqueue(JSObject payload) {

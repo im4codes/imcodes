@@ -16,6 +16,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -70,6 +71,7 @@ public class BackgroundPushService extends Service {
     private static final String STATUS_CHANNEL_ID = "imcodes_bg_push_status";
     private static final String ALERTS_CHANNEL_ID = "imcodes_bg_push_alerts";
     private static final int STATUS_NOTIFICATION_ID = 4201;
+    private static final int AUTH_ERROR_NOTIFICATION_ID = 5099;
     private static final int ALERT_NOTIFICATION_BASE_ID = 5100;
 
     private static final int CONNECT_TIMEOUT_MS = 15_000;
@@ -197,6 +199,7 @@ public class BackgroundPushService extends Service {
         }
         PushReplyAuthPlugin.clearSavedAuth(context);
         ACTIVE_SERVICE_GENERATION.incrementAndGet();
+        cancelAuthErrorNotification(context);
         prefs(context).edit()
                 .putBoolean(KEY_ENABLED, false)
                 .remove(KEY_API_KEY)
@@ -229,6 +232,7 @@ public class BackgroundPushService extends Service {
         }
 
         ensureNotificationChannels();
+        cancelAuthErrorNotification(this);
         activeInstance = this;
         stopped = false;
         final int serviceGen = ACTIVE_SERVICE_GENERATION.get();
@@ -276,11 +280,13 @@ public class BackgroundPushService extends Service {
         }
         stopped = true;
         serviceRunning = false;
-        currentConnectionState = STATE_STOPPED;
+        boolean preserveAuthError = STATE_AUTH_ERROR.equals(currentConnectionState) && isEnabled(this);
+        String destroyedState = preserveAuthError ? STATE_AUTH_ERROR : STATE_STOPPED;
+        currentConnectionState = destroyedState;
         unregisterNetworkCallback();
         stopWorker();
         stopForegroundCompat();
-        BackgroundPushPlugin.notifyStateChanged(STATE_STOPPED, false);
+        BackgroundPushPlugin.notifyStateChanged(destroyedState, false);
         super.onDestroy();
     }
 
@@ -381,7 +387,7 @@ public class BackgroundPushService extends Service {
                 if (status == 401 || status == 403) {
                     if (isActiveGeneration(myServiceGen, myWorkerGen)) {
                         Log.w(TAG, "Push stream authentication rejected with HTTP " + status);
-                        updateConnectionState(myServiceGen, myWorkerGen, STATE_AUTH_ERROR);
+                        handleAuthError(myServiceGen, myWorkerGen);
                     }
                     break;
                 }
@@ -717,6 +723,8 @@ public class BackgroundPushService extends Service {
                     : getString(R.string.bg_push_notification_text_connected);
         } else if (STATE_WAITING_NETWORK.equals(connState)) {
             text = getString(R.string.bg_push_notification_text_waiting_network);
+        } else if (STATE_AUTH_ERROR.equals(connState)) {
+            text = getString(R.string.bg_push_notification_text_auth_error);
         } else {
             text = getString(R.string.bg_push_notification_text_connecting);
         }
@@ -752,6 +760,67 @@ public class BackgroundPushService extends Service {
         }
         if (changed) {
             BackgroundPushPlugin.notifyStateChanged(nextState, serviceRunning);
+        }
+    }
+
+    private void handleAuthError(int myServiceGen, int myWorkerGen) {
+        if (!isActiveGeneration(myServiceGen, myWorkerGen)) {
+            return;
+        }
+        updateConnectionState(myServiceGen, myWorkerGen, STATE_AUTH_ERROR);
+        postAuthErrorNotification();
+        new Handler(Looper.getMainLooper()).post(() -> {
+            if (isActiveGeneration(myServiceGen, myWorkerGen)) {
+                stopForegroundAndSelf(-1);
+                BackgroundPushPlugin.notifyStateChanged(STATE_AUTH_ERROR, false);
+            }
+        });
+    }
+
+    private void postAuthErrorNotification() {
+        try {
+            NotificationManager manager = getSystemService(NotificationManager.class);
+            if (manager == null) {
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            Intent launchIntent = new Intent(this, MainActivity.class);
+            launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            int pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                pendingFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
+            PendingIntent contentIntent = PendingIntent.getActivity(
+                    this, AUTH_ERROR_NOTIFICATION_ID, launchIntent, pendingFlags);
+            Notification alert = new NotificationCompat.Builder(this, ALERTS_CHANNEL_ID)
+                    .setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle(getString(R.string.bg_push_notification_title))
+                    .setContentText(getString(R.string.bg_push_notification_text_auth_error))
+                    .setAutoCancel(true)
+                    .setPriority(NotificationCompat.PRIORITY_HIGH)
+                    .setContentIntent(contentIntent)
+                    .build();
+            manager.notify(AUTH_ERROR_NOTIFICATION_ID, alert);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Unable to post auth error notification", e);
+        }
+    }
+
+    private static void cancelAuthErrorNotification(@Nullable Context context) {
+        if (context == null) {
+            return;
+        }
+        try {
+            NotificationManager manager = context.getSystemService(NotificationManager.class);
+            if (manager != null) {
+                manager.cancel(AUTH_ERROR_NOTIFICATION_ID);
+            }
+        } catch (RuntimeException ignored) {
+            // ignore
         }
     }
 

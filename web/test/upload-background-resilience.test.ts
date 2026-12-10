@@ -380,4 +380,61 @@ describe('background transfer keepalive and cross-lifecycle HTTP resume', () => 
     await keepalive.flushBackgroundTransferKeepAliveForTests();
     expect(capacitorState.stopMock).toHaveBeenCalledTimes(2);
   });
+
+  it('keeps nativeStarted false on start({ started: false }) or rejection, avoids spurious stop, and recovers on next upload', async () => {
+    const keepalive = await import('../src/background-transfer-keepalive.js');
+    keepalive.resetBackgroundTransferKeepAliveForTests();
+    capacitorState.native = true;
+    capacitorState.platform = 'android';
+
+    // 1) start() returns { started: false } (e.g. Android 12+ background FGS restriction)
+    capacitorState.startMock.mockResolvedValueOnce({ started: false });
+    const r1 = keepalive.acquireBackgroundTransferKeepAlive();
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.startMock).toHaveBeenCalledTimes(1);
+    r1();
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.stopMock).not.toHaveBeenCalled();
+
+    // Next foreground upload can start cleanly because nativeStarted was not stuck true
+    const r2 = keepalive.acquireBackgroundTransferKeepAlive();
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.startMock).toHaveBeenCalledTimes(2);
+    r2();
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.stopMock).toHaveBeenCalledTimes(1);
+
+    // 2) start() rejects
+    capacitorState.startMock.mockRejectedValueOnce(new Error('fgs-not-allowed'));
+    const r3 = keepalive.acquireBackgroundTransferKeepAlive();
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.startMock).toHaveBeenCalledTimes(3);
+    r3();
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.stopMock).toHaveBeenCalledTimes(1);
+
+    // 3) Release while start() is in-flight and then resolves { started: false } must not call stop()
+    let resolveInFlight: ((v: { started: boolean }) => void) | null = null;
+    let markEntered: (() => void) | null = null;
+    const entered = new Promise<void>((resolve) => { markEntered = resolve; });
+    capacitorState.startMock.mockImplementationOnce(() => {
+      markEntered?.();
+      return new Promise<{ started: boolean }>((resolve) => { resolveInFlight = resolve; });
+    });
+    const r4 = keepalive.acquireBackgroundTransferKeepAlive();
+    await entered;
+    expect(capacitorState.startMock).toHaveBeenCalledTimes(4);
+    r4();
+    resolveInFlight?.({ started: false });
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.stopMock).toHaveBeenCalledTimes(1);
+
+    // Recovery after failed in-flight start
+    const r5 = keepalive.acquireBackgroundTransferKeepAlive();
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.startMock).toHaveBeenCalledTimes(5);
+    r5();
+    await keepalive.flushBackgroundTransferKeepAliveForTests();
+    expect(capacitorState.stopMock).toHaveBeenCalledTimes(2);
+  });
 });

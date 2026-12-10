@@ -71,6 +71,7 @@ public class MainActivity extends BridgeActivity {
         }
         ShareReceiverPlugin.handleShareIntent(this, getIntent());
         BackgroundPushPlugin.handleNotificationIntent(getIntent());
+        handleAuthCallbackIntent(getIntent());
     }
 
     @Override
@@ -95,6 +96,10 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         // Forward deep link callbacks to AuthSessionPlugin
+        handleAuthCallbackIntent(intent);
+    }
+
+    private void handleAuthCallbackIntent(Intent intent) {
         if (intent == null) {
             return;
         }

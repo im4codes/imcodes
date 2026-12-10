@@ -55,11 +55,17 @@ async function reconcileNativeKeepAlive(gen: number): Promise<void> {
       if (activeTransferCount === 0 || !isKeepAliveSupportedNative()) {
         return;
       }
-      nativeStarted = true;
       try {
-        await plugin.start({ ...currentLabels });
+        const res = await plugin.start({ ...currentLabels });
+        if (gen !== stateGeneration) return;
+        nativeStarted = Boolean(res?.started);
       } catch {
-        // Ignore native plugin start errors; loop re-checks activeTransferCount next.
+        if (gen !== stateGeneration) return;
+        nativeStarted = false;
+      }
+      if (!nativeStarted) {
+        // Start failed or was declined; exit this pass cleanly rather than looping infinitely.
+        return;
       }
       continue;
     }
