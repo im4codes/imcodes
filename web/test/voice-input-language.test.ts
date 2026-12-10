@@ -462,7 +462,7 @@ describe('bounded offline cumulative committed + unfixed snapshots', () => {
       ['第一句。第二句结尾错', false], ['第一句。第二句结尾', false], ['第一句。第二句结尾', true],
     ]);
   });
-  it('holds a restart behind stop flush, then rejects old partial/final callbacks', async () => {
+  it('immediately aborts an in-flight stop flush on restart and rejects old partial/final callbacks', async () => {
     const previous = vi.fn(), next = vi.fn();
     await input.startListening(previous);
     const oldPartial = bridges.streaming.listeners.partialResults;
@@ -473,13 +473,20 @@ describe('bounded offline cumulative committed + unfixed snapshots', () => {
     });
     const stop = input.stopListening();
     const restart = input.startListening(next);
-    await Promise.resolve();
-    expect(bridges.streaming.start).toHaveBeenCalledTimes(1);
+    expect(await restart).toBe(true);
+    expect(bridges.streaming.start).toHaveBeenCalledTimes(2);
+    expect(input.isListening()).toBe(true);
     oldPartial({ matches: ['locked sentence. final shor'] });
-    release(); await stop; expect(await restart).toBe(true);
-    expect(previous).toHaveBeenLastCalledWith('locked sentence. final short tail', true);
+    expect(previous).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    release();
+    await stop;
+    expect(previous).not.toHaveBeenCalled();
     expect(next).not.toHaveBeenCalled();
     oldPartial({ matches: ['old capture'], isFinal: true });
+    expect(previous).not.toHaveBeenCalled();
+    expect(next).not.toHaveBeenCalled();
+    expect(input.isListening()).toBe(true);
     bridges.streaming.listeners.partialResults({ matches: ['new capture'] });
     expect(next.mock.calls).toEqual([['new capture', false]]);
   });
