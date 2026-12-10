@@ -196,9 +196,41 @@ describe('AtPicker — machine group tabs, arrow switching & remembered group', 
     expect(loadMachineGroup()).toBe(MACHINE_GROUP_ALL);
 
     // Selecting by ArrowDown + Enter selects from the active visible group (Ops Box).
+    const listbox = container.querySelector('[role="listbox"]') as HTMLElement;
+    expect(listbox).not.toBeNull();
+    expect(container.querySelector('[role="tablist"]')?.closest('[role="listbox"]')).toBeNull();
+    expect(container.querySelector('button[type="button"]')?.closest('[role="listbox"]')).toBeNull();
+    const machineOptions = Array.from(listbox.querySelectorAll('[role="option"]'));
+    expect(machineOptions).toHaveLength(3);
+    expect(machineOptions[0]?.getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(machineOptions[0]?.getAttribute('aria-selected')).toBe('false');
+    expect(machineOptions[1]?.getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(document, { key: 'Enter' });
     expect(onSelectMachine).toHaveBeenCalledWith('1000000002', 'Ops Box');
+  });
+
+  it('allows focused Back button Enter/Space/Tab without selecting a machine', async () => {
+    activeMachineList = groupedMachines;
+    const onSelectMachine = vi.fn();
+    const { container } = render(<AtPicker {...baseProps({ onSelectMachine })} />);
+    openMachineCategory(container);
+    await waitFor(() => expect(container.textContent).toContain('Mine Box'));
+
+    const backBtn = container.querySelector('button[type="button"][data-at-picker-back="true"]') as HTMLButtonElement;
+    expect(backBtn).not.toBeNull();
+    backBtn.focus();
+    expect(document.activeElement).toBe(backBtn);
+
+    for (const key of ['Enter', ' ', 'Tab', 'ArrowDown']) {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      backBtn.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(onSelectMachine).not.toHaveBeenCalled();
+
+    fireEvent.click(backBtn);
+    expect(container.textContent).toContain('machine.category_desc');
   });
 
   it('prevents blur on chip mousedown, switches on click, filters within group, and handles empty results safely', async () => {

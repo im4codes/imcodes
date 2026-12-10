@@ -108,6 +108,37 @@ describe('AtPicker — 别名 category', () => {
     // The resolved value must never be rendered in the picker.
     expect(container.textContent).not.toContain('ssh root@host');
     expect(container.textContent).not.toContain('10.0.0.9');
+
+    const listbox = container.querySelector('[role="listbox"]') as HTMLElement;
+    expect(listbox).not.toBeNull();
+    expect(container.querySelector('button[type="button"]')?.closest('[role="listbox"]')).toBeNull();
+    const options = Array.from(listbox.querySelectorAll('[role="option"]'));
+    expect(options).toHaveLength(2);
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false']);
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true']);
+  });
+
+  it('allows focused Back button Enter/Space/Tab without selecting an alias', async () => {
+    const onSelectAlias = vi.fn();
+    const { container } = render(<AtPicker {...baseProps({ onSelectAlias })} />);
+    openAliasCategory(container);
+    await waitFor(() => expect(container.textContent).toContain('deploy'));
+
+    const backBtn = container.querySelector('button[type="button"][data-at-picker-back="true"]') as HTMLButtonElement;
+    expect(backBtn).not.toBeNull();
+    backBtn.focus();
+    expect(document.activeElement).toBe(backBtn);
+
+    for (const key of ['Enter', ' ', 'Tab', 'ArrowDown']) {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      backBtn.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(onSelectAlias).not.toHaveBeenCalled();
+
+    fireEvent.click(backBtn);
+    expect(container.textContent).toContain('alias.category_desc');
   });
 
   it('filters aliases by description text via the inline query', async () => {
