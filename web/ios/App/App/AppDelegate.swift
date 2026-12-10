@@ -24,6 +24,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private let webContentCrashTracker = WebContentTerminationTracker()
     private var keyboardObserverTokens: [NSObjectProtocol] = []
     private var windowBoundsObservation: NSKeyValueObservation?
+    private var webViewScrollOffsetObservation: NSKeyValueObservation?
+    private var isResettingWebViewScrollOffset = false
     private var observedWindowId: ObjectIdentifier?
     private var lastKeyboardScreenFrame: CGRect?
     private var lastMacBottomInsetPt: Double = 0
@@ -41,6 +43,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             NotificationCenter.default.removeObserver(token)
         }
         windowBoundsObservation?.invalidate()
+        webViewScrollOffsetObservation?.invalidate()
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
@@ -616,6 +619,51 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         guard #available(iOS 14.0, *) else { return }
         Self.ensureInputChromeSuppressedIfNeeded(for: webView)
         webView?.scrollView.keyboardDismissMode = .interactive
+        self.configureOuterScrollViewLock(for: webView)
+    }
+
+    static func shouldLockOuterWebViewScroll(isMacDesktop: Bool) -> Bool {
+        !isMacDesktop
+    }
+
+    /// Locks the root `WKWebView.scrollView` against vertical panning/rubber-banding on iPhone/iPad
+    /// without replacing `scrollView.delegate` (owned by WKWebView/Capacitor), keeping child scroll
+    /// containers (`.chat-view`, `.mobile-sidebar-body`) and Mac hosts unaffected.
+    private func configureOuterScrollViewLock(for webView: WKWebView?) {
+        guard let webView else { return }
+        guard Self.shouldLockOuterWebViewScroll(isMacDesktop: Self.currentMacHostFlags().isMacDesktop) else {
+            webViewScrollOffsetObservation?.invalidate()
+            webViewScrollOffsetObservation = nil
+            return
+        }
+        let scrollView = webView.scrollView
+        scrollView.bounces = false
+        scrollView.alwaysBounceVertical = false
+        scrollView.alwaysBounceHorizontal = false
+        scrollView.isScrollEnabled = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        if abs(scrollView.contentOffset.x) > 0.5 || abs(scrollView.contentOffset.y) > 0.5 {
+            isResettingWebViewScrollOffset = true
+            scrollView.contentOffset = .zero
+            isResettingWebViewScrollOffset = false
+        }
+        webViewScrollOffsetObservation?.invalidate()
+        webViewScrollOffsetObservation = scrollView.observe(\.contentOffset, options: [.new]) { [weak self, weak scrollView] _, _ in
+            guard let self, let scrollView, !self.isResettingWebViewScrollOffset else { return }
+            guard Self.shouldLockOuterWebViewScroll(isMacDesktop: Self.currentMacHostFlags().isMacDesktop) else { return }
+            guard abs(scrollView.contentOffset.x) > 0.5 || abs(scrollView.contentOffset.y) > 0.5 else { return }
+            let reset = {
+                guard !self.isResettingWebViewScrollOffset else { return }
+                self.isResettingWebViewScrollOffset = true
+                defer { self.isResettingWebViewScrollOffset = false }
+                scrollView.contentOffset = .zero
+            }
+            if Thread.isMainThread {
+                reset()
+            } else {
+                DispatchQueue.main.async(execute: reset)
+            }
+        }
     }
 
     private final class MacEmptyInputAccessoryView: UIView {

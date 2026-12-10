@@ -205,6 +205,16 @@ describe('mac-input-inset unit & boundary behavior', () => {
     expect(source).toContain('UITextView.textDidBeginEditingNotification');
     expect(source).toContain('window.__IMCODES_MAC_BOTTOM_INSET__');
     expect(source).toContain("CustomEvent('imcodes:mac-bottom-inset'");
+    expect(source).toContain('static func shouldLockOuterWebViewScroll(isMacDesktop: Bool) -> Bool');
+    expect(source).toContain('private func configureOuterScrollViewLock(for webView: WKWebView?)');
+    expect(source).toContain('scrollView.keyboardDismissMode = .interactive');
+    expect(source).toContain('scrollView.bounces = false');
+    expect(source).toContain('scrollView.alwaysBounceVertical = false');
+    expect(source).toContain('scrollView.alwaysBounceHorizontal = false');
+    expect(source).toContain('scrollView.isScrollEnabled = false');
+    expect(source).toContain('scrollView.contentInsetAdjustmentBehavior = .never');
+    expect(source).toContain('scrollView.observe(\\.contentOffset');
+    expect(source).toContain('webViewScrollOffsetObservation?.invalidate()');
 
     // Strictly forbid private API reflection / selectors and KVC setValue(_:forKey:)
     expect(source).not.toMatch(/NSClassFromString|NSSelectorFromString|\bSelector\s*\(|\bperform\s*\(|value\(forKey:|setValue\([^)]*forKey(?:Path)?\s*:|_UI|_WK/);

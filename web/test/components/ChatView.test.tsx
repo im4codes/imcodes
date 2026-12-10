@@ -5075,6 +5075,72 @@ describe('ChatView', () => {
     }
   });
 
+  it('ignores offsetTop-only visualViewport.scroll jitter during active touch upward drag when keyboard is open', async () => {
+    const initialEvents = Array.from({ length: 6 }, (_, i) => ({
+      eventId: `kb-touch-jitter-${i}`,
+      type: i % 2 === 0 ? 'user.message' : 'assistant.text',
+      ts: 2500 + i,
+      payload: { text: `jitter message ${i}` },
+    })) as any;
+
+    const textarea = document.createElement('textarea');
+    document.body.appendChild(textarea);
+
+    const { container } = render(
+      <ChatView
+        events={initialEvents}
+        loading={false}
+        sessionId="deck_kb_touch_jitter"
+      />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+
+    let clientHeightValue = 600;
+    let scrollHeightValue = 1400;
+    let scrollTopValue = 800;
+
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, get: () => clientHeightValue });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (v: number) => { scrollTopValue = v; },
+    });
+
+    try {
+      await waitFor(() => {
+        expect(scrollTopValue).toBe(800);
+      });
+
+      textarea.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      visualViewportMock.height = 480;
+      clientHeightValue = 400;
+      emitVisualViewport('resize');
+      await new Promise((r) => setTimeout(r, 40));
+
+      fireEvent.touchStart(scrollEl, { touches: [{ clientY: 200 }] });
+      fireEvent.touchMove(scrollEl, { touches: [{ clientY: 270 }] });
+      scrollTopValue = 260;
+      scrollEl.dispatchEvent(new Event('scroll'));
+
+      // Simulated outer WKWebView / visualViewport offsetTop jitter mid-drag at unchanged vv.height
+      (visualViewportMock as { offsetTop?: number }).offsetTop = 12;
+      emitVisualViewport('scroll');
+      (visualViewportMock as { offsetTop?: number }).offsetTop = 36;
+      emitVisualViewport('scroll');
+      await new Promise((r) => setTimeout(r, 40));
+
+      fireEvent.touchEnd(scrollEl, { touches: [] });
+      await new Promise((r) => setTimeout(r, 290));
+
+      expect(scrollTopValue).toBe(260);
+    } finally {
+      visualViewportMock.height = 800;
+      delete (visualViewportMock as { offsetTop?: number }).offsetTop;
+      textarea.remove();
+    }
+  });
+
   it('skips visualViewport/focusin listeners in preview mode and cleans up settle timers on unmount', async () => {
     const initialEvents = [
       {

@@ -5450,9 +5450,13 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
     const onViewportChange = (isResize: boolean) => {
       const nextHeight = vv.height;
       const nextOffsetTop = vv.offsetTop ?? 0;
-      if (isResize && nextHeight === prevHeight && nextOffsetTop === prevOffsetTop) return;
+      if (nextHeight === prevHeight && nextOffsetTop === prevOffsetTop) return;
+      if (!isResize && isTouchInteracting() && nextHeight === prevHeight) {
+        prevOffsetTop = nextOffsetTop;
+        return;
+      }
       suppressLoadOlder();
-      if (autoScrollRef.current || canRestoreReaderSnapshot()) {
+      if (!isTouchInteracting() && (autoScrollRef.current || canRestoreReaderSnapshot())) {
         viewportTransitionUntilRef.current = Date.now() + 600;
       }
       if (resizeRafId !== null) return;
@@ -5465,8 +5469,9 @@ function ChatViewImpl({ events: eventsProp, loading, refreshing = false, history
         if (!changed) return;
         prevHeight = latestHeight;
         prevOffsetTop = latestOffsetTop;
+        if (isTouchInteracting() && !heightChanged) return;
         reconcile(false, heightChanged);
-        if (autoScrollRef.current || canRestoreReaderSnapshot()) {
+        if (!isTouchInteracting() && (autoScrollRef.current || canRestoreReaderSnapshot())) {
           scheduleSettlePass();
         }
       });

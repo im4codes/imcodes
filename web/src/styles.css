@@ -1,7 +1,7 @@
 *, *::before, *::after { box-sizing: border-box; }
 .spinner { width: 28px; height: 28px; border: 3px solid #334155; border-top-color: #3b82f6; border-radius: 50%; animation: spin 0.8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-html, body, #app { margin: 0; padding: 0; height: 100%; width: 100%; overflow: hidden; touch-action: pan-x pan-y; }
+html, body, #app { margin: 0; padding: 0; height: 100%; width: 100%; overflow: hidden; touch-action: pan-x pan-y; overscroll-behavior: none; }
 /* position:fixed prevents iOS from scrolling the page when the virtual keyboard opens;
    100% text-size-adjust disables mobile WebKit/Blink font boosting on wrapped/folded chat blocks
    while keeping html.native-ios-mac's 115% override intact via inheritance and specificity. */
@@ -9021,7 +9021,7 @@ html.pro-unlocked .login-brand-logo {
 .sidebar-brand-group { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-shrink: 0; white-space: nowrap; }
 .mobile-sidebar-close { background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.12); border-radius: 7px; color: #94a3b8; font-size: 18px; cursor: pointer; padding: 4px; line-height: 1; }
 .mobile-sidebar-close:active { color: #f8fafc; border-color: rgba(255,255,255,0.26); background: rgba(255,255,255,0.14); }
-.mobile-sidebar-body { flex: 1; overflow-y: auto; min-height: 0; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent; scroll-behavior: smooth; }
+.mobile-sidebar-body { flex: 1; overflow-y: auto; overscroll-behavior-y: contain; min-height: 0; scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.22) transparent; scroll-behavior: smooth; }
 .mobile-sidebar-footer { flex-shrink: 0; padding: 8px 14px; border-top: 1px solid rgba(255,255,255,0.09); background: rgba(255,255,255,0.025); }
 .mobile-sidebar-daemon-status { display: flex; min-width: 0; align-items: center; gap: 6px; margin-bottom: 4px; color: #64748b; font-size: 11px; }
 .mobile-sidebar-daemon-status > :first-child { min-width: 0; overflow-wrap: anywhere; }
@@ -9061,7 +9061,7 @@ html.pro-unlocked .login-brand-logo {
   --chat-machine-chip-border: rgba(148, 163, 184, 0.24);
   --chat-machine-chip-bg: rgba(71, 85, 105, 0.18);
   --chat-machine-chip-color: #94a3b8;
-  flex: 1; overflow-y: auto; overflow-x: hidden; overscroll-behavior-x: none; touch-action: pan-y; padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: #6366f1 #1e293b; overflow-anchor: none;
+  flex: 1; overflow-y: auto; overflow-x: hidden; overscroll-behavior-x: none; overscroll-behavior-y: contain; touch-action: pan-y; padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; scrollbar-width: thin; scrollbar-color: #6366f1 #1e293b; overflow-anchor: none;
 }
 /* In sub-session cards `.subcard-preview` (parent) owns the scrollbar. If
    `.chat-view` ALSO scrolls (default rule above), every new event triggers

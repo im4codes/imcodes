@@ -3013,6 +3013,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       ) ?? window.innerHeight,
     );
     let scrollTimer: ReturnType<typeof setTimeout> | undefined;
+    let resetScrollRafId: number | null = null;
+    let prevVisualHeight: number | null = boundedVisualViewportHeight(
+      vv.height,
+      window.innerHeight,
+      document.documentElement.clientHeight,
+      getActiveCssZoom(),
+    );
+    const resetRootScroll = () => {
+      if (window.scrollY !== 0 || window.scrollX !== 0
+        || document.documentElement.scrollTop !== 0 || document.documentElement.scrollLeft !== 0
+        || document.body.scrollTop !== 0 || document.body.scrollLeft !== 0
+        || (vv.offsetTop || 0) > 0) {
+        window.scrollTo(0, 0);
+        document.body.scrollTop = 0;
+        document.documentElement.scrollTop = 0;
+      }
+    };
     const update = () => {
       const currentWidth = window.innerWidth;
       const shouldReset = shouldResetMobileKeyboardOnWidthTransition(lastViewportWidth, currentWidth, document.activeElement);
@@ -3031,6 +3048,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         cssZoom,
       );
       if (viewportHeight === null) return;
+      prevVisualHeight = viewportHeight;
       const viewportCssValue = `${Math.round(viewportHeight / cssZoom)}px`;
       if (document.documentElement.style.getPropertyValue('--vvh') !== viewportCssValue) {
         document.documentElement.style.setProperty('--vvh', viewportCssValue);
@@ -3045,6 +3063,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         hadKeyboardOpen,
       });
       baselineHeight = measured.baselineHeight;
+      // Reset any scroll/offset caused by keyboard opening on mobile — but ONLY
+      // when there is actually an offset to correct. Running scrollTo(0,0) on
+      // EVERY visualViewport resize (which includes IME candidate-bar toggles
+      // while composing) displaces the caret mid-typing. iOS can push
+      // vv.offsetTop > 0 even when scrollY is 0, so check both.
+      resetRootScroll();
       // Expose the soft-keyboard height so position:fixed overlays anchored to the
       // LAYOUT viewport (e.g. the QuickInputPanel alias editor, `.qp`) can lift
       // their bottom ABOVE the keyboard. Keep --kbh strictly from layout-vs-visual
@@ -3058,17 +3082,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       document.documentElement.classList.toggle('kb-open', kbOpen);
       document.documentElement.classList.toggle('input-focused', hideInputUi);
       document.documentElement.classList.toggle('subcard-input-focused', hideInputUi && subCardInputFocused);
-      // Reset any scroll/offset caused by keyboard opening on mobile — but ONLY
-      // when there is actually an offset to correct. Running scrollTo(0,0) on
-      // EVERY visualViewport resize (which includes IME candidate-bar toggles
-      // while composing) displaces the caret mid-typing. iOS can push
-      // vv.offsetTop > 0 even when scrollY is 0, so check both.
-      if (window.scrollY !== 0 || document.documentElement.scrollTop !== 0
-        || document.body.scrollTop !== 0 || (vv.offsetTop || 0) > 0) {
-        window.scrollTo(0, 0);
-        document.body.scrollTop = 0;
-        document.documentElement.scrollTop = 0;
-      }
       // Auto-scroll sidebar panel into view when viewport settles (keyboard done animating).
       // Debounced 100ms — resize fires multiple times during animation, we want the final one.
       if (kbOpen && inputFocused) {
@@ -3084,6 +3097,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
     const settledViewportUpdater = createSettledViewportUpdater(update);
     const scheduleUpdate = settledViewportUpdater.schedule;
+    const scheduleRootScrollReset = () => {
+      if (resetScrollRafId !== null) return;
+      resetScrollRafId = requestAnimationFrame(() => {
+        resetScrollRafId = null;
+        resetRootScroll();
+      });
+    };
+    const onViewportScroll = () => {
+      const viewportHeight = boundedVisualViewportHeight(
+        vv.height,
+        window.innerHeight,
+        document.documentElement.clientHeight,
+        getActiveCssZoom(),
+      );
+      if (viewportHeight !== null && viewportHeight !== prevVisualHeight) {
+        scheduleUpdate();
+        return;
+      }
+      if (window.scrollY !== 0 || window.scrollX !== 0
+        || document.documentElement.scrollTop !== 0 || document.documentElement.scrollLeft !== 0
+        || document.body.scrollTop !== 0 || document.body.scrollLeft !== 0
+        || (vv.offsetTop || 0) > 0) {
+        scheduleRootScrollReset();
+      }
+    };
     const onFocusIn = (e: FocusEvent) => {
       const el = e.target as HTMLElement | null;
       if (!el) return;
@@ -3110,7 +3148,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
     scheduleUpdate();
     vv.addEventListener('resize', scheduleUpdate);
-    vv.addEventListener('scroll', scheduleUpdate);
+    vv.addEventListener('scroll', onViewportScroll);
     window.addEventListener('resize', scheduleUpdate);
     window.addEventListener('orientationchange', scheduleUpdate);
     window.addEventListener('pageshow', scheduleUpdate);
@@ -3145,9 +3183,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const uninstallTapDismiss = installMobileKeyboardTapDismiss(document);
     return () => {
       settledViewportUpdater.cancel();
+      if (resetScrollRafId !== null) {
+        cancelAnimationFrame(resetScrollRafId);
+        resetScrollRafId = null;
+      }
       clearTimeout(scrollTimer);
       vv.removeEventListener('resize', scheduleUpdate);
-      vv.removeEventListener('scroll', scheduleUpdate);
+      vv.removeEventListener('scroll', onViewportScroll);
       window.removeEventListener('resize', scheduleUpdate);
       window.removeEventListener('orientationchange', scheduleUpdate);
       window.removeEventListener('pageshow', scheduleUpdate);

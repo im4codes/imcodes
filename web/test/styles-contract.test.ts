@@ -517,9 +517,14 @@ describe('styles.css regression contracts', () => {
     expect(subcardRule![0]).toMatch(/overflow-y:\s*auto/);
   });
 
-  it('.chat-view locks touch-action to pan-y and disables horizontal overscroll bounce for iOS edge swipe', () => {
+  it('.chat-view locks touch-action to pan-y and contains vertical/horizontal overscroll to prevent outer WKWebView jitter', () => {
+    const rootResetRule = cssWithoutComments.match(/html,\s*body,\s*#app\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(rootResetRule).toMatch(/overscroll-behavior:\s*none/);
+    const sidebarBodyRule = cssWithoutComments.match(/\.mobile-sidebar-body\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(sidebarBodyRule).toMatch(/overscroll-behavior-y:\s*contain/);
     const chatViewRule = cssWithoutComments.match(/\.chat-view\s*\{[^}]*\}/)?.[0] ?? '';
     expect(chatViewRule).toMatch(/overscroll-behavior-x:\s*none/);
+    expect(chatViewRule).toMatch(/overscroll-behavior-y:\s*contain/);
     expect(chatViewRule).toMatch(/touch-action:\s*pan-y/);
   });
 
