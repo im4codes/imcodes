@@ -620,4 +620,179 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
       vi.useRealTimers();
     }
   });
+
+  it('does not arm double-tap send from an idle->start tap and ignores stray taps while handleSend is draining', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'startWithoutPrompt' }] }],
+      });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const onSend = vi.fn(() => 'accepted' as const);
+      const onClose = vi.fn();
+      const view = render(
+        <VoiceOverlay open autoStartListening={false} initialText="draft text" onSend={onSend} onClose={onClose} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const mic = () => screen.getByRole('button', { name: 'voice.voice_input' });
+      const pointerOn = (el: HTMLElement, type: 'PointerDown' | 'PointerUp', id: number) => {
+        const eventName = ('on' + type.toLowerCase()) in el ? type.toLowerCase() : type;
+        const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: 90, clientY: 100 });
+        Object.defineProperty(ev, 'pointerId', { value: id });
+        fireEvent(el, ev);
+      };
+
+      // Part A: IDLE -> START tap must NOT arm double-tap send for a rapid STOP tap (<375ms)
+      pointerOn(mic(), 'PointerDown', 71);
+      pointerOn(mic(), 'PointerUp', 71);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.startWithoutPrompt).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(50);
+      pointerOn(mic(), 'PointerDown', 72);
+      pointerOn(mic(), 'PointerUp', 72);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.stop).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(onSend).not.toHaveBeenCalled();
+
+      // Follow-up tap within 375ms after the stopping tap triggers send & cancels un-adopted prime
+      await vi.advanceTimersByTimeAsync(50);
+      pointerOn(mic(), 'PointerDown', 73);
+      pointerOn(mic(), 'PointerUp', 73);
+      fireEvent.click(mic(), { detail: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).toHaveBeenCalledTimes(1);
+      expect(onSend).toHaveBeenCalledWith('draft text');
+      expect(bridges.streaming.startWithoutPrompt).toHaveBeenCalledTimes(2);
+      expect(bridges.streaming.stop).toHaveBeenCalledTimes(2);
+      expect(VoiceInput.isListening()).toBe(false);
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ignores stray taps while handleSend is draining and does not send on whitespace or >375ms taps', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{ name: 'StreamingSpeech', methods: [{ name: 'startWithoutPrompt' }] }],
+      });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const onSend = vi.fn(() => 'accepted' as const);
+      const onClose = vi.fn();
+      const mic = () => screen.getByRole('button', { name: 'voice.voice_input' });
+      const pointerOn = (el: HTMLElement, type: 'PointerDown' | 'PointerUp', id: number) => {
+        const eventName = ('on' + type.toLowerCase()) in el ? type.toLowerCase() : type;
+        const ev = new MouseEvent(eventName, { bubbles: true, button: 0, clientX: 90, clientY: 100 });
+        Object.defineProperty(ev, 'pointerId', { value: id });
+        fireEvent(el, ev);
+      };
+
+      // Stray mic tap during an in-flight handleSend() drain must NOT abort onSend or restart listening
+      let releaseStop!: () => void;
+      bridges.streaming.stop.mockImplementationOnce(() => new Promise<void>((resolve) => {
+        releaseStop = () => {
+          bridges.streaming.listeners.listeningState?.({ status: 'stopped' });
+          resolve();
+        };
+      }));
+
+      const view2 = render(
+        <VoiceOverlay open={false} autoStartListening={true} initialText="pending send" onSend={onSend} onClose={onClose} />,
+      );
+      view2.rerender(
+        <VoiceOverlay open autoStartListening={true} initialText="pending send" onSend={onSend} onClose={onClose} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.start).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      // Tap 1 stops active session (pending flush in flight), Tap 2 within 375ms enters handleSend()
+      pointerOn(mic(), 'PointerDown', 74);
+      pointerOn(mic(), 'PointerUp', 74);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(50);
+      pointerOn(mic(), 'PointerDown', 75);
+      pointerOn(mic(), 'PointerUp', 75);
+      fireEvent.click(mic(), { detail: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Stray Tap 3 while commitAndStop(true) is still awaiting stop
+      bridges.streaming.startWithoutPrompt.mockClear();
+      pointerOn(mic(), 'PointerDown', 76);
+      pointerOn(mic(), 'PointerUp', 76);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.start).toHaveBeenCalledTimes(1);
+      expect(bridges.streaming.startWithoutPrompt).not.toHaveBeenCalled();
+
+      releaseStop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).toHaveBeenCalledTimes(1);
+      expect(onSend).toHaveBeenCalledWith('pending send');
+      expect(bridges.streaming.start).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(false);
+      view2.unmount();
+
+      // Whitespace-only text & >375ms slow taps do NOT trigger onSend
+      bridges.streaming.start.mockClear();
+      bridges.streaming.stop.mockClear();
+      onSend.mockClear();
+      const view3 = render(
+        <VoiceOverlay open autoStartListening={true} initialText="   " onSend={onSend} onClose={onClose} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      pointerOn(mic(), 'PointerDown', 77);
+      pointerOn(mic(), 'PointerUp', 77);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(50);
+      pointerOn(mic(), 'PointerDown', 78);
+      pointerOn(mic(), 'PointerUp', 78);
+      fireEvent.click(mic(), { detail: 2 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).not.toHaveBeenCalled();
+      expect(VoiceInput.isListening()).toBe(true);
+      view3.unmount();
+
+      bridges.streaming.start.mockClear();
+      bridges.streaming.stop.mockClear();
+      onSend.mockClear();
+      const view4 = render(
+        <VoiceOverlay open={false} autoStartListening={true} initialText="slow tap text" onSend={onSend} onClose={onClose} />,
+      );
+      view4.rerender(
+        <VoiceOverlay open autoStartListening={true} initialText="slow tap text" onSend={onSend} onClose={onClose} />,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect((document.querySelector('textarea') as HTMLTextAreaElement | null)?.value).toBe('slow tap text');
+      pointerOn(mic(), 'PointerDown', 79);
+      pointerOn(mic(), 'PointerUp', 79);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(450);
+      pointerOn(mic(), 'PointerDown', 80);
+      pointerOn(mic(), 'PointerUp', 80);
+      fireEvent.click(mic(), { detail: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).not.toHaveBeenCalled();
+      expect(VoiceInput.isListening()).toBe(true);
+      view4.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

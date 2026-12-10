@@ -1124,6 +1124,10 @@ export function VoiceOverlay({
   }, [clearRestartTimer, setListeningState, startSession]);
 
   const handleToggle = useCallback(async () => {
+    if (voiceSendPendingRef.current) {
+      cancelMicGesturePrime();
+      return;
+    }
     if ((listeningRef.current || startingTokenRef.current !== null || restartTimerRef.current !== null || pendingFlushRef.current !== null) && notepadRef.current) {
       pendingResumeAfterStopRef.current = false;
       cancelMicGesturePrime();
@@ -1843,7 +1847,7 @@ export function VoiceOverlay({
           style={{ touchAction: 'none' }}
           aria-label={t('voice.voice_input')}
           onPointerDown={(event) => {
-            if (event.button !== 0 || micPointerRef.current !== null || notepadRef.current) return;
+            if (event.button !== 0 || micPointerRef.current !== null || notepadRef.current || voiceSendPendingRef.current) return;
             clearPrimeCleanupTimer();
             if (micGesturePrimedRef.current) {
               cancelMicGesturePrime();
@@ -1853,6 +1857,8 @@ export function VoiceOverlay({
             suppressMicClickRef.current = false;
             event.currentTarget.setPointerCapture?.(event.pointerId);
             if (!listeningRef.current
+              && pendingFlushRef.current === null
+              && stoppingTokenRef.current === null
               && Object.prototype.hasOwnProperty.call(VoiceInput, 'primeVoiceGesture')
               && (
                 Object.prototype.hasOwnProperty.call(VoiceInput, 'needsVoiceOverlayPointerDownGesturePrime')
@@ -1901,15 +1907,28 @@ export function VoiceOverlay({
               cancelMicGesturePrime();
               return;
             }
+            if (voiceSendPendingRef.current) {
+              lastMicTapRef.current = null;
+              cancelMicGesturePrime();
+              return;
+            }
             const now = Date.now();
             const prior = lastMicTapRef.current;
-            lastMicTapRef.current = event.detail > 0 ? now : null;
+            const wasActiveOrStoppingTap = Boolean(
+              listeningRef.current
+              || startingTokenRef.current !== null
+              || restartTimerRef.current !== null
+              || pendingFlushRef.current !== null,
+            );
             const hasSendableText = Boolean((taRef.current?.value ?? '').trim());
             if (event.detail > 0 && prior !== null && now - prior <= VOICE_DOUBLE_TAP_MS && hasSendableText) {
               lastMicTapRef.current = null;
               cancelMicGesturePrime();
               void handleSend(); // Uses the existing final-drain + accepted-send guard.
-            } else { void handleToggle(); }
+            } else {
+              lastMicTapRef.current = wasActiveOrStoppingTap && event.detail > 0 ? now : null;
+              void handleToggle();
+            }
           }}
         >
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
