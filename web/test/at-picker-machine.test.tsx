@@ -196,7 +196,16 @@ describe('AtPicker — machine group tabs, arrow switching & remembered group', 
     expect(loadMachineGroup()).toBe(MACHINE_GROUP_ALL);
 
     // Selecting by ArrowDown + Enter selects from the active visible group (Ops Box).
+    const listbox = container.querySelector('[role="listbox"]') as HTMLElement;
+    expect(listbox).not.toBeNull();
+    expect(container.querySelector('[role="tablist"]')?.closest('[role="listbox"]')).toBeNull();
+    expect(container.querySelector('button[type="button"]')?.closest('[role="listbox"]')).toBeNull();
+    const machineOptions = Array.from(listbox.querySelectorAll('[role="option"]'));
+    expect(machineOptions).toHaveLength(3);
+    expect(machineOptions[0]?.getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(machineOptions[0]?.getAttribute('aria-selected')).toBe('false');
+    expect(machineOptions[1]?.getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(document, { key: 'Enter' });
     expect(onSelectMachine).toHaveBeenCalledWith('1000000002', 'Ops Box');
   });

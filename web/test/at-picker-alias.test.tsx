@@ -108,6 +108,15 @@ describe('AtPicker — 别名 category', () => {
     // The resolved value must never be rendered in the picker.
     expect(container.textContent).not.toContain('ssh root@host');
     expect(container.textContent).not.toContain('10.0.0.9');
+
+    const listbox = container.querySelector('[role="listbox"]') as HTMLElement;
+    expect(listbox).not.toBeNull();
+    expect(container.querySelector('button[type="button"]')?.closest('[role="listbox"]')).toBeNull();
+    const options = Array.from(listbox.querySelectorAll('[role="option"]'));
+    expect(options).toHaveLength(2);
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['true', 'false']);
+    fireEvent.keyDown(document, { key: 'ArrowDown' });
+    expect(options.map((o) => o.getAttribute('aria-selected'))).toEqual(['false', 'true']);
   });
 
   it('filters aliases by description text via the inline query', async () => {
