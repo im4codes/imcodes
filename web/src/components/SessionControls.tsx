@@ -10474,6 +10474,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     return `${base}${base.endsWith(' ') || base.endsWith('\n') ? '' : ' '}${trimmedSpoken}`;
   };
 
+  const hasRecoverableVoiceHoldData = (
+    tx: NonNullable<typeof voiceHoldTxRef.current> | null | undefined,
+  ): boolean => Boolean(tx && (tx.hadLiveAudio || tx.transcript.trim() || tx.lastNonEmptyTranscript.trim()));
+
   const rescueVoiceHoldToComposer = useCallback((
     tx: NonNullable<typeof voiceHoldTxRef.current>,
     preserveDraftEdits = false,
@@ -10501,13 +10505,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     restoreVoiceHoldToComposer(rescuedText, !preserveDraftEdits && tx.pointerType === 'touch', !preserveDraftEdits);
   }, [restoreVoiceHoldToComposer]);
 
-  const retireOrphanedVoiceHold = useCallback(() => {
+  const releaseVoiceHoldCaptureOnly = useCallback(() => {
+    voiceHoldActiveRef.current = false;
+    voiceHoldLiveAudioRef.current = false;
+    clearVoiceHoldStartTimeout();
+    if (voiceHoldRecognizingTimerRef.current !== null) {
+      clearTimeout(voiceHoldRecognizingTimerRef.current);
+      voiceHoldRecognizingTimerRef.current = null;
+    }
+    VoiceInput.onAudioLevel(null);
+    setVoiceInputModelLoadingHandler(null);
+    if (mountedRef.current) {
+      setVoiceHoldLiveAudio(false);
+      setVoiceHoldRecognizing(false);
+      setVoiceHoldActive(false);
+      setVoiceModelLoading(false);
+    }
+  }, [clearVoiceHoldStartTimeout]);
+
+  const retireOrphanedVoiceHold = useCallback((options?: { preservePendingPointer?: boolean }) => {
+    const preservePtr = options?.preservePendingPointer === true && voiceHoldPointerRef.current !== null;
     const tx = voiceHoldTxRef.current;
-    if (!tx && !voiceHoldPointerRef.current) return;
-    pendingTouchClickFocusConfirmRef.current = null;
-    didPrimeVoiceGestureRef.current = false;
-    clearDeferredPrimeCancel();
-    cancelVoiceInputGesturePrime();
+    if (!tx && (!voiceHoldPointerRef.current || preservePtr)) return;
+    if (!preservePtr) {
+      pendingTouchClickFocusConfirmRef.current = null;
+      didPrimeVoiceGestureRef.current = false;
+      clearDeferredPrimeCancel();
+      cancelVoiceInputGesturePrime();
+    }
     if (tx && !tx.settled) {
       rescueVoiceHoldToComposer(tx, true);
       tx.settled = true;
@@ -10515,11 +10540,29 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       tx.interruptDrain?.();
       const abortTask = Promise.resolve(VoiceInput.stopListening({ abort: true })).catch(() => {});
       void trackVoiceHoldAbortDrain(abortTask);
+      if (preservePtr) {
+        didPrimeVoiceGestureRef.current = false;
+      }
+    }
+    if (voiceHoldTxRef.current === tx) {
+      voiceHoldTxRef.current = null;
+    }
+    if (preservePtr) {
+      releaseVoiceHoldCaptureOnly();
+      closeVoiceHoldHud();
+      return;
     }
     armPostVoiceHoldClickSuppression(false);
-    voiceHoldTxRef.current = null;
     resetVoiceHoldInteractionState();
-  }, [armPostVoiceHoldClickSuppression, clearDeferredPrimeCancel, rescueVoiceHoldToComposer, resetVoiceHoldInteractionState, trackVoiceHoldAbortDrain]);
+  }, [
+    armPostVoiceHoldClickSuppression,
+    clearDeferredPrimeCancel,
+    closeVoiceHoldHud,
+    releaseVoiceHoldCaptureOnly,
+    rescueVoiceHoldToComposer,
+    resetVoiceHoldInteractionState,
+    trackVoiceHoldAbortDrain,
+  ]);
   voiceHoldInterruptHandlerRef.current = retireOrphanedVoiceHold;
 
   // Lifecycle events must still be observed after pointer listeners detach for the final drain.
@@ -10651,18 +10694,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             );
             if (
               outcome !== 'failed'
-              && !tx.didStartRecording
-              && !tx.transcript.trim()
-              && !tx.lastNonEmptyTranscript.trim()
+              && !hasRecoverableVoiceHoldData(tx)
             ) {
               startWatchdogTimer = setTimeout(() => {
                 startWatchdogTimer = null;
                 if (
                   voiceHoldTxRef.current === tx
                   && !tx.settled
-                  && !tx.didStartRecording
-                  && !tx.transcript.trim()
-                  && !tx.lastNonEmptyTranscript.trim()
+                  && !hasRecoverableVoiceHoldData(tx)
                 ) {
                   if (tx.error === null) {
                     tx.error = 'Speech recognition timed out';
@@ -10689,12 +10728,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         tx.shrinkDrainToFailed = null;
         if (tx.settled || voiceHoldTxRef.current !== tx || result === 'interrupted') return;
         if (result === 'timeout') {
+          const hasPendingNewPointer = voiceHoldPointerRef.current !== null;
           if (outcome !== 'failed' && tx.error === null && mountedRef.current) {
             tx.error = 'Speech recognition timed out';
             setVoiceHoldError(tx.error);
           }
-          retireOrphanedVoiceHold();
-          if (!didPreRecordingFallback && !tx.didStartRecording && mountedRef.current) {
+          retireOrphanedVoiceHold({ preservePendingPointer: hasPendingNewPointer });
+          if (!hasPendingNewPointer && !didPreRecordingFallback && !tx.didStartRecording && mountedRef.current) {
             fallbackToComposerClick(tx.pointerType);
           }
           return;
@@ -10733,6 +10773,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
           tx.settled = true;
           tx.phase = 'settled';
+          if (tx.error === null && mountedRef.current) {
+            setVoiceHoldError((prev) => (prev === 'Previous voice input is still finishing' ? null : prev));
+          }
           closeVoiceHoldHud();
           return;
         }
@@ -10743,6 +10786,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           triggerVoiceHoldHaptic('light', 12);
           tx.settled = true;
           tx.phase = 'settled';
+          if (tx.error === null && mountedRef.current) {
+            setVoiceHoldError((prev) => (prev === 'Previous voice input is still finishing' ? null : prev));
+          }
           closeVoiceHoldHud();
           if (voiceHoldPointerRef.current) {
             // The first hold is opening the overlay; the composer can no longer
@@ -10772,6 +10818,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
           tx.settled = true;
           tx.phase = 'settled';
+          if (tx.error === null && mountedRef.current) {
+            setVoiceHoldError((prev) => (prev === 'Previous voice input is still finishing' ? null : prev));
+          }
           closeVoiceHoldHud();
           const finalText = combined.trim();
           const restoreFromModal = () => restoreVoiceHoldToComposer(finalText, false);
@@ -10790,6 +10839,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         if (!spoken && (tx.hadLiveAudio || backendErr) && tx.error === null && mountedRef.current) {
           tx.error = backendErr || 'No speech recognized';
           setVoiceHoldError(tx.error);
+        } else if (tx.error === null && mountedRef.current) {
+          setVoiceHoldError((prev) => (prev === 'Previous voice input is still finishing' ? null : prev));
         }
         tx.settled = true;
         tx.phase = 'settled';
@@ -10856,19 +10907,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (voiceHoldTxRef.current?.settled) {
       voiceHoldTxRef.current = null;
     }
-    const previous = voiceHoldTxRef.current;
+    let previous = voiceHoldTxRef.current;
     clearVoiceHoldTimers(previous?.drainPromise != null);
-    const previousHasRecoverableAudio = Boolean(
-      previous && (previous.didStartRecording || previous.transcript.trim() || previous.lastNonEmptyTranscript.trim()),
-    );
+    const previousHasRecoverableAudio = hasRecoverableVoiceHoldData(previous);
     if (
-      previous?.drainPromise
-      && (didPrimeVoiceGestureRef.current || (!previousHasRecoverableAudio && previous.phase !== 'failed'))
+      previous
+      && !previous.settled
+      && !previousHasRecoverableAudio
+      && previous.phase !== 'failed'
+      && previous.error === null
     ) {
+      retireOrphanedVoiceHold({ preservePendingPointer: true });
+      previous = voiceHoldTxRef.current;
+    }
+    if (previous?.drainPromise && didPrimeVoiceGestureRef.current) {
       // Keep the new pre-roll and pointer independent of the previous transcript.
       // A release or cancel invalidates this pointer before it can adopt the prime.
       ptr.waitingForDrain = true;
       const resume = () => {
+        if (voiceHoldPointerRef.current !== ptr) return;
         ptr.waitingForDrain = false;
         activate(ptr, ptr.slideIntentDx ?? initialDx, captureTarget);
       };
@@ -10882,6 +10939,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       voiceHoldPointerRef.current = null;
       clearComposerVoiceWindowListeners();
       if (mountedRef.current && !inputDisabledRef.current && !voiceOpenRef.current) {
+        if (previous !== null) {
+          setVoiceHoldError('Previous voice input is still finishing');
+        }
         fallbackToComposerClick(ptr.pointerType);
       } else {
         cancelVoiceInputGesturePrime();
@@ -10892,6 +10952,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
       return;
     }
+    setVoiceHoldError((prev) => (prev === null ? prev : null));
 
     // Dismiss any active keyboard, selection, or iOS magnifying loupe before starting voice capture.
     suppressAutoDictateUntilBlurRef.current = false;
@@ -11206,6 +11267,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     finalizeVoiceHold,
     pulseVoiceHoldRecognizing,
     resolvedVoiceHotwordProjectKey,
+    retireOrphanedVoiceHold,
     updateVoiceHoldZoneFromDx,
   ]);
 
@@ -11250,7 +11312,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const staleDrain = drainStartedAt != null && Date.now() - drainStartedAt >= VOICE_HOLD_ORPHANED_DRAIN_MS;
     const staleUnstartedOrFailedDrain = drainStartedAt != null
       && Date.now() - drainStartedAt >= VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS
-      && (priorTx?.phase === 'failed' || (!priorTx?.didStartRecording && !priorTx?.transcript.trim() && !priorTx?.lastNonEmptyTranscript.trim()));
+      && (priorTx?.phase === 'failed' || !hasRecoverableVoiceHoldData(priorTx));
     if (voiceHoldActiveRef.current || voiceHoldPendingRef.current || voiceHoldPointerRef.current !== null || staleDrain || staleUnstartedOrFailedDrain) {
       // A primary pointerdown cannot legitimately begin while a previous primary pointer
       // is still physically held; recover any orphaned pending/active lease whose
@@ -11516,8 +11578,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     if (voiceHoldTimerRef.current !== null || voiceHoldSlideTimerRef.current !== null
       || !tx || ptr?.waitingForDrain) {
+      const wasWaitingConfirmedHold = Boolean(ptr?.waitingForDrain);
       clearVoiceHoldTimers(tx?.drainPromise != null);
       clearComposerVoiceWindowListeners();
+      if (wasWaitingConfirmedHold) {
+        if (!cancelled && mountedRef.current && !inputDisabledRef.current && !voiceOpenRef.current) {
+          setVoiceHoldError('Previous voice input is still finishing');
+          fallbackToComposerClick(resolvedPointerType);
+        } else if (cancelled) {
+          didPrimeVoiceGestureRef.current = false;
+          clearDeferredPrimeCancel();
+          cancelVoiceInputGesturePrime();
+          clearComposerVoiceTouchLock(
+            divRef.current,
+            inputDisabledRef.current || (voiceHoldReadyRef.current && !composerFocusedRef.current),
+          );
+          armPostVoiceHoldClickSuppression(false);
+        }
+        return;
+      }
       // Any short release or pending pointercancel before active recording focuses typing immediately,
       // then cleans up any primed gesture after focus is in place.
       // Resolve caret on pre-focus layout right before focusComposerForTyping triggers focusin shift.

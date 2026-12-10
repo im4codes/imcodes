@@ -8579,4 +8579,248 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
     }
   });
+
+  it('surfaces post-ready mic setup failure or WebAudio fallback outcome cleanly when voice.session.ready arrives first', async () => {
+    vi.useFakeTimers();
+    const { REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS } = await import('../src/remote-voice-client.js');
+    const prevStartRaw = (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+    const prevStopRaw = (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+    const prevStartWithoutPrompt = (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+    const startRawPcmCapture = vi.fn();
+    const stopRawPcmCapture = vi.fn(async () => {});
+    const startRawPcmCaptureWithoutPrompt = vi.fn(async () => {});
+    streamingBridge.addListener.mockImplementation(async (name: string, fn: (data: unknown) => void) => {
+      streamingBridge.listeners[name] = fn;
+      return { remove: vi.fn(async () => {}) };
+    });
+    Object.assign(streamingBridge, {
+      startRawPcmCapture,
+      stopRawPcmCapture,
+      startRawPcmCaptureWithoutPrompt,
+    });
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [
+        {
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'available', rtype: 'promise' },
+            { name: 'checkPermissions', rtype: 'promise' },
+            { name: 'requestPermissions', rtype: 'promise' },
+            { name: 'start', rtype: 'promise' },
+            { name: 'stop', rtype: 'promise' },
+            { name: 'startRawPcmCapture', rtype: 'promise' },
+            { name: 'stopRawPcmCapture', rtype: 'promise' },
+            { name: 'startRawPcmCaptureWithoutPrompt', rtype: 'promise' },
+          ],
+        },
+      ],
+    });
+    streamingBridge.available.mockResolvedValue({ available: true });
+    streamingBridge.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+    streamingBridge.requestPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+
+    try {
+      // 1. Direct startRemoteVoiceSession without WebAudio: WS emits ready BEFORE hung native capture times out -> aborts WS & fires onError once
+      vi.stubGlobal('AudioContext', undefined);
+      vi.stubGlobal('webkitAudioContext', undefined);
+      startRawPcmCapture.mockImplementation(() => new Promise<void>(() => {}));
+      FakeWebSocket.instances.length = 0;
+      const err1 = vi.fn();
+      const fb1 = vi.fn(() => false);
+      const cap1 = vi.fn();
+      const s1P = startRemoteVoiceSession({
+        targetDeviceId: 'm3-1',
+        onResult: () => {},
+        onCaptureStarted: cap1,
+        onFallback: fb1,
+        onError: err1,
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      const ws1 = FakeWebSocket.instances[0]!;
+      ws1.emitOpen();
+      const start1 = JSON.parse(ws1.sent[0]!) as { sessionId: string };
+      ws1.emitMessage({ type: 'voice.session.ready', sessionId: start1.sessionId });
+      const res1 = await s1P;
+      expect(res1.ok).toBe(true);
+      expect(cap1).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS + 50);
+      expect(fb1).toHaveBeenCalledTimes(1);
+      expect(err1).toHaveBeenCalledTimes(1);
+      expect(err1.mock.calls[0]?.[0]).toMatch(/native_raw_pcm_start_timeout|native_raw_pcm_start_failed/);
+      expect(ws1.readyState).toBe(FakeWebSocket.CLOSED);
+      expect(ws1.sent.some((raw) => JSON.parse(raw).type === 'voice.session.abort')).toBe(true);
+
+      // 2. Direct startRemoteVoiceSession WITH WebAudio available: WS emits ready BEFORE native capture rejects,
+      //    WebAudio fallback succeeds -> no error, onCaptureStarted fires, PCM streams cleanly!
+      const audio2 = setupFakeWebAudio({ sampleRate: 16_000 });
+      let rejectNative2!: (err: Error) => void;
+      startRawPcmCapture.mockImplementationOnce(() => new Promise<void>((_res, rej) => { rejectNative2 = rej; }));
+      FakeWebSocket.instances.length = 0;
+      const err2 = vi.fn();
+      const cap2 = vi.fn();
+      const s2P = startRemoteVoiceSession({
+        targetDeviceId: 'm3-1',
+        onResult: () => {},
+        onCaptureStarted: cap2,
+        onError: err2,
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      const ws2 = FakeWebSocket.instances[0]!;
+      ws2.emitOpen();
+      const start2 = JSON.parse(ws2.sent[0]!) as { sessionId: string };
+      ws2.emitMessage({ type: 'voice.session.ready', sessionId: start2.sessionId });
+      const res2 = await s2P;
+      expect(res2.ok).toBe(true);
+      rejectNative2(new Error('native_start_boom'));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(err2).not.toHaveBeenCalled();
+      expect(cap2).toHaveBeenCalledTimes(1);
+      audio2.emitSamples(new Float32Array(2_048).fill(0.25));
+      expect(ws2.sent.some((raw) => JSON.parse(raw).type === 'voice.session.audio')).toBe(true);
+      if (res2.ok) await res2.handle.stop(true);
+
+      // 3. Same ready-first race when WebAudio fallback ALSO rejects -> aborts WS & calls onError once
+      audio2.getUserMedia.mockRejectedValue(Object.assign(new Error('Mic busy'), { name: 'NotReadableError' }));
+      let rejectNative3!: (err: Error) => void;
+      startRawPcmCapture.mockImplementationOnce(() => new Promise<void>((_res, rej) => { rejectNative3 = rej; }));
+      FakeWebSocket.instances.length = 0;
+      const err3 = vi.fn();
+      const s3P = startRemoteVoiceSession({
+        targetDeviceId: 'm3-1',
+        onResult: () => {},
+        onError: err3,
+        getWsBaseUrl: () => 'https://relay.example',
+        createSocket: (url) => new FakeWebSocket(url) as unknown as WebSocket,
+      });
+      await vi.advanceTimersByTimeAsync(20);
+      const ws3 = FakeWebSocket.instances[0]!;
+      ws3.emitOpen();
+      const start3 = JSON.parse(ws3.sent[0]!) as { sessionId: string };
+      ws3.emitMessage({ type: 'voice.session.ready', sessionId: start3.sessionId });
+      const res3 = await s3P;
+      expect(res3.ok).toBe(true);
+      rejectNative3(new Error('native_start_boom'));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(err3).toHaveBeenCalledTimes(1);
+      expect(err3.mock.calls[0]?.[0]).toMatch(/NotReadableError/);
+      expect(ws3.readyState).toBe(FakeWebSocket.CLOSED);
+
+      // 4. End-to-end VoiceInput.startListening with WS ready BEFORE hung native capture timeout (local unavailable)
+      //    -> surfaces error ONCE on VoiceInput owner and keeps subsequent VoiceInput.startListening functional
+      streamingBridge.available.mockResolvedValue({ available: false });
+      platformBridge.available.mockResolvedValue({ available: false });
+      vi.stubGlobal('AudioContext', undefined);
+      vi.stubGlobal('webkitAudioContext', undefined);
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      startRawPcmCapture.mockImplementation(() => new Promise<void>(() => {}));
+      FakeWebSocket.instances.length = 0;
+      const viErr4 = vi.fn();
+      const viListen4: boolean[] = [];
+      const viStart4P = VoiceInput.startListening(vi.fn(), (l) => viListen4.push(l), viErr4);
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i += 1) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const ws4 = FakeWebSocket.instances[0]!;
+      ws4.emitOpen();
+      const start4 = JSON.parse(ws4.sent[0]!) as { sessionId: string };
+      ws4.emitMessage({ type: 'voice.session.ready', sessionId: start4.sessionId });
+      expect(await viStart4P).toBe(true);
+      expect(viListen4).toEqual([true]);
+
+      await vi.advanceTimersByTimeAsync(REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS + 50);
+      expect(viErr4).toHaveBeenCalledTimes(1);
+      expect(viErr4.mock.calls[0]?.[0]).toBe('Offline speech model unavailable');
+      expect(viListen4).toEqual([true, false]);
+
+      // 4b. Post-ready NotAllowedError skips local handoff and reports the exact permission error once
+      let rejectPerm4b!: (err: Error) => void;
+      startRawPcmCapture.mockImplementationOnce(() => new Promise<void>((_res, rej) => { rejectPerm4b = rej; }));
+      FakeWebSocket.instances.length = 0;
+      const viErr4b = vi.fn();
+      const viListen4b: boolean[] = [];
+      const viStart4bP = VoiceInput.startListening(vi.fn(), (l) => viListen4b.push(l), viErr4b);
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i += 1) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const ws4b = FakeWebSocket.instances[0]!;
+      ws4b.emitOpen();
+      const start4b = JSON.parse(ws4b.sent[0]!) as { sessionId: string };
+      ws4b.emitMessage({ type: 'voice.session.ready', sessionId: start4b.sessionId });
+      expect(await viStart4bP).toBe(true);
+      rejectPerm4b(Object.assign(new Error('Permission denied'), { name: 'NotAllowedError' }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(viErr4b).toHaveBeenCalledTimes(1);
+      expect(viErr4b.mock.calls[0]?.[0]).toMatch(/NotAllowedError/);
+      expect(viListen4b).toEqual([true, false]);
+
+      // Next VoiceInput session starts and sends cleanly after recovery
+      setupFakeWebAudio({ sampleRate: 16_000 });
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      startRawPcmCapture.mockImplementation(async () => {});
+      FakeWebSocket.instances.length = 0;
+      const viErr5 = vi.fn();
+      const viRes5: Array<{ text: string; isFinal: boolean }> = [];
+      const viStart5P = VoiceInput.startListening((t, f) => viRes5.push({ text: t, isFinal: f }), undefined, viErr5);
+      for (let i = 0; i < 10 && FakeWebSocket.instances.length === 0; i += 1) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      const ws5 = FakeWebSocket.instances[0]!;
+      ws5.emitOpen();
+      const start5 = JSON.parse(ws5.sent[0]!) as { sessionId: string };
+      ws5.emitMessage({ type: 'voice.session.ready', sessionId: start5.sessionId });
+      expect(await viStart5P).toBe(true);
+      ws5.emitMessage({ type: 'voice.session.result', sessionId: start5.sessionId, text: '超时恢复成功', isFinal: true });
+      ws5.emitMessage({ type: 'voice.session.end', sessionId: start5.sessionId });
+      await VoiceInput.stopListening({ abort: false });
+      expect(viErr5).not.toHaveBeenCalled();
+      expect(viRes5).toEqual([{ text: '超时恢复成功', isFinal: true }]);
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      await awaitPendingRemoteNativeMicRelease().catch(() => {});
+      resetRemoteVoiceClientForTesting();
+      if (prevStartRaw === undefined) delete (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+      else (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture = prevStartRaw;
+      if (prevStopRaw === undefined) delete (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+      else (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture = prevStopRaw;
+      if (prevStartWithoutPrompt === undefined) delete (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
+      vi.useRealTimers();
+    }
+  });
 });

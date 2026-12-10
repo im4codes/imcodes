@@ -6706,4 +6706,182 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       vi.useRealTimers();
     }
   });
+
+  it('allows immediate (<2.5s) and >2.5s follow-up holds after empty-audio hung stop, shows clear feedback on busy recoverable hold, and preserves waiting pointers across timeout retire', async () => {
+    vi.useFakeTimers();
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      const resetToUnfocused = async () => {
+        input.blur();
+        fireEvent.blur(input);
+        await vi.advanceTimersByTimeAsync(0);
+      };
+
+      // 1. Hold 1 fires onListeningChange(true) with ZERO live audio & ZERO text, and hung stop.
+      //    Immediate retry (<2.5s, NO prime) MUST retire Hold 1 cleanly, isolate old callbacks, and start Hold 2!
+      let hold1Listening!: (listening: boolean) => void;
+      let hold1Partial!: (text: string) => void;
+      let hold1Error!: (err: string) => void;
+      let releaseHungStop1!: () => void;
+      voiceMock.startListening.mockImplementationOnce(async (onR, onL, onE) => {
+        hold1Partial = onR;
+        hold1Listening = onL!;
+        hold1Error = onE!;
+        onL?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>((r) => { releaseHungStop1 = r; }));
+
+      dispatchPointer(input, 'pointerdown', 200, 500, 950);
+      await vi.advanceTimersByTimeAsync(350);
+      dispatchPointer(input, 'pointerup', 200, 500, 950);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('draining');
+
+      // Immediately start Hold 2 (<2.5s, unprimed) while Hold 1 stop is still hung
+      voiceMock.startListening.mockImplementationOnce(async (onR, onL, onE) => {
+        voiceMock.partialHandler = onR;
+        voiceMock.listeningHandler = onL ?? null;
+        voiceMock.errorHandler = onE ?? null;
+        onL?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementationOnce(async () => {
+        voiceMock.listeningHandler?.(false);
+      });
+      dispatchPointer(input, 'pointerdown', 200, 500, 951);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(2);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('recording');
+
+      // Stale callbacks from Hold 1 must NOT corrupt Hold 2!
+      hold1Partial('旧回调串扰');
+      hold1Listening(false);
+      hold1Error('stale_boom');
+      releaseHungStop1();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('recording');
+
+      voiceMock.partialHandler?.('第二次直接成功');
+      dispatchPointer(input, 'pointerup', 200, 500, 951);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '第二次直接成功',
+      }));
+
+      // 2. Empty-audio hung stop (>2.5s wait before retry) retires at pointerdown (not 28s-30s)
+      voiceMock.startListening.mockImplementationOnce(async (_onR, onL) => {
+        onL?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>(() => {}));
+      dispatchPointer(input, 'pointerdown', 200, 500, 952);
+      await vi.advanceTimersByTimeAsync(350);
+      dispatchPointer(input, 'pointerup', 200, 500, 952);
+      await vi.advanceTimersByTimeAsync(2_600);
+
+      voiceMock.startListening.mockImplementationOnce(async (onR, onL) => {
+        voiceMock.partialHandler = onR;
+        voiceMock.listeningHandler = onL ?? null;
+        onL?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementationOnce(async () => {
+        voiceMock.listeningHandler?.(false);
+      });
+      dispatchPointer(input, 'pointerdown', 200, 500, 953);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(4);
+      voiceMock.partialHandler?.('超时阈值后快速恢复');
+      dispatchPointer(input, 'pointerup', 200, 500, 953);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '超时阈值后快速恢复',
+      }));
+
+      // 3. Confirmed unprimed long hold rejected while recoverable Hold 1 drains -> explicit feedback banner (short tap stays silent)
+      let releaseSlowRecStop!: () => void;
+      voiceMock.startListening.mockImplementationOnce(async (onR, onL) => {
+        voiceMock.partialHandler = onR;
+        voiceMock.listeningHandler = onL ?? null;
+        onL?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>((r) => { releaseSlowRecStop = r; }));
+      dispatchPointer(input, 'pointerdown', 200, 500, 954);
+      await vi.advanceTimersByTimeAsync(350);
+      voiceMock.partialHandler?.('可恢复文本');
+      dispatchPointer(input, 'pointerup', 200, 500, 954);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Confirmed 350ms hold rejected because recoverable Hold 1 is still draining -> shows explicit banner
+      dispatchPointer(input, 'pointerdown', 200, 500, 955);
+      await vi.advanceTimersByTimeAsync(350);
+      dispatchPointer(input, 'pointerup', 200, 500, 955);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-error-banner')?.textContent).toBe('voice.error');
+      await resetToUnfocused();
+
+      // Recoverable Hold 1 finishes sending cleanly -> transient finishing banner clears
+      releaseSlowRecStop();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '可恢复文本',
+      }));
+      expect(document.querySelector('.voice-hold-error-banner')).toBeNull();
+
+      // 4. Primed hold waiting on previous drain MUST NOT be wiped when previous hits drain timeout!
+      voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+      voiceMock.startListening.mockImplementationOnce(async (_onR, onL) => {
+        onL?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>(() => {}));
+      dispatchPointer(input, 'pointerdown', 200, 500, 956);
+      await vi.advanceTimersByTimeAsync(350);
+      voiceMock.levelHandler?.(0.35);
+      dispatchPointer(input, 'pointerup', 200, 500, 956);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Hold 2 primes and enters waitingForDrain while Hold 1 has live audio & hung stop
+      voiceMock.startListening.mockImplementationOnce(async (onR, onL) => {
+        voiceMock.partialHandler = onR;
+        voiceMock.listeningHandler = onL ?? null;
+        onL?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementationOnce(async () => {
+        voiceMock.listeningHandler?.(false);
+      });
+      dispatchPointer(input, 'pointerdown', 200, 500, 957);
+      await vi.advanceTimersByTimeAsync(350);
+
+      // Advance past Hold 1's 30s drain timeout while pointer 957 is STILL held -> 957 must survive retire & auto-start!
+      await vi.advanceTimersByTimeAsync(30_050);
+      expect(voiceMock.startListening).toHaveBeenCalledTimes(7);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('recording');
+      expect(document.querySelector('.voice-hold-error-banner')).toBeNull();
+      voiceMock.partialHandler?.('等待指针保留启动');
+      dispatchPointer(input, 'pointerup', 200, 500, 957);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '等待指针保留启动',
+      }));
+    } finally {
+      voiceMock.needsPointerDownGesturePrime.mockReturnValue(false);
+      vi.useRealTimers();
+    }
+  });
 });

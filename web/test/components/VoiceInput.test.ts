@@ -4823,4 +4823,90 @@ describe('Web Mobile final drain', () => {
       (globalThis as any).Capacitor = origCap;
     }
   });
+
+  it('delivers post-ready remote mic setup failure once to VoiceInput owner and keeps next session usable', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    try {
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+            ],
+          },
+        ],
+      };
+      streamingApi.available.mockResolvedValue({ available: true });
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+
+      // Simulate startRemoteVoiceSession settling ready ({ ok: true }) BEFORE post-ready mic setup fails with NotAllowedError
+      let capturedOpts: any = null;
+      const stopSpy = vi.fn(async () => {});
+      const remoteSpy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+        capturedOpts = opts;
+        return {
+          ok: true,
+          handle: { stop: stopSpy, micReleased: Promise.resolve() },
+        };
+      });
+      const onResult1 = vi.fn();
+      const onListening1 = vi.fn();
+      const onError1 = vi.fn();
+      const started1 = await VoiceInput.startListening(onResult1, onListening1, onError1);
+      expect(started1).toBe(true);
+      expect(onListening1).toHaveBeenCalledWith(true);
+
+      // Post-ready NotAllowedError arrives after ready: must not fall back to local mic, fires onError once, and cleans up owner
+      const handled = capturedOpts.onFallback?.('NotAllowedError: Permission denied', { stoppedByCaller: false });
+      expect(handled).toBe(false);
+      capturedOpts.onError?.('NotAllowedError: Permission denied');
+      expect(onError1).toHaveBeenCalledTimes(1);
+      expect(onError1).toHaveBeenCalledWith('NotAllowedError: Permission denied');
+      expect(VoiceInput.getLastError()).toBe('NotAllowedError: Permission denied');
+      expect(onListening1).toHaveBeenLastCalledWith(false);
+      remoteSpy.mockRestore();
+
+      // Next session starts cleanly with zero stale owner interference
+      const remoteSpy2 = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(async (opts: any) => {
+        const handle = { stop: vi.fn(async () => { opts.onEnd?.(); }), micReleased: Promise.resolve() };
+        opts.onCaptureStarted?.(handle);
+        return { ok: true, handle };
+      });
+      const onError2 = vi.fn();
+      const started2 = await VoiceInput.startListening(vi.fn(), vi.fn(), onError2);
+      expect(started2).toBe(true);
+      expect(onError2).not.toHaveBeenCalled();
+      expect(VoiceInput.getLastError()).toBeNull();
+      await VoiceInput.stopListening({ abort: false });
+      remoteSpy2.mockRestore();
+    } finally {
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.restoreAllMocks();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
 });

@@ -4776,7 +4776,10 @@ export async function startListening(
             }
           },
           onFallback: (reason, info?: RemoteVoiceFallbackInfo) => {
-            if (!isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+            if (
+              !isVoiceHotwordsScopeValid(sessionCtx.scope)
+              || /permission_denied|not-allowed|notallowederror|permissiondeniederror|auth_scope_changed/i.test(reason)
+            ) {
               return false;
             }
             const isActiveMidSession = _activeRemoteSession?.generation === generation && isOwnerCurrent(owner);

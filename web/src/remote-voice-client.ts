@@ -2394,12 +2394,18 @@ export async function startRemoteVoiceSession(
     };
 
     const failAudioSetup = (reason: string) => {
-      if (beginTermination(reason)) {
-        runAfterDrain(false, () => {
-          cleanupWs();
-          settleReady({ ok: false, reason });
-        });
+      if (cancelled || terminated || setupFailed || stoppedByCaller) return;
+      if (!readySettled) {
+        handlePreReadyFailure(reason);
+        return;
       }
+      if (!readyReceived || endReceived) return;
+      if (ws && ws.readyState === WebSocket.OPEN && !stopSent) {
+        try {
+          ws.send(JSON.stringify({ type: 'voice.session.abort', sessionId }));
+        } catch { /* ignore */ }
+      }
+      handlePostReadyFailure(reason);
     };
 
     const startCapturePipeline = (micStream: MediaStream, sink: AudioFrameSink): boolean => {
@@ -2443,7 +2449,9 @@ export async function startRemoteVoiceSession(
           if (isMicPermissionDeniedError(err)) {
             markWebMicPermissionKnownGranted(false);
           }
-          failAudioSetup(formatMicCaptureErrorReason(err));
+          if (!cancelled && !terminated && !setupFailed && !stoppedByCaller) {
+            failAudioSetup(formatMicCaptureErrorReason(err));
+          }
           return null;
         });
     };
