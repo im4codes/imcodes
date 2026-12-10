@@ -5888,4 +5888,96 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
       confirmSpy.mockRestore();
     }
   });
+
+  it('invalidates pending delete confirmation across ws/session switches and avoids re-arming autoPreview after Cancel while dirty', async () => {
+    const first = makeWsFactory();
+    const second = makeWsFactory();
+    const { rerender } = render(
+      <FileBrowser
+        ws={first.ws}
+        mode="file-single"
+        layout="panel"
+        initialPath="/home/user"
+        sessionName="deck_alpha_brain"
+        onConfirm={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      first.respond([
+        { name: 'a.ts', isDir: false },
+        { name: 'b.ts', isDir: false },
+      ], '/home/user');
+    });
+
+    // 1. Open Delete confirm under first ws/session, then switch ws & session -> pending confirm closes without deleting
+    fireEvent.contextMenu(screen.getByText('a.ts').closest('.fb-node')!);
+    fireEvent.click(screen.getByText('Delete'));
+    expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+
+    rerender(
+      <FileBrowser
+        ws={second.ws}
+        mode="file-single"
+        layout="panel"
+        initialPath="/home/user"
+        sessionName="deck_beta_brain"
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+    expect(first.fsDelete).not.toHaveBeenCalled();
+    expect(second.fsDelete).not.toHaveBeenCalled();
+
+    await act(async () => {
+      second.respond([
+        { name: 'a.ts', isDir: false },
+        { name: 'b.ts', isDir: false },
+      ], '/home/user');
+    });
+
+    // 2. Edit a.ts dirty -> autoPreviewPath triggers discard confirm -> Escape/Cancel dismisses -> subsequent prop update does not re-arm
+    fireEvent.click(screen.getByText('a.ts'));
+    await act(async () => {
+      second.sendMsg({ type: 'fs.read_response', requestId: 'mock-read-id', path: '/home/user/a.ts', status: 'ok', content: 'const a = 1;\n', mtime: 1 });
+    });
+    fireEvent.click(await screen.findByText('fileBrowser.edit'));
+    await screen.findByTestId('mock-file-editor-content');
+    await act(async () => {
+      (fileEditorPropsState.content?.onDirtyChange as ((dirty: boolean) => void) | undefined)?.(true);
+      (fileEditorPropsState.content?.onContentChange as ((val: string) => void) | undefined)?.('const a = 2;\n');
+    });
+
+    rerender(
+      <FileBrowser
+        ws={second.ws}
+        mode="file-single"
+        layout="panel"
+        initialPath="/home/user"
+        sessionName="deck_beta_brain"
+        autoPreviewPath="/home/user/b.ts"
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId('fb-confirm-dialog')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('fb-confirm-cancel'));
+    expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+    const readCountAfterCancel = (second.ws.fsReadFile as ReturnType<typeof vi.fn>).mock.calls.length;
+
+    // Re-render with updated initialPreview while still dirty: must NOT re-open the declined autoPreview confirm
+    rerender(
+      <FileBrowser
+        ws={second.ws}
+        mode="file-single"
+        layout="panel"
+        initialPath="/home/user"
+        sessionName="deck_beta_brain"
+        autoPreviewPath="/home/user/b.ts"
+        initialPreview={{ status: 'loading', path: '/home/user/b.ts' }}
+        skipAutoPreviewIfLoading
+        onConfirm={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('fb-confirm-dialog')).toBeNull();
+    expect(second.ws.fsReadFile).toHaveBeenCalledTimes(readCountAfterCancel);
+  });
 });

@@ -816,12 +816,71 @@ export function FileBrowser({
   // badge on a file that wasn't the one the user copied.
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
   const [breadcrumbExpanded, setBreadcrumbExpanded] = useState(false);
-  const [pendingConfirm, setPendingConfirm] = useState<{
+  type FileBrowserConfirmScope = {
+    ws: WsClient;
+    serverId?: string;
+    sessionName?: string;
+    scopedSessionName?: string;
+    rootPath: string;
+  };
+  type FileBrowserPendingConfirm = {
+    scope: FileBrowserConfirmScope;
     message: string;
     confirmLabel: string;
     danger?: boolean;
     onConfirm: () => void;
-  } | null>(null);
+    onCancel?: () => void;
+  };
+  const [pendingConfirm, setPendingConfirm] = useState<FileBrowserPendingConfirm | null>(null);
+  const pendingConfirmRef = useRef<FileBrowserPendingConfirm | null>(null);
+  pendingConfirmRef.current = pendingConfirm;
+  const declinedAutoPreviewPathRef = useRef<string | null>(null);
+  const confirmScopeRef = useRef<FileBrowserConfirmScope>({
+    ws,
+    serverId,
+    sessionName,
+    scopedSessionName,
+    rootPath: startPath,
+  });
+  confirmScopeRef.current = {
+    ws,
+    serverId,
+    sessionName,
+    scopedSessionName,
+    rootPath: startPath,
+  };
+  const matchesConfirmScope = useCallback((scope: FileBrowserConfirmScope) => {
+    const live = confirmScopeRef.current;
+    return (
+      scope.ws === live.ws
+      && scope.serverId === live.serverId
+      && scope.sessionName === live.sessionName
+      && scope.scopedSessionName === live.scopedSessionName
+      && scope.rootPath === live.rootPath
+    );
+  }, []);
+  const openConfirmDialog = useCallback((opts: Omit<FileBrowserPendingConfirm, 'scope'>) => {
+    const capturedScope = { ...confirmScopeRef.current };
+    const next: FileBrowserPendingConfirm = {
+      scope: capturedScope,
+      message: opts.message,
+      confirmLabel: opts.confirmLabel,
+      danger: opts.danger,
+      onCancel: opts.onCancel,
+      onConfirm: () => {
+        if (!matchesConfirmScope(capturedScope)) return;
+        opts.onConfirm();
+      },
+    };
+    pendingConfirmRef.current = next;
+    setPendingConfirm(next);
+  }, [matchesConfirmScope]);
+  const dismissConfirmDialog = useCallback(() => {
+    const current = pendingConfirmRef.current;
+    pendingConfirmRef.current = null;
+    setPendingConfirm(null);
+    current?.onCancel?.();
+  }, []);
 
   // Editor state (logic lives in FileEditor component)
   const [isEditing, setIsEditing] = useState(() => {
@@ -833,8 +892,17 @@ export function FileBrowser({
   const [editDirty, setEditDirty] = useState(false);
   const [editContent, setEditContent] = useState('');
   const editDirtyRef = useRef(false);
-  // Keep ref in sync with state
-  useEffect(() => { editDirtyRef.current = editDirty; }, [editDirty]);
+  // Keep ref in sync with state and clear auto-preview decline guard when edits are saved/cleared
+  useEffect(() => {
+    editDirtyRef.current = editDirty;
+    if (!editDirty) declinedAutoPreviewPathRef.current = null;
+  }, [editDirty]);
+  // Invalidate any pending confirmation when socket, server/session scope, root path, or auto-preview target changes.
+  useEffect(() => {
+    pendingConfirmRef.current = null;
+    setPendingConfirm(null);
+    declinedAutoPreviewPathRef.current = null;
+  }, [ws, serverId, sessionName, scopedSessionName, startPath, autoPreviewPath]);
   const [originalMtime, setOriginalMtime] = useState<number | undefined>(undefined);
   // Message handlers registered by FileEditor
   const editorMsgHandlers = useRef(new Set<(msg: ServerMessage) => void>());
@@ -1764,15 +1832,22 @@ export function FileBrowser({
     previewErrorPathRef.current = null;
     const shouldFetchDiff = nextViewMode !== 'html-render';
     if (editDirtyRef.current) {
-      setPendingConfirm({
+      const isAutoPreviewPrompt = Boolean(autoPreviewPathRef.current && filePath === autoPreviewPathRef.current);
+      openConfirmDialog({
         message: tRef.current('fileBrowser.unsavedChanges'),
         confirmLabel: tRef.current('common.confirm'),
         danger: true,
         onConfirm: () => {
+          if (isAutoPreviewPrompt) declinedAutoPreviewPathRef.current = null;
           editDirtyRef.current = false;
           setEditDirty(false);
           fetchPreview(filePath, preferDiff, requestedViewMode, preserveBrowserView, options);
         },
+        onCancel: isAutoPreviewPrompt
+          ? () => {
+            declinedAutoPreviewPathRef.current = filePath;
+          }
+          : undefined,
       });
       return;
     }
@@ -1859,7 +1934,7 @@ export function FileBrowser({
       const diffId = scopedSessionName ? ws.fsGitDiff(filePath, scopedSessionName) : ws.fsGitDiff(filePath);
       trackPendingPreviewRequest('diff', diffId, { path: filePath, cycleId, reason: 'interactive' });
     }
-  }, [autoPreviewPath, fetchDir, getActivePreviewCycle, hasPendingPreviewWork, onPreviewFile, onPreviewStateChange, scopedSessionName, trackPendingPreviewRequest, ws]);
+  }, [autoPreviewPath, fetchDir, getActivePreviewCycle, hasPendingPreviewWork, onPreviewFile, onPreviewStateChange, openConfirmDialog, scopedSessionName, trackPendingPreviewRequest, ws]);
 
   const [expandedPaths, setExpandedPaths] = useState<Set<string>>(
     () => new Set(initialMemoryCache?.expandedPaths.length ? initialMemoryCache.expandedPaths : [startPath]),
@@ -2024,7 +2099,7 @@ export function FileBrowser({
 
   const requestDelete = useCallback((node: FsNode) => {
     setContextMenu(null);
-    setPendingConfirm({
+    openConfirmDialog({
       message: t('file_browser.delete_confirm', { name: node.name }),
       confirmLabel: t('common.delete'),
       danger: true,
@@ -2033,7 +2108,7 @@ export function FileBrowser({
         pendingDeleteRef.current.set(requestId, { parentPath: getParentDir(node.id), targetPath: node.id });
       },
     });
-  }, [sessionName, t, ws]);
+  }, [openConfirmDialog, sessionName, t, ws]);
 
   const requestNewEntry = useCallback((nameOverride?: string) => {
     if (!newEntry) return;
@@ -2346,6 +2421,8 @@ export function FileBrowser({
   useEffect(() => {
     if (!autoPreviewPath) return;
     if (dismissedAutoPreviewPathRef.current === autoPreviewPath) return;
+    if (pendingConfirmRef.current) return;
+    if (editDirtyRef.current && declinedAutoPreviewPathRef.current === autoPreviewPath) return;
     const currentPreviewPath = preview.status !== 'idle' ? (preview as { path: string }).path : null;
     if (currentPreviewPath === autoPreviewPath && preview.status !== 'idle') {
       if (preview.status === 'error' && previewErrorPathRef.current !== autoPreviewPath) {
@@ -2369,7 +2446,7 @@ export function FileBrowser({
   const dismissPreview = useCallback((force?: boolean | Event) => {
     const shouldForce = force === true;
     if (!shouldForce && editDirty) {
-      setPendingConfirm({
+      openConfirmDialog({
         message: t('fileBrowser.unsavedChanges'),
         confirmLabel: t('common.confirm'),
         danger: true,
@@ -2394,7 +2471,7 @@ export function FileBrowser({
     if (autoPreviewPath && onClose) {
       onClose();
     }
-  }, [autoPreviewPath, clearAllPendingPreviewRequests, editDirty, onClose, t]);
+  }, [autoPreviewPath, clearAllPendingPreviewRequests, editDirty, onClose, openConfirmDialog, t]);
 
   // Auto-refresh preview content periodically when a file is being previewed (paused during editing).
   useEffect(() => {
@@ -3640,7 +3717,7 @@ export function FileBrowser({
                   try { localStorage.setItem(PREF_KEY, '0'); } catch {}
                 };
                 if (editDirty) {
-                  setPendingConfirm({
+                  openConfirmDialog({
                     message: t('fileBrowser.unsavedChanges'),
                     confirmLabel: t('common.confirm'),
                     danger: true,
@@ -4641,11 +4718,11 @@ export function FileBrowser({
       aria-modal="true"
       data-testid="fb-confirm-dialog"
       style={{ zIndex: 10050 }}
-      onClick={(e) => { if (e.target === e.currentTarget) setPendingConfirm(null); }}
+      onClick={(e) => { if (e.target === e.currentTarget) dismissConfirmDialog(); }}
       onKeyDown={(e) => {
         if (e.key === 'Escape') {
           e.stopPropagation();
-          setPendingConfirm(null);
+          dismissConfirmDialog();
         }
       }}
     >
@@ -4657,7 +4734,7 @@ export function FileBrowser({
               type="button"
               class="btn btn-secondary"
               data-testid="fb-confirm-cancel"
-              onClick={() => setPendingConfirm(null)}
+              onClick={dismissConfirmDialog}
             >{t('common.cancel')}</button>
             <button
               type="button"
@@ -4665,9 +4742,10 @@ export function FileBrowser({
               data-testid="fb-confirm-accept"
               autoFocus
               onClick={() => {
-                const action = pendingConfirm.onConfirm;
+                const current = pendingConfirmRef.current ?? pendingConfirm;
+                pendingConfirmRef.current = null;
                 setPendingConfirm(null);
-                action();
+                current.onConfirm();
               }}
             >{pendingConfirm.confirmLabel}</button>
           </div>

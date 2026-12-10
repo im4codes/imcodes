@@ -7837,16 +7837,89 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serverId: selectedServerId ?? undefined,
     sessionName: appOpenSpecAutoSessionName,
   });
+  const appOpenSpecAutoProjection = appOpenSpecAutoDeliver.projection;
   const appOpenSpecAutoRequestStatusRef = useRef<() => string | null>(() => null);
   appOpenSpecAutoRequestStatusRef.current = appOpenSpecAutoDeliver.requestStatus;
-  const [openSpecAutoStopConfirmOpen, setOpenSpecAutoStopConfirmOpen] = useState(false);
-  const confirmOpenSpecAutoStop = useCallback(() => {
-    setOpenSpecAutoStopConfirmOpen(true);
+  type OpenSpecAutoStopConfirmTarget = {
+    ws: WsClient;
+    serverId: string;
+    sessionName: string;
+    runId: string;
+    targetImplementationSessionName: string | null;
+    launchedFromSessionName: string | null;
+    owningMainSessionName: string | null;
+  };
+  const [openSpecAutoStopConfirmTarget, setOpenSpecAutoStopConfirmTarget] = useState<OpenSpecAutoStopConfirmTarget | null>(null);
+  const latestOpenSpecAutoStopContextRef = useRef<{
+    ws: WsClient | null;
+    serverId: string | null;
+    sessionName: string | null;
+    projection: typeof appOpenSpecAutoProjection;
+  }>({
+    ws: wsRef.current,
+    serverId: selectedServerId ?? null,
+    sessionName: appOpenSpecAutoSessionName,
+    projection: appOpenSpecAutoProjection,
+  });
+  latestOpenSpecAutoStopContextRef.current = {
+    ws: wsRef.current,
+    serverId: selectedServerId ?? null,
+    sessionName: appOpenSpecAutoSessionName,
+    projection: appOpenSpecAutoProjection,
+  };
+  const matchesOpenSpecAutoStopTarget = useCallback((
+    target: OpenSpecAutoStopConfirmTarget | null,
+    live: typeof latestOpenSpecAutoStopContextRef.current,
+  ): target is OpenSpecAutoStopConfirmTarget => {
+    if (!target || !live.ws || live.ws !== target.ws) return false;
+    if (!live.serverId || live.serverId !== target.serverId) return false;
+    if (!live.sessionName || live.sessionName !== target.sessionName) return false;
+    const proj = live.projection;
+    if (!proj || !proj.runId || proj.runId !== target.runId) return false;
+    if (proj.visibility === 'conflict' || proj.canStop === false || !isOpenSpecAutoDeliverActiveProjection(proj)) {
+      return false;
+    }
+    if ((proj.targetImplementationSessionName ?? null) !== target.targetImplementationSessionName) return false;
+    if ((proj.launchedFromSessionName ?? null) !== target.launchedFromSessionName) return false;
+    if ((proj.owningMainSessionName ?? null) !== target.owningMainSessionName) return false;
+    return true;
   }, []);
+  const confirmOpenSpecAutoStop = useCallback(() => {
+    const live = latestOpenSpecAutoStopContextRef.current;
+    const proj = live.projection;
+    if (!live.ws || !live.serverId || !live.sessionName || !proj?.runId) return;
+    if (proj.visibility === 'conflict' || proj.canStop === false || !isOpenSpecAutoDeliverActiveProjection(proj)) {
+      return;
+    }
+    setOpenSpecAutoStopConfirmTarget({
+      ws: live.ws,
+      serverId: live.serverId,
+      sessionName: live.sessionName,
+      runId: proj.runId,
+      targetImplementationSessionName: proj.targetImplementationSessionName ?? null,
+      launchedFromSessionName: proj.launchedFromSessionName ?? null,
+      owningMainSessionName: proj.owningMainSessionName ?? null,
+    });
+  }, []);
+  useEffect(() => {
+    if (!openSpecAutoStopConfirmTarget) return;
+    if (!matchesOpenSpecAutoStopTarget(openSpecAutoStopConfirmTarget, latestOpenSpecAutoStopContextRef.current)) {
+      setOpenSpecAutoStopConfirmTarget(null);
+    }
+  }, [
+    appOpenSpecAutoProjection,
+    appOpenSpecAutoSessionName,
+    connected,
+    matchesOpenSpecAutoStopTarget,
+    openSpecAutoStopConfirmTarget,
+    selectedServerId,
+  ]);
   const handleConfirmOpenSpecAutoStop = useCallback(() => {
-    setOpenSpecAutoStopConfirmOpen(false);
-    appOpenSpecAutoDeliver.stop();
-  }, [appOpenSpecAutoDeliver.stop]);
+    const target = openSpecAutoStopConfirmTarget;
+    setOpenSpecAutoStopConfirmTarget(null);
+    if (!matchesOpenSpecAutoStopTarget(target, latestOpenSpecAutoStopContextRef.current)) return;
+    appOpenSpecAutoDeliver.stop(target.runId);
+  }, [appOpenSpecAutoDeliver.stop, matchesOpenSpecAutoStopTarget, openSpecAutoStopConfirmTarget]);
   const requestP2pStatusWithCachedRunConfirmation = useCallback((ws: WsClient, scope?: P2pWorkflowRequestScope) => {
     ws.p2pStatus(scope);
     const seen = new Set<string>();
@@ -7861,7 +7934,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [appOpenSpecAutoDetailsOpen, setAppOpenSpecAutoDetailsOpen] = useState(false);
   const [appOpenSpecAutoRunbarCompact, setAppOpenSpecAutoRunbarCompact] = useState(readOpenSpecAutoRunbarCompactPreference);
   const [appOpenSpecAutoRunbarHiddenRunId, setAppOpenSpecAutoRunbarHiddenRunId] = useState<string | null>(null);
-  const appOpenSpecAutoProjection = appOpenSpecAutoDeliver.projection;
   const appOpenSpecAutoRunbarHidden = appOpenSpecAutoRunbarHiddenRunId === appOpenSpecAutoProjection?.runId;
   const appOpenSpecAutoHasActiveRun = !!appOpenSpecAutoProjection
     && appOpenSpecAutoProjection.visibility !== 'conflict'
@@ -20003,17 +20075,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       {/* First-install native UI scale onboarding card */}
       <UiScaleOnboardingCard />
 
-      {openSpecAutoStopConfirmOpen && (
+      {openSpecAutoStopConfirmTarget && (
         <div
           class="dialog-overlay"
           role="dialog"
           aria-modal="true"
           data-testid="openspec-auto-stop-confirm-dialog"
-          onClick={(e) => { if (e.target === e.currentTarget) setOpenSpecAutoStopConfirmOpen(false); }}
+          onClick={(e) => { if (e.target === e.currentTarget) setOpenSpecAutoStopConfirmTarget(null); }}
           onKeyDown={(e) => {
             if (e.key === 'Escape') {
               e.stopPropagation();
-              setOpenSpecAutoStopConfirmOpen(false);
+              setOpenSpecAutoStopConfirmTarget(null);
             }
           }}
         >
@@ -20025,7 +20097,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   type="button"
                   class="btn btn-secondary"
                   data-testid="openspec-auto-stop-cancel"
-                  onClick={() => setOpenSpecAutoStopConfirmOpen(false)}
+                  onClick={() => setOpenSpecAutoStopConfirmTarget(null)}
                 >{trans('common.cancel')}</button>
                 <button
                   type="button"

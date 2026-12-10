@@ -25993,4 +25993,96 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
     }
   }, 15000);
+
+  it('binds OpenSpec auto-stop confirmation to original run/scope and invalidates when replaced or on session switch', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      expect(await screen.findByText('session-tabs')).toBeTruthy();
+      const ws = await getActiveWsClient();
+
+      await act(async () => {
+        ws.emit({
+          type: 'openspec_auto_deliver.projection',
+          projection: {
+            runId: 'auto-global-1',
+            projectionVersion: 1,
+            visibility: 'full',
+            changeName: 'change-one',
+            status: 'implementation_task_loop',
+            stage: 'implementation_task_loop',
+            launchedFromSessionName: 'deck_alpha_brain',
+            targetImplementationSessionName: 'deck_alpha_brain',
+            taskStats: { total: 4, checked: 1, unchecked: 3 },
+            canStop: true,
+          },
+        });
+      });
+      await screen.findByTestId('app-shell-auto-deliver-runbar');
+
+      // 1. Cancel / Escape closes without stopping
+      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
+      const cancelDialog = screen.getByTestId('openspec-auto-stop-confirm-dialog');
+      expect(cancelDialog).toBeTruthy();
+      fireEvent.click(screen.getByTestId('openspec-auto-stop-cancel'));
+      expect(screen.queryByTestId('openspec-auto-stop-confirm-dialog')).toBeNull();
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.stop' }));
+
+      // 2. Replacement run while modal is open invalidates modal and never retargets stop to replacement
+      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
+      expect(screen.getByTestId('openspec-auto-stop-confirm-dialog')).toBeTruthy();
+      await act(async () => {
+        ws.emit({
+          type: 'openspec_auto_deliver.projection',
+          projection: {
+            runId: 'auto-global-replacement',
+            projectionVersion: 2,
+            visibility: 'full',
+            changeName: 'change-two',
+            status: 'implementation_task_loop',
+            stage: 'implementation_task_loop',
+            launchedFromSessionName: 'deck_alpha_brain',
+            targetImplementationSessionName: 'deck_alpha_brain',
+            taskStats: { total: 2, checked: 0, unchecked: 2 },
+            canStop: true,
+          },
+        });
+      });
+      await waitFor(() => expect(screen.queryByTestId('openspec-auto-stop-confirm-dialog')).toBeNull());
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.stop' }));
+
+      // 3. Session switch while modal is open invalidates modal without stopping
+      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
+      expect(screen.getByTestId('openspec-auto-stop-confirm-dialog')).toBeTruthy();
+      await act(async () => {
+        fireEvent.click(screen.getByText('tabs-select-deck_beta_brain'));
+      });
+      await waitFor(() => expect(screen.queryByTestId('openspec-auto-stop-confirm-dialog')).toBeNull());
+      expect(ws.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'openspec_auto_deliver.stop' }));
+
+      // 4. Switch back and confirm the matching run -> sends stop for exact runId/scope
+      await act(async () => {
+        fireEvent.click(screen.getByText('tabs-select-deck_alpha_brain'));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId('app-shell-auto-deliver-runbar').getAttribute('data-run-id')).toBe('auto-global-replacement');
+      });
+      fireEvent.click(screen.getByText('subbar-auto-deliver-stop-run'));
+      expect(screen.getByTestId('openspec-auto-stop-confirm-dialog')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('openspec-auto-stop-confirm'));
+      expect(screen.queryByTestId('openspec-auto-stop-confirm-dialog')).toBeNull();
+      expect(ws.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'openspec_auto_deliver.stop',
+        runId: 'auto-global-replacement',
+        serverId: 'srv-1',
+        sessionName: 'deck_alpha_brain',
+      }));
+    } finally {
+      view.unmount();
+    }
+  }, 15000);
 });
