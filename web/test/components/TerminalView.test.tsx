@@ -1215,4 +1215,93 @@ describe('TerminalView desktop autoFocus guard', () => {
 
     unmount();
   });
+
+  it('aborts direct transport via onStreamTruncated instead of dropping output on overflow or hidden memory warning', async () => {
+    const { Terminal } = await import('xterm');
+    const mockWrite = vi.fn();
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: mockWrite,
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: { disableStdin: false },
+      attachCustomKeyEventHandler: vi.fn(),
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn(),
+      onResize: vi.fn(),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } },
+      cols: 100,
+      rows: 30,
+    }));
+
+    let rawHandler: ((data: Uint8Array) => void) | null = null;
+    const onStreamTruncated = vi.fn();
+    const transport: TerminalTransport = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onRawOutput: (h) => {
+        rawHandler = h;
+        return () => { rawHandler = null; };
+      },
+      onStreamTruncated,
+    };
+
+    const { unmount } = render(
+      <TerminalView sessionName="machine:srv-1:mt_ov" ws={null} connected={true} transport={transport} />,
+    );
+
+    // Hold first xterm write in-flight (never invoke its done callback), then push >64 KiB backlog
+    rawHandler?.(new Uint8Array(1024));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(mockWrite).toHaveBeenCalledTimes(1);
+
+    rawHandler?.(new Uint8Array(40 * 1024));
+    await vi.advanceTimersByTimeAsync(20);
+    rawHandler?.(new Uint8Array(40 * 1024));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(onStreamTruncated).toHaveBeenCalledWith('output_overflow');
+
+    // Subsequent chunks after truncation must never reach term.write
+    mockWrite.mockClear();
+    rawHandler?.(new Uint8Array(512));
+    await vi.advanceTimersByTimeAsync(20);
+    expect(mockWrite).not.toHaveBeenCalled();
+    unmount();
+
+    // Hidden memory warning with queued pending raw bytes also truncates cleanly
+    const onStreamTruncatedMem = vi.fn();
+    let rawHandler2: ((data: Uint8Array) => void) | null = null;
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+    try {
+      const m2 = render(
+        <TerminalView
+          sessionName="machine:srv-1:mt_mem"
+          ws={null}
+          connected={true}
+          transport={{
+            sendInput: vi.fn(),
+            sendResize: vi.fn(),
+            onRawOutput: (h) => {
+              rawHandler2 = h;
+              return () => { rawHandler2 = null; };
+            },
+            onStreamTruncated: onStreamTruncatedMem,
+          }}
+        />,
+      );
+      rawHandler2?.(new Uint8Array(128));
+      window.dispatchEvent(new Event('imcodes:memory-warning'));
+      expect(onStreamTruncatedMem).toHaveBeenCalledWith('memory_warning_hidden');
+      m2.unmount();
+    } finally {
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+    }
+  });
 });

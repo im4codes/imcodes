@@ -192,6 +192,10 @@ export type SessionEventReason =
   | 'probe_start'
   | 'probe_recovered'
   | 'socket_closed'
+  | 'ws_auth_401'
+  | 'ws_auth_403'
+  | 'ws_ticket_http_error'
+  | 'ws_ticket_failed'
   /** The bounded terminal-input queue had to discard the oldest keystrokes. */
   | 'input_buffer_overflow';
 
@@ -2644,7 +2648,26 @@ export class WsClient {
       this.attemptStartedAt = 0;
       this.wsOpenStartedAt = 0;
       // Auth expired (401) → onAuthExpired already fired, don't keep reconnecting
-      if (err instanceof ApiError && err.status === 401) return;
+      if (err instanceof ApiError && err.status === 401) {
+        this.dispatch({
+          type: 'session.event',
+          event: 'connect_error',
+          session: '',
+          state: 'error',
+          reason: 'ws_auth_401',
+        });
+        return;
+      }
+      const reason: SessionEventReason = err instanceof ApiError
+        ? (err.status === 403 ? 'ws_auth_403' : 'ws_ticket_http_error')
+        : 'ws_ticket_failed';
+      this.dispatch({
+        type: 'session.event',
+        event: 'connect_error',
+        session: '',
+        state: 'error',
+        reason,
+      });
       this.scheduleReconnect();
       return;
     } finally {

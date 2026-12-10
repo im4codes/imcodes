@@ -34419,6 +34419,12 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   color: #ffffff;
 }
 
+.controlled-nodes-terminal-hint {
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 400;
+}
+
 .machine-terminal-shell-root,
 .machine-terminal-standalone {
   display: flex;

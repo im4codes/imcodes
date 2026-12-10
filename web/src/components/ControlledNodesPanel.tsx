@@ -85,7 +85,6 @@ import {
 } from '../controlled-node-remote-desktop.js';
 import {
   canOpenMachineTerminal,
-  hasMachineTerminalCapability,
   resolveMachineTerminalDisabledReason,
 } from '../controlled-node-terminal.js';
 import { openMachineTerminalWindow } from '../machine-terminal-window.js';
@@ -1850,22 +1849,33 @@ export function ControlledNodesPanel({
         <span class="controlled-nodes-mobile-action-label">{t('controlled_nodes.edit_remark')}</span>
       </button>
     );
-    const terminalAction = onOpenTerminal && hasMachineTerminalCapability(machine.capabilities) ? (
+    const terminalAllowed = canOpenMachineTerminal(machine);
+    const terminalDisabledReason = resolveMachineTerminalDisabledReason(machine, t);
+    const terminalAction = onOpenTerminal ? (
       <button
         type="button"
-        class="controlled-nodes-terminal-menu controlled-nodes-menu-item"
+        class={`controlled-nodes-terminal-menu controlled-nodes-menu-item${terminalAllowed ? '' : ' is-disabled'}`}
         data-testid={`controlled-node-terminal-menu-${machine.serverId}`}
-        disabled={!canOpenMachineTerminal(machine)}
-        title={canOpenMachineTerminal(machine)
+        disabled={!terminalAllowed}
+        aria-label={terminalAllowed
           ? t('machine_terminal.open', { defaultValue: 'Terminal' })
-          : resolveMachineTerminalDisabledReason(machine, t)}
+          : `${t('machine_terminal.open', { defaultValue: 'Terminal' })}: ${terminalDisabledReason}`}
+        title={terminalAllowed
+          ? t('machine_terminal.open', { defaultValue: 'Terminal' })
+          : terminalDisabledReason}
         onClick={() => {
+          if (!terminalAllowed) return;
           closeMobileActionMenu();
           onOpenTerminal(machine);
         }}
       >
         <span class="controlled-nodes-menu-icon" aria-hidden="true">&gt;_</span>
-        <span class="controlled-nodes-mobile-action-label">{t('machine_terminal.open', { defaultValue: 'Terminal' })}</span>
+        <span class="controlled-nodes-mobile-action-label">
+          {t('machine_terminal.open', { defaultValue: 'Terminal' })}
+          {!terminalAllowed && (
+            <span class="controlled-nodes-terminal-hint"> · {terminalDisabledReason}</span>
+          )}
+        </span>
       </button>
     ) : null;
     if (role !== 'owner') {
@@ -2556,7 +2566,7 @@ export function ControlledNodesPanel({
                       : t('remote_desktop.request_permission')}
                   </button>
                 )}
-                {onOpenTerminal && hasMachineTerminalCapability(m.capabilities) && (() => {
+                {onOpenTerminal && (() => {
                   const terminalAllowed = canOpenMachineTerminal(m);
                   const terminalTitle = terminalAllowed
                     ? t('machine_terminal.open', { defaultValue: 'Terminal' })
@@ -2606,7 +2616,11 @@ export function ControlledNodesPanel({
                         data-testid={`controlled-node-terminal-window-btn-${m.serverId}`}
                         aria-label={t('machine_terminal.open_window', { defaultValue: 'Open in window' })}
                         title={t('machine_terminal.open_window', { defaultValue: 'Open in window' })}
-                        onClick={() => { openMachineTerminalWindow(m.serverId); }}
+                        onClick={() => {
+                          openMachineTerminalWindow(m.serverId, {
+                            accountUserId: m.accountUserId ?? null,
+                          });
+                        }}
                       >↗</button>
                     </div>
                   );

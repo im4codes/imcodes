@@ -114,6 +114,7 @@ if (remoteDesktopNativeStepUpEntry) {
     <MachineTerminalStandalone
       serverId={machineTerminalParams.serverId}
       initialShell={machineTerminalParams.shell}
+      accountUserId={machineTerminalParams.accountUserId}
     />,
     document.getElementById('app')!,
   );

@@ -5013,7 +5013,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(container.querySelector('.controlled-nodes-empty-filtered')?.textContent).toContain('controlled_nodes.no_matching_machines');
   });
 
-  it('renders desktop split terminal launcher and enforces capability/exec/viewer gating', async () => {
+  it('renders desktop split terminal launcher and enforces capability/exec/viewer gating including legacy nodes and companion scope', async () => {
     const openSpy = vi.fn().mockReturnValue({} as Window);
     vi.stubGlobal('open', openSpy);
     const onOpenTerminal = vi.fn();
@@ -5023,6 +5023,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
         displayName: 'Term Ready',
         online: true,
         execEnabled: true,
+        accountUserId: 'usr-companion-9',
         capabilities: [REMOTE_DESKTOP_CAPABILITY, MACHINE_TERMINAL_CAPABILITY],
       }),
       machine({
@@ -5031,6 +5032,13 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
         online: true,
         execEnabled: false,
         capabilities: [MACHINE_TERMINAL_CAPABILITY],
+      }),
+      machine({
+        serverId: 'term-legacy',
+        displayName: 'Legacy Daemon',
+        online: true,
+        execEnabled: true,
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
       }),
     ];
 
@@ -5047,10 +5055,31 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     const winBtn = container.querySelector<HTMLButtonElement>('[data-testid="controlled-node-terminal-window-btn-term-ok"]')!;
     fireEvent.click(winBtn);
     expect(openSpy).toHaveBeenCalledTimes(1);
-    expect(String(openSpy.mock.calls[0]?.[0])).toContain('machineTerminal=term-ok');
+    const openedUrl = String(openSpy.mock.calls[0]?.[0]);
+    expect(openedUrl).toContain('machineTerminal=term-ok');
+    expect(openedUrl).toContain('machineTerminalAccount=usr-companion-9');
 
     const offBtn = container.querySelector<HTMLButtonElement>('[data-testid="controlled-node-terminal-btn-term-exec-off"]')!;
     expect(offBtn.disabled).toBe(true);
     expect(offBtn.title).toBe('controlled_nodes.exec_off');
+
+    // Legacy host lacking machine.terminal.v1 remains visible as disabled with upgrade feedback
+    const legacyBtn = container.querySelector<HTMLButtonElement>('[data-testid="controlled-node-terminal-btn-term-legacy"]')!;
+    expect(legacyBtn).toBeTruthy();
+    expect(legacyBtn.disabled).toBe(true);
+    expect(legacyBtn.title).toBe('machine_terminal.capability_unavailable');
+    onOpenTerminal.mockClear();
+    fireEvent.click(legacyBtn);
+    expect(onOpenTerminal).not.toHaveBeenCalled();
+
+    // Overflow menu also keeps legacy node disabled with upgrade feedback
+    const legacyRow = legacyBtn.closest('.controlled-nodes-machine-row')!;
+    fireEvent.click(legacyRow.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+    const legacyMenuBtn = container.querySelector<HTMLButtonElement>('[data-testid="controlled-node-terminal-menu-term-legacy"]')!;
+    expect(legacyMenuBtn).toBeTruthy();
+    expect(legacyMenuBtn.disabled).toBe(true);
+    expect(legacyMenuBtn.textContent).toContain('machine_terminal.capability_unavailable');
+    fireEvent.click(legacyMenuBtn);
+    expect(onOpenTerminal).not.toHaveBeenCalled();
   });
 });

@@ -7,10 +7,12 @@ import { remoteDesktopWindowBounds, remoteDesktopWindowFeatures } from './remote
 
 export const MACHINE_TERMINAL_WINDOW_SERVER_QUERY = 'machineTerminal';
 export const MACHINE_TERMINAL_WINDOW_SHELL_QUERY = 'machineTerminalShell';
+export const MACHINE_TERMINAL_WINDOW_ACCOUNT_QUERY = 'machineTerminalAccount';
 
 export interface MachineTerminalWindowParams {
   serverId: string;
   shell?: MachineTerminalShell;
+  accountUserId?: string;
 }
 
 export function readMachineTerminalWindowParams(
@@ -21,15 +23,18 @@ export function readMachineTerminalWindowParams(
   if (!isPlausibleServerId(serverId)) return null;
   const shellParam = sp.get(MACHINE_TERMINAL_WINDOW_SHELL_QUERY);
   const shell = isValidMachineTerminalShell(shellParam) ? shellParam : undefined;
+  const accountParam = sp.get(MACHINE_TERMINAL_WINDOW_ACCOUNT_QUERY)?.trim();
+  const accountUserId = accountParam && accountParam.length > 0 ? accountParam : undefined;
   return {
     serverId,
     ...(shell ? { shell } : {}),
+    ...(accountUserId ? { accountUserId } : {}),
   };
 }
 
 export function buildMachineTerminalWindowUrl(
   serverId: string,
-  options?: { shell?: MachineTerminalShell },
+  options?: { shell?: MachineTerminalShell; accountUserId?: string | null },
   currentUrl = window.location.href,
 ): string {
   if (!isPlausibleServerId(serverId)) {
@@ -42,12 +47,16 @@ export function buildMachineTerminalWindowUrl(
   if (options?.shell && options.shell !== 'default') {
     url.searchParams.set(MACHINE_TERMINAL_WINDOW_SHELL_QUERY, options.shell);
   }
+  const scopedAccount = typeof options?.accountUserId === 'string' ? options.accountUserId.trim() : '';
+  if (scopedAccount) {
+    url.searchParams.set(MACHINE_TERMINAL_WINDOW_ACCOUNT_QUERY, scopedAccount);
+  }
   return url.toString();
 }
 
 export function openMachineTerminalWindow(
   serverId: string,
-  options?: { shell?: MachineTerminalShell },
+  options?: { shell?: MachineTerminalShell; accountUserId?: string | null },
 ): Window | null {
   const url = buildMachineTerminalWindowUrl(serverId, options);
   const opened = isStandaloneDisplayMode()

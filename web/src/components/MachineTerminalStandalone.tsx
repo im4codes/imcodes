@@ -12,11 +12,13 @@ import { MachineTerminalSession } from './MachineTerminalPanel.js';
 export interface MachineTerminalStandaloneProps {
   serverId: string;
   initialShell?: MachineTerminalShell;
+  accountUserId?: string;
 }
 
 export function MachineTerminalStandalone({
   serverId,
   initialShell = 'default',
+  accountUserId,
 }: MachineTerminalStandaloneProps) {
   const { t } = useTranslation();
   const [machine, setMachine] = useState<MachineListItem | null>(null);
@@ -33,18 +35,23 @@ export function MachineTerminalStandalone({
     setLoading(true);
     setError(null);
     try {
-      const machines = await listControllableMachines();
+      const machines = await listControllableMachines(
+        accountUserId ? { accountUserId } : undefined,
+      );
       const found = machines.find((m) => m.serverId === serverId) ?? null;
-      if (!found) {
+      const scopedMachine = found && accountUserId && !found.accountUserId
+        ? { ...found, accountUserId }
+        : found;
+      if (!scopedMachine) {
         setMachine(null);
         setError(t('machine_terminal.node_not_found', {
           defaultValue: 'Controlled node not found or inaccessible.',
         }));
-      } else if (!canOpenMachineTerminal(found)) {
-        setMachine(found);
-        setError(resolveMachineTerminalDisabledReason(found, t));
+      } else if (!canOpenMachineTerminal(scopedMachine)) {
+        setMachine(scopedMachine);
+        setError(resolveMachineTerminalDisabledReason(scopedMachine, t));
       } else {
-        setMachine(found);
+        setMachine(scopedMachine);
       }
     } catch (err) {
       setMachine(null);
@@ -54,7 +61,7 @@ export function MachineTerminalStandalone({
     } finally {
       setLoading(false);
     }
-  }, [serverId, t]);
+  }, [accountUserId, serverId, t]);
 
   useEffect(() => {
     void loadMachine();

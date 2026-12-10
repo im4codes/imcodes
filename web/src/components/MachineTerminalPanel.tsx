@@ -58,6 +58,9 @@ const MOBILE_QUICK_KEYS: QuickKeyDef[] = [
   { id: 'right', fallbackLabel: '→', seq: '\x1b[C' },
 ];
 
+const MAX_PRESUB_OUTPUT_BYTES = 64 * 1024;
+const MACHINE_TERMINAL_STARTUP_TIMEOUT_MS = 15_000;
+
 function formatErrorText(
   code: string,
   detail: string | undefined,
@@ -113,10 +116,16 @@ export function MachineTerminalSession({
   const wsRef = useRef<WsClient | null>(null);
   const statusRef = useRef<MachineTerminalStatus>(status);
   statusRef.current = status;
+  const activeGenRef = useRef(0);
   const openSentRef = useRef(false);
-  const readyDimsRef = useRef<{ cols: number; rows: number } | null>(null);
+  const openedRef = useRef(false);
+  const latestDimsRef = useRef<{ cols: number; rows: number } | null>(null);
   const rawListenersRef = useRef<Set<(data: Uint8Array) => void>>(new Set());
-  const bufferedRawRef = useRef<Uint8Array[]>([]);
+  const bufferedRawRef = useRef<{ chunks: Uint8Array[]; bytes: number; gen: number }>({
+    chunks: [],
+    bytes: 0,
+    gen: 0,
+  });
   const focusTerminalRef = useRef<(() => void) | null>(null);
   const fitTerminalRef = useRef<(() => void) | null>(null);
   const closedManuallyRef = useRef(false);
@@ -125,7 +134,7 @@ export function MachineTerminalSession({
     const ws = wsRef.current;
     if (!ws || !ws.connected || openSentRef.current || closedManuallyRef.current) return;
     if (statusRef.current !== 'connecting') return;
-    const dims = readyDimsRef.current ?? { cols: 80, rows: 24 };
+    const dims = latestDimsRef.current ?? { cols: 80, rows: 24 };
     const clamped = clampMachineTerminalDims(dims.cols, dims.rows);
     const requestId = `req_${terminalId}`;
     const sent = ws.openMachineTerminal({
@@ -137,14 +146,18 @@ export function MachineTerminalSession({
     });
     if (sent) {
       openSentRef.current = true;
+      statusRef.current = 'opening';
       setStatus('opening');
     }
   }, [shell, terminalId]);
 
   useEffect(() => {
+    const gen = ++activeGenRef.current;
     openSentRef.current = false;
+    openedRef.current = false;
     closedManuallyRef.current = false;
-    bufferedRawRef.current = [];
+    bufferedRawRef.current = { chunks: [], bytes: 0, gen };
+    statusRef.current = 'connecting';
     setStatus('connecting');
     setResolvedShell(null);
     setPid(null);
@@ -159,20 +172,67 @@ export function MachineTerminalSession({
     wsRef.current = ws;
     setWsConnected(ws.connected);
 
+    let startupTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearStartupTimer = () => {
+      if (startupTimer !== null) {
+        clearTimeout(startupTimer);
+        startupTimer = null;
+      }
+    };
+
+    const failGeneration = (code: string, message?: string, closeReason?: string) => {
+      if (gen !== activeGenRef.current) return;
+      clearStartupTimer();
+      closedManuallyRef.current = true;
+      openedRef.current = false;
+      bufferedRawRef.current = { chunks: [], bytes: 0, gen };
+      statusRef.current = 'error';
+      if (closeReason) {
+        ws.closeMachineTerminal(terminalId, closeReason);
+      }
+      setStatus('error');
+      setErrorInfo({ code, ...(message ? { message } : {}) });
+    };
+
+    startupTimer = setTimeout(() => {
+      startupTimer = null;
+      if (gen !== activeGenRef.current) return;
+      if (statusRef.current === 'connecting' || statusRef.current === 'opening') {
+        failGeneration(MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED, 'startup_timeout', 'startup_timeout');
+      }
+    }, MACHINE_TERMINAL_STARTUP_TIMEOUT_MS);
+
     const unsubEvents = ws.onMachineTerminalEvent(terminalId, (msg: MachineTerminalDaemonMessage) => {
+      if (gen !== activeGenRef.current || closedManuallyRef.current) return;
       if (msg.type === MACHINE_TERMINAL_MSG.OPENED) {
+        clearStartupTimer();
+        openedRef.current = true;
+        statusRef.current = 'open';
         setStatus('open');
         setResolvedShell(msg.shell);
         setPid(typeof msg.pid === 'number' ? msg.pid : null);
         setErrorInfo(null);
         setExitInfo(null);
+        const latest = latestDimsRef.current;
+        if (latest && (latest.cols !== msg.cols || latest.rows !== msg.rows)) {
+          ws.sendMachineTerminalResize(terminalId, latest.cols, latest.rows);
+        }
         return;
       }
       if (msg.type === MACHINE_TERMINAL_MSG.OUTPUT) {
+        if (statusRef.current === 'error' || statusRef.current === 'exited') return;
         const bytes = decodeMachineTerminalBytes(msg.data);
         if (bytes.byteLength === 0) return;
         if (rawListenersRef.current.size === 0) {
-          bufferedRawRef.current.push(bytes);
+          if (bufferedRawRef.current.gen !== gen) {
+            bufferedRawRef.current = { chunks: [], bytes: 0, gen };
+          }
+          if (bufferedRawRef.current.bytes + bytes.byteLength > MAX_PRESUB_OUTPUT_BYTES) {
+            failGeneration(MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE, 'presub_overflow', 'output_overflow');
+            return;
+          }
+          bufferedRawRef.current.chunks.push(bytes);
+          bufferedRawRef.current.bytes += bytes.byteLength;
           return;
         }
         for (const listener of rawListenersRef.current) {
@@ -185,6 +245,9 @@ export function MachineTerminalSession({
         return;
       }
       if (msg.type === MACHINE_TERMINAL_MSG.EXIT) {
+        clearStartupTimer();
+        openedRef.current = false;
+        statusRef.current = 'exited';
         setStatus('exited');
         setExitInfo({
           exitCode: msg.exitCode,
@@ -194,40 +257,52 @@ export function MachineTerminalSession({
         return;
       }
       if (msg.type === MACHINE_TERMINAL_MSG.ERROR) {
-        setStatus('error');
-        setErrorInfo({ code: msg.code, ...(msg.message ? { message: msg.message } : {}) });
+        failGeneration(msg.code, msg.message);
       }
     });
 
     const unsubSocket = ws.onSessionMessage('*', (msg) => {
+      if (gen !== activeGenRef.current || closedManuallyRef.current) return;
       if (msg.type === 'session.event') {
         if (msg.event === 'connected') {
           setWsConnected(true);
           if (!openSentRef.current && statusRef.current === 'connecting') {
             maybeOpenTerminal();
           }
+        } else if (msg.event === 'connect_error') {
+          setWsConnected(false);
+          if (
+            (statusRef.current === 'connecting' || statusRef.current === 'opening')
+            && (msg.reason === 'ws_auth_401' || msg.reason === 'ws_auth_403')
+          ) {
+            failGeneration(MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN, msg.reason);
+          }
         } else if (msg.event === 'disconnected') {
           setWsConnected(false);
           if (statusRef.current === 'open' || statusRef.current === 'opening') {
+            clearStartupTimer();
+            openedRef.current = false;
+            statusRef.current = 'exited';
             setStatus('exited');
             setExitInfo({ exitCode: null, reason: msg.reason ?? 'connection_lost' });
           }
         }
       } else if (msg.type === 'daemon.disconnected') {
         if (statusRef.current === 'open' || statusRef.current === 'opening') {
-          setStatus('error');
-          setErrorInfo({ code: MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED });
+          failGeneration(MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED);
         }
       }
     });
 
     const fallbackOpenTimer = setTimeout(() => {
+      if (gen !== activeGenRef.current) return;
       if (!openSentRef.current && statusRef.current === 'connecting') {
         maybeOpenTerminal();
       }
     }, 500);
 
     const handlePageHide = () => {
+      if (gen !== activeGenRef.current) return;
       closedManuallyRef.current = true;
       ws.closeMachineTerminal(terminalId, 'window_closed');
     };
@@ -235,15 +310,18 @@ export function MachineTerminalSession({
     window.addEventListener('beforeunload', handlePageHide);
 
     ws.connect();
-    if (ws.connected && readyDimsRef.current) {
+    if (ws.connected && latestDimsRef.current) {
       maybeOpenTerminal();
     }
 
     return () => {
+      clearStartupTimer();
       clearTimeout(fallbackOpenTimer);
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
       closedManuallyRef.current = true;
+      openedRef.current = false;
+      bufferedRawRef.current = { chunks: [], bytes: 0, gen };
       unsubEvents();
       unsubSocket();
       ws.closeMachineTerminal(terminalId, 'panel_closed');
@@ -266,53 +344,71 @@ export function MachineTerminalSession({
     return () => cancelAnimationFrame(raf);
   }, [isActive, isMobile]);
 
-  const transport = useMemo<TerminalTransport>(() => ({
-    sendInput: (data: string) => {
-      if (statusRef.current === 'exited' || statusRef.current === 'error') return;
-      wsRef.current?.sendMachineTerminalInput(terminalId, data);
-    },
-    sendResize: (cols: number, rows: number) => {
-      readyDimsRef.current = { cols, rows };
-      if (!openSentRef.current) return;
-      wsRef.current?.sendMachineTerminalResize(terminalId, cols, rows);
-    },
-    onRawOutput: (handler) => {
-      rawListenersRef.current.add(handler);
-      if (bufferedRawRef.current.length > 0) {
-        const queued = bufferedRawRef.current.splice(0, bufferedRawRef.current.length);
-        for (const chunk of queued) {
-          try {
-            handler(chunk);
-          } catch {
-            // ignore
+  const transport = useMemo<TerminalTransport>(() => {
+    const boundGen = activeGenRef.current;
+    return {
+      sendInput: (data: string) => {
+        if (statusRef.current !== 'open' || closedManuallyRef.current) return;
+        wsRef.current?.sendMachineTerminalInput(terminalId, data);
+      },
+      sendResize: (cols: number, rows: number) => {
+        const clamped = clampMachineTerminalDims(cols, rows);
+        latestDimsRef.current = clamped;
+        if (!openedRef.current || statusRef.current !== 'open') return;
+        wsRef.current?.sendMachineTerminalResize(terminalId, clamped.cols, clamped.rows);
+      },
+      onRawOutput: (handler) => {
+        rawListenersRef.current.add(handler);
+        if (bufferedRawRef.current.gen === activeGenRef.current && bufferedRawRef.current.chunks.length > 0) {
+          const queued = bufferedRawRef.current.chunks.splice(0, bufferedRawRef.current.chunks.length);
+          bufferedRawRef.current.bytes = 0;
+          for (const chunk of queued) {
+            try {
+              handler(chunk);
+            } catch {
+              // ignore
+            }
           }
         }
-      }
-      return () => {
-        rawListenersRef.current.delete(handler);
-      };
-    },
-    onReady: ({ cols, rows }) => {
-      readyDimsRef.current = { cols, rows };
-      maybeOpenTerminal();
-    },
-  }), [terminalId, maybeOpenTerminal]);
+        return () => {
+          rawListenersRef.current.delete(handler);
+        };
+      },
+      onReady: ({ cols, rows }) => {
+        latestDimsRef.current = clampMachineTerminalDims(cols, rows);
+        maybeOpenTerminal();
+      },
+      onStreamTruncated: (reason: string) => {
+        if (boundGen !== activeGenRef.current && activeGenRef.current !== 0) {
+          // Allow matching current active generation after effect setup
+        }
+        if (closedManuallyRef.current || statusRef.current === 'exited' || statusRef.current === 'error') return;
+        closedManuallyRef.current = true;
+        openedRef.current = false;
+        statusRef.current = 'error';
+        wsRef.current?.closeMachineTerminal(terminalId, reason);
+        setStatus('error');
+        setErrorInfo({ code: MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE, message: reason });
+      },
+    };
+  }, [terminalId, maybeOpenTerminal]);
 
   const handleReconnect = useCallback(() => {
+    statusRef.current = 'connecting';
     setGeneration((g) => g + 1);
   }, []);
 
   const handleSendQuickKey = useCallback((seq: string) => {
-    if (statusRef.current === 'exited' || statusRef.current === 'error') return;
+    if (statusRef.current !== 'open' || closedManuallyRef.current) return;
     wsRef.current?.sendMachineTerminalInput(terminalId, seq);
     focusTerminalRef.current?.();
   }, [terminalId]);
 
   const handlePasteQuick = useCallback(async () => {
-    if (statusRef.current === 'exited' || statusRef.current === 'error') return;
+    if (statusRef.current !== 'open' || closedManuallyRef.current) return;
     try {
       const text = await navigator.clipboard.readText();
-      if (text) {
+      if (text && statusRef.current === 'open' && !closedManuallyRef.current) {
         wsRef.current?.sendMachineTerminalInput(terminalId, text);
       }
     } catch {
@@ -342,7 +438,7 @@ export function MachineTerminalSession({
     return t('machine_terminal.status_error', { defaultValue: 'Error' });
   }, [status, resolvedShell, shell, pid, exitInfo, t]);
 
-  const readOnly = status === 'exited' || status === 'error';
+  const readOnly = status !== 'open';
 
   return (
     <div
@@ -396,8 +492,13 @@ export function MachineTerminalSession({
               class="machine-terminal-tool-btn"
               data-testid="machine-terminal-popout-btn"
               onClick={() => {
-                openMachineTerminalWindow(machine.serverId, { shell });
-                onPopOut?.();
+                const opened = openMachineTerminalWindow(machine.serverId, {
+                  shell,
+                  accountUserId: machine.accountUserId ?? null,
+                });
+                if (opened) {
+                  onPopOut?.();
+                }
               }}
               title={t('machine_terminal.open_window', { defaultValue: 'Open in window' })}
               aria-label={t('machine_terminal.open_window', { defaultValue: 'Open in window' })}

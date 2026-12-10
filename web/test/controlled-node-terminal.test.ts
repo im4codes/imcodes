@@ -145,10 +145,13 @@ describe('controlled-node-terminal helpers', () => {
   });
 
   it('builds and parses detached window URL query params', () => {
-    const url = buildMachineTerminalWindowUrl('srv_node_1', { shell: 'zsh' }, 'https://app.im.codes/app?foo=1');
-    expect(url).toBe('https://app.im.codes/app?machineTerminal=srv_node_1&machineTerminalShell=zsh');
+    const url = buildMachineTerminalWindowUrl('srv_node_1', { shell: 'zsh', accountUserId: 'usr_companion_2' }, 'https://app.im.codes/app?foo=1');
+    expect(url).toBe('https://app.im.codes/app?machineTerminal=srv_node_1&machineTerminalShell=zsh&machineTerminalAccount=usr_companion_2');
     const parsed = readMachineTerminalWindowParams(new URL(url).search);
-    expect(parsed).toEqual({ serverId: 'srv_node_1', shell: 'zsh' });
+    expect(parsed).toEqual({ serverId: 'srv_node_1', shell: 'zsh', accountUserId: 'usr_companion_2' });
+
+    const primaryUrl = buildMachineTerminalWindowUrl('srv_node_1', { shell: 'default', accountUserId: null }, 'https://app.im.codes/');
+    expect(primaryUrl).toBe('https://app.im.codes/?machineTerminal=srv_node_1');
 
     const invalidShellParsed = readMachineTerminalWindowParams('?machineTerminal=srv_node_1&machineTerminalShell=invalid');
     expect(invalidShellParsed).toEqual({ serverId: 'srv_node_1' });
@@ -250,5 +253,45 @@ describe('WsClient machine terminal transport', () => {
 
     unsub();
     client.disconnect();
+  });
+
+  it('dispatches connect_error when ws-ticket fails with 401 or 403 so terminals do not hang in connecting', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(
+        JSON.stringify({ error: 'unauthorized' }),
+        { status: 401, headers: { 'content-type': 'application/json' } },
+      )));
+      const client = new WsClient('http://localhost:8787', 'srv-1');
+      const events: Array<{ type: string; event?: string; reason?: string }> = [];
+      const unsub = client.onSessionMessage('*', (msg) => {
+        if (msg.type === 'session.event') events.push(msg);
+      });
+      client.connect();
+      for (let i = 0; i < 20; i++) {
+        if (events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')) break;
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      expect(events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')).toBe(true);
+      unsub();
+      client.disconnect();
+
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(
+        JSON.stringify({ error: 'forbidden' }),
+        { status: 403, headers: { 'content-type': 'application/json' } },
+      )));
+      const client403 = new WsClient('http://localhost:8787', 'srv-2');
+      const events403: Array<{ type: string; event?: string; reason?: string }> = [];
+      const unsub403 = client403.onSessionMessage('*', (msg) => {
+        if (msg.type === 'session.event') events403.push(msg);
+      });
+      client403.connect();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(events403.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_403')).toBe(true);
+      unsub403();
+      client403.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

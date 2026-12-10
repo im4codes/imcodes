@@ -21,6 +21,8 @@ export interface TerminalTransport {
   onRawOutput: (handler: (data: Uint8Array) => void) => () => void;
   requestSnapshot?: () => void;
   onReady?: (dims: { cols: number; rows: number }) => void;
+  /** Invoked when a direct stream without snapshot recovery had to drop queued bytes. */
+  onStreamTruncated?: (reason: string) => void;
 }
 
 interface Props {
@@ -144,6 +146,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   const terminalWriteQueuedBytesRef = useRef(0);
   const terminalWriteInFlightRef = useRef(false);
   const rawResyncPendingRef = useRef(false);
+  const streamTruncatedRef = useRef(false);
   const needsSnapshotOnResumeRef = useRef(false);
   const resyncWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const resyncAttemptRef = useRef(0);
@@ -305,7 +308,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
 
   const writeTerminal = useCallback((data: Uint8Array | string, fullFrame = false, raw = false) => {
     if (!activeRef.current || !termRef.current) return;
-    if (!fullFrame && rawResyncPendingRef.current) return;
+    if (!fullFrame && (rawResyncPendingRef.current || streamTruncatedRef.current)) return;
     const bytes = typeof data === 'string' ? data.length : data.byteLength;
     const maxBytes = previewRef.current ? PREVIEW_RAW_MAX_BYTES : RAW_MAX_BYTES;
     // Backlog = what is queued behind the parser plus the write it is chewing
@@ -315,17 +318,23 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     const hasBacklog = terminalWriteQueuedBytesRef.current > 0 || terminalWriteInFlightRef.current;
     if (!fullFrame && hasBacklog && terminalWriteQueuedBytesRef.current + bytes > maxBytes) {
       if (transportRef.current && !transportRef.current.requestSnapshot) {
-        // Direct PTY transports without snapshot resync shed stale queued backlog and keep streaming.
+        // Direct PTY streams have no snapshot recovery: mark stream truncated,
+        // stop accepting further output for this generation, and notify caller to close/reconnect.
+        clearRawFlushTimer();
+        pendingRawChunksRef.current = [];
+        pendingRawBytesRef.current = 0;
         terminalWriteQueueRef.current = [];
         terminalWriteQueuedBytesRef.current = 0;
-      } else {
-        // A partial ANSI stream cannot be safely truncated. Drop only the
-        // queued (not in-flight) bytes and resynchronise from a full snapshot.
-        terminalWriteQueueRef.current = [];
-        terminalWriteQueuedBytesRef.current = 0;
-        if (!rawResyncPendingRef.current) beginResync(true);
+        streamTruncatedRef.current = true;
+        transportRef.current.onStreamTruncated?.('output_overflow');
         return;
       }
+      // A partial ANSI stream cannot be safely truncated. Drop only the
+      // queued (not in-flight) bytes and resynchronise from a full snapshot.
+      terminalWriteQueueRef.current = [];
+      terminalWriteQueuedBytesRef.current = 0;
+      if (!rawResyncPendingRef.current) beginResync(true);
+      return;
     }
     if (fullFrame) {
       // A full frame supersedes every queued partial/raw frame. It is the
@@ -359,7 +368,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   }, [clearRawFlushTimer, writeTerminal]);
 
   const enqueueRawWrite = useCallback((data: Uint8Array) => {
-    if (!activeRef.current || rawResyncPendingRef.current) return;
+    if (!activeRef.current || rawResyncPendingRef.current || streamTruncatedRef.current) return;
     pendingRawChunksRef.current.push(data);
     pendingRawBytesRef.current += data.byteLength;
     const maxBytes = previewRef.current ? PREVIEW_RAW_MAX_BYTES : RAW_MAX_BYTES;
@@ -741,9 +750,14 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
         terminalWriteQueueRef.current = [];
         terminalWriteQueuedBytesRef.current = 0;
         clearResyncWatchdog();
-        if ((droppedBytes || hadPendingResync) && (!transportRef.current || transportRef.current.requestSnapshot)) {
-          rawResyncPendingRef.current = true;
-          needsSnapshotOnResumeRef.current = true;
+        if (droppedBytes || hadPendingResync) {
+          if (transportRef.current && !transportRef.current.requestSnapshot) {
+            streamTruncatedRef.current = true;
+            transportRef.current.onStreamTruncated?.('memory_warning_hidden');
+          } else {
+            rawResyncPendingRef.current = true;
+            needsSnapshotOnResumeRef.current = true;
+          }
         }
         return;
       }
@@ -834,6 +848,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   // allowing multiple TerminalViews for the same session (e.g. preview card + window).
   useEffect(() => {
     if ((!transport && !ws) || !active) return;
+    streamTruncatedRef.current = false;
     const generation = ++rawSubscriptionGenerationRef.current;
     const guardedRawWrite = (data: Uint8Array) => {
       if (!activeRef.current || generation !== rawSubscriptionGenerationRef.current) return;
@@ -845,6 +860,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     return () => {
       unsub();
       if (rawSubscriptionGenerationRef.current === generation) rawSubscriptionGenerationRef.current++;
+      streamTruncatedRef.current = false;
       discardPendingRaw();
     };
   }, [active, discardPendingRaw, enqueueRawWrite, ws, sessionName, transport]);

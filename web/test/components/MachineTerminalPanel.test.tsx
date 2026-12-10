@@ -15,8 +15,20 @@ import type { MachineListItem } from '../../src/api/machines.js';
 import type { TerminalTransport } from '../../src/components/TerminalView.js';
 
 let mockIsMobile = false;
+let mockPopupResult: Window | null = {} as Window;
 const capturedTransports: Array<{ sessionName: string; transport?: TerminalTransport; mobileInput?: boolean; readOnly?: boolean }> = [];
-const openedWindows: Array<{ serverId: string; shell?: string }> = [];
+const openedWindows: Array<{ serverId: string; shell?: string; accountUserId?: string | null }> = [];
+const listControllableMachinesMock = vi.fn();
+
+vi.mock('../../src/api/machines.js', async () => {
+  const actual = await vi.importActual<typeof import('../../src/api/machines.js')>(
+    '../../src/api/machines.js',
+  );
+  return {
+    ...actual,
+    listControllableMachines: (...args: unknown[]) => listControllableMachinesMock(...args),
+  };
+});
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -39,9 +51,9 @@ vi.mock('../../src/machine-terminal-window.js', async () => {
   );
   return {
     ...actual,
-    openMachineTerminalWindow: (serverId: string, options?: { shell?: string }) => {
-      openedWindows.push({ serverId, shell: options?.shell });
-      return {} as Window;
+    openMachineTerminalWindow: (serverId: string, options?: { shell?: string; accountUserId?: string | null }) => {
+      openedWindows.push({ serverId, shell: options?.shell, accountUserId: options?.accountUserId });
+      return mockPopupResult;
     },
   };
 });
@@ -95,6 +107,7 @@ vi.mock('../../src/components/TerminalView.js', async () => {
 });
 
 import { MachineTerminalPanel, type MachineTerminalTab } from '../../src/components/MachineTerminalPanel.js';
+import { MachineTerminalStandalone } from '../../src/components/MachineTerminalStandalone.js';
 import type { WsClient } from '../../src/ws-client.js';
 
 function createFakeWs() {
@@ -162,11 +175,14 @@ function makeMachine(serverId: string, displayName = 'Linux Build Box'): Machine
 describe('MachineTerminalPanel', () => {
   beforeEach(() => {
     mockIsMobile = false;
+    mockPopupResult = {} as Window;
     capturedTransports.length = 0;
     openedWindows.length = 0;
+    listControllableMachinesMock.mockReset();
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     cleanup();
     vi.restoreAllMocks();
   });
@@ -235,7 +251,7 @@ describe('MachineTerminalPanel', () => {
 
     // Pop-out opens standalone window & closes in-app tab
     fireEvent.click(screen.getByTestId('machine-terminal-popout-btn'));
-    expect(openedWindows).toEqual([{ serverId: 'srv-linux', shell: 'default' }]);
+    expect(openedWindows).toEqual([{ serverId: 'srv-linux', shell: 'default', accountUserId: null }]);
     expect(onCloseTab).toHaveBeenCalledWith('tab-1');
 
     // Exit switches view to readOnly with exit banner, then Reconnect opens a new terminalId
@@ -334,5 +350,150 @@ describe('MachineTerminalPanel', () => {
 
     fireEvent.click(screen.getByTestId('machine-terminal-mobile-close'));
     expect(onClosePanel).toHaveBeenCalled();
+  });
+
+  it('blocks input and buffers resize until OPENED, flushes latest resize on OPENED, and stops cleanly on stream truncation or auth failure', async () => {
+    const fakeWs = createFakeWs();
+    const onCloseTab = vi.fn();
+
+    render(
+      <MachineTerminalPanel
+        tabs={[{
+          tabId: 'tab-gate',
+          machine: { ...makeMachine('srv-comp', 'Companion Box'), accountUserId: 'usr-comp-2' },
+          shell: 'bash',
+        }]}
+        activeTabId="tab-gate"
+        onSelectTab={vi.fn()}
+        onCloseTab={onCloseTab}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => fakeWs as unknown as WsClient}
+      />,
+    );
+
+    await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const openCall = fakeWs.openMachineTerminal.mock.calls[0][0] as { terminalId: string };
+
+    // Before OPENED: terminal is readOnly and sendInput is blocked
+    const latestPreOpen = capturedTransports[capturedTransports.length - 1]!;
+    expect(latestPreOpen.readOnly).toBe(true);
+    latestPreOpen.transport!.sendInput('early-key\n');
+    expect(fakeWs.sendMachineTerminalInput).not.toHaveBeenCalled();
+
+    // Resize during authorizing is NOT sent prematurely
+    latestPreOpen.transport!.sendResize(140, 44);
+    expect(fakeWs.sendMachineTerminalResize).not.toHaveBeenCalled();
+
+    // Once OPENED arrives with older dims (110x32), latest clamped dims (140x44) flush immediately and input unlocks
+    act(() => {
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: openCall.terminalId,
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+      });
+    });
+    expect(fakeWs.sendMachineTerminalResize).toHaveBeenCalledWith(openCall.terminalId, 140, 44);
+    await waitFor(() => {
+      expect(capturedTransports[capturedTransports.length - 1]!.readOnly).toBe(false);
+    });
+    capturedTransports[capturedTransports.length - 1]!.transport!.sendInput('ready-cmd\n');
+    expect(fakeWs.sendMachineTerminalInput).toHaveBeenCalledWith(openCall.terminalId, 'ready-cmd\n');
+
+    // Blocked popup preserves running tab & PTY (no onCloseTab, no closeMachineTerminal)
+    mockPopupResult = null;
+    fireEvent.click(screen.getByTestId('machine-terminal-popout-btn'));
+    expect(openedWindows).toEqual([{ serverId: 'srv-comp', shell: 'bash', accountUserId: 'usr-comp-2' }]);
+    expect(onCloseTab).not.toHaveBeenCalled();
+    expect(fakeWs.closeMachineTerminal).not.toHaveBeenCalled();
+
+    // Stream truncation closes PTY synchronously and stops further output
+    act(() => {
+      capturedTransports[capturedTransports.length - 1]!.transport!.onStreamTruncated?.('output_overflow');
+    });
+    expect(fakeWs.closeMachineTerminal).toHaveBeenCalledWith(openCall.terminalId, 'output_overflow');
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-banner')).toBeTruthy();
+    });
+    expect(capturedTransports[capturedTransports.length - 1]!.readOnly).toBe(true);
+
+    // Reconnect after truncation starts a clean generation; ws_auth_401 fails out of Connecting instead of hanging
+    fireEvent.click(screen.getByTestId('machine-terminal-reconnect-btn'));
+    await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(2));
+    act(() => {
+      fakeWs.emitSessionEvent({ type: 'session.event', event: 'connect_error', reason: 'ws_auth_401' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Error');
+    });
+  });
+
+  it('aborts startup cleanly on bounded timeout and keeps standalone MachineTerminalStandalone scoped to accountUserId', async () => {
+    vi.useFakeTimers();
+    const pendingWs = {
+      connected: false,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      openMachineTerminal: vi.fn(() => true),
+      sendMachineTerminalInput: vi.fn(() => true),
+      sendMachineTerminalResize: vi.fn(),
+      closeMachineTerminal: vi.fn(() => true),
+      onMachineTerminalEvent: vi.fn(() => () => {}),
+      onSessionMessage: vi.fn(() => () => {}),
+    };
+
+    const { unmount } = render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-timeout', machine: makeMachine('srv-slow'), shell: 'default' }]}
+        activeTabId="tab-timeout"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => pendingWs as unknown as WsClient}
+      />,
+    );
+
+    expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Connecting…');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_100);
+    });
+    expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Error');
+    expect(pendingWs.closeMachineTerminal).toHaveBeenCalled();
+    unmount();
+
+    vi.useRealTimers();
+
+    // Standalone companion account keeps accountUserId scope end-to-end
+    listControllableMachinesMock.mockResolvedValueOnce([
+      { ...makeMachine('srv-comp-standalone', 'Companion Host'), accountUserId: 'usr-comp-77' },
+    ]);
+    render(
+      <MachineTerminalStandalone
+        serverId="srv-comp-standalone"
+        initialShell="zsh"
+        accountUserId="usr-comp-77"
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-standalone')).toBeTruthy());
+    expect(listControllableMachinesMock).toHaveBeenCalledWith({ accountUserId: 'usr-comp-77' });
+    expect(screen.getByTestId('machine-terminal-standalone').textContent).toContain('Companion Host');
+
+    cleanup();
+
+    // Primary account lookup omits accountUserId
+    listControllableMachinesMock.mockResolvedValueOnce([
+      makeMachine('srv-primary-standalone', 'Primary Host'),
+    ]);
+    render(
+      <MachineTerminalStandalone
+        serverId="srv-primary-standalone"
+        initialShell="default"
+      />,
+    );
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-standalone')).toBeTruthy());
+    expect(listControllableMachinesMock).toHaveBeenLastCalledWith(undefined);
   });
 });
