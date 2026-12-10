@@ -974,4 +974,228 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
     fakeWs.close();
     await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
   });
+
+  it('retries skipped_busy one-shot job after expires_at until delivered, exposes pending state via API, and only then marks expired', async () => {
+    const baseNow = Date.UTC(2026, 11, 10, 16, 1, 0); // 2026-12-11 00:01 CST
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseNow);
+    try {
+      const bridge = WsBridge.get(SERVER_ID);
+      const fakeWs = new FakeDaemonWs();
+      bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+      fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.sent.length = 0;
+
+      const jobId = 'job-pg-oneshot-busy-retry';
+      const expiresAt = baseNow + 45_000;
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, target_session_name, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'xrvd8de2_xop_inject_0001','1 0 11 12 *',$4,'brain',$5,$6,'Asia/Shanghai','active',$7,$8,'until_complete',$9,$9)`,
+        [
+          jobId,
+          SERVER_ID,
+          OWNER_ID,
+          PROJECT_NAME,
+          MAIN_SESSION,
+          JSON.stringify({ type: 'command', command: 'inject payload', onlyWhenIdle: true }),
+          baseNow - 1000,
+          expiresAt,
+          baseNow - 60_000,
+        ],
+      );
+
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+
+      const firstDispatches = fakeWs.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === jobId);
+      expect(firstDispatches).toHaveLength(1);
+      const execId = firstDispatches[0]!.executionId!;
+
+      // Daemon reports skipped_busy while session is busy
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId,
+        executionId: execId,
+        status: 'skipped_busy',
+        detail: `Cron target session is busy: ${MAIN_SESSION} (streaming)`,
+      }));
+
+      const retryingExec = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string; claim_lease_expires_at: number | string | null }>(
+          'SELECT status, claim_lease_expires_at FROM cron_executions WHERE id = $1',
+          [execId],
+        );
+        return r?.status === 'awaiting_retry' ? r : null;
+      }, 2000);
+      expect(retryingExec.status).toBe('awaiting_retry');
+      expect(Number(retryingExec.claim_lease_expires_at)).toBeGreaterThan(baseNow);
+
+      // Job must NOT be marked expired while delivery is still pending
+      const midJob = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [jobId]);
+      expect(midJob?.status).toBe('active');
+
+      // API reports pending delivery metadata so UI does not render plain expired
+      const listRes = await app.request(`/api/cron?serverId=${SERVER_ID}`, {
+        headers: { Authorization: bearer(OWNER_ID) },
+      });
+      expect(listRes.status).toBe(200);
+      const listBody = await listRes.json() as { jobs: Array<Record<string, unknown>> };
+      const apiJob = listBody.jobs.find((j) => j.id === jobId);
+      expect(apiJob?.has_pending_delivery).toBe(true);
+      expect(apiJob?.pending_delivery_status).toBe('awaiting_retry');
+
+      // Execution history API sanitizes outbox JSON to human-readable busy detail while retrying
+      const histBusyRes = await app.request(`/api/cron/${jobId}/executions`, {
+        headers: { Authorization: bearer(OWNER_ID) },
+      });
+      expect(histBusyRes.status).toBe(200);
+      const histBusyBody = await histBusyRes.json() as { executions: Array<{ status: string; detail: string | null }> };
+      expect(histBusyBody.executions[0]).toMatchObject({
+        status: 'awaiting_retry',
+        detail: `Cron target session is busy: ${MAIN_SESSION} (streaming)`,
+      });
+
+      // Advance past expiresAt AND retry backoff window -> retry must still dispatch with same executionId
+      fakeWs.sent.length = 0;
+      vi.setSystemTime(expiresAt + 120_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+
+      const retriedDispatches = fakeWs.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === jobId);
+      expect(retriedDispatches).toHaveLength(1);
+      expect(retriedDispatches[0]!.executionId).toBe(execId);
+
+      // Session is now idle and accepts delivery
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId,
+        executionId: execId,
+        status: 'dispatched',
+        detail: 'Delivered after idle',
+      }));
+
+      const settledJob = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [jobId]);
+        return r?.status === 'expired' ? r : null;
+      }, 2000);
+      expect(settledJob.status).toBe('expired');
+
+      const finalExec = await db.queryOne<{ status: string; detail: string | null }>(
+        'SELECT status, detail FROM cron_executions WHERE id = $1',
+        [execId],
+      );
+      expect(finalExec).toEqual({ status: 'dispatched', detail: 'Delivered after idle' });
+
+      fakeWs.close();
+      await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('claims and delivers an unclaimed occurrence whose next_run_at was before expires_at even after expires_at passed', async () => {
+    const baseNow = Date.UTC(2026, 11, 10, 16, 10, 0);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseNow);
+    try {
+      const bridge = WsBridge.get(SERVER_ID);
+      const fakeWs = new FakeDaemonWs();
+      bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+      fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      fakeWs.sent.length = 0;
+
+      const jobId = 'job-pg-late-catchup';
+      const dueAt = baseNow - 300_000;
+      const expiresAt = baseNow - 60_000; // missed tick: dueAt <= expiresAt < baseNow
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'late-catchup','1 0 11 12 *',$4,'brain','{"type":"command","command":"catch up"}','Asia/Shanghai','active',$5,$6,'recurring',$7,$7)`,
+        [jobId, SERVER_ID, OWNER_ID, PROJECT_NAME, dueAt, expiresAt, dueAt - 60_000],
+      );
+
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+
+      const dispatches = fakeWs.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === jobId);
+      expect(dispatches).toHaveLength(1);
+      const execId = dispatches[0]!.executionId!;
+
+      const duringJob = await db.queryOne<{ status: string; next_run_at: number | string | null }>(
+        'SELECT status, next_run_at FROM cron_jobs WHERE id = $1',
+        [jobId],
+      );
+      expect(duringJob?.status).toBe('active');
+      expect(Number(duringJob?.next_run_at)).toBeGreaterThan(expiresAt);
+
+      fakeWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId,
+        executionId: execId,
+        status: 'dispatched',
+        detail: 'Delivered late catch-up',
+      }));
+
+      const settledJob = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [jobId]);
+        return r?.status === 'expired' ? r : null;
+      }, 2000);
+      expect(settledJob.status).toBe('expired');
+
+      // Subsequent tick must not re-fire
+      fakeWs.sent.length = 0;
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      expect(fakeWs.sent.filter((s) => s.includes(jobId))).toHaveLength(0);
+
+      fakeWs.close();
+      await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps non-final recurring skipped_busy immediate without retry backlog', async () => {
+    const bridge = WsBridge.get(SERVER_ID);
+    const fakeWs = new FakeDaemonWs();
+    bridge.handleDaemonConnection(fakeWs as never, db, {} as never);
+    fakeWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+    await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+    fakeWs.sent.length = 0;
+
+    const now = Date.now();
+    const jobId = 'job-pg-recurring-busy-skip';
+    await db.execute(
+      `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+       VALUES ($1,$2,$3,'rec-skip','*/5 * * * *',$4,'brain','{"type":"command","command":"tick","onlyWhenIdle":true}','active',$5,NULL,'recurring',$6,$6)`,
+      [jobId, SERVER_ID, OWNER_ID, PROJECT_NAME, now - 1000, now - 60_000],
+    );
+
+    await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+    const dispatches = fakeWs.sent
+      .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+      .filter((m) => m.type === 'cron.dispatch' && m.jobId === jobId);
+    expect(dispatches).toHaveLength(1);
+    const execId = dispatches[0]!.executionId!;
+
+    fakeWs.emit('message', JSON.stringify({
+      type: 'cron.command_result',
+      jobId,
+      executionId: execId,
+      status: 'skipped_busy',
+      detail: 'busy',
+    }));
+
+    const skippedExec = await waitFor(async () => {
+      const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_executions WHERE id = $1', [execId]);
+      return r?.status === 'skipped_busy' ? r : null;
+    }, 2000);
+    expect(skippedExec.status).toBe('skipped_busy');
+
+    fakeWs.close();
+    await db.execute('DELETE FROM cron_jobs WHERE id = $1', [jobId]);
+  });
 });

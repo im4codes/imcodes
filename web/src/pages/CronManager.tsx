@@ -60,6 +60,8 @@ interface CronJob extends CronCreatorInfo {
   expires_at: number | null;
   completion_policy?: string | null;
   created_at: number;
+  has_pending_delivery?: boolean;
+  pending_delivery_status?: string | null;
 }
 
 interface ServerSlim {
@@ -263,8 +265,27 @@ const statusColors: Record<string, string> = {
   [CRON_STATUS.ERROR]: '#f87171',
 };
 
+function jobStatusDisplay(job: CronJob, t: (key: string) => string): { label: string; color: string; variant: string } {
+  const hasPending = Boolean(job.has_pending_delivery || job.pending_delivery_status);
+  if (job.pending_delivery_status === 'awaiting_retry') {
+    return { label: t('cron.pending_retry'), color: '#38bdf8', variant: 'retrying' };
+  }
+  if (hasPending && (job.status === CRON_STATUS.EXPIRED || (job.expires_at != null && job.expires_at <= Date.now()))) {
+    return { label: t('cron.pending_delivery'), color: '#38bdf8', variant: 'pending' };
+  }
+  return {
+    label: t(`cron.${job.status}`),
+    color: statusColors[job.status] ?? '#94a3b8',
+    variant: job.status,
+  };
+}
+
 function execStatusLabel(status: string, t: (key: string) => string): string {
   if (status === 'dispatched') return t('cron.status_sent');
+  if (status === 'awaiting_retry') return t('cron.status_awaiting_retry');
+  if (status === 'pending_dispatch' || status === 'dispatching' || status === 'sending') {
+    return t('cron.status_pending_dispatch');
+  }
   if (status === 'skipped_offline') return t('cron.status_skipped_offline');
   if (status === 'skipped_busy') return t('cron.status_skipped_busy');
   if (status === 'error') return t('cron.status_error');
@@ -588,10 +609,11 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
               readOnly,
               allowCrossProjectOnCurrentServer: wholeServerSharedScope || effectiveShowAllServers,
             });
-            const statusColor = statusColors[job.status] ?? '#94a3b8';
+            const statusDisplay = jobStatusDisplay(job, t);
+            const statusColor = statusDisplay.color;
             const policy = normalizeCronCompletionPolicy(job.completion_policy);
             return (
-              <article key={job.id} class={`cron-task-card cron-task-card--${job.status}`}>
+              <article key={job.id} class={`cron-task-card cron-task-card--${statusDisplay.variant}`}>
                 <div class="cron-task-header">
                   <div class="cron-task-title-wrap">
                     <span class="cron-task-status-dot" style={{ background: statusColor, color: statusColor }} aria-hidden="true" />
@@ -619,7 +641,7 @@ export function CronManager({ serverId, projectName, sessions, subSessions = [],
                       class="cron-task-status-pill"
                       style={{ color: statusColor, borderColor: `${statusColor}44`, background: `${statusColor}14` }}
                     >
-                      {t(`cron.${job.status}`)}
+                      {statusDisplay.label}
                     </span>
                   </div>
                 </div>
@@ -879,6 +901,9 @@ function CrossJobExecutionList({ executions, loading, serverNameMap, showAllServ
 const execStatusColor = (status: string): string => {
   if (status === 'dispatched') return '#4ade80';
   if (status === 'manual_trigger') return '#60a5fa';
+  if (status === 'awaiting_retry' || status === 'pending_dispatch' || status === 'dispatching' || status === 'sending') {
+    return '#38bdf8';
+  }
   if (status === 'error') return '#f87171';
   return '#fbbf24';
 };

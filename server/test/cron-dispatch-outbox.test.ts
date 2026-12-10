@@ -241,7 +241,7 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
             j.status === activeStatus
             && j.next_run_at !== null
             && j.next_run_at <= nowParam
-            && (j.expires_at === null || j.expires_at >= nowParam)
+            && (j.expires_at === null || j.next_run_at <= j.expires_at)
             && owner?.status === 'active'
           ) {
             due.push({ ...j, previous_run_at: j.last_run_at });
@@ -396,7 +396,7 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
         if (!e || e.status !== String(params[3])) return { changes: 0 };
         e.status = String(params[0]);
         if ((e.detail ?? null) === (params[1] ?? null)) {
-          e.detail = null;
+          e.detail = params.length >= 5 ? ((params[4] as string | null) ?? null) : null;
         }
         e.claim_lease_expires_at = null;
         return { changes: 1 };
@@ -422,7 +422,7 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
       }
       if (s.startsWith('update cron_executions set status = $1, detail = $2, claim_lease_expires_at = $3 where id = $4 and status in')) {
         const e = executions.get(String(params[3]));
-        const allowed = new Set([String(params[4]), String(params[5]), String(params[6])]);
+        const allowed = new Set(params.slice(4).map(String));
         if (!e || !allowed.has(e.status)) return { changes: 0 };
         e.status = String(params[0]);
         e.detail = (params[1] as string | null) ?? null;
@@ -913,5 +913,42 @@ describe('cron PG outbox hardening & v1 enterprise fail-closed gate', () => {
     });
     expect(delRes.status).toBe(200);
     expect(eeSim.jobs.has('hist-ee-job')).toBe(false);
+  });
+
+  it('claims missed occurrence past expires_at with late_catch_up detail and defers expiry until grace/result', async () => {
+    const { jobDispatchCron } = await import('../src/cron/job-dispatch.js');
+    const sim = makeOutboxSimDb();
+    const now = Date.now();
+    sim.users.set('u-owner', { id: 'u-owner', status: 'active', managed_enterprise_id: null });
+    sim.servers.set('srv-1', { id: 'srv-1', user_id: 'u-owner' });
+    sim.jobs.set('job-late-1', {
+      id: 'job-late-1',
+      server_id: 'srv-1',
+      user_id: 'u-owner',
+      name: 'LateOneShot',
+      cron_expr: '0 9 * * *',
+      project_name: 'proj',
+      target_role: 'brain',
+      target_session_name: null,
+      action: JSON.stringify({ type: 'command', command: '/late' }),
+      timezone: null,
+      status: 'active',
+      last_run_at: null,
+      next_run_at: now - 120_000,
+      expires_at: now - 30_000,
+      completion_policy: 'until_complete',
+      created_at: now - 300_000,
+      updated_at: now - 300_000,
+    });
+
+    await jobDispatchCron({ DB: sim.db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+
+    expect(mockSendToDaemon).toHaveBeenCalledTimes(1);
+    const execs = [...sim.executions.values()].filter((e) => e.job_id === 'job-late-1');
+    expect(execs).toHaveLength(1);
+    expect(execs[0]!.status).toBe('dispatched');
+    expect(execs[0]!.detail).toBe('late_catch_up');
+    // Job stays active until COMMAND_RESULT or receipt grace sweep
+    expect(sim.jobs.get('job-late-1')?.status).toBe('active');
   });
 });

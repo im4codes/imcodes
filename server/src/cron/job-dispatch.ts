@@ -3,6 +3,13 @@
  */
 import { activeUserExistsSql, loadUserAccess } from '../security/user-status.js';
 import { Cron } from 'croner';
+import {
+  CRON_BUSY_RETRY_MAX_WINDOW_MS,
+  CRON_DISPATCH_RECEIPT_GRACE_MS,
+  isCronFinalOccurrence,
+  parseCronOutboxDetail,
+  settleCronJobExpiryAfterExecution,
+} from './execution-result.js';
 import type { Env } from '../env.js';
 import type { DbCronJob } from '../db/queries.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -806,7 +813,7 @@ async function claimDueJobs(
       `SELECT *, last_run_at AS previous_run_at
          FROM cron_jobs
         WHERE status = $2 AND next_run_at <= $1
-          AND (expires_at IS NULL OR expires_at >= $1)
+          AND (expires_at IS NULL OR next_run_at <= expires_at)
           AND ${activeUserExistsSql('cron_jobs.user_id')}
         ORDER BY next_run_at ASC
         LIMIT 50
@@ -843,7 +850,13 @@ async function claimDueJobs(
         );
         if (result.changes !== 1) continue;
         const executionId = randomHex(12);
-        const outboxDetail = JSON.stringify({ triggerKind: 'scheduled', previousRunAt: job.last_run_at, nextRunAt: nextRun });
+        const lateCatchUp = job.expires_at != null && now > job.expires_at;
+        const outboxDetail = JSON.stringify({
+          triggerKind: 'scheduled',
+          previousRunAt: job.last_run_at,
+          nextRunAt: nextRun,
+          ...(lateCatchUp ? { lateCatchUp: true } : {}),
+        });
         // cron_executions doubles as a small durable outbox.  The schedule
         // claim and its dispatch intent commit together, so a restart can
         // recover the intent even if it dies before the WS send.
@@ -871,7 +884,7 @@ async function claimDueJobs(
     `WITH due AS (
        SELECT id, last_run_at AS previous_run_at FROM cron_jobs
        WHERE status = $2 AND next_run_at <= $1
-         AND (expires_at IS NULL OR expires_at >= $1)
+         AND (expires_at IS NULL OR next_run_at <= expires_at)
          AND ${activeUserExistsSql('cron_jobs.user_id')}
        ORDER BY next_run_at ASC
        LIMIT 50
@@ -906,7 +919,8 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
               e.status AS execution_status,
               e.detail AS execution_detail,
               e.trigger_kind AS execution_trigger_kind,
-              e.claim_lease_expires_at AS execution_claim_lease_expires_at
+              e.claim_lease_expires_at AS execution_claim_lease_expires_at,
+              e.created_at AS execution_created_at
          FROM cron_executions e
          JOIN cron_jobs j ON j.id = e.job_id
         WHERE (
@@ -921,7 +935,11 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
             AND j.status = $3
             AND ${activeUserExistsSql('j.user_id')}
             AND (
-              e.status = 'pending_dispatch'
+              (e.status = 'pending_dispatch' AND (e.claim_lease_expires_at IS NULL OR e.claim_lease_expires_at <= $1))
+              OR (
+                e.status = 'awaiting_retry'
+                AND (e.claim_lease_expires_at IS NULL OR e.claim_lease_expires_at <= $1)
+              )
               OR (
                 e.status IN ('dispatching', 'sending')
                 AND (
@@ -984,10 +1002,30 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
         continue;
       }
 
+      const outboxMeta = parseCronOutboxDetail(row.execution_detail);
+      if (row.execution_status === 'awaiting_retry') {
+        const createdAt = Number((row as { execution_created_at?: number | string | null }).execution_created_at ?? row.created_at ?? now);
+        const retryDeadline = typeof outboxMeta.retryDeadline === 'number'
+          ? outboxMeta.retryDeadline
+          : createdAt + CRON_BUSY_RETRY_MAX_WINDOW_MS;
+        const finalOccurrence = isCronFinalOccurrence(row);
+        const supersededByNextRun = !finalOccurrence && row.next_run_at != null && now >= Number(row.next_run_at);
+        if (now >= retryDeadline || supersededByNextRun) {
+          await tx.execute(
+            'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+            ['skipped_busy', outboxMeta.lastBusyDetail ?? 'Cron busy retry window expired', row.execution_id, 'awaiting_retry'],
+          );
+          if (finalOccurrence) {
+            await settleCronJobExpiryAfterExecution(tx, row.server_id, row.id, now);
+          }
+          continue;
+        }
+      }
+
       const recoveredDetail = JSON.stringify({ ...detail, claimedAt: now });
       await tx.execute(
-        'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = $3 WHERE id = $4 AND status IN ($5, $6, $7)',
-        ['dispatching', recoveredDetail, now + CRON_DISPATCH_LEASE_MS, row.execution_id, 'pending_dispatch', 'dispatching', 'sending'],
+        'UPDATE cron_executions SET status = $1, detail = $2, claim_lease_expires_at = $3 WHERE id = $4 AND status IN ($5, $6, $7, $8)',
+        ['dispatching', recoveredDetail, now + CRON_DISPATCH_LEASE_MS, row.execution_id, 'pending_dispatch', 'dispatching', 'sending', 'awaiting_retry'],
       );
       claimed.push({
         ...row,
@@ -1076,7 +1114,7 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         const nextRun = job.next_run_at ?? calculateNextRun(job.cron_expr, now, job.timezone);
         await env.DB.execute('UPDATE cron_jobs SET next_run_at = $1 WHERE id = $2', [nextRun, job.id]);
         if (job.execution_id) {
-          await env.DB.execute('UPDATE cron_executions SET status = $1 WHERE id = $2 AND status = $3', [
+          await env.DB.execute('UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3', [
             'pending_dispatch', job.execution_id, 'dispatching',
           ]);
         } else {
@@ -1105,7 +1143,13 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       if (!(env.DB as typeof env.DB & { transaction?: unknown }).transaction) {
         const fallbackNextRun = calculateNextRun(job.cron_expr, now, job.timezone);
         const fallbackExecutionId = randomHex(12);
-        const fallbackOutboxDetail = JSON.stringify({ triggerKind: 'scheduled', previousRunAt: job.previous_run_at ?? job.last_run_at, nextRunAt: fallbackNextRun });
+        const fallbackLateCatchUp = job.expires_at != null && now > job.expires_at;
+        const fallbackOutboxDetail = JSON.stringify({
+          triggerKind: 'scheduled',
+          previousRunAt: job.previous_run_at ?? job.last_run_at,
+          nextRunAt: fallbackNextRun,
+          ...(fallbackLateCatchUp ? { lateCatchUp: true } : {}),
+        });
         // Compatibility databases without Database.transaction still get one
         // PostgreSQL statement for schedule advancement + outbox insertion;
         // there is no update→insert crash gap. Production always takes the
@@ -1184,22 +1228,24 @@ export async function jobDispatchCron(env: Env): Promise<void> {
           continue;
         }
 
-        // Settle sending -> dispatched (preserving any faster receipt detail) BEFORE expiry & audit writes.
+        // Settle sending -> dispatched (preserving any faster receipt detail) BEFORE audit writes.
+        // Expiry for final occurrences (nextRun > expires_at) is deferred until daemon result settlement
+        // (or the post-tick receipt-grace sweep) so skipped_busy / pending deliveries are not lost.
+        const outboxMeta = parseCronOutboxDetail(job.execution_outbox_detail);
+        const settledDetail = outboxMeta.lateCatchUp ? 'late_catch_up' : null;
         if (job.execution_id) {
           await env.DB.execute(
-            'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN NULL ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
-            ['dispatched', job.execution_outbox_detail ?? null, job.execution_id, 'sending'],
+            'UPDATE cron_executions SET status = $1, detail = CASE WHEN detail IS NOT DISTINCT FROM $2 THEN $5 ELSE detail END, claim_lease_expires_at = NULL WHERE id = $3 AND status = $4',
+            ['dispatched', job.execution_outbox_detail ?? null, job.execution_id, 'sending', settledDetail],
           );
         } else {
-          await logExecution(env, msg.executionId!, job.id, 'dispatched');
+          await logExecution(env, msg.executionId!, job.id, 'dispatched', settledDetail ?? undefined);
+          if (job.expires_at && nextRun > job.expires_at) {
+            await env.DB.execute('UPDATE cron_jobs SET status = $1 WHERE id = $2', [CRON_STATUS.EXPIRED, job.id]);
+          }
         }
       } finally {
         finishSettlement();
-      }
-
-      // Auto-expire if next run is past expiration
-      if (job.expires_at && nextRun > job.expires_at) {
-        await env.DB.execute('UPDATE cron_jobs SET status = $1 WHERE id = $2', [CRON_STATUS.EXPIRED, job.id]);
       }
 
       await logAudit(
@@ -1210,6 +1256,27 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       logger.error({ jobId: job.id, err }, 'Cron job dispatch failed');
     }
   }
+
+  // Finalize active jobs whose validity window and final occurrence have passed and have no pending
+  // retries/outbox rows or recent unacknowledged dispatches awaiting daemon COMMAND_RESULT.
+  await env.DB.execute(
+    `UPDATE cron_jobs
+        SET status = $1,
+            updated_at = $2
+      WHERE status = $3
+        AND expires_at IS NOT NULL
+        AND (next_run_at IS NULL OR next_run_at > expires_at)
+        AND NOT EXISTS (
+          SELECT 1
+            FROM cron_executions e
+           WHERE e.job_id = cron_jobs.id
+             AND (
+               e.status IN ('pending_dispatch', 'dispatching', 'sending', 'awaiting_retry')
+               OR (e.status = 'dispatched' AND e.created_at > $4)
+             )
+        )`,
+    [CRON_STATUS.EXPIRED, now, CRON_STATUS.ACTIVE, now - CRON_DISPATCH_RECEIPT_GRACE_MS],
+  ).catch(() => {});
 
   if (dueJobs.length > 0) {
     logger.info({ dispatched: dueJobs.length }, 'Job dispatch cron complete');

@@ -105,6 +105,8 @@ export interface DbCronJob {
   creator_user_id?: string | null;
   creator_name?: string | null;
   creator_is_shared?: boolean | null;
+  has_pending_delivery?: boolean | null;
+  pending_delivery_status?: string | null;
 }
 
 export interface DbSession {

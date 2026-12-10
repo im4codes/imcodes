@@ -664,6 +664,18 @@ export class TransportQueueStore {
   }
 
   /**
+   * Release a claimed dispatch when an occurrence is skipped before any side effect
+   * (e.g. `onlyWhenIdle` -> `skipped_busy`), so a server-initiated retry with the same
+   * executionId can execute once the target becomes idle.
+   */
+  releaseCronDispatch(jobIdInput: string, executionIdInput: string): void {
+    const jobId = jobIdInput.trim();
+    const executionId = executionIdInput.trim();
+    if (!jobId || !executionId) return;
+    this.db.prepare('DELETE FROM cron_dispatch_ledger WHERE job_id = ? AND execution_id = ?').run(jobId, executionId);
+  }
+
+  /**
    * Atomically record that this daemon accepted `commandId` for `sessionName`.
    * Returns false when it was already accepted inside the retention window, i.e.
    * the caller is looking at a replay and must not execute it again. Expired

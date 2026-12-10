@@ -193,6 +193,24 @@ function isEnterpriseManagedCronDispatch(msg: CronDispatchMessage): boolean {
   return typeof sharedActorExtra?.enterpriseId === 'string' && sharedActorExtra.enterpriseId.trim().length > 0;
 }
 
+function reportSkippedBusy(
+  serverLink: ServerLink,
+  jobId: string,
+  executionId: string | undefined,
+  detail: string,
+): void {
+  if (executionId) {
+    getTransportQueueStore().releaseCronDispatch?.(jobId, executionId);
+  }
+  sendCommandResult(serverLink, {
+    type: CRON_MSG.COMMAND_RESULT,
+    jobId,
+    executionId,
+    status: 'skipped_busy',
+    detail,
+  });
+}
+
 export async function executeCronJob(msg: CronDispatchMessage, serverLink: ServerLink): Promise<void> {
   const { jobId, executionId, jobName, projectName, targetRole, targetSessionName } = msg;
   if (isEnterpriseManagedCronDispatch(msg)) {
@@ -330,10 +348,12 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
     const hasPendingQuestion = typeof (rt as { hasPendingAskQuestion?: () => boolean } | undefined)?.hasPendingAskQuestion === 'function'
       && Boolean((rt as { hasPendingAskQuestion: () => boolean }).hasPendingAskQuestion());
     if ((status && status !== 'idle') || hasPendingQuestion) {
-      sendCommandResult(serverLink, {
-        type: CRON_MSG.COMMAND_RESULT, jobId, executionId, status: 'skipped_busy',
-        detail: `Cron target session is busy: ${name} (${hasPendingQuestion ? 'pending_question' : status})`,
-      });
+      reportSkippedBusy(
+        serverLink,
+        jobId,
+        executionId,
+        `Cron target session is busy: ${name} (${hasPendingQuestion ? 'pending_question' : status})`,
+      );
       return;
     }
   } else if (session.runtimeType !== 'transport' && !(action.type === 'command' && action.onlyWhenIdle === false)) {
@@ -341,13 +361,12 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
       const status = await detectStatusAsync(name, session.agentType as AgentType);
       if (BUSY_STATES.has(status)) {
         logger.info({ jobId, sessionName: name, status }, 'Cron: session busy, skipping');
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
+        reportSkippedBusy(
+          serverLink,
           jobId,
           executionId,
-          status: 'skipped_busy',
-          detail: `Cron target session is busy: ${name} (${status})`,
-        });
+          `Cron target session is busy: ${name} (${status})`,
+        );
         return;
       }
     } catch (err) {
@@ -582,26 +601,24 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
         if (exactRecipient.runtimeType === 'transport') {
           const status = getTransportRuntime(exactRecipient.name)?.getStatus();
           if (status && status !== 'idle') {
-            sendCommandResult(serverLink, {
-              type: CRON_MSG.COMMAND_RESULT,
+            reportSkippedBusy(
+              serverLink,
               jobId,
               executionId,
-              status: 'skipped_busy',
-              detail: `Cron idle-only recipient is busy: ${exactRecipient.name} (${status})`,
-            });
+              `Cron idle-only recipient is busy: ${exactRecipient.name} (${status})`,
+            );
             return;
           }
         } else {
           try {
             const status = await detectStatusAsync(exactRecipient.name, exactRecipient.agentType as AgentType);
             if (BUSY_STATES.has(status)) {
-              sendCommandResult(serverLink, {
-                type: CRON_MSG.COMMAND_RESULT,
+              reportSkippedBusy(
+                serverLink,
                 jobId,
                 executionId,
-                status: 'skipped_busy',
-                detail: `Cron idle-only recipient is busy: ${exactRecipient.name} (${status})`,
-              });
+                `Cron idle-only recipient is busy: ${exactRecipient.name} (${status})`,
+              );
               return;
             }
           } catch (err) {
@@ -725,13 +742,12 @@ export async function executeCronJob(msg: CronDispatchMessage, serverLink: Serve
       const busyRecipient = await findBusyCronSendRecipient(action, projectName, name);
       if (busyRecipient) {
         logger.info({ jobId, sessionName: busyRecipient.sessionName, status: busyRecipient.status }, 'Cron: idle-only recipient busy, skipping');
-        sendCommandResult(serverLink, {
-          type: CRON_MSG.COMMAND_RESULT,
+        reportSkippedBusy(
+          serverLink,
           jobId,
           executionId,
-          status: 'skipped_busy',
-          detail: `Cron idle-only recipient is busy: ${busyRecipient.sessionName} (${busyRecipient.status})`,
-        });
+          `Cron idle-only recipient is busy: ${busyRecipient.sessionName} (${busyRecipient.status})`,
+        );
         return;
       }
     }

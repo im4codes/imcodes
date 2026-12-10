@@ -46,7 +46,7 @@ import {
 
 import { ACCOUNT_WS_CLOSE_CODE, USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { AUTH_ERROR_CODES } from '../../../shared/auth-error-codes.js';
-import { buildCronExecutionResultUpdate } from '../cron/execution-result.js';
+import { applyCronExecutionResult } from '../cron/execution-result.js';
 import {
   CONTROLLED_NODE_ACK_SERVER_URLS_FIELD,
   CONTROLLED_NODE_PUBLIC_URLS_ENV,
@@ -183,7 +183,7 @@ import {
   type NodeRole,
 } from '../../../shared/remote-exec.js';
 import { validateComputerUseResultFrame } from '../../../shared/computer-use.js';
-import { RESOURCE_EVENT_MSG, type ResourceTopic } from '../../../shared/resource-events.js';
+import { RESOURCE_EVENT_MSG, RESOURCE_TOPICS, type ResourceTopic } from '../../../shared/resource-events.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { PEER_AUDIT_COMMAND_ERRORS, PEER_AUDIT_MESSAGES } from '../../../shared/peer-audit.js';
 import {
@@ -11995,15 +11995,15 @@ export class WsBridge {
 
     // ── Cron command result: update execution detail with agent response ──
     if (type === CRON_MSG.COMMAND_RESULT && this.db) {
-      const { jobId, executionId, detail, status } = msg as { jobId: string; executionId?: string; detail: string; status?: string };
-      if (jobId && detail) {
+      const { jobId, executionId, detail, status } = msg as { jobId: string; executionId?: string; detail?: string; status?: string };
+      if (jobId && (detail || status)) {
         // Accept results from independently-upgraded older daemons without
         // persisting their newline-joined cumulative streaming snapshots.
         this.dispatchCronReceiptUpdate({
           jobId,
           ...(typeof executionId === 'string' && executionId ? { executionId } : {}),
           ...(status ? { status } : {}),
-          detail: normalizeCronExecutionDetail(detail.slice(0, 4000)),
+          detail: normalizeCronExecutionDetail((detail ?? '').slice(0, 4000)),
         });
       }
       return;
@@ -17314,14 +17314,17 @@ export class WsBridge {
     const execId = typeof input.executionId === 'string' && input.executionId ? input.executionId : undefined;
     const executeUpdate = (resolvedExecutionId?: string) => {
       if (!this.db) return;
-      const update = buildCronExecutionResultUpdate({
+      void applyCronExecutionResult(this.db, {
         authenticatedServerId: this.serverId,
         jobId: input.jobId,
         ...(resolvedExecutionId ? { executionId: resolvedExecutionId } : {}),
         ...(input.status ? { status: input.status } : {}),
         detail: input.detail,
-      });
-      if (update) void this.db.execute(update.sql, update.params).catch(() => {});
+      }).then((outcome) => {
+        if (outcome.stateChanged) {
+          WsBridge.publishResourceChanged(this.serverId, RESOURCE_TOPICS.cron, { action: 'execution_update' });
+        }
+      }).catch(() => {});
     };
     if (execId) {
       executeUpdate(execId);

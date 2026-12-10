@@ -1132,5 +1132,55 @@ describe('CronManager', () => {
     expect(apiFetch).toHaveBeenCalledTimes(callsInitial + 1);
     expect(confirmSpy).not.toHaveBeenCalled();
   });
+
+  it('shows pending retry/delivery status instead of expired while delivery is pending, and renders retrying execution status', async () => {
+    const pastExpiry = Date.now() - 60_000;
+    const retryingJob = cronJob({
+      id: 'job-retrying',
+      name: 'xrvd8de2_xop_inject_0001',
+      status: 'active',
+      expires_at: pastExpiry,
+      next_run_at: pastExpiry + 120_000,
+      has_pending_delivery: true,
+      pending_delivery_status: 'awaiting_retry',
+    } as any);
+    const pendingExpiredJob = cronJob({
+      id: 'job-pending-exp',
+      name: 'PendingExpiredJob',
+      status: 'expired',
+      expires_at: pastExpiry,
+      has_pending_delivery: true,
+      pending_delivery_status: 'pending_dispatch',
+    } as any);
+
+    apiFetch
+      .mockResolvedValueOnce({ jobs: [retryingJob, pendingExpiredJob] })
+      .mockResolvedValueOnce({
+        executions: [
+          { id: 'exec-retry', status: 'awaiting_retry', detail: 'Cron target session is busy: cdn-m (streaming)', created_at: Date.now() },
+          { id: 'exec-sent', status: 'dispatched', detail: 'Delivered after idle', created_at: Date.now() - 1000 },
+        ],
+      });
+
+    render(
+      <CronManager
+        serverId="srv-current"
+        projectName="cd"
+        sessions={sessions}
+        subSessions={subSessions}
+        onBack={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('cron.pending_retry')).toBeDefined();
+    expect(screen.getByText('cron.pending_delivery')).toBeDefined();
+    expect(screen.queryByText('cron.expired')).toBeNull();
+
+    const historyBtns = screen.getAllByText('cron.history');
+    fireEvent.click(historyBtns[0]!);
+    expect(await screen.findByText('cron.status_awaiting_retry')).toBeDefined();
+    expect(screen.getByText('cron.status_sent')).toBeDefined();
+    expect(screen.getByText('Delivered after idle')).toBeDefined();
+  });
 });
 

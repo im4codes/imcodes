@@ -129,7 +129,7 @@ export async function pauseEnterpriseJobAndCancelExecutions(
             detail = $2,
             claim_lease_expires_at = NULL
       WHERE job_id = $3
-        AND status IN ($4, $5, $6)`,
+        AND status IN ($4, $5, $6, $7)`,
     [
       'cancelled',
       CRON_ENTERPRISE_LOCAL_DISPATCH_DISABLED_ERROR,
@@ -137,6 +137,7 @@ export async function pauseEnterpriseJobAndCancelExecutions(
       'pending_dispatch',
       'dispatching',
       'sending',
+      'awaiting_retry',
     ],
   ).catch(() => {});
 }
@@ -157,7 +158,7 @@ export async function autoPauseEnterpriseCronJobs(
      SET status = $1,
          detail = $2,
          claim_lease_expires_at = NULL
-   WHERE status IN ($3, $4, $5)
+   WHERE status IN ($3, $4, $5, $6)
      AND EXISTS (
        SELECT 1 FROM cron_jobs
         WHERE cron_jobs.id = cron_executions.job_id
@@ -178,6 +179,7 @@ export async function autoPauseEnterpriseCronJobs(
         'pending_dispatch',
         'dispatching',
         'sending',
+        'awaiting_retry',
       ]);
       await tx.execute(pauseJobsSql, [CRON_STATUS.PAUSED, now, CRON_STATUS.ACTIVE]);
     });
@@ -190,6 +192,7 @@ export async function autoPauseEnterpriseCronJobs(
     'pending_dispatch',
     'dispatching',
     'sending',
+    'awaiting_retry',
   ]);
   await db.execute(pauseJobsSql, [CRON_STATUS.PAUSED, now, CRON_STATUS.ACTIVE]);
 }

@@ -229,6 +229,43 @@ describe('executeCronJob structured send actions', () => {
     }));
   });
 
+  it('allows server retry of the same executionId for idle-only send after skipped_busy, then dedupes replays', async () => {
+    const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
+      dispatchId: 'send_dispatch_retry_same_id',
+      status: 'dispatched' as const,
+      deliveries: [{ target: 'deck_myapp_w1', messageId: 'send_message_retry_same_id', status: 'delivered' as const }],
+    }));
+    __setCronSendDispatcherForTests(dispatchCronSend);
+    (detectStatusAsync as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce('streaming')
+      .mockResolvedValue('idle');
+
+    const msg = {
+      ...makeSendMsg(),
+      executionId: 'exec-send-retry-same-id',
+      action: { ...makeSendMsg().action, onlyWhenIdle: true },
+    };
+    await executeCronJob(msg, mockServerLink);
+    expect(dispatchCronSend).not.toHaveBeenCalled();
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      executionId: 'exec-send-retry-same-id',
+      status: 'skipped_busy',
+    }));
+
+    // Retry with same executionId once idle -> delivers once
+    await executeCronJob(msg, mockServerLink);
+    expect(dispatchCronSend).toHaveBeenCalledTimes(1);
+
+    // Replay after real send -> deduped
+    await executeCronJob(msg, mockServerLink);
+    expect(dispatchCronSend).toHaveBeenCalledTimes(1);
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      executionId: 'exec-send-retry-same_id'.replace('_id', '-id'),
+      status: 'dispatched',
+      detail: 'Cron execution already accepted; duplicate dispatch ignored',
+    }));
+  });
+
   it('defaults daily structured sends to skip busy recipients', async () => {
     const dispatchCronSend = vi.fn(async (_input: CronSendDispatchInput) => ({
       dispatchId: 'send_dispatch_default',

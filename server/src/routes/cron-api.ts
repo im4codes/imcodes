@@ -232,11 +232,30 @@ function serializeCronActionForStorage(action: CronAction, restrictedExternalCli
   return JSON.stringify(restrictedExternalCli ? wrapExternalCliRestrictedCronAction(action) : action);
 }
 
+function sanitizeCronExecutionDetailForDisplay(rawDetail: string): string | null {
+  const trimmed = rawDetail.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.triggerKind === 'string' && !('dispatchId' in parsed)) {
+        if (typeof parsed.lastBusyDetail === 'string' && parsed.lastBusyDetail.trim()) {
+          return parsed.lastBusyDetail.trim();
+        }
+        if (parsed.lateCatchUp === true) {
+          return 'late_catch_up';
+        }
+        return null;
+      }
+    } catch { /* fall through to text normalizer */ }
+  }
+  return normalizeCronExecutionDetail(rawDetail);
+}
+
 function normalizeCronExecutionRows<T extends Record<string, unknown>>(rows: T[]): T[] {
   return rows.map((row) => {
     let next: T | null = null;
     if (typeof row.detail === 'string') {
-      const detail = normalizeCronExecutionDetail(row.detail);
+      const detail = sanitizeCronExecutionDetailForDisplay(row.detail);
       if (detail !== row.detail) next = { ...row, detail };
     }
     if (typeof row.action === 'string') {
@@ -912,17 +931,45 @@ router.get('/', requireCronAuth(), async (c) => {
       externalCliRestricted ? IMCODES_EXTERNAL_CLI_SENDER : null,
     ],
   );
-  const filteredJobs = (await filterCronRowsForSharedScope(c, access.scope, jobs, pinnedSessionName)).map((job) => ({
-    ...job,
-    action: unwrapCronActionStringForResponse(job.action),
-  }));
-  return c.json({
-    jobs: externalCliRestricted
-      ? filteredJobs.filter((job) => isExternalCliOwnedProvenance({
-          creator_user_id: (job as { creator_user_id?: string | null }).creator_user_id,
-        }))
-      : filteredJobs,
+  const scopedJobs = await filterCronRowsForSharedScope(c, access.scope, jobs, pinnedSessionName);
+  const visibleScopedJobs = externalCliRestricted
+    ? scopedJobs.filter((job) => isExternalCliOwnedProvenance({
+        creator_user_id: (job as { creator_user_id?: string | null }).creator_user_id,
+      }))
+    : scopedJobs;
+  const pendingStatusByJob = new Map<string, string>();
+  const pendingEligibleStatuses = new Set(['pending_dispatch', 'dispatching', 'sending', 'awaiting_retry']);
+  if (visibleScopedJobs.length > 0) {
+    const visibleJobIds = visibleScopedJobs.map((job) => job.id);
+    const pendingRows = await c.env.DB.query<{ job_id?: string; status?: string }>(
+      `SELECT DISTINCT ON (e.job_id) e.job_id, e.status
+         FROM cron_executions e
+        WHERE e.job_id = ANY($1::text[])
+          AND e.status IN ('pending_dispatch', 'dispatching', 'sending', 'awaiting_retry')
+        ORDER BY e.job_id, e.created_at DESC`,
+      [visibleJobIds],
+    ).catch(() => []);
+    for (const row of pendingRows) {
+      if (
+        typeof row.job_id === 'string'
+        && typeof row.status === 'string'
+        && pendingEligibleStatuses.has(row.status)
+        && !pendingStatusByJob.has(row.job_id)
+      ) {
+        pendingStatusByJob.set(row.job_id, row.status);
+      }
+    }
+  }
+  const filteredJobs = visibleScopedJobs.map((job) => {
+    const pendingStatus = pendingStatusByJob.get(job.id) ?? job.pending_delivery_status ?? null;
+    return {
+      ...job,
+      has_pending_delivery: Boolean(pendingStatus ?? job.has_pending_delivery),
+      pending_delivery_status: pendingStatus,
+      action: unwrapCronActionStringForResponse(job.action),
+    };
   });
+  return c.json({ jobs: filteredJobs });
 });
 
 // POST /api/cron — create a cron job

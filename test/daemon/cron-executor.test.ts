@@ -176,6 +176,40 @@ describe('executeCronJob', () => {
     }));
   });
 
+  it('allows retried execution with the same executionId after skipped_busy, then dedupes replays once delivered', async () => {
+    (getSession as ReturnType<typeof vi.fn>).mockReturnValue(makeSession());
+    (detectStatusAsync as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce('streaming')
+      .mockResolvedValueOnce('idle');
+    const occurrence = makeMsg({
+      executionId: 'exec-busy-then-idle',
+      action: { type: 'command', command: 'review the codebase', onlyWhenIdle: true },
+    });
+
+    // 1. Busy -> skipped_busy (does not consume ledger)
+    await executeCronJob(occurrence, mockServerLink);
+    expect(cronProcessSendMock).not.toHaveBeenCalled();
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: CRON_MSG.COMMAND_RESULT,
+      executionId: 'exec-busy-then-idle',
+      status: 'skipped_busy',
+    }));
+
+    // 2. Retried with SAME executionId once idle -> delivers once
+    await executeCronJob(occurrence, mockServerLink);
+    expect(cronProcessSendMock).toHaveBeenCalledTimes(1);
+
+    // 3. Replayed again after real delivery -> ignored as duplicate
+    await executeCronJob(occurrence, mockServerLink);
+    expect(cronProcessSendMock).toHaveBeenCalledTimes(1);
+    expect(mockServerLink.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: CRON_MSG.COMMAND_RESULT,
+      executionId: 'exec-busy-then-idle',
+      status: 'dispatched',
+      detail: 'Cron execution already accepted; duplicate dispatch ignored',
+    }));
+  });
+
   it('reports a process session send failure instead of leaving the cron execution unresolved', async () => {
     const sendError = new Error('tmux write failed');
     cronProcessSendMock.mockRejectedValueOnce(sendError);
