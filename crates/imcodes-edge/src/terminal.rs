@@ -1848,6 +1848,27 @@ mod win_conpty_startup {
     use std::ptr;
 
     pub const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    pub const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    pub const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    pub const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    #[allow(dead_code)]
+    pub const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    /// Creation flags for ConPTY child `CreateProcessW`: intentionally excludes
+    /// `CREATE_NEW_PROCESS_GROUP` so Windows does not set `IgnoreCtrlC` on the shell.
+    pub fn conpty_creation_flags() -> u32 {
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+    }
+
+    /// Clears any inherited `CONSOLE_IGNORE_CTRL_C` (`IgnoreCtrlC`) attribute via
+    /// `SetConsoleCtrlHandler(NULL, FALSE)` before ConPTY `CreateProcessW` so child shells
+    /// (`powershell.exe`, `cmd.exe`) and their foreground commands handle `Ctrl+C` (`\x03`).
+    pub fn clear_inherited_ignore_ctrl_c_with<F>(set_ctrl_handler: F) -> bool
+    where
+        F: FnOnce(*const c_void, i32) -> i32,
+    {
+        set_ctrl_handler(ptr::null(), 0) != 0
+    }
 
     #[repr(C)]
     pub struct STARTUPINFOW {
@@ -1895,7 +1916,10 @@ mod win_conpty_startup {
 #[cfg(windows)]
 mod platform_pty {
     use super::shared_win_handles::{make_shared_handles, SharedHandlePair};
-    use super::win_conpty_startup::{build_conpty_startup_info, STARTUPINFOEXW, STARTUPINFOW};
+    use super::win_conpty_startup::{
+        build_conpty_startup_info, clear_inherited_ignore_ctrl_c_with, conpty_creation_flags,
+        STARTUPINFOEXW, STARTUPINFOW,
+    };
     use super::win_job_tx::run_job_transaction;
     use super::*;
     use std::collections::BTreeMap;
@@ -1911,9 +1935,6 @@ mod platform_pty {
     type DWORD = u32;
 
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
-    const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
-    const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
-    const CREATE_SUSPENDED: DWORD = 0x0000_0004;
     const INFINITE: DWORD = 0xFFFF_FFFF;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
@@ -2038,6 +2059,7 @@ mod platform_pty {
         fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> BOOL;
         fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> BOOL;
         fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> BOOL;
+        fn SetConsoleCtrlHandler(handler_routine: *const c_void, add: BOOL) -> BOOL;
     }
 
     #[derive(Debug)]
@@ -2330,15 +2352,18 @@ mod platform_pty {
                     }
                 },
                 || {
+                    // Best-effort clear of inherited IgnoreCtrlC so ConPTY shells receive Ctrl+C
+                    // even when imcodes-edge was spawned headless or with CREATE_NEW_PROCESS_GROUP.
+                    let _ = clear_inherited_ignore_ctrl_c_with(|handler, add| {
+                        SetConsoleCtrlHandler(handler, add)
+                    });
                     if CreateProcessW(
                         ptr::null(),
                         cmdline_w.as_mut_ptr(),
                         ptr::null(),
                         ptr::null(),
                         0,
-                        EXTENDED_STARTUPINFO_PRESENT
-                            | CREATE_UNICODE_ENVIRONMENT
-                            | CREATE_SUSPENDED,
+                        conpty_creation_flags(),
                         env_block.as_ptr() as *const c_void,
                         cwd_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
                         &si.startup_info,
@@ -2418,7 +2443,11 @@ use platform_pty::{spawn as spawn_pty_session, PtyResizer};
 #[cfg(test)]
 mod tests {
     use super::shared_win_handles::make_shared_handles;
-    use super::win_conpty_startup::{build_conpty_startup_info, STARTF_USESTDHANDLES, STARTUPINFOEXW};
+    use super::win_conpty_startup::{
+        build_conpty_startup_info, clear_inherited_ignore_ctrl_c_with, conpty_creation_flags,
+        CREATE_NEW_PROCESS_GROUP, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+        EXTENDED_STARTUPINFO_PRESENT, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    };
     use super::win_job_tx::run_job_transaction;
     use super::*;
 
@@ -2432,6 +2461,33 @@ mod tests {
         assert!(si.startup_info.h_std_output.is_null());
         assert!(si.startup_info.h_std_error.is_null());
         assert_eq!(si.lp_attribute_list, sentinel);
+    }
+
+    #[test]
+    fn conpty_creation_flags_preserve_required_flags_and_omit_new_process_group() {
+        let flags = conpty_creation_flags();
+        assert_ne!(flags & EXTENDED_STARTUPINFO_PRESENT, 0);
+        assert_ne!(flags & CREATE_UNICODE_ENVIRONMENT, 0);
+        assert_ne!(flags & CREATE_SUSPENDED, 0);
+        assert_eq!(
+            flags & CREATE_NEW_PROCESS_GROUP,
+            0,
+            "CREATE_NEW_PROCESS_GROUP would re-enable IgnoreCtrlC on the ConPTY shell"
+        );
+    }
+
+    #[test]
+    fn clear_inherited_ignore_ctrl_c_calls_null_false_and_handles_both_results() {
+        let mut recorded = Vec::new();
+        assert!(clear_inherited_ignore_ctrl_c_with(|handler, add| {
+            recorded.push((handler.is_null(), add));
+            1
+        }));
+        assert!(!clear_inherited_ignore_ctrl_c_with(|handler, add| {
+            recorded.push((handler.is_null(), add));
+            0
+        }));
+        assert_eq!(recorded, vec![(true, 0), (true, 0)]);
     }
 
     async fn recv_until<F>(rx: &mut mpsc::UnboundedReceiver<Value>, mut pred: F) -> Value
