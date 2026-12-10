@@ -6215,4 +6215,278 @@ describe('useTimeline window-isolated cache bounds', () => {
       else document.documentElement.setAttribute('data-native-platform', prevPlatform);
     }
   });
+
+  it('counterexample (Round 3 P0): rejects stale yielded completion across epoch switches on HISTORY, REPLAY, and HTTP recovery without regressing verifiedCursor, seqRef, or unverified live markers', async () => {
+    const getRecentSpy = vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockResolvedValue([]);
+    const putEventsSpy = vi.spyOn(TimelineDB.prototype, 'putEvents').mockResolvedValue();
+    const messageListeners = new Set<(msg: ServerMessage) => void>();
+    const sendTimelineHistoryRequest = vi.fn().mockReturnValue('req-ov-hist');
+    const sendTimelineReplayRequest = vi.fn().mockReturnValue('req-ov-replay');
+    const ws = {
+      connected: true,
+      serverId: 'srv',
+      supportsTimelineProtocolRevision: () => true,
+      onMessage: vi.fn((fn: (msg: ServerMessage) => void) => {
+        messageListeners.add(fn);
+        return () => messageListeners.delete(fn);
+      }),
+      sendTimelineHistoryRequest,
+      sendTimelineRequest: sendTimelineHistoryRequest,
+      sendTimelinePageRequest: vi.fn(),
+      sendTimelineReplayRequest,
+      sendSnapshotRequest: vi.fn(),
+    } as unknown as WsClient;
+
+    const emit = (msg: Record<string, unknown>) => {
+      for (const fn of messageListeners) {
+        fn(msg as unknown as ServerMessage);
+      }
+    };
+
+    const makeEvents = (sessionName: string, prefix: string, count: number, epoch: number, seqStart: number, tsStart: number): TimelineEvent[] =>
+      Array.from({ length: count }, (_, i) => ({
+        eventId: `${prefix}-${i}`,
+        sessionId: sessionName,
+        ts: tsStart + i,
+        epoch,
+        seq: seqStart + i,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'assistant.text',
+        payload: { text: `${prefix}-${i}` },
+      }));
+
+    const renderHarness = (sessionName: string) => {
+      let current: ReturnType<typeof useTimeline> | null = null;
+      function Harness() {
+        current = useTimeline(sessionName, ws, 'srv', { isActiveSession: true, isVisible: true });
+        return null;
+      }
+      const view = render(h(Harness, null));
+      return { view, get: () => current };
+    };
+
+    try {
+      // 1. Long HISTORY (epoch 1, seq 1..25, ts 1000..1024) overlapped by short HISTORY (epoch 2, seq 1..5, ts 200..204)
+      const s1 = 'deck_ov_hist_hist';
+      const v1 = renderHarness(s1);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s1,
+          requestId: 'req-ov-hist',
+          epoch: 1,
+          events: makeEvents(s1, 'hh1', 25, 1, 1, 1000),
+          hasMore: false,
+        });
+      });
+      // Inject an unverified live event in epoch 2 (ts 500 > epoch2 maxTs 204, yet < stale epoch1 maxTs 1024)
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s1,
+          requestId: 'req-ov-hist-2',
+          epoch: 2,
+          events: makeEvents(s1, 'hh2', 5, 2, 1, 200),
+          hasMore: false,
+        });
+        ingestTimelineEventForCache({
+          eventId: 'hh2-unv-live',
+          sessionId: s1,
+          ts: 500,
+          epoch: 2,
+          seq: 99,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'unv-e2' },
+        }, 'srv', { live: true });
+      });
+
+      // Drain remaining chunks from epoch 1
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s1}`)).toEqual({ epoch: 2, seq: 5, maxTs: 204 });
+      expect(__getUnverifiedLiveEventIdsForTests(`srv:${s1}`)).toContain('hh2-unv-live');
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s1, 5, 2);
+      v1.view.unmount();
+      vi.useRealTimers();
+
+      // 2. Long HISTORY (epoch 1, seq 1..25, ts 1000..1024) overlapped by short REPLAY (epoch 2, seq 1..5, ts 200..204)
+      const s2 = 'deck_ov_hist_replay';
+      const v2 = renderHarness(s2);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s2,
+          requestId: 'req-ov-hist',
+          epoch: 1,
+          events: makeEvents(s2, 'hr1', 25, 1, 1, 1000),
+          hasMore: false,
+        });
+        emit({
+          type: TIMELINE_MESSAGES.REPLAY,
+          sessionName: s2,
+          epoch: 2,
+          events: makeEvents(s2, 'hr2', 5, 2, 1, 200),
+          truncated: false,
+        });
+        ingestTimelineEventForCache({
+          eventId: 'hr2-unv-live',
+          sessionId: s2,
+          ts: 500,
+          epoch: 2,
+          seq: 99,
+          source: 'daemon',
+          confidence: 'high',
+          type: 'assistant.text',
+          payload: { text: 'unv-e2' },
+        }, 'srv', { live: true });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s2}`)).toEqual({ epoch: 2, seq: 5, maxTs: 204 });
+      expect(__getUnverifiedLiveEventIdsForTests(`srv:${s2}`)).toContain('hr2-unv-live');
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s2, 5, 2);
+      v2.view.unmount();
+      vi.useRealTimers();
+
+      // 3. Long REPLAY (epoch 1, seq 10..34, ts 1000..1024) overlapped by short HISTORY (epoch 2, seq 1..5, ts 200..204)
+      const s3 = 'deck_ov_replay_hist';
+      const v3 = renderHarness(s3);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.REPLAY,
+          sessionName: s3,
+          epoch: 1,
+          events: makeEvents(s3, 'rh1', 25, 1, 10, 1000),
+          truncated: false,
+        });
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s3,
+          requestId: 'req-ov-hist',
+          epoch: 2,
+          events: makeEvents(s3, 'rh2', 5, 2, 1, 200),
+          hasMore: false,
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s3}`)).toEqual({ epoch: 2, seq: 5, maxTs: 204 });
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s3, 5, 2);
+      v3.view.unmount();
+      vi.useRealTimers();
+
+      // 4. Long HISTORY (epoch 1, seq 1..25) overlapped by REPLAY (epoch 2, truncated: true, seq 1..5)
+      //    Must protect seqRef (never let stale epoch 1 seq=25 mix into epochRef=2 when verifiedCursor isn't set!)
+      const s4 = 'deck_ov_replay_trunc';
+      const v4 = renderHarness(s4);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.HISTORY,
+          sessionName: s4,
+          requestId: 'req-ov-hist',
+          epoch: 1,
+          events: makeEvents(s4, 'rt1', 25, 1, 1, 1000),
+          hasMore: false,
+        });
+        emit({
+          type: TIMELINE_MESSAGES.REPLAY,
+          sessionName: s4,
+          epoch: 2,
+          events: makeEvents(s4, 'rt2', 5, 2, 1, 200),
+          truncated: true,
+        });
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s4}`)).toBeUndefined();
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s4, 5, 2);
+      v4.view.unmount();
+      vi.useRealTimers();
+
+      // 5. Yielding HTTP applyRecoveredEvents (epoch 1, 45 events seq 100..144) overlapped mid-drain by WS REPLAY (epoch 2, seq 1..5)
+      const s5 = 'deck_ov_http_ws';
+      const v5 = renderHarness(s5);
+      await waitFor(() => expect(sendTimelineHistoryRequest).toHaveBeenCalled());
+      vi.useFakeTimers();
+
+      let resolveHttp!: (v: { events: TimelineEvent[]; epoch: number; hasMore: boolean }) => void;
+      fetchHistorySpy.mockImplementationOnce(() => new Promise((res) => { resolveHttp = res; }));
+      act(() => {
+        v5.get()?.forceRefresh();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        resolveHttp({ events: makeEvents(s5, 'http1', 45, 1, 100, 1000), epoch: 1, hasMore: false });
+        for (let i = 0; i < 6; i += 1) await Promise.resolve();
+      });
+      // HTTP has applied chunk 1 (20 events) and is paused at setTimeout(0). Now WS REPLAY epoch 2 arrives!
+      act(() => {
+        emit({
+          type: TIMELINE_MESSAGES.REPLAY,
+          sessionName: s5,
+          epoch: 2,
+          events: makeEvents(s5, 'ws2', 5, 2, 1, 200),
+          truncated: false,
+        });
+      });
+      // Finish HTTP applyRecoveredEvents -> recordVerifiedNewestPage must reject stale epoch 1!
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+      expect(__getVerifiedTimelineCursorForTests(`srv:${s5}`)).toEqual({ epoch: 2, seq: 5, maxTs: 204 });
+
+      sendTimelineReplayRequest.mockClear();
+      act(() => {
+        emit({ type: 'session.event', event: 'connected' });
+      });
+      expect(sendTimelineReplayRequest).toHaveBeenCalledWith(s5, 5, 2);
+      v5.view.unmount();
+    } finally {
+      vi.useRealTimers();
+      getRecentSpy.mockRestore();
+      putEventsSpy.mockRestore();
+      fetchHistorySpy.mockReset();
+    }
+  });
 });

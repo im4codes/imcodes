@@ -3718,6 +3718,7 @@ export function useTimeline(
   const loadingOlderRef = useRef(false); // Synchronous guard against duplicate pagination requests
   const httpBackfillInFlightRef = useRef<Record<HttpBackfillMode, number>>(createHttpBackfillCountState());
   const scopeGenerationRef = useRef<number>(0);
+  const protocolCursorGenRef = useRef<number>(0);
   const errorSequenceRef = useRef<number>(0);
   const httpBackfillTimerRef = useRef<Record<HttpBackfillMode, ReturnType<typeof setTimeout> | null>>(createHttpBackfillTimerState());
   const httpBackfillTimerDueAtRef = useRef<Record<HttpBackfillMode, number>>(createHttpBackfillDueAtState());
@@ -4301,6 +4302,7 @@ export function useTimeline(
       setLoading(false);
       epochRef.current = 0;
       seqRef.current = 0;
+      protocolCursorGenRef.current += 1;
       if (shouldBootstrapVisibleHistory && wsConnected) {
         requestDaemonHistory(true, MAX_MEMORY_EVENTS);
       }
@@ -4400,6 +4402,7 @@ export function useTimeline(
       // never mistaken for "no history". `ensureOpen` is awaited inside the
       // read methods. See run 016f9b5b-c8f (split-key + fail-safe).
       const rawSessionIdForFallback = sessionId && sessionId !== cacheKey ? sessionId : undefined;
+      const hydrateCursorGen = protocolCursorGenRef.current;
       const localRead = readLocalTimelineMerged(
         db, cacheKey!, rawSessionIdForFallback, MAX_MEMORY_EVENTS,
       );
@@ -4472,13 +4475,15 @@ export function useTimeline(
         : verifiedStored.length < stored.length
           ? deriveLocalCursor(verifiedStored)
           : cursor;
-      const appliedCursor = applyVerifiedCursorToCache(cacheKey, verifiedStored, effectiveCursor);
-      if (appliedCursor) {
-        epochRef.current = appliedCursor.epoch;
-        seqRef.current = appliedCursor.seq;
-      } else if (!cacheKey || !verifiedCursorByCacheKey.has(cacheKey)) {
-        epochRef.current = 0;
-        seqRef.current = 0;
+      if (protocolCursorGenRef.current === hydrateCursorGen) {
+        const appliedCursor = applyVerifiedCursorToCache(cacheKey, verifiedStored, effectiveCursor);
+        if (appliedCursor) {
+          epochRef.current = appliedCursor.epoch;
+          seqRef.current = appliedCursor.seq;
+        } else if ((!cacheKey || !verifiedCursorByCacheKey.has(cacheKey)) && epochRef.current === 0 && seqRef.current === 0) {
+          epochRef.current = 0;
+          seqRef.current = 0;
+        }
       }
       // State AND count both come from the local-restore ledger, never from
       // `events`. Using two different populations previously rendered
@@ -6347,8 +6352,22 @@ export function useTimeline(
             pendingYieldedFlushersRef.current.delete(flushRemainingToCache);
           }
         };
-        const recordVerifiedNewestPage = (pageEpoch: number | null, recovered: TimelineEvent[]): void => {
+        const recordVerifiedNewestPage = (
+          pageEpoch: number | null,
+          recovered: TimelineEvent[],
+          expectedCursorGen: number,
+          expectedCacheEpoch: number,
+        ): void => {
           if (!backfillCacheKey || pageEpoch === null || !Number.isFinite(pageEpoch) || pageEpoch <= 0) return;
+          if (
+            timelineCacheEpoch !== expectedCacheEpoch
+            || scopeGenerationRef.current !== roundGeneration
+            || cacheKeyRef.current !== backfillCacheKey
+            || protocolCursorGenRef.current !== expectedCursorGen
+            || (epochRef.current > 0 && epochRef.current !== pageEpoch && verifiedCursorByCacheKey.get(backfillCacheKey)?.epoch !== pageEpoch)
+          ) {
+            return;
+          }
           if (recovered.length > 0) {
             const pageMaxSeq = recovered.reduce((max, ev) => (
               ev.epoch === pageEpoch && Number.isFinite(ev.seq) ? Math.max(max, ev.seq) : max
@@ -6391,18 +6410,20 @@ export function useTimeline(
           let activeRoundGap = roundGap;
           let step1TotalNew = 0;
           let step1Done = false;
+          const httpStartCacheEpoch = timelineCacheEpoch;
           if (shouldCheckNewestBeforeGap && roundGap && backfillCacheKey) {
             const checkAfterTs = preRefreshAnchorTs !== undefined
               ? Math.max(roundGap.lowerTs, preRefreshAnchorTs - TIMELINE_HISTORY_AFTER_TS_OVERLAP_MS)
               : roundGap.lowerTs;
             const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
+            const step1FetchCursorGen = protocolCursorGenRef.current;
             const newestPage = await fetchTimelineHistoryHttp(serverId, backfillSessionId, {
               afterTs: checkAfterTs,
               limit: MAX_FORWARD_PAGE_EVENTS,
               timeoutMs: resolveBackfillTimeoutMs(opts),
               ...(explicitAccountUserId !== undefined ? { accountUserId: explicitAccountUserId } : {}),
             });
-            if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey) {
+            if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey || timelineCacheEpoch !== httpStartCacheEpoch) {
               return;
             }
             if (newestPage === null) {
@@ -6414,13 +6435,24 @@ export function useTimeline(
               const newestHasMore = newestPage.hasMore === true || newestIncomplete || newestPage.events.length >= MAX_FORWARD_PAGE_EVENTS;
               const recoveredNewest = parseRecoveredPageEvents(newestPage.events);
               step1TotalNew = recoveredNewest.length;
+              const newestSupersededByWs = protocolCursorGenRef.current !== step1FetchCursorGen
+                && epochRef.current > 0
+                && newestPage.epoch !== null
+                && newestPage.epoch !== epochRef.current;
+              const newestCommitGen = newestSupersededByWs
+                ? -1
+                : ++protocolCursorGenRef.current;
+              if (newestCommitGen > 0 && !newestIncomplete && newestPage.epoch !== null && newestPage.epoch > 0 && newestPage.epoch !== epochRef.current && (recoveredNewest.length > 0 || epochRef.current === 0)) {
+                epochRef.current = newestPage.epoch;
+                seqRef.current = 0;
+              }
               if (recoveredNewest.length > 0) {
                 maybeRequestTextFloorSyncRef.current(newestHasMore, recoveredNewest);
                 const ok = await applyRecoveredEvents(recoveredNewest, true);
                 if (!ok) return;
               }
-              if (!newestIncomplete) {
-                recordVerifiedNewestPage(newestPage.epoch, recoveredNewest);
+              if (!newestIncomplete && newestCommitGen > 0) {
+                recordVerifiedNewestPage(newestPage.epoch, recoveredNewest, newestCommitGen, httpStartCacheEpoch);
               }
               const { minTs: newestMinTs } = minMaxTsOf(recoveredNewest);
               const newestFull = newestIncomplete || recoveredNewest.length >= MAX_FORWARD_PAGE_EVENTS;
@@ -6473,6 +6505,7 @@ export function useTimeline(
               : activeRoundGap
                 ? activeRoundGap.lowerTs
                 : afterTs;
+            let pageFetchCursorGen = protocolCursorGenRef.current;
             const step2Outcome = await runNewestWindowBackfill(pagerAfterTs, {
               limit: MAX_FORWARD_PAGE_EVENTS,
               maxPages,
@@ -6480,6 +6513,7 @@ export function useTimeline(
               initialBeforeTs: resumeBeforeTs ?? (mode !== 'manualLatestWindow' && activeRoundGap?.upperTs != null ? activeRoundGap.upperTs + 1 : undefined),
               fetchPage: async ({ afterTs: at, beforeTs: bt }) => {
                 pageBeforeTs = bt;
+                pageFetchCursorGen = protocolCursorGenRef.current;
                 const explicitAccountUserId = wsRef.current?.getExplicitAccountUserId?.();
                 const page = await fetchTimelineHistoryHttp(serverId, backfillSessionId, {
                   afterTs: at,
@@ -6503,11 +6537,23 @@ export function useTimeline(
                 return page;
               },
               mergePage: async (events) => {
-                if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey) return { candidateCount: 0, minTs: null, maxTs: null };
+                if (scopeGenerationRef.current !== roundGeneration || cacheKeyRef.current !== backfillCacheKey || timelineCacheEpoch !== httpStartCacheEpoch) return { candidateCount: 0, minTs: null, maxTs: null };
                 const recovered = parseRecoveredPageEvents(events);
+                const pageSupersededByWs = pageBeforeTs === undefined
+                  && protocolCursorGenRef.current !== pageFetchCursorGen
+                  && epochRef.current > 0
+                  && currentPageEpoch !== null
+                  && currentPageEpoch !== epochRef.current;
+                const pageCommitGen = (pageBeforeTs === undefined && !pageIncomplete && !pageSupersededByWs)
+                  ? ++protocolCursorGenRef.current
+                  : -1;
+                if (pageCommitGen > 0 && currentPageEpoch !== null && currentPageEpoch > 0 && currentPageEpoch !== epochRef.current && (recovered.length > 0 || epochRef.current === 0)) {
+                  epochRef.current = currentPageEpoch;
+                  seqRef.current = 0;
+                }
                 if (recovered.length === 0) {
-                  if (pageBeforeTs === undefined && !pageIncomplete) {
-                    recordVerifiedNewestPage(currentPageEpoch, recovered);
+                  if (pageBeforeTs === undefined && !pageIncomplete && pageCommitGen > 0) {
+                    recordVerifiedNewestPage(currentPageEpoch, recovered, pageCommitGen, httpStartCacheEpoch);
                   }
                   return { candidateCount: 0, minTs: null, maxTs: null };
                 }
@@ -6531,8 +6577,8 @@ export function useTimeline(
                 }
                 const applied = await applyRecoveredEvents(recovered, wideMerge);
                 if (!applied) return { candidateCount: 0, minTs: null, maxTs: null };
-                if (pageBeforeTs === undefined && !pageIncomplete) {
-                  recordVerifiedNewestPage(currentPageEpoch, recovered);
+                if (pageBeforeTs === undefined && !pageIncomplete && pageCommitGen > 0) {
+                  recordVerifiedNewestPage(currentPageEpoch, recovered, pageCommitGen, httpStartCacheEpoch);
                 }
                 const { minTs, maxTs } = minMaxTsOf(recovered);
                 if (backfillCacheKey && minTs !== null && maxTs !== null) {
@@ -7544,21 +7590,34 @@ export function useTimeline(
           && responseState !== 'deferred'
           && responseState !== 'canceled'
           && !msg.cursorReset;
+        const historyCacheEpoch = timelineCacheEpoch;
+        const historyScopeGen = scopeGenerationRef.current;
+        const historyKey = cacheKeyRef.current;
+        let historyCursorGen = protocolCursorGenRef.current;
         if (msg.events.length === 0 || acceptedEvents.length > 0) {
           if (isValidForwardWindow && msg.epoch !== epochRef.current) {
             epochRef.current = msg.epoch;
             seqRef.current = 0;
-          } else if (isValidForwardWindow) {
-            epochRef.current = msg.epoch;
+            historyCursorGen = ++protocolCursorGenRef.current;
+          } else if (isValidForwardWindow || msg.cursorReset) {
+            if (isValidForwardWindow) {
+              epochRef.current = msg.epoch;
+            }
+            historyCursorGen = ++protocolCursorGenRef.current;
           }
         }
 
         if (acceptedEvents.length > 0) {
           historyRetryRef.current = 0; // reset on success
           const maxSeq = acceptedEvents.reduce((max, e) => Math.max(max, e.seq), 0);
-          const historyKey = cacheKeyRef.current;
           const commitHistoryVerifiedCursor = () => {
-            if (timelineCacheEpoch === undefined || cacheKeyRef.current !== historyKey) return;
+            if (
+              timelineCacheEpoch !== historyCacheEpoch
+              || scopeGenerationRef.current !== historyScopeGen
+              || cacheKeyRef.current !== historyKey
+              || protocolCursorGenRef.current !== historyCursorGen
+              || (isValidForwardWindow && msg.epoch > 0 && epochRef.current !== msg.epoch)
+            ) return;
             seqRef.current = Math.max(seqRef.current, maxSeq);
             if (historyKey && isValidForwardWindow && msg.epoch > 0) {
               const maxTs = getTimelineHistoryMaxTs(acceptedEvents);
@@ -7641,12 +7700,17 @@ export function useTimeline(
         const { events: replayEvents, truncated, epoch } = msg;
         const acceptedReplayEvents = filterAcceptedTimelineEvents(cacheKeyRef.current, replayEvents);
 
+        const replayCacheEpoch = timelineCacheEpoch;
+        const replayScopeGen = scopeGenerationRef.current;
+        const replayKey = cacheKeyRef.current;
+        let replayCursorGen = protocolCursorGenRef.current;
         // Update epoch — don't clear events, ts-sort handles cross-epoch order
         if (replayEvents.length === 0 || acceptedReplayEvents.length > 0) {
           if (epoch !== epochRef.current) {
             epochRef.current = epoch;
             seqRef.current = 0;
           }
+          replayCursorGen = ++protocolCursorGenRef.current;
         }
 
         if (truncated === true && ws) {
@@ -7655,9 +7719,14 @@ export function useTimeline(
 
         if (acceptedReplayEvents.length > 0) {
           const maxSeq = acceptedReplayEvents.reduce((max, e) => Math.max(max, e.seq), 0);
-          const replayKey = cacheKeyRef.current;
           const commitReplayVerifiedCursor = () => {
-            if (cacheKeyRef.current !== replayKey) return;
+            if (
+              timelineCacheEpoch !== replayCacheEpoch
+              || scopeGenerationRef.current !== replayScopeGen
+              || cacheKeyRef.current !== replayKey
+              || protocolCursorGenRef.current !== replayCursorGen
+              || (epoch > 0 && epochRef.current !== epoch)
+            ) return;
             seqRef.current = Math.max(seqRef.current, maxSeq);
             if (replayKey && truncated !== true && epoch > 0) {
               const maxTs = getTimelineHistoryMaxTs(acceptedReplayEvents);
@@ -7792,16 +7861,18 @@ export function useTimeline(
           const connectKey = cacheKeyRef.current;
           const verified = connectKey ? verifiedCursorByCacheKey.get(connectKey) : undefined;
           const verifiedCurrent = filterVerifiedEventsForCursor(connectKey, current);
-          const replayAfterSeq = verified && verified.epoch > 0
-            ? verified.seq
-            : (seqRef.current > 0
-              ? seqRef.current
-              : verifiedCurrent.reduce((max, event) => Math.max(max, event.seq), 0));
           const replayEpoch = verified && verified.epoch > 0
             ? verified.epoch
             : (epochRef.current > 0
               ? epochRef.current
               : (verifiedCurrent.length > 0 ? verifiedCurrent[verifiedCurrent.length - 1]?.epoch ?? 0 : 0));
+          const replayAfterSeq = verified && verified.epoch > 0
+            ? verified.seq
+            : (seqRef.current > 0
+              ? seqRef.current
+              : verifiedCurrent.reduce((max, event) => (
+                replayEpoch > 0 && event.epoch === replayEpoch ? Math.max(max, event.seq) : max
+              ), 0));
           if (verifiedCurrent.length > 0 && replayAfterSeq > 0 && replayEpoch > 0) {
             replayRequestIdRef.current = ws.sendTimelineReplayRequest(sessionId, replayAfterSeq, replayEpoch);
           } else {
