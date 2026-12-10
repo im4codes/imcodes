@@ -1052,6 +1052,21 @@ async fn cleanup_worker_generation_and_fail_sessions_checked(
     };
 
     let term_gen = expected_gen.or_else(|| taken_handle.as_ref().map(|h| h.connection_generation));
+    emit_failed_generation_terminals(inner, term_gen, reason, terminals);
+
+    if let Some(handle) = taken_handle {
+        finalize_taken_worker_cleanup(inner, handle, upgrade_teardown).await
+    } else {
+        true
+    }
+}
+
+fn emit_failed_generation_terminals(
+    inner: &Arc<BridgeInner>,
+    term_gen: Option<u64>,
+    reason: &str,
+    terminals: Vec<Value>,
+) {
     for t in terminals {
         #[cfg(target_os = "windows")]
         {
@@ -1067,14 +1082,8 @@ async fn cleanup_worker_generation_and_fail_sessions_checked(
             );
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = term_gen;
+        let _ = (term_gen, reason);
         send_current_outbound(inner, t);
-    }
-
-    if let Some(handle) = taken_handle {
-        finalize_taken_worker_cleanup(inner, handle, upgrade_teardown).await
-    } else {
-        true
     }
 }
 
@@ -1525,7 +1534,16 @@ async fn prepare_or_start_worker_locked(
     if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
         return Err("session_revoked".to_string());
     }
-    let idle_handle_to_recycle = {
+    enum SlowPathHandleCleanup {
+        None,
+        Recycle {
+            handle: WorkerSessionHandle,
+            reason: &'static str,
+            terminals: Vec<Value>,
+        },
+    }
+
+    let handle_cleanup = {
         let mut wh = inner.worker_handle.lock().await;
         match wh.as_ref() {
             Some(handle) if !handle.is_closed() => {
@@ -1555,30 +1573,72 @@ async fn prepare_or_start_worker_locked(
                     return Ok(None);
                 }
                 if is_dirty && !has_active {
-                    let taken = wh.take();
-                    if let Some(ref h) = taken {
-                        let mut state = inner.fence.lock().unwrap();
-                        state.pending_cleanups.insert(h.connection_generation);
+                    let taken = wh.take().expect("open worker handle checked");
+                    inner
+                        .fence
+                        .lock()
+                        .unwrap()
+                        .pending_cleanups
+                        .insert(taken.connection_generation);
+                    SlowPathHandleCleanup::Recycle {
+                        handle: taken,
+                        reason: "idle_prepare",
+                        terminals: Vec::new(),
                     }
-                    taken
                 } else {
-                    None
+                    SlowPathHandleCleanup::None
                 }
             }
-            _ => None,
+            Some(_) => {
+                // IPC is already marked closed while Disconnected cleanup has not yet taken the
+                // handle: fail any sessions still bound to that generation, track pending_cleanups,
+                // and require confirmed process exit before spawning or overwriting worker_handle.
+                let taken = wh.take().expect("closed worker handle checked");
+                let closed_gen = taken.connection_generation;
+                let mut core = inner.core.lock().await;
+                let terminals = core.fail_sessions_for_generation(
+                    closed_gen,
+                    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                );
+                {
+                    let mut state = inner.fence.lock().unwrap();
+                    state.pending_cleanups.insert(closed_gen);
+                    state.active_sessions = core.active_session_ids();
+                    notify_fence_if_idle(inner, &state);
+                }
+                SlowPathHandleCleanup::Recycle {
+                    handle: taken,
+                    reason: "closed_handle_cleanup",
+                    terminals,
+                }
+            }
+            None => SlowPathHandleCleanup::None,
         }
     };
-    if let Some(idle_handle) = idle_handle_to_recycle {
-        let recycled_gen = idle_handle.connection_generation;
+    if let SlowPathHandleCleanup::Recycle {
+        handle: old_handle,
+        reason: recycle_reason,
+        terminals,
+    } = handle_cleanup
+    {
+        let recycled_gen = old_handle.connection_generation;
+        if !terminals.is_empty() {
+            emit_failed_generation_terminals(
+                inner,
+                Some(recycled_gen),
+                REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                terminals,
+            );
+        }
         #[cfg(target_os = "windows")]
         log_windows_worker_diag(
             inner,
             "worker_recycled",
-            diag_worker_recycled(recycled_gen, "idle_prepare"),
+            diag_worker_recycled(recycled_gen, recycle_reason),
         );
         #[cfg(not(target_os = "windows"))]
-        let _ = recycled_gen;
-        if !finalize_taken_worker_cleanup(inner, idle_handle, true).await {
+        let _ = (recycled_gen, recycle_reason);
+        if !finalize_taken_worker_cleanup(inner, old_handle, true).await {
             return Err("worker_recycle_timeout".to_string());
         }
     }
@@ -4126,10 +4186,18 @@ mod tests {
             &out_tx,
             &auth_rx,
         ));
+        // Expect stale gen1 session s_g1 to fail closed before gen2 admits s_g2.
+        let m_term_g1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_term_g1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(m_term_g1["sessionId"], "s_g1");
         let m2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
+        assert_eq!(m2["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
         assert_eq!(m2["sessionId"], "s_g2");
         assert!(bridge.is_upgrade_blocked());
         assert!(!bridge.try_begin_node_upgrade_commit());
@@ -6797,6 +6865,160 @@ mod tests {
         assert_eq!(m4["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
         assert_eq!(m4["sessionId"], "sid_stub_4");
         assert_eq!(spawn_count.load(Ordering::Acquire), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn closed_ipc_handle_without_confirmed_exit_waits_for_exit_before_spawning_next_worker() {
+        let dir = std::env::temp_dir().join(format!("rd_br_closed_noexit_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::clone(&spawn_count),
+        ));
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            )
+            .await;
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Install a handle whose IPC is already closed (closed=true), while process exit is
+        // still unconfirmed (exit_rx=false) and WorkerEvent::Disconnected has not taken worker_handle.
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let closed = Arc::new(StdMutex::new(true));
+        let (closed_tx, closed_rx) = watch::channel(true);
+        let (exit_tx, exit_rx) = watch::channel(false);
+        drop(closed_tx);
+        *bridge.inner.worker_handle.lock().await =
+            Some(WorkerSessionHandle::from_raw_with_close_for_test(
+                cmd_tx,
+                77,
+                None,
+                closed,
+                closed_rx,
+                Some(exit_rx),
+            ));
+        bridge
+            .inner
+            .last_prepare_worker_gen
+            .store(77, Ordering::Release);
+        {
+            let mut core = bridge.inner.core.lock().await;
+            core.track_command(&make_prepare("sid_stale_0"), 77, None, Instant::now())
+                .unwrap();
+            let mut state = bridge.inner.fence.lock().unwrap();
+            state.active_sessions = core.active_session_ids();
+        }
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_closed_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let terms = [first, second];
+        let stale_term = terms
+            .iter()
+            .find(|m| m["sessionId"] == "sid_stale_0")
+            .expect("stale generation session must be failed on closed-handle cleanup");
+        assert_eq!(stale_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(stale_term["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        let new_term = terms
+            .iter()
+            .find(|m| m["sessionId"] == "sid_closed_1")
+            .expect("incoming PREPARE must fail closed while old process exit is unconfirmed");
+        assert_eq!(new_term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(new_term["detail"], "worker_recycle_timeout");
+
+        assert_eq!(
+            spawn_count.load(Ordering::Acquire),
+            0,
+            "new worker must not spawn when closed handle has unconfirmed exit"
+        );
+        assert!(
+            bridge.inner.worker_handle.lock().await.is_none(),
+            "closed handle must have been taken for confirmed cleanup"
+        );
+        assert!(
+            bridge.inner.core.lock().await.active_session_ids().is_empty(),
+            "stale generation session must be cleared from core"
+        );
+        assert!(
+            bridge
+                .inner
+                .fence
+                .lock()
+                .unwrap()
+                .pending_cleanups
+                .contains(&77)
+        );
+        assert!(bridge.is_upgrade_blocked());
+
+        // Subsequent PREPARE while exit is still unconfirmed must also refuse to spawn.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_closed_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(t2["sessionId"], "sid_closed_2");
+        assert_eq!(t2["detail"], "worker_cleanup_pending");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 0);
+
+        // Once the old worker finally exits, pending_cleanups clears and the next PREPARE spawns.
+        let _ = exit_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_closed_3"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m3 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m3["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m3["sessionId"], "sid_closed_3");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }
