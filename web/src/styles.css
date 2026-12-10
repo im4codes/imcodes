@@ -580,7 +580,7 @@ html.native-ios-mac .chat-dl-btn {
 .toast-error:hover { background: #2a181c; }
 .toast-error .toast-icon { color: #f87171; }
 .toast-icon { color: #3fb950; font-size: 15px; flex-shrink: 0; }
-.toast-body { flex: 1; font-size: 13px; }
+.toast-body { flex: 1; min-width: 0; font-size: 13px; overflow-wrap: anywhere; }
 .toast-close { background: none; border: none; color: #6e7681; cursor: pointer; font-size: 12px; padding: 0 0 0 4px; flex-shrink: 0; line-height: 1; }
 .toast-close:hover { color: #e6edf3; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }

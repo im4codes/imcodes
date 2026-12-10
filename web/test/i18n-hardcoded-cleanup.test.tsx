@@ -435,13 +435,14 @@ describe('web i18n hardcoded cleanup', () => {
     }
   });
 
-  it('alerts localized session creation error in useSubSessions', async () => {
+  it('reports localized session creation error via non-blocking callback without calling alert', async () => {
     const alertSpy = vi.spyOn(globalThis, 'alert').mockImplementation(() => {});
     const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onCreateError = vi.fn();
     let createFn: ReturnType<typeof useSubSessions>['create'] | null = null;
 
     function Harness({ ws }: { ws: ReturnType<typeof makeWs> }) {
-      const { create } = useSubSessions('srv-1', ws as never, true, 'deck_proj_brain');
+      const { create } = useSubSessions('srv-1', ws as never, true, 'deck_proj_brain', false, onCreateError);
       createFn = create;
       return null;
     }
@@ -450,16 +451,18 @@ describe('web i18n hardcoded cleanup', () => {
     render(<Harness ws={ws} />);
     await waitFor(() => expect(createFn).not.toBeNull());
 
-    for (const [locale, expectedAlert] of [
+    for (const [locale, expectedError] of [
       ['en', 'Failed to create session: boom'],
       ['zh-CN', '创建会话失败：boom'],
     ] as const) {
       await i18n.changeLanguage(locale);
       apiMocks.createSubSession.mockRejectedValueOnce(new Error('boom'));
       await act(async () => {
-        await createFn?.('codex-sdk', undefined, '/tmp/proj');
+        const res = await createFn?.('codex-sdk', undefined, '/tmp/proj');
+        expect(res).toBeNull();
       });
-      expect(alertSpy).toHaveBeenLastCalledWith(expectedAlert);
+      expect(onCreateError).toHaveBeenLastCalledWith(expectedError);
+      expect(alertSpy).not.toHaveBeenCalled();
     }
 
     alertSpy.mockRestore();
