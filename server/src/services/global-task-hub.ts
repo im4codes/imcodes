@@ -533,6 +533,7 @@ export class GlobalTaskHub {
   private userInvalidationEpoch = new Map<string, number>();
   private nextAclResolveSeq = 0;
   private inFlightUserAclChecks = new Map<string, { epochKey: string; promise: Promise<ResolvedLiveUserAcl> }>();
+  private readonly taskNotifyQueues = new Map<string, Promise<void>>();
 
   constructor(options?: { pushStreamHub?: PushStreamHub; podId?: string }) {
     this.pushStreamTarget = options?.pushStreamHub ?? pushStreamHub;
@@ -710,6 +711,7 @@ export class GlobalTaskHub {
     this.pgListening = false;
     this.inFlightUserAclChecks.clear();
     this.userInvalidationEpoch.clear();
+    this.taskNotifyQueues.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -2096,6 +2098,23 @@ export class GlobalTaskHub {
     return verified;
   }
 
+  private enqueueTaskBroadcast(serverId: string, taskId: string, fn: () => Promise<void>): Promise<void> {
+    const key = `${serverId}\u0000${taskId}`;
+    const prev = this.taskNotifyQueues.get(key) ?? Promise.resolve();
+    const next = prev
+      .catch(() => undefined)
+      .then(fn);
+    const cleanup = next
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.taskNotifyQueues.get(key) === cleanup) {
+          this.taskNotifyQueues.delete(key);
+        }
+      });
+    this.taskNotifyQueues.set(key, cleanup);
+    return next;
+  }
+
   async notifyTaskUpdated(
     db: Database | null,
     serverId: string,
@@ -2112,10 +2131,12 @@ export class GlobalTaskHub {
     await emitGlobalTaskPgNotify(activeDb, JSON.stringify(envelope));
 
     if (!this.pgListening) {
-      const row = activeDb
-        ? (await getGlobalTaskSummaryForServerTask(activeDb, serverId, taskId)) ?? fallbackRow ?? null
-        : (fallbackRow ?? null);
-      if (row) await this.broadcastTaskUpsert(row);
+      await this.enqueueTaskBroadcast(serverId, taskId, async () => {
+        const row = activeDb
+          ? (await getGlobalTaskSummaryForServerTask(activeDb, serverId, taskId)) ?? fallbackRow ?? null
+          : (fallbackRow ?? null);
+        if (row) await this.broadcastTaskUpsert(row);
+      });
     }
   }
 
@@ -2322,10 +2343,13 @@ export class GlobalTaskHub {
     if (!parsed || typeof parsed !== 'object') return;
 
     if (parsed.kind === 'task') {
-      const activeDb = dbOverride ?? this.db ?? this.clients.values().next().value?.db;
-      if (!activeDb || !parsed.serverId || !parsed.taskId) return;
-      const row = await getGlobalTaskSummaryForServerTask(activeDb, parsed.serverId, parsed.taskId);
-      if (row) await this.broadcastTaskUpsert(row);
+      if (!parsed.serverId || !parsed.taskId) return;
+      await this.enqueueTaskBroadcast(parsed.serverId, parsed.taskId, async () => {
+        const activeDb = dbOverride ?? this.db ?? this.clients.values().next().value?.db;
+        if (!activeDb) return;
+        const row = await getGlobalTaskSummaryForServerTask(activeDb, parsed.serverId, parsed.taskId);
+        if (row) await this.broadcastTaskUpsert(row);
+      });
       return;
     }
 

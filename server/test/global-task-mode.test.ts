@@ -2874,4 +2874,118 @@ describe('global-task-mode server engine', () => {
     expect(upserts.at(-1)?.task.status).toBe('done');
     expect(upserts.at(-1)?.task.checklist).toEqual({ total: 4, implemented: 4, audited: 4 });
   });
+
+  it('serializes GlobalTaskHub.handleNotifyPayload per (serverId, taskId) under delayed recipient ACL checks and preserves legitimate rework/zero transitions', async () => {
+    const hub = new GlobalTaskHub();
+    const sentFrames: GlobalTaskServerFrame[] = [];
+    const subscriberWs = {
+      readyState: WebSocket.OPEN,
+      send: vi.fn((data: string) => { sentFrames.push(JSON.parse(data)); }),
+      on: vi.fn(),
+      once: vi.fn(),
+      close: vi.fn(),
+    } as unknown as WebSocket;
+
+    await hub.handleConnection(subscriberWs, 'user-a', db);
+    sentFrames.length = 0;
+
+    // Seed intermediate row: passed with 4/4 impl, 2/4 audit at same ms ts=300
+    const sameTs = 300;
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      projectName: 'imcodes',
+      brainSession: 'deck_proj_brain',
+      title: 'PG NOTIFY ordered task',
+      status: 'passed',
+      flags: [],
+      round: 1,
+      checklist: { total: 4, implemented: 4, audited: 2 },
+      createdAt: 100,
+      updatedAt: sameTs,
+    });
+
+    // Gate the first ACL resolution inside broadcastTaskUpsert so without per-task queue
+    // notification #1 (passed 4/4/2) would resolve after notification #2 (done 4/4/4) and emit out of order!
+    const hubInternal = hub as unknown as {
+      collectAuthorizedRecipients(serverId: string, active: boolean, sessionName: string, subset?: ReadonlySet<unknown>): Promise<unknown[]>;
+    };
+    const origCollect = hubInternal.collectAuthorizedRecipients.bind(hub);
+    let releaseFirstAcl!: () => void;
+    const firstAclGate = new Promise<void>((resolve) => { releaseFirstAcl = resolve; });
+    let aclCalls = 0;
+    hubInternal.collectAuthorizedRecipients = async (serverId, active, sessionName, subset) => {
+      aclCalls += 1;
+      if (aclCalls === 1) {
+        await firstAclGate;
+      }
+      return origCollect(serverId, active, sessionName, subset);
+    };
+
+    const payload = JSON.stringify({
+      kind: 'task',
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      ts: sameTs,
+    });
+
+    // Fire PG notification #1 (reads DB while row is passed 4/4/2 and blocks in ACL check)
+    const p1 = hub.handleNotifyPayload(payload, db);
+    await new Promise((r) => setTimeout(r, 15));
+    expect(aclCalls).toBe(1);
+
+    // Meanwhile DB advances at the exact same ts=300 to done 4/4/4 and PG notifications #2 & #3 arrive
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      status: 'done',
+      checklist: { total: 4, implemented: 4, audited: 4 },
+      updatedAt: sameTs,
+    });
+    const p2 = hub.handleNotifyPayload(payload, db);
+
+    // Release first ACL check -> p1 broadcasts first (4/4/2), then p2 reads latest DB row (done 4/4/4) and broadcasts last!
+    releaseFirstAcl();
+    await Promise.all([p1, p2]);
+
+    const taskUpserts = sentFrames.filter(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_pg_notify_order',
+    );
+    expect(taskUpserts.map((u) => [u.task.status, u.task.checklist.audited, u.task.updatedAt])).toEqual([
+      ['passed', 2, sameTs],
+      ['done', 4, sameTs],
+    ]);
+
+    // Legitimate regression / REWORK uncheck & zero-count BRIEF_UPDATED are NOT swallowed by monotonic count checks
+    sentFrames.length = 0;
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      status: 'rework',
+      checklist: { total: 4, implemented: 2, audited: 1 },
+      updatedAt: sameTs + 1,
+    });
+    await hub.handleNotifyPayload(payload, db);
+
+    await upsertGlobalTaskSummary(db, {
+      serverId: 'srv-a',
+      taskId: 'tsk_pg_notify_order',
+      status: 'working',
+      checklist: { total: 0, implemented: 0, audited: 0 },
+      updatedAt: sameTs + 2,
+    });
+    await hub.handleNotifyPayload(payload, db);
+
+    const uncheckUpserts = sentFrames.filter(
+      (f): f is Extract<GlobalTaskServerFrame, { type: typeof GLOBAL_TASK_MODE_MSG.UPSERT }> =>
+        f.type === GLOBAL_TASK_MODE_MSG.UPSERT && f.task.taskId === 'tsk_pg_notify_order',
+    );
+    expect(uncheckUpserts.map((u) => [u.task.status, u.task.checklist])).toEqual([
+      ['rework', { total: 4, implemented: 2, audited: 1 }],
+      ['working', { total: 0, implemented: 0, audited: 0 }],
+    ]);
+
+    await hub.stop();
+  });
 });
