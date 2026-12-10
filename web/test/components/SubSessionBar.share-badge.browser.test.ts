@@ -212,6 +212,43 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
         expect(m.containerScrollWidth, `rail ${m.id} no horizontal scrollbar`).toBeLessThanOrEqual(m.containerClientWidth + 0.5);
       }
 
+      // Verify multiple indicator marks render horizontally on one row in rail cards without wasting card height
+      const railMarksGeom = await page.evaluate(() => {
+        const scroller = document.querySelector('[data-testid="subsession-vertical-rail-scroll"]') as HTMLElement;
+        const measureCard = (id: string) => {
+          const card = scroller.querySelector(`.subsession-card[data-sub-id="${id}"]`) as HTMLElement;
+          const cr = card.getBoundingClientRect();
+          const api = card.querySelector('.subsession-card-custom-api')?.getBoundingClientRect() ?? null;
+          const run = card.querySelector('.subcard-running')?.getBoundingClientRect() ?? null;
+          const badge = card.querySelector('.subsession-card-badge')?.getBoundingClientRect() ?? null;
+          const second = run ?? badge;
+          return {
+            id,
+            cardHeight: cr.height,
+            offsetHeight: card.offsetHeight,
+            apiTop: api?.top ?? null,
+            apiRight: api?.right ?? null,
+            apiCenterY: api ? (api.top + api.bottom) / 2 : null,
+            secondTop: second?.top ?? null,
+            secondLeft: second?.left ?? null,
+            secondCenterY: second ? (second.top + second.bottom) / 2 : null,
+          };
+        };
+        return {
+          dualDots: measureCard('sub-3'),
+          apiPlusStarting: measureCard('sub-1'),
+          idleNoMarks: measureCard('sub-2'),
+        };
+      });
+      expect(railMarksGeom.dualDots.apiCenterY).not.toBeNull();
+      expect(railMarksGeom.dualDots.secondCenterY).not.toBeNull();
+      expect(Math.abs(railMarksGeom.dualDots.apiCenterY! - railMarksGeom.dualDots.secondCenterY!)).toBeLessThanOrEqual(1);
+      expect(Math.abs(railMarksGeom.dualDots.apiTop! - railMarksGeom.dualDots.secondTop!)).toBeLessThanOrEqual(1);
+      expect(railMarksGeom.dualDots.apiRight!).toBeLessThanOrEqual(railMarksGeom.dualDots.secondLeft!);
+      expect(railMarksGeom.dualDots.offsetHeight).toBeLessThanOrEqual(62);
+      expect(Math.abs(railMarksGeom.apiPlusStarting.apiCenterY! - railMarksGeom.apiPlusStarting.secondCenterY!)).toBeLessThanOrEqual(1);
+      expect(railMarksGeom.idleNoMarks.offsetHeight).toBeLessThanOrEqual(54);
+
       await page.evaluate(() => {
         const scroller = document.querySelector('[data-testid="subsession-vertical-rail-scroll"]') as HTMLElement;
         scroller.scrollTop = scroller.scrollHeight;
@@ -281,6 +318,90 @@ describe('SubSessionBar share badge real Chromium geometry', () => {
       expect(sharedInGeom.hasSvg).toBe(true);
       expect(sharedInGeom.overhangTop).toBeGreaterThanOrEqual(2);
       expect(sharedInGeom.overhangRight).toBeGreaterThanOrEqual(2);
+
+      // 6. .layout shell rail + pro-unlocked + error/pin/share combinations + horizontal display:contents check
+      await page.setViewportSize({ width: 1280, height: 720 });
+      await page.evaluate(async () => {
+        document.documentElement.classList.add('pro-unlocked');
+        document.body.classList.add('layout');
+        const w = window as unknown as { __mountShareBar: (p: unknown) => Promise<void> };
+        const layoutSubs = [
+          { id: 'r-zero', sessionName: 'deck_sub_rz', type: 'codex-sdk', label: 'next', state: 'idle', cwd: '/tmp/repo', activeModel: 'flash' },
+          { id: 'r-one', sessionName: 'deck_sub_ro', type: 'codex-sdk', label: 'next', state: 'running', cwd: '/tmp/repo', activeModel: 'flash' },
+          { id: 'r-two', sessionName: 'deck_sub_rt', type: 'codex-sdk', label: 'next', state: 'running', cwd: '/tmp/repo', activeModel: 'flash', ccPresetId: 'p1' },
+          { id: 'r-err', sessionName: 'deck_sub_re', type: 'codex-sdk', label: 'next', state: 'error', cwd: '/tmp/repo', activeModel: 'flash', ccPresetId: 'p1' },
+        ];
+        await w.__mountShareBar({
+          mode: 'rail',
+          subs: layoutSubs,
+          openIds: ['r-two'],
+          focusedSubId: 'r-two',
+          pinnedIds: ['r-two', 'r-err'],
+          p2pNames: [],
+          sharedEntries: [['r-err', { outgoing: true, effectiveRole: 'participant', status: 'active' }]],
+        });
+      });
+      const layoutRail = await page.evaluate(() => {
+        const readCard = (id: string) => {
+          const card = document.querySelector(`[data-testid="subsession-vertical-rail-scroll"] .subsession-card[data-sub-id="${id}"]`) as HTMLElement;
+          const api = card.querySelector('.subsession-card-custom-api')?.getBoundingClientRect() ?? null;
+          const run = card.querySelector('.subcard-running')?.getBoundingClientRect() ?? null;
+          const badge = card.querySelector('.subsession-card-badge')?.getBoundingClientRect() ?? null;
+          const second = run ?? badge;
+          return {
+            offsetHeight: card.offsetHeight,
+            apiTop: api?.top ?? null,
+            apiRight: api?.right ?? null,
+            apiCy: api ? (api.top + api.bottom) / 2 : null,
+            secondTop: second?.top ?? null,
+            secondLeft: second?.left ?? null,
+            secondCy: second ? (second.top + second.bottom) / 2 : null,
+          };
+        };
+        return {
+          zero: readCard('r-zero'),
+          one: readCard('r-one'),
+          two: readCard('r-two'),
+          err: readCard('r-err'),
+        };
+      });
+      expect(layoutRail.zero.offsetHeight).toBeLessThanOrEqual(48);
+      expect(layoutRail.one.offsetHeight).toBeLessThanOrEqual(57);
+      expect(layoutRail.two.offsetHeight).toBeLessThanOrEqual(62);
+      expect(Math.abs(layoutRail.two.apiCy! - layoutRail.two.secondCy!)).toBeLessThanOrEqual(1);
+      expect(Math.abs(layoutRail.two.apiTop! - layoutRail.two.secondTop!)).toBeLessThanOrEqual(1);
+      expect(layoutRail.two.apiRight!).toBeLessThanOrEqual(layoutRail.two.secondLeft!);
+      expect(Math.abs(layoutRail.err.apiCy! - layoutRail.err.secondCy!)).toBeLessThanOrEqual(1);
+
+      // Horizontal .layout bar dissolves .subsession-card-marks via display:contents without altering card height or corner badges
+      await page.evaluate(async () => {
+        const w = window as unknown as { __mountShareBar: (p: unknown) => Promise<void> };
+        await w.__mountShareBar({
+          mode: 'desktop',
+          subs: [
+            { id: 'h-two', sessionName: 'deck_sub_ht', type: 'codex-sdk', label: 'next', state: 'running', cwd: '/tmp/repo', activeModel: 'flash', ccPresetId: 'p1' },
+          ],
+          openIds: ['h-two'],
+          focusedSubId: 'h-two',
+          pinnedIds: ['h-two'],
+          p2pNames: [],
+          sharedEntries: [['h-two', { outgoing: true, effectiveRole: 'participant', status: 'active' }]],
+        });
+      });
+      const layoutHoriz = await page.evaluate(() => {
+        const card = document.querySelector('.subsession-bar .subsession-card[data-sub-id="h-two"]') as HTMLElement;
+        const marks = card.querySelector('.subsession-card-marks') as HTMLElement;
+        return {
+          marksDisplay: getComputedStyle(marks).display,
+          offsetHeight: card.offsetHeight,
+          apiPos: getComputedStyle(card.querySelector('.subsession-card-custom-api') as HTMLElement).position,
+          runPos: getComputedStyle(card.querySelector('.subcard-running') as HTMLElement).position,
+        };
+      });
+      expect(layoutHoriz.marksDisplay).toBe('contents');
+      expect(layoutHoriz.apiPos).toBe('absolute');
+      expect(layoutHoriz.runPos).toBe('absolute');
+      expect(layoutHoriz.offsetHeight).toBeLessThanOrEqual(40);
     } finally {
       await browser.close();
     }

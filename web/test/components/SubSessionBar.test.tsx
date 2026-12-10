@@ -726,6 +726,38 @@ describe('SubSessionBar', () => {
     // prefers-reduced-motion the marquee stops, so the collapsed/rail button
     // needs a static running mark exactly like the expanded card has.
     expect(runningCard.querySelector('.subcard-running')).not.toBeNull();
+    runningView.unmount();
+
+    const dualMarkView = render(
+      <SubSessionBar
+        subSessions={[
+          makeSubSession({ id: 'idle-none', state: 'idle' }),
+          makeSubSession({ id: 'dual-dots', state: 'running', ccPresetId: 'custom-preset' }),
+          makeSubSession({ id: 'custom-error', state: 'error', ccPresetId: 'custom-preset' }),
+        ]}
+        openIds={new Set()}
+        collapsed={true}
+        onOpen={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onNew={vi.fn()}
+        ws={null}
+        connected={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+      />,
+    );
+    const noMarkCard = dualMarkView.container.querySelector('.subsession-card[data-sub-id="idle-none"]') as HTMLButtonElement;
+    expect(noMarkCard.querySelector('.subsession-card-marks')).toBeNull();
+    const dualDotCard = dualMarkView.container.querySelector('.subsession-card[data-sub-id="dual-dots"]') as HTMLButtonElement;
+    const marksRow = dualDotCard.querySelector('.subsession-card-marks') as HTMLElement;
+    expect(marksRow).not.toBeNull();
+    expect(marksRow.querySelector('.subsession-card-custom-api')).not.toBeNull();
+    expect(marksRow.querySelector('.subcard-running')).not.toBeNull();
+    const customErrCard = dualMarkView.container.querySelector('.subsession-card[data-sub-id="custom-error"]') as HTMLButtonElement;
+    const errMarks = customErrCard.querySelector('.subsession-card-marks') as HTMLElement;
+    expect(errMarks.querySelector('.subsession-card-custom-api')).not.toBeNull();
+    expect(errMarks.querySelector('.subsession-card-badge')).not.toBeNull();
   });
 
   it('assigns ordered accent colors to collapsed buttons and cycles after the palette', () => {

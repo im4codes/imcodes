@@ -486,14 +486,18 @@ function CollapsedSubSessionButtonImpl({ sub, accentColor, sequenceNumber, isOpe
       )}
       <SharedStateIndicator state={sharedState} iconOnly />
       {compactModel && <span class="subsession-card-model" title={modelTitle}>{compactModel}</span>}
-      {sub.ccPresetId && <span class="subsession-card-custom-api" title={`Custom API: ${sub.ccPresetId}`}>◉</span>}
-      {/* tsk_5zv: a static running mark so the running state never depends on the
-          bottom marquee alone - it survives prefers-reduced-motion and reads at a
-          glance next to idle/starting. */}
-      {isVisuallyBusy(sub.state, false) && <span class="subcard-running" aria-hidden="true">●</span>}
-      {sub.state === 'starting' && <span class="subsession-card-badge">…</span>}
-      {sub.state === 'error' && (
-        <span class="subsession-card-badge" aria-label={t('session.state_error')} title={t('session.state_error')}>⚠️</span>
+      {(sub.ccPresetId || isVisuallyBusy(sub.state, false) || sub.state === 'starting' || sub.state === 'error') && (
+        <span class="subsession-card-marks">
+          {sub.ccPresetId && <span class="subsession-card-custom-api" title={`Custom API: ${sub.ccPresetId}`}>◉</span>}
+          {/* tsk_5zv: a static running mark so the running state never depends on the
+              bottom marquee alone - it survives prefers-reduced-motion and reads at a
+              glance next to idle/starting. */}
+          {isVisuallyBusy(sub.state, false) && <span class="subcard-running" aria-hidden="true">●</span>}
+          {sub.state === 'starting' && <span class="subsession-card-badge">…</span>}
+          {sub.state === 'error' && (
+            <span class="subsession-card-badge" aria-label={t('session.state_error')} title={t('session.state_error')}>⚠️</span>
+          )}
+        </span>
       )}
       {pinned && <span class="subsession-card-pin" aria-label={t('session.pinned', { defaultValue: 'Pinned' })}>📌</span>}
       {ctxPct > 0 && (

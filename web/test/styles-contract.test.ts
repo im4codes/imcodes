@@ -249,6 +249,16 @@ describe('styles.css regression contracts', () => {
     expect(teamRule).not.toMatch(/(?:^|[;\s{])(?:min-)?height:/);
     // Keep non-button .p2p-tag style intact for cards/tabs/dialogs
     expect(cssWithoutComments).toMatch(/\.p2p-tag\s*\{/);
+
+    // Compact indicator marks sit horizontally centered in one inline-flex row in rail/base cards,
+    // and dissolve via display: contents in desktop/mobile bottom bars where marks are corner-pinned.
+    const marksRule = cssWithoutComments.match(/\.subsession-card-marks\s*\{[^}]*\}/)?.[0];
+    expect(marksRule).toBeTruthy();
+    expect(marksRule).toMatch(/display:\s*inline-flex/);
+    expect(marksRule).toMatch(/align-items:\s*center/);
+    expect(marksRule).toMatch(/justify-content:\s*center/);
+    expect(cssWithoutComments).toMatch(/html\s+\.layout\s+\.subsession-card:not\(\.subsession-card-rail\)\s+\.subsession-card-marks\s*\{\s*display:\s*contents;\s*\}/);
+    expect(cssWithoutComments).toMatch(/html\s+\.layout\s+\.subsession-card:not\(\.subsession-card-rail\):has\(>\s*\.share-state-indicator\):has\(>\s*\.subsession-card-pin\):has\(\.subcard-running,\s*\.subsession-card-badge\)\s+\.subsession-card-icon/);
   });
 
   it('keeps the Team discussion rail narrow, in root flex flow, and independently scrollable', () => {

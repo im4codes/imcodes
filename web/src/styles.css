@@ -11815,6 +11815,10 @@ html.mobile-nav-gesture-active .chat-view {
 .subsession-card-badge { font-size: 10px; color: #f59e0b; }
 .subsession-card-model { font-size: 9px; color: #818cf8; margin-left: 0; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .subsession-card-custom-api { font-size: 9px; color: #f59e0b; margin-left: 2px; }
+.subsession-card-marks { display: inline-flex; align-items: center; justify-content: center; gap: 3px; max-width: 100%; line-height: 1; }
+.subsession-card-marks .subsession-card-custom-api { margin-left: 0; line-height: 1; }
+.subsession-card-marks .subcard-running,
+.subsession-card-marks .subsession-card-badge { line-height: 1; }
 .subsession-card-ctx { display: block; height: 3px; background: rgba(15,23,42,0.92); border-radius: 999px; overflow: hidden; margin-top: 2px; box-shadow: inset 0 0 5px rgba(0,0,0,0.42); }
 .subsession-card .subsession-card-ctx { position: absolute; left: 3px; right: 3px; bottom: 2px; width: auto !important; height: 4px; margin-top: 0; box-sizing: border-box; }
 .subsession-card-ctx-fill { display: block; height: 100%; background: linear-gradient(90deg, var(--chrome-accent), var(--chrome-accent-2)); border-radius: 999px; transition: width 0.3s; box-shadow: 0 0 8px rgba(34,211,238,0.5); }
@@ -36014,6 +36018,10 @@ html .layout .subsession-card:not(.subsession-card-rail).focused .subsession-car
   color: #cbd5e1;
 }
 
+html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-marks {
+  display: contents;
+}
+
 html .layout .subsession-card:not(.subsession-card-rail) .subsession-card-custom-api {
   position: absolute;
   top: 11px;
@@ -36045,7 +36053,7 @@ html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indi
   right: auto;
 }
 
-html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin):has(> .subcard-running, > .subsession-card-badge) .subsession-card-icon {
+html .layout .subsession-card:not(.subsession-card-rail):has(> .share-state-indicator):has(> .subsession-card-pin):has(.subcard-running, .subsession-card-badge) .subsession-card-icon {
   left: 16.5px;
 }
 
