@@ -1013,14 +1013,14 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
     );
 
     const initialPanel = container.querySelector('.subsession-window') as HTMLElement | null;
-    expect(initialPanel?.style.bottom).toBe('88px');
-    expect(initialPanel?.style.height).toContain('88px');
+    expect(initialPanel?.style.bottom).toBe('90px');
+    expect(initialPanel?.style.height).toContain('90px');
 
     await waitFor(() => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
       expect(panel).toBeTruthy();
-      expect(panel?.style.bottom).toBe('88px');
-      expect(panel?.style.height).toContain('88px');
+      expect(panel?.style.bottom).toBe('90px');
+      expect(panel?.style.height).toContain('90px');
       expect(panel?.style.zIndex).toBe('6000');
     });
 
@@ -1070,13 +1070,13 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
 
     try {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel?.style.top).toBe('94px');
-      expect(panel?.style.bottom).toBe('88px');
+      expect(panel?.style.top).toBe('96px');
+      expect(panel?.style.bottom).toBe('90px');
       expect(panel?.style.left).toBe('4px');
       expect(panel?.style.right).toBe('4px');
       expect(panel?.style.width).toBe('calc(var(--imcodes-ui-vw, 100%) - 8px)');
       expect(panel?.style.maxWidth).toBe('calc(var(--imcodes-ui-vw, 100%) - 8px)');
-      expect(panel?.style.height).toBe(`calc(${viewportHeight - 94 - 88}px)`);
+      expect(panel?.style.height).toBe(`calc(${viewportHeight - 96 - 90}px)`);
     } finally {
       unmount();
       subCardBar.remove();
@@ -1123,8 +1123,8 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
       const internalControls = container.querySelector('.subsession-window .controls-wrapper') as HTMLElement | null;
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
       expect(internalControls).toBeTruthy();
-      expect(panel?.style.bottom).toBe('72px');
-      expect(panel?.style.height).toContain('72px');
+      expect(panel?.style.bottom).toBe('74px');
+      expect(panel?.style.height).toContain('74px');
     });
 
     unmount();
@@ -1163,8 +1163,8 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
 
     await waitFor(() => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel?.style.bottom).toBe('0px');
-      expect(panel?.style.height).toContain('0px');
+      expect(panel?.style.bottom).toBe('2px');
+      expect(panel?.style.height).toContain('2px');
     });
 
     unmount();
@@ -1204,7 +1204,7 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
 
     await waitFor(() => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel?.style.bottom).toBe('88px');
+      expect(panel?.style.bottom).toBe('90px');
     });
 
     subCardBarTop = 0;
@@ -1214,8 +1214,8 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
 
     await waitFor(() => {
       const panel = container.querySelector('.subsession-window') as HTMLElement | null;
-      expect(panel?.style.bottom).toBe('0px');
-      expect(panel?.style.height).toContain('0px');
+      expect(panel?.style.bottom).toBe('2px');
+      expect(panel?.style.height).toContain('2px');
     });
 
     unmount();
@@ -1896,6 +1896,121 @@ describe('SubSessionWindow terminal subscription raw mode', () => {
         resendExtra: { mode: 'quick' },
       },
     );
+  });
+});
+
+describe('SubSessionWindow mobile vertical gap, 95% cssZoom, and visualViewport shrink', () => {
+  const ws = {
+    onMessage: vi.fn(() => () => undefined),
+    subscribeTerminal: vi.fn(),
+    unsubscribeTerminal: vi.fn(),
+    holdTerminalRaw: vi.fn(() => vi.fn()),
+    sendSnapshotRequest: vi.fn(),
+    sendResize: vi.fn(),
+    getDaemonCapabilitySnapshot: vi.fn(() => null),
+    onDaemonCapabilitySnapshot: vi.fn(() => () => undefined),
+  } as any;
+  const originalUserAgent = navigator.userAgent;
+  const originalInnerHeight = window.innerHeight;
+  const originalVisualViewport = window.visualViewport;
+  let tabBar: HTMLDivElement | null = null;
+  let subCardBar: HTMLDivElement | null = null;
+
+  beforeEach(() => {
+    vi.useRealTimers();
+    cleanup();
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+    tabBar?.remove();
+    tabBar = null;
+    subCardBar?.remove();
+    subCardBar = null;
+    document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+    document.documentElement.classList.remove('kb-open', 'input-focused');
+    window.innerHeight = originalInnerHeight;
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: originalVisualViewport });
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+  });
+
+  it('on mobile clears the outer tab-bar bottom, reserves 2px vertical gaps, and handles 95% cssZoom and visualViewport keyboard shrink', async () => {
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    window.innerHeight = 844;
+
+    let vvHeight = 844;
+    const vvTarget = new EventTarget();
+    Object.defineProperty(vvTarget, 'height', { configurable: true, get: () => vvHeight });
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: vvTarget });
+
+    tabBar = document.createElement('div');
+    tabBar.className = 'tab-bar';
+    tabBar.getBoundingClientRect = () => rectWithBottom(48);
+    const tabButton = document.createElement('button');
+    tabButton.setAttribute('role', 'tab');
+    tabButton.getBoundingClientRect = () => rectWithBottom(43);
+    tabBar.appendChild(tabButton);
+    document.body.appendChild(tabBar);
+
+    let barTop = 844 - 83;
+    let barHeight = 83;
+    subCardBar = document.createElement('div');
+    subCardBar.className = 'subcard-bar';
+    Object.defineProperty(subCardBar, 'offsetHeight', { configurable: true, get: () => barHeight });
+    subCardBar.getBoundingClientRect = () => rectAt(barTop, barHeight);
+    document.body.appendChild(subCardBar);
+
+    const sub = makeSubSession();
+    const { container } = render(
+      <SubSessionWindow
+        sub={sub}
+        ws={ws}
+        connected={true}
+        active={true}
+        onDiff={vi.fn()}
+        onHistory={vi.fn()}
+        onMinimize={vi.fn()}
+        onClose={vi.fn()}
+        onRestart={vi.fn()}
+        onRename={vi.fn()}
+        zIndex={6000}
+        onFocus={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+      expect(panel?.style.top).toBe('50px');
+      expect(panel?.style.bottom).toBe('85px');
+      expect(panel?.style.height).toBe('calc(709px)');
+    });
+
+    // 95% cssZoom scales viewport & bar reserves without losing the 2px exterior vertical gaps
+    document.documentElement.style.setProperty('--imcodes-ui-zoom', '0.95');
+    window.dispatchEvent(new CustomEvent('imcodes:uiScaleChanged'));
+    await waitFor(() => {
+      const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+      expect(panel?.style.top).toBe('53px');
+      expect(panel?.style.bottom).toBe('89px');
+      expect(panel?.style.height).toBe('calc(746px)');
+    });
+
+    // Reset zoom and shrink visualViewport for mobile keyboard open (844 -> 420)
+    document.documentElement.style.removeProperty('--imcodes-ui-zoom');
+    vvHeight = 420;
+    barTop = 0;
+    barHeight = 0;
+    document.documentElement.classList.add('kb-open', 'input-focused');
+    vvTarget.dispatchEvent(new Event('resize'));
+    window.dispatchEvent(new Event('resize'));
+
+    await waitFor(() => {
+      const panel = container.querySelector('.subsession-window') as HTMLElement | null;
+      expect(panel?.style.top).toBe('50px');
+      expect(panel?.style.bottom).toBe('2px');
+      expect(panel?.style.height).toBe('calc(368px)');
+    });
   });
 });
 

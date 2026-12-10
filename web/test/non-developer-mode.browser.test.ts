@@ -11,7 +11,7 @@ const TEST_HTML = `<!doctype html>
 <html>
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="margin:0;background:#0f172a;color:#e2e8f0;">
-  <div id="app" style="width:100vw;min-height:100vh;display:flex;flex-direction:column;"></div>
+  <div id="app" style="width:100%;height:100%;min-height:100%;display:flex;flex-direction:column;"></div>
   <div id="subwin-root"></div>
 </body>
 </html>`;
@@ -49,6 +49,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
     const subSessionWindowPath = resolve(here, '../src/components/SubSessionWindow.tsx');
     const useNonDeveloperModePath = resolve(here, '../src/hooks/useNonDeveloperMode.ts');
     const prefsPath = resolve(here, '../src/constants/prefs.ts');
+    const uiScalePath = resolve(here, '../src/ui-scale.ts');
 
     const compiled = await build({
       stdin: {
@@ -61,9 +62,14 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           import { SubSessionWindow } from ${JSON.stringify(subSessionWindowPath)};
           import { useNonDeveloperMode } from ${JSON.stringify(useNonDeveloperModePath)};
           import { PREF_KEY_NON_DEVELOPER_MODE } from ${JSON.stringify(prefsPath)};
+          import { applyUiScale, UI_SCALE_EVENT } from ${JSON.stringify(uiScalePath)};
 
           const prefMap = new Map();
           window.__setNonDevPref = (val) => prefMap.set(PREF_KEY_NON_DEVELOPER_MODE, val);
+          window.__applyUiScale = (pct) => {
+            applyUiScale(pct);
+            window.dispatchEvent(new CustomEvent(UI_SCALE_EVENT));
+          };
 
           window.fetch = async (url, init) => {
             const path = String(url);
@@ -128,6 +134,7 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
             getDaemonCapabilitySnapshot: () => ({ capabilities: [] }),
             isDaemonCapabilityStale: () => false,
             transportListModels: () => 'req-1',
+            fsGitStatus: () => 'req-fs',
           };
 
           const quickData = {
@@ -177,8 +184,12 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
               <div
                 class={isMobile ? 'layout layout-mobile' : 'layout'}
                 data-non-developer-mode={nonDeveloperMode ? 'true' : undefined}
-                style={{ width: '100%', height: '100vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+                style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
               >
+                <div class="tab-bar" role="tablist">
+                  <button class="tab active" role="tab">Brain</button>
+                  <button class="tab" role="tab">Worker</button>
+                </div>
                 <main class="main" style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
                   <div style={{ flex: 1, minHeight: 0 }} />
                   <SessionControls
@@ -460,18 +471,36 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       await mobileModelTrigger.tap();
       await mobilePage.waitForSelector('.menu-dropdown [title="sonnet"]', { state: 'hidden' });
 
-      // Mount mobile SubSessionWindow at 390px with Non-Developer Mode enabled
+      // Mount mobile SubSessionWindow at 390px with .tab-bar and .subcard-bar remaining visible
       await mobilePage.evaluate(() => {
-        document.getElementById('app')!.innerHTML = '';
         window.__mountSubWindow(true);
       });
-      await mobilePage.waitForSelector('[data-testid="nondev-mode-toggle"]');
+      await mobilePage.waitForSelector('.subsession-window [data-testid="nondev-mode-toggle"]');
       await mobilePage.waitForSelector('.subsession-window [data-testid="session-model-trigger"]');
+      await mobilePage.waitForTimeout(150);
 
       const subWinMobile = await mobilePage.evaluate(() => {
         const vw = window.innerWidth;
         const win = document.querySelector('.subsession-window') as HTMLElement | null;
-        if (!win) return { found: false, docOverflow: false, winOverflow: false, windowWidth: 0, outOfBounds: [] as string[], overlaps: [] as string[], hasTools: true, hasModel: true };
+        if (!win) {
+          return {
+            found: false,
+            docOverflow: false,
+            winOverflow: false,
+            windowWidth: 0,
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 0,
+            tabBarBottom: 0,
+            subCardBarTop: 0,
+            borderRadius: '',
+            outOfBounds: [] as string[],
+            overlaps: [] as string[],
+            hasTools: true,
+            hasModel: true,
+          };
+        }
         const shortcutRow = win.querySelector('.shortcuts-row') as HTMLElement | null;
         const btns = shortcutRow
           ? Array.from(shortcutRow.querySelectorAll('button')).filter((el) => {
@@ -498,13 +527,19 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           }
         }
         const winRect = win.getBoundingClientRect();
+        const tabBarRect = document.querySelector('.tab-bar')?.getBoundingClientRect();
+        const subCardBarRect = document.querySelector('.subcard-bar')?.getBoundingClientRect();
         return {
           found: true,
           docOverflow: document.documentElement.scrollWidth > vw,
           winOverflow: win.scrollWidth > win.clientWidth + 1,
-          windowWidth: winRect.width,
+          windowWidth: Math.round(winRect.width),
           left: Math.round(winRect.left),
           right: Math.round(winRect.right),
+          top: Math.round(winRect.top),
+          bottom: Math.round(winRect.bottom),
+          tabBarBottom: Math.round(tabBarRect?.bottom ?? 0),
+          subCardBarTop: Math.round(subCardBarRect?.top ?? 0),
           borderRadius: getComputedStyle(win).borderRadius,
           outOfBounds,
           overlaps,
@@ -519,6 +554,8 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       expect(subWinMobile.windowWidth).toBe(382);
       expect(subWinMobile.left).toBe(4);
       expect(subWinMobile.right).toBe(386);
+      expect(subWinMobile.top).toBeGreaterThanOrEqual(subWinMobile.tabBarBottom + 1);
+      expect(subWinMobile.bottom).toBeLessThanOrEqual(subWinMobile.subCardBarTop - 1);
       expect(subWinMobile.borderRadius).toBe('14px');
       expect(subWinMobile.outOfBounds).toEqual([]);
       expect(subWinMobile.overlaps).toEqual([]);
@@ -528,6 +565,65 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
       if (mobileSubWinShot) {
         await mobilePage.screenshot({ path: mobileSubWinShot });
       }
+
+      // 95% cssZoom mobile check with both bars visible
+      await mobilePage.evaluate(() => window.__applyUiScale(95));
+      await mobilePage.waitForTimeout(150);
+      const subWinMobile95 = await mobilePage.evaluate(() => {
+        const vw = window.innerWidth;
+        const win = document.querySelector('.subsession-window') as HTMLElement;
+        const winRect = win.getBoundingClientRect();
+        const tabBarRect = document.querySelector('.tab-bar')!.getBoundingClientRect();
+        const subCardBarRect = document.querySelector('.subcard-bar')!.getBoundingClientRect();
+        return {
+          docOverflow: document.documentElement.scrollWidth > vw,
+          winOverflow: win.scrollWidth > win.clientWidth + 1,
+          width: Math.round(winRect.width),
+          top: Math.round(winRect.top),
+          bottom: Math.round(winRect.bottom),
+          tabBarBottom: Math.round(tabBarRect.bottom),
+          subCardBarTop: Math.round(subCardBarRect.top),
+          borderRadius: getComputedStyle(win).borderRadius,
+        };
+      });
+      expect(subWinMobile95.docOverflow).toBe(false);
+      expect(subWinMobile95.winOverflow).toBe(false);
+      expect(subWinMobile95.width).toBe(382);
+      expect(subWinMobile95.borderRadius).toBe('14px');
+      expect(subWinMobile95.top).toBeGreaterThanOrEqual(subWinMobile95.tabBarBottom + 1);
+      expect(subWinMobile95.bottom).toBeLessThanOrEqual(subWinMobile95.subCardBarTop - 1);
+
+      // Keyboard-open visualViewport shrink check (844 -> 500)
+      await mobilePage.evaluate(() => {
+        window.__applyUiScale(100);
+        document.documentElement.classList.add('kb-open', 'input-focused');
+      });
+      await mobilePage.setViewportSize({ width: 390, height: 500 });
+      await mobilePage.waitForTimeout(200);
+      const subWinKeyboard = await mobilePage.evaluate(() => {
+        const vw = window.innerWidth;
+        const win = document.querySelector('.subsession-window') as HTMLElement;
+        const winRect = win.getBoundingClientRect();
+        const tabBarRect = document.querySelector('.tab-bar')!.getBoundingClientRect();
+        const subBarDisplay = getComputedStyle(document.querySelector('.subcard-bar')!).display;
+        return {
+          subBarDisplay,
+          docOverflow: document.documentElement.scrollWidth > vw,
+          winOverflow: win.scrollWidth > win.clientWidth + 1,
+          top: Math.round(winRect.top),
+          bottom: Math.round(winRect.bottom),
+          height: Math.round(winRect.height),
+          tabBarBottom: Math.round(tabBarRect.bottom),
+          borderRadius: getComputedStyle(win).borderRadius,
+        };
+      });
+      expect(subWinKeyboard.subBarDisplay).toBe('none');
+      expect(subWinKeyboard.docOverflow).toBe(false);
+      expect(subWinKeyboard.winOverflow).toBe(false);
+      expect(subWinKeyboard.borderRadius).toBe('14px');
+      expect(subWinKeyboard.top).toBeGreaterThanOrEqual(subWinKeyboard.tabBarBottom + 1);
+      expect(subWinKeyboard.bottom).toBeLessThanOrEqual(500);
+      expect(subWinKeyboard.height).toBeLessThan(500);
 
       // Desktop 1280x800 check with SubSessionWindow floating
       const desktopPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });

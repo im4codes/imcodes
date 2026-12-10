@@ -223,12 +223,20 @@ const DEFAULT_W = 1120;
 const DEFAULT_H = 860;
 const MIN_W = 600;
 const MIN_H = 400;
+const MOBILE_WINDOW_VERTICAL_INSET_PX = 2;
 // Mobile sub-session windows should only clear the bottom sub-session
 // launcher/card area. Parent usage footers and composers can sit behind
 // the overlay; counting them pushes the window too high.
 const MOBILE_SUBSESSION_BAR_SELECTORS = [
   '.subcard-bar',
 ] as const;
+
+function resolveMobileSessionTabsBottom(doc: Document = document): number {
+  const sharedBottom = resolveSessionTabsBottom(doc);
+  const tabBar = doc.querySelector<HTMLElement>('.tab-bar');
+  const outerBottom = tabBar ? Math.max(0, Number(tabBar.getBoundingClientRect().bottom) || 0) : 0;
+  return Math.ceil(Math.max(sharedBottom, outerBottom));
+}
 
 function getExternalMobileSubSessionBarElements(doc: Document = document): HTMLElement[] {
   const seen = new Set<HTMLElement>();
@@ -994,16 +1002,18 @@ export function SubSessionWindow({
       setUiZoomTick((n) => n + 1);
     };
     vv?.addEventListener('resize', update);
+    window.addEventListener('resize', update);
     window.addEventListener(UI_SCALE_EVENT, update);
     return () => {
       vv?.removeEventListener('resize', update);
+      window.removeEventListener('resize', update);
       window.removeEventListener(UI_SCALE_EVENT, update);
     };
   }, [isMobile]);
 
   const [subSessionBarHeight, setSubSessionBarHeight] = useState(() => getInitialMobileSubSessionBarHeight(isMobile));
   const [sessionTabsBottom, setSessionTabsBottom] = useState(() => (
-    isMobile && typeof document !== 'undefined' ? resolveSessionTabsBottom(document) : 0
+    isMobile && typeof document !== 'undefined' ? resolveMobileSessionTabsBottom(document) : 0
   ));
   useLayoutEffect(() => {
     if (!isMobile || !visible) return undefined;
@@ -1013,7 +1023,7 @@ export function SubSessionWindow({
     const vv = window.visualViewport;
 
     const update = () => {
-      const measuredTabsBottom = resolveSessionTabsBottom(document);
+      const measuredTabsBottom = resolveMobileSessionTabsBottom(document);
       setSessionTabsBottom((prev) => (prev === measuredTabsBottom ? prev : measuredTabsBottom));
 
       const measured = measureMobileSubSessionBarHeight();
@@ -1055,17 +1065,19 @@ export function SubSessionWindow({
         }
       }
     };
+    const handleViewportOrFocusChange = () => {
+      observeTargets();
+      update();
+    };
     const scheduleUpdate = () => {
       if (typeof requestAnimationFrame !== 'function') {
-        observeTargets();
-        update();
+        handleViewportOrFocusChange();
         return;
       }
       if (raf) return;
       raf = requestAnimationFrame(() => {
         raf = 0;
-        observeTargets();
-        update();
+        handleViewportOrFocusChange();
       });
     };
 
@@ -1087,23 +1099,23 @@ export function SubSessionWindow({
       attributes: true,
       attributeFilter: ['class'],
     });
-    window.addEventListener('resize', scheduleUpdate);
-    window.addEventListener(UI_SCALE_EVENT, scheduleUpdate);
-    document.addEventListener('focusin', scheduleUpdate, true);
-    document.addEventListener('focusout', scheduleUpdate, true);
-    vv?.addEventListener('resize', scheduleUpdate);
-    vv?.addEventListener('scroll', scheduleUpdate);
+    window.addEventListener('resize', handleViewportOrFocusChange);
+    window.addEventListener(UI_SCALE_EVENT, handleViewportOrFocusChange);
+    document.addEventListener('focusin', handleViewportOrFocusChange, true);
+    document.addEventListener('focusout', handleViewportOrFocusChange, true);
+    vv?.addEventListener('resize', handleViewportOrFocusChange);
+    vv?.addEventListener('scroll', handleViewportOrFocusChange);
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro?.disconnect();
       observedEls.clear();
       mo?.disconnect();
-      window.removeEventListener('resize', scheduleUpdate);
-      window.removeEventListener(UI_SCALE_EVENT, scheduleUpdate);
-      document.removeEventListener('focusin', scheduleUpdate, true);
-      document.removeEventListener('focusout', scheduleUpdate, true);
-      vv?.removeEventListener('resize', scheduleUpdate);
-      vv?.removeEventListener('scroll', scheduleUpdate);
+      window.removeEventListener('resize', handleViewportOrFocusChange);
+      window.removeEventListener(UI_SCALE_EVENT, handleViewportOrFocusChange);
+      document.removeEventListener('focusin', handleViewportOrFocusChange, true);
+      document.removeEventListener('focusout', handleViewportOrFocusChange, true);
+      vv?.removeEventListener('resize', handleViewportOrFocusChange);
+      vv?.removeEventListener('scroll', handleViewportOrFocusChange);
     };
   }, [isMobile, visible]);
 
@@ -1120,14 +1132,30 @@ export function SubSessionWindow({
   const scaledTabsBottom = cssZoom === 1 ? sessionTabsBottom : Math.round(sessionTabsBottom / cssZoom);
   const minRemainCss = cssZoom === 1 ? 120 : Math.round(120 / cssZoom);
   const mobileSubSessionBarHeight = Math.max(0, Math.min(scaledBarHeight, Math.max(0, scaledVvh - minRemainCss)));
+  const mobileBottomInset = Math.min(
+    MOBILE_WINDOW_VERTICAL_INSET_PX,
+    Math.max(0, scaledVvh - mobileSubSessionBarHeight - minRemainCss),
+  );
+  const mobileWindowBottomPx = mobileSubSessionBarHeight + mobileBottomInset;
   const measuredMobileWindowTop = Math.max(
     0,
-    Math.min(scaledTabsBottom, Math.max(0, scaledVvh - mobileSubSessionBarHeight)),
+    Math.min(scaledTabsBottom, Math.max(0, scaledVvh - mobileWindowBottomPx - minRemainCss)),
+  );
+  const mobileTopInset = Math.min(
+    MOBILE_WINDOW_VERTICAL_INSET_PX,
+    Math.max(0, scaledVvh - mobileWindowBottomPx - measuredMobileWindowTop - minRemainCss),
   );
   const mobileWindowTop = measuredMobileWindowTop > 0
-    ? `${measuredMobileWindowTop}px`
-    : 'var(--sat, 0px)';
-  const mobileWindowHeight = `calc(${scaledVvh}px - ${mobileWindowTop} - ${mobileSubSessionBarHeight}px)`;
+    ? `${measuredMobileWindowTop + mobileTopInset}px`
+    : mobileTopInset > 0
+      ? `calc(var(--sat, 0px) + ${mobileTopInset}px)`
+      : 'var(--sat, 0px)';
+  const mobileWindowBottom = `${mobileWindowBottomPx}px`;
+  const mobileWindowHeight = measuredMobileWindowTop > 0
+    ? `calc(${scaledVvh}px - ${measuredMobileWindowTop + mobileTopInset}px - ${mobileWindowBottomPx}px)`
+    : mobileTopInset > 0
+      ? `calc(${scaledVvh}px - var(--sat, 0px) - ${mobileTopInset}px - ${mobileWindowBottomPx}px)`
+      : `calc(${scaledVvh}px - var(--sat, 0px) - ${mobileWindowBottomPx}px)`;
 
   const style: Record<string, string | number> = isMobile
     ? {
@@ -1138,7 +1166,7 @@ export function SubSessionWindow({
         right: 4,
         width: 'calc(var(--imcodes-ui-vw, 100%) - 8px)',
         maxWidth: 'calc(var(--imcodes-ui-vw, 100%) - 8px)',
-        bottom: `${mobileSubSessionBarHeight}px`,
+        bottom: mobileWindowBottom,
         height: mobileWindowHeight,
         maxHeight: mobileWindowHeight,
         minHeight: 0,
