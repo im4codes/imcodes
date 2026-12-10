@@ -87,6 +87,7 @@ const messages: Record<string, string> = {
   'share.manage.roleFor': 'Role for {{user}}',
   'share.manage.revoke': 'Revoke',
   'share.manage.revokeConfirm': 'Revoke access for {{user}}?',
+  'share.manage.revokeConfirmShort': 'Revoke?',
   'share.sharedWithMe.title': 'Shared with me',
   'share.sharedWithMe.empty': 'No shared tabs or servers',
   'share.sharedWithMe.refresh': 'Refresh shared access',
@@ -545,7 +546,8 @@ describe('collaborative tab sharing UI', () => {
   });
 
   it('lets managers update and revoke existing shares from the share dialog', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
+    const confirmSpy = vi.fn(() => true);
+    vi.stubGlobal('confirm', confirmSpy);
     apiMocks.listSharesForTarget.mockResolvedValue([
       {
         id: 'share-1',
@@ -588,8 +590,14 @@ describe('collaborative tab sharing UI', () => {
     fireEvent.input(roleSelect);
     await waitFor(() => expect(apiMocks.updateShare).toHaveBeenCalledWith('srv-1', 'share-1', { role: 'participant' }));
 
-    fireEvent.click(screen.getByRole('button', { name: 'Revoke' }));
+    const revokeBtn = screen.getByRole('button', { name: 'Revoke' });
+    fireEvent.click(revokeBtn);
+    expect(apiMocks.revokeShare).not.toHaveBeenCalled();
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(revokeBtn.textContent).toBe('Revoke?');
+    fireEvent.click(revokeBtn);
     await waitFor(() => expect(apiMocks.revokeShare).toHaveBeenCalledWith('srv-1', 'share-1'));
+    expect(confirmSpy).not.toHaveBeenCalled();
     expect(await screen.findByText('Revoked')).not.toBeNull();
   });
 

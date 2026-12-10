@@ -21,6 +21,7 @@ import {
   type ShareRole,
   type ShareTarget,
 } from '../tab-sharing-ui.js';
+import { ConfirmButton } from './ConfirmButton.js';
 import { RemoteDesktopOwnerAccess } from './RemoteDesktopOwnerAccess.js';
 
 interface RemoteDesktopShareAccess {
@@ -431,8 +432,6 @@ export function ShareSessionDialog({
 
   const handleRevoke = useCallback(async (share: ShareGrantSummary) => {
     if (updatingShareId) return;
-    const displayName = getGrantDisplayName(share);
-    if (!window.confirm(t('share.manage.revokeConfirm', { user: displayName }))) return;
     const requestServerId = share.target?.serverId ?? target.serverId;
     const requestTargetKey = shareTargetKey(share.target) ?? selectedTargetKey;
     const requestScopeEpoch = scopeEpochRef.current;
@@ -452,7 +451,7 @@ export function ShareSessionDialog({
         setUpdatingShareId(null);
       }
     }
-  }, [applyMutatedShare, onSharesChanged, selectedTargetKey, t, target.serverId, updatingShareId]);
+  }, [applyMutatedShare, onSharesChanged, selectedTargetKey, target.serverId, updatingShareId]);
 
   const handleMachineTabKeyDown = useCallback((event: JSX.TargetedKeyboardEvent<HTMLButtonElement>) => {
     let next: MachineShareSection | null = null;
@@ -604,6 +603,7 @@ export function ShareSessionDialog({
                 <div class="share-list-empty">{t('share.list.empty')}</div>
               ) : (
                 shares.map((share) => {
+                  const displayName = getGrantDisplayName(share);
                   const grantStatus = effectiveShareGrantStatus(share);
                   const scopeKind = share.target?.kind ?? selectedTarget.kind;
                   const scopeLabel = share.targetLabel?.trim()
@@ -613,7 +613,7 @@ export function ShareSessionDialog({
                   return (
                   <div class="share-list-row" key={share.id}>
                     <div class="share-list-main">
-                      <div class="share-list-name">{getGrantDisplayName(share)}</div>
+                      <div class="share-list-name">{displayName}</div>
                       <div class="share-list-meta">
                         <span>{t(`share.status.${grantStatus}`)}</span>
                         {scopeLabel && <span class="share-list-scope" data-testid="share-list-scope">{scopeLabel}</span>}
@@ -622,7 +622,7 @@ export function ShareSessionDialog({
                     <div class="share-list-actions">
                       <select
                         class="share-role-select"
-                        aria-label={t('share.manage.roleFor', { user: getGrantDisplayName(share) })}
+                        aria-label={t('share.manage.roleFor', { user: displayName })}
                         value={share.role}
                         disabled={grantStatus !== 'active' || updatingShareId === share.id}
                         onInput={(e) => void handleRoleChange(share, (e.currentTarget as HTMLSelectElement).value as ShareRole)}
@@ -630,14 +630,18 @@ export function ShareSessionDialog({
                         <option value="viewer">{t('share.role.viewer')}</option>
                         <option value="participant">{t('share.role.participant')}</option>
                       </select>
-                      <button
-                        class="share-revoke-btn"
-                        type="button"
+                      <ConfirmButton
+                        className="share-revoke-btn"
+                        confirmClassName="share-revoke-btn"
+                        label={t('share.manage.revoke')}
+                        confirmLabel={t('share.manage.revokeConfirmShort')}
+                        confirmTitle={t('share.manage.revokeConfirm', { user: displayName })}
+                        ariaLabel={t('share.manage.revoke')}
+                        confirmAriaLabel={t('share.manage.revokeConfirm', { user: displayName })}
+                        resetKey={`${selectedTargetKey}:${share.id}`}
                         disabled={grantStatus !== 'active' || updatingShareId === share.id}
-                        onClick={() => void handleRevoke(share)}
-                      >
-                        {t('share.manage.revoke')}
-                      </button>
+                        onConfirm={() => void handleRevoke(share)}
+                      />
                     </div>
                   </div>
                   );

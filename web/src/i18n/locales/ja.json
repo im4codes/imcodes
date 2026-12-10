@@ -249,7 +249,8 @@
     "manage": {
       "roleFor": "{{user}} のロール",
       "revoke": "取り消し",
-      "revokeConfirm": "{{user}} の共同作業アクセスを解除しますか？"
+      "revokeConfirm": "{{user}} の共同作業アクセスを解除しますか？",
+      "revokeConfirmShort": "取り消す？"
     },
     "sharedWithMe": {
       "title": "招待された共同作業",

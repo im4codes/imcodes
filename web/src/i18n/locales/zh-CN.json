@@ -249,7 +249,8 @@
     "manage": {
       "roleFor": "{{user}} 的角色",
       "revoke": "撤销",
-      "revokeConfirm": "移除 {{user}} 的协作权限？"
+      "revokeConfirm": "移除 {{user}} 的协作权限？",
+      "revokeConfirmShort": "确认撤销？"
     },
     "sharedWithMe": {
       "title": "受邀协作",
