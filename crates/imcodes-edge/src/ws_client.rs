@@ -8,6 +8,7 @@ use crate::extension::RemoteDesktopBridge;
 use crate::file_transfer::{handle_file_message, FileTransferState};
 use crate::port_forward::manager::{ManagerOptions, PortForwardManager};
 use crate::service::{write_health_lease, write_liveness_lease};
+use crate::terminal::{MachineTerminalManager, MACHINE_TERMINAL_CAPABILITY};
 use crate::upgrade::UpgradeCoordinator;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -55,6 +56,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type == "daemon.upgrade_blocked_ack"
         || msg_type == "controlled_node.worker_refresh_request"
         || msg_type == crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_MSG
+        || msg_type.starts_with("machine.terminal.")
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
         || msg_type.starts_with("port_forward.")
@@ -65,6 +67,7 @@ async fn revoke_authority_for_bad_ack(
     session: &mut SessionAuthState,
     auth_tx: &watch::Sender<bool>,
     exec_worker: &MachineExecWorker,
+    terminal_manager: Option<&MachineTerminalManager>,
     pf_manager: &PortForwardManager,
     bridge: &Arc<dyn RemoteDesktopBridge>,
 ) -> InboundDecision {
@@ -72,6 +75,9 @@ async fn revoke_authority_for_bad_ack(
     let _ = auth_tx.send(false);
     *session = SessionAuthState::default();
     exec_worker.cancel_all().await;
+    if let Some(tm) = terminal_manager {
+        tm.close_all("authority_revoked").await;
+    }
     pf_manager.close_all("auth_revoked").await;
     bridge.on_auth_revoked();
     InboundDecision::Reconnect
@@ -108,6 +114,7 @@ pub async fn handle_inbound_text_frame(
         out_tx,
         shutdown_tx,
         crate::service::is_upgrade_probe_process(),
+        None,
         None,
     )
     .await
@@ -146,6 +153,7 @@ async fn handle_inbound_text_frame_with_probe_mode(
         shutdown_tx,
         is_upgrade_probe,
         None,
+        None,
     )
     .await
 }
@@ -167,6 +175,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
     shutdown_tx: &watch::Sender<bool>,
     is_upgrade_probe: bool,
     cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
+    terminal_manager: Option<&MachineTerminalManager>,
 ) -> InboundDecision {
     let parsed: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
@@ -189,6 +198,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                 session,
                 auth_tx,
                 exec_worker,
+                terminal_manager,
                 pf_manager,
                 bridge,
             )
@@ -205,6 +215,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                 session,
                 auth_tx,
                 exec_worker,
+                terminal_manager,
                 pf_manager,
                 bridge,
             )
@@ -218,6 +229,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                     session,
                     auth_tx,
                     exec_worker,
+                    terminal_manager,
                     pf_manager,
                     bridge,
                 )
@@ -238,6 +250,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                 session,
                 auth_tx,
                 exec_worker,
+                terminal_manager,
                 pf_manager,
                 bridge,
             )
@@ -296,6 +309,12 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
         exec_worker
             .dispatch(parsed, out_tx.clone(), auth_rx.clone())
             .await;
+    } else if msg_type.starts_with("machine.terminal.") {
+        if let Some(tm) = terminal_manager {
+            let owned_type = msg_type.to_string();
+            tm.dispatch(&owned_type, parsed, out_tx.clone(), auth_rx.clone())
+                .await;
+        }
     } else if msg_type.starts_with("file.") {
         handle_file_message(file_state.clone(), parsed, out_tx.clone(), auth_rx.clone()).await;
     } else if msg_type.starts_with("port_forward.") {
@@ -338,7 +357,10 @@ pub fn build_advertised_capabilities_for(
     bridge: &dyn RemoteDesktopBridge,
     posix_edge_supported: bool,
 ) -> Vec<String> {
-    let mut caps = vec!["controlled-node.safe-self-upgrade.v2".to_string()];
+    let mut caps = vec![
+        "controlled-node.safe-self-upgrade.v2".to_string(),
+        MACHINE_TERMINAL_CAPABILITY.to_string(),
+    ];
     if posix_edge_supported {
         caps.extend([
             "file.transfer.upload_fetch.v1".to_string(),
@@ -415,6 +437,7 @@ pub async fn run_ws_loop_with_state(
 
     let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::new();
+    let terminal_manager = MachineTerminalManager::new();
     let file_state = Arc::new(FileTransferState::new(
         initial_cred.server_id.clone(),
         initial_cred.server_url.clone(),
@@ -427,6 +450,7 @@ pub async fn run_ws_loop_with_state(
     loop {
         if *shutdown_rx.borrow() {
             exec_worker.cancel_all().await;
+            terminal_manager.close_all("shutdown").await;
             return ConnectionExitReason::Shutdown;
         }
         if let Some(ref tx) = ws_state_tx {
@@ -476,6 +500,7 @@ pub async fn run_ws_loop_with_state(
                     let _ = auth_tx.send(false);
                     bridge.on_disconnected();
                     exec_worker.cancel_all().await;
+                    terminal_manager.close_all("ws_disconnected").await;
                     pf_manager.close_all("ws_disconnected").await;
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
@@ -493,6 +518,7 @@ pub async fn run_ws_loop_with_state(
                     let _ = auth_tx.send(false);
                     bridge.on_disconnected();
                     exec_worker.cancel_all().await;
+                    terminal_manager.close_all("ws_disconnected").await;
                     pf_manager.close_all("ws_disconnected").await;
                     tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
                     backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
@@ -519,6 +545,7 @@ pub async fn run_ws_loop_with_state(
                                 bridge.shutdown();
                                 let _ = ws_sink.close().await;
                                 exec_worker.cancel_all().await;
+                                terminal_manager.close_all("shutdown").await;
                                 pf_manager.close_all("shutdown").await;
                                 upgrader.wait_idle().await;
                                 return ConnectionExitReason::Shutdown;
@@ -619,6 +646,7 @@ pub async fn run_ws_loop_with_state(
                                         &shutdown_tx,
                                         crate::service::is_upgrade_probe_process(),
                                         cred_watch_tx.as_ref(),
+                                        Some(&terminal_manager),
                                     )
                                     .await;
                                     if !was_auth && session_auth.authenticated {
@@ -678,6 +706,7 @@ pub async fn run_ws_loop_with_state(
                     bridge.on_disconnected();
                 }
                 exec_worker.cancel_all().await;
+                terminal_manager.close_all("ws_disconnected").await;
                 pf_manager.close_all("ws_disconnected").await;
                 if let Some(exit) = permanent_close {
                     bridge.shutdown();
@@ -749,7 +778,13 @@ mod tests {
         assert!(!caps.iter().any(|c| c.as_str().is_some_and(|s| s.starts_with("file.transfer."))));
 
         let non_posix_caps = build_advertised_capabilities_for(&NoopRemoteDesktopBridge, false);
-        assert_eq!(non_posix_caps, vec!["controlled-node.safe-self-upgrade.v2"]);
+        assert_eq!(
+            non_posix_caps,
+            vec![
+                "controlled-node.safe-self-upgrade.v2",
+                MACHINE_TERMINAL_CAPABILITY
+            ]
+        );
         assert!(
             !non_posix_caps.iter().any(|c| c.starts_with("file.transfer.")),
             "non-POSIX auth must not advertise unimplemented file capabilities"
@@ -757,6 +792,7 @@ mod tests {
 
         let posix_caps = build_advertised_capabilities_for(&NoopRemoteDesktopBridge, true);
         assert!(posix_caps.contains(&"controlled-node.safe-self-upgrade.v2".to_string()));
+        assert!(posix_caps.contains(&MACHINE_TERMINAL_CAPABILITY.to_string()));
         assert!(posix_caps.contains(&"file.transfer.upload_fetch.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.download_stream.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.path_handle.v1".to_string()));
@@ -764,7 +800,7 @@ mod tests {
         assert!(posix_caps.contains(&"file.transfer.directory.query.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.machine_direct.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.machine_direct_fetch.v1".to_string()));
-        assert_eq!(posix_caps.len(), 8);
+        assert_eq!(posix_caps.len(), 9);
     }
 
     #[tokio::test]
@@ -811,6 +847,7 @@ mod tests {
         // Pre-auth privileged messages must produce zero side effects
         for payload in [
             json!({ "type": "machine.exec", "correlationId": "unauth-1", "shell": "sh", "command": "echo hi" }),
+            json!({ "type": "machine.terminal.open", "terminalId": "term-unauth-1", "cols": 80, "rows": 24 }),
             json!({ "type": "file.directory_list", "requestId": "req-unauth", "path": dir.to_string_lossy() }),
             json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
             json!({ "type": "remote_desktop.prepare", "sessionId": "rd-1" }),
@@ -1948,6 +1985,7 @@ mod tests {
             &shutdown_tx,
             false,
             Some(&cred_watch_tx),
+            None,
         )
         .await;
         assert_eq!(decision, InboundDecision::Continue);
@@ -1959,6 +1997,177 @@ mod tests {
             cred_shared.lock().await.node_id.as_deref(),
             Some("5287571491")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn revoking_auth_closes_active_terminals() {
+        assert!(is_privileged_command("machine.terminal.open"));
+        assert!(is_privileged_command("machine.terminal.input"));
+        assert!(is_privileged_command("machine.terminal.resize"));
+        assert!(is_privileged_command("machine.terminal.close"));
+
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_term_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_term_1".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("5287571492".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let exec_worker = MachineExecWorker::new();
+        let terminal_manager = MachineTerminalManager::new();
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_term_1".into(),
+            "https://im.example.com".into(),
+            cfg.clone(),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pf_manager = Arc::new(
+            PortForwardManager::new(
+                cfg.state_dir.clone(),
+                out_tx.clone(),
+                Arc::new(AtomicUsize::new(0)),
+                ManagerOptions::default(),
+            )
+            .unwrap(),
+        );
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let mut session = SessionAuthState::default();
+
+        let ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": ABI_PROFILE_EDGE,
+            "serverId": "srv_term_1",
+            "nodeId": "5287571492",
+            "daemonVersion": DAEMON_VERSION,
+        })
+        .to_string();
+        assert_eq!(
+            handle_inbound_text_frame_with_cred_watch(
+                &ack,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+                false,
+                None,
+                Some(&terminal_manager),
+            )
+            .await,
+            InboundDecision::Continue
+        );
+        assert!(session.authenticated && *auth_rx.borrow());
+
+        let open_msg = json!({
+            "type": "machine.terminal.open",
+            "terminalId": "ws-term-1",
+            "cols": 80,
+            "rows": 24,
+            "shell": "sh",
+        })
+        .to_string();
+        assert_eq!(
+            handle_inbound_text_frame_with_cred_watch(
+                &open_msg,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+                false,
+                None,
+                Some(&terminal_manager),
+            )
+            .await,
+            InboundDecision::Continue
+        );
+
+        let opened = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let v = out_rx.recv().await.unwrap();
+                if v["type"] == "machine.terminal.opened" {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("expected machine.terminal.opened");
+        assert_eq!(opened["terminalId"], "ws-term-1");
+        assert_eq!(terminal_manager.active_count().await, 1);
+
+        let bad_ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": ABI_PROFILE_EDGE,
+            "serverId": "srv_wrong",
+            "nodeId": "5287571492",
+        })
+        .to_string();
+        assert_eq!(
+            handle_inbound_text_frame_with_cred_watch(
+                &bad_ack,
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+                false,
+                None,
+                Some(&terminal_manager),
+            )
+            .await,
+            InboundDecision::Reconnect
+        );
+        assert!(!*auth_rx.borrow());
+        for _ in 0..50 {
+            if terminal_manager.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(terminal_manager.active_count().await, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -9,6 +9,7 @@ mod local_panel_window;
 mod port_forward;
 mod remote_desktop;
 mod service;
+mod terminal;
 mod upgrade;
 mod ws_client;
 

@@ -33,6 +33,8 @@ export const MACHINE_ACTION = {
   FILE_FETCH: 'file_fetch',
   /** Directory browsing on the node: reconnaissance of the same files. */
   FILE_LIST: 'file_list',
+  /** Interactive PTY terminal session on the controlled node. */
+  TERMINAL: 'terminal',
 } as const;
 export type MachineAction = typeof MACHINE_ACTION[keyof typeof MACHINE_ACTION];
 
@@ -43,6 +45,7 @@ const EXECUTE_CLASS_ACTIONS: ReadonlySet<MachineAction> = new Set([
   MACHINE_ACTION.FILE_SEND,
   MACHINE_ACTION.FILE_FETCH,
   MACHINE_ACTION.FILE_LIST,
+  MACHINE_ACTION.TERMINAL,
 ]);
 
 export function machineActionRequiresExecute(action: MachineAction): boolean {
