@@ -1860,4 +1860,110 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       vi.useRealTimers();
     }
   });
+
+  it('keeps retrying same executionId on V2 daemon when first skipped_busy receipt is lost, second attempt is still busy, and later succeeds idle past expires_at', async () => {
+    const baseNow = Date.UTC(2026, 11, 10, 22, 0, 0);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseNow);
+    const v2RetryLostJobId = 'job-pg-v2-lost-busy-then-busy-then-idle';
+    try {
+      const bridge = WsBridge.get(SERVER_ID);
+      const v2Ws = new FakeDaemonWs();
+      bridge.handleDaemonConnection(v2Ws as never, db, {} as never);
+      v2Ws.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      v2Ws.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 1,
+        sentAt: baseNow,
+        capabilities: [CRON_DELIVERY_LEDGER_CAPABILITY_V2],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2));
+      v2Ws.sent.length = 0;
+
+      const expiresAt = baseNow + 45_000;
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'v2-lost-busy-recover','1 0 11 12 *',$4,'brain','{"type":"command","command":"v2 recover busy","onlyWhenIdle":true}','Asia/Shanghai','active',$5,$6,'until_complete',$7,$7)`,
+        [v2RetryLostJobId, SERVER_ID, OWNER_ID, PROJECT_NAME, baseNow - 1000, expiresAt, baseNow - 60_000],
+      );
+
+      // 1. Initial V2 dispatch: daemon released ledger on busy, but skipped_busy receipt is lost due to disconnect
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const sent1 = v2Ws.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === v2RetryLostJobId);
+      expect(sent1).toHaveLength(1);
+      const execId = sent1[0]!.executionId!;
+
+      // 2. 65s later (past expires_at + 60s awaiting_receipt lease): server recovers same execId (unconfirmedPriorSend=true)
+      v2Ws.sent.length = 0;
+      vi.setSystemTime(baseNow + 65_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const sent2 = v2Ws.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === v2RetryLostJobId);
+      expect(sent2).toHaveLength(1);
+      expect(sent2[0]!.executionId).toBe(execId);
+
+      // 3. Target is STILL busy on attempt 2 -> V2 daemon deletes ledger & reports skipped_busy -> MUST schedule awaiting_retry (NOT accepted/uncertain!)
+      v2Ws.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: v2RetryLostJobId,
+        executionId: execId,
+        status: 'skipped_busy',
+        detail: 'still busy on v2 attempt 2',
+      }));
+      const retryRow = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string; receipt_state: string | null; occurrence_meta: string | null }>(
+          'SELECT status, receipt_state, occurrence_meta FROM cron_executions WHERE id = $1',
+          [execId],
+        );
+        return r?.status === 'awaiting_retry' ? r : null;
+      }, 2000);
+      expect(retryRow.receipt_state).toBeNull();
+      const retryMeta = JSON.parse(retryRow.occurrence_meta!);
+      expect(retryMeta.unconfirmedPriorSend).toBe(true);
+      expect(retryMeta.skippedBusyExecutionId).toBeNull();
+
+      // 4. Advance past 25m (beyond the old 20m accepted ceiling) and retry -> sends SAME execId, target is now idle -> delivers & expires!
+      v2Ws.sent.length = 0;
+      vi.setSystemTime(baseNow + 25 * 60_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const sent3 = v2Ws.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === v2RetryLostJobId);
+      expect(sent3).toHaveLength(1);
+      expect(sent3[0]!.executionId).toBe(execId);
+
+      // Still only 1 logical execution row in cron_executions
+      const rowCount = await db.queryOne<{ cnt: number | string }>('SELECT COUNT(*) AS cnt FROM cron_executions WHERE job_id = $1', [v2RetryLostJobId]);
+      expect(Number(rowCount?.cnt)).toBe(1);
+
+      v2Ws.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: v2RetryLostJobId,
+        executionId: execId,
+        status: 'dispatched',
+        ledgerState: 'delivered',
+        detail: 'delivered on attempt 3 after idle',
+      }));
+      const expiredJob = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_jobs WHERE id = $1', [v2RetryLostJobId]);
+        return r?.status === 'expired' ? r : null;
+      }, 2000);
+      expect(expiredJob.status).toBe('expired');
+      const finalExec = await db.queryOne<{ status: string; receipt_state: string | null }>(
+        'SELECT status, receipt_state FROM cron_executions WHERE id = $1',
+        [execId],
+      );
+      expect(finalExec).toEqual({ status: 'dispatched', receipt_state: 'confirmed' });
+
+      v2Ws.close();
+      await db.execute('DELETE FROM cron_jobs WHERE id = $1', [v2RetryLostJobId]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

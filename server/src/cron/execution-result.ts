@@ -521,10 +521,11 @@ export async function applyCronExecutionResult(
       }
 
       const occMeta = parseCronOccurrenceMeta(execution.occurrence_meta, execution.detail);
-      if (occMeta.unconfirmedPriorSend === true) {
-        // A prior send of this same executionId did not settle cleanly before another resend went out,
-        // so this late skipped_busy cannot safely prove zero execution across attempts. Keep the same
-        // executionId on the bounded accepted -> uncertain safety path without rotating IDs or retrying.
+      const isLegacyAttempt = input.supportsRetryableBusy === false || occMeta.dispatchedWithoutLedgerV2 === true;
+      if (isLegacyAttempt && occMeta.unconfirmedPriorSend === true) {
+        // On legacy daemons without v2 durable ledger tracking, a prior unconfirmed send means
+        // a late skipped_busy cannot safely justify ID rotation or blind retries. Keep the same
+        // executionId on the bounded accepted -> uncertain safety path.
         const win = evaluateCronExecutionWindow({
           executionStatus: execution.status,
           receiptState: CRON_RECEIPT_STATES.ACCEPTED,
@@ -608,7 +609,7 @@ export async function applyCronExecutionResult(
         const nextRetryAt = now + computeCronBusyRetryDelayMs(nextRetryCount);
 
         if (now < effectiveDeadline && nextRetryAt < effectiveDeadline) {
-          const isLegacyBusy = input.supportsRetryableBusy === false || occMeta.dispatchedWithoutLedgerV2 === true;
+          const allowLegacyBusyRotation = isLegacyAttempt && occMeta.unconfirmedPriorSend !== true;
           const nextMeta = JSON.stringify({
             ...occMeta,
             triggerKind: 'scheduled',
@@ -619,7 +620,7 @@ export async function applyCronExecutionResult(
             retryDeadline: effectiveDeadline,
             lastBusyDetail: input.detail,
             lastSendConfirmedSkippedBusy: true,
-            skippedBusyExecutionId: isLegacyBusy ? execution.id : null,
+            skippedBusyExecutionId: allowLegacyBusyRotation ? execution.id : null,
             ...(input.supportsRetryableBusy === false ? { dispatchedWithoutLedgerV2: true } : {}),
           });
           const retryRes = await db.execute(
