@@ -16229,7 +16229,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // text as the topic. (Single-agent @@ selection was removed — it
               // had little value vs. the combo/flow team discussion.) Strip the
               // @@ trigger but keep the preceding text as the topic.
-              const doubleAt = text.match(/[@\uFF20]{2}[\w-]*$/);
+              const doubleAt = !inputIsComposing ? text.match(/[@\uFF20]{2}[\w-]*$/) : null;
               const cloudDocTrigger = !doubleAt && !inputIsComposing && !cloudDocPasteSuppressed
                 ? matchInlineCloudDocTrigger(text)
                 : null;
@@ -16339,7 +16339,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 // Inline `;` alias autocomplete. Independent of the @ trigger.
                 // Suppressed during IME composition and on the input event that
                 // immediately follows a paste (both must not open the picker).
-                const aliasTrigger = (imeComposingRef.current || pasteSuppressed)
+                const aliasTrigger = (inputIsComposing || pasteSuppressed)
                   ? null
                   : matchInlineAliasTrigger(text);
                 if (aliasTrigger !== null) {
@@ -16354,7 +16354,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 // Inline `^` machine autocomplete. Independent of the `@`/`;`
                 // triggers. Suppressed during IME composition and on the input
                 // event immediately following a paste when the picker was closed.
-                syncInlineMachinePicker(text, !(imeComposingRef.current || machinePasteSuppressed));
+                syncInlineMachinePicker(text, !(inputIsComposing || machinePasteSuppressed));
 
                 const taskPairTrigger = inputIsComposing ? null : matchTaskPairReferenceTrigger(text);
                 const taskPairMatches = taskPairTrigger === null

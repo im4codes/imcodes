@@ -1249,6 +1249,24 @@ describe('inline ^ controlled-node paste filtering', () => {
       fireEvent.input(input);
       expect(view.container.querySelector('.controls-machine-picker')).toBeTruthy();
     });
+
+    // 3. InputEvent.isComposing === true MUST suppress ^ / ＾ / ; / ； / ＠＠ even when imeComposingRef is false (no compositionstart)
+    input.textContent = '';
+    fireEvent.input(input);
+    expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+    expect(view.container.querySelector('.controls-alias-picker')).toBeNull();
+
+    for (const draft of ['^', '＾', ';', '；']) {
+      input.textContent = draft;
+      fireEvent.input(input, { isComposing: true });
+      expect(view.container.querySelector('.controls-machine-picker')).toBeNull();
+      expect(view.container.querySelector('.controls-alias-picker')).toBeNull();
+    }
+
+    input.textContent = 'topic ＠＠';
+    fireEvent.input(input, { isComposing: true });
+    expect(input.textContent).toBe('topic ＠＠');
+    expect(view.container.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeNull();
   });
 
   it('supports fullwidth triggers (；, ％, ＄, ／, ＃, ＠, ＠＠) and strips/replaces them cleanly without false positives', async () => {
@@ -1334,7 +1352,7 @@ describe('inline ^ controlled-node paste filtering', () => {
       input.textContent = 'discuss ＠＠';
       fireEvent.input(input);
       expect(input.textContent).toBe('discuss ');
-      expect(view.container.querySelector('[data-p2p-modal], .p2p-dialog, .p2p-modal') ?? view.container.textContent).toBeTruthy();
+      expect(view.container.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeTruthy();
     } finally {
       (document as any).execCommand = origExecCommand;
       delete (window as any).__imcodesTaskPairSnapshot;

@@ -520,6 +520,36 @@ describe('SessionControls — inline & Cloud Docs search & citation picker', () 
     await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull());
   });
 
+  it('keeps open & picker intact and refuses double-@ P2P takeover while composing ＠＠ (both ref=true and isComposing=true)', async () => {
+    const { container, editor } = renderControls();
+
+    // Case A: open `&`, then compositionstart + preedit `&＠＠` -> picker stays open, text kept, no P2P modal
+    typeInto(editor, '&');
+    await waitFor(() => expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy());
+
+    editor.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    typeInto(editor, '&＠＠', { isComposing: true });
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeTruthy();
+    expect(editor.textContent).toBe('&＠＠');
+    expect(container.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeNull();
+
+    // Case B: even if imeComposingRef is false (no compositionstart), InputEvent.isComposing=true keeps `&` open and blocks double-@ takeover
+    editor.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    // After compositionend commits `&＠＠`, normal doubleAt applies cleanly
+    await waitFor(() => expect(container.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeTruthy());
+    expect(editor.textContent).toBe('&');
+    expect(container.querySelector('.controls-cloud-doc-picker')).toBeNull();
+
+    // Re-open `&` in a clean instance and simulate isComposing=true without compositionstart
+    const { container: containerB, editor: editorB } = renderControls();
+    typeInto(editorB, '&');
+    await waitFor(() => expect(containerB.querySelector('.controls-cloud-doc-picker')).toBeTruthy());
+    typeInto(editorB, '&＠＠', { isComposing: true });
+    expect(containerB.querySelector('.controls-cloud-doc-picker')).toBeTruthy();
+    expect(editorB.textContent).toBe('&＠＠');
+    expect(containerB.querySelector('[data-testid="p2p-dropdown-rounds"]')).toBeNull();
+  });
+
   it('opens on fullwidth ＆, inserts canonical citation, rejects ＆＆, and keeps paste suppressed', async () => {
     const { ws, container, editor } = renderControls();
 
