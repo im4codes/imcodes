@@ -1718,7 +1718,11 @@ async function attachSessionListeners(
         return;
       }
       setModelLoadingState(false);
-      const isExplicitCleanStop = data.reason === 'final' || data.reason === 'user_stop';
+      const isExplicitCleanStop =
+        data.reason === 'final'
+        || data.reason === 'user_stop'
+        || data.reason === 'no_speech'
+        || data.reason === 'interrupted';
       if (session.primed) {
         const hadCapture = session.captureStarted || session.text !== null;
         const bufferedText = session.text;
@@ -1788,6 +1792,12 @@ async function attachSessionListeners(
       const message = typeof data?.message === 'string' && data.message.trim()
         ? data.message.trim()
         : 'Speech recognition error';
+      const isBenignNoSpeech = /^no[\s_-]*speech(\s+detected)?$/i.test(message);
+      if (isBenignNoSpeech && !session.primed) {
+        console.warn('[voice] benign no-speech recognition stop:', message);
+        void stopListening();
+        return;
+      }
       console.warn('[voice] recognitionError:', message);
       session.errorReported = true;
       session.recognitionError = message;

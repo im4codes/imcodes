@@ -260,4 +260,58 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
         XCTAssertTrue(guardState.admitStart(playbackId: nil))
         XCTAssertTrue(guardState.admitStart(playbackId: "tts-msg-2"))
     }
+
+    func testCaptureStopWithDeactivateSessionAlwaysForcesEngineInvalidation() {
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldInvalidateEngineOnCaptureStop(
+                deactivateSession: true,
+                forceTeardown: false
+            )
+        )
+        XCTAssertTrue(
+            RawPcmCaptureLifecyclePolicy.shouldInvalidateEngineOnCaptureStop(
+                deactivateSession: false,
+                forceTeardown: true
+            )
+        )
+        XCTAssertFalse(
+            RawPcmCaptureLifecyclePolicy.shouldInvalidateEngineOnCaptureStop(
+                deactivateSession: false,
+                forceTeardown: false
+            )
+        )
+    }
+
+    func testAudioSessionDeactivationRetryPolicyRetriesOnlyBusyUpToBudget() {
+        let busyCode = 560_030_580 // AVAudioSession.ErrorCode.isBusy ('!act')
+        XCTAssertTrue(
+            AudioSessionDeactivationRetryPolicy.shouldRetry(
+                errorCode: busyCode,
+                isBusyCode: busyCode,
+                attemptIndex: 0
+            )
+        )
+        XCTAssertEqual(AudioSessionDeactivationRetryPolicy.retryDelaySeconds(attemptIndex: 0), 0.04)
+        XCTAssertTrue(
+            AudioSessionDeactivationRetryPolicy.shouldRetry(
+                errorCode: busyCode,
+                isBusyCode: busyCode,
+                attemptIndex: 2
+            )
+        )
+        XCTAssertFalse(
+            AudioSessionDeactivationRetryPolicy.shouldRetry(
+                errorCode: busyCode,
+                isBusyCode: busyCode,
+                attemptIndex: 3
+            )
+        )
+        XCTAssertFalse(
+            AudioSessionDeactivationRetryPolicy.shouldRetry(
+                errorCode: -50,
+                isBusyCode: busyCode,
+                attemptIndex: 0
+            )
+        )
+    }
 }

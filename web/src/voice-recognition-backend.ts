@@ -388,14 +388,35 @@ export async function openNativeAppSettings(): Promise<boolean> {
 }
 
 /** Release any active or warm-held StreamingSpeech AVAudioSession / AVAudioEngine before handoff to another recognizer. */
-export async function releaseNativeAudioSession(options?: { onlyIfIdle?: boolean }): Promise<void> {
+export async function releaseNativeAudioSession(
+  options?: { onlyIfIdle?: boolean },
+  timeoutMs = 3_500,
+): Promise<void> {
   if (!isStreamingSpeechAvailable()) return;
   const candidate = StreamingSpeech as unknown as Partial<NativeSpeechRecognition>;
   if (typeof candidate.releaseAudioSession !== 'function') return;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
-    await (options !== undefined ? candidate.releaseAudioSession(options) : candidate.releaseAudioSession());
+    const call = Promise.resolve(
+      options !== undefined ? candidate.releaseAudioSession(options) : candidate.releaseAudioSession(),
+    );
+    await Promise.race([
+      call,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timer = null;
+          console.warn('[voice] releaseAudioSession timed out; continuing');
+          resolve();
+        }, timeoutMs);
+      }),
+    ]);
   } catch {
     // Older native shells or UNIMPLEMENTED plugins silently ignore release
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
   }
 }
 

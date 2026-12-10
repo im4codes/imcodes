@@ -4453,4 +4453,68 @@ describe('Web Mobile final drain', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('bounds stalled releaseNativeAudioSession and settles cleanly on no_speech / interrupted / benign No speech detected without locking next start', async () => {
+    vi.useFakeTimers();
+    const origCap = (globalThis as any).Capacitor;
+    const platformListeners: Record<string, (data: any) => void> = {};
+    const releaseAudioSession = vi.fn(() => new Promise<void>(() => {}));
+    (streamingApi as any).releaseAudioSession = releaseAudioSession;
+    speechApi.addListener.mockImplementation(async (event: string, cb: (data: any) => void) => {
+      platformListeners[event] = cb;
+      return { remove: vi.fn() };
+    });
+    speechApi.available.mockResolvedValue({ available: true });
+    speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+    speechApi.start.mockImplementation(async () => {
+      platformListeners.listeningState?.({ status: 'started' });
+    });
+    speechApi.stop.mockResolvedValue(undefined);
+    try {
+      vi.stubGlobal('Capacitor', {
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        getPlatform: () => 'ios',
+      });
+      VoiceInput.setVoiceRecognitionEngine('system');
+
+      const onError = vi.fn();
+      const onListening = vi.fn();
+      const startPromise = VoiceInput.startListening(vi.fn(), onListening, onError);
+
+      // Should not hang forever even if StreamingSpeech.releaseAudioSession stalls
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_PREWARM_CALL_TIMEOUT_MS + 10);
+      await expect(startPromise).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(1);
+
+      // Silence stop reason ('no_speech') settles cleanly with zero error
+      platformListeners.listeningState?.({ status: 'stopped', reason: 'no_speech' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(onError).not.toHaveBeenCalled();
+
+      // Next hold starts immediately; benign 'No speech detected' recognitionError settles cleanly without error
+      const secondStart = VoiceInput.startListening(vi.fn(), onListening, onError);
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_PREWARM_CALL_TIMEOUT_MS + 10);
+      await expect(secondStart).resolves.toBe(true);
+      expect(speechApi.start).toHaveBeenCalledTimes(2);
+      platformListeners.recognitionError?.({ message: 'No speech detected' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(onError).not.toHaveBeenCalled();
+
+      // Interruption stop reason ('interrupted') on background also settles cleanly without error
+      const thirdStart = VoiceInput.startListening(vi.fn(), onListening, onError);
+      await vi.advanceTimersByTimeAsync(VoiceInput.NATIVE_PREWARM_CALL_TIMEOUT_MS + 10);
+      await expect(thirdStart).resolves.toBe(true);
+      platformListeners.listeningState?.({ status: 'stopped', reason: 'interrupted' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(VoiceInput.isListening()).toBe(false);
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      delete (streamingApi as any).releaseAudioSession;
+      (globalThis as any).Capacitor = origCap;
+      vi.useRealTimers();
+    }
+  });
 });

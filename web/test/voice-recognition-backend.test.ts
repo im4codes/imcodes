@@ -480,9 +480,46 @@ describe('shared native voice bridge', () => {
     // Both permission denied & granted callbacks validate activeSessionToken == sessionToken before mutating/cleaning
     expect(patch).toContain('guard self.activeSessionToken == sessionToken else');
     expect(patch).toContain('guard self.activeSessionToken == sessionToken, !self.isStoppingManually else');
-    // Normal final / manual stop emit explicit reason markers so JS can distinguish unexpected silent crashes
+    // Normal final / manual stop / silence / interruption emit explicit reason markers
     expect(patch).toContain('stopReason: "user_stop"');
     expect(patch).toContain('stopReason: "final"');
+    expect(patch).toContain('"reason": "no_speech"');
+    expect(patch).toContain('reason: "interrupted"');
     expect(patch).toContain('"reason": "error"');
+    // Engine reset + lifecycle/audio observers + background task lease + IsBusy retry deactivation
+    expect(patch).toContain('self.audioEngine.reset()');
+    expect(patch).toContain('UIApplication.willResignActiveNotification');
+    expect(patch).toContain('UIApplication.didEnterBackgroundNotification');
+    expect(patch).toContain('AVAudioSession.interruptionNotification');
+    expect(patch).toContain('.AVAudioEngineConfigurationChange');
+    expect(patch).toContain('BackgroundTaskLease');
+    expect(patch).toContain('deactivateAudioSessionOnMain');
+    expect(patch).toContain('isNoSpeechError');
+  });
+
+  it('bounds releaseNativeAudioSession with timeout when native releaseAudioSession stalls', async () => {
+    vi.useFakeTimers();
+    const releaseAudioSession = vi.fn(() => new Promise<void>(() => {}));
+    Object.assign(bridges.streaming, { releaseAudioSession });
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      });
+      const mod = await import('../src/voice-recognition-backend.js');
+      let settled = false;
+      const p = mod.releaseNativeAudioSession(undefined, 200).then(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(199);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await p;
+      expect(settled).toBe(true);
+      expect(releaseAudioSession).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      delete (bridges.streaming as Record<string, unknown>).releaseAudioSession;
+    }
   });
 });

@@ -49,10 +49,26 @@ index 2eb8aec..d14ee21 100644
          @Override
          public void onBufferReceived(byte[] buffer) {}
 diff --git a/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift b/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
-index 51823fa..b920374 100644
+index 51823fa..02e5734 100644
 --- a/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
 +++ b/node_modules/@capgo/capacitor-speech-recognition/ios/Sources/SpeechRecognitionPlugin/SpeechRecognitionPlugin.swift
-@@ -32,6 +32,17 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -2,6 +2,7 @@ import AVFoundation
+ import Capacitor
+ import Foundation
+ import Speech
++import UIKit
+ 
+ private enum PermissionState: String {
+     case granted
+@@ -25,16 +26,68 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+         CAPPluginMethod(name: "getPluginVersion", returnType: CAPPluginReturnPromise)
+     ]
+ 
+-    private let audioEngine = AVAudioEngine()
++    private var audioEngine = AVAudioEngine()
+     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+     private var recognitionTask: SFSpeechRecognitionTask?
+     private var speechRecognizer: SFSpeechRecognizer?
      private var activeCall: CAPPluginCall?
      private var currentOptions: RecognitionOptions?
      private var hasInstalledTap = false
@@ -60,6 +76,9 @@ index 51823fa..b920374 100644
 +    private var activeSessionToken: UUID?
 +    private var isStoppingManually = false
 +    private var isAudioSessionActive = false
++    private var audioSessionGeneration: UInt64 = 0
++    private var pendingDeactivationWorkItem: DispatchWorkItem?
++    private var deactivationCompletions: [() -> Void] = []
 +
 +    // iOS 26+ SpeechAnalyzer properties
 +    private var analyzerTask: Task<(), Error>?
@@ -70,7 +89,48 @@ index 51823fa..b920374 100644
  
      private let maxDefaultResults = 5
  
-@@ -42,53 +53,75 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
++    override public func load() {
++        NotificationCenter.default.addObserver(
++            self,
++            selector: #selector(handleAppLifecycleInterruption(_:)),
++            name: UIApplication.willResignActiveNotification,
++            object: nil
++        )
++        NotificationCenter.default.addObserver(
++            self,
++            selector: #selector(handleAppLifecycleInterruption(_:)),
++            name: UIApplication.didEnterBackgroundNotification,
++            object: nil
++        )
++        NotificationCenter.default.addObserver(
++            self,
++            selector: #selector(handleAudioSessionInterruption(_:)),
++            name: AVAudioSession.interruptionNotification,
++            object: nil
++        )
++        NotificationCenter.default.addObserver(
++            self,
++            selector: #selector(handleAudioEngineConfigurationChange(_:)),
++            name: .AVAudioEngineConfigurationChange,
++            object: nil
++        )
++    }
++
++    deinit {
++        NotificationCenter.default.removeObserver(self)
++        pendingDeactivationWorkItem?.cancel()
++        pendingDeactivationWorkItem = nil
++        let completions = deactivationCompletions
++        deactivationCompletions.removeAll()
++        for completion in completions {
++            completion()
++        }
++    }
++
+     @objc func available(_ call: CAPPluginCall) {
+         let locale = Locale(identifier: call.getString("language") ?? Locale.current.identifier)
+         let recognizer = SFSpeechRecognizer(locale: locale)
+@@ -42,53 +95,75 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
      }
  
      @objc func start(_ call: CAPPluginCall) {
@@ -179,7 +239,7 @@ index 51823fa..b920374 100644
      }
  
      @objc func getSupportedLanguages(_ call: CAPPluginCall) {
-@@ -129,16 +162,25 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -129,16 +204,25 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
          }
      }
  
@@ -208,7 +268,7 @@ index 51823fa..b920374 100644
              return
          }
  
-@@ -147,13 +189,15 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -147,13 +231,15 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
          do {
              try configureAudioSession()
          } catch {
@@ -225,7 +285,16 @@ index 51823fa..b920374 100644
          if #available(iOS 16.0, *) {
              recognitionRequest.addsPunctuation = options.addPunctuation
          }
-@@ -164,6 +208,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -161,9 +247,16 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+ 
+         let inputNode = audioEngine.inputNode
+         let recordingFormat = inputNode.outputFormat(forBus: 0)
++        guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
++            self.activeCall = nil
++            call.reject("Unable to start audio engine: invalid microphone format")
++            cleanupRecognitionOnMain(notifyStop: false)
++            return
++        }
          inputNode.removeTap(onBus: 0)
          inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
              self?.recognitionRequest?.append(buffer)
@@ -233,7 +302,7 @@ index 51823fa..b920374 100644
          }
          hasInstalledTap = true
  
-@@ -173,12 +218,14 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -173,12 +266,14 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
              try audioEngine.start()
              notifyListeners("listeningState", data: ["status": "started"])
          } catch {
@@ -249,7 +318,7 @@ index 51823fa..b920374 100644
              call.resolve()
          }
  
-@@ -186,37 +233,85 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -186,37 +281,230 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
              guard let self else { return }
              if let result {
                  let matches = self.buildMatches(from: result, maxResults: options.maxResults)
@@ -282,10 +351,10 @@ index 51823fa..b920374 100644
              if let error {
 -                self.handleRecognitionError(error)
 +                self.handleRecognitionError(error, token: sessionToken)
-             }
-         }
-     }
- 
++            }
++        }
++    }
++
 +    // MARK: - Audio level metering
 +
 +    private func emitAudioLevel(buffer: AVAudioPCMBuffer) {
@@ -326,7 +395,41 @@ index 51823fa..b920374 100644
 +        }
 +    }
 +
++    private final class BackgroundTaskLease {
++        private let lock = NSLock()
++        private var taskId: UIBackgroundTaskIdentifier = .invalid
++
++        init(name: String) {
++            var id: UIBackgroundTaskIdentifier = .invalid
++            id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
++                self?.end()
++            }
++            lock.lock()
++            taskId = id
++            lock.unlock()
++        }
++
++        func end() {
++            lock.lock()
++            let id = taskId
++            taskId = .invalid
++            lock.unlock()
++            guard id != .invalid else { return }
++            if Thread.isMainThread {
++                UIApplication.shared.endBackgroundTask(id)
++            } else {
++                DispatchQueue.main.async {
++                    UIApplication.shared.endBackgroundTask(id)
++                }
+             }
+         }
+     }
+ 
      private func configureAudioSession() throws {
++        audioSessionGeneration &+= 1
++        pendingDeactivationWorkItem?.cancel()
++        pendingDeactivationWorkItem = nil
++        flushDeactivationCompletions()
          let session = AVAudioSession.sharedInstance()
 -        try session.setCategory(.playAndRecord, options: [.defaultToSpeaker, .duckOthers])
 +        try session.setCategory(.playAndRecord, options: [.defaultToSpeaker, .duckOthers, .allowBluetoothA2DP])
@@ -337,25 +440,143 @@ index 51823fa..b920374 100644
 +           session.preferredInput?.uid != builtInMic.uid {
 +            try? session.setPreferredInput(builtInMic)
 +        }
++    }
++
++    private func flushDeactivationCompletions() {
++        guard !deactivationCompletions.isEmpty else { return }
++        let completions = deactivationCompletions
++        deactivationCompletions.removeAll()
++        for completion in completions {
++            completion()
++        }
++    }
++
++    private func deactivateAudioSessionOnMain(attemptIndex: Int = 0, completion: (() -> Void)? = nil) {
++        if let completion {
++            deactivationCompletions.append(completion)
++        }
++        pendingDeactivationWorkItem?.cancel()
++        pendingDeactivationWorkItem = nil
++        guard isAudioSessionActive else {
++            flushDeactivationCompletions()
++            return
++        }
++        do {
++            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
++            isAudioSessionActive = false
++            flushDeactivationCompletions()
++        } catch {
++            let nsError = error as NSError
++            let retryDelays: [TimeInterval] = [0.04, 0.08, 0.16]
++            if nsError.code == AVAudioSession.ErrorCode.isBusy.rawValue,
++               attemptIndex < retryDelays.count {
++                let expectedGen = audioSessionGeneration
++                weak var weakWork: DispatchWorkItem?
++                let scheduled = DispatchWorkItem { [weak self] in
++                    guard let self,
++                          let work = weakWork,
++                          !work.isCancelled,
++                          self.pendingDeactivationWorkItem === work,
++                          self.audioSessionGeneration == expectedGen,
++                          self.activeSessionToken == nil,
++                          !self.audioEngine.isRunning,
++                          self.isAudioSessionActive else {
++                        self?.pendingDeactivationWorkItem = nil
++                        self?.flushDeactivationCompletions()
++                        return
++                    }
++                    self.pendingDeactivationWorkItem = nil
++                    self.audioEngine.reset()
++                    self.deactivateAudioSessionOnMain(attemptIndex: attemptIndex + 1)
++                }
++                weakWork = scheduled
++                pendingDeactivationWorkItem = scheduled
++                DispatchQueue.main.asyncAfter(deadline: .now() + retryDelays[attemptIndex], execute: scheduled)
++                return
++            }
++            CAPLog.print("[SpeechRecognition] AVAudioSession.setActive(false) failed: \(nsError.domain)(\(nsError.code)) \(nsError.localizedDescription)")
++            flushDeactivationCompletions()
++        }
      }
  
 -    private func cleanupRecognition(notifyStop: Bool) {
 -        DispatchQueue.main.async {
-+    private func cleanupRecognitionOnMain(notifyStop: Bool, stopReason: String? = nil) {
++    private func teardownForInterruptionOrBackground(reason: String, withBackgroundTask: Bool) {
++        performOnMain {
++            let hasActiveWork =
++                self.activeSessionToken != nil
++                || self.audioEngine.isRunning
++                || self.recognitionTask != nil
++                || self.usingSpeechAnalyzer
++                || self.isAudioSessionActive
++                || self.activeCall != nil
++                || self.pendingDeactivationWorkItem != nil
++            guard hasActiveWork else { return }
++
++            let bgLease = withBackgroundTask ? BackgroundTaskLease(name: "CapgoSpeechTeardown") : nil
++            let wasCapturing = self.activeSessionToken != nil || self.audioEngine.isRunning || self.recognitionTask != nil
++            let unsettledCall = self.activeCall
++            self.isStoppingManually = true
++            self.activeSessionToken = nil
++            if let unsettledCall {
++                self.activeCall = nil
++                unsettledCall.reject("Speech recognition interrupted.")
++            }
++            self.cleanupRecognitionOnMain(notifyStop: false) {
++                bgLease?.end()
++            }
++            if wasCapturing {
++                self.notifyListeners("listeningState", data: ["status": "stopped", "reason": reason])
++            }
++        }
++    }
++
++    @objc private func handleAppLifecycleInterruption(_ notification: Notification) {
++        teardownForInterruptionOrBackground(reason: "interrupted", withBackgroundTask: true)
++    }
++
++    @objc private func handleAudioSessionInterruption(_ notification: Notification) {
++        guard let value = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
++              let type = AVAudioSession.InterruptionType(rawValue: value),
++              type == .began else {
++            return
++        }
++        teardownForInterruptionOrBackground(reason: "interrupted", withBackgroundTask: false)
++    }
++
++    @objc private func handleAudioEngineConfigurationChange(_ notification: Notification) {
++        if let engine = notification.object as? AVAudioEngine, engine !== self.audioEngine {
++            return
++        }
++        teardownForInterruptionOrBackground(reason: "interrupted", withBackgroundTask: false)
++    }
++
++    private func cleanupRecognitionOnMain(
++        notifyStop: Bool,
++        stopReason: String? = nil,
++        deactivationCompletion: (() -> Void)? = nil
++    ) {
 +        performOnMain {
              CAPLog.print("[SpeechRecognition] Cleaning up recognition resources")
 +            self.activeSessionToken = nil
              if self.audioEngine.isRunning {
                  self.audioEngine.stop()
              }
-@@ -234,17 +329,36 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+@@ -226,6 +514,9 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
+                 self.hasInstalledTap = false
+             }
+ 
++            self.audioEngine.reset()
++            self.audioEngine = AVAudioEngine()
++
+             self.recognitionRequest?.endAudio()
+             self.recognitionRequest = nil
+             self.recognitionTask?.cancel()
+@@ -234,17 +525,52 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
              self.currentOptions = nil
              self.activeCall = nil
  
-+            if self.isAudioSessionActive {
-+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-+                self.isAudioSessionActive = false
-+            }
++            self.deactivateAudioSessionOnMain(completion: deactivationCompletion)
 +
              if notifyStop {
 -                self.notifyListeners("listeningState", data: ["status": "stopped"])
@@ -370,16 +591,35 @@ index 51823fa..b920374 100644
  
 -    private func handleRecognitionError(_ error: Error) {
 -        DispatchQueue.main.async {
++    private func isNoSpeechError(_ error: Error) -> Bool {
++        let nsError = error as NSError
++        let isSpeechDomain = nsError.domain == "kAFAssistantErrorDomain" || nsError.domain == "kLSRErrorDomain"
++        if isSpeechDomain && nsError.code == 1110 {
++            return true
++        }
++        let lower = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
++        return lower == "no speech detected" || lower == "no speech"
++    }
++
 +    private func handleRecognitionError(_ error: Error, token: UUID) {
 +        performOnMain {
 +            guard self.activeSessionToken == token, !self.isStoppingManually else {
 +                return
 +            }
++            let unsettledCall = self.activeCall
++            let partialMode = self.currentOptions?.partialResults ?? false
++            if self.isNoSpeechError(error) {
++                CAPLog.print("[SpeechRecognition] No speech detected; releasing recognition cleanly")
++                self.cleanupRecognitionOnMain(notifyStop: false)
++                if !partialMode, let callToResolve = unsettledCall {
++                    callToResolve.resolve(["matches": []])
++                }
++                self.notifyListeners("listeningState", data: ["status": "stopped", "reason": "no_speech"])
++                return
++            }
              CAPLog.print("[SpeechRecognition] Error from recognizer: \(error.localizedDescription)")
 -            self.cleanupRecognition(notifyStop: true)
 -            self.activeCall?.reject(error.localizedDescription)
-+            let unsettledCall = self.activeCall
-+            let partialMode = self.currentOptions?.partialResults ?? false
 +            self.cleanupRecognitionOnMain(notifyStop: false)
 +            if !partialMode, let callToReject = unsettledCall {
 +                callToReject.reject(error.localizedDescription)

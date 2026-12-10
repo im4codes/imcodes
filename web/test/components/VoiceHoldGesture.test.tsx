@@ -6519,4 +6519,95 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       vi.useRealTimers();
     }
   });
+
+  it('repeated hold-with-silence cycles and background switches leave composer unlocked and next spoken hold functional', async () => {
+    vi.useFakeTimers();
+    try {
+      voiceMock.startListening.mockImplementation(async (
+        onResult: (partial: string) => void,
+        onListeningChange?: (listening: boolean) => void,
+        onError?: (error: string) => void,
+      ) => {
+        voiceMock.partialHandler = onResult;
+        voiceMock.listeningHandler = onListeningChange ?? null;
+        voiceMock.errorHandler = onError ?? null;
+        onListeningChange?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementation(async () => {
+        voiceMock.listeningHandler?.(false);
+      });
+
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      const composer = document.querySelector('.controls-composer') as HTMLElement;
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      expect(composer.classList.contains('controls-composer-voice-holding')).toBe(false);
+
+      // 3 rapid hold + silence + release cycles
+      for (let i = 0; i < 3; i += 1) {
+        const ptrId = 800 + i;
+        dispatchPointer(input, 'pointerdown', 200, 500, ptrId);
+        await vi.advanceTimersByTimeAsync(350);
+        expect(composer.classList.contains('controls-composer-voice-holding')).toBe(true);
+        expect(input.getAttribute('contenteditable')).toBe('false');
+        // Empty silence hold; native may even emit ended listeningChange(false) before release
+        if (i === 1) {
+          voiceMock.listeningHandler?.(false);
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        dispatchPointer(input, 'pointerup', 200, 500, ptrId);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(composer.classList.contains('controls-composer-voice-holding')).toBe(false);
+        expect(document.querySelector('.voice-hold-error-banner')).toBeNull();
+        expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      }
+
+      // Hold silently and switch app (visibilitychange=hidden): immediately aborts & unlocks composer
+      dispatchPointer(input, 'pointerdown', 200, 500, 810);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(composer.classList.contains('controls-composer-voice-holding')).toBe(true);
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(composer.classList.contains('controls-composer-voice-holding')).toBe(false);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+
+      // Short tap focuses and enables typing cleanly; blur returns to voice-ready
+      dispatchPointer(input, 'pointerdown', 200, 500, 812);
+      dispatchPointer(input, 'pointerup', 200, 500, 812);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(input.getAttribute('contenteditable')).toBe('true');
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Subsequent spoken hold starts, transcribes, and sends cleanly
+      dispatchPointer(input, 'pointerdown', 200, 500, 811);
+      await vi.advanceTimersByTimeAsync(350);
+      voiceMock.partialHandler?.('静音恢复正常');
+      dispatchPointer(input, 'pointerup', 200, 500, 811);
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '静音恢复正常',
+      }));
+      expect(composer.classList.contains('controls-composer-voice-holding')).toBe(false);
+    } finally {
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      vi.useRealTimers();
+    }
+  });
 });
