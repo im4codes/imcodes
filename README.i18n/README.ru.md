@@ -8,7 +8,7 @@
 > Один workbench — каждая модель и каждая машина под вашим управлением.<br>
 > — IM.codes
 
-IM.codes объединяет ваших ИИ-агентов, удалённые компьютеры и документацию команды в одном workbench реального времени. **Self-hosted, с доступным исходным кодом ([BSL 1.1](#лицензия)) и без vendor lock-in** — память, код, документы и инструменты остаются в вашей инфраструктуре, а любую модель или провайдера ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), GitHub Copilot, Cursor, OpenCode и др.) можно свободно заменить в любой момент.
+IM.codes объединяет ваших ИИ-агентов, удалённые компьютеры и документацию команды в одном workbench реального времени. **Self-hosted, с доступным исходным кодом ([BSL 1.1](#лицензия)) и без vendor lock-in** — память, код, документы и инструменты остаются в вашей инфраструктуре, а любую модель или провайдера ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy и др.) можно свободно заменить в любой момент.
 
 > Это перевод. **Каноническая версия — английский README (`../README.md`).** Если есть расхождения, ориентируйтесь на английский вариант.
 
@@ -80,7 +80,7 @@ IM.codes объединяет ваших ИИ-агентов, удалённые
 Управляйте несколькими моделями ИИ как дисциплинированной инженерной командой, а не одним чатом с одной моделью.
 
 - **Декомпозиция Brain и зависимости.** Флагманский Brain разбивает цели на зависимые Brief и нумерованные чеклисты (`pair_create`, `pair_task_update`) в изолированных worktree или рабочих директориях.
-- **Кросс-вендорный Execution Pool.** Комбинируйте флагманские и вторичные модели Claude Code, Codex, Antigravity CLI, Qwen и других, закрывая слепые зоны , распределяя нагрузку между провайдерами и переключаясь по настройкам Execution Pool при срабатывании лимитов.
+- **Кросс-вендорный Execution Pool.** Комбинируйте флагманские и вторичные модели Claude Code, Codex, Antigravity CLI, Qwen и других, закрывая слепые зоны, распределяя нагрузку между провайдерами и переключаясь по настройкам Execution Pool при срабатывании лимитов.
 - **Нативный Split View (`Executor × Auditor`).** Реализация и независимый аудит рядом в реальном времени со структурированной сходимостью `PASS` / `REWORK`.
 - **Global Task Mode без vendor lock-in.** Оркестрируйте многоэтапные процессы на любых серверах и меняйте провайдеров когда угодно.
 
@@ -105,7 +105,11 @@ IM.codes объединяет ваших ИИ-агентов, удалённые
 
 <a href="https://apps.apple.com/us/app/im-codes/id6761014424"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" /></a>
 
-Поддерживаются iPhone, iPad и Apple Watch. Также доступно как [web app](https://app.im.codes).
+- **iOS, iPadOS и Apple Watch:** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424) (список сессий, счётчики непрочитанных сообщений и быстрые ответы с запястья)
+- **Веб-приложение:** [app.im.codes](https://app.im.codes)
+- **Android (последняя версия · R2 CDN):** [APK (С Google / FCM)](https://im.codes/api/downloads/latest/android-with-fcm) · [APK (Без Google)](https://im.codes/api/downloads/latest/android-without-fcm)
+- **Установщики для ПК (последняя версия · R2 CDN):** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
+- **Предыдущие версии:** [GitHub Releases](https://github.com/im4codes/imcodes/releases)
 
 ## Зачем
 
@@ -145,14 +149,14 @@ IM.codes постоянно превращает уже завершённую �
 
 ## Управляемые MCP-инструменты
 
-IM.codes открывает поддерживаемым SDK-провайдерам stdio MCP server, управляемый daemon. Агенты получают единую runtime-scoped поверхность инструментов для памяти, agent-to-agent сообщений и запланированных follow-up без сырых auth tokens и ad hoc shell-команд.
+IM.codes открывает поддерживаемым SDK-провайдерам stdio MCP server, управляемый daemon. Агенты получают единую runtime-scoped поверхность инструментов для памяти, оркестрации Task Pairs и Execution Pool, Управляемых узлов и Computer Use (OCU), Cloud Docs, agent-to-agent сообщений, Cron-расписаний, возможностей (Capabilities), приватных алиасов, закреплённых сообщений, голосовых горячих слов и P2P / проброса портов — без сырых auth tokens и ad hoc shell-команд.
 
-- **Поиск памяти и provenance.** `search_memory` ищет в memory namespace, привязанном к вызывающему агенту: прошлую работу, историю проекта, решения, preferences, bugs, commits, deployments и ранее обсуждённый контекст. `list_memory_summaries` получает recent compact summaries без запроса. Результаты содержат compact refs и `projectionId`; `get_memory_sources` разворачивает релевантный hit в source snippets, когда модели нужны точные прошлые инструкции, детали bug, commit/deployment context или source evidence.
-- **Запись памяти.** `save_observation` сохраняет полезные факты, решения или заметки реализации как user-private memory candidates; `save_preference` сохраняет стабильные пользовательские preferences через явный preference path.
-- **Agent messaging.** `send_list_targets` перечисляет sibling sessions текущего проекта, а `send_message` отправляет scoped messages, optional file path references, reply requests или broadcasts через тот же защищённый pipeline `imcodes send`.
-- **Cron scheduling.** `cron_create`, `cron_list`, `cron_update` и `cron_delete` управляют future structured sends для reminders, recurring checks, delegated reviews или scheduled Team follow-ups, включая target/session/project fields и optional expiration/timezone data.
-- **Runtime-bound identity и безопасность.** Tool calls на runtime привязаны к текущим IM.codes session, project, user и server. Агенты не могут подделать namespace, user, server, token или routing fields; Memory, Send и Cron остаются за underlying feature gates и MCP kill-switches.
-- **Операционная видимость.** UI Shared Context показывает MCP readiness по managed provider, состояние tool-family gates, degraded reasons, update time и последние daemon-redacted tool calls, чтобы было понятно, действительно ли модель имеет доступ к Memory, Send и Cron.
+- **Поиск памяти и запись.** `search_memory` и `list_memory_summaries` ищут в привязанном memory namespace, `get_memory_sources` разворачивает релевантные хиты в исходные фрагменты, а `save_observation` и `save_preference` сохраняют факты, решения и пользовательские предпочтения.
+- **Task Pairs и Execution Pool.** `pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update` и `execution_pool_get` / `execution_pool_set` координируют изолированные пары `Executor × Auditor` между провайдерами.
+- **Управляемые узлы и AI Computer Use.** `list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs` и `computer_use_call` безопасно управляют машинами за NAT и автоматизацией GUI/CDP.
+- **Cloud Docs и командные инструменты.** `cloud_docs` позволяет искать, читать, создавать, конвертировать, редактировать и расшаривать документы ONLYOFFICE / DocBuilder наряду с приватными алиасами (`resolve_alias`, `save_alias`), управлением возможностями (`capability_*`), пинами сообщений, голосовыми хот-словами и P2P (`p2p_*`, `port_forward_*`).
+- **Agent messaging и Cron.** `send_list_targets` и `send_im_message` (`send_message`) связывают соседние сессии через защищённый pipeline `imcodes send`, а `cron_create`, `cron_list`, `cron_update`, `cron_delete` (и `cron_*_self`) управляют отложенными и периодическими задачами с поддержкой истечения и часовых поясов.
+- **Runtime-идентичность и видимость.** Вызовы привязаны на runtime к текущим session, project, user и server без возможности подмены. UI Shared Context отображает готовность MCP по провайдерам, состояние tool-family gates, причины деградации и редактированные вызовы демона.
 
 ## Контролируемое выполнение и Auto Audit
 
@@ -175,11 +179,11 @@ IM.codes может вести поддерживаемые agent session ход
 
 Зарегистрируйте один или несколько компьютеров, наберите `^` для выбора цели (или вставьте `^^(name)`), и авторизованные агенты смогут работать на выбранной машине. Они выполняют команды с ограниченной областью, передают отдельные файлы и используют типизированный Computer Use — так одним диалогом можно управлять и координировать целый парк. Выполнение остаётся под контролем владельца и может быть отозвано; каждый узел получает независимые учётные данные и не попадает в обычные списки server/session. Ссылки на скачивание истекают, но установщик можно сохранить и использовать повторно.
 
-### Удалённое управление рабочим столом
+### Встроенный 4K Remote Desktop
 
-Совместимые Windows-узлы предоставляют авторизованным владельцам и участникам удалённый рабочий стол прямо в браузере. Можно переключаться между управлением и просмотром, выбирать дисплей и качество, а также подключать нескольких авторизованных зрителей или операторов. На телефоне сенсорная навигация и виртуальная мышь позволяют полноценно управлять рабочим столом.
+Совместимые управляемые узлы и серверы на базе **Windows, macOS и Linux** предоставляют авторизованным владельцам и участникам живой 4K удалённый рабочий стол в браузере и на телефоне — включая 4-тайловую стену рабочих столов (Desktop Wall) для одновременного контроля до четырёх машин. Можно переключаться между управлением и просмотром, выбирать дисплей, разрешение и качество, а также подключать нескольких авторизованных зрителей или операторов; на телефоне сенсорная навигация и виртуальная мышь позволяют полноценно работать с рабочим столом.
 
-Удалённый рабочий стол автоматически выбирает доступное соединение, а доступ можно отозвать в любой момент. **Сейчас удалённый рабочий стол доступен на Windows; узлы macOS и Linux сохраняют остальные возможности, поддержка рабочего стола планируется.**
+Удалённый рабочий стол автоматически выбирает лучший маршрут соединения (с fallback при недоступности прямого канала). Доступ можно отозвать в любой момент, и окончательный контроль всегда остаётся за человеком.
 
 ### Computer Use и автоматизация браузера
 
@@ -211,10 +215,10 @@ IM.codes может вести поддерживаемые agent session ход
 Встроенные режимы: `audit` (структурированный пайплайн audit → review → plan), `review`, `discuss` и `brainstorm` — или определите собственную последовательность фаз. Работает с Claude Code, Codex, Antigravity CLI и Qwen.
 
 ### Потоковые transport‑агенты
-OpenClaw и Qwen работают через структурированный transport‑stream вместо terminal scraping.
+Нативная потоковая поддержка для 15+ CLI и SDK/transport-интеграций — включая [Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript), [Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript), Antigravity CLI (`agy-sdk`), [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes ACP, Pi, Muse Code и CodeBuddy — через сетевые протоколы, ACP и локальные SDK без terminal scraping.
 
 ### Управляемая MCP-поверхность
-Поддерживаемые SDK-провайдеры могут автоматически получать управляемую IM.codes MCP-поверхность из десяти инструментов: memory search/source lookup, observation/preference capture, scoped Send и Cron scheduling. UI сообщает ready/degraded состояния по provider, чтобы было понятно, доступны ли Memory, Send и Cron конкретной модели.
+Поддерживаемые SDK- и ACP-провайдеры автоматически получают управляемую IM.codes MCP-поверхность с runtime-привязкой: Память (поиск, сводки, provenance, наблюдения и предпочтения), Task Pairs и Execution Pool, Управляемые узлы и AI Computer Use (OCU), Cloud Docs (`cloud_docs`), сообщения (`send_im_message` / `send_list_targets`), Cron (`cron_*`), Capabilities, приватные алиасы, пины, голосовые хот-слова и P2P port forwarding. UI сообщает ready/degraded состояния по провайдерам, чтобы было понятно, какие семейства инструментов доступны каждой модели.
 
 ### Связь агент ↔ агент
 `imcodes send` позволяет одному агенту напрямую просить другого проверить код, запустить тесты или продолжить задачу.
@@ -297,11 +301,11 @@ Server (self-hosted)
         ↓ WebSocket
 Daemon (your machine)
         ↓ tmux / transport / managed MCP
-AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw)
+AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode и др.)
         ↔ imcodes send (agent-to-agent)
 ```
 
-Daemon работает на вашей dev‑машине и управляет process-backed сессиями через tmux, а transport-backed сессиями через SDK и сетевые протоколы. Он также владеет managed MCP server, который открывает runtime-scoped Memory, Send и Cron tools поддерживаемым SDK-провайдерам. Сервер проксирует соединения между вашими устройствами и daemon. Всё остаётся на вашей инфраструктуре.
+Daemon работает на вашей dev‑машине и Управляемых узлах за NAT, управляя process-backed сессиями через tmux/ConPTY и transport-backed сессиями через SDK, ACP и сетевые протоколы (Claude Code SDK, Codex SDK, Antigravity CLI, OpenClaw gateway, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code и CodeBuddy). Он также владеет managed MCP server, который открывает runtime-scoped инструменты Памяти, Task Pairs, Управляемых узлов/OCU, Cloud Docs, Send, Cron, Capabilities, алиасов, пинов, голосовых хот-слов и P2P поддерживаемым провайдерам. Self-hosted сервер ретранслирует сессии, Cloud Docs и потоки 4K Remote Desktop между вашими устройствами и daemon. Всё остаётся на вашей инфраструктуре.
 
 ## Установка
 
@@ -402,7 +406,7 @@ setx PATH "<npm-prefix-path>;%PATH%"
 - Windows (экспериментально) через ConPTY
 - Node.js >= 22
 - tmux на Linux/macOS
-- как минимум один AI coding agent: Claude Code, Codex, Antigravity CLI, OpenClaw или Qwen
+- как минимум один AI coding agent: Claude Code (CLI или SDK), Codex (CLI или SDK), Antigravity CLI, OpenClaw, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code или CodeBuddy
 
 ## О проекте
 

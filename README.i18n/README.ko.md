@@ -8,7 +8,7 @@
 > 하나의 워크벤치에서 모든 모델과 머신을 지휘합니다.<br>
 > — IM.codes
 
-IM.codes는 AI 에이전트, 원격 머신, 팀 문서를 하나의 실시간 워크벤치로 통합합니다. **셀프 호스팅, 소스 공개([BSL 1.1](#라이선스)), 벤더 종속 없음** — 메모리, 코드, 문서, 도구는 모두 내 인프라에 남으며 어떤 AI 모델이나 공급자([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), GitHub Copilot, Cursor, OpenCode 등)든 자유롭게 전환할 수 있습니다.
+IM.codes는 AI 에이전트, 원격 머신, 팀 문서를 하나의 실시간 워크벤치로 통합합니다. **셀프 호스팅, 소스 공개([BSL 1.1](#라이선스)), 벤더 종속 없음** — 메모리, 코드, 문서, 도구는 모두 내 인프라에 남으며 어떤 AI 모델이나 공급자([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy 등)든 자유롭게 전환할 수 있습니다.
 
 > 이 문서는 번역본입니다. **기준 문서는 영어 README(`../README.md`)입니다.** 차이가 있으면 영어판을 우선합니다.
 
@@ -108,7 +108,11 @@ ONLYOFFICE와 DocBuilder가 내장된 Cloud Docs로 사양서, 런북, 아키텍
 
 <a href="https://apps.apple.com/us/app/im-codes/id6761014424"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" /></a>
 
-iPhone, iPad, Apple Watch를 지원합니다. [Web App](https://app.im.codes) 도 사용할 수 있습니다.
+- **iOS · iPadOS · Apple Watch:** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424) (세션 목록, 읽지 않음 수, 손목에서 빠른 답장)
+- **웹 앱:** [app.im.codes](https://app.im.codes)
+- **Android (최신 버전 · R2 CDN):** [APK (Google Play)](https://im.codes/api/downloads/latest/android-with-fcm) · [APK (Google 미포함)](https://im.codes/api/downloads/latest/android-without-fcm)
+- **데스크톱 설치 프로그램 (최신 버전 · R2 CDN):** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
+- **이전 릴리스:** [GitHub Releases](https://github.com/im4codes/imcodes/releases)
 
 ## 왜 필요한가
 
@@ -148,14 +152,14 @@ IM.codes는 완료된 에이전트 작업을 계속 재사용 가능한 메모�
 
 ## 관리형 MCP 도구
 
-IM.codes는 지원되는 SDK형 provider에 daemon이 관리하는 stdio MCP server를 노출합니다. Agent는 같은 runtime scope 안에서 memory, agent-to-agent messaging, scheduled follow-up을 처리할 수 있으며 raw auth token이나 ad hoc shell command를 다룰 필요가 없습니다.
+IM.codes는 지원되는 SDK형 provider에 daemon이 관리하는 stdio MCP server를 노출합니다. Agent는 같은 runtime scope 도구면 안에서 메모리, Task Pairs 및 Execution Pool 조율, 제어 노드 및 Computer Use(OCU), Cloud Docs, 에이전트 간 메시징, 예약 작업(Cron), Capability 관리, 비공개 별칭, 메시지 고정, 음성 핫워드, P2P 포트 포워딩을 안전하게 처리할 수 있으며 원시 auth token이나 ad hoc shell command를 다룰 필요가 없습니다.
 
-- **메모리 검색과 provenance.** `search_memory`는 caller-bound memory namespace에서 과거 작업, project history, decisions, preferences, bugs, commits, deployments, 이전 논의 컨텍스트를 검색합니다. `list_memory_summaries`는 query 없이 recent compact summaries를 가져옵니다. 결과에는 compact refs와 `projectionId`가 포함됩니다. 정확한 과거 지시, bug detail, commit/deployment context, source evidence가 필요할 때 `get_memory_sources`가 관련 hit를 provenance snippets로 확장합니다.
-- **메모리 쓰기.** `save_observation`은 유용한 사실, 결정, 구현 메모를 user-private memory candidate로 저장합니다. `save_preference`는 안정적인 사용자 preference를 명시적 preference path로 저장합니다.
-- **Agent messaging.** `send_list_targets`는 현재 project 안의 sibling sessions를 나열하고, `send_message`는 같은 guarded `imcodes send` pipeline으로 scoped message, optional file path reference, reply request, broadcast를 보냅니다.
-- **Cron scheduling.** `cron_create`, `cron_list`, `cron_update`, `cron_delete`는 reminder, recurring check, delegated review, scheduled Team follow-up을 위한 future structured sends를 관리하며 target/session/project, expiration, timezone fields를 다룰 수 있습니다.
-- **Runtime-bound identity와 안전성.** Tool call은 runtime에서 현재 IM.codes session, project, user, server에 바인딩됩니다. Agent는 namespace, user, server, token, routing fields를 위조할 수 없습니다. Memory, Send, Cron은 underlying feature gates와 MCP kill-switch 모두로 보호됩니다.
-- **운영 가시성.** Shared Context UI는 provider별 MCP readiness, tool-family gate, degraded reason, update time, daemon-redacted recent tool calls를 표시해 해당 model이 실제로 Memory, Send, Cron을 사용할 수 있는지 확인하게 해줍니다.
+- **메모리 검색·출처·쓰기.** `search_memory`와 `list_memory_summaries`가 바인딩된 메모리 네임스페이스를 조회하고 `get_memory_sources`가 출처 스니펫으로 확장하며, `save_observation`과 `save_preference`가 사실·결정·선호 설정을 저장합니다.
+- **Task Pairs 및 Execution Pool.** `pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, `execution_pool_get` / `execution_pool_set`이 공급자 간 격리된 `Executor × Auditor` 페어를 조율합니다.
+- **제어 노드 및 AI Computer Use.** `list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, `computer_use_call`로 NAT 뒤 머신과 GUI/CDP 자동화를 안전하게 실행합니다.
+- **Cloud Docs 및 협업 도구.** `cloud_docs`로 ONLYOFFICE / DocBuilder 문서를 조회·생성·변환·편집·공유하며, 비공개 별칭(`resolve_alias`, `save_alias`), Capability(`capability_*`), 메시지 고정, 음성 핫워드, P2P/포트 포워딩(`p2p_*`, `port_forward_*`)도 함께 제공합니다.
+- **에이전트 메시징 및 Cron.** `send_list_targets`와 `send_im_message`(`send_message`)가 보호된 `imcodes send` 파이프라인으로 형제 세션을 조율하고, `cron_create`, `cron_list`, `cron_update`, `cron_delete`(및 `cron_*_self`)가 만료 및 시간대 필드를 포함한 예약 전송을 관리합니다.
+- **런타임 신원 바인딩 및 가시성.** Tool call은 런타임에 현재 session, project, user, server에 바인딩되어 위조를 차단하며, Shared Context UI는 공급자별 MCP 준비 상태, 도구 패밀리 게이트, 성능 저하 사유, 마스킹된 최근 호출 기록을 표시합니다.
 
 ## 감독된 실행과 Auto Audit
 
@@ -178,11 +182,11 @@ IM.codes는 직접 작성한 supervisor 지시문으로 지원되는 agent sessi
 
 한 대 또는 여러 컴퓨터를 등록하고 `^`로 대상을 선택하거나 `^^(name)`을 직접 삽입하면, 권한 있는 agent가 선택한 머신에서 작업할 수 있습니다. 범위 지정 명령, 개별 파일 전송, 타입 지정 Computer Use를 같은 대화에서 사용해 컴퓨터 플릿을 조작하고 조율할 수 있습니다. 실행 권한은 소유자가 관리하고 철회할 수 있으며, 노드마다 독립 자격 증명을 사용하고 일반 server/session 목록과 분리됩니다. 다운로드 링크는 만료되지만 설치 패키지는 보관해 재사용할 수 있습니다.
 
-### 원격 데스크톱 제어
+### 내장 4K 원격 데스크톱
 
-지원되는 Windows 제어 노드는 권한 있는 Owner와 Participant에게 브라우저 원격 데스크톱을 제공합니다. 제어/보기 모드, 디스플레이와 화질 전환, 여러 권한 사용자의 공동 보기와 제어를 지원합니다. 모바일에서는 터치 탐색과 가상 마우스로 휴대폰이나 태블릿에서 데스크톱을 조작할 수 있습니다.
+지원되는 **Windows, macOS, Linux** 제어 노드 및 서버는 권한 있는 Owner와 Participant에게 브라우저와 모바일에서 실시간 4K 원격 데스크톱을 제공하며, 최대 4대 호스트를 동시에 모니터링·제어하는 4타일 Desktop Wall도 지원합니다. 제어/보기 모드, 디스플레이·해상도·화질 전환, 여러 사용자의 공동 보기와 제어를 지원하며, 모바일에서는 터치 탐색과 가상 마우스로 휴대폰이나 태블릿에서 데스크톱을 온전히 조작할 수 있습니다.
 
-원격 데스크톱은 사용 가능한 연결을 자동으로 선택하며 권한은 언제든 철회할 수 있습니다. **현재 Windows를 지원합니다. macOS와 Linux 노드는 다른 기능을 계속 사용할 수 있고, 원격 데스크톱 지원은 계획 중입니다.**
+원격 데스크톱은 최적의 연결을 자동 선택하고 직접 연결이 불가능하면 자동으로 폴백합니다. 권한은 언제든 철회할 수 있으며 최종 제어권은 항상 사람이 유지합니다.
 
 ### Computer Use 및 브라우저 자동화
 
@@ -214,10 +218,12 @@ Live session에서 팀원과 함께 pair programming을 하거나, viewer/partic
 내장 모드는 `audit`(구조화된 audit → review → plan 파이프라인), `review`, `discuss`, `brainstorm`이며, 사용자 정의 페이즈 구성도 가능합니다. Claude Code, Codex, Antigravity CLI, Qwen에서 작동합니다.
 
 ### 스트리밍 Transport Agents
-OpenClaw, Qwen 같은 transport agent에 대해 네이티브 스트리밍을 제공합니다.
+[Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript), [Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript), Antigravity CLI(`agy-sdk`), [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes ACP, Pi, Muse Code, CodeBuddy 등 15종 이상의 CLI 및 SDK/transport 에이전트에 대해 네트워크 프로토콜·ACP·로컬 SDK 기반 네이티브 스트리밍(실시간 델타, 도구 추적, 세션 복원)을 제공합니다.
+
+> **OpenClaw 참고:** `imcodes connect openclaw`는 현재 macOS에서만 테스트되었습니다.
 
 ### 관리형 MCP 도구면
-지원되는 SDK provider는 IM.codes 관리형 10-tool MCP surface를 자동으로 받을 수 있습니다. memory search/source lookup, observation/preference capture, scoped Send, Cron scheduling을 포함합니다. UI에는 provider별 ready/degraded state가 표시되어 Memory, Send, Cron이 해당 model에서 실제로 사용 가능한지 알 수 있습니다.
+지원되는 SDK 및 ACP provider는 런타임 범위가 바인딩된 IM.codes 관리형 MCP 도구면을 자동으로 제공받습니다: Memory(검색, 요약, 출처 조회, 관찰·선호 저장), Task Pairs & Execution Pool, 제어 노드 & AI Computer Use(OCU), Cloud Docs(`cloud_docs`), 에이전트 메시징(`send_im_message` / `send_list_targets`), Cron(`cron_*`), Capability, 비공개 별칭, 메시지 고정, 음성 핫워드, P2P 포트 포워딩. UI에는 provider별 ready/degraded 상태가 표시되어 각 모델이 사용 가능한 도구 패밀리를 바로 확인할 수 있습니다.
 
 ### 에이전트 간 통신
 `imcodes send`로 한 agent가 다른 agent에게 직접 리뷰나 테스트를 요청할 수 있습니다.
@@ -300,11 +306,11 @@ Server (self-hosted)
         ↓ WebSocket
 Daemon (your machine)
         ↓ tmux / transport / managed MCP
-AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw)
+AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode 등)
         ↔ imcodes send (agent-to-agent)
 ```
 
-daemon은 개발 머신에서 실행되며 tmux 기반 process-backed sessions와 SDK / network protocols 기반 transport-backed sessions를 관리합니다. 또한 지원되는 SDK provider에 runtime-scoped Memory, Send, Cron tools를 노출하는 managed MCP server도 소유합니다. 서버는 각 기기와 daemon 사이를 중계합니다. 데이터는 자신의 인프라 안에 남습니다.
+daemon은 개발 머신과 NAT 뒤 제어 노드에서 실행되며 tmux / ConPTY 기반 process-backed sessions와 SDK · ACP · 네트워크 프로토콜 기반 transport-backed sessions(Claude Code SDK, Codex SDK, Antigravity CLI, OpenClaw gateway, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy)를 관리합니다. 또한 지원되는 provider에 runtime-scoped Memory, Task Pairs, 제어 노드/OCU, Cloud Docs, Send, Cron, Capability, 별칭, 고정, 음성 핫워드, P2P 도구를 노출하는 managed MCP server를 소유합니다. 셀프 호스팅 서버는 기기와 daemon 간의 세션, Cloud Docs, 4K 원격 데스크톱 스트림을 중계합니다. 모든 데이터는 자신의 인프라 안에 남습니다.
 
 ## 설치
 
@@ -405,7 +411,7 @@ setx PATH "<npm-prefix-path>;%PATH%"
 - Windows (실험적, ConPTY 사용)
 - Node.js >= 22
 - Linux / macOS에서는 tmux
-- Claude Code, Codex, Antigravity CLI, OpenClaw, Qwen 중 하나
+- Claude Code(CLI 또는 SDK), Codex(CLI 또는 SDK), Antigravity CLI, OpenClaw, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy 중 하나 이상
 
 ## 프로젝트 정보
 

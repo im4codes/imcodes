@@ -8,7 +8,7 @@
 > 一座工作台，调遣所有模型与机器。<br>
 > — IM.codes
 
-IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工作台。**自托管、源码可用（[BSL 1.1](#许可证)）、零厂商绑定** —— 记忆、代码、文档与工具都在自己手里，任何模型与供应商随时自由切换（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、GitHub Copilot、Cursor、OpenCode 等）。
+IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工作台。**自托管、源码可用（[BSL 1.1](#许可证)）、零厂商绑定** —— 记忆、代码、文档与工具都在自己手里，任何模型与供应商随时自由切换（[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code、CodeBuddy 等）。
 
 > **说明：** 本文件是简体中文翻译版。**英文 README（`../README.md`）是规范版本。** 若内容存在差异，以英文版为准。
 
@@ -80,7 +80,7 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 不再把希望寄托在单一对话窗口的单模型输出，而是像工程团队一样调度一整支 AI Force。
 
 - **Brain 拆解与依赖管理。** 旗舰 Brain 将需求拆解为带依赖关系的 Brief 与编号 `[ ][ ]` 清单（`pair_create`、`pair_task_update`），在隔离的 git worktree 或任务目录中并发推进。
-- **跨厂商执行池。** 在 Claude Code、Codex、Antigravity CLI、Qwen 等之间混编旗舰与次主力模型，交叉补齐单模型盲点，，并跨供应商分散使用量、遇限额按执行池配置切换。
+- **跨厂商执行池。** 在 Claude Code、Codex、Antigravity CLI、Qwen 等之间混编旗舰与次主力模型，交叉补齐单模型盲点，并跨供应商分散使用量、遇限额按执行池配置切换。
 - **原生 Split View（Executor × Auditor）。** 左侧实现、右侧审计实时同屏可见，配合实时清单勾选与结构化 `PASS` / `REWORK` 收敛（`pair_verdict`）。
 - **Global Task Mode 与零绑定。** 跨服务器编排多阶段任务流水线，随时自由切换模型与供应商。
 
@@ -111,7 +111,11 @@ IM.codes 把 AI Agent、远程电脑与团队文档统一到同一座实时工�
 
 <a href="https://apps.apple.com/us/app/im-codes/id6761014424"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" /></a>
 
-支持 iPhone、iPad 和 Apple Watch。也可以通过 [Web App](https://app.im.codes) 使用。
+- **iOS、iPadOS 与 Apple Watch：** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424)（支持手腕查看会话列表、未读计数与快捷回复）
+- **网页版：** [app.im.codes](https://app.im.codes)
+- **Android 最新版（R2 CDN）：** [APK（Google Play）](https://im.codes/api/downloads/latest/android-with-fcm) · [APK（无谷歌独立版）](https://im.codes/api/downloads/latest/android-without-fcm)
+- **桌面端安装包最新版（R2 CDN）：** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
+- **历史版本：** [GitHub Releases](https://github.com/im4codes/imcodes/releases)
 
 ## 为什么做这个
 
@@ -151,14 +155,14 @@ IM.codes 会持续把已完成的代理工作沉淀成可复用记忆，并在�
 
 ## 托管 MCP 工具
 
-IM.codes 会向支持的 SDK 型 provider 暴露由 daemon 管理的 stdio MCP server。Agent 可以使用同一个运行时作用域内的工具面完成记忆、agent-to-agent 消息和定时 follow-up，而不需要接触原始认证 token 或临时 shell 命令。
+IM.codes 会向支持的 SDK 型 provider 暴露由 daemon 管理的 stdio MCP server。Agent 可以使用同一个运行时作用域内的工具面完成记忆、Task Pairs 与执行池编排、受控节点与 Computer Use（OCU）、云文档、agent 间消息、定时调度、Capabilities 管理、私有别名、消息置顶、语音热词及 P2P 端口转发，而不需要接触原始认证 token 或临时 shell 命令。
 
-- **记忆召回与来源。** `search_memory` 会在当前调用者绑定的记忆命名空间中搜索过往工作、项目历史、决策、偏好、bug、commit、部署和既往讨论上下文。`list_memory_summaries` 可无查询拉取最近紧凑摘要。结果包含紧凑 ref 和 `projectionId`；当模型需要精确的历史指令、bug 细节、commit/部署上下文或来源证据时，`get_memory_sources` 可把相关命中展开成来源片段。
-- **记忆写入。** `save_observation` 把有用事实、决策或实现备注保存为用户私有的候选记忆；`save_preference` 通过显式偏好路径保存稳定的用户偏好。
-- **Agent 消息。** `send_list_targets` 列出当前项目内的兄弟会话，`send_message` 通过同一套受保护的 `imcodes send` 管线发送有作用域的消息、可选文件路径引用、回复请求或广播。
-- **Cron 调度。** `cron_create`、`cron_list`、`cron_update` 和 `cron_delete` 管理未来的结构化发送任务，可用于提醒、周期性检查、委托 review 或定时团队 follow-up，并支持目标、session、project、过期时间和时区字段。
-- **运行时身份与安全。** 工具调用在运行时绑定到当前 IM.codes session、project、user 和 server。Agent 不能伪造 namespace、user、server、token 或路由字段；记忆、Send 和 Cron 都同时受底层功能门控和 MCP kill-switch 保护。
-- **运维可见性。** Shared Context UI 会按托管 provider 显示 MCP 就绪状态、工具族门控、降级原因、更新时间和 daemon 脱敏后的最近工具调用，方便确认模型是否真的可用 Memory、Send 和 Cron。
+- **记忆召回、来源与写入。** `search_memory` 与 `list_memory_summaries` 在绑定命名空间中检索过往工作与紧凑摘要，`get_memory_sources` 将命中展开成来源片段；`save_observation` 与 `save_preference` 保存事实、决策与用户偏好。
+- **Task Pairs 与执行池。** `pair_create`、`pair_dispatch`、`pair_verdict`、`pair_close`、`pair_task_update` 以及 `execution_pool_get` / `execution_pool_set` 跨供应商协同独立的 Executor × Auditor 配对流程。
+- **受控节点与 AI Computer Use。** `list_machines`、`exec_remote`、`send_file_to_machine`、`fetch_file_from_machine`、`computer_use_docs` 和 `computer_use_call` 安全操作内网机器与桌面/浏览器自动化。
+- **云文档与协同工具。** `cloud_docs` 支持列表、读取、创建、转换、编辑与分享 ONLYOFFICE / DocBuilder 文档，并配套私有别名（`resolve_alias`、`save_alias`）、Capability 管理（`capability_*`）、消息置顶、语音热词与 P2P 端口转发（`p2p_*`、`port_forward_*`）。
+- **Agent 消息与 Cron 调度。** `send_list_targets` 与 `send_im_message`（`send_message`）通过受保护的 `imcodes send` 管线协同兄弟会话；`cron_create`、`cron_list`、`cron_update`、`cron_delete`（及 `cron_*_self`）管理带目标、过期时间与时区的结构化定时任务。
+- **运行时身份与运维可见性。** 工具调用在运行时绑定到当前 session、project、user 和 server，无法伪造路由或命名空间字段；Shared Context UI 按托管 provider 展示就绪状态、工具族门控、降级原因与脱敏调用记录。
 
 ## 受监督执行与 Auto Audit
 
@@ -181,11 +185,11 @@ IM.codes 可用你自己的 supervisor 提示词对支持的 agent session 做�
 
 注册一台或多台电脑，输入 `^` 选择目标（或直接插入 `^^(name)`），获授权的 agent 就能在选中的机器上执行任务。它可以运行有作用域的命令、传输单个文件，并调用类型化 Computer Use 工具，适合在同一段对话里操作和协调一组电脑。执行能力由所有者启用并可随时撤销，每台节点使用独立凭证，也不会混入普通 server/session 列表。下载链接会过期，但已经下载的安装包可以保留，并重复用于注册多台机器。
 
-### 远程桌面控制
+### 内置 4K 远程桌面
 
-具备条件的 Windows 被控节点可以向获授权的所有者与参与者提供浏览器远程桌面。支持控制/观看模式、显示器和清晰度切换，也允许多个获授权用户共同查看或控制；手机端提供触控导航和虚拟鼠标，方便从手机或平板完整操作桌面。
+受支持的 **Windows、macOS 和 Linux** 被控节点与服务器可直接向获授权的所有者与参与者提供浏览器及移动端实时 4K 远程桌面——还支持四分屏多机桌面墙，同屏监看并操控多达四台主机。支持控制/观看模式、显示器与分辨率/清晰度切换，也允许多名获授权用户协同查看或操作；移动端提供触控导航与虚拟鼠标，方便从手机或平板完整控制桌面。
 
-远程桌面会自动选择可用连接，权限可随时撤销。**目前远程桌面支持 Windows；macOS 与 Linux 被控节点仍可使用其他节点能力，远程桌面支持正在规划中。**
+远程桌面会自动选择最优连接并在直连不可用时自动回退。权限可随时撤消，关键时刻人类始终拥有最终控制权。
 
 ### Computer Use 与浏览器自动化
 
@@ -225,13 +229,13 @@ IM.codes 可用你自己的 supervisor 提示词对支持的 agent session 做�
 
 ### 流式 Transport Agents
 
-对 [OpenClaw](https://openclaw.com) 和 [Qwen](https://github.com/QwenLM/qwen-agent) 这类 transport 型 agent，提供原生流式输出支持。这些 agent 通过网络协议（WebSocket 或本地 SDK）连接，而不是通过终端抓取，从而能提供实时 delta 更新、工具调用跟踪和会话恢复。
+为 15+ 种 CLI 与 SDK/transport 型 agent 提供原生流式输出支持——涵盖 [Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript)、[Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript)、Antigravity CLI（`agy-sdk`）、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes ACP、Pi、Muse Code 与 CodeBuddy。Transport 型 agent 通过网络协议、ACP 或本地 SDK 连接，而不是依赖终端抓取，从而提供结构化事件流、实时 delta 更新、工具调用跟踪与会话恢复。
 
 > **OpenClaw 说明：** `imcodes connect openclaw` 目前只在 macOS 上验证过。
 
 ### 托管 MCP 工具面
 
-支持的 SDK provider 可以自动获得 IM.codes 托管的十工具 MCP 面：记忆搜索/来源查看、观察记录和偏好写入、Scoped Send，以及 Cron 调度。UI 会按 provider 上报 ready/degraded 状态，让你知道某个模型是否真的可用 Memory、Send 和 Cron。
+支持的 SDK 与 ACP provider 会自动获得运行时作用域的 IM.codes 托管 MCP 工具面，涵盖记忆（搜索、摘要、来源展开、观察与偏好写入）、Task Pairs 与执行池、受控节点与 AI Computer Use（OCU）、云文档（`cloud_docs`）、Agent 消息（`send_im_message` / `send_list_targets`）、Cron 调度（`cron_*`）、Capabilities、私有别名、消息置顶、语音热词及 P2P 端口转发。UI 会按 provider 上报 ready/degraded 状态，让你清楚每个模型实际可用的工具族。
 
 ### Agent 到 Agent 通信
 
@@ -329,11 +333,11 @@ Server (self-hosted)
         ↓ WebSocket
 Daemon (your machine)
         ↓ tmux / transport / managed MCP
-AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw)
+AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode 等)
         ↔ imcodes send (agent-to-agent)
 ```
 
-Daemon 运行在你的开发机上，通过 tmux 管理进程型 agent，并通过网络协议或本地 SDK 管理 transport 型 agent（例如 Claude Code SDK、Codex SDK、OpenClaw gateway 和 Qwen）。它也负责托管 MCP server，向支持的 SDK provider 暴露运行时作用域内的记忆、Send 和 Cron 工具。Agent 之间可以用 `imcodes send` 互相通信。Server 负责在你的设备与 daemon 之间中转连接。所有数据都留在你自己的基础设施里。
+Daemon 运行在你的开发机与内网受控节点上，通过 tmux/ConPTY 管理进程型 agent，并通过网络协议、ACP 或本地 SDK 管理 transport 型 agent（包含 Claude Code SDK、Codex SDK、Antigravity CLI、OpenClaw gateway、Qwen、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code 与 CodeBuddy）。它也负责托管 MCP server，向支持的 provider 暴露运行时作用域内的记忆、Task Pairs、受控节点/OCU、云文档、Send、Cron、Capabilities、别名、置顶、语音热词及 P2P 工具。Agent 之间可以用 `imcodes send` 互相通信。自托管 Server 负责在多端设备与 daemon 之间中转连接、云文档和 4K 远程桌面流。所有数据都留在你自己的基础设施里。
 
 ## 安装
 
@@ -475,7 +479,7 @@ setx PATH "<npm-prefix-path>;%PATH%"
 - **Windows（实验性）**：通过 ConPTY 原生支持（Windows 10+ 内置）。运行 `irm https://im.codes/install.ps1 | iex`（兜底 `npm install -g imcodes`）即可，不需要额外软件。WSL 也可用。
 - Node.js >= 22
 - 终端复用器：[tmux](https://github.com/tmux/tmux)（Linux/macOS）。Windows 使用 ConPTY（自动检测，系统内置）。
-- 至少安装一个 AI coding agent：[Claude Code](https://github.com/anthropics/claude-code)、[Codex](https://github.com/openai/codex)、Antigravity CLI、[OpenClaw](https://openclaw.com) 或 [Qwen](https://github.com/QwenLM/qwen-agent)
+- 至少安装一个 AI coding agent：[Claude Code](https://github.com/anthropics/claude-code)（CLI 或 SDK）、[Codex](https://github.com/openai/codex)（CLI 或 SDK）、Antigravity CLI、[OpenClaw](https://openclaw.com)、[Qwen](https://github.com/QwenLM/qwen-agent)、Qoder、GitHub Copilot、Cursor、OpenCode、Grok、Kimi、DeepSeek、Hermes、Pi、Muse Code 或 CodeBuddy
 
 ## 关于
 
