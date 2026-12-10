@@ -1611,7 +1611,10 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
         if (!started || prime.cancelled) {
           void teardownNativeCapture(nativeState, false, Boolean(started));
           prime.native = null;
-          if (!prime.cancelled && prime.stopOnReady) {
+          if (prime.cancelled) {
+            return null;
+          }
+          if (prime.stopOnReady) {
             prime.sink.active = false;
             prime.captureEnded = true;
             prime.captureReady = true;
@@ -1620,7 +1623,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
             }
             return null;
           }
-          if (!prime.cancelled && !prime.adopted && options?.shouldPreservePlaybackOnPrime?.()) {
+          if (!prime.adopted && options?.shouldPreservePlaybackOnPrime?.()) {
             if (canWebAudio && isWebMicPermissionKnownGranted()) {
               return startWebPrime();
             }
@@ -1628,6 +1631,21 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
             if (_primedCapture === prime) {
               _primedCapture = null;
             }
+            return null;
+          }
+          if (canWebAudio && (allowPrompt || isWebMicPermissionKnownGranted())) {
+            return startWebPrime();
+          }
+          const reason = 'native_raw_pcm_start_failed';
+          prime.failedReason = reason;
+          prime.failedPermission = false;
+          if (_primedCapture === prime && !prime.adopted) {
+            _primedCapture = null;
+          }
+          if (prime.adopted) {
+            prime.onAdoptedError?.(reason);
+          } else {
+            prime.onError?.(reason, false);
           }
           return null;
         }
@@ -2574,9 +2592,18 @@ export async function startRemoteVoiceSession(
       )
         .then((started) => {
           if (pendingDirectNative === pendingEntry) pendingDirectNative = null;
-          if (!started || cancelled || terminated || setupFailed || stoppedByCaller) {
+          if (cancelled || terminated || setupFailed || stoppedByCaller) {
             directSink.active = false;
             void teardownNativeCapture(nativeState, false, Boolean(started));
+            return null;
+          }
+          if (!started) {
+            directSink.active = false;
+            void teardownNativeCapture(nativeState, false, false);
+            if (canWebAudio) {
+              return startWebFallbackCapture();
+            }
+            failAudioSetup('native_raw_pcm_start_failed');
             return null;
           }
           markNativeRawPcmPermissionKnownGranted(true);

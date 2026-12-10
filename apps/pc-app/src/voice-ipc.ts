@@ -1978,6 +1978,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       cleanupRemoteSession(utt, {
         sendWorkerAbort: true,
         shutdownIfNotReady: true,
+        errorCode: 'session_timeout',
         emitEnd: true,
       });
     }, remoteSessionIdleTimeoutMs);
@@ -3048,6 +3049,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       if (!worker || worker.state === 'stopping') {
         cleanupRemoteSession(utt, {
           sendWorkerAbort: false,
+          ...(!utt.remoteEnded && (utt.remoteLastResultLen ?? 0) === 0 ? { errorCode: 'helper_error' } : {}),
           emitEnd: true,
         });
         return { ok: true };
@@ -3062,6 +3064,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
       } catch {
         cleanupRemoteSession(utt, {
           sendWorkerAbort: false,
+          errorCode: 'helper_error',
           emitEnd: true,
         });
         shutdownMlxWorker(worker);
@@ -3081,6 +3084,7 @@ export function createPcAppVoiceController(deps: PcAppVoiceControllerDeps) {
           cleanupRemoteSession(utt, {
             sendWorkerAbort: true,
             shutdownIfNotReady: true,
+            errorCode: 'session_timeout',
             emitEnd: true,
           });
           done();

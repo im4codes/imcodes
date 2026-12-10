@@ -1195,9 +1195,11 @@ async function finalizeBufferedSpeechOnOwner(
         emitOwnerResult(owner, raced.text, true);
       } else if (owner.lastNonEmptyText ?? owner.lastTrustedRealText) {
         emitOwnerResult(owner, '', true);
+      } else if (!signal.aborted && isOwnerCurrent(owner)) {
+        reportOwnerError(owner, owner.fallbackReason || 'No speech recognized');
       }
-    } else if (!raced.unimplemented) {
-      reportOwnerError(owner, raced.error);
+    } else if (!signal.aborted && isOwnerCurrent(owner)) {
+      reportOwnerError(owner, raced.error || owner.fallbackReason || 'Offline transcription failed');
     }
   } catch (err) {
     if (!signal.aborted && isOwnerCurrent(owner)) {
@@ -4104,6 +4106,7 @@ export async function startListening(
     return false;
   }
 
+  _lastError = null;
   const startIntent = ++_intentSeq;
   const entryPrimeToken = getActiveRemoteVoiceCapturePrimeOwnerToken();
   _pendingLocalHandoff?.finish(true);
@@ -4133,7 +4136,11 @@ export async function startListening(
         }
       }
       if (_pendingRemoteStop) {
-        await _pendingRemoteStop;
+        await withTimeout(
+          _pendingRemoteStop,
+          REMOTE_VOICE_CLIENT_HTTP_ASR_STOP_DRAIN_MS + 2_000,
+          'Previous remote voice stop timed out',
+        ).catch(() => {});
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
           if (entryPrimeToken) {
             cancelRemoteVoiceCapturePrime(entryPrimeToken);
@@ -4687,7 +4694,7 @@ export async function startListening(
           ...(initialStartPayload.allowSharedHotwords ? { allowSharedHotwords: true } : {}),
           resolveStartPayload: buildRemoteStartPayload,
           signal: abortCtrl.signal,
-          ...(route.provider.providerKind === 'http_asr'
+          ...(route.provider.providerKind === 'http_asr' || route.provider.providerKind === 'pc_app'
             ? { stopDrainMs: REMOTE_VOICE_CLIENT_HTTP_ASR_STOP_DRAIN_MS }
             : {}),
           onCaptureStarted: (handle) => {
@@ -4780,6 +4787,7 @@ export async function startListening(
               if (_activeRemoteSession?.generation === generation) {
                 _activeRemoteSession = null;
               }
+              owner.fallbackReason = reason;
               setRemoteVoiceFallbackNotice(reason);
               if (!isLocalAvailable() || !bufferedPcm || bufferedPcm.length === 0 || !canFinalizeBufferedPcm()) {
                 return false;
@@ -4875,7 +4883,8 @@ export async function startListening(
         _listening = false;
         syncTtsVoiceSuppression();
         const localAvail = isLocalAvailable();
-        setRemoteVoiceFallbackNotice(res.reason || 'provider_offline');
+        owner.fallbackReason = res.reason || 'provider_offline';
+        setRemoteVoiceFallbackNotice(owner.fallbackReason);
         eager.resolveHandoff();
         if (!localAvail) {
           if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
@@ -4910,6 +4919,9 @@ export async function startListening(
         } else {
           if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
           owner.resolvePreReadyWait?.();
+          if (!eager.aborted) {
+            reportOwnerError(owner, res.reason || 'provider_offline');
+          }
         }
         if (!captureStarted && !_pendingRemoteStop) {
           retireOwner(owner);
@@ -4990,6 +5002,9 @@ export async function startListening(
       if (initialPcm.length > 0 && canFinalizeBufferedPcm() && !eager.aborted && isVoiceHotwordsScopeValid(sessionCtx.scope)) {
         const owner = createCaptureOwner(onResult, onListeningChange, onError, compiledHotwords, sessionCtx.scope);
         owner.notifiedListening = false;
+        if (routeFallbackReason) {
+          owner.fallbackReason = routeFallbackReason;
+        }
         claimActiveOwner(owner);
         const finalizeCtrl = new AbortController();
         const abortFinalize = () => finalizeCtrl.abort();
@@ -5008,8 +5023,13 @@ export async function startListening(
         } finally {
           if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
         }
-      } else if (_pendingRemoteStart === eager) {
-        _pendingRemoteStart = null;
+      } else {
+        if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+        if (routeFallbackReason && !eager.aborted && isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+          const msg = routeFallbackReason;
+          _lastError = msg;
+          (onError ?? _onError)?.(msg);
+        }
       }
       eager.resolveDone();
       return false;

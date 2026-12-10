@@ -4697,4 +4697,130 @@ describe('Web Mobile final drain', () => {
       vi.useRealTimers();
     }
   });
+
+  it('surfaces errors cleanly on iOS pre-ready remote stop, local_fallback release without finalizable PCM, and empty/unimplemented buffered finalization', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    try {
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available', rtype: 'promise' },
+              { name: 'checkPermissions', rtype: 'promise' },
+              { name: 'requestPermissions', rtype: 'promise' },
+              { name: 'start', rtype: 'promise' },
+              { name: 'stop', rtype: 'promise' },
+              { name: 'transcribePcm', rtype: 'promise' },
+            ],
+          },
+        ],
+      };
+      streamingApi.available.mockResolvedValue({ available: true });
+
+      // 1. Pre-ready remote failure after release when bufferedPcm is empty -> MUST call onError (not silent false)
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      let resolveRemote!: (v: any) => void;
+      const remoteSpy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementation(
+        () => new Promise((res) => { resolveRemote = res; }),
+      );
+      const err1 = vi.fn();
+      const start1P = VoiceInput.startListening(vi.fn(), vi.fn(), err1);
+      await vi.waitFor(() => expect(remoteSpy).toHaveBeenCalledTimes(1));
+      const stop1P = VoiceInput.stopListening({ abort: false });
+      resolveRemote({ ok: false, cancelled: false, reason: 'ws_ticket_timeout' });
+      await Promise.all([start1P, stop1P]);
+      expect(err1).toHaveBeenCalledWith('ws_ticket_timeout');
+      remoteSpy.mockRestore();
+
+      // 2. local_fallback + releasedToSend on iOS when initialPcm is empty -> MUST surface routeFallbackReason
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: false,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      let stop2P: Promise<void> | null = null;
+      const drainSpy = vi.spyOn(remoteClient, 'drainRemoteVoiceCapturePrimePcm').mockImplementationOnce(async () => {
+        // Trigger release while draining pre-roll PCM without deadlocking on stopListening's donePromise
+        stop2P = VoiceInput.stopListening({ abort: false });
+        return new Int16Array(0);
+      });
+      const err2 = vi.fn();
+      await VoiceInput.startListening(vi.fn(), vi.fn(), err2);
+      if (stop2P) await stop2P;
+      expect(err2).toHaveBeenCalledWith('provider_not_ready');
+      drainSpy.mockRestore();
+
+      // 3. Buffered PCM finalize returning empty text OR unimplemented reports error instead of swallowing silently
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      (streamingApi as any).transcribePcm = vi.fn()
+        .mockResolvedValueOnce({ text: '' })
+        .mockRejectedValueOnce(Object.assign(new Error('Unimplemented'), { code: 'UNIMPLEMENTED' }));
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-1',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      const buffered = new Int16Array([1200, -1200, 900, -900]);
+      for (const expectedError of ['provider_offline', 'UNIMPLEMENTED']) {
+        let resolveFail!: (v: any) => void;
+        const spy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementationOnce(
+          () => new Promise((res) => { resolveFail = res; }),
+        );
+        const errSpy = vi.fn();
+        const sP = VoiceInput.startListening(vi.fn(), vi.fn(), errSpy);
+        await vi.waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+        const stP = VoiceInput.stopListening({ abort: false });
+        resolveFail({ ok: false, cancelled: false, reason: 'provider_offline', bufferedPcm: buffered });
+        await Promise.all([sP, stP]);
+        expect(errSpy).toHaveBeenCalledWith(expectedError);
+        spy.mockRestore();
+      }
+    } finally {
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.restoreAllMocks();
+      delete (streamingApi as any).transcribePcm;
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
 });

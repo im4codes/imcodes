@@ -994,7 +994,13 @@ export function VoiceOverlay({
       } else if (!ok && currentValid) {
         setListeningState(false);
         stopNotepadAutoRestart();
-        setVoiceError((prev) => prev ?? 'permission_denied');
+        const lastErr = (
+          Object.prototype.hasOwnProperty.call(VoiceInput, 'getLastError')
+          && typeof VoiceInput.getLastError === 'function'
+        )
+          ? VoiceInput.getLastError()?.trim()
+          : null;
+        setVoiceError((prev) => prev ?? (lastErr || 'permission_denied'));
       }
     } catch (err) {
       startCallSettled = true;

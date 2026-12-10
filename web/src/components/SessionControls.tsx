@@ -3851,6 +3851,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     hudShownAt: number;
     readyHapticFired: boolean;
     didStartRecording: boolean;
+    hadLiveAudio: boolean;
     settled: boolean;
     startSettled: boolean;
     restoredToComposer: boolean;
@@ -3861,6 +3862,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     drainPromise: Promise<void> | null;
     drainStartedAt: number | null;
     interruptDrain: (() => void) | null;
+    shrinkDrainToFailed: (() => void) | null;
   } | null>(null);
   const composerDraftScopeRef = useRef<string | null>(null);
   const voiceHoldLiveAudioRef = useRef(false);
@@ -10588,6 +10590,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     tx.drainPromise = (async () => {
       let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      let startWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
       try {
         // Always join the idempotent VoiceInput.stopListening() barrier BEFORE
         // awaiting startPromise:
@@ -10629,19 +10632,67 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           work,
           new Promise<'timeout' | 'interrupted'>((resolve) => {
             tx.interruptDrain = () => resolve('interrupted');
+            tx.shrinkDrainToFailed = () => {
+              if (startWatchdogTimer !== null) {
+                clearTimeout(startWatchdogTimer);
+                startWatchdogTimer = null;
+              }
+              if (drainTimer !== null) {
+                clearTimeout(drainTimer);
+                drainTimer = null;
+              }
+              const elapsed = tx.drainStartedAt != null ? Date.now() - tx.drainStartedAt : 0;
+              const remaining = Math.max(0, VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS - elapsed);
+              drainTimer = setTimeout(() => resolve('timeout'), remaining);
+            };
             drainTimer = setTimeout(
               () => resolve('timeout'),
               outcome === 'failed' ? VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS : VOICE_HOLD_SEND_DRAIN_TIMEOUT_MS,
             );
+            if (
+              outcome !== 'failed'
+              && !tx.didStartRecording
+              && !tx.transcript.trim()
+              && !tx.lastNonEmptyTranscript.trim()
+            ) {
+              startWatchdogTimer = setTimeout(() => {
+                startWatchdogTimer = null;
+                if (
+                  voiceHoldTxRef.current === tx
+                  && !tx.settled
+                  && !tx.didStartRecording
+                  && !tx.transcript.trim()
+                  && !tx.lastNonEmptyTranscript.trim()
+                ) {
+                  if (tx.error === null) {
+                    tx.error = 'Speech recognition timed out';
+                    tx.phase = 'failed';
+                    if (mountedRef.current) {
+                      setVoiceHoldError(tx.error);
+                    }
+                  }
+                  resolve('timeout');
+                }
+              }, VOICE_HOLD_START_TIMEOUT_MS);
+            }
           }),
         ]);
+        if (startWatchdogTimer !== null) {
+          clearTimeout(startWatchdogTimer);
+          startWatchdogTimer = null;
+        }
         if (drainTimer !== null) {
           clearTimeout(drainTimer);
           drainTimer = null;
         }
         tx.interruptDrain = null;
+        tx.shrinkDrainToFailed = null;
         if (tx.settled || voiceHoldTxRef.current !== tx || result === 'interrupted') return;
         if (result === 'timeout') {
+          if (outcome !== 'failed' && tx.error === null && mountedRef.current) {
+            tx.error = 'Speech recognition timed out';
+            setVoiceHoldError(tx.error);
+          }
           retireOrphanedVoiceHold();
           if (!didPreRecordingFallback && !tx.didStartRecording && mountedRef.current) {
             fallbackToComposerClick(tx.pointerType);
@@ -10660,6 +10711,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           || tx.error !== null
           || !mountedRef.current
         ) {
+          if (
+            mountedRef.current
+            && outcome !== 'failed'
+            && tx.error === null
+            && (stopRejected || !started || (!tx.didStartRecording && !spoken))
+          ) {
+            const backendErr = readVoiceInputMethod<() => string | null>('getLastError')?.()?.trim();
+            tx.error = backendErr || (!started ? 'Speech recognition failed to start' : 'Speech recognition did not start');
+            setVoiceHoldError(tx.error);
+          }
           rescueVoiceHoldToComposer(tx);
           if (
             !didPreRecordingFallback
@@ -10725,11 +10786,21 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
           }
           return;
         }
+        const backendErr = readVoiceInputMethod<() => string | null>('getLastError')?.()?.trim();
+        if (!spoken && (tx.hadLiveAudio || backendErr) && tx.error === null && mountedRef.current) {
+          tx.error = backendErr || 'No speech recognized';
+          setVoiceHoldError(tx.error);
+        }
         tx.settled = true;
         tx.phase = 'settled';
         closeVoiceHoldHud();
       } finally {
         tx.interruptDrain = null;
+        tx.shrinkDrainToFailed = null;
+        if (startWatchdogTimer !== null) {
+          clearTimeout(startWatchdogTimer);
+          startWatchdogTimer = null;
+        }
         if (drainTimer !== null) {
           clearTimeout(drainTimer);
           drainTimer = null;
@@ -10782,9 +10853,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (voiceHoldPointerRef.current !== ptr || ptr.waitingForDrain) return;
     pendingTouchClickFocusConfirmRef.current = null;
     clearDeferredPrimeCancel();
+    if (voiceHoldTxRef.current?.settled) {
+      voiceHoldTxRef.current = null;
+    }
     const previous = voiceHoldTxRef.current;
     clearVoiceHoldTimers(previous?.drainPromise != null);
-    if (didPrimeVoiceGestureRef.current && previous?.drainPromise) {
+    const previousHasRecoverableAudio = Boolean(
+      previous && (previous.didStartRecording || previous.transcript.trim() || previous.lastNonEmptyTranscript.trim()),
+    );
+    if (
+      previous?.drainPromise
+      && (didPrimeVoiceGestureRef.current || (!previousHasRecoverableAudio && previous.phase !== 'failed'))
+    ) {
       // Keep the new pre-roll and pointer independent of the previous transcript.
       // A release or cancel invalidates this pointer before it can adopt the prime.
       ptr.waitingForDrain = true;
@@ -10846,6 +10926,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       hudShownAt: Date.now(),
       readyHapticFired: false,
       didStartRecording: false,
+      hadLiveAudio: false,
       settled: false,
       startSettled: false,
       restoredToComposer: false,
@@ -10856,6 +10937,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       drainPromise: null as Promise<void> | null,
       drainStartedAt: null as number | null,
       interruptDrain: null as (() => void) | null,
+      shrinkDrainToFailed: null as (() => void) | null,
     };
     voiceHoldTxRef.current = tx;
     voiceHoldActiveRef.current = true;
@@ -10893,6 +10975,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       rescueVoiceHoldToComposer(tx);
       if (tx.drainPromise !== null) {
         closeVoiceHoldHud();
+        tx.shrinkDrainToFailed?.();
+        if (!tx.didStartRecording) {
+          void Promise.resolve(VoiceInput.stopListening({ abort: true })).catch(() => {});
+        }
         return;
       }
       void finalizeVoiceHold(tx, 'failed');
@@ -10937,9 +11023,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         ) return;
         const raw = Math.max(0, Math.min(1, Number.isFinite(rawLevel) ? rawLevel : 0));
         const level = normalizeVoiceWaveformLevel(raw);
-        if (level > 0.02 && !voiceHoldLiveAudioRef.current) {
-          voiceHoldLiveAudioRef.current = true;
-          setVoiceHoldLiveAudio(true);
+        if (level > 0.02 || raw > 0.025) {
+          tx.hadLiveAudio = true;
+          if (!voiceHoldLiveAudioRef.current) {
+            voiceHoldLiveAudioRef.current = true;
+            setVoiceHoldLiveAudio(true);
+          }
         }
         if (raw > 0.025) pulseVoiceHoldRecognizing(1800);
         voiceHoldHudRef.current?.pushLevel(level);
@@ -11156,9 +11245,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (event.button !== undefined && event.button !== 0) return;
     if (event.isPrimary === false) return;
 
-    const drainStartedAt = voiceHoldTxRef.current?.drainStartedAt;
+    const priorTx = voiceHoldTxRef.current;
+    const drainStartedAt = priorTx?.drainStartedAt;
     const staleDrain = drainStartedAt != null && Date.now() - drainStartedAt >= VOICE_HOLD_ORPHANED_DRAIN_MS;
-    if (voiceHoldActiveRef.current || voiceHoldPendingRef.current || voiceHoldPointerRef.current !== null || staleDrain) {
+    const staleUnstartedOrFailedDrain = drainStartedAt != null
+      && Date.now() - drainStartedAt >= VOICE_HOLD_FAILED_DRAIN_TIMEOUT_MS
+      && (priorTx?.phase === 'failed' || (!priorTx?.didStartRecording && !priorTx?.transcript.trim() && !priorTx?.lastNonEmptyTranscript.trim()));
+    if (voiceHoldActiveRef.current || voiceHoldPendingRef.current || voiceHoldPointerRef.current !== null || staleDrain || staleUnstartedOrFailedDrain) {
       // A primary pointerdown cannot legitimately begin while a previous primary pointer
       // is still physically held; recover any orphaned pending/active lease whose
       // terminal pointerup/pointercancel was lost after capture loss or OS interruption.

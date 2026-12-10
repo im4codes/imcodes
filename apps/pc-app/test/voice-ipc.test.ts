@@ -3823,4 +3823,90 @@ describe('PC App voice permissions, Settings deep-link, and Swift helper IPC', (
 
     await voice.dispose();
   });
+
+  it('emits voice.session.error (session_timeout / helper_error) instead of silent end when remote stop times out or worker stdin write fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const weights = Buffer.from('weights-remote-err');
+      const sha = createHash('sha256').update(weights).digest('hex');
+      const manifests: Record<PcAppSpeechVariant, PcAppSpeechModelManifest> = {
+        '0.6b': {
+          choice: 'qwen3-0.6b',
+          variant: '0.6b',
+          repoId: 'csukuangfj2/test-err-0.6b',
+          revision: 'err06',
+          files: [{ filename: 'encoder.int8.onnx', expectedSize: weights.length, expectedSha256: sha }],
+        },
+        '1.7b': {
+          choice: 'qwen3-1.7b',
+          variant: '1.7b',
+          repoId: 'ilmina/test-err-1.7b',
+          revision: 'err17',
+          files: [{ filename: 'config.json', expectedSize: weights.length, expectedSha256: sha }],
+        },
+      };
+      const modelDir = path.join(tempDir, 'speech-models', '1.7b');
+      mkdirSync(modelDir, { recursive: true });
+      writeFileSync(path.join(modelDir, 'config.json'), weights);
+      writeFileSync(path.join(modelDir, '.verified-err17'), '');
+
+      const procs: Array<ReturnType<typeof createFakeChildProcess>> = [];
+      const remoteEvents: PcAppRemoteVoiceEvent[] = [];
+      const voice = createPcAppVoiceController({
+        platform: 'darwin',
+        arch: 'arm64',
+        userDataDir: tempDir,
+        speechHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech',
+        mlxHelperPath: '/Applications/IM.codes.app/Contents/Resources/imcodes-speech-mlx',
+        isMlxSupported: () => true,
+        useResidentMlxWorker: true,
+        isMainWebContents: () => true,
+        getCurrentTrustedOrigin: () => 'https://deck.example',
+        getActiveOrigin: () => 'https://deck.example',
+        getTrustedOrigins: () => new Set(['https://deck.example']),
+        getSenderUrl: () => 'https://deck.example',
+        sendToRenderer: vi.fn(),
+        getMediaAccessStatus: () => 'granted',
+        manifests,
+        spawnHelper: () => {
+          const proc = createFakeChildProcess();
+          procs.push(proc);
+          queueMicrotask(() => {
+            proc.stdout.emit('data', '{"type":"ready","variant":"1.7b"}\n');
+          });
+          return proc as unknown as ChildProcess;
+        },
+      });
+      voice.subscribeRemoteEvents((ev) => remoteEvents.push(ev));
+      await voice.setSpeechModel('qwen3-1.7b');
+
+      // 1. Remote finalize timeout (45s) emits session_timeout before voice.session.end
+      expect(await voice.startRemoteSession({ sessionId: 'rem-timeout-err' })).toEqual({ ok: true });
+      procs[0]!.stdout.emit('data', '{"type":"start"}\n');
+      const stopTimeoutP = voice.stopRemoteSession({ sessionId: 'rem-timeout-err' });
+      await vi.advanceTimersByTimeAsync(45_000);
+      await stopTimeoutP;
+      expect(remoteEvents).toEqual(expect.arrayContaining([
+        { type: 'voice.session.error', sessionId: 'rem-timeout-err', code: 'session_timeout' },
+        { type: 'voice.session.end', sessionId: 'rem-timeout-err' },
+      ]));
+
+      // 2. Broken worker stdin on stopRemoteSession emits helper_error before voice.session.end
+      remoteEvents.length = 0;
+      expect(await voice.startRemoteSession({ sessionId: 'rem-stdin-err' })).toEqual({ ok: true });
+      procs[1]!.stdout.emit('data', '{"type":"start"}\n');
+      procs[1]!.stdin.write.mockImplementationOnce(() => {
+        throw Object.assign(new Error('EPIPE'), { code: 'EPIPE' });
+      });
+      await voice.stopRemoteSession({ sessionId: 'rem-stdin-err' });
+      expect(remoteEvents).toEqual(expect.arrayContaining([
+        { type: 'voice.session.error', sessionId: 'rem-stdin-err', code: 'helper_error' },
+        { type: 'voice.session.end', sessionId: 'rem-stdin-err' },
+      ]));
+
+      await voice.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -6610,4 +6610,100 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       vi.useRealTimers();
     }
   });
+
+  it('surfaces errors cleanly and recovers within bounded timeouts on post-release stuck start, false start, drain error, and non-silent empty transcript', async () => {
+    vi.useFakeTimers();
+    try {
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      const resetToUnfocused = async () => {
+        input.blur();
+        fireEvent.blur(input);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(input.getAttribute('contenteditable')).toBe('false');
+      };
+
+      // 1. Stuck startPromise after finger release -> bounded by 10s start watchdog (not 30s!) + surfaces timeout error + immediate retry
+      voiceMock.startListening.mockImplementationOnce(() => new Promise<boolean>(() => {}));
+      voiceMock.stopListening.mockImplementationOnce(async () => {});
+      dispatchPointer(input, 'pointerdown', 200, 500, 901);
+      await vi.advanceTimersByTimeAsync(350);
+      dispatchPointer(input, 'pointerup', 200, 500, 901);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(document.querySelector('.voice-hold-error-banner')?.textContent).toBe('voice.error');
+      expect(input.getAttribute('contenteditable')).toBe('true');
+
+      await resetToUnfocused();
+
+      // 2. startListening resolving false AFTER finger release -> surfaces error (not silent close)
+      let releaseLateFalse!: (v: boolean) => void;
+      voiceMock.startListening.mockImplementationOnce(() => new Promise<boolean>((r) => { releaseLateFalse = r; }));
+      voiceMock.stopListening.mockImplementationOnce(async () => { releaseLateFalse(false); });
+      dispatchPointer(input, 'pointerdown', 200, 500, 902);
+      await vi.advanceTimersByTimeAsync(350);
+      dispatchPointer(input, 'pointerup', 200, 500, 902);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(document.querySelector('.voice-hold-error-banner')?.textContent).toBe('voice.error');
+
+      await resetToUnfocused();
+
+      // 3. Error emitted while draining -> closes HUD, shrinks 30s drain to 2.5s, and allows retry after 2.5s
+      let releaseHungStop!: () => void;
+      voiceMock.startListening.mockImplementationOnce(async (_r, onL, onE) => {
+        voiceMock.listeningHandler = onL ?? null;
+        voiceMock.errorHandler = onE ?? null;
+        onL?.(true);
+        return true;
+      });
+      voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>((r) => { releaseHungStop = r; }));
+      dispatchPointer(input, 'pointerdown', 200, 500, 903);
+      await vi.advanceTimersByTimeAsync(350);
+      dispatchPointer(input, 'pointerup', 200, 500, 903);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')?.getAttribute('data-phase')).toBe('draining');
+
+      voiceMock.errorHandler?.('stop_drain_timeout');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(document.querySelector('.voice-hold-error-banner')?.textContent).toBe('voice.error');
+
+      await vi.advanceTimersByTimeAsync(2_500);
+      await vi.advanceTimersByTimeAsync(0);
+      releaseHungStop?.();
+      voiceMock.stopListening.mockImplementation(async () => { voiceMock.listeningHandler?.(false); });
+      await resetToUnfocused();
+
+      // 4. Non-silent captured speech (audio level > 0.02) ending with empty transcript -> surfaces No speech recognized
+      voiceMock.startListening.mockImplementationOnce(async (onR, onL) => {
+        voiceMock.partialHandler = onR;
+        voiceMock.listeningHandler = onL ?? null;
+        onL?.(true);
+        return true;
+      });
+      dispatchPointer(input, 'pointerdown', 200, 500, 904);
+      await vi.advanceTimersByTimeAsync(350);
+      voiceMock.levelHandler?.(0.35);
+      dispatchPointer(input, 'pointerup', 200, 500, 904);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(document.querySelector('.voice-hold-hud')).toBeNull();
+      expect(document.querySelector('.voice-hold-error-banner')?.textContent).toBe('voice.error');
+      expect(ws.sendSessionCommand).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
