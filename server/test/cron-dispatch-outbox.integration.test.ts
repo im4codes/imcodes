@@ -1633,4 +1633,231 @@ describe('PG integration: migration 123, starvation prevention, concurrent revok
       vi.useRealTimers();
     }
   });
+
+  it('never rotates executionId after V2 busy -> same-ID resend -> lost receipt or sending crash when daemon later downgrades to legacy', async () => {
+    const baseNow = Date.UTC(2026, 11, 10, 21, 0, 0);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseNow);
+    const v2DowngradeJobId = 'job-pg-v2-busy-downgrade';
+    const v2CrashJobId = 'job-pg-v2-sending-crash-downgrade';
+    try {
+      const bridge = WsBridge.get(SERVER_ID);
+      const v2Ws = new FakeDaemonWs();
+      bridge.handleDaemonConnection(v2Ws as never, db, {} as never);
+      v2Ws.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      v2Ws.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 1,
+        sentAt: baseNow,
+        capabilities: [CRON_DELIVERY_LEDGER_CAPABILITY_V2],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2));
+      v2Ws.sent.length = 0;
+
+      // Case A: V2 busy -> same-ID resend delivers but receipt is lost -> daemon reconnects WITHOUT V2 capability
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'v2-busy-downgrade','1 0 11 12 *',$4,'brain','{"type":"command","command":"v2 downgrade","onlyWhenIdle":true}','Asia/Shanghai','active',$5,$6,'until_complete',$7,$7)`,
+        [v2DowngradeJobId, SERVER_ID, OWNER_ID, PROJECT_NAME, baseNow - 1000, baseNow + 45_000, baseNow - 60_000],
+      );
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const firstA = v2Ws.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .find((m) => m.type === 'cron.dispatch' && m.jobId === v2DowngradeJobId)!;
+      const execA = firstA.executionId!;
+
+      // V2 reports skipped_busy (clears SQLite ledger and must NOT record skippedBusyExecutionId)
+      v2Ws.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: v2DowngradeJobId,
+        executionId: execA,
+        status: 'skipped_busy',
+        detail: 'busy on v2',
+      }));
+      const retryRowA = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string; occurrence_meta: string | null }>(
+          'SELECT status, occurrence_meta FROM cron_executions WHERE id = $1',
+          [execA],
+        );
+        return r?.status === 'awaiting_retry' ? r : null;
+      }, 2000);
+      expect(JSON.parse(retryRowA.occurrence_meta!).skippedBusyExecutionId).toBeNull();
+
+      // V2 retry sends SAME execA and daemon executes it, but receipt is lost
+      v2Ws.sent.length = 0;
+      vi.setSystemTime(baseNow + 35_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const resentA = v2Ws.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === v2DowngradeJobId);
+      expect(resentA).toHaveLength(1);
+      expect(resentA[0]!.executionId).toBe(execA);
+
+      // Simulate daemon downgrade/reconnect WITHOUT CRON_DELIVERY_LEDGER_CAPABILITY_V2
+      v2Ws.close();
+      v2Ws.emit('close');
+      await waitFor(() => !bridge.isDaemonConnected());
+
+      const legacyWs = new FakeDaemonWs();
+      bridge.handleDaemonConnection(legacyWs as never, db, {} as never);
+      legacyWs.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      legacyWs.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 2,
+        sentAt: baseNow + 100_000,
+        capabilities: [CRON_EXACT_SEND_CAPABILITY_V1],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_EXACT_SEND_CAPABILITY_V1));
+      expect(bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2)).toBe(false);
+      legacyWs.sent.length = 0;
+
+      // Receipt lease expires after downgrade -> recovery MUST replay SAME execA (no new executionId!)
+      vi.setSystemTime(baseNow + 105_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const downgradeReplays = legacyWs.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === v2DowngradeJobId);
+      expect(downgradeReplays).toHaveLength(1);
+      expect(downgradeReplays[0]!.executionId).toBe(execA);
+
+      const execCountA = await db.queryOne<{ cnt: number | string }>('SELECT COUNT(*) AS cnt FROM cron_executions WHERE job_id = $1', [v2DowngradeJobId]);
+      expect(Number(execCountA?.cnt)).toBe(1);
+
+      // Legacy daemon replies with duplicate-accepted -> stays accepted (NOT confirmed / expired)
+      legacyWs.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: v2DowngradeJobId,
+        executionId: execA,
+        status: 'dispatched',
+        detail: LEGACY_CRON_DUPLICATE_ACCEPTED_DETAIL,
+      }));
+      const acceptedAfterDowngrade = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string; receipt_state: string | null }>(
+          'SELECT status, receipt_state FROM cron_executions WHERE id = $1',
+          [execA],
+        );
+        return r?.receipt_state === 'accepted' ? r : null;
+      }, 2000);
+      expect(acceptedAfterDowngrade.status).toBe('dispatched');
+
+      // Case B: V2 busy -> same-ID resend crashes right in `sending` BEFORE settle -> downgrade to legacy
+      legacyWs.close();
+      legacyWs.emit('close');
+      await waitFor(() => !bridge.isDaemonConnected());
+
+      const v2Ws2 = new FakeDaemonWs();
+      bridge.handleDaemonConnection(v2Ws2 as never, db, {} as never);
+      v2Ws2.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      v2Ws2.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 3,
+        sentAt: baseNow + 110_000,
+        capabilities: [CRON_DELIVERY_LEDGER_CAPABILITY_V2],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_DELIVERY_LEDGER_CAPABILITY_V2));
+      v2Ws2.sent.length = 0;
+
+      const crashNow = baseNow + 115_000;
+      vi.setSystemTime(crashNow);
+      await db.execute(
+        `INSERT INTO cron_jobs (id, server_id, user_id, name, cron_expr, project_name, target_role, action, timezone, status, next_run_at, expires_at, completion_policy, created_at, updated_at)
+         VALUES ($1,$2,$3,'v2-crash-sending','1 0 11 12 *',$4,'brain','{"type":"command","command":"v2 crash sending","onlyWhenIdle":true}','Asia/Shanghai','active',$5,$6,'until_complete',$7,$7)`,
+        [v2CrashJobId, SERVER_ID, OWNER_ID, PROJECT_NAME, crashNow - 1000, crashNow + 45_000, crashNow - 60_000],
+      );
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const execB = v2Ws2.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .find((m) => m.type === 'cron.dispatch' && m.jobId === v2CrashJobId)!.executionId!;
+
+      v2Ws2.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: v2CrashJobId,
+        executionId: execB,
+        status: 'skipped_busy',
+        detail: 'busy before crash',
+      }));
+      await waitFor(async () => {
+        const r = await db.queryOne<{ status: string }>('SELECT status FROM cron_executions WHERE id = $1', [execB]);
+        return r?.status === 'awaiting_retry' ? r : null;
+      }, 2000);
+
+      // Simulate server crash right after WS write BEFORE sending -> dispatched settle completes
+      v2Ws2.sent.length = 0;
+      vi.setSystemTime(crashNow + 35_000);
+      const origExecute = db.execute.bind(db);
+      const execSpy = vi.spyOn(db, 'execute').mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('receipt_state = COALESCE(receipt_state')) {
+          throw new Error('simulated crash before settle');
+        }
+        return origExecute(sql, params);
+      });
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      execSpy.mockRestore();
+
+      const stuckSending = await db.queryOne<{ status: string; occurrence_meta: string | null }>(
+        'SELECT status, occurrence_meta FROM cron_executions WHERE id = $1',
+        [execB],
+      );
+      expect(stuckSending?.status).toBe('sending');
+      const stuckMeta = JSON.parse(stuckSending!.occurrence_meta!);
+      expect(stuckMeta.skippedBusyExecutionId).toBeNull();
+      expect(stuckMeta.execSendCount).toBe(2);
+
+      // Reconnect as legacy daemon after sending lease expires -> MUST recover with SAME execB!
+      v2Ws2.close();
+      v2Ws2.emit('close');
+      await waitFor(() => !bridge.isDaemonConnected());
+      const legacyWs2 = new FakeDaemonWs();
+      bridge.handleDaemonConnection(legacyWs2 as never, db, {} as never);
+      legacyWs2.emit('message', JSON.stringify({ type: 'auth', serverId: SERVER_ID, token: DAEMON_TOKEN }));
+      await waitFor(() => bridge.isAuthenticated && bridge.isDaemonConnected());
+      legacyWs2.emit('message', JSON.stringify({
+        type: 'daemon.hello',
+        daemonId: SERVER_ID,
+        helloEpoch: 4,
+        sentAt: crashNow + 100_000,
+        capabilities: [CRON_EXACT_SEND_CAPABILITY_V1],
+      }));
+      await waitFor(() => bridge.hasDaemonCapability(CRON_EXACT_SEND_CAPABILITY_V1));
+      legacyWs2.sent.length = 0;
+
+      vi.setSystemTime(crashNow + 105_000);
+      await jobDispatchCron({ DB: db, JWT_SIGNING_KEY: JWT_KEY } as Env);
+      const recoveredReplaysB = legacyWs2.sent
+        .map((s) => JSON.parse(s) as { type?: string; jobId?: string; executionId?: string })
+        .filter((m) => m.type === 'cron.dispatch' && m.jobId === v2CrashJobId);
+      expect(recoveredReplaysB).toHaveLength(1);
+      expect(recoveredReplaysB[0]!.executionId).toBe(execB);
+
+      // Late skipped_busy arriving after unconfirmed resend must NOT enable busy rotation or retry:
+      // keeps SAME execB under bounded accepted state -> uncertain on timeout!
+      legacyWs2.emit('message', JSON.stringify({
+        type: 'cron.command_result',
+        jobId: v2CrashJobId,
+        executionId: execB,
+        status: 'skipped_busy',
+        detail: 'late busy from ambiguous attempt',
+      }));
+      const lateBusySafe = await waitFor(async () => {
+        const r = await db.queryOne<{ status: string; receipt_state: string | null; occurrence_meta: string | null }>(
+          'SELECT status, receipt_state, occurrence_meta FROM cron_executions WHERE id = $1',
+          [execB],
+        );
+        return r?.receipt_state === 'accepted' ? r : null;
+      }, 2000);
+      expect(lateBusySafe.status).toBe('dispatched');
+      expect(JSON.parse(lateBusySafe.occurrence_meta!).skippedBusyExecutionId).toBeNull();
+
+      legacyWs2.close();
+      await db.execute('DELETE FROM cron_jobs WHERE id = ANY($1::text[])', [[v2DowngradeJobId, v2CrashJobId]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

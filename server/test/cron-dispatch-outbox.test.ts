@@ -377,7 +377,7 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
       }
 
       // claimExecutionForSend pre-send CAS
-      if (s.startsWith('update cron_executions set status = $1, claim_lease_expires_at = $3 where id = $2 and job_id = $4')) {
+      if (s.startsWith('update cron_executions set status = $1, claim_lease_expires_at = $3') && s.includes('where id = $2 and job_id = $4')) {
         const execId = String(params[1]);
         onBeforeCasUpdate?.(execId);
         const e = executions.get(execId);
@@ -388,23 +388,31 @@ function makeOutboxSimDb(opts: { hasEnterpriseColumn?: boolean } = {}) {
         const owner = users.get(j.user_id);
         if (!owner || owner.status !== 'active') return { changes: 0 };
         if (s.includes("and j.status = 'active'") && j.status !== 'active') return { changes: 0 };
-        if (params.length > 6) {
-          const creator = users.get(String(params[6]));
+        const hasOccMetaParam = s.includes('occurrence_meta = $');
+        const userStartIdx = hasOccMetaParam ? 7 : 6;
+        if (params.length > userStartIdx) {
+          const creator = users.get(String(params[userStartIdx]));
           if (!creator || creator.status !== 'active') return { changes: 0 };
         }
         e.status = String(params[0]);
         e.claim_lease_expires_at = Number(params[2]);
+        if (hasOccMetaParam && params[6] != null) {
+          e.occurrence_meta = String(params[6]);
+        }
         return { changes: 1 };
       }
 
       // send error revert sending -> pending_dispatch
-      if (s.startsWith('update cron_executions set status = $1, claim_lease_expires_at = null where id = $2 and status = $3')) {
+      if (s.startsWith('update cron_executions set status = $1, claim_lease_expires_at = null') && s.includes('where id = $2 and status = $3')) {
         const execId = String(params[1]);
         onBeforeSendRevert?.(execId);
         const e = executions.get(execId);
         if (!e || e.status !== String(params[2])) return { changes: 0 };
         e.status = String(params[0]);
         e.claim_lease_expires_at = null;
+        if (s.includes('occurrence_meta = $') && params[3] != null) {
+          e.occurrence_meta = String(params[3]);
+        }
         return { changes: 1 };
       }
 

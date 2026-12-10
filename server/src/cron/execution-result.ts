@@ -92,6 +92,9 @@ export interface CronOccurrenceMeta {
   skippedBusyExecutionId?: string | null;
   dispatchedWithoutLedgerV2?: boolean;
   logicalOccurrenceId?: string | null;
+  execSendCount?: number;
+  unconfirmedPriorSend?: boolean;
+  lastSendConfirmedSkippedBusy?: boolean;
 }
 
 export interface CronExecutionResultUpdate {
@@ -518,6 +521,70 @@ export async function applyCronExecutionResult(
       }
 
       const occMeta = parseCronOccurrenceMeta(execution.occurrence_meta, execution.detail);
+      if (occMeta.unconfirmedPriorSend === true) {
+        // A prior send of this same executionId did not settle cleanly before another resend went out,
+        // so this late skipped_busy cannot safely prove zero execution across attempts. Keep the same
+        // executionId on the bounded accepted -> uncertain safety path without rotating IDs or retrying.
+        const win = evaluateCronExecutionWindow({
+          executionStatus: execution.status,
+          receiptState: CRON_RECEIPT_STATES.ACCEPTED,
+          detail: execution.detail,
+          occurrenceMeta: execution.occurrence_meta,
+          createdAt: Number(execution.created_at) || now,
+          jobNextRunAt: job.next_run_at,
+          jobExpiresAt: job.expires_at,
+          jobCompletionPolicy: job.completion_policy,
+          now,
+        });
+        if (!win.active) {
+          const errRes = await db.execute(
+            `UPDATE cron_executions
+                SET status = 'error',
+                    receipt_state = $1,
+                    detail = $2,
+                    claim_lease_expires_at = NULL
+              WHERE id = $3
+                AND job_id = $4
+                AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')
+                AND (receipt_state IS NULL OR receipt_state NOT IN ('confirmed', 'uncertain'))`,
+            [
+              CRON_RECEIPT_STATES.UNCERTAIN,
+              'Cron late skipped_busy arrived after unconfirmed resend (receipt_uncertain)',
+              execution.id,
+              input.jobId,
+            ],
+          );
+          const updated = (errRes.changes ?? 0) > 0;
+          const expired = win.isFinalOccurrence
+            ? await settleCronJobExpiryAfterExecution(db, input.authenticatedServerId, input.jobId, now)
+            : false;
+          return { updated, stateChanged: updated || expired, retrying: false, expired };
+        }
+        const safeMeta = JSON.stringify({
+          ...occMeta,
+          skippedBusyExecutionId: null,
+          lastSendConfirmedSkippedBusy: false,
+          dispatchedAttemptAt: occMeta.dispatchedAttemptAt ?? now,
+          lastBusyDetail: input.detail,
+        });
+        const acceptedLease = win.effectiveDeadline !== null
+          ? Math.min(now + CRON_ACCEPTED_WAIT_LEASE_MS, win.effectiveDeadline)
+          : now + CRON_ACCEPTED_WAIT_LEASE_MS;
+        const safeRes = await db.execute(
+          `UPDATE cron_executions
+              SET status = 'dispatched',
+                  receipt_state = $1,
+                  occurrence_meta = $2,
+                  claim_lease_expires_at = $3
+            WHERE id = $4
+              AND job_id = $5
+              AND status NOT IN ('pending_dispatch', 'dispatching', 'cancelled', 'awaiting_retry', 'error', 'skipped_busy')
+              AND (receipt_state IS NULL OR receipt_state NOT IN ('confirmed', 'uncertain'))`,
+          [CRON_RECEIPT_STATES.ACCEPTED, safeMeta, acceptedLease, execution.id, input.jobId],
+        );
+        const changed = (safeRes.changes ?? 0) > 0;
+        return { updated: changed, stateChanged: changed, retrying: false, expired: false };
+      }
       const isScheduled = execution.trigger_kind === 'scheduled'
         || (execution.trigger_kind == null && occMeta.triggerKind !== 'manual' && occMeta.manual !== true);
       const finalOccurrence = typeof occMeta.isFinalOccurrence === 'boolean'
@@ -541,6 +608,7 @@ export async function applyCronExecutionResult(
         const nextRetryAt = now + computeCronBusyRetryDelayMs(nextRetryCount);
 
         if (now < effectiveDeadline && nextRetryAt < effectiveDeadline) {
+          const isLegacyBusy = input.supportsRetryableBusy === false || occMeta.dispatchedWithoutLedgerV2 === true;
           const nextMeta = JSON.stringify({
             ...occMeta,
             triggerKind: 'scheduled',
@@ -550,7 +618,8 @@ export async function applyCronExecutionResult(
             retryCount: nextRetryCount,
             retryDeadline: effectiveDeadline,
             lastBusyDetail: input.detail,
-            skippedBusyExecutionId: execution.id,
+            lastSendConfirmedSkippedBusy: true,
+            skippedBusyExecutionId: isLegacyBusy ? execution.id : null,
             ...(input.supportsRetryableBusy === false ? { dispatchedWithoutLedgerV2: true } : {}),
           });
           const retryRes = await db.execute(

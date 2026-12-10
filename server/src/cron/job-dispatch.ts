@@ -434,7 +434,7 @@ async function claimExecutionForSend(
   db: Database,
   params: {
     executionId: string;
-    job: DbCronJob;
+    job: ClaimedCronJob;
     persistentProv: CronProvenanceRow | null;
     triggerActorUserId?: string;
     expectedAuth?: SharedCronDispatchAuth;
@@ -442,12 +442,13 @@ async function claimExecutionForSend(
     acceptedMigratedFromAction?: string;
     leaseExpiresAt: number;
     requireActiveJob: boolean;
+    supportsLedgerV2?: boolean;
   },
-): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> {
-  const { executionId, job, persistentProv, triggerActorUserId, expectedAuth, expectedPersistentAuth, acceptedMigratedFromAction, leaseExpiresAt, requireActiveJob } = params;
+): Promise<{ claimed: true; occurrenceMeta?: string; preClaimOccurrenceMeta?: string } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> {
+  const { executionId, job, persistentProv, triggerActorUserId, expectedAuth, expectedPersistentAuth, acceptedMigratedFromAction, leaseExpiresAt, requireActiveJob, supportsLedgerV2 } = params;
   const txFn = (db as Database & { transaction?: <T>(fn: (tx: Database) => Promise<T>) => Promise<T> }).transaction;
   const inTransaction = typeof txFn === 'function';
-  const runClaim = async (tx: Database): Promise<{ claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> => {
+  const runClaim = async (tx: Database): Promise<{ claimed: true; occurrenceMeta?: string; preClaimOccurrenceMeta?: string } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean }> => {
     let freshJob = job;
     let freshProv = persistentProv;
     const hasQueryOne = typeof (tx as { queryOne?: unknown })?.queryOne === 'function';
@@ -599,6 +600,8 @@ async function claimExecutionForSend(
 
     // Enforce occurrence deadline/supersession inside the same locked transaction boundary
     // before transitioning any retry/recovered execution to `sending`.
+    let lockedOccMeta: string | null | undefined;
+    let lockedDetail: string | null | undefined;
     if (requireActiveJob && inTransaction && hasQueryOne) {
       const execRow = await tx.queryOne<{
         id: string;
@@ -612,6 +615,8 @@ async function claimExecutionForSend(
         'SELECT id, status, detail, created_at, trigger_kind, receipt_state, occurrence_meta FROM cron_executions WHERE id = $1 AND job_id = $2 FOR UPDATE',
         [executionId, freshJob.id],
       );
+      lockedOccMeta = execRow?.occurrence_meta;
+      lockedDetail = execRow?.detail;
       if (execRow && execRow.trigger_kind !== 'manual') {
         const win = evaluateCronExecutionWindow({
           executionStatus: execRow.status,
@@ -637,6 +642,30 @@ async function claimExecutionForSend(
       }
     }
 
+    let preClaimOccurrenceMeta: string | undefined;
+    let claimedOccurrenceMeta: string | undefined;
+    if (requireActiveJob) {
+      const rawPrevMeta = lockedOccMeta ?? job.execution_occurrence_meta ?? null;
+      const prevMeta = parseCronOccurrenceMeta(rawPrevMeta, lockedDetail ?? job.execution_outbox_detail);
+      const prevSendCount = typeof prevMeta.execSendCount === 'number' ? prevMeta.execSendCount : 0;
+      const unconfirmedPriorSend = Boolean(
+        prevMeta.unconfirmedPriorSend
+        || (prevSendCount > 0 && prevMeta.lastSendConfirmedSkippedBusy !== true),
+      );
+      preClaimOccurrenceMeta = JSON.stringify({
+        ...prevMeta,
+        skippedBusyExecutionId: null,
+      });
+      claimedOccurrenceMeta = JSON.stringify({
+        ...prevMeta,
+        execSendCount: prevSendCount + 1,
+        unconfirmedPriorSend,
+        lastSendConfirmedSkippedBusy: false,
+        skippedBusyExecutionId: null,
+        ...(typeof supportsLedgerV2 === 'boolean' ? { dispatchedWithoutLedgerV2: !supportsLedgerV2 } : {}),
+      });
+    }
+
     const sqlParams: unknown[] = [
       'sending',
       executionId,
@@ -645,6 +674,11 @@ async function claimExecutionForSend(
       'pending_dispatch',
       'dispatching',
     ];
+    let occMetaClause = '';
+    if (claimedOccurrenceMeta !== undefined) {
+      sqlParams.push(claimedOccurrenceMeta);
+      occMetaClause = `, occurrence_meta = $${sqlParams.length}`;
+    }
     let creatorClause = '';
     for (const uid of extraActiveUsers) {
       sqlParams.push(uid);
@@ -654,7 +688,7 @@ async function claimExecutionForSend(
     const upd = await tx.execute(
       `UPDATE cron_executions
           SET status = $1,
-              claim_lease_expires_at = $3
+              claim_lease_expires_at = $3${occMetaClause}
         WHERE id = $2
           AND job_id = $4
           AND status IN ($5, $6)
@@ -666,11 +700,16 @@ async function claimExecutionForSend(
           )${creatorClause}`,
       sqlParams,
     );
-    return upd.changes === 1 ? { claimed: true } : { claimed: false };
+    return upd.changes === 1
+      ? {
+          claimed: true,
+          ...(claimedOccurrenceMeta !== undefined ? { occurrenceMeta: claimedOccurrenceMeta, preClaimOccurrenceMeta } : {}),
+        }
+      : { claimed: false };
   };
 
   if (inTransaction) {
-    return await txFn!.call(db, runClaim) as { claimed: true } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean };
+    return await txFn!.call(db, runClaim) as { claimed: true; occurrenceMeta?: string; preClaimOccurrenceMeta?: string } | { claimed: false; enterpriseDisabled?: boolean; shareRevoked?: boolean; scopeChanged?: boolean };
   }
   return runClaim(db);
 }
@@ -703,6 +742,9 @@ async function rotateLegacyBusyExecutionForRetry(
     logicalOccurrenceId: input.occMeta.logicalOccurrenceId ?? input.oldExecutionId,
     skippedBusyExecutionId: null,
     dispatchedAttemptAt: null,
+    execSendCount: 0,
+    unconfirmedPriorSend: false,
+    lastSendConfirmedSkippedBusy: false,
     dispatchedWithoutLedgerV2: input.dispatchedWithoutLedgerV2,
   });
   const outboxDetail = input.outboxDetail ?? JSON.stringify({
@@ -1186,6 +1228,7 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
       const recoveredDetail = Object.keys(detail).length > 0
         ? JSON.stringify({ ...detail, claimedAt: now })
         : JSON.stringify({ triggerKind: 'scheduled', claimedAt: now });
+      const recoveredAlreadySent = row.execution_status === 'sending' || row.execution_status === 'dispatched';
       const nextOccurrenceMeta = row.execution_occurrence_meta ?? JSON.stringify({
         triggerKind: 'scheduled',
         nextRunAt: occMeta.nextRunAt ?? (row.next_run_at != null ? Number(row.next_run_at) : null),
@@ -1195,6 +1238,7 @@ async function recoverPendingDispatches(env: Env): Promise<ClaimedCronJob[]> {
         ...(occMeta.lateCatchUp ? { lateCatchUp: true } : {}),
         retryCount: occMeta.retryCount ?? 0,
         retryDeadline: occMeta.retryDeadline ?? win.effectiveDeadline,
+        ...(recoveredAlreadySent ? { execSendCount: 1, unconfirmedPriorSend: true } : {}),
       });
       await tx.execute(
         `UPDATE cron_executions
@@ -1385,6 +1429,7 @@ export async function jobDispatchCron(env: Env): Promise<void> {
       if (
         job.execution_id
         && occMeta.skippedBusyExecutionId === job.execution_id
+        && occMeta.unconfirmedPriorSend !== true
         && (!supportsLedgerV2 || occMeta.dispatchedWithoutLedgerV2 === true)
       ) {
         const rotated = await rotateLegacyBusyExecutionForRetry(env.DB, {
@@ -1419,10 +1464,15 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         ...(prepared.migratedFromAction !== undefined ? { acceptedMigratedFromAction: prepared.migratedFromAction } : {}),
         leaseExpiresAt: Date.now() + CRON_DISPATCH_LEASE_MS,
         requireActiveJob: true,
+        supportsLedgerV2,
       });
       if (!claim.claimed) {
         revokeCronDispatchAuthority(job.server_id, authorityFields);
         continue;
+      }
+      if (claim.occurrenceMeta !== undefined) {
+        job.execution_occurrence_meta = claim.occurrenceMeta;
+        occMeta = parseCronOccurrenceMeta(claim.occurrenceMeta, job.execution_outbox_detail);
       }
       const msg: CronDispatchMessage = {
         type: CRON_MSG.DISPATCH,
@@ -1452,10 +1502,17 @@ export async function jobDispatchCron(env: Env): Promise<void> {
         const sendResult = sendCronDispatchFrame(bridge, JSON.stringify(msg), expectedGen);
         if (!sendResult.sent) {
           revokeCronDispatchAuthority(job.server_id, authorityFields);
-          await env.DB.execute(
-            'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
-            ['pending_dispatch', executionId, 'sending'],
-          ).catch(() => {});
+          if (claim.preClaimOccurrenceMeta !== undefined) {
+            await env.DB.execute(
+              'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL, occurrence_meta = $4 WHERE id = $2 AND status = $3',
+              ['pending_dispatch', executionId, 'sending', claim.preClaimOccurrenceMeta],
+            ).catch(() => {});
+          } else {
+            await env.DB.execute(
+              'UPDATE cron_executions SET status = $1, claim_lease_expires_at = NULL WHERE id = $2 AND status = $3',
+              ['pending_dispatch', executionId, 'sending'],
+            ).catch(() => {});
+          }
           logger.warn({ jobId: job.id, executionId, err: sendResult.error }, 'Cron dispatch WS send rejected; reverted to pending_dispatch');
           continue;
         }
@@ -1473,6 +1530,8 @@ export async function jobDispatchCron(env: Env): Promise<void> {
           : sendNow + CRON_ACCEPTED_WAIT_LEASE_MS;
         const updatedOccMeta = JSON.stringify({
           ...occMeta,
+          skippedBusyExecutionId: null,
+          lastSendConfirmedSkippedBusy: false,
           dispatchedWithoutLedgerV2: !supportsLedgerV2,
           dispatchedAttemptAt: occMeta.dispatchedAttemptAt ?? sendNow,
         });
