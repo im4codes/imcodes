@@ -20,9 +20,9 @@ export function taskPairReferenceStatusKey(status: string): string {
     : 'taskPair.card_unknown_status';
 }
 
-/** Match a simple trailing `%query` trigger at a word boundary. */
+/** Match a simple trailing `%query` or fullwidth `％query` trigger at a word boundary. */
 export function matchTaskPairReferenceTrigger(text: string): string | null {
-  const match = /(?:^|\s)%([^\s%]*)$/u.exec(text);
+  const match = /(?:^|\s)[%\uFF05]([^\s%\uFF05]*)$/u.exec(text);
   return match ? (match[1] ?? '') : null;
 }
 
@@ -58,7 +58,7 @@ export function filterTaskPairReferences(rows: readonly TaskPairReference[], que
 }
 
 export function replaceTaskPairReferenceTrigger(text: string, title: string): string {
-  const stripped = text.replace(/(?:^|\s)%[^\s%]*$/u, (match) => match.startsWith(' ') ? ' ' : '');
+  const stripped = text.replace(/(?:^|\s)[%\uFF05][^\s%\uFF05]*$/u, (match) => (/^\s/.test(match) ? match[0]! : ''));
   return `${stripped}${stripped && !stripped.endsWith(' ') ? ' ' : ''}%${title} `;
 }
 

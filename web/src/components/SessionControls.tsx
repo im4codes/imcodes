@@ -193,7 +193,11 @@ import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js
 import { registerMacVoiceComposerHandler } from '../mac-voice-shortcut.js';
 import { DirectFileTransferFailure, FILE_UPLOAD_TRANSPORT_MODE, prewarmDirectFileLease, resolveResumableUploadIdentity, uploadFileWithDirectFallback, type FileUploadTransportMode } from '../direct-file-transfer.js';
 import { autoResolveSessionSupervision, patchSessionSupervision } from '../api.js';
-import { isImeComposingKeyEvent } from '../ime-keyboard.js';
+import {
+  isImeComposingKeyEvent,
+  shouldHealImeOnInputEvent,
+  shouldHealImeOnKeyDownEvent,
+} from '../ime-keyboard.js';
 import { collectSettledQueuedIds } from '../session-controls-queue.js';
 import { deriveSessionLiveStatus, isRunningSessionState } from '../session-live-status.js';
 import { DAEMON_MSG } from '@shared/daemon-events.js';
@@ -2588,21 +2592,23 @@ export function isCaretAtComposerLineBoundary(
  * prefix) is excluded so re-editing an inserted `;;(name)` marker does not
  * re-open the picker. Returns the query (possibly empty) or `null` if not triggered.
  */
-const ALIAS_INLINE_TRIGGER_RE = /(?:^|\s);([\p{L}\p{N}._-]{0,20})$/u;
+const ALIAS_INLINE_TRIGGER_RE = /(?:^|\s)[;\uFF1B]([\p{L}\p{N}._-]{0,20})$/u;
+const TRAILING_AT_TRIGGER_RE = /[@\uFF20][^\s@\uFF20]*$/;
 export function matchInlineAliasTrigger(text: string): string | null {
   const m = ALIAS_INLINE_TRIGGER_RE.exec(text);
   if (!m) return null;
-  // Reject when the char just before the matched `;` is itself a `;` (i.e. the
-  // user is inside a `;;(...)` marker prefix). The lead boundary already blocks
+  // Reject when the char just before the matched `;`/`；` is itself a `;`/`；`
+  // (e.g. `;;(...)` or `；；` / mixed). The lead boundary already blocks
   // most cases, but `a;;x` would otherwise match on the second `;`.
   const semiIdx = text.length - 1 - m[1].length;
-  if (semiIdx > 0 && text[semiIdx - 1] === ';') return null;
+  const prevChar = semiIdx > 0 ? text[semiIdx - 1] : '';
+  if (prevChar === ';' || prevChar === '\uFF1B') return null;
   return m[1];
 }
 
-/** Inline `$` skill autocomplete. Numeric-only queries stay ordinary amounts. */
+/** Inline `$` / fullwidth `＄` skill autocomplete. Numeric-only queries stay ordinary amounts. */
 export function matchInlineSkillTrigger(text: string): string | null {
-  const m = /(?:^|\s)\$([a-z0-9._-]*)$/iu.exec(text);
+  const m = /(?:^|\s)[$\uFF04]([a-z0-9._-]*)$/iu.exec(text);
   if (!m) return null;
   const query = m[1] ?? '';
   // A lone dollar is ordinary prose/currency; autocomplete starts once the
@@ -2610,7 +2616,8 @@ export function matchInlineSkillTrigger(text: string): string | null {
   if (!query) return null;
   if (query && /^\d[\d._-]*$/u.test(query)) return null;
   const dollarIdx = text.length - query.length - 1;
-  if (dollarIdx > 0 && text[dollarIdx - 1] === '$') return null;
+  const prevChar = dollarIdx > 0 ? text[dollarIdx - 1] : '';
+  if (prevChar === '$' || prevChar === '\uFF04') return null;
   return query;
 }
 
@@ -3655,6 +3662,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const interruptInlineVoiceRef = useRef<(() => void) | null>(null);
   const invalidateInlineVoiceRef = useRef<(() => void) | null>(null);
   const writeComposerManualText = useCallback((el: HTMLElement | null, text: string) => {
+    imeComposingRef.current = false;
     invalidateInlineVoiceRef.current?.();
     if (el) setComposerElementText(el, text);
   }, []);
@@ -4884,6 +4892,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, []);
 
   const handleComposerBlur = useCallback((relatedTarget: EventTarget | null) => {
+    imeComposingRef.current = false;
     if (relatedTarget !== desktopVoiceButtonRef.current) {
       pendingDesktopVoiceFocusRef.current = false;
     }
@@ -5047,17 +5056,23 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const attachComposerDomRef = useCallback((node: HTMLDivElement | null) => {
     const prev = divRef.current;
     if (prev && prev !== node) {
+      imeComposingRef.current = false;
       prev.removeEventListener('compositionstart', handleComposerCompositionStart);
       prev.removeEventListener('compositionupdate', markImeActivity);
       prev.removeEventListener('compositionend', handleComposerCompositionEnd);
     }
     divRef.current = node;
     if (node && node !== prev) {
+      imeComposingRef.current = false;
       node.addEventListener('compositionstart', handleComposerCompositionStart);
       node.addEventListener('compositionupdate', markImeActivity);
       node.addEventListener('compositionend', handleComposerCompositionEnd);
     }
   }, [handleComposerCompositionStart, markImeActivity, handleComposerCompositionEnd]);
+
+  useEffect(() => {
+    imeComposingRef.current = false;
+  }, [serverId, activeSession?.name]);
 
   useEffect(() => {
     const el = divRef.current;
@@ -6997,7 +7012,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const selectSkillSuggestion = useCallback((skill: AgentSkillEntry) => {
     const current = divRef.current ? readComposerElementText(divRef.current) : '';
-    const before = current.replace(/(?:^|\s)\$[a-z0-9._-]*$/iu, (match) => match.startsWith(' ') ? ' ' : '');
+    const before = current.replace(/(?:^|\s)[$\uFF04][a-z0-9._-]*$/iu, (match) => (/^\s/.test(match) ? match[0]! : ''));
     fillInput(`${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill)} `);
     closeQuickSuggestions();
   }, [closeQuickSuggestions]);
@@ -7035,7 +7050,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       // Strip a trailing inline `;query` fragment (the inline `;` autocomplete
       // path), keeping any boundary whitespace that preceded the `;`. When no
       // such fragment is present (the `@别名` path), the text is unchanged.
-      const stripped = current.replace(/(^|\s);[\p{L}\p{N}._-]{0,20}$/u, (_m, lead: string) => lead);
+      const stripped = current.replace(/(^|\s)[;\uFF1B][\p{L}\p{N}._-]{0,20}$/u, (_m, lead: string) => lead);
       writeComposerManualText(el, stripped);
       focusComposerForTyping({ moveCursorToEnd: true });
     }
@@ -11554,6 +11569,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [voiceHoldHudActive, voiceHoldPhase, voiceHoldText]);
 
   const handleKeyDown = (e: KeyboardEvent) => {
+    if (imeComposingRef.current && shouldHealImeOnKeyDownEvent(e)) {
+      imeComposingRef.current = false;
+    }
     if (imeComposingRef.current || isImeComposingKeyEvent(e)) return;
 
     // When @ picker is open, it owns Enter/Arrow/Escape.
@@ -15399,7 +15417,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             sessionName={isShareScopedSession ? activeSession.name : undefined}
             onSelectFile={(path) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               const nextText = `${before}@${path} `;
               writeComposerManualText(divRef.current!, nextText);
               atSelectionSnapshotRef.current = nextText;
@@ -15421,7 +15439,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }}
             onSelectDelegateAgent={(session) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               if (divRef.current) writeComposerManualText(divRef.current, before);
               setPendingDelegateTarget({ session, label: buildDelegateLabel(session) });
               pendingAtTargetsRef.current = [];
@@ -15445,7 +15463,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onSelectAgent={(session, mode) => {
               setPendingDelegateTarget(null);
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               // Show short @@label in input (double-@ = P2P, single-@ = file ref)
               const label = buildAgentLabel(session, mode);
               const nextText = `${before}${label} `;
@@ -15472,7 +15490,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               setPendingDelegateTarget(null);
               // Show @@all(config) — daemon expands per config. Store custom rounds + config override.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               const labelMode = modeOverride === 'config' ? 'config' : modeOverride;
               const label = rounds > 1 ? `@@all(${labelMode} ×${rounds})` : `@@all(${labelMode})`;
               const nextText = `${before}${label} `;
@@ -15501,7 +15519,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // and launch the discussion directly (reuses the member-gated
               // combo launcher with the chosen round count).
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               if (divRef.current) writeComposerManualText(divRef.current, before);
               setHasText(before.trim().length > 0);
               setAtPickerOpen(false);
@@ -15514,7 +15532,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // @别名 → strip the trailing `@query` fragment, then insert the
               // `;;(name)` marker via the shared value-secret helper.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               if (divRef.current) writeComposerManualText(divRef.current, before);
               try {
                 const sel = window.getSelection();
@@ -15534,7 +15552,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // @machine → strip the trailing `@query` fragment, then insert the
               // stable marker plus its human-readable display note.
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               if (divRef.current) writeComposerManualText(divRef.current, before);
               try {
                 const sel = window.getSelection();
@@ -15552,7 +15570,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             }}
             onSelectSkill={(skill) => {
               const text = divRef.current ? readComposerElementText(divRef.current) : '';
-              const before = text.replace(/@[^\s@]*$/, '');
+              const before = text.replace(TRAILING_AT_TRIGGER_RE, '');
               const nextText = `${before}${before && !before.endsWith(' ') ? ' ' : ''}${buildAgentSkillMarker(skill)} `;
               if (divRef.current) writeComposerManualText(divRef.current, nextText);
               atSelectionSnapshotRef.current = nextText;
@@ -16179,8 +16197,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               }
               // Detect @/@@: use end of text (contentEditable anchorOffset is unreliable)
               const text = currentText;
+              const inputEvent = event as InputEvent;
+              if (imeComposingRef.current && shouldHealImeOnInputEvent(inputEvent)) {
+                imeComposingRef.current = false;
+              }
               const inputIsComposing = imeComposingRef.current
-                || (event as InputEvent).isComposing === true;
+                || inputEvent.isComposing === true;
               const suppressQuickPhrase = quickPhraseInputSuppressRef.current;
               quickPhraseInputSuppressRef.current = false;
               const pasteSuppressed = aliasPasteSuppressRef.current;
@@ -16207,7 +16229,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               // text as the topic. (Single-agent @@ selection was removed — it
               // had little value vs. the combo/flow team discussion.) Strip the
               // @@ trigger but keep the preceding text as the topic.
-              const doubleAt = text.match(/@@[\w-]*$/);
+              const doubleAt = text.match(/[@\uFF20]{2}[\w-]*$/);
               const cloudDocTrigger = !doubleAt && !inputIsComposing && !cloudDocPasteSuppressed
                 ? matchInlineCloudDocTrigger(text)
                 : null;
@@ -16217,7 +16239,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 && !cloudDocPasteSuppressed;
 
               if (doubleAt) {
-                const before = text.replace(/@@[\w-]*$/, '');
+                const before = text.replace(/[@\uFF20]{2}[\w-]*$/, '');
                 if (divRef.current) writeComposerManualText(divRef.current, before);
                 setHasText(!!before.trim());
                 closeCompetingPickersForCloudDoc();
@@ -16281,8 +16303,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   }
                 }
 
-                // Single @ → choose stage (files + agents menu)
-                const singleAt = text.match(/@([^\s@]*)$/);
+                // Single @ / fullwidth ＠ → choose stage (files + agents menu)
+                const singleAt = text.match(/[@\uFF20]([^\s@\uFF20]*)$/);
                 if (singleAt) {
                   const query = singleAt[1];
                   if (!atPickerOpen) {

@@ -12,11 +12,16 @@ import { HERMES_AGENT_PROVIDER_ID } from '../../shared/hermes-agent.js';
 import { AGY_SDK_PROVIDER_ID } from '../../shared/agy-agent.js';
 
 describe('slash command suggestions', () => {
-  it('opens only for an argument-free slash command at the start of the composer', () => {
+  it('opens only for an argument-free slash command at the start of the composer (including fullwidth ／)', () => {
     expect(matchSlashCommandTrigger('/')).toBe('');
     expect(matchSlashCommandTrigger('/co')).toBe('co');
+    expect(matchSlashCommandTrigger('／')).toBe('');
+    expect(matchSlashCommandTrigger('／co')).toBe('co');
     expect(matchSlashCommandTrigger('/fast ')).toBeNull();
+    expect(matchSlashCommandTrigger('／fast ')).toBeNull();
     expect(matchSlashCommandTrigger('please /co')).toBeNull();
+    expect(matchSlashCommandTrigger('please ／co')).toBeNull();
+    expect(matchSlashCommandTrigger('／／')).toBeNull();
   });
 
   it('combines provider defaults and custom commands with prefix filtering and deduplication', () => {
@@ -92,16 +97,24 @@ describe('slash command suggestions', () => {
 });
 
 describe('quick phrase suggestions', () => {
-  it('opens only when a hash is the first composer character', () => {
+  it('opens only when a hash (or fullwidth ＃) is the first composer character', () => {
     expect(matchQuickPhraseTrigger('#')).toBe('');
     expect(matchQuickPhraseTrigger('#err')).toBe('err');
+    expect(matchQuickPhraseTrigger('＃')).toBe('');
+    expect(matchQuickPhraseTrigger('＃err')).toBe('err');
     expect(matchQuickPhraseTrigger('#1')).toBe('1');
+    expect(matchQuickPhraseTrigger('＃1')).toBe('1');
     expect(matchQuickPhraseTrigger('#1:')).toBeNull();
+    expect(matchQuickPhraseTrigger('＃1:')).toBeNull();
     expect(matchQuickPhraseTrigger('#1:(/tmp/upload.png)')).toBeNull();
+    expect(matchQuickPhraseTrigger('＃1:(/tmp/upload.png)')).toBeNull();
     expect(matchQuickPhraseTrigger('#12:(C:\\Users\\me\\upload.png)')).toBeNull();
     expect(matchQuickPhraseTrigger('please #err')).toBeNull();
+    expect(matchQuickPhraseTrigger('please ＃err')).toBeNull();
     expect(matchQuickPhraseTrigger(' #err')).toBeNull();
+    expect(matchQuickPhraseTrigger(' ＃err')).toBeNull();
     expect(matchQuickPhraseTrigger('#err\nnext')).toBeNull();
+    expect(matchQuickPhraseTrigger('＃err\nnext')).toBeNull();
     expect(matchQuickPhraseTrigger('!err')).toBeNull();
   });
 
@@ -112,11 +125,15 @@ describe('quick phrase suggestions', () => {
 });
 
 describe('model command suggestions', () => {
-  it('opens the second level only for a leading /model command with a space', () => {
+  it('opens the second level only for a leading /model or ／model command with a space', () => {
     expect(matchModelCommandTrigger('/model ')).toBe('');
     expect(matchModelCommandTrigger('/MODEL gpt')).toBe('gpt');
+    expect(matchModelCommandTrigger('／model ')).toBe('');
+    expect(matchModelCommandTrigger('／MODEL gpt')).toBe('gpt');
     expect(matchModelCommandTrigger('text /model ')).toBeNull();
+    expect(matchModelCommandTrigger('text ／model ')).toBeNull();
     expect(matchModelCommandTrigger('/model')).toBeNull();
+    expect(matchModelCommandTrigger('／model')).toBeNull();
   });
 
   it('filters the current supported model list without duplicates', () => {

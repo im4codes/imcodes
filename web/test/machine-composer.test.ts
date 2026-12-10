@@ -63,6 +63,25 @@ describe('matchInlineMachineTrigger (8.3)', () => {
     expect(matchInlineMachineTrigger(`……${maxQuery}`)).toBe(maxQuery);
     expect(matchInlineMachineTrigger(`……${maxQuery}y`)).toBeNull();
   });
+  it('opens on fullwidth `＾` (\\uFF3E) and CJK-adjacent `^`/`＾`, while rejecting double carets and mid-word ASCII', () => {
+    expect(matchInlineMachineTrigger('＾')).toBe('');
+    expect(matchInlineMachineTrigger('run ＾win')).toBe('win');
+    expect(matchInlineMachineTrigger('看看＾win')).toBe('win');
+    expect(matchInlineMachineTrigger('请看，＾win')).toBe('win');
+    expect(matchInlineMachineTrigger('查看\n＾node_01.prod')).toBe('node_01.prod');
+    expect(matchInlineMachineTrigger('看看^win')).toBe('win');
+    expect(matchInlineMachineTrigger('请看，^win')).toBe('win');
+
+    expect(matchInlineMachineTrigger('foo＾bar')).toBeNull();
+    expect(matchInlineMachineTrigger('a＾')).toBeNull();
+    expect(matchInlineMachineTrigger('＾＾')).toBeNull();
+    expect(matchInlineMachineTrigger('go ＾＾')).toBeNull();
+    expect(matchInlineMachineTrigger('看看＾＾')).toBeNull();
+    expect(matchInlineMachineTrigger('看看^＾')).toBeNull();
+    expect(matchInlineMachineTrigger('看看＾^')).toBeNull();
+    expect(matchInlineMachineTrigger('＾win now')).toBeNull();
+    expect(matchInlineMachineTrigger('＾＾(win)')).toBeNull();
+  });
 });
 
 describe('isInlineMachineQueryPaste', () => {
@@ -77,6 +96,7 @@ describe('isInlineMachineQueryPaste', () => {
     expect(isInlineMachineQueryPaste('hello ^offline')).toBe(false);
     expect(isInlineMachineQueryPaste('hello\n^offline')).toBe(false);
     expect(isInlineMachineQueryPaste('^offline')).toBe(false);
+    expect(isInlineMachineQueryPaste('＾offline')).toBe(false);
     expect(isInlineMachineQueryPaste('……offline')).toBe(false);
     expect(isInlineMachineQueryPaste('^^(1234567890)-(Foo)')).toBe(false);
     expect(isInlineMachineQueryPaste('x'.repeat(MACHINE_REF_NAME_MAX + 1))).toBe(false);
@@ -93,6 +113,13 @@ describe('stripInlineMachineTrigger (8.3)', () => {
     expect(stripInlineMachineTrigger('……vm')).toBe('');
     expect(stripInlineMachineTrigger('查看 ……vm-97')).toBe('查看 ');
     expect(stripInlineMachineTrigger('部署到 ……山东')).toBe('部署到 ');
+  });
+  it('removes trailing fullwidth `＾query` and CJK-adjacent `^query` / `＾query` while keeping boundary characters', () => {
+    expect(stripInlineMachineTrigger('＾')).toBe('');
+    expect(stripInlineMachineTrigger('run ＾wi')).toBe('run ');
+    expect(stripInlineMachineTrigger('看看＾wi')).toBe('看看');
+    expect(stripInlineMachineTrigger('请看，＾win')).toBe('请看，');
+    expect(stripInlineMachineTrigger('看看^wi')).toBe('看看');
   });
   it('leaves text without a trailing trigger unchanged', () => {
     expect(stripInlineMachineTrigger('plain text')).toBe('plain text');

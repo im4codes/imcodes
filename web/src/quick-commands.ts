@@ -76,18 +76,18 @@ export function getDefaultQuickCommands(agentType: string): string[] {
 }
 
 /**
- * Match a slash command being typed as the entire composer value. Arguments
- * close the picker; commands that include arguments (for example `/fast on`)
- * are selected from the candidate list as one complete value.
+ * Match a slash command (`/` or fullwidth `／` `\uFF0F`) being typed as the entire
+ * composer value. Arguments close the picker; commands that include arguments
+ * (for example `/fast on`) are selected from the candidate list as one complete value.
  */
 export function matchSlashCommandTrigger(text: string): string | null {
-  const match = /^\/([^\s/]*)$/u.exec(text);
+  const match = /^[/\uFF0F]([^\s/\uFF0F]*)$/u.exec(text);
   return match ? match[1] : null;
 }
 
-/** Match a quick phrase query only when `#` is the first composer character. */
+/** Match a quick phrase query only when `#` or fullwidth `＃` (`\uFF03`) is the first composer character. */
 export function matchQuickPhraseTrigger(text: string): string | null {
-  const match = /^#([^\r\n]*)$/u.exec(text);
+  const match = /^[#\uFF03]([^\r\n]*)$/u.exec(text);
   if (!match) return null;
   const query = match[1];
   // Composer attachments use `#<sequence>:(<path>)`. A colon-bearing partial
@@ -96,9 +96,9 @@ export function matchQuickPhraseTrigger(text: string): string | null {
   return query;
 }
 
-/** Match the second level of `/model`, including its initial trailing space. */
+/** Match the second level of `/model` or `／model`, including its initial trailing space. */
 export function matchModelCommandTrigger(text: string): string | null {
-  const match = /^\/model\s+([^\r\n]*)$/iu.exec(text);
+  const match = /^[/\uFF0F]model\s+([^\r\n]*)$/iu.exec(text);
   return match ? match[1] : null;
 }
 

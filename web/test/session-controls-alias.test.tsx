@@ -312,6 +312,33 @@ describe('SessionControls — inline ; autocomplete', () => {
     await waitFor(() => expect(target.getAttribute('aria-selected')).toBe('true'));
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' });
   });
+
+  it('opens on fullwidth ； at a word boundary, inserts ;;(name) stripping ；query, and ignores Chinese prose ；', async () => {
+    const origExecCommand = (document as { execCommand?: unknown }).execCommand;
+    const { editor, container, ws } = renderControls();
+    (document as { execCommand?: unknown }).execCommand = vi.fn((commandId: string, _showUI?: boolean, value?: string) => {
+      if (commandId !== 'insertText') return false;
+      editor.textContent = `${editor.textContent ?? ''}${value ?? ''}`;
+      return true;
+    });
+    try {
+      typeInto(editor, '你好；');
+      await new Promise((r) => setTimeout(r, 40));
+      expect(container.querySelector('.controls-alias-picker')).toBeNull();
+
+      typeInto(editor, 'run ；dep');
+      await waitFor(() => expect(container.querySelector('.controls-alias-picker')).toBeTruthy());
+      const deployRow = container.querySelector('[data-alias-name="deploy"]');
+      expect(deployRow).toBeTruthy();
+
+      fireEvent.keyDown(editor, { key: 'Enter' });
+      expect(ws.sendSessionCommandUrgent).not.toHaveBeenCalled();
+      expect(editor.textContent).toBe('run ;;(deploy)');
+      await waitFor(() => expect(container.querySelector('.controls-alias-picker')).toBeNull());
+    } finally {
+      (document as { execCommand?: unknown }).execCommand = origExecCommand;
+    }
+  });
 });
 
 describe('matchInlineAliasTrigger (unit)', () => {
@@ -328,5 +355,11 @@ describe('matchInlineAliasTrigger (unit)', () => {
     expect(matchInlineAliasTrigger('abc;')).toBeNull();    // bare ; glued to a word (no boundary)
     expect(matchInlineAliasTrigger('a ;;x')).toBeNull();   // ;; marker prefix
     expect(matchInlineAliasTrigger(';bad:name')).toBeNull(); // ':' not a name char at tail
+    expect(matchInlineAliasTrigger('你好；')).toBeNull();  // CJK prose semicolon
+    expect(matchInlineAliasTrigger('；；')).toBeNull();   // fullwidth double semicolon
+    expect(matchInlineAliasTrigger(';；')).toBeNull();
+    expect(matchInlineAliasTrigger('；;')).toBeNull();
+    expect(matchInlineAliasTrigger('；dep')).toBe('dep');
+    expect(matchInlineAliasTrigger('hello ；')).toBe('');
   });
 });
