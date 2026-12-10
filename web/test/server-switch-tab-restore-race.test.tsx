@@ -880,4 +880,174 @@ describe('Server switch tab restoration race', () => {
     });
     expect(readServerSession('srv-a')).toBe('deck_a_target');
   }, 15_000);
+
+  it('restores remembered tab over same-project replacement when an unconfirmed cached fallback turns into a hidden worker on WS session_list', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_a_target');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_target');
+    writeServerSession('srv-b', 'deck_b_only');
+
+    let returnToSrvACount = 0;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        returnToSrvACount += 1;
+        if (returnToSrvACount === 1) {
+          return Promise.resolve({
+            sessions: [restRow('deck_p1_brain', 'ProjOne'), restRow('deck_a_target', 'ProjTarget')],
+          });
+        }
+        return Promise.resolve({ sessions: [] });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    await waitForLatestWs(1);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitForLatestWs(2);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Cached fallback was navigable as a legacy brain entry, but live daemon now marks it a hidden worker (role: 'w1')
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_p1_legacy', project: 'ProjOne', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeServerSession('srv-a', 'deck_a_target');
+
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    const wsReturnA = await waitForLatestWs(3);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_p1_legacy')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Authoritative WS session_list marks deck_p1_legacy as hidden worker (`role: 'w1'`) alongside same-project `deck_p1_brain`
+    // AND the user's remembered `deck_a_target` in `ProjTarget` -> MUST restore `deck_a_target`, NOT `deck_p1_brain`!
+    await act(async () => {
+      wsReturnA.connected = true;
+      wsReturnA.emit({
+        type: 'session_list',
+        sessions: [
+          { ...wsRow('deck_p1_legacy', { project: 'ProjOne' }), role: 'w1' },
+          wsRow('deck_p1_brain', { project: 'ProjOne' }),
+          wsRow('deck_a_target', { project: 'ProjTarget' }),
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_a_target');
+  }, 15_000);
+
+  it('restores remembered tab when a pendingDashboardTabCandidate is rejected by authoritative WS session_list', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_a_target');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_a_target');
+
+    let returnToSrvACount = 0;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        returnToSrvACount += 1;
+        if (returnToSrvACount === 1) {
+          return Promise.resolve({
+            sessions: [
+              restRow('deck_a_candidate', 'Candidate'),
+              restRow('deck_a_fallback', 'Fallback'),
+              restRow('deck_a_target', 'Target'),
+            ],
+          });
+        }
+        return Promise.resolve({ sessions: [restRow('deck_a_fallback', 'Fallback')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    const ws1 = await waitForLatestWs(1);
+
+    await act(async () => {
+      ws1.connected = true;
+      ws1.emit({
+        type: 'session_list',
+        sessions: [
+          wsRow('deck_a_candidate', { project: 'Candidate' }),
+          wsRow('deck_a_fallback', { project: 'Fallback' }),
+          wsRow('deck_a_target', { project: 'Target' }),
+        ],
+      });
+    });
+
+    // Click deck_a_target deliberately so it's remembered
+    fireEvent.click(view.getByTestId('tab-pick-deck_a_target'));
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Return to dashboard, then press Ctrl+1 to return targeting deck_a_candidate (which disappeared on daemon)
+    const homeBtn = view.container.querySelector('button[title="common.home"], button[title="Home"]') as HTMLButtonElement;
+    expect(homeBtn).not.toBeNull();
+    fireEvent.click(homeBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')).toBeNull();
+    });
+
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_a_fallback', project: 'Fallback', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+    writeServerSession('srv-a', 'deck_a_target');
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: '1', code: 'Digit1', ctrlKey: true, bubbles: true }));
+    });
+    const wsReturnA = await waitForLatestWs(2);
+
+    // Authoritative WS rejects missing candidate deck_a_candidate -> MUST restore remembered deck_a_target
+    await act(async () => {
+      wsReturnA.connected = true;
+      wsReturnA.emit({
+        type: 'session_list',
+        sessions: [
+          wsRow('deck_a_fallback', { project: 'Fallback' }),
+          wsRow('deck_a_target', { project: 'Target' }),
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_a_target');
+  }, 15_000);
 });

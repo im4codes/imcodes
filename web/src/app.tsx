@@ -7124,6 +7124,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
    * Does nothing once the user has picked a tab on this server this load, so a
    * late list can never override a click.
    */
+  const isUnconfirmedFallbackActive = useCallback((serverId: string | null | undefined): boolean => {
+    if (!serverId) return false;
+    const current = activeSessionRef.current;
+    return Boolean(
+      current
+      && fallbackRestoredSessionRef.current?.serverId === serverId
+      && fallbackRestoredSessionRef.current.sessionName === current
+      && explicitSelectionServerRef.current !== serverId,
+    );
+  }, []);
+
+  const shouldRestoreUnconfirmedOrEmptyTab = useCallback((serverId: string | null | undefined): boolean => (
+    Boolean(serverId) && (!activeSessionRef.current || isUnconfirmedFallbackActive(serverId))
+  ), [isUnconfirmedFallbackActive]);
+
   const restoreLastTabRef = useRef<(serverId: string, navigableNames: readonly string[]) => string | null>(() => null);
   restoreLastTabRef.current = (serverId, navigableNames) => {
     const activePending = pendingNavRef.current;
@@ -10145,12 +10160,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         // If the active top-level session disappeared or is a hidden worker,
         // navigate back to the owning brain session instead of surfacing W1/W2
         // as independent windows.
-        const isUnconfirmedFallback = Boolean(
-          activeSessionRef.current
-          && fallbackRestoredSessionRef.current?.serverId === selectedServerId
-          && fallbackRestoredSessionRef.current.sessionName === activeSessionRef.current
-          && explicitSelectionServerRef.current !== selectedServerId,
-        );
+        const isUnconfirmedFallback = isUnconfirmedFallbackActive(selectedServerId);
         const pendingCandidate = pendingDashboardTabCandidateRef.current;
         if (pendingCandidate && pendingCandidate.serverId === selectedServerId) {
           pendingDashboardTabCandidateRef.current = null;
@@ -10159,13 +10169,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               selectMainSessionTabNavRef.current(pendingCandidate.sessionName);
             }
           } else {
-            if (activeSessionRef.current && !postMergeNavigable.some((s) => s.name === activeSessionRef.current)) {
+            const disappearedActive = Boolean(
+              activeSessionRef.current && !postMergeNavigable.some((s) => s.name === activeSessionRef.current),
+            );
+            if (disappearedActive) {
               setActiveSession(null, { remember: false });
               if (explicitSelectionServerRef.current === selectedServerId) {
                 explicitSelectionServerRef.current = null;
               }
             }
-            if ((!activeSessionRef.current || activeSessionRef.current === pendingCandidate.sessionName) && !selectedShareTarget && !sharedHashRestorePending) {
+            if (
+              (!activeSessionRef.current
+                || disappearedActive
+                || activeSessionRef.current === pendingCandidate.sessionName
+                || isUnconfirmedFallback)
+              && !selectedShareTarget
+              && !sharedHashRestorePending
+            ) {
               restoreLastTabRef.current(selectedServerId, postMergeNavigable.map((s) => s.name));
             }
           }
@@ -10174,10 +10194,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const replacement = hiddenActive
             ? postMergeNavigable.find((s) => s.project === hiddenActive.project)
             : null;
-          if (!replacement && isUnconfirmedFallback && !selectedShareTarget && !sharedHashRestorePending) {
-            setActiveSession(null, { remember: false });
-            restoreLastTabRef.current(selectedServerId, navigableNewSessions.map((s) => s.name));
-          } else {
+          const restoredForFallback = isUnconfirmedFallback
+            && !selectedShareTarget
+            && !sharedHashRestorePending
+            ? restoreLastTabRef.current(selectedServerId, navigableNewSessions.map((s) => s.name))
+            : null;
+          if (!restoredForFallback) {
             setActiveSession(replacement?.name ?? null, { remember: false });
           }
         } else if ((!activeSessionRef.current || isUnconfirmedFallback) && !selectedShareTarget && !sharedHashRestorePending) {
@@ -13261,7 +13283,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         }
         clearPendingTaskPanelCollapse();
         setPendingTaskPanelCollapse(null);
-        if (!activeSessionRef.current) {
+        if (shouldRestoreUnconfirmedOrEmptyTab(selectedServerId)) {
           restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
         }
         return;
@@ -13290,7 +13312,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       clearPendingTaskPanelCollapse();
       setPendingTaskPanelCollapse(null);
-      if (!activeSessionRef.current) {
+      if (shouldRestoreUnconfirmedOrEmptyTab(selectedServerId)) {
         restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
       }
       return;
@@ -13321,7 +13343,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     updatePendingNav(null);
     clearPendingTaskPanelCollapse();
     setPendingTaskPanelCollapse(null);
-    if (selectedServerId && !activeSessionRef.current) {
+    if (selectedServerId && shouldRestoreUnconfirmedOrEmptyTab(selectedServerId)) {
       restoreLastTabRef.current(selectedServerId, navigableMainSessions.map((s) => s.name));
     }
   }, [
@@ -13337,6 +13359,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serversLoaded,
     sessions,
     sessionsLoaded,
+    shouldRestoreUnconfirmedOrEmptyTab,
     subSessions,
     subSessionsAuthoritativelyLoaded,
     updatePendingNav,
@@ -13358,17 +13381,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (
         expired
         && (!expired.serverId || expired.serverId === selectedServerIdRef.current)
-        && !activeSessionRef.current
-        && selectedServerIdRef.current
+        && shouldRestoreUnconfirmedOrEmptyTab(selectedServerIdRef.current)
       ) {
         restoreLastTabRef.current(
-          selectedServerIdRef.current,
+          selectedServerIdRef.current!,
           navigableMainSessionsRef.current.map((s) => s.name),
         );
       }
     }, timeoutMs);
     return () => clearTimeout(timer);
-  }, [pendingNav, updatePendingNav]);
+  }, [pendingNav, shouldRestoreUnconfirmedOrEmptyTab, updatePendingNav]);
 
   const navigateToTargetServerAndSession = useCallback((
     targetServerId?: string | null,
