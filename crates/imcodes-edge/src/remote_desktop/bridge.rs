@@ -308,7 +308,7 @@ impl EdgeRemoteDesktopBridge {
                             "terminal",
                             diag_terminal(
                                 Some(item.connection_generation),
-                                &item.session_id,
+                                Some(&item.session_id),
                                 REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
                                 Some("watchdog_timeout"),
                             ),
@@ -327,7 +327,7 @@ impl EdgeRemoteDesktopBridge {
                     for t in expired_grace {
                         #[cfg(target_os = "windows")]
                         {
-                            let sid = t.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+                            let sid = t.get("sessionId").and_then(|v| v.as_str());
                             log_windows_worker_diag(
                                 &inner,
                                 "terminal",
@@ -1055,7 +1055,7 @@ async fn cleanup_worker_generation_and_fail_sessions_checked(
     for t in terminals {
         #[cfg(target_os = "windows")]
         {
-            let sid = t.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
+            let sid = t.get("sessionId").and_then(|v| v.as_str());
             let treasons = t
                 .get("reason")
                 .and_then(|v| v.as_str())
@@ -1261,10 +1261,57 @@ fn truncate_diag_token(raw: &str) -> String {
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-fn diag_worker_recycled(conn_gen: u64, reason: &str) -> Value {
+fn classify_worker_error_reason(err: &str) -> &'static str {
+    match err {
+        "session_revoked" => "session_revoked",
+        "session_locked" => "session_locked",
+        "protected_desktop" => "protected_desktop",
+        "worker_recycle_timeout" => "worker_recycle_timeout",
+        "worker_cleanup_pending" => "worker_cleanup_pending",
+        "worker_handle_closed" => "worker_handle_closed",
+        "worker_pipe_closed" => "worker_pipe_closed",
+        "hello_timeout" => "hello_timeout",
+        "commit_in_progress" => "commit_in_progress",
+        "access_paused" => "access_paused",
+        "watchdog_timeout" => "watchdog_timeout",
+        "disconnect_grace_expired" => "disconnect_grace_expired",
+        "idle_prepare" => "idle_prepare",
+        "unknown_session" => "unknown_session",
+        "capability_mismatch" => "capability_mismatch",
+        "invalid_state" => "invalid_state",
+        "duplicate_prepare" => "duplicate_prepare",
+        "worker_start_failed" => "worker_start_failed",
+        "worker_send_failed" => "worker_send_failed",
+        _ => "worker_error",
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn classify_terminal_reason(reason: &str) -> &'static str {
+    match reason {
+        "stopped_by_controller" => "stopped_by_controller",
+        "session_stopped" => "session_stopped",
+        "worker_failed" => "worker_failed",
+        "capability_unavailable" => "capability_unavailable",
+        "protected_desktop" => "protected_desktop",
+        "daemon_replaced" => "daemon_replaced",
+        "authority_revoked" => "authority_revoked",
+        "offer_answer_timeout" => "offer_answer_timeout",
+        "prepare_ready_timeout" => "prepare_ready_timeout",
+        "disconnect_grace_expired" => "disconnect_grace_expired",
+        "peer_failed" => "peer_failed",
+        "protocol_error" => "protocol_error",
+        "user_cancelled" => "user_cancelled",
+        "idle_timeout" => "idle_timeout",
+        _ => "terminal_other",
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn diag_worker_recycled(conn_gen: u64, reason: &'static str) -> Value {
     json!({
         "connectionGeneration": conn_gen,
-        "reason": truncate_diag_token(reason),
+        "reason": reason,
     })
 }
 
@@ -1287,7 +1334,7 @@ fn diag_worker_answer(conn_gen: u64, session_id: &str) -> Value {
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn diag_terminal(
     conn_gen: Option<u64>,
-    session_id: &str,
+    session_id: Option<&str>,
     terminal_reason: &str,
     reason: Option<&str>,
 ) -> Value {
@@ -1295,16 +1342,17 @@ fn diag_terminal(
     if let Some(g) = conn_gen {
         obj.insert("connectionGeneration".to_string(), json!(g));
     }
-    obj.insert(
-        "sessionId".to_string(),
-        json!(truncate_diag_token(session_id)),
-    );
+    if let Some(sid) = session_id {
+        if !sid.is_empty() {
+            obj.insert("sessionId".to_string(), json!(truncate_diag_token(sid)));
+        }
+    }
     obj.insert(
         "terminalReason".to_string(),
-        json!(truncate_diag_token(terminal_reason)),
+        json!(classify_terminal_reason(terminal_reason)),
     );
     if let Some(r) = reason {
-        obj.insert("reason".to_string(), json!(truncate_diag_token(r)));
+        obj.insert("reason".to_string(), json!(classify_worker_error_reason(r)));
     }
     Value::Object(obj)
 }
@@ -1312,23 +1360,22 @@ fn diag_terminal(
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 fn diag_validation_rejected(
     conn_gen: Option<u64>,
-    direction: &str,
+    direction: &'static str,
     msg_type: Option<&str>,
-    session_id: Option<&str>,
-    reason: &str,
+    reason: &'static str,
 ) -> Value {
     let mut obj = serde_json::Map::new();
     if let Some(g) = conn_gen {
         obj.insert("connectionGeneration".to_string(), json!(g));
     }
-    obj.insert("direction".to_string(), json!(truncate_diag_token(direction)));
+    obj.insert("direction".to_string(), json!(direction));
     if let Some(mt) = msg_type {
-        obj.insert("msgType".to_string(), json!(truncate_diag_token(mt)));
+        obj.insert(
+            "msgType".to_string(),
+            json!(crate::remote_desktop::sanitize_remote_desktop_log_type(mt)),
+        );
     }
-    if let Some(sid) = session_id {
-        obj.insert("sessionId".to_string(), json!(truncate_diag_token(sid)));
-    }
-    obj.insert("reason".to_string(), json!(truncate_diag_token(reason)));
+    obj.insert("reason".to_string(), json!(reason));
     Value::Object(obj)
 }
 
@@ -1348,7 +1395,7 @@ fn log_windows_ignored_worker_line(inner: &BridgeInner, gen_id: u64, line: &str)
             log_windows_worker_diag(
                 inner,
                 "validation_rejected",
-                diag_validation_rejected(Some(gen_id), "worker_message", None, None, "invalid_json"),
+                diag_validation_rejected(Some(gen_id), "worker_message", None, "invalid_json"),
             );
         }
         Ok(val) => {
@@ -1356,7 +1403,6 @@ fn log_windows_ignored_worker_line(inner: &BridgeInner, gen_id: u64, line: &str)
             if msg_type == Some(REMOTE_DESKTOP_TRAFFIC_WORKER_MSG) {
                 return;
             }
-            let sid = val.get("sessionId").and_then(|v| v.as_str());
             let reason = match validate_daemon_message(&val) {
                 Err(r) => r,
                 Ok(()) => "untracked_or_mismatched_session",
@@ -1364,37 +1410,117 @@ fn log_windows_ignored_worker_line(inner: &BridgeInner, gen_id: u64, line: &str)
             log_windows_worker_diag(
                 inner,
                 "validation_rejected",
-                diag_validation_rejected(Some(gen_id), "worker_message", msg_type, sid, reason),
+                diag_validation_rejected(Some(gen_id), "worker_message", msg_type, reason),
             );
         }
     }
 }
 
+type CommandSendOutcome = Result<bool, Result<String, &'static str>>;
+
+struct PrepareSubmission<'a> {
+    cmd: &'a Value,
+    sid: &'a str,
+    has_prepare_reservation: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_command_under_locks(
+    inner: &Arc<BridgeInner>,
+    core: &mut RemoteDesktopWorkerCore,
+    worker_handle: &WorkerSessionHandle,
+    cmd: &Value,
+    sid: &str,
+    is_prepare: bool,
+    has_prepare_reservation: bool,
+    is_teardown: bool,
+    conn_gen: u64,
+    worker_pid: Option<u32>,
+) -> CommandSendOutcome {
+    if !is_teardown && inner.access_paused.load(Ordering::SeqCst) {
+        Err(Err("access_paused"))
+    } else {
+        match core.track_command(cmd, conn_gen, worker_pid, Instant::now()) {
+            Err(reason) => Err(Err(reason)),
+            Ok(outbound_cmd) => match worker_handle.send(outbound_cmd) {
+                Ok(()) => {
+                    if is_prepare {
+                        inner
+                            .last_prepare_worker_gen
+                            .store(conn_gen, Ordering::Release);
+                    }
+                    if has_prepare_reservation {
+                        Ok(promote_prepare_to_active_synced(inner, sid, core))
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Err(send_err) => {
+                    if has_prepare_reservation {
+                        release_prepare_reservation(inner, sid);
+                    }
+                    Err(Ok(send_err))
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
 async fn ensure_worker_started(
     inner: &Arc<BridgeInner>,
     origin_epoch: u64,
     origin_auth_rx: &watch::Receiver<bool>,
 ) -> Result<(), String> {
+    prepare_or_start_worker_locked(inner, origin_epoch, origin_auth_rx, None)
+        .await
+        .map(|_| ())
+}
+
+async fn prepare_or_start_worker_locked(
+    inner: &Arc<BridgeInner>,
+    origin_epoch: u64,
+    origin_auth_rx: &watch::Receiver<bool>,
+    prepare: Option<PrepareSubmission<'_>>,
+) -> Result<Option<(u64, CommandSendOutcome)>, String> {
     if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
         return Err("session_revoked".to_string());
     }
     {
-        // Consistent short-lock order: worker_handle -> core.
-        // Only fast-reuse a live worker if it is fresh (not yet used by a prior PREPARE)
-        // or still has active sessions; an idle worker that previously served a session
-        // must be recycled cleanly on the next PREPARE.
+        // Fast path: reuse an active worker or an unused fresh worker atomically under
+        // worker_handle -> core -> fence, linearizing worker selection with PREPARE track/send.
         let wh = inner.worker_handle.lock().await;
         if let Some(ref handle) = *wh {
             if !handle.is_closed() {
-                let core = inner.core.lock().await;
+                let mut core = inner.core.lock().await;
+                let cleanups_empty = inner.fence.lock().unwrap().pending_cleanups.is_empty();
                 let is_dirty = inner.last_prepare_worker_gen.load(Ordering::Acquire)
                     == handle.connection_generation;
-                if !is_dirty || !core.active_session_ids().is_empty() {
-                    return Ok(());
+                let has_active = !core.active_session_ids().is_empty();
+                if has_active || (!is_dirty && cleanups_empty) {
+                    if let Some(ref p) = prepare {
+                        let conn_gen = handle.connection_generation;
+                        let worker_pid = handle.worker_pid;
+                        let outcome = send_command_under_locks(
+                            inner,
+                            &mut core,
+                            handle,
+                            p.cmd,
+                            p.sid,
+                            true,
+                            p.has_prepare_reservation,
+                            false,
+                            conn_gen,
+                            worker_pid,
+                        );
+                        return Ok(Some((conn_gen, outcome)));
+                    }
+                    return Ok(None);
                 }
             }
         }
     }
+
     let _guard = inner.start_lock.lock().await;
     if !is_origin_active(inner, origin_epoch, origin_auth_rx) {
         return Err("session_revoked".to_string());
@@ -1403,18 +1529,41 @@ async fn ensure_worker_started(
         let mut wh = inner.worker_handle.lock().await;
         match wh.as_ref() {
             Some(handle) if !handle.is_closed() => {
-                let core = inner.core.lock().await;
+                let mut core = inner.core.lock().await;
+                let cleanups_empty = inner.fence.lock().unwrap().pending_cleanups.is_empty();
                 let is_dirty = inner.last_prepare_worker_gen.load(Ordering::Acquire)
                     == handle.connection_generation;
-                if !is_dirty || !core.active_session_ids().is_empty() {
-                    return Ok(());
+                let has_active = !core.active_session_ids().is_empty();
+                if has_active || (!is_dirty && cleanups_empty) {
+                    if let Some(ref p) = prepare {
+                        let conn_gen = handle.connection_generation;
+                        let worker_pid = handle.worker_pid;
+                        let outcome = send_command_under_locks(
+                            inner,
+                            &mut core,
+                            handle,
+                            p.cmd,
+                            p.sid,
+                            true,
+                            p.has_prepare_reservation,
+                            false,
+                            conn_gen,
+                            worker_pid,
+                        );
+                        return Ok(Some((conn_gen, outcome)));
+                    }
+                    return Ok(None);
                 }
-                let taken = wh.take();
-                if let Some(ref h) = taken {
-                    let mut state = inner.fence.lock().unwrap();
-                    state.pending_cleanups.insert(h.connection_generation);
+                if is_dirty && !has_active {
+                    let taken = wh.take();
+                    if let Some(ref h) = taken {
+                        let mut state = inner.fence.lock().unwrap();
+                        state.pending_cleanups.insert(h.connection_generation);
+                    }
+                    taken
+                } else {
+                    None
                 }
-                taken
             }
             _ => None,
         }
@@ -1429,7 +1578,12 @@ async fn ensure_worker_started(
         );
         #[cfg(not(target_os = "windows"))]
         let _ = recycled_gen;
-        let _ = finalize_taken_worker_cleanup(inner, idle_handle, false).await;
+        if !finalize_taken_worker_cleanup(inner, idle_handle, true).await {
+            return Err("worker_recycle_timeout".to_string());
+        }
+    }
+    if !inner.fence.lock().unwrap().pending_cleanups.is_empty() {
+        return Err("worker_cleanup_pending".to_string());
     }
 
     let gen_id = inner.conn_gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1462,22 +1616,41 @@ async fn ensure_worker_started(
     };
 
     *inner.worker_nonce.lock().await = nonce;
-    {
-        // Hold worker_handle -> core across initial access_state publish + handle install
-        // so pause/resume transitions cannot split between reading access_paused and registering handle.
+    let prep_result = {
+        // Hold worker_handle -> core across initial access_state publish, handle install,
+        // and atomic PREPARE admission (if any) so neither pause nor another PREPARE
+        // can interleave between handle installation and track/send.
         let mut wh = inner.worker_handle.lock().await;
-        let paused_now = {
-            let _core = inner.core.lock().await;
-            inner.access_paused.load(Ordering::SeqCst)
-        };
+        let mut core = inner.core.lock().await;
+        let paused_now = inner.access_paused.load(Ordering::SeqCst);
         if paused_now {
             let _ = handle.send(json!({
                 "type": REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG,
                 "paused": true,
             }));
         }
+        let conn_gen = handle.connection_generation;
+        let worker_pid = handle.worker_pid;
         *wh = Some(handle);
-    }
+        prepare.as_ref().map(|p| {
+            let h = wh.as_ref().expect("worker handle just installed");
+            (
+                conn_gen,
+                send_command_under_locks(
+                    inner,
+                    &mut core,
+                    h,
+                    p.cmd,
+                    p.sid,
+                    true,
+                    p.has_prepare_reservation,
+                    false,
+                    conn_gen,
+                    worker_pid,
+                ),
+            )
+        })
+    };
 
     let inner_ev = Arc::clone(inner);
     tokio::spawn(async move {
@@ -1517,7 +1690,7 @@ async fn ensure_worker_started(
                                     log_windows_worker_diag(
                                         &inner_ev,
                                         "terminal",
-                                        diag_terminal(Some(gen_id), fsid, freason, None),
+                                        diag_terminal(Some(gen_id), Some(fsid), freason, None),
                                     );
                                 }
                             }
@@ -1580,7 +1753,7 @@ async fn ensure_worker_started(
         }
     });
 
-    Ok(())
+    Ok(prep_result)
 }
 
 async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionItem) {
@@ -1625,7 +1798,7 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                 "terminal",
                 diag_terminal(
                     None,
-                    &sid,
+                    Some(&sid),
                     REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
                     None,
                 ),
@@ -1657,7 +1830,7 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
             "terminal",
             diag_terminal(
                 None,
-                &sid,
+                Some(&sid),
                 REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
                 Some("access_paused"),
             ),
@@ -1678,62 +1851,36 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
         return;
     }
 
-    if msg_type == REMOTE_DESKTOP_MSG_PREPARE {
-        if let Err(err) = ensure_worker_started(inner, item.origin_epoch, &item.origin_auth_rx).await {
-            if item.has_prepare_reservation {
-                release_prepare_reservation(inner, &sid);
-            }
-            if err != "session_revoked" {
-                #[cfg(target_os = "windows")]
-                log_windows_worker_diag(
-                    inner,
-                    "terminal",
-                    diag_terminal(None, &sid, REMOTE_DESKTOP_TERMINAL_WORKER_FAILED, Some(&err)),
-                );
-                send_to_origin_if_active(
-                    inner,
-                    item.origin_epoch,
-                    &item.origin_auth_rx,
-                    &item.origin_out_tx,
-                    make_terminal_message(
-                        &rid,
-                        &sid,
-                        &cap,
-                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                        Some(&err),
-                    ),
-                );
-            }
-            return;
-        }
-    }
-
-    if !is_origin_active(inner, item.origin_epoch, &item.origin_auth_rx) {
-        if item.has_prepare_reservation {
-            release_prepare_reservation(inner, &sid);
-        }
-        return;
-    }
-
-    let worker_handle = {
-        let guard = inner.worker_handle.lock().await;
-        match guard.as_ref() {
-            Some(h) if !h.is_closed() => h.clone(),
-            _ => {
+    let (conn_gen, send_outcome) = if msg_type == REMOTE_DESKTOP_MSG_PREPARE {
+        match prepare_or_start_worker_locked(
+            inner,
+            item.origin_epoch,
+            &item.origin_auth_rx,
+            Some(PrepareSubmission {
+                cmd: &cmd,
+                sid: &sid,
+                has_prepare_reservation: item.has_prepare_reservation,
+            }),
+        )
+        .await
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
                 if item.has_prepare_reservation {
                     release_prepare_reservation(inner, &sid);
                 }
-                if !is_teardown {
+                return;
+            }
+            Err(err) => {
+                if item.has_prepare_reservation {
+                    release_prepare_reservation(inner, &sid);
+                }
+                if err != "session_revoked" {
                     #[cfg(target_os = "windows")]
                     log_windows_worker_diag(
                         inner,
                         "terminal",
-                        diag_terminal(
-                            None,
-                            &sid,
-                            REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                            Some("worker_handle_closed"),
-                        ),
+                        diag_terminal(None, Some(&sid), REMOTE_DESKTOP_TERMINAL_WORKER_FAILED, Some(&err)),
                     );
                     send_to_origin_if_active(
                         inner,
@@ -1745,50 +1892,64 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                             &sid,
                             &cap,
                             REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
-                            None,
+                            Some(classify_worker_error_reason(&err)),
                         ),
                     );
                 }
                 return;
             }
         }
-    };
-    let conn_gen = worker_handle.connection_generation;
-    let worker_pid = worker_handle.worker_pid;
-
-    // Keep `core` locked across pause admission check, `track_command`, `worker_handle.send`,
-    // and fence promotion so `set_paused(true)` and `PREPARE` admission are strictly linearized.
-    // Reservation release is handled once per failure arm in `match send_outcome` below.
-    let send_outcome = {
-        let mut core = inner.core.lock().await;
-        if !is_teardown && inner.access_paused.load(Ordering::SeqCst) {
-            Err(Err("access_paused"))
-        } else {
-            match core.track_command(&cmd, conn_gen, worker_pid, Instant::now()) {
-                Err(reason) => Err(Err(reason)),
-                Ok(outbound_cmd) => match worker_handle.send(outbound_cmd) {
-                    Ok(()) => {
-                        if msg_type == REMOTE_DESKTOP_MSG_PREPARE {
-                            inner
-                                .last_prepare_worker_gen
-                                .store(conn_gen, Ordering::Release);
-                        }
-                        if item.has_prepare_reservation {
-                            let promoted = promote_prepare_to_active_synced(inner, &sid, &core);
-                            Ok(promoted)
-                        } else {
-                            Ok(true)
-                        }
-                    }
-                    Err(send_err) => {
-                        if item.has_prepare_reservation {
-                            release_prepare_reservation(inner, &sid);
-                        }
-                        Err(Ok(send_err))
-                    }
-                },
+    } else {
+        let wh = inner.worker_handle.lock().await;
+        let Some(handle) = wh.as_ref().filter(|h| !h.is_closed()) else {
+            drop(wh);
+            if item.has_prepare_reservation {
+                release_prepare_reservation(inner, &sid);
             }
-        }
+            if !is_teardown {
+                #[cfg(target_os = "windows")]
+                log_windows_worker_diag(
+                    inner,
+                    "terminal",
+                    diag_terminal(
+                        None,
+                        Some(&sid),
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        Some("worker_handle_closed"),
+                    ),
+                );
+                send_to_origin_if_active(
+                    inner,
+                    item.origin_epoch,
+                    &item.origin_auth_rx,
+                    &item.origin_out_tx,
+                    make_terminal_message(
+                        &rid,
+                        &sid,
+                        &cap,
+                        REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+                        None,
+                    ),
+                );
+            }
+            return;
+        };
+        let conn_gen = handle.connection_generation;
+        let worker_pid = handle.worker_pid;
+        let mut core = inner.core.lock().await;
+        let outcome = send_command_under_locks(
+            inner,
+            &mut core,
+            handle,
+            &cmd,
+            &sid,
+            false,
+            item.has_prepare_reservation,
+            is_teardown,
+            conn_gen,
+            worker_pid,
+        );
+        (conn_gen, outcome)
     };
 
     match send_outcome {
@@ -1806,7 +1967,7 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                     "terminal",
                     diag_terminal(
                         Some(conn_gen),
-                        &sid,
+                        Some(&sid),
                         REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
                         Some("commit_in_progress"),
                     ),
@@ -1839,7 +2000,6 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                         Some(conn_gen),
                         "track_command",
                         Some(msg_type),
-                        Some(&sid),
                         reason,
                     ),
                 );
@@ -1854,7 +2014,7 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                 log_windows_worker_diag(
                     inner,
                     "terminal",
-                    diag_terminal(Some(conn_gen), &sid, term_reason, Some(reason)),
+                    diag_terminal(Some(conn_gen), Some(&sid), term_reason, Some(reason)),
                 );
                 send_to_origin_if_active(
                     inner,
@@ -1882,7 +2042,7 @@ async fn process_session_command(inner: &Arc<BridgeInner>, item: QueuedSessionIt
                 log_windows_worker_diag(
                     inner,
                     "terminal",
-                    diag_terminal(Some(conn_gen), &sid, term_reason, Some(&err)),
+                    diag_terminal(Some(conn_gen), Some(&sid), term_reason, Some(&err)),
                 );
                 send_to_origin_if_active(
                     inner,
@@ -2721,7 +2881,6 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
                     None,
                     "daemon_command",
                     Some(msg_type),
-                    payload.get("sessionId").and_then(|v| v.as_str()),
                     reason,
                 ),
             );
@@ -2732,7 +2891,6 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             if let Some(term) = protocol_error_terminal(payload) {
                 #[cfg(target_os = "windows")]
                 {
-                    let term_sid = term.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
                     let term_reason = term
                         .get("reason")
                         .and_then(|v| v.as_str())
@@ -2740,7 +2898,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
                     log_windows_worker_diag(
                         &self.inner,
                         "terminal",
-                        diag_terminal(None, term_sid, term_reason, Some(reason)),
+                        diag_terminal(None, None, term_reason, Some(reason)),
                     );
                 }
                 send_to_origin_if_active(&self.inner, origin_epoch, auth_rx, out_tx, term);
@@ -2759,7 +2917,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
                 "terminal",
                 diag_terminal(
                     None,
-                    &sid,
+                    Some(&sid),
                     REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
                     Some("access_paused"),
                 ),
@@ -2786,7 +2944,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
                 "terminal",
                 diag_terminal(
                     None,
-                    &sid,
+                    Some(&sid),
                     REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
                     Some("commit_in_progress"),
                 ),
@@ -2940,6 +3098,28 @@ mod tests {
         ) -> Self {
             self.recorded_commands = Some(recorded_commands);
             self
+        }
+
+        fn clone_with_hold(&self, hold_rx: watch::Receiver<bool>) -> Self {
+            Self {
+                seen_order: Arc::clone(&self.seen_order),
+                capabilities: Arc::clone(&self.capabilities),
+                spawn_count: Arc::clone(&self.spawn_count),
+                auto_emit_terminal_on_stop: self.auto_emit_terminal_on_stop,
+                hold_close_rx: Some(hold_rx),
+                recorded_commands: self.recorded_commands.clone(),
+            }
+        }
+
+        fn clone_with_recorded(&self, rec: Arc<StdMutex<Vec<Value>>>) -> Self {
+            Self {
+                seen_order: Arc::clone(&self.seen_order),
+                capabilities: Arc::clone(&self.capabilities),
+                spawn_count: Arc::clone(&self.spawn_count),
+                auto_emit_terminal_on_stop: self.auto_emit_terminal_on_stop,
+                hold_close_rx: self.hold_close_rx.clone(),
+                recorded_commands: Some(rec),
+            }
         }
     }
 
@@ -6463,23 +6643,349 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn idle_recycle_waits_for_confirmed_worker_exit_before_spawning_and_recovers_after_exit() {
+        let dir = std::env::temp_dir().join(format!("rd_br_stubborn_rec_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let (release_tx, release_rx) = watch::channel(false);
+        let seen_order = Arc::new(StdMutex::new(Vec::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+
+        // Hold only the first worker generation on close so recycle confirmation times out.
+        struct HoldFirstCloseLauncher {
+            inner: DuplexTestLauncher,
+            release_rx: watch::Receiver<bool>,
+        }
+        impl WorkerLauncher for HoldFirstCloseLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                if connection_generation == 1 {
+                    let mut hold = self.inner.clone_with_hold(self.release_rx.clone());
+                    hold.auto_emit_terminal_on_stop = true;
+                    Box::pin(async move {
+                        hold.start_worker(connection_generation, event_tx).await
+                    })
+                } else {
+                    self.inner.start_worker(connection_generation, event_tx)
+                }
+            }
+            fn runtime_capabilities(&self) -> Vec<String> {
+                self.inner.runtime_capabilities()
+            }
+        }
+
+        let launcher = Arc::new(HoldFirstCloseLauncher {
+            inner: DuplexTestLauncher::new(
+                Arc::clone(&seen_order),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::clone(&spawn_count),
+            ),
+            release_rx,
+        });
+        let mut bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        bridge
+            .set_upgrade_shutdown_timeouts_for_test(
+                Duration::from_millis(20),
+                Duration::from_millis(30),
+            )
+            .await;
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_stub_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m1["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_stub_1",
+                "sessionId": "sid_stub_1",
+                "capability": sample_cap(),
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t1 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t1["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+
+        // Next PREPARE attempts to recycle gen1 while gen1 refuses to close -> must fail closed
+        // with worker_recycle_timeout and MUST NOT spawn gen2 prematurely.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_stub_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t2 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t2["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(t2["sessionId"], "sid_stub_2");
+        assert_eq!(t2["reason"], REMOTE_DESKTOP_TERMINAL_WORKER_FAILED);
+        assert_eq!(t2["detail"], "worker_recycle_timeout");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+        assert!(bridge.is_upgrade_blocked());
+        assert!(bridge.inner.fence.lock().unwrap().pending_cleanups.contains(&1));
+
+        // Another PREPARE while gen1 exit is still unconfirmed also stays gated without spawning.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_stub_3"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t3 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t3["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert_eq!(t3["detail"], "worker_cleanup_pending");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 1);
+
+        // Once gen1 confirms exit, background reaper clears pending_cleanups and retry succeeds.
+        let _ = release_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while bridge.is_upgrade_blocked() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("sid_stub_4"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m4 = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m4["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+        assert_eq!(m4["sessionId"], "sid_stub_4");
+        assert_eq!(spawn_count.load(Ordering::Acquire), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_prepare_and_terminal_linearize_without_sending_to_recycled_or_reusing_idle_worker() {
+        let dir = std::env::temp_dir().join(format!("rd_br_lin_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let gen1_cmds = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let gen2_cmds = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let spawn_count = Arc::new(AtomicUsize::new(0));
+        let gen2_start_entered = Arc::new(tokio::sync::Notify::new());
+        let allow_gen2_start = Arc::new(tokio::sync::Notify::new());
+
+        struct GenTrackingLauncher {
+            inner: DuplexTestLauncher,
+            gen1_cmds: Arc<StdMutex<Vec<Value>>>,
+            gen2_cmds: Arc<StdMutex<Vec<Value>>>,
+            gen2_start_entered: Arc<tokio::sync::Notify>,
+            allow_gen2_start: Arc<tokio::sync::Notify>,
+        }
+        impl WorkerLauncher for GenTrackingLauncher {
+            fn start_worker(
+                &self,
+                connection_generation: u64,
+                event_tx: mpsc::UnboundedSender<WorkerEvent>,
+            ) -> crate::remote_desktop::ipc::BoxFuture<
+                '_,
+                Result<(WorkerSessionHandle, Option<String>), String>,
+            > {
+                let mut child = self.inner.clone_with_recorded(if connection_generation == 1 {
+                    Arc::clone(&self.gen1_cmds)
+                } else {
+                    Arc::clone(&self.gen2_cmds)
+                });
+                child.auto_emit_terminal_on_stop = true;
+                if connection_generation == 2 {
+                    let entered = Arc::clone(&self.gen2_start_entered);
+                    let allow = Arc::clone(&self.allow_gen2_start);
+                    Box::pin(async move {
+                        entered.notify_one();
+                        allow.notified().await;
+                        child.start_worker(connection_generation, event_tx).await
+                    })
+                } else {
+                    Box::pin(async move {
+                        child.start_worker(connection_generation, event_tx).await
+                    })
+                }
+            }
+            fn runtime_capabilities(&self) -> Vec<String> {
+                self.inner.runtime_capabilities()
+            }
+        }
+
+        let launcher = Arc::new(GenTrackingLauncher {
+            inner: DuplexTestLauncher::new(
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::new(StdMutex::new(Vec::new())),
+                Arc::clone(&spawn_count),
+            ),
+            gen1_cmds: Arc::clone(&gen1_cmds),
+            gen2_cmds: Arc::clone(&gen2_cmds),
+            gen2_start_entered: Arc::clone(&gen2_start_entered),
+            allow_gen2_start: Arc::clone(&allow_gen2_start),
+        });
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            true,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        // Session s_old runs and finishes on gen 1 -> gen 1 is now warm/idle/dirty.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_old"),
+            &out_tx,
+            &auth_rx,
+        ));
+        let m_old = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(m_old["sessionId"], "s_old");
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_STOP,
+            &json!({
+                "type": REMOTE_DESKTOP_MSG_STOP,
+                "requestId": "req_stop_old",
+                "sessionId": "s_old",
+                "capability": sample_cap(),
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let t_old = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t_old["type"], REMOTE_DESKTOP_MSG_TERMINAL);
+        assert!(bridge.inner.core.lock().await.active_session_ids().is_empty());
+
+        // Dispatch concurrent PREPARE s_new_1 (triggers recycle + slow gen 2 startup)
+        // and immediately dispatch concurrent PREPARE s_new_2 while gen 2 is starting.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_new_1"),
+            &out_tx,
+            &auth_rx,
+        ));
+        gen2_start_entered.notified().await;
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_MSG_PREPARE,
+            &make_prepare("s_new_2"),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        allow_gen2_start.notify_one();
+
+        let mut ready_sids = HashSet::new();
+        for _ in 0..2 {
+            let msg = tokio::time::timeout(Duration::from_secs(2), out_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg["type"], REMOTE_DESKTOP_MSG_MODE_STATE);
+            ready_sids.insert(msg["sessionId"].as_str().unwrap().to_string());
+        }
+        assert_eq!(
+            ready_sids,
+            HashSet::from(["s_new_1".to_string(), "s_new_2".to_string()])
+        );
+        assert_eq!(
+            spawn_count.load(Ordering::Acquire),
+            2,
+            "concurrent PREPAREs must share the newly spawned gen2 without spawning gen3"
+        );
+
+        let g1_prepares: Vec<String> = gen1_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == REMOTE_DESKTOP_MSG_PREPARE)
+            .filter_map(|c| c["sessionId"].as_str().map(str::to_string))
+            .collect();
+        let g2_prepares: HashSet<String> = gen2_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == REMOTE_DESKTOP_MSG_PREPARE)
+            .filter_map(|c| c["sessionId"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(g1_prepares, vec!["s_old".to_string()]);
+        assert_eq!(
+            g2_prepares,
+            HashSet::from(["s_new_1".to_string(), "s_new_2".to_string()])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn diagnostic_event_payloads_omit_sensitive_fields_and_bound_tokens() {
-        let oversized_sid = format!("sess_{}\nsecret", "x".repeat(200));
+        let oversized_sid = format!("sess_{}\nsecret_cap_leak", "x".repeat(200));
+        let secret_unknown_type = "remote_desktop.secret_type_token_leak";
+        let secret_err = "raw_dynamic_error_secret_token_999";
         let samples = vec![
             diag_worker_recycled(1, "idle_prepare"),
             diag_prepare_sent(2, &oversized_sid),
             diag_worker_answer(2, "sid_ans"),
-            diag_terminal(Some(2), "sid_term", "stopped_by_controller", Some("detail_code")),
+            diag_terminal(Some(2), Some("sid_term"), secret_err, Some(secret_err)),
+            diag_terminal(None, None, "protocol_error", Some("prepare_shape")),
             diag_validation_rejected(
                 Some(2),
                 "worker_message",
-                Some(REMOTE_DESKTOP_MSG_ANSWER),
-                Some(&oversized_sid),
-                "invalid_payload",
+                Some(secret_unknown_type),
+                "answer_shape",
             ),
         ];
-        for payload in samples {
+        for payload in &samples {
             let obj = payload.as_object().unwrap();
             for forbidden in ["capability", "sdp", "iceServers", "username", "credential", "nonce", "token"] {
                 assert!(!obj.contains_key(forbidden), "must omit sensitive key {forbidden}");
@@ -6489,6 +6995,18 @@ mod tests {
                 assert!(!sid.contains('\n'));
             }
         }
+        let rej_str = samples[5].to_string();
+        assert!(!rej_str.contains("secret_type_token_leak"));
+        assert!(rej_str.contains("unknown_remote_desktop"));
+        assert!(!rej_str.contains("sessionId"));
+
+        let term_secret_str = samples[3].to_string();
+        assert!(!term_secret_str.contains(secret_err));
+        assert!(term_secret_str.contains("terminal_other"));
+        assert!(term_secret_str.contains("worker_error"));
+
+        let term_rejected_str = samples[4].to_string();
+        assert!(!term_rejected_str.contains("sessionId"));
     }
 
     #[cfg(target_os = "windows")]
@@ -6518,6 +7036,8 @@ mod tests {
         bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
 
         let cap = "secret_capability_token_value_should_never_log";
+        let rejected_sid_secret = "sid_secret_leak_payload_987";
+        let rejected_type_secret = "remote_desktop.secret_type_cmd_leak_654";
         let mut prep1 = make_prepare("sid_diag_1");
         prep1["capability"] = json!(cap);
         prep1["iceServers"] = json!([{
@@ -6557,12 +7077,28 @@ mod tests {
         let term = tokio::time::timeout(Duration::from_secs(3), out_rx.recv()).await.unwrap().unwrap();
         assert_eq!(term["type"], REMOTE_DESKTOP_MSG_TERMINAL);
 
-        // Invalid daemon command triggers validation_rejected
+        // Rejected malformed PREPARE carrying unverified secret sessionId + cap
         assert!(bridge.dispatch_command(
             REMOTE_DESKTOP_MSG_PREPARE,
             &json!({
                 "type": REMOTE_DESKTOP_MSG_PREPARE,
-                "sessionId": "sid_bad",
+                "requestId": "req_bad_1",
+                "sessionId": rejected_sid_secret,
+                "capability": cap,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let _ = tokio::time::timeout(Duration::from_secs(2), out_rx.recv()).await.unwrap().unwrap();
+
+        // Rejected unknown command type carrying secret type & sessionId
+        assert!(bridge.dispatch_command(
+            rejected_type_secret,
+            &json!({
+                "type": rejected_type_secret,
+                "requestId": "req_bad_2",
+                "sessionId": rejected_sid_secret,
+                "capability": cap,
             }),
             &out_tx,
             &auth_rx,
@@ -6584,8 +7120,11 @@ mod tests {
         ] {
             assert!(log_text.contains(expected_event), "missing {expected_event} in {log_text}");
         }
+        assert!(log_text.contains("unknown_remote_desktop"));
         for forbidden_secret in [
             cap,
+            rejected_sid_secret,
+            rejected_type_secret,
             "turn_user_secret",
             "turn_cred_secret",
             "v=0-secret-offer-sdp",
