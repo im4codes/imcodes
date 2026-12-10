@@ -184,6 +184,7 @@ describe('MachineTerminalPanel', () => {
   afterEach(() => {
     vi.useRealTimers();
     cleanup();
+    document.getElementById('splash')?.remove();
     vi.restoreAllMocks();
   });
 
@@ -541,5 +542,33 @@ describe('MachineTerminalPanel', () => {
     );
     await waitFor(() => expect(screen.getByTestId('machine-terminal-standalone')).toBeTruthy());
     expect(listControllableMachinesMock).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it('dismisses #splash immediately on MachineTerminalStandalone mount', async () => {
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    splash.textContent = 'INITIALIZING';
+    document.body.appendChild(splash);
+    expect(document.getElementById('splash')).toBeTruthy();
+
+    // Keep listControllableMachines pending to verify #splash is dismissed on first layout
+    // before machine loading finishes (so loading/error UI is never covered by #splash).
+    let resolveMachines: ((items: MachineListItem[]) => void) | null = null;
+    listControllableMachinesMock.mockReturnValueOnce(
+      new Promise<MachineListItem[]>((resolve) => {
+        resolveMachines = resolve;
+      }),
+    );
+
+    render(<MachineTerminalStandalone serverId="srv-splash" />);
+
+    expect(document.getElementById('splash')).toBeNull();
+    expect(screen.getByTestId('machine-terminal-standalone-loading')).toBeTruthy();
+
+    await act(async () => {
+      resolveMachines?.([makeMachine('srv-splash', 'Splash Check Host')]);
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-standalone')).toBeTruthy());
+    expect(document.getElementById('splash')).toBeNull();
   });
 });

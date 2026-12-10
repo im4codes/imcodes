@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import type { MachineTerminalShell } from '@shared/machine-terminal.js';
 import { listControllableMachines, type MachineListItem } from '../api/machines.js';
@@ -6,6 +6,7 @@ import {
   canOpenMachineTerminal,
   resolveMachineTerminalDisabledReason,
 } from '../controlled-node-terminal.js';
+import { dismissHtmlSplashForDirectEntry } from '../html-splash.js';
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { MachineTerminalSession } from './MachineTerminalPanel.js';
 
@@ -26,6 +27,12 @@ export function MachineTerminalStandalone({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isMobile, setIsMobile] = useState(() => isMobileDevice());
+  const translateRef = useRef(t);
+  translateRef.current = t;
+
+  useLayoutEffect(() => {
+    dismissHtmlSplashForDirectEntry();
+  }, []);
 
   useEffect(() => subscribeDeviceLayoutChange(() => {
     setIsMobile(isMobileDevice());
@@ -44,24 +51,24 @@ export function MachineTerminalStandalone({
         : found;
       if (!scopedMachine) {
         setMachine(null);
-        setError(t('machine_terminal.node_not_found', {
+        setError(translateRef.current('machine_terminal.node_not_found', {
           defaultValue: 'Controlled node not found or inaccessible.',
         }));
       } else if (!canOpenMachineTerminal(scopedMachine)) {
         setMachine(scopedMachine);
-        setError(resolveMachineTerminalDisabledReason(scopedMachine, t));
+        setError(resolveMachineTerminalDisabledReason(scopedMachine, translateRef.current));
       } else {
         setMachine(scopedMachine);
       }
     } catch (err) {
       setMachine(null);
-      setError(err instanceof Error && err.message ? err.message : t('machine_terminal.load_failed', {
+      setError(err instanceof Error && err.message ? err.message : translateRef.current('machine_terminal.load_failed', {
         defaultValue: 'Failed to load controlled node information.',
       }));
     } finally {
       setLoading(false);
     }
-  }, [accountUserId, serverId, t]);
+  }, [accountUserId, serverId]);
 
   useEffect(() => {
     void loadMachine();
