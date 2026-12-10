@@ -1,3 +1,4 @@
+import { ConfirmButton } from './ConfirmButton.js';
 import { MachineGroupTabs } from './MachineGroupTabs.js';
 import { createPortal } from 'preact/compat';
 import {
@@ -1290,7 +1291,6 @@ export function ControlledNodesPanel({
       && (explicitWithRemoteDesktop ?? linuxX64WithRemoteDesktop);
     const key = artifactEditionKey(target, withRemoteDesktop);
     if (revokingLinkKeys[key]) return;
-    if (!window.confirm(t('controlled_nodes.revoke_install_link_confirm'))) return;
     setEditionFlag(setRevokingLinkKeys, key, true);
     setDownloadError(null);
     try {
@@ -1334,7 +1334,6 @@ export function ControlledNodesPanel({
   const onRevokeStaleInstallLink = async (link: ControlledNodeRemoteLinkMetadata) => {
     if (revokingStaleTicketId) return;
     if (!isControlledNodeOs(link.os) || !isControlledNodeArtifactArch(link.arch)) return;
-    if (!window.confirm(t('controlled_nodes.revoke_install_link_confirm'))) return;
     setRevokingStaleTicketId(link.ticketId);
     setDownloadError(null);
     try {
@@ -1553,7 +1552,6 @@ export function ControlledNodesPanel({
   };
 
   const onRevoke = async (serverId: string) => {
-    if (!window.confirm(t('controlled_nodes.revoke_confirm'))) return;
     setActionError(null);
     setBusyServerId(serverId);
     try {
@@ -1969,18 +1967,32 @@ export function ControlledNodesPanel({
           </button>
         ))}
         <hr class="controlled-nodes-menu-divider" aria-hidden="true" />
-        <button
-          type="button"
-          class="controlled-nodes-revoke controlled-nodes-menu-item"
+        <ConfirmButton
+          className="controlled-nodes-revoke controlled-nodes-menu-item"
+          confirmClassName="controlled-nodes-revoke controlled-nodes-menu-item"
+          label={(
+            <>
+              <span class="controlled-nodes-menu-icon" aria-hidden="true">×</span>
+              <span>{t('controlled_nodes.revoke')}</span>
+            </>
+          )}
+          confirmLabel={(
+            <>
+              <span class="controlled-nodes-menu-icon" aria-hidden="true">×</span>
+              <span>{t('controlled_nodes.confirm_again')}</span>
+            </>
+          )}
+          title={t('controlled_nodes.revoke')}
+          confirmTitle={t('controlled_nodes.revoke_confirm')}
+          ariaLabel={t('controlled_nodes.revoke')}
+          confirmAriaLabel={t('controlled_nodes.revoke_confirm')}
           disabled={busyServerId === machine.serverId}
-          onClick={() => {
+          resetKey={machine.serverId}
+          onConfirm={() => {
             closeMobileActionMenu();
             void onRevoke(machine.serverId);
           }}
-        >
-          <span class="controlled-nodes-menu-icon" aria-hidden="true">×</span>
-          <span>{t('controlled_nodes.revoke')}</span>
-        </button>
+        />
       </>
     );
   };
@@ -2771,20 +2783,27 @@ export function ControlledNodesPanel({
                         ? t('controlled_nodes.copy_install_command_copied')
                         : t('controlled_nodes.copy_install_command')}
                   </button>
-                  <button
-                    type="button"
-                    class="controlled-nodes-revoke-link-btn"
-                    disabled={rowBusy}
-                    title={t('controlled_nodes.revoke_install_link_hint')}
-                    aria-live="polite"
-                    onClick={() => void onRevokeInstallLink(target, rowWithRemoteDesktop)}
-                  >
-                    {isRevokingLink
+                  <ConfirmButton
+                    className="controlled-nodes-revoke-link-btn"
+                    confirmClassName="controlled-nodes-revoke-link-btn"
+                    label={isRevokingLink
                       ? t('controlled_nodes.revoke_install_link_pending')
                       : isRevokedLink
                         ? t('controlled_nodes.revoke_install_link_done')
                         : t('controlled_nodes.revoke_install_link')}
-                  </button>
+                    confirmLabel={t('controlled_nodes.confirm_again')}
+                    title={t('controlled_nodes.revoke_install_link_hint')}
+                    confirmTitle={t('controlled_nodes.revoke_install_link_confirm')}
+                    ariaLabel={isRevokingLink
+                      ? t('controlled_nodes.revoke_install_link_pending')
+                      : isRevokedLink
+                        ? t('controlled_nodes.revoke_install_link_done')
+                        : t('controlled_nodes.revoke_install_link')}
+                    confirmAriaLabel={t('controlled_nodes.revoke_install_link_confirm')}
+                    disabled={rowBusy}
+                    resetKey={`${key}:${effectiveInstallTeamId}`}
+                    onConfirm={() => void onRevokeInstallLink(target, rowWithRemoteDesktop)}
+                  />
                 </div>
                 {expiry != null && (
                   <span class="controlled-nodes-ticket-expiry">
@@ -2826,15 +2845,19 @@ export function ControlledNodesPanel({
                       <strong>{label}</strong>
                       <span class="controlled-nodes-muted">{t('controlled_nodes.stale_link_hint')}</span>
                     </div>
-                    <button
-                      type="button"
-                      class="controlled-nodes-revoke-stale-link-btn"
-                      data-testid={`controlled-nodes-revoke-stale-link-${link.ticketId}`}
+                    <ConfirmButton
+                      className="controlled-nodes-revoke-stale-link-btn"
+                      confirmClassName="controlled-nodes-revoke-stale-link-btn"
+                      testId={`controlled-nodes-revoke-stale-link-${link.ticketId}`}
+                      label={isBusy ? t('controlled_nodes.revoke_install_link_pending') : t('controlled_nodes.revoke_install_link')}
+                      confirmLabel={t('controlled_nodes.confirm_again')}
+                      confirmTitle={t('controlled_nodes.revoke_install_link_confirm')}
+                      ariaLabel={isBusy ? t('controlled_nodes.revoke_install_link_pending') : t('controlled_nodes.revoke_install_link')}
+                      confirmAriaLabel={t('controlled_nodes.revoke_install_link_confirm')}
                       disabled={Boolean(revokingStaleTicketId)}
-                      onClick={() => void onRevokeStaleInstallLink(link)}
-                    >
-                      {isBusy ? t('controlled_nodes.revoke_install_link_pending') : t('controlled_nodes.revoke_install_link')}
-                    </button>
+                      resetKey={link.ticketId}
+                      onConfirm={() => void onRevokeStaleInstallLink(link)}
+                    />
                   </div>
                 );
               })}

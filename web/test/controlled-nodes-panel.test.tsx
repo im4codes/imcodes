@@ -653,7 +653,7 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(css).toContain('.controlled-nodes-download-actions > .controlled-nodes-download-btn');
     expect(css).toContain('.controlled-nodes-download-actions > .controlled-nodes-revoke-link-btn');
     expect(markup).toContain('class="controlled-nodes-copy-command-btn"');
-    expect(markup).toContain('class="controlled-nodes-revoke-link-btn"');
+    expect(markup).toMatch(/class(?:Name)?="controlled-nodes-revoke-link-btn"/);
   });
 
   it('reports a denied clipboard instead of claiming the link was copied', async () => {
@@ -737,25 +737,100 @@ describe('ControlledNodesPanel (12.3)', () => {
     });
   });
 
-  it('revokes the stable artifact binding only after explicit confirmation', async () => {
-    const confirm = vi.fn(() => true);
-    vi.stubGlobal('confirm', confirm);
+  it('revokes the stable artifact binding only after two-step ConfirmButton confirmation and supports Escape/outside/resetKey disarm', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm');
     const { container } = renderInstallTab();
-    const btn = await waitFor(() => {
-      const found = container.querySelector(
-        '.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn',
-      );
-      if (!found) throw new Error('revoke-link button not found');
-      return found;
-    });
+    try {
+      const btn = await waitFor(() => {
+        const found = container.querySelector(
+          '.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn',
+        ) as HTMLButtonElement | null;
+        if (!found) throw new Error('revoke-link button not found');
+        return found;
+      });
 
-    fireEvent.click(btn);
-    await waitFor(() => {
-      expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
-      expect(btn.textContent).toContain('controlled_nodes.revoke_install_link_done');
+      // First click arms without revoking or calling window.confirm.
+      fireEvent.click(btn);
+      expect(btn.getAttribute('data-armed')).toBe('true');
+      expect(btn.textContent).toBe('controlled_nodes.confirm_again');
+      expect(revokeControlledNodeRemoteInstallLink).not.toHaveBeenCalled();
+
+      // Escape disarms without revoking.
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(btn.getAttribute('data-armed')).toBeNull();
+      expect(btn.textContent).toBe('controlled_nodes.revoke_install_link');
+
+      // Re-arm then click outside disarms without revoking.
+      fireEvent.click(btn);
+      expect(btn.getAttribute('data-armed')).toBe('true');
+      fireEvent.click(container);
+      expect(btn.getAttribute('data-armed')).toBeNull();
+
+      // Re-arm then change auto-assign group (resetKey) disarms without revoking.
+      fireEvent.click(btn);
+      expect(btn.getAttribute('data-armed')).toBe('true');
+      const select = await waitFor(() => {
+        const el = container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
+        if (!el) throw new Error('auto-group select not found');
+        return el;
+      });
+      await act(async () => {
+        fireEvent.change(select, { target: { value: 'desk-1' } });
+      });
+      expect(btn.getAttribute('data-armed')).toBeNull();
+
+      // Reset group back to none, then arm + confirm revokes.
+      await act(async () => {
+        fireEvent.change(select, { target: { value: '' } });
+      });
+      fireEvent.click(btn);
+      expect(btn.getAttribute('data-armed')).toBe('true');
+      fireEvent.click(btn);
+      await waitFor(() => {
+        expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
+        expect(btn.textContent).toContain('controlled_nodes.revoke_install_link_done');
+      });
+      expect(confirmSpy).not.toHaveBeenCalled();
+      expect(createControlledNodeRemoteInstallLink).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
+  it('keeps revoke-link unarmed while disabled during rowBusy', async () => {
+    let resolveDownload!: (value: never) => void;
+    downloadControlledNodeExecutable.mockImplementationOnce(
+      () => new Promise((res) => { resolveDownload = res as (value: never) => void; }) as never,
+    );
+    const { container } = renderInstallTab();
+    const winCard = await waitFor(() => {
+      const card = container.querySelector('.controlled-nodes-download-item.is-win');
+      if (!card) throw new Error('win card not found');
+      return card;
     });
-    expect(confirm).toHaveBeenCalledWith('controlled_nodes.revoke_install_link_confirm');
-    expect(createControlledNodeRemoteInstallLink).not.toHaveBeenCalled();
+    const dlBtn = winCard.querySelector('.controlled-nodes-download-btn') as HTMLButtonElement;
+    const revBtn = winCard.querySelector('.controlled-nodes-revoke-link-btn') as HTMLButtonElement;
+
+    fireEvent.click(dlBtn);
+    await waitFor(() => expect(revBtn.disabled).toBe(true));
+
+    fireEvent.click(revBtn);
+    expect(revBtn.getAttribute('data-armed')).toBeNull();
+    expect(revokeControlledNodeRemoteInstallLink).not.toHaveBeenCalled();
+
+    resolveDownload({
+      version: 2,
+      ticket: 't-1',
+      ticketId: 'tid-1',
+      expiresAt: 1_700_000_000_000,
+      abiProfile: CONTROLLED_NODE_ABI_EDGE,
+      sha256: 'a'.repeat(64),
+      sizeBytes: 100,
+      filename: 'imcodes-edge.exe',
+      os: 'win',
+      arch: 'x64',
+    } as never);
+    await waitFor(() => expect(revBtn.disabled).toBe(false));
   });
 
   it('fail-closes when artifacts lack arch metadata', async () => {
@@ -1584,38 +1659,69 @@ describe('ControlledNodesPanel (12.3)', () => {
     expect(renameMachine).not.toHaveBeenCalled();
   });
 
-  it('revoke asks for confirmation before calling the API', async () => {
+  it('revoke uses in-place ConfirmButton confirmation and supports Escape/outside disarm without closing the menu prematurely', async () => {
     machines = [machine({ serverId: 'srv2', displayName: 'Mac' })];
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     const { container } = render(<ControlledNodesPanel />);
-    await waitFor(() => expect(container.textContent).toContain('Mac'));
-    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
-    const revoke = container.querySelector('.controlled-nodes-revoke');
-    expect(revoke).toBeTruthy();
-    fireEvent.click(revoke!);
-    expect(confirmSpy).toHaveBeenCalled();
-    expect(revokeMachine).not.toHaveBeenCalled(); // declined
-    confirmSpy.mockReturnValue(true);
-    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
-    fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
-    await waitFor(() => expect(revokeMachine).toHaveBeenCalledWith('srv2'));
-    confirmSpy.mockRestore();
+    try {
+      await waitFor(() => expect(container.textContent).toContain('Mac'));
+      fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+      const revoke = container.querySelector('.controlled-nodes-revoke') as HTMLButtonElement | null;
+      expect(revoke).toBeTruthy();
+
+      // First click arms in-place and keeps the overflow menu open.
+      fireEvent.click(revoke!);
+      expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeTruthy();
+      expect(revoke!.getAttribute('data-armed')).toBe('true');
+      expect(revoke!.textContent).toContain('controlled_nodes.confirm_again');
+      expect(revokeMachine).not.toHaveBeenCalled();
+
+      // Escape disarms the button without closing the overflow menu; second Escape closes the menu.
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeTruthy();
+      expect(revoke!.getAttribute('data-armed')).toBeNull();
+      expect(revoke!.textContent).toContain('controlled_nodes.revoke');
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeNull();
+
+      // Re-open, arm, then outside click disarms without revoking.
+      fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+      fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
+      expect(container.querySelector('.controlled-nodes-revoke')?.getAttribute('data-armed')).toBe('true');
+      fireEvent.click(document.body);
+      expect(container.querySelector('.controlled-nodes-revoke')?.getAttribute('data-armed')).toBeNull();
+      expect(revokeMachine).not.toHaveBeenCalled();
+
+      // Arm + second click confirms and closes the overflow menu.
+      fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
+      fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
+      await waitFor(() => expect(revokeMachine).toHaveBeenCalledWith('srv2'));
+      expect(container.querySelector('.controlled-nodes-mobile-menu-panel')).toBeNull();
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 
   it('does not report a successful revoke as failed when its refresh fails', async () => {
     rejectRefreshAfterInitialLoad();
     machines = [machine({ serverId: 'revoke-refresh', displayName: 'Revoke Refresh' })];
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
-    const { container } = render(<ControlledNodesPanel />);
-    await waitFor(() => expect(container.textContent).toContain('Revoke Refresh'));
+    const confirmSpy = vi.spyOn(window, 'confirm');
+    try {
+      const { container } = render(<ControlledNodesPanel />);
+      await waitFor(() => expect(container.textContent).toContain('Revoke Refresh'));
 
-    fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
-    fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
+      fireEvent.click(container.querySelector('.controlled-nodes-mobile-menu-trigger')!);
+      fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
+      fireEvent.click(container.querySelector('.controlled-nodes-revoke')!);
 
-    await waitFor(() => expect(revokeMachine).toHaveBeenCalledWith('revoke-refresh'));
-    await waitFor(() => expect(container.textContent).toContain('controlled_nodes.refresh_error'));
-    expect(container.textContent).not.toContain('controlled_nodes.error_generic');
-    confirmSpy.mockRestore();
+      await waitFor(() => expect(revokeMachine).toHaveBeenCalledWith('revoke-refresh'));
+      await waitFor(() => expect(container.textContent).toContain('controlled_nodes.refresh_error'));
+      expect(container.textContent).not.toContain('controlled_nodes.error_generic');
+      expect(confirmSpy).not.toHaveBeenCalled();
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 });
 
@@ -2353,8 +2459,7 @@ it('renders empty catalog state when only retired legacy modern and glibc217 art
 
 it('renders clean standard platform names for Rust edge targets across Linux x64/arm64, macOS universal, and Windows x64', async () => {
   const clipboard = installClipboardStub();
-  const confirmMock = vi.fn(() => true);
-  vi.stubGlobal('confirm', confirmMock);
+  const confirmSpy = vi.spyOn(window, 'confirm');
 
   const availability: ControlledNodeAvailability = {
     available: ['win', 'mac', 'linux'],
@@ -2420,14 +2525,20 @@ it('renders clean standard platform names for Rust edge targets across Linux x64
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
     );
     expect(clipboard.written.some((entry) => entry.includes('https://im.example.test'))).toBe(true);
+    expect((firstLinuxEdgeCard.querySelector('.controlled-nodes-revoke-link-btn') as HTMLButtonElement).disabled).toBe(false);
   });
 
-  fireEvent.click(firstLinuxEdgeCard.querySelector('.controlled-nodes-revoke-link-btn')!);
+  const edgeRevokeBtn = firstLinuxEdgeCard.querySelector('.controlled-nodes-revoke-link-btn') as HTMLButtonElement;
+  fireEvent.click(edgeRevokeBtn);
+  expect(revokeControlledNodeRemoteInstallLink).not.toHaveBeenCalled();
+  fireEvent.click(edgeRevokeBtn);
   await waitFor(() => {
     expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
       { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
     );
   });
+  expect(confirmSpy).not.toHaveBeenCalled();
+  confirmSpy.mockRestore();
 });
 
 it('distinguishes Linux Headless Edition vs Remote Desktop Edition on x64 and shows default RD/headless badges on win/mac/arm64', async () => {
@@ -3052,7 +3163,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
   });
 
   it('defaults install auto-assign group to none and forwards selected teamId to download, link, install command, and revoke', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
+    const confirmSpy = vi.spyOn(window, 'confirm');
     const { container } = renderInstallTab();
     const select = await waitFor(() => {
       const el = container.querySelector('#controlled-nodes-auto-group-select') as HTMLSelectElement | null;
@@ -3083,6 +3194,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
     await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(1));
     expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE });
 
@@ -3109,8 +3221,11 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(createControlledNodeInstallCommand).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE }, undefined, 'desk-1');
 
     fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
+    fireEvent.click(container.querySelector('.controlled-nodes-download-item.is-win .controlled-nodes-revoke-link-btn')!);
     await waitFor(() => expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledTimes(2));
     expect(revokeControlledNodeRemoteInstallLink).toHaveBeenLastCalledWith({ os: 'win', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE }, undefined, 'desk-1');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
   });
 
   it('hides the install auto-assign group selector when the user has no manageable groups', async () => {
@@ -3122,7 +3237,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
   });
 
   it('shows honest error when revoke returns false instead of claiming Link revoked', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
+    const confirmSpy = vi.spyOn(window, 'confirm');
     revokeControlledNodeRemoteInstallLink.mockResolvedValueOnce(false);
     const { container } = renderInstallTab();
     const btn = await waitFor(() => {
@@ -3131,14 +3246,17 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       return found;
     });
     fireEvent.click(btn);
+    fireEvent.click(btn);
     await waitFor(() => {
       expect(container.querySelector('.controlled-nodes-error')?.textContent).toContain('controlled_nodes.revoke_install_link_none');
     });
     expect(btn.textContent).not.toContain('controlled_nodes.revoke_install_link_done');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
   });
 
-  it('lists surviving deleted/unauthorized group remote links and lets issuer revoke by ticketId', async () => {
-    vi.stubGlobal('confirm', vi.fn(() => true));
+  it('lists surviving deleted/unauthorized group remote links and lets issuer revoke by ticketId after ConfirmButton confirmation', async () => {
+    const confirmSpy = vi.spyOn(window, 'confirm');
     listControlledNodeRemoteInstallLinks.mockResolvedValue([
       {
         ticketId: '11111111-1111-4111-8111-111111111111',
@@ -3201,6 +3319,13 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       },
     ]);
     fireEvent.click(revokeDeletedBtn);
+    expect(revokeDeletedBtn.getAttribute('data-armed')).toBe('true');
+    expect(revokeDeletedBtn.textContent).toBe('controlled_nodes.confirm_again');
+    expect(revokeControlledNodeRemoteInstallLink).not.toHaveBeenCalled();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(revokeDeletedBtn.getAttribute('data-armed')).toBeNull();
+    fireEvent.click(revokeDeletedBtn);
+    fireEvent.click(revokeDeletedBtn);
     await waitFor(() => {
       expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
         { os: 'win', arch: 'x64', abiProfile: 'modern' },
@@ -3209,6 +3334,8 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
         '11111111-1111-4111-8111-111111111111',
       );
     });
+    expect(confirmSpy).not.toHaveBeenCalled();
+    confirmSpy.mockRestore();
     await waitFor(() => {
       expect(container.querySelector('[data-testid="controlled-nodes-revoke-stale-link-11111111-1111-4111-8111-111111111111"]')).toBeNull();
     });
@@ -4551,7 +4678,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
   });
 
   it('toggles Linux x64 between Headless and Remote Desktop editions independently across download, link, command, revoke, and stale links', async () => {
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     installClipboardStub();
     try {
       listControlledNodeRemoteInstallLinks.mockResolvedValueOnce([
@@ -4578,9 +4705,11 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(metaEl.textContent).toContain('imcodes-edge-linux');
     expect(metaEl.textContent).not.toContain('imcodes-edge-linux-desktop');
 
-    // Stale remote link lists Linux RD edition and revokes with { withRemoteDesktop: true }.
+    // Stale remote link lists Linux RD edition and revokes with { withRemoteDesktop: true } on two-step confirmation.
     const staleRow = view.container.querySelector('.controlled-nodes-stale-link-row')!;
     expect(staleRow).not.toBeNull();
+    fireEvent.click(staleRow.querySelector('button')!);
+    expect(revokeControlledNodeRemoteInstallLink).not.toHaveBeenCalled();
     fireEvent.click(staleRow.querySelector('button')!);
     await waitFor(() => {
       expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
@@ -4643,9 +4772,16 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(firstLinuxCard.querySelector('.controlled-nodes-copy-command-btn')?.textContent)
       .toBe('controlled_nodes.copy_install_command');
 
-    // Switch back to RD and click Revoke Install Link -> passes withRemoteDesktop: true.
+    // Switch back to RD, confirm arming disarms on edition toggle (resetKey), then confirm Revoke Install Link -> passes withRemoteDesktop: true.
     fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
-    fireEvent.click(firstLinuxCard.querySelector('.controlled-nodes-revoke-link-btn')!);
+    const rdRevokeBtn = firstLinuxCard.querySelector('.controlled-nodes-revoke-link-btn')!;
+    fireEvent.click(rdRevokeBtn);
+    expect(rdRevokeBtn.getAttribute('data-armed')).toBe('true');
+    fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-headless'));
+    expect(rdRevokeBtn.getAttribute('data-armed')).toBeNull();
+    fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-rd'));
+    fireEvent.click(rdRevokeBtn);
+    fireEvent.click(rdRevokeBtn);
     await waitFor(() => {
       expect(revokeControlledNodeRemoteInstallLink).toHaveBeenCalledWith(
         { os: 'linux', arch: 'x64', abiProfile: CONTROLLED_NODE_ABI_EDGE },
@@ -4655,6 +4791,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
         { withRemoteDesktop: true },
       );
     });
+    expect(confirmSpy).not.toHaveBeenCalled();
     } finally {
       removeClipboardStub();
       confirmSpy.mockRestore();
@@ -4662,7 +4799,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
   });
 
   it('keeps async in-flight busy and completion states independent when toggling Linux x64 editions mid-flight', async () => {
-    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const confirmSpy = vi.spyOn(window, 'confirm');
     installClipboardStub();
     const deferred = <T,>() => {
       let resolve!: (value: T) => void;
@@ -4780,9 +4917,11 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       await waitFor(() => expect(cmdBtn.textContent).toBe('controlled_nodes.copy_install_command_copied'));
 
       fireEvent.click(revBtn);
+      fireEvent.click(revBtn);
       await waitFor(() => expect(revBtn.disabled).toBe(true));
       fireEvent.click(view.getByTestId('controlled-nodes-linux-edition-headless'));
       expect(revBtn.disabled).toBe(false);
+      fireEvent.click(revBtn);
       fireEvent.click(revBtn);
       await waitFor(() => expect(revBtn.disabled).toBe(true));
 
@@ -4792,6 +4931,7 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
       expect(revBtn.textContent).toBe('controlled_nodes.revoke_install_link_pending');
       revRd.resolve(true);
       await waitFor(() => expect(revBtn.textContent).toBe('controlled_nodes.revoke_install_link_done'));
+      expect(confirmSpy).not.toHaveBeenCalled();
     } finally {
       removeClipboardStub();
       confirmSpy.mockRestore();
