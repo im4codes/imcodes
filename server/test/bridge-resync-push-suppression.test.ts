@@ -368,7 +368,27 @@ describe('WsBridge — link-restore resync must not push', () => {
       expect.objectContaining({ session: 'deck_sub_manual2', type: 'ask.question' }),
     ]);
 
-    // Auto-created pair/clone ask.question STILL preserves pendingQuestions + suppressedAuto metadata
+    // Stale or suppressPush ask.question on auto-created sub-session does NOT record pendingQuestions
+    daemon.emit('message', JSON.stringify({
+      type: TIMELINE_MESSAGES.EVENT,
+      event: {
+        eventId: 'evt-pair-auto-ask-suppressed',
+        sessionId: 'deck_sub_pair_custom_2',
+        ts: Date.now(),
+        seq: 5,
+        epoch: 1,
+        type: 'ask.question',
+        payload: {
+          toolUseId: 'tool-pair-ask-suppressed',
+          questions: [{ question: 'Replayed pair question?' }],
+          [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+        },
+      },
+    }));
+    await flush();
+    expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions?.find((q) => q.sessionName === 'deck_sub_pair_custom_2')).toBeUndefined();
+
+    // Auto-created pair/clone ask.question STILL preserves pendingQuestions + suppressedAuto metadata when fresh
     // (including non-clone pair sub-sessions running before permission state) so silent Live Activity
     // content-state keeps waiting counts accurate without triggering alerts.
     daemon.emit('message', JSON.stringify({

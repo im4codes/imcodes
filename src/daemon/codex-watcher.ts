@@ -271,6 +271,7 @@ export function parseLine(sessionName: string, line: string, model?: string): vo
           timelineEmitter.emit(sessionName, 'ask.question', {
             toolUseId: callId,
             questions,
+            ...(historyReplaySessions.has(sessionName) ? { [TIMELINE_SUPPRESS_PUSH_FIELD]: true } : {}),
           }, { source: 'daemon', confidence: 'high', ...(ts ? { ts } : {}) });
           return;
         }

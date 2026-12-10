@@ -20,6 +20,7 @@ import { createHash } from 'crypto';
 import { join, dirname, basename } from 'path';
 import { homedir } from 'os';
 import { timelineEmitter } from './timeline-emitter.js';
+import { TIMELINE_SUPPRESS_PUSH_FIELD } from '../../shared/push-notifications.js';
 import logger from '../util/logger.js';
 import { resolveContextWindow } from '../util/model-context.js';
 import { getSessionContextWindow } from './cc-presets.js';
@@ -452,7 +453,10 @@ export async function emitRecentHistory(sessionName: string, filePath: string): 
     // usage events so we don't spam the context bar during replay.
     for (const em of emits) {
       if (em.type === 'usage.update') continue;
-      timelineEmitter.emit(em.sessionName, em.type, em.payload, em.metadata);
+      const payload = em.type === 'ask.question'
+        ? { ...em.payload, [TIMELINE_SUPPRESS_PUSH_FIELD]: true }
+        : em.payload;
+      timelineEmitter.emit(em.sessionName, em.type, payload, em.metadata);
     }
 
     // Emit the most recent usage snapshot so the context bar populates on load.

@@ -518,6 +518,15 @@ import {
 } from '../db/global-task-summaries.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { pushStreamHub } from '../services/push-stream-hub.js';
+
+function isSuppressedOrStaleTimelineEvent(
+  payload: Record<string, unknown> | undefined,
+  eventTs: number | undefined,
+  now = Date.now(),
+): boolean {
+  if (payload?.[TIMELINE_SUPPRESS_PUSH_FIELD] === true) return true;
+  return typeof eventTs === 'number' && Number.isFinite(eventTs) && now - eventTs > PUSH_TIMELINE_EVENT_MAX_AGE_MS;
+}
 import {
   adaptSharedContextRuntimeConfigForSupportedBackends,
   LEGACY_SHARED_CONTEXT_RUNTIME_BACKENDS,
@@ -7848,19 +7857,24 @@ export class WsBridge {
         if (pushType === TIMELINE_MESSAGES.EVENT) {
           const event = (msg as Record<string, unknown>).event as Record<string, unknown> | undefined;
           if (event?.type === 'ask.question') {
+            const payload = event.payload && typeof event.payload === 'object'
+              ? (event.payload as Record<string, unknown>)
+              : {};
+            const eventTs = typeof event.ts === 'number' ? event.ts : undefined;
+            if (isSuppressedOrStaleTimelineEvent(payload, eventTs)) return;
             this.dispatchEventPush(db, env, {
               type: 'ask.question',
               session: event.sessionId ?? '',
               eventId: event.eventId,
               eventTs: event.ts,
-              ...event.payload as Record<string, unknown>,
+              ...payload,
             }).catch((err) => logger.error({ err }, 'Push dispatch failed'));
           }
           // session.state idle from timeline (covers all agent types: CC, codex, gemini)
           if (event?.type === 'session.state' && (event.payload as Record<string, unknown>)?.state === 'idle') {
             const payload = event.payload as Record<string, unknown>;
             const eventTs = typeof event.ts === 'number' ? event.ts : undefined;
-            if (payload[TIMELINE_SUPPRESS_PUSH_FIELD] === true) return;
+            if (isSuppressedOrStaleTimelineEvent(payload, eventTs)) return;
             // A daemon link-restore resync re-states every session's CURRENT
             // state so browsers stop rendering a stale "working" spinner. It is
             // a re-announcement, never a fresh completion, so it must not push:
@@ -7875,7 +7889,6 @@ export class WsBridge {
             // daemon-only fix leaves every not-yet-updated daemon still storming
             // until it happens to update. This makes a server deploy sufficient.
             if (isServerLinkResyncStatePayload(payload)) return;
-            if (eventTs && Date.now() - eventTs > PUSH_TIMELINE_EVENT_MAX_AGE_MS) return;
             this.scheduleIdleEventPush(db, env, {
               type: 'session.idle',
               session: event.sessionId ?? '',
@@ -11440,34 +11453,37 @@ export class WsBridge {
           }
         }
         if (rawEvent.type === 'ask.question' && !isPrivate) {
-          const suppressedAuto = this.isSuppressedIdlePushSession(sessionId);
           const payload = rawEvent.payload && typeof rawEvent.payload === 'object'
             ? (rawEvent.payload as Record<string, unknown>)
             : {};
-          const questionBody = this.extractAskQuestionBody(payload) || undefined;
-          const firstQuestion = Array.isArray(payload.questions) && payload.questions[0] && typeof payload.questions[0] === 'object'
-            ? (payload.questions[0] as Record<string, unknown>)
-            : undefined;
-          const header = typeof firstQuestion?.header === 'string' && firstQuestion.header.trim()
-            ? firstQuestion.header.trim()
-            : undefined;
-          this.pendingLiveActivityQuestions.set(sessionId, {
-            sessionName: sessionId,
-            ...(header ? { header } : {}),
-            ...(questionBody ? { question: questionBody } : {}),
-            ...(suppressedAuto ? { suppressedAuto: true } : {}),
-            updatedAt: Date.now(),
-          });
-          while (this.pendingLiveActivityQuestions.size > 256) {
-            const oldest = this.pendingLiveActivityQuestions.keys().next().value;
-            if (oldest === undefined) break;
-            this.pendingLiveActivityQuestions.delete(oldest);
+          const eventTs = typeof rawEvent.ts === 'number' ? rawEvent.ts : undefined;
+          if (!isSuppressedOrStaleTimelineEvent(payload, eventTs)) {
+            const suppressedAuto = this.isSuppressedIdlePushSession(sessionId);
+            const questionBody = this.extractAskQuestionBody(payload) || undefined;
+            const firstQuestion = Array.isArray(payload.questions) && payload.questions[0] && typeof payload.questions[0] === 'object'
+              ? (payload.questions[0] as Record<string, unknown>)
+              : undefined;
+            const header = typeof firstQuestion?.header === 'string' && firstQuestion.header.trim()
+              ? firstQuestion.header.trim()
+              : undefined;
+            this.pendingLiveActivityQuestions.set(sessionId, {
+              sessionName: sessionId,
+              ...(header ? { header } : {}),
+              ...(questionBody ? { question: questionBody } : {}),
+              ...(suppressedAuto ? { suppressedAuto: true } : {}),
+              updatedAt: Date.now(),
+            });
+            while (this.pendingLiveActivityQuestions.size > 256) {
+              const oldest = this.pendingLiveActivityQuestions.keys().next().value;
+              if (oldest === undefined) break;
+              this.pendingLiveActivityQuestions.delete(oldest);
+            }
+            recordPendingLiveActivityWait(this.serverId, sessionId, {
+              ...(header ? { header } : {}),
+              ...(questionBody ? { question: questionBody } : {}),
+              ...(suppressedAuto ? { suppressedAuto: true } : {}),
+            });
           }
-          recordPendingLiveActivityWait(this.serverId, sessionId, {
-            ...(header ? { header } : {}),
-            ...(questionBody ? { question: questionBody } : {}),
-            ...(suppressedAuto ? { suppressedAuto: true } : {}),
-          });
         }
         if (rawEvent.type === 'session.state') {
           const payload = rawEvent.payload as Record<string, unknown> | undefined;
@@ -19969,6 +19985,7 @@ export class WsBridge {
   }
 
   private async dispatchEventPush(db: Database, env: Env, msg: Record<string, unknown>): Promise<void> {
+    if (msg[TIMELINE_SUPPRESS_PUSH_FIELD] === true) return;
     const server = this.daemonOwnerUserId && this.serverName
       ? { user_id: this.daemonOwnerUserId, name: this.serverName }
       : await db.queryOne<{ user_id: string; name: string }>('SELECT user_id, name FROM servers WHERE id = $1', [this.serverId]);

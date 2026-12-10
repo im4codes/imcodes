@@ -8972,6 +8972,72 @@ describe('WsBridge', () => {
       expect(dispatchPush).not.toHaveBeenCalled();
     });
 
+    it('does not push or record Live Activity pending questions for stale or suppressPush ask.question timeline events', async () => {
+      const { dispatchPush } = await import('../src/routes/push.js');
+      const { bridge, daemonWs } = await setupPushBridge();
+
+      // 1. Stale ask.question beyond PUSH_TIMELINE_EVENT_MAX_AGE_MS
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-stale-ask',
+          ts: Date.now() - PUSH_TIMELINE_EVENT_MAX_AGE_MS - 1_000,
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tool-stale-ask',
+            questions: [{ header: 'Old', question: 'Stale prompt?' }],
+          },
+        },
+      }));
+      // 2. Explicitly push-suppressed ask.question (e.g. history replay) even with fresh ts
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-suppressed-ask',
+          ts: Date.now(),
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tool-suppressed-ask',
+            questions: [{ header: 'Replay', question: 'Replayed prompt?' }],
+            [TIMELINE_SUPPRESS_PUSH_FIELD]: true,
+          },
+        },
+      }));
+      await flushAsync();
+
+      expect(dispatchPush).not.toHaveBeenCalled();
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([]);
+
+      // 3. Legacy daemon ask.question omitting `ts` continues to push and record Live Activity wait
+      daemonWs.emit('message', JSON.stringify({
+        type: 'timeline.event',
+        event: {
+          sessionId: 'deck_cd_brain',
+          eventId: 'evt-legacy-fresh-ask',
+          type: 'ask.question',
+          payload: {
+            toolUseId: 'tool-legacy-fresh-ask',
+            questions: [{ header: 'Live', question: 'Approve legacy fresh prompt?' }],
+          },
+        },
+      }));
+      await flushAsync();
+
+      expect(dispatchPush).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(dispatchPush).mock.calls[0]?.[0]?.data).toMatchObject({
+        session: 'deck_cd_brain',
+        type: 'ask.question',
+      });
+      expect(bridge.getLiveActivitySessionsSnapshot().pendingQuestions).toEqual([
+        expect.objectContaining({
+          sessionName: 'deck_cd_brain',
+          questions: [expect.objectContaining({ header: 'Live', question: 'Approve legacy fresh prompt?' })],
+        }),
+      ]);
+    });
+
     it('uses lastText as push body for session.idle', async () => {
       const { dispatchPush } = await import('../src/routes/push.js');
       const { daemonWs } = await setupPushBridge();
