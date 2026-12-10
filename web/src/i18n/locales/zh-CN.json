@@ -3540,6 +3540,7 @@
     "conflictTitle": "文件已被外部修改",
     "conflictKeepMine": "保留我的更改",
     "conflictUseDisk": "使用磁盘版本",
+    "conflictDiskUnavailable": "磁盘版本不可用 — 请保留我的更改或取消后重新加载",
     "conflictCancel": "取消",
     "saveSuccess": "已保存",
     "saveError": "保存失败",

@@ -2892,16 +2892,57 @@ describe('SharedContextManagementPanel', () => {
     expect(messageHandlers.size).toBe(baseHandlerCount);
     expect(deleteBtns[0].disabled).toBe(false);
 
-    // 4. Unmounting while archive/restore/delete are pending removes ALL listeners (size -> 0)
+    // 4. Replacing ws prop while delete is pending cancels old listener/timer AND clears deletingMemoryIds so retry over ws2 succeeds
     ws.connected = true;
+    await act(async () => {
+      fireEvent.click(deleteBtns[0]);
+    });
+    expect(deleteBtns[0].disabled).toBe(true);
+    expect(messageHandlers.size).toBe(baseHandlerCount + 1);
+
+    const ws2Handlers = new Set<(msg: any) => void>();
+    const ws2Sent: Array<Record<string, unknown>> = [];
+    const ws2 = {
+      ...ws,
+      onMessage: vi.fn((handler: (msg: any) => void) => {
+        ws2Handlers.add(handler);
+        return () => ws2Handlers.delete(handler);
+      }),
+      send: vi.fn((msg: Record<string, unknown>) => {
+        ws2Sent.push(msg);
+      }),
+    };
+    view.rerender(<SharedContextManagementPanel serverId="srv-1" ws={ws2 as any} enterprise={false} />);
+    await act(async () => {});
+
+    // Old ws1 one-shot listener and all ws1 effect listeners are cleaned up, and delete button is re-enabled
+    expect(messageHandlers.size).toBe(0);
+    expect(deleteBtns[0].disabled).toBe(false);
+
+    // Retry delete over ws2 -> succeeds cleanly
+    await act(async () => {
+      fireEvent.click(deleteBtns[0]);
+    });
+    const retryDeleteReq = ws2Sent.find((m) => m.type === 'memory.delete');
+    expect(retryDeleteReq).toBeTruthy();
+    expect(deleteBtns[0].disabled).toBe(true);
+    await act(async () => {
+      for (const h of [...ws2Handlers]) {
+        h({ type: 'memory.delete_response', requestId: retryDeleteReq?.requestId, success: true });
+      }
+    });
+    expect(deleteBtns[0].disabled).toBe(false);
+
+    // 5. Unmounting while archive/restore/delete are pending removes ALL listeners (size -> 0)
     await act(async () => {
       fireEvent.click(screen.getByText('sharedContext.management.memoryArchive'));
       fireEvent.click(screen.getByText('sharedContext.management.memoryRestore'));
       fireEvent.click(deleteBtns[0]);
     });
-    expect(messageHandlers.size).toBe(baseHandlerCount + 3);
+    const ws2Base = ws2Handlers.size;
+    expect(ws2Base).toBeGreaterThanOrEqual(3);
     view.unmount();
-    expect(messageHandlers.size).toBe(0);
+    expect(ws2Handlers.size).toBe(0);
     vi.useRealTimers();
   });
 });

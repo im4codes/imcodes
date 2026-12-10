@@ -36,6 +36,8 @@ export interface FileEditorProps {
   onClose: () => void;
   /** Called after successful save with new mtime */
   onSaved: (newMtime: number) => void;
+  /** Called with exact acknowledged payload path/content/mtime so parents do not drop post-save-request edits */
+  onSaveAck?: (ack: { path: string; content: string; mtime?: number }) => void;
   /** Subscribe to WS messages — returns unsubscribe fn */
   onMessage: (handler: (msg: ServerMessage) => void) => (() => void);
   /** Notify parent when dirty state changes */
@@ -52,7 +54,7 @@ export interface FileEditorProps {
 
 type EditorSyncEvent =
   | { type: 'saved'; path: string; content: string; mtime?: number }
-  | { type: 'conflict'; path: string; diskContent: string; diskMtime: number }
+  | { type: 'conflict'; path: string; diskContent?: string; diskMtime: number }
   | { type: 'disk-accepted'; path: string; content: string; mtime?: number }
   | { type: 'error'; path: string; message: string; isTimeout?: boolean };
 
@@ -109,7 +111,20 @@ function isFileTooLargeSaveError(error: unknown): boolean {
   return message === FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE || message.includes('Message too large');
 }
 
-export function FileEditor({ ws, path, content, mtime, onClose, onSaved, onMessage, currentContent, isDirty: isDirtyProp, sessionName }: FileEditorProps) {
+function notifyParentSave(
+  pending: { path: string; content: string },
+  mtime: number | undefined,
+  onSaveAck?: (ack: { path: string; content: string; mtime?: number }) => void,
+  onSaved?: (newMtime: number) => void,
+): void {
+  if (onSaveAck) {
+    onSaveAck({ path: pending.path, content: pending.content, mtime });
+  } else if (mtime) {
+    onSaved?.(mtime);
+  }
+}
+
+export function FileEditor({ ws, path, content, mtime, onClose, onSaved, onSaveAck, onMessage, currentContent, isDirty: isDirtyProp, sessionName }: FileEditorProps) {
   const { t } = useTranslation();
   const [originalMtime, setOriginalMtime] = useState(mtime);
   // Keep local mtime in sync when parent updates (e.g. after file reload or conflict resolution)
@@ -148,13 +163,24 @@ export function FileEditor({ ws, path, content, mtime, onClose, onSaved, onMessa
   }, []);
   const failPendingWrites = useCallback(() => {
     if (pendingWriteRef.current.size === 0) return;
-    for (const requestId of pendingWriteRef.current.keys()) {
-      clearPendingWrite(requestId);
-    }
+    for (const timer of timeoutRef.current.values()) clearTimeout(timer);
+    timeoutRef.current.clear();
+    pendingWriteRef.current.clear();
+    saveStatusRef.current = 'timeout';
     setSaveStatus('timeout');
     setSaveError(t('fileBrowser.saveTimeout'));
     resetSavingAfterDelay('timeout');
-  }, [clearPendingWrite, resetSavingAfterDelay, t]);
+  }, [resetSavingAfterDelay, t]);
+
+  useEffect(() => {
+    for (const timer of timeoutRef.current.values()) clearTimeout(timer);
+    timeoutRef.current.clear();
+    pendingWriteRef.current.clear();
+    clearStatusResetTimer();
+    saveStatusRef.current = 'idle';
+    setSaveStatus('idle');
+    setSaveError(null);
+  }, [clearStatusResetTimer, path]);
 
   // Listen for fs.write_response
   useEffect(() => {
@@ -172,28 +198,31 @@ export function FileEditor({ ws, path, content, mtime, onClose, onSaved, onMessa
       clearPendingWrite(msg.requestId);
 
       if (msg.status === 'ok') {
-        if (msg.mtime) setOriginalMtime(msg.mtime);
+        if (pending.path === path && msg.mtime) setOriginalMtime(msg.mtime);
+        saveStatusRef.current = 'success';
         setSaveStatus('success');
         setSaveError(null);
         emitEditorSync(ws, { type: 'saved', path: pending.path, content: pending.content, mtime: msg.mtime });
-        if (msg.mtime) onSaved(msg.mtime);
+        notifyParentSave(pending, msg.mtime, onSaveAck, onSaved);
         scheduleStatusReset('success');
       } else if (msg.status === 'conflict') {
-        // File changed on disk — update mtime baseline and notify FileEditorContent to open conflict dialog
+        // File changed on disk — preserve missing vs empty diskContent and notify FileEditorContent
         const diskMtime = msg.diskMtime ?? 0;
-        const diskContent = msg.diskContent ?? '';
-        if (msg.diskMtime) setOriginalMtime(msg.diskMtime);
+        const diskContent = typeof msg.diskContent === 'string' ? msg.diskContent : undefined;
+        if (pending.path === path && msg.diskMtime) setOriginalMtime(msg.diskMtime);
+        saveStatusRef.current = 'error';
         setSaveStatus('error');
         setSaveError(t('fileBrowser.conflictTitle', 'File changed on disk'));
         resetSavingAfterDelay('error');
         emitEditorSync(ws, { type: 'conflict', path: pending.path, diskContent, diskMtime });
       } else {
+        saveStatusRef.current = 'error';
         setSaveStatus('error');
         setSaveError(msg.error === FS_GENERIC_ERROR_CODES.FILE_TOO_LARGE ? t('fileBrowser.fileTooLarge') : t('fileBrowser.saveError'));
         resetSavingAfterDelay('error');
       }
     });
-  }, [clearPendingWrite, failPendingWrites, onMessage, onSaved, resetSavingAfterDelay, scheduleStatusReset, t, ws]);
+  }, [clearPendingWrite, failPendingWrites, onMessage, onSaveAck, onSaved, path, resetSavingAfterDelay, scheduleStatusReset, t, ws]);
 
   // Sync toolbar state when FileEditorContent resolves a conflict ("Keep mine" / "Use disk version")
   useEffect(() => {
@@ -201,16 +230,19 @@ export function FileEditor({ ws, path, content, mtime, onClose, onSaved, onMessa
       if (event.path !== path) return;
       if (event.type === 'saved') {
         if (event.mtime) setOriginalMtime(event.mtime);
+        saveStatusRef.current = 'success';
         setSaveStatus('success');
         setSaveError(null);
         scheduleStatusReset('success');
       } else if (event.type === 'disk-accepted') {
         if (event.mtime) setOriginalMtime(event.mtime);
         clearStatusResetTimer();
+        saveStatusRef.current = 'idle';
         setSaveStatus('idle');
         setSaveError(null);
       } else if (event.type === 'error') {
         const nextStatus = event.isTimeout ? 'timeout' : 'error';
+        saveStatusRef.current = nextStatus;
         setSaveStatus(nextStatus);
         setSaveError(event.message);
         resetSavingAfterDelay(nextStatus);
@@ -296,10 +328,10 @@ export function FileEditor({ ws, path, content, mtime, onClose, onSaved, onMessa
 }
 
 /** Editor content area — CodeMirror editor + conflict dialog */
-export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage, onDirtyChange, onContentChange, onSaved, onMtimeUpdate, sessionName }: Omit<FileEditorProps, 'onClose'> & { onMtimeUpdate?: (mtime: number, diskContent?: string) => void }) {
+export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage, onDirtyChange, onContentChange, onSaved, onSaveAck, onMtimeUpdate, sessionName }: Omit<FileEditorProps, 'onClose'> & { onMtimeUpdate?: (mtime: number, diskContent?: string) => void }) {
   const { t } = useTranslation();
   const [isDirty, setIsDirty] = useState(false);
-  const [conflictData, setConflictData] = useState<{ diskContent: string; diskMtime: number } | null>(null);
+  const [conflictData, setConflictData] = useState<{ diskContent?: string; diskMtime: number } | null>(null);
   const pendingWriteRef = useRef(new Map<string, { path: string; content: string }>());
   const timeoutRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
   const containerRef = useRef<HTMLDivElement>(null);
@@ -339,15 +371,22 @@ export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage,
       if (!pending) return;
       clearPendingForceWrite(msg.requestId);
       if (msg.status === 'conflict') {
-        setConflictData({ diskContent: msg.diskContent ?? '', diskMtime: msg.diskMtime ?? 0 });
+        if (pending.path === path) {
+          setConflictData({
+            diskContent: typeof msg.diskContent === 'string' ? msg.diskContent : undefined,
+            diskMtime: msg.diskMtime ?? 0,
+          });
+        }
       } else if (msg.status === 'ok') {
-        // Force-write from "Keep mine" succeeded — advance saved baseline & propagate mtime
-        savedContentRef.current = pending.content;
-        const dirty = currentContentRef.current !== pending.content;
-        setIsDirty(dirty);
-        onDirtyChange?.(dirty);
+        // Force-write from "Keep mine" succeeded — advance saved baseline & propagate ack
+        if (pending.path === path) {
+          savedContentRef.current = pending.content;
+          const dirty = currentContentRef.current !== pending.content;
+          setIsDirty(dirty);
+          onDirtyChange?.(dirty);
+        }
         emitEditorSync(ws, { type: 'saved', path: pending.path, content: pending.content, mtime: msg.mtime });
-        if (msg.mtime) onSaved?.(msg.mtime);
+        notifyParentSave(pending, msg.mtime, onSaveAck, onSaved);
       } else {
         emitEditorSync(ws, {
           type: 'error',
@@ -356,7 +395,7 @@ export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage,
         });
       }
     });
-  }, [clearAllPendingForceWrites, clearPendingForceWrite, onDirtyChange, onMessage, onSaved, path, t, ws]);
+  }, [clearAllPendingForceWrites, clearPendingForceWrite, onDirtyChange, onMessage, onSaveAck, onSaved, path, t, ws]);
 
   // Receive save/conflict updates initiated by the sibling FileEditor toolbar
   useEffect(() => {
@@ -454,10 +493,17 @@ export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage,
 
   return (
     <>
-      {conflictData && (
+      {conflictData && (() => {
+        const hasDiskContent = typeof conflictData.diskContent === 'string';
+        return (
         <div class="fb-conflict-overlay">
           <div class="fb-conflict-dialog">
             <div class="fb-conflict-title">{t('fileBrowser.conflictTitle')}</div>
+            {!hasDiskContent && (
+              <div class="fb-save-error" style={{ marginLeft: 0, marginBottom: 8 }}>
+                {t('fileBrowser.conflictDiskUnavailable')}
+              </div>
+            )}
             <div class="fb-conflict-actions">
               <button class="btn btn-primary" onClick={() => {
                 setConflictData(null);
@@ -487,30 +533,37 @@ export function FileEditorContent({ ws, path, content, mtime: _mtime, onMessage,
                 }, 30_000);
                 timeoutRef.current.set(requestId, tid);
               }}>{t('fileBrowser.conflictKeepMine')}</button>
-              <button class="btn btn-secondary" onClick={() => {
-                // Replace editor content with disk version and update mtime + saved baseline
-                const view = viewRef.current;
-                if (view) {
-                  view.dispatch({
-                    changes: { from: 0, to: view.state.doc.length, insert: conflictData.diskContent },
-                  });
-                }
-                savedContentRef.current = conflictData.diskContent;
-                currentContentRef.current = conflictData.diskContent;
-                onContentChange?.(conflictData.diskContent);
-                if (conflictData.diskMtime) onMtimeUpdate?.(conflictData.diskMtime, conflictData.diskContent);
-                setIsDirty(false);
-                onDirtyChange?.(false);
-                setConflictData(null);
-                emitEditorSync(ws, { type: 'disk-accepted', path, content: conflictData.diskContent, mtime: conflictData.diskMtime });
-              }}>{t('fileBrowser.conflictUseDisk')}</button>
+              <button
+                class="btn btn-secondary"
+                disabled={!hasDiskContent}
+                onClick={() => {
+                  const diskContent = conflictData.diskContent;
+                  if (typeof diskContent !== 'string') return;
+                  // Replace editor content with verified disk version and update mtime + saved baseline
+                  const view = viewRef.current;
+                  if (view) {
+                    view.dispatch({
+                      changes: { from: 0, to: view.state.doc.length, insert: diskContent },
+                    });
+                  }
+                  savedContentRef.current = diskContent;
+                  currentContentRef.current = diskContent;
+                  onContentChange?.(diskContent);
+                  if (conflictData.diskMtime) onMtimeUpdate?.(conflictData.diskMtime, diskContent);
+                  setIsDirty(false);
+                  onDirtyChange?.(false);
+                  setConflictData(null);
+                  emitEditorSync(ws, { type: 'disk-accepted', path, content: diskContent, mtime: conflictData.diskMtime });
+                }}
+              >{t('fileBrowser.conflictUseDisk')}</button>
               <button class="btn btn-secondary" onClick={() => setConflictData(null)}>
                 {t('fileBrowser.conflictCancel')}
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
       <div ref={containerRef} class="fb-editor-cm" />
     </>
   );

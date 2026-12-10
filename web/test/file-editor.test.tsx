@@ -783,6 +783,106 @@ describe('FileEditorContent', () => {
       );
       expect(dirtyStates.at(-1)).toBe(false);
     });
+
+    it('treats missing diskContent differently from legitimate empty diskContent in both toolbar and force-write conflicts', () => {
+      const ws = makeWs();
+      ws.fsWriteFile
+        .mockReturnValueOnce('req-missing-1')
+        .mockReturnValueOnce('req-missing-keep')
+        .mockReturnValueOnce('req-empty-1');
+      const { onMessage, dispatch } = makeOnMessage();
+      const onContentChange = vi.fn();
+      const onMtimeUpdate = vi.fn();
+
+      render(
+        <div>
+          <FileEditor
+            ws={ws as any}
+            path="/file.txt"
+            content="v0"
+            currentContent="local-unsaved"
+            mtime={1000}
+            isDirty={true}
+            onClose={vi.fn()}
+            onSaved={vi.fn()}
+            onMessage={onMessage}
+          />
+          <FileEditorContent
+            ws={ws as any}
+            path="/file.txt"
+            content="v0"
+            mtime={1000}
+            onMessage={onMessage}
+            onDirtyChange={vi.fn()}
+            onContentChange={onContentChange}
+            onMtimeUpdate={onMtimeUpdate}
+          />
+        </div>,
+      );
+
+      emitDocEdit('local-unsaved');
+
+      // 1. Toolbar save returns conflict with diskContent missing (undefined)
+      fireEvent.click(screen.getByText('fileBrowser.save'));
+      act(() => {
+        dispatch({
+          type: 'fs.write_response',
+          requestId: 'req-missing-1',
+          path: '/file.txt',
+          status: 'conflict',
+          diskMtime: 2000,
+        } as any);
+      });
+
+      expect(document.querySelector('.fb-conflict-title')?.textContent).toBe('fileBrowser.conflictTitle');
+      expect(screen.getByText('fileBrowser.conflictDiskUnavailable')).toBeTruthy();
+      const useDiskBtn1 = screen.getByText('fileBrowser.conflictUseDisk') as HTMLButtonElement;
+      expect(useDiskBtn1.disabled).toBe(true);
+      fireEvent.click(useDiskBtn1);
+      // Buffer must remain intact and never blanked
+      expect(mockEditorViews.at(-1)?.docText).toBe('local-unsaved');
+      expect(onMtimeUpdate).not.toHaveBeenCalled();
+
+      // 2. "Keep mine" force-write returns conflict with diskContent missing -> also disables Use disk version and preserves buffer
+      fireEvent.click(screen.getByText('fileBrowser.conflictKeepMine'));
+      expect(ws.fsWriteFile).toHaveBeenCalledWith('/file.txt', 'local-unsaved', undefined);
+      act(() => {
+        dispatch({
+          type: 'fs.write_response',
+          requestId: 'req-missing-keep',
+          path: '/file.txt',
+          status: 'conflict',
+          diskMtime: 2500,
+        } as any);
+      });
+      expect(screen.getByText('fileBrowser.conflictDiskUnavailable')).toBeTruthy();
+      expect((screen.getByText('fileBrowser.conflictUseDisk') as HTMLButtonElement).disabled).toBe(true);
+      expect(mockEditorViews.at(-1)?.docText).toBe('local-unsaved');
+
+      fireEvent.click(screen.getByText('fileBrowser.conflictCancel'));
+      expect(mockEditorViews.at(-1)?.docText).toBe('local-unsaved');
+
+      // 3. Conflict with legitimate empty string diskContent === '' keeps Use disk version enabled and replaces doc with ''
+      fireEvent.click(screen.getByText('fileBrowser.save'));
+      act(() => {
+        dispatch({
+          type: 'fs.write_response',
+          requestId: 'req-empty-1',
+          path: '/file.txt',
+          status: 'conflict',
+          diskContent: '',
+          diskMtime: 3000,
+        } as any);
+      });
+
+      expect(screen.queryByText('fileBrowser.conflictDiskUnavailable')).toBeNull();
+      const useDiskBtn2 = screen.getByText('fileBrowser.conflictUseDisk') as HTMLButtonElement;
+      expect(useDiskBtn2.disabled).toBe(false);
+      fireEvent.click(useDiskBtn2);
+      expect(mockEditorViews.at(-1)?.docText).toBe('');
+      expect(onContentChange).toHaveBeenLastCalledWith('');
+      expect(onMtimeUpdate).toHaveBeenCalledWith(3000, '');
+    });
   });
 });
 

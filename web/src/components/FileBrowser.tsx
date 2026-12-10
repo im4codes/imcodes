@@ -797,7 +797,7 @@ export function FileBrowser({
   const [showHidden, setShowHidden] = useState(DEFAULT_SHOW_HIDDEN_FILES);
   const [preview, setPreview] = useState<FileBrowserPreviewState>(() => initialPreview ?? { status: 'idle' });
   const previewRef = useRef<FileBrowserPreviewState>(preview);
-  useEffect(() => { previewRef.current = preview; }, [preview]);
+  previewRef.current = preview;
   const [showDiff, setShowDiff] = useState(() => {
     if (initialPreview?.status === 'ok' && initialPreview.diffHtml && autoPreviewPreferDiff) return true;
     return false;
@@ -829,8 +829,28 @@ export function FileBrowser({
   const editDirtyRef = useRef(false);
   const editContentRef = useRef(editContent);
   editContentRef.current = editContent;
-  // Keep ref in sync with state
+  // Keep refs in sync immediately so fast in-flight edits and saves do not observe stale values
   useEffect(() => { editDirtyRef.current = editDirty; }, [editDirty]);
+  const handleEditorDirtyChange = useCallback((dirty: boolean) => {
+    editDirtyRef.current = dirty;
+    setEditDirty(dirty);
+  }, []);
+  const handleEditorContentChange = useCallback((next: string) => {
+    editContentRef.current = next;
+    setEditContent(next);
+  }, []);
+  const applyEditorSave = useCallback((newMtime: number | undefined, savedContent: string, targetPath: string) => {
+    const activePreview = previewRef.current;
+    if (activePreview.status === 'ok' && activePreview.path === targetPath) {
+      if (typeof newMtime === 'number' && newMtime > 0) setOriginalMtime(newMtime);
+      const dirtyNow = editContentRef.current !== savedContent;
+      editDirtyRef.current = dirtyNow;
+      setEditDirty(dirtyNow);
+    }
+    setPreview((prev) => prev.status === 'ok' && prev.path === targetPath
+      ? { ...prev, content: savedContent, diff: undefined, diffHtml: undefined }
+      : prev);
+  }, []);
   const [originalMtime, setOriginalMtime] = useState<number | undefined>(undefined);
   // Message handlers registered by FileEditor
   const editorMsgHandlers = useRef(new Set<(msg: ServerMessage) => void>());
@@ -3656,20 +3676,15 @@ export function FileBrowser({
               onClose={() => {
                 if (editDirty && !window.confirm(t('fileBrowser.unsavedChanges'))) return;
                 setIsEditing(false);
+                editDirtyRef.current = false;
                 setEditDirty(false);
                 try { localStorage.setItem(PREF_KEY, '0'); } catch {}
               }}
-              onSaved={(newMtime) => {
-                setOriginalMtime(newMtime);
-                setEditDirty(false);
-                const nextContent = editContentRef.current;
-                setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
-                  ? { ...prev, content: nextContent, diff: undefined, diffHtml: undefined }
-                  : prev);
-              }}
+              onSaved={(newMtime) => applyEditorSave(newMtime, editContentRef.current, preview.path)}
+              onSaveAck={(ack) => applyEditorSave(ack.mtime, ack.content, ack.path)}
               onMessage={onEditorMessage}
-              onDirtyChange={setEditDirty}
-              onContentChange={setEditContent}
+              onDirtyChange={handleEditorDirtyChange}
+              onContentChange={handleEditorContentChange}
               sessionName={scopedSessionName}
             />
           </Suspense>
@@ -3872,22 +3887,18 @@ export function FileBrowser({
               currentContent={editContent}
               mtime={originalMtime}
               onMessage={onEditorMessage}
-              onDirtyChange={setEditDirty}
-              onContentChange={setEditContent}
+              onDirtyChange={handleEditorDirtyChange}
+              onContentChange={handleEditorContentChange}
               sessionName={scopedSessionName}
-              onSaved={(newMtime) => {
-                setOriginalMtime(newMtime);
-                setEditDirty(false);
-                const nextContent = editContentRef.current;
-                setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
-                  ? { ...prev, content: nextContent, diff: undefined, diffHtml: undefined }
-                  : prev);
-              }}
+              onSaved={(newMtime) => applyEditorSave(newMtime, editContentRef.current, preview.path)}
+              onSaveAck={(ack) => applyEditorSave(ack.mtime, ack.content, ack.path)}
               onMtimeUpdate={(newMtime, diskContent) => {
                 setOriginalMtime(newMtime);
                 if (diskContent !== undefined) {
                   editContentRef.current = diskContent;
                   setEditContent(diskContent);
+                  editDirtyRef.current = false;
+                  setEditDirty(false);
                   setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
                     ? { ...prev, content: diskContent, diff: undefined, diffHtml: undefined }
                     : prev);

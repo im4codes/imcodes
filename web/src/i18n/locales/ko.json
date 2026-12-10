@@ -3540,6 +3540,7 @@
     "conflictTitle": "파일이 외부에서 수정되었습니다",
     "conflictKeepMine": "내 변경 사항 유지",
     "conflictUseDisk": "디스크 버전 사용",
+    "conflictDiskUnavailable": "디스크 버전을 읽을 수 없습니다 — 내 변경 사항을 유지하거나 취소 후 다시 불러오세요",
     "conflictCancel": "취소",
     "saveSuccess": "저장됨",
     "saveError": "저장 실패",

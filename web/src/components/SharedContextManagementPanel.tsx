@@ -1264,7 +1264,9 @@ function mergeMemoryProjectOption(
 export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandidates = [], activeProjectDir }: Props) {
   const { t } = useTranslation();
   const mountedRef = useRef(true);
-  const pendingWsRequestCleanupsRef = useRef(new Set<() => void>());
+  const pendingWsRequestCleanupsRef = useRef(
+    new Set<(reason: 'response' | 'timeout' | 'offline' | 'send_error' | 'cancelled' | 'unmounted') => void>(),
+  );
   const personalMemoryRequestIdRef = useRef<string | null>(null);
   const memoryViewGenerationRef = useRef(0);
   const processingConfigGenerationRef = useRef(0);
@@ -2485,7 +2487,7 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
 
   useEffect(() => () => {
     mountedRef.current = false;
-    for (const cleanup of [...pendingWsRequestCleanupsRef.current]) cleanup();
+    for (const cleanup of [...pendingWsRequestCleanupsRef.current]) cleanup('unmounted');
     pendingWsRequestCleanupsRef.current.clear();
     clearTimeoutRef(personalMemoryStatusTimerRef);
     clearTimeoutRef(memoryFeaturesStatusTimerRef);
@@ -2493,7 +2495,7 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
   }, []);
 
   useEffect(() => () => {
-    for (const cleanup of [...pendingWsRequestCleanupsRef.current]) cleanup();
+    for (const cleanup of [...pendingWsRequestCleanupsRef.current]) cleanup('cancelled');
     pendingWsRequestCleanupsRef.current.clear();
   }, [ws]);
 
@@ -2505,17 +2507,19 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
       onResponse: (msg: TResponse) => void;
       onTimeout?: () => void;
       onOffline?: () => void;
+      onSettled?: (reason: 'response' | 'timeout' | 'offline' | 'send_error' | 'cancelled' | 'unmounted') => void;
       timeoutMs?: number;
     },
   ) => {
     if (!ws || ws.connected === false || typeof ws.send !== 'function') {
       options.onOffline?.();
+      options.onSettled?.('offline');
       return;
     }
     let settled = false;
     let unsub: (() => void) | undefined;
     let timer: TimeoutHandle | null = null;
-    const cleanup = () => {
+    const cleanup = (reason: 'response' | 'timeout' | 'offline' | 'send_error' | 'cancelled' | 'unmounted') => {
       if (settled) return;
       settled = true;
       if (timer !== null) {
@@ -2525,31 +2529,32 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
       pendingWsRequestCleanupsRef.current.delete(cleanup);
       unsub?.();
       unsub = undefined;
+      options.onSettled?.(reason);
     };
     pendingWsRequestCleanupsRef.current.add(cleanup);
     if (typeof ws.onMessage === 'function') {
       unsub = ws.onMessage((msg) => {
         if (settled) return;
         if (msg.type === 'session.event' && (msg as { event?: unknown }).event === 'disconnected') {
-          cleanup();
+          cleanup('offline');
           if (mountedRef.current) options.onOffline?.();
           return;
         }
         const candidate = msg as unknown as TResponse;
         if (candidate.type !== options.responseType || candidate.requestId !== options.requestId) return;
-        cleanup();
+        cleanup('response');
         if (mountedRef.current) options.onResponse(candidate);
       });
     }
     timer = setTimeout(() => {
       if (settled) return;
-      cleanup();
+      cleanup('timeout');
       if (mountedRef.current) options.onTimeout?.();
     }, options.timeoutMs ?? 8000);
     try {
       ws.send(options.payload as never);
     } catch (err) {
-      cleanup();
+      cleanup('send_error');
       if (mountedRef.current) {
         setError(err instanceof Error ? err.message : String(err));
         options.onOffline?.();
@@ -2699,17 +2704,17 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
       responseType: MEMORY_WS.DELETE_RESPONSE,
       requestId,
       onResponse: (msg) => {
-        finishMemoryDelete(id);
         if (msg.success) void loadMemoryViews();
         else setError(msg.error || t('sharedContext.management.memoryDeleteFailed'));
       },
       onTimeout: () => {
-        finishMemoryDelete(id);
         setError(t('sharedContext.management.memoryDeleteFailed'));
       },
       onOffline: () => {
-        finishMemoryDelete(id);
         setError(t('sharedContext.management.memoryToolDisabledNoDaemon'));
+      },
+      onSettled: () => {
+        if (mountedRef.current) finishMemoryDelete(id);
       },
     });
   }, [browseCanonicalRepoId, confirmMemoryDelete, finishMemoryDelete, loadMemoryViews, selectedCanonicalRepoId, sendOneShotMemoryWsRequest, t, ws]);
