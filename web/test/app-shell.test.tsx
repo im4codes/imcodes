@@ -2227,6 +2227,32 @@ describe('App shell', () => {
       } finally {
         scrollToSpy.mockRestore();
       }
+
+      // Async offsetTop recovery counterexample: when WebKit leaves offsetTop=30 after scrollTo(0,0)
+      // (--kbh subtracts 30px -> 270px on innerHeight=800/vv=500) and later clears offsetTop to 0 via a
+      // same-height visualViewport.scroll event, --kbh must refresh cleanly to 300px in one rAF without
+      // triggering unnecessary window.scrollTo(0,0) loops.
+      const asyncScrollSpy = vi.spyOn(window, 'scrollTo').mockImplementation(() => {});
+      try {
+        visualViewport.offsetTop = 30;
+        visualViewport.height = 500;
+        visualViewport.dispatchEvent(new Event('resize'));
+        await waitFor(() => {
+          expect(document.documentElement.style.getPropertyValue('--kbh')).toBe('270px');
+        });
+        await new Promise((r) => setTimeout(r, 250));
+
+        asyncScrollSpy.mockClear();
+        visualViewport.offsetTop = 0;
+        visualViewport.dispatchEvent(new Event('scroll'));
+        await waitFor(() => {
+          expect(document.documentElement.style.getPropertyValue('--kbh')).toBe('300px');
+        });
+        await new Promise((r) => setTimeout(r, 250));
+        expect(asyncScrollSpy).not.toHaveBeenCalled();
+      } finally {
+        asyncScrollSpy.mockRestore();
+      }
     } finally {
       view?.unmount();
       document.documentElement.style.removeProperty('--vvh');

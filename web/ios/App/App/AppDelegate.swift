@@ -626,9 +626,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         !isMacDesktop
     }
 
-    /// Locks the root `WKWebView.scrollView` against vertical panning/rubber-banding on iPhone/iPad
-    /// without replacing `scrollView.delegate` (owned by WKWebView/Capacitor), keeping child scroll
-    /// containers (`.chat-view`, `.mobile-sidebar-body`) and Mac hosts unaffected.
+    /// Constrains the root `WKWebView.scrollView` against vertical bounce/rubber-banding and
+    /// clamps programmatic/residual pan offsets back to `.zero` on iPhone/iPad without disabling
+    /// `isScrollEnabled` (preserving `keyboardDismissMode = .interactive`) or replacing
+    /// `scrollView.delegate` (owned by WKWebView/Capacitor), keeping Mac hosts unaffected.
     private func configureOuterScrollViewLock(for webView: WKWebView?) {
         guard let webView else { return }
         guard Self.shouldLockOuterWebViewScroll(isMacDesktop: Self.currentMacHostFlags().isMacDesktop) else {
@@ -640,7 +641,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         scrollView.bounces = false
         scrollView.alwaysBounceVertical = false
         scrollView.alwaysBounceHorizontal = false
-        scrollView.isScrollEnabled = false
         scrollView.contentInsetAdjustmentBehavior = .never
         if abs(scrollView.contentOffset.x) > 0.5 || abs(scrollView.contentOffset.y) > 0.5 {
             isResettingWebViewScrollOffset = true

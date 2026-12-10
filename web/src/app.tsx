@@ -3020,14 +3020,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       document.documentElement.clientHeight,
       getActiveCssZoom(),
     );
+    let prevOffsetTop = vv.offsetTop || 0;
+    let lastLayoutVsVisualShrink = 0;
+    const hasRootScrollOrOffset = (): boolean => (
+      window.scrollY !== 0 || window.scrollX !== 0
+      || document.documentElement.scrollTop !== 0 || document.documentElement.scrollLeft !== 0
+      || document.body.scrollTop !== 0 || document.body.scrollLeft !== 0
+      || (vv.offsetTop || 0) > 0
+    );
     const resetRootScroll = () => {
-      if (window.scrollY !== 0 || window.scrollX !== 0
-        || document.documentElement.scrollTop !== 0 || document.documentElement.scrollLeft !== 0
-        || document.body.scrollTop !== 0 || document.body.scrollLeft !== 0
-        || (vv.offsetTop || 0) > 0) {
+      if (hasRootScrollOrOffset()) {
         window.scrollTo(0, 0);
         document.body.scrollTop = 0;
         document.documentElement.scrollTop = 0;
+      }
+    };
+    const syncKbh = (layoutVsVisualShrink: number, cssZoom: number) => {
+      const nextOffsetTop = vv.offsetTop || 0;
+      prevOffsetTop = nextOffsetTop;
+      const nextKbh = `${Math.round(Math.max(0, layoutVsVisualShrink - nextOffsetTop) / cssZoom)}px`;
+      if (document.documentElement.style.getPropertyValue('--kbh') !== nextKbh) {
+        document.documentElement.style.setProperty('--kbh', nextKbh);
       }
     };
     const update = () => {
@@ -3063,6 +3076,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         hadKeyboardOpen,
       });
       baselineHeight = measured.baselineHeight;
+      lastLayoutVsVisualShrink = measured.layoutVsVisualShrink;
       // Reset any scroll/offset caused by keyboard opening on mobile — but ONLY
       // when there is actually an offset to correct. Running scrollTo(0,0) on
       // EVERY visualViewport resize (which includes IME candidate-bar toggles
@@ -3073,9 +3087,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // LAYOUT viewport (e.g. the QuickInputPanel alias editor, `.qp`) can lift
       // their bottom ABOVE the keyboard. Keep --kbh strictly from layout-vs-visual
       // shrink so Android adjustResize does not double-lift fixed panels.
-      document.documentElement.style.setProperty(
-        '--kbh', `${Math.round(Math.max(0, measured.layoutVsVisualShrink - (vv.offsetTop || 0)) / cssZoom)}px`,
-      );
+      syncKbh(lastLayoutVsVisualShrink, cssZoom);
       const state = getMobileKeyboardState(inputFocused, measured.shrink, hadKeyboardOpen);
       hadKeyboardOpen = state.hadKeyboardOpen;
       const { kbOpen, hideInputUi } = state;
@@ -3097,11 +3109,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     };
     const settledViewportUpdater = createSettledViewportUpdater(update);
     const scheduleUpdate = settledViewportUpdater.schedule;
-    const scheduleRootScrollReset = () => {
+    const scheduleOffsetScrollSync = () => {
       if (resetScrollRafId !== null) return;
       resetScrollRafId = requestAnimationFrame(() => {
         resetScrollRafId = null;
         resetRootScroll();
+        const cssZoom = getActiveCssZoom();
+        const viewportHeight = boundedVisualViewportHeight(
+          vv.height,
+          window.innerHeight,
+          document.documentElement.clientHeight,
+          cssZoom,
+        );
+        const shrink = viewportHeight !== null
+          ? Math.max(0, window.innerHeight - viewportHeight)
+          : lastLayoutVsVisualShrink;
+        syncKbh(shrink, cssZoom);
       });
     };
     const onViewportScroll = () => {
@@ -3115,11 +3138,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         scheduleUpdate();
         return;
       }
-      if (window.scrollY !== 0 || window.scrollX !== 0
-        || document.documentElement.scrollTop !== 0 || document.documentElement.scrollLeft !== 0
-        || document.body.scrollTop !== 0 || document.body.scrollLeft !== 0
-        || (vv.offsetTop || 0) > 0) {
-        scheduleRootScrollReset();
+      const nextOffsetTop = vv.offsetTop || 0;
+      if (hasRootScrollOrOffset() || nextOffsetTop !== prevOffsetTop) {
+        scheduleOffsetScrollSync();
       }
     };
     const onFocusIn = (e: FocusEvent) => {
