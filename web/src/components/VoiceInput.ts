@@ -72,6 +72,7 @@ import {
   drainRemoteVoiceCapturePrimePcm,
   encodeInt16PcmToBase64,
   finishRemoteVoiceCapturePrime,
+  getActiveRemoteVoiceCapturePrimeOwnerToken,
   getRemoteVoiceState,
   hasExpiredRemoteMicPermissionCache,
   hasGrantedWebAudioCapture,
@@ -883,6 +884,16 @@ let _lastObservedAuthScope: VoiceHotwordsScopeSnapshot = getVoiceHotwordsScopeSn
 function cancelPendingDeferredRemotePrime(): void {
   _remoteGesturePrimeEpoch += 1;
   _pendingDeferredRemotePrime = false;
+}
+
+function clearListeningIfNoNewerCapture(expectedIntent: number): void {
+  if (
+    _intentSeq === expectedIntent
+    || (!_activeOwner && !_pendingRemoteStart && !_activeRemoteSession && !_nativeSession && !_webSession && !_pendingStart)
+  ) {
+    _listening = false;
+    syncTtsVoiceSuppression();
+  }
 }
 
 function cancelPendingEagerRemoteStart(eager: EagerRemoteStartState, abortEager: boolean): void {
@@ -4016,6 +4027,7 @@ export async function startListening(
   }
 
   const startIntent = ++_intentSeq;
+  const entryPrimeToken = getActiveRemoteVoiceCapturePrimeOwnerToken();
   _pendingLocalHandoff?.finish(true);
   if (_activeOwner && (_activeOwner.pendingInitialPcm || _activeOwner.pendingFallback)) {
     _pendingFinalizeAbort?.();
@@ -4062,7 +4074,9 @@ export async function startListening(
         return false;
       }
       if (route.route === 'local_fallback') {
-        const initialPcm = await drainRemoteVoiceCapturePrimePcm();
+        const initialPcm = entryPrimeToken
+          ? await drainRemoteVoiceCapturePrimePcm(entryPrimeToken)
+          : new Int16Array(0);
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
           if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
             setActiveVoiceService(null);
@@ -4071,7 +4085,7 @@ export async function startListening(
         }
         setRemoteVoiceFallbackNotice(route.reason);
         if (!isLocalAvailable()) {
-          setActiveVoiceService(null);
+          if (_intentSeq === startIntent) setActiveVoiceService(null);
           const msg = route.reason;
           _lastError = msg;
           (onError ?? _onError)?.(msg);
@@ -4089,7 +4103,9 @@ export async function startListening(
           sessionCtx,
         );
       }
-      const initialPcm = await drainRemoteVoiceCapturePrimePcm();
+      const initialPcm = entryPrimeToken
+        ? await drainRemoteVoiceCapturePrimePcm(entryPrimeToken)
+        : new Int16Array(0);
       if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
         if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
           setActiveVoiceService(null);
@@ -4262,7 +4278,7 @@ export async function startListening(
       cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
       if (eager.listeningNotified) {
         eager.listeningNotified = false;
-        _listening = false;
+        clearListeningIfNoNewerCapture(startIntent);
         eager.onListeningChange?.(false);
       }
       if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
@@ -4516,6 +4532,7 @@ export async function startListening(
           ? (cancelRemoteVoiceCapturePrime(eager.primeOwnerToken), { ok: false as const, cancelled: true, reason: 'auth_scope_changed' })
           : await startRemoteVoiceSession({
           targetDeviceId: route.targetDeviceId,
+          primeOwnerToken: eager.primeOwnerToken,
           locale: getVoiceLanguageMode() === 'auto' ? undefined : pickLocale(),
           ...(initialStartPayload.hotwords ? { hotwords: initialStartPayload.hotwords } : {}),
           ...(compiledHotwords ? { postProcessHotwords: compiledHotwords } : {}),
@@ -4791,7 +4808,7 @@ export async function startListening(
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
       if (eager.listeningNotified) {
         eager.listeningNotified = false;
-        _listening = false;
+        clearListeningIfNoNewerCapture(startIntent);
         eager.onListeningChange?.(false);
       }
       syncTtsVoiceSuppression();
@@ -4802,7 +4819,7 @@ export async function startListening(
       eager.resolveDone();
       return false;
     }
-    _listening = false;
+    clearListeningIfNoNewerCapture(startIntent);
     if (isRouteFallback) {
       setRemoteVoiceFallbackNotice(routeFallbackReason!);
     } else {
@@ -4881,7 +4898,9 @@ export async function startListening(
   }
 
   cancelPendingDeferredRemotePrime();
-  cancelRemoteVoiceCapturePrime();
+  if (entryPrimeToken) {
+    cancelRemoteVoiceCapturePrime(entryPrimeToken);
+  }
   return startLocalListening(
     onResult,
     onListeningChange,
@@ -4992,10 +5011,8 @@ async function startLocalListening(
   if (handoffSignal?.aborted) return false;
   const effectiveScope = sessionCtx?.scope ?? getVoiceHotwordsScopeSnapshot();
   if (!isVoiceHotwordsScopeValid(effectiveScope)) {
-    cancelRemoteVoiceCapturePrime();
     if (alreadyNotifiedListening) {
-      _listening = false;
-      syncTtsVoiceSuppression();
+      clearListeningIfNoNewerCapture(startIntent);
       onListeningChange?.(false);
     }
     if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
@@ -5005,10 +5022,8 @@ async function startLocalListening(
   }
 
   if (!isLocalAvailable()) {
-    cancelRemoteVoiceCapturePrime();
     if (alreadyNotifiedListening) {
-      _listening = false;
-      syncTtsVoiceSuppression();
+      clearListeningIfNoNewerCapture(startIntent);
       onListeningChange?.(false);
     }
     const msg = 'Speech recognition is not available';
@@ -5030,8 +5045,7 @@ async function startLocalListening(
         if (handoffSignal?.aborted) return false;
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
           if (alreadyNotifiedListening) {
-            _listening = false;
-            syncTtsVoiceSuppression();
+            clearListeningIfNoNewerCapture(startIntent);
             onListeningChange?.(false);
           }
           return false;
@@ -5061,8 +5075,7 @@ async function startLocalListening(
       if (handoffSignal?.aborted) return false;
       if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
         if (alreadyNotifiedListening) {
-          _listening = false;
-          syncTtsVoiceSuppression();
+          clearListeningIfNoNewerCapture(startIntent);
           onListeningChange?.(false);
         }
         return false;
@@ -5111,10 +5124,8 @@ async function startLocalListening(
     await awaitPendingStopDrain(handoffSignal);
     if (handoffSignal?.aborted) return false;
     if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
-      cancelRemoteVoiceCapturePrime();
       if (alreadyNotifiedListening) {
-        _listening = false;
-        syncTtsVoiceSuppression();
+        clearListeningIfNoNewerCapture(startIntent);
         onListeningChange?.(false);
       }
       return false;
@@ -5135,10 +5146,8 @@ async function startLocalListening(
     }
     if (handoffSignal?.aborted) return false;
     if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
-      cancelRemoteVoiceCapturePrime();
       if (alreadyNotifiedListening) {
-        _listening = false;
-        syncTtsVoiceSuppression();
+        clearListeningIfNoNewerCapture(startIntent);
         onListeningChange?.(false);
       }
       return false;
@@ -5194,8 +5203,7 @@ async function startLocalListening(
       if (handoffSignal?.aborted) return false;
       if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(effectiveScope)) {
         if (alreadyNotifiedListening) {
-          _listening = false;
-          syncTtsVoiceSuppression();
+          clearListeningIfNoNewerCapture(startIntent);
           onListeningChange?.(false);
         }
         return false;

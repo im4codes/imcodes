@@ -1458,12 +1458,35 @@ describe('remote voice fallback cleanup', () => {
       VoiceInput.setVoiceRecognitionEngine('builtin');
       await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
       for (let i = 0; i < 6; i += 1) {
-        const p = VoiceInput.startListening(vi.fn());
-        await p;
-        await Promise.all([
-          VoiceInput.stopListening({ abort: true }),
-          ...(i === 5 ? [VoiceInput.stopListening({ abort: true })] : []),
-        ]);
+        if (i < 3) {
+          // Cancel while native startWithoutPrompt / warmup is still pending
+          streamingApi.startWithoutPrompt.mockImplementationOnce(
+            () => new Promise<Record<string, unknown>>((resolve) => {
+              setTimeout(() => resolve({}), 25);
+            }),
+          );
+          const p = VoiceInput.startListening(vi.fn());
+          await VoiceInput.stopListening({ abort: true });
+          await p.catch(() => false);
+        } else {
+          // Cancel active session, including hung stop timeout recovery on iteration 5
+          if (i === 5) {
+            streamingApi.stop.mockImplementationOnce(() => new Promise<void>(() => {}));
+          }
+          const p = VoiceInput.startListening(vi.fn());
+          await p;
+          vi.useFakeTimers();
+          try {
+            const abortP = Promise.all([
+              VoiceInput.stopListening({ abort: true }),
+              ...(i === 5 ? [VoiceInput.stopListening({ abort: true })] : []),
+            ]);
+            await vi.advanceTimersByTimeAsync(i === 5 ? VoiceInput.NATIVE_ABORT_DRAIN_MS + 10 : 20);
+            await abortP;
+          } finally {
+            vi.useRealTimers();
+          }
+        }
         expect(VoiceInput.isListening()).toBe(false);
       }
 

@@ -648,7 +648,7 @@ export function VoiceOverlay({
       vv?.removeEventListener('scroll', syncViewportHeight);
       window.removeEventListener(UI_SCALE_EVENT, syncViewportHeight);
       VoiceInput.onAudioLevel(null);
-      VoiceInput.stopListening();
+      VoiceInput.stopListening({ abort: true });
       // Effect cleanup also runs during unmount. Updating hook state here queues
       // a Preact render after the component has already left the tree, leaving
       // its after-paint RAF alive past test/page teardown. Keep the synchronous

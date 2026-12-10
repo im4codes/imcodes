@@ -258,6 +258,11 @@ export function hasRemoteVoiceCapturePrime(): boolean {
   return Boolean(prime && !prime.cancelled && !prime.adopted);
 }
 
+export function getActiveRemoteVoiceCapturePrimeOwnerToken(): symbol | undefined {
+  const prime = _primedCapture;
+  return prime && !prime.cancelled && !prime.adopted ? prime.ownerToken : undefined;
+}
+
 export function canPrimeRemoteMicWithoutPrompt(): boolean {
   if (getNativeRawPcmCapture() !== null) {
     return isNativeRawPcmPermissionKnownGranted();
@@ -889,6 +894,7 @@ export interface StartRemoteVoiceSessionPayloadResolution {
 
 export interface StartRemoteVoiceSessionOptions {
   targetDeviceId: string;
+  primeOwnerToken?: symbol;
   locale?: string;
   hotwords?: string[];
   postProcessHotwords?: Pick<CompiledVoiceHotwords, 'terms' | 'asrTerms' | 'replacements'> | readonly string[];
@@ -1783,6 +1789,8 @@ export async function startRemoteVoiceSession(
   | { ok: true; cancelled?: false; handle: ActiveRemoteVoiceSessionHandle }
   | { ok: false; cancelled: boolean; reason: string; bufferedPcm?: Int16Array }
 > {
+  const entryPrimeToken = opts.primeOwnerToken ?? getActiveRemoteVoiceCapturePrimeOwnerToken();
+  const hasExplicitPrimeOwner = opts.primeOwnerToken !== undefined;
   let sessionId = makeSessionId();
   const readyTimeoutMs = opts.readyTimeoutMs ?? REMOTE_VOICE_CLIENT_READY_TIMEOUT_MS;
   const maxBusyRetries = Math.max(0, opts.maxBusyRetries ?? REMOTE_VOICE_CLIENT_BUSY_RETRIES);
@@ -2251,7 +2259,9 @@ export async function startRemoteVoiceSession(
   };
 
   if (opts.signal?.aborted) {
-    cancelRemoteVoiceCapturePrime();
+    if (entryPrimeToken) {
+      cancelRemoteVoiceCapturePrime(entryPrimeToken);
+    }
     return { ok: false, cancelled: true, reason: 'cancelled' };
   }
   const onAbortSignal = () => {
@@ -2334,17 +2344,19 @@ export async function startRemoteVoiceSession(
     const AC = getAudioContextConstructor();
     const canWebAudio = Boolean(nav?.mediaDevices?.getUserMedia && AC);
     if (!nativeCapture && !nav?.mediaDevices?.getUserMedia) {
-      cancelRemoteVoiceCapturePrime();
+      if (entryPrimeToken) cancelRemoteVoiceCapturePrime(entryPrimeToken);
       return { ok: false, cancelled: false, reason: 'get_user_media_unavailable' };
     }
     if (!nativeCapture && !AC) {
-      cancelRemoteVoiceCapturePrime();
+      if (entryPrimeToken) cancelRemoteVoiceCapturePrime(entryPrimeToken);
       return { ok: false, cancelled: false, reason: 'audio_context_unavailable' };
     }
 
     const fetchTicketFn = opts.fetchTicket ?? readOptionalApiMethod('fetchRemoteVoiceWsTicket');
     if (!fetchTicketFn) {
-      const drainedPrime = await drainRemoteVoiceCapturePrimePcm();
+      const drainedPrime = entryPrimeToken
+        ? await drainRemoteVoiceCapturePrimePcm(entryPrimeToken)
+        : new Int16Array(0);
       return {
         ok: false,
         cancelled: false,
@@ -2487,7 +2499,10 @@ export async function startRemoteVoiceSession(
       }
     };
 
-    const candidatePrime = _primedCapture && !_primedCapture.cancelled && !_primedCapture.adopted
+    const candidatePrime = _primedCapture
+      && !_primedCapture.cancelled
+      && !_primedCapture.adopted
+      && (!hasExplicitPrimeOwner || _primedCapture.ownerToken === opts.primeOwnerToken)
       ? _primedCapture
       : null;
     if (candidatePrime && candidatePrime.failedReason !== null) {

@@ -7974,4 +7974,139 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       }
     }
   });
+
+  it('keeps N+1 primed remote raw PCM capture intact when cancelled attempt N resumes late from pending teardown', async () => {
+    vi.stubGlobal('Capacitor', {
+      getPlatform: () => 'ios',
+      isNativePlatform: () => true,
+      isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      PluginHeaders: [
+        {
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'available' },
+            { name: 'checkPermissions' },
+            { name: 'requestPermissions' },
+            { name: 'prewarm' },
+            { name: 'startWithoutPrompt' },
+            { name: 'stop' },
+            { name: 'startRawPcmCapture' },
+            { name: 'startRawPcmCaptureWithoutPrompt' },
+            { name: 'stopRawPcmCapture' },
+          ],
+        },
+      ],
+    });
+    let releaseLocalStop!: () => void;
+    const prevAvailable = (streamingBridge as Record<string, unknown>).available;
+    const prevCheckPermissions = (streamingBridge as Record<string, unknown>).checkPermissions;
+    const prevStartWithoutPrompt = (streamingBridge as Record<string, unknown>).startWithoutPrompt;
+    const prevStop = (streamingBridge as Record<string, unknown>).stop;
+
+    const startWithoutPrompt = vi.fn(async () => {
+      streamingBridge.listeners.listeningState?.({ status: 'started' });
+    });
+    const localStop = vi.fn(
+      () => new Promise<void>((resolve) => {
+        releaseLocalStop = () => {
+          streamingBridge.listeners.listeningState?.({ status: 'stopped' });
+          resolve();
+        };
+      }),
+    );
+    const startRawPcmCaptureWithoutPrompt = vi.fn(async () => {});
+    const stopRawPcmCapture = vi.fn(async () => {});
+
+    Object.assign(streamingBridge, {
+      available: vi.fn(async () => ({ available: true })),
+      checkPermissions: vi.fn(async () => ({ speechRecognition: 'granted' as const })),
+      prewarm: vi.fn(async () => {}),
+      startWithoutPrompt,
+      stop: localStop,
+      startRawPcmCapture: vi.fn(async () => {}),
+      startRawPcmCaptureWithoutPrompt,
+      stopRawPcmCapture,
+    });
+
+    try {
+      FakeWebSocket.instances.length = 0;
+      resetRemoteVoiceClientForTesting({ primaryDeviceId: null, providers: [] });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+
+      // 1. Start a local native session and begin normal stop (leaves _pendingStop open).
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      const localDrainP = VoiceInput.stopListening({ abort: false });
+      await waitFor(() => expect(localStop).toHaveBeenCalledTimes(1));
+
+      // 2. Attempt N enters startLocalListening and awaits _pendingStop.
+      const attemptNListening = vi.fn();
+      const attemptNP = VoiceInput.startListening(vi.fn(), attemptNListening);
+
+      // Cancel attempt N while still waiting on _pendingStop (so N's startIntent < _lastStopIntent).
+      // Wait only for _intentSeq increment; keep releaseLocalStop pending so attempt N is paused inside awaitPendingStopDrain!
+      const stopNP = VoiceInput.stopListening({ abort: false });
+
+      // 3. Switch to remote provider and immediately prime N+1 (establishes active _primedCapture + raw PCM capture).
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'dev-mac-race',
+        fetchedAt: Date.now(),
+        providers: [
+          { deviceId: 'dev-mac-race', displayName: 'Mac Studio', model: 'qwen3-1.7b', modelLabel: 'Qwen3-ASR 1.7B', ready: true, busy: false, shareScope: 'account', isOwnDevice: true },
+        ],
+      });
+      await probeRemoteMicPermission();
+      expect(VoiceInput.primeVoiceGesture()).toBe(true);
+      await waitFor(() => expect(startRawPcmCaptureWithoutPrompt).toHaveBeenCalledTimes(1));
+
+      // 4. Release local stop -> attempt N wakes up expired! It MUST NOT cancel N+1's _primedCapture or call stopRawPcmCapture.
+      releaseLocalStop();
+      await Promise.all([localDrainP, stopNP, attemptNP]);
+      expect(stopRawPcmCapture).not.toHaveBeenCalled();
+
+      // 5. Start N+1 session -> adopts intact prime without restarting raw PCM capture and transcribes cleanly!
+      apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 't-race-win' });
+      const results: Array<{ text: string; isFinal: boolean }> = [];
+      const startNPlus1 = VoiceInput.startListening((t, f) => results.push({ text: t, isFinal: f }));
+      await waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      ws.emitOpen();
+      const s = JSON.parse(ws.sent[0]!) as { sessionId: string };
+      ws.emitMessage({ type: 'voice.session.ready', sessionId: s.sessionId });
+      await expect(startNPlus1).resolves.toBe(true);
+      expect(startRawPcmCaptureWithoutPrompt).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(true);
+
+      const stopNPlus1 = VoiceInput.stopListening({ abort: false });
+      ws.emitMessage({ type: 'voice.session.result', sessionId: s.sessionId, text: '过期cleanup未误杀新prime', isFinal: true });
+      ws.emitMessage({ type: 'voice.session.end', sessionId: s.sessionId });
+      await stopNPlus1;
+      expect(results).toEqual([{ text: '过期cleanup未误杀新prime', isFinal: true }]);
+    } finally {
+      await VoiceInput.stopListening({ abort: true });
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCapture;
+      delete (streamingBridge as Record<string, unknown>).startRawPcmCaptureWithoutPrompt;
+      delete (streamingBridge as Record<string, unknown>).stopRawPcmCapture;
+      if (prevStartWithoutPrompt !== undefined) {
+        (streamingBridge as Record<string, unknown>).startWithoutPrompt = prevStartWithoutPrompt;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).startWithoutPrompt;
+      }
+      if (prevStop !== undefined) {
+        (streamingBridge as Record<string, unknown>).stop = prevStop;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).stop;
+      }
+      if (prevAvailable !== undefined) {
+        (streamingBridge as Record<string, unknown>).available = prevAvailable;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).available;
+      }
+      if (prevCheckPermissions !== undefined) {
+        (streamingBridge as Record<string, unknown>).checkPermissions = prevCheckPermissions;
+      } else {
+        delete (streamingBridge as Record<string, unknown>).checkPermissions;
+      }
+    }
+  });
 });

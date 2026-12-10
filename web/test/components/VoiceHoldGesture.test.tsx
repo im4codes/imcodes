@@ -6404,4 +6404,119 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
       vi.useRealTimers();
     }
   });
+
+  it('coordinates deferred abort drains across slide, pointercancel, orphan visibilitychange, and abort timeout so primeVoiceGesture never collides with stopListening', async () => {
+    vi.useFakeTimers();
+    try {
+      voiceMock.needsPointerDownGesturePrime.mockReturnValue(true);
+      voiceMock.needsNonBlockingComposerPointerDownPrime.mockReturnValue(true);
+      const ws = { connected: true, send: vi.fn(), sendSessionCommand: vi.fn(), onMessage: vi.fn(() => () => {}) } as any;
+      render(
+        <SessionControls
+          ws={ws}
+          activeSession={makeSession()}
+          quickData={makeQuickData()}
+          sessions={[]}
+          subSessions={[]}
+          serverId="srv-1"
+        />,
+      );
+
+      const input = document.querySelector('.controls-input') as HTMLElement;
+      let releaseDeferredStop!: () => void;
+
+      // Cycle 1: active hold -> slide-to-cancel with deferred stopListening -> immediate next pointerdown defers prime until drain settles
+      dispatchPointer(input, 'pointerdown', 200, 500, 701);
+      await vi.advanceTimersByTimeAsync(350);
+      voiceMock.listeningHandler?.(true);
+      voiceMock.stopListening.mockImplementationOnce(
+        () => new Promise<void>((resolve) => { releaseDeferredStop = resolve; }),
+      );
+      dispatchPointer(input, 'pointermove', 60, 500, 701);
+      await vi.advanceTimersByTimeAsync(0);
+      dispatchPointer(input, 'pointerup', 60, 500, 701);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceMock.stopListening).toHaveBeenCalledTimes(1);
+
+      voiceMock.primeVoiceGesture.mockClear();
+      dispatchPointer(input, 'pointerdown', 200, 500, 702);
+      expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+
+      releaseDeferredStop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+
+      // Cycle 2: pointercancel with deferred stopListening
+      await vi.advanceTimersByTimeAsync(350);
+      voiceMock.listeningHandler?.(true);
+      voiceMock.stopListening.mockImplementationOnce(
+        () => new Promise<void>((resolve) => { releaseDeferredStop = resolve; }),
+      );
+      dispatchPointer(input, 'pointercancel', 200, 500, 702);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceMock.stopListening).toHaveBeenCalledTimes(2);
+      releaseDeferredStop();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Cycle 3: orphan interruption via visibilitychange=hidden while holding + deferred stopListening
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+      dispatchPointer(input, 'pointerdown', 200, 500, 703);
+      await vi.advanceTimersByTimeAsync(350);
+      voiceMock.listeningHandler?.(true);
+      voiceMock.stopListening.mockImplementationOnce(
+        () => new Promise<void>((resolve) => { releaseDeferredStop = resolve; }),
+      );
+      Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(voiceMock.stopListening).toHaveBeenCalledTimes(3);
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      releaseDeferredStop();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Cycles 4-5: active slide-cancels + permanently hung stopListening hitting 2000ms abort barrier timeout
+      for (let i = 0; i < 2; i += 1) {
+        const ptrId = 704 + i;
+        dispatchPointer(input, 'pointerdown', 200, 500, ptrId);
+        await vi.advanceTimersByTimeAsync(350);
+        voiceMock.listeningHandler?.(true);
+        if (i === 1) {
+          voiceMock.stopListening.mockImplementationOnce(() => new Promise<void>(() => {}));
+        }
+        dispatchPointer(input, 'pointermove', 60, 500, ptrId);
+        dispatchPointer(input, 'pointerup', 60, 500, ptrId);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+
+      // Immediately hold while hung stopListening is active: prime waits until 2000ms abort drain timeout expires
+      voiceMock.primeVoiceGesture.mockClear();
+      dispatchPointer(input, 'pointerdown', 200, 500, 706);
+      expect(voiceMock.primeVoiceGesture).not.toHaveBeenCalled();
+      dispatchPointer(input, 'pointerup', 200, 500, 706);
+      await vi.advanceTimersByTimeAsync(2_000);
+      input.blur();
+      fireEvent.blur(input);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 7th hold primes & transcribes cleanly after the 2000ms abort drain barrier timeout cleared!
+      voiceMock.primeVoiceGesture.mockClear();
+      dispatchPointer(input, 'pointerdown', 200, 500, 707);
+      expect(voiceMock.primeVoiceGesture).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(350);
+      voiceMock.listeningHandler?.(true);
+      voiceMock.partialHandler?.('超时屏障恢复后正常发送');
+      dispatchPointer(input, 'pointerup', 200, 500, 707);
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(ws.sendSessionCommand).toHaveBeenCalledTimes(1);
+      expect(ws.sendSessionCommand).toHaveBeenCalledWith('send', expect.objectContaining({
+        text: '超时屏障恢复后正常发送',
+      }));
+    } finally {
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+      vi.useRealTimers();
+    }
+  });
 });

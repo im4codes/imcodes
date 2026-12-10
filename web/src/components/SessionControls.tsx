@@ -3799,6 +3799,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const voiceHoldRecognizingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldDropTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const voiceHoldDropCancelRef = useRef<(() => void) | null>(null);
+  const voiceHoldAbortDrainRef = useRef<{ token: number; promise: Promise<void> } | null>(null);
+  const voiceHoldAbortSeqRef = useRef(0);
   const voiceHoldPointerRef = useRef<{
     id: number;
     startX: number;
@@ -10068,6 +10070,30 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (!preserveDrop) clearVoiceHoldDropTimer();
   }, [clearVoiceHoldDropTimer, clearVoiceHoldEarlyPrime, clearVoiceHoldStartTimeout]);
 
+  const trackVoiceHoldAbortDrain = useCallback((stopTask: Promise<unknown>): Promise<void> => {
+    const token = ++voiceHoldAbortSeqRef.current;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const bounded = Promise.race([
+      Promise.resolve(stopTask).then(() => undefined, () => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timer = null;
+          resolve();
+        }, 2_000);
+      }),
+    ]).finally(() => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (voiceHoldAbortDrainRef.current?.token === token) {
+        voiceHoldAbortDrainRef.current = null;
+      }
+    });
+    voiceHoldAbortDrainRef.current = { token, promise: bounded };
+    return bounded;
+  }, []);
+
   const clearComposerVoiceWindowListeners = useCallback(() => {
     voiceWindowCleanupRef.current?.();
     voiceWindowCleanupRef.current = null;
@@ -10485,14 +10511,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       tx.settled = true;
       tx.phase = 'settled';
       tx.interruptDrain?.();
-      void (async () => {
-        try { await VoiceInput.stopListening({ abort: true }); } catch { /* Already released the UI. */ }
-      })();
+      const abortTask = Promise.resolve(VoiceInput.stopListening({ abort: true })).catch(() => {});
+      void trackVoiceHoldAbortDrain(abortTask);
     }
     armPostVoiceHoldClickSuppression(false);
     voiceHoldTxRef.current = null;
     resetVoiceHoldInteractionState();
-  }, [armPostVoiceHoldClickSuppression, clearDeferredPrimeCancel, rescueVoiceHoldToComposer, resetVoiceHoldInteractionState]);
+  }, [armPostVoiceHoldClickSuppression, clearDeferredPrimeCancel, rescueVoiceHoldToComposer, resetVoiceHoldInteractionState, trackVoiceHoldAbortDrain]);
   voiceHoldInterruptHandlerRef.current = retireOrphanedVoiceHold;
 
   // Lifecycle events must still be observed after pointer listeners detach for the final drain.
@@ -10554,10 +10579,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         voiceHoldTxRef.current = null;
       }
       const stopTask = Promise.resolve(VoiceInput.stopListening({ abort: true })).catch(() => {});
-      tx.drainPromise = Promise.allSettled([
-        tx.startPromise ?? Promise.resolve(false),
-        stopTask,
-      ]).then(() => {});
+      tx.drainPromise = trackVoiceHoldAbortDrain(stopTask);
       return tx.drainPromise;
     }
 
@@ -11200,8 +11222,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     applyComposerVoiceTouchLock(el, false);
     attachComposerVoiceWindowListeners();
     const prior = voiceHoldTxRef.current;
+    const activeAbortDrain = voiceHoldAbortDrainRef.current;
     const canPrimeForHold = (tx: typeof voiceHoldTxRef.current): boolean =>
-      !tx || tx.phase === 'draining' || tx.phase === 'dropping' || tx.phase === 'settled' || tx.phase === 'failed';
+      voiceHoldAbortDrainRef.current === null
+      && (!tx || tx.phase === 'draining' || tx.phase === 'dropping' || tx.phase === 'settled' || tx.phase === 'failed');
     if (canPrimeForHold(prior) && shouldPrimeVoiceInputOnPointerDown()) {
       didPrimeVoiceGestureRef.current = primeVoiceInputGesture({
         deferAudioPause: true,
@@ -11241,6 +11265,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         }
         return didPrimeVoiceGestureRef.current;
       };
+
+      if (activeAbortDrain) {
+        void activeAbortDrain.promise.finally(() => {
+          void attemptLateSilentPrime(true);
+        });
+      }
 
       voiceHoldReadinessUnsubRef.current = subscribeVoiceInputReadiness(() => {
         void attemptLateSilentPrime(true);

@@ -571,4 +571,53 @@ describe('VoiceOverlay speech recognition engine switcher', () => {
     await waitFor(() => expect(VoiceInput.isListening()).toBe(false));
     view.unmount();
   });
+
+  it('aborts on rapid VoiceOverlay close/cancel cycles (including delayed and timed-out stop) and resumes cleanly on the next open', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      await VoiceInput.prewarm({ requestPermission: false });
+
+      const onSend = vi.fn(() => 'accepted' as const);
+      const onClose = vi.fn();
+      const view = render(<VoiceOverlay open autoStartListening={true} onSend={onSend} onClose={onClose} />);
+
+      for (let i = 0; i < 5; i += 1) {
+        view.rerender(<VoiceOverlay open autoStartListening={true} onSend={onSend} onClose={onClose} />);
+        await vi.advanceTimersByTimeAsync(0);
+        // Simulate delayed/stuck native stop on last cycle (hits NATIVE_ABORT_DRAIN_MS timeout)
+        if (i === 4) {
+          bridges.streaming.stop.mockImplementationOnce(() => new Promise<void>(() => {}));
+        } else {
+          bridges.streaming.stop.mockImplementationOnce(async () => {
+            await new Promise((r) => setTimeout(r, 20));
+            bridges.streaming.listeners.listeningState?.({ status: 'stopped' });
+          });
+        }
+        view.rerender(<VoiceOverlay open={false} autoStartListening={true} onSend={onSend} onClose={onClose} />);
+        await vi.advanceTimersByTimeAsync(i === 4 ? VoiceInput.NATIVE_ABORT_DRAIN_MS + 10 : 30);
+        expect(VoiceInput.isListening()).toBe(false);
+      }
+
+      // 6th open starts cleanly and delivers transcript for sending!
+      bridges.streaming.start.mockClear();
+      view.rerender(<VoiceOverlay open autoStartListening={true} onSend={onSend} onClose={onClose} />);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridges.streaming.start).toHaveBeenCalledTimes(1);
+      expect(VoiceInput.isListening()).toBe(true);
+      bridges.streaming.listeners.partialResults?.({ matches: ['弹窗连续取消后恢复正常'], isFinal: true });
+      await vi.advanceTimersByTimeAsync(0);
+      fireEvent.click(screen.getByRole('button', { name: 'voice.send' }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onSend).toHaveBeenCalledWith('弹窗连续取消后恢复正常');
+      view.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
