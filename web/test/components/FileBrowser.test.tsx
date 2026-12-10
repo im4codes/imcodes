@@ -1974,6 +1974,21 @@ describe('FileBrowser', () => {
     expect(fbSrc).toContain("from './ActionIcons.js'");
     expect(chatSrc).toContain("from './ActionIcons.js'");
     expect(cssSrc).not.toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{[\s\S]*?\.fb-breadcrumb-actions\s*\{\s*display:\s*none/);
+
+    // Verify QuoteIcon rendered in fb-breadcrumb-confirm-btn uses quotation marks with hanging tails (not hollow boxes)
+    const confirmView = render(
+      <FileBrowser ws={makeWsFactory().ws} mode="file-single" layout="panel" initialPath="/home/user" onConfirm={vi.fn()} />,
+    );
+    const confirmBtn = confirmView.container.querySelector('[data-testid="fb-breadcrumb-confirm-btn"]');
+    const quoteSvg = confirmBtn?.querySelector('svg');
+    expect(quoteSvg?.getAttribute('viewBox')).toBe('0 0 24 24');
+    expect(quoteSvg?.getAttribute('width')).toBe('13');
+    expect(quoteSvg?.getAttribute('height')).toBe('13');
+    const paths = Array.from(quoteSvg?.querySelectorAll('path') ?? []).map((el) => el.getAttribute('d'));
+    expect(paths).toEqual([
+      'M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3a1 1 0 0 1 1 1v7a4 4 0 0 1-4 4',
+      'M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3a1 1 0 0 1 1 1v7a4 4 0 0 1-4 4',
+    ]);
   });
 
   it('shows already-inserted badge for paths in alreadyInserted', async () => {

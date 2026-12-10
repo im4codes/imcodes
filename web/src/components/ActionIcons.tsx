@@ -43,8 +43,8 @@ export function CopiedIcon({ size = DEFAULT_ACTION_ICON_SIZE, class: className }
 export function QuoteIcon({ size = DEFAULT_ACTION_ICON_SIZE, class: className }: ActionIconProps) {
   return (
     <svg {...baseActionIconProps(size, className)}>
-      <path d="M9 17H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4v8" />
-      <path d="M21 17h-4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h4v8" />
+      <path d="M10 11H6a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3a1 1 0 0 1 1 1v7a4 4 0 0 1-4 4" />
+      <path d="M20 11h-4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3a1 1 0 0 1 1 1v7a4 4 0 0 1-4 4" />
     </svg>
   );
 }
