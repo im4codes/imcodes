@@ -480,21 +480,27 @@ describe('shared native voice bridge', () => {
     // Both permission denied & granted callbacks validate activeSessionToken == sessionToken before mutating/cleaning
     expect(patch).toContain('guard self.activeSessionToken == sessionToken else');
     expect(patch).toContain('guard self.activeSessionToken == sessionToken, !self.isStoppingManually else');
-    // Normal final / manual stop / silence / interruption emit explicit reason markers
+    // Normal final / manual stop / silence / interruption emit explicit reason markers upon deactivation settlement
     expect(patch).toContain('stopReason: "user_stop"');
     expect(patch).toContain('stopReason: "final"');
-    expect(patch).toContain('"reason": "no_speech"');
+    expect(patch).toContain('stopReason: "no_speech"');
     expect(patch).toContain('reason: "interrupted"');
     expect(patch).toContain('"reason": "error"');
-    // Engine reset + lifecycle/audio observers + background task lease + IsBusy retry deactivation
-    expect(patch).toContain('self.audioEngine.reset()');
+    // Engine identity re-verified on main, fresh AVAudioEngine assigned before reset, foreground + cross-plugin preemption
+    expect(patch).toContain('self.audioEngine = AVAudioEngine()');
+    expect(patch).toContain('previousEngine.reset()');
     expect(patch).toContain('UIApplication.willResignActiveNotification');
     expect(patch).toContain('UIApplication.didEnterBackgroundNotification');
+    expect(patch).toContain('UIApplication.didBecomeActiveNotification');
     expect(patch).toContain('AVAudioSession.interruptionNotification');
     expect(patch).toContain('.AVAudioEngineConfigurationChange');
+    expect(patch).toContain('self.isAppBackgrounded');
+    expect(patch).toContain('com.imcodes.audioSessionWillActivate');
+    expect(patch).toContain('currentCrossPluginActivationEpoch() == expectedCrossEpoch');
     expect(patch).toContain('BackgroundTaskLease');
     expect(patch).toContain('deactivateAudioSessionOnMain');
     expect(patch).toContain('isNoSpeechError');
+    expect(patch).toContain('emitAudioLevel');
   });
 
   it('bounds releaseNativeAudioSession with timeout when native releaseAudioSession stalls', async () => {

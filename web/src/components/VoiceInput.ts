@@ -534,7 +534,31 @@ let _intentSeq = 0;
 let _lastStopIntent = 0;
 let _pendingStart: { promise: Promise<boolean>; generation: number; session: NativeSession } | null = null;
 let _pendingStop: Promise<void> | null = null;
+let _pendingStopIsPlatformFallback = false;
 let _pendingStopMaxWaitMs = NATIVE_STOP_DRAIN_MS + 1_000;
+
+function isPlatformFallbackSession(session: NativeSession | null | undefined): boolean {
+  return Boolean(session && !session.isPcApp && session.recognition === getPlatformFallbackSpeechRecognition());
+}
+
+function setPendingStop(
+  promise: Promise<void>,
+  maxWaitMs: number,
+  isPlatformFallback = false,
+): void {
+  _pendingStopMaxWaitMs = maxWaitMs;
+  _pendingStopIsPlatformFallback = isPlatformFallback || (_pendingStop !== null && _pendingStopIsPlatformFallback);
+  _pendingStop = promise;
+  syncTtsVoiceSuppression();
+}
+
+function clearPendingStopIfCurrent(promise: Promise<void>): void {
+  if (_pendingStop === promise) {
+    _pendingStop = null;
+    _pendingStopIsPlatformFallback = false;
+  }
+  syncTtsVoiceSuppression();
+}
 let _nativeSession: NativeSession | null = null;
 let _activeOwner: CaptureOwner | null = null;
 let _prewarmCache: PrewarmCacheEntry | null = null;
@@ -1606,11 +1630,11 @@ function isUnadoptedDeferredPrime(): boolean {
 }
 
 function shouldSuppressTtsForVoiceCapture(): boolean {
+  if (_pendingStop !== null || _listening || _activeRemoteSession !== null || _pendingRemoteAbort !== null) {
+    return true;
+  }
   if (isUnadoptedDeferredPrime()) {
     return false;
-  }
-  if (_listening || _activeRemoteSession !== null || _pendingRemoteAbort !== null) {
-    return true;
   }
   if (_pendingRemoteStart && !_pendingRemoteStart.aborted && !_pendingRemoteStart.releasedToSend) {
     return true;
@@ -1806,7 +1830,7 @@ async function attachSessionListeners(
         session.retired = true;
         if (shouldStopNativeSessionOnAbort(session, Boolean(session.startInvoked))) {
           session.stopStarted = true;
-          void dispatchNativeAbortStop(session);
+          trackPendingNativeStop(dispatchNativeAbortStop(session), NATIVE_ABORT_DRAIN_MS, session);
         }
         if (_nativeSession === session) _nativeSession = null;
         if (_pendingStart?.session === session) _pendingStart = null;
@@ -2336,6 +2360,15 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
   if (prevSession && prevSession !== session) {
     prevSession.retired = true;
     _nativeSession = null;
+    if (!prevSession.stopStarted && prevSession.startInvoked && prevSession.recognition !== recognition) {
+      prevSession.stopStarted = true;
+      await trackPendingNativeStop(
+        Promise.resolve(prevSession.recognition.stop()).catch(() => {}),
+        NATIVE_ABORT_DRAIN_MS,
+        prevSession,
+      );
+      if (!isSessionStarting()) return false;
+    }
     await cleanupSessionListeners(prevSession);
     if (!isSessionStarting()) return false;
   }
@@ -3614,7 +3647,8 @@ export function primeVoiceGesture(options?: {
       ...(preserving ? { captureMode: 'web_only' as const } : {}),
       ...(deferAudioPause ? { shouldPreservePlaybackOnPrime: isActivePlaybackToPreserveOnPrime } : {}),
     });
-    if (!_pendingRemoteStop || _pendingRemoteStopMicDone) {
+    const hasBlockingLocalStop = _pendingStop !== null && _pendingStopIsPlatformFallback;
+    if ((!_pendingRemoteStop || _pendingRemoteStopMicDone) && !hasBlockingLocalStop) {
       cancelPendingDeferredRemotePrime();
       return primeRemoteVoiceCapture(buildRemotePrimeOpts(preservePlayback));
     }
@@ -3622,15 +3656,23 @@ export function primeVoiceGesture(options?: {
       return false;
     }
     const expectedStop = _pendingRemoteStop;
+    const expectedLocalStop = hasBlockingLocalStop ? _pendingStop : null;
     const primeEpoch = ++_remoteGesturePrimeEpoch;
     _pendingDeferredRemotePrime = true;
-    const micWait = _pendingRemoteStopMicReleased ?? expectedStop;
-    void Promise.resolve(micWait).finally(() => {
+    const waits: Promise<unknown>[] = [];
+    if (expectedStop && !_pendingRemoteStopMicDone) {
+      waits.push(_pendingRemoteStopMicReleased ?? expectedStop);
+    }
+    if (expectedLocalStop) {
+      waits.push(withTimeout(expectedLocalStop, _pendingStopMaxWaitMs, 'Previous voice stop timed out').catch(() => {}));
+    }
+    void Promise.allSettled(waits).finally(() => {
       if (
         primeEpoch !== _remoteGesturePrimeEpoch
         || !_pendingDeferredRemotePrime
         || _pendingRemoteStart
         || _activeRemoteSession
+        || (_pendingStop !== null && _pendingStopIsPlatformFallback)
         || (_pendingRemoteStop !== null && (_pendingRemoteStop !== expectedStop || !_pendingRemoteStopMicDone))
       ) {
         return;
@@ -3731,6 +3773,35 @@ function dispatchNativeAbortStop(session: NativeSession): Promise<void> {
   });
 }
 
+function trackPendingNativeStop(
+  stopCall: Promise<void>,
+  maxWaitMs = NATIVE_ABORT_DRAIN_MS,
+  session: NativeSession | null = null,
+): Promise<void> {
+  const priorPendingStop = _pendingStop;
+  const combined = priorPendingStop
+    ? Promise.allSettled([priorPendingStop, stopCall]).then(() => {})
+    : stopCall.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const bounded = Promise.race([
+    combined,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        timer = null;
+        resolve();
+      }, maxWaitMs);
+    }),
+  ]).finally(() => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    clearPendingStopIfCurrent(bounded);
+  });
+  setPendingStop(bounded, Math.max(_pendingStopMaxWaitMs, maxWaitMs + 500), isPlatformFallbackSession(session));
+  return bounded;
+}
+
 function getNativeStopDrainTimeoutMs(session: NativeSession | null): number {
   // PC App main process enforces its own exact stop timeout (2.2s system / 45s Qwen);
   // keep Web's PC bridge ceiling at 46s so stale/cross-session system status cannot cut off a 25s+ Qwen finalize,
@@ -3808,12 +3879,9 @@ function beginNativeSessionAbort(
     }
   })();
 
-  _pendingStopMaxWaitMs = abortBudgetMs + 500;
-  _pendingStop = boundedAbort;
+  setPendingStop(boundedAbort, abortBudgetMs + 500, isPlatformFallbackSession(session));
   void boundedAbort.finally(() => {
-    if (_pendingStop === boundedAbort) {
-      _pendingStop = null;
-    }
+    clearPendingStopIfCurrent(boundedAbort);
   });
   return boundedAbort;
 }
@@ -4052,6 +4120,18 @@ export async function startListening(
     if (isSelfPrimary) {
       cancelPendingDeferredRemotePrime();
       setActiveVoiceService(buildLocalActiveService());
+      if (_pendingStop && (isSelfPrimary || (_pendingStopIsPlatformFallback && isCapacitorNative() && getNativeRawPcmCapture() !== null))) {
+        await awaitPendingStopDrain();
+        if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+          if (entryPrimeToken) {
+            cancelRemoteVoiceCapturePrime(entryPrimeToken);
+          }
+          if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession) {
+            setActiveVoiceService(null);
+          }
+          return false;
+        }
+      }
       if (_pendingRemoteStop) {
         await _pendingRemoteStop;
         if (startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
@@ -4225,7 +4305,34 @@ export async function startListening(
     cancelPendingDeferredRemotePrime();
     pauseBackgroundAudio();
 
-    // Only wait for previous utterance's hardware mic release (~ms), NOT full remote WS drain.
+    // Wait for any cross-plugin platform (@capgo) AVAudioSession stop before remote acquires native raw PCM capture.
+    if (_pendingStop && _pendingStopIsPlatformFallback && isCapacitorNative() && getNativeRawPcmCapture() !== null) {
+      const localDrainAbortCtrl = new AbortController();
+      const onEagerAbort = () => localDrainAbortCtrl.abort();
+      if (eager.aborted) {
+        localDrainAbortCtrl.abort();
+      } else {
+        eager.abortCtrl.signal.addEventListener('abort', onEagerAbort, { once: true });
+      }
+      try {
+        await awaitPendingStopDrain(localDrainAbortCtrl.signal);
+      } finally {
+        eager.abortCtrl.signal.removeEventListener('abort', onEagerAbort);
+      }
+      if (eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
+        if (entryPrimeToken) {
+          cancelRemoteVoiceCapturePrime(entryPrimeToken);
+        }
+        if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+        if (!_activeOwner && !_listening && !_pendingStart && !_activeRemoteSession && !_pendingRemoteStart) {
+          setActiveVoiceService(null);
+        }
+        eager.resolveHandoff();
+        eager.resolveDone();
+        return false;
+      }
+    }
+
     if (_pendingRemoteStop) {
       await (_pendingRemoteStopMicReleased ?? _pendingRemoteStop);
       if (eager.aborted || startIntent < _lastStopIntent || !isVoiceHotwordsScopeValid(sessionCtx.scope)) {
@@ -5465,19 +5572,27 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
   if (!isAvailable() && !abort) return;
 
   if (!isNative()) {
-    if (abort) {
-      const aborting = stopWebListening(true);
-      _pendingStop = aborting;
-      try { await aborting; }
-      finally { if (_pendingStop === aborting) _pendingStop = null; }
+      if (abort) {
+        const aborting = stopWebListening(true);
+        _pendingStop = aborting;
+        syncTtsVoiceSuppression();
+        try { await aborting; }
+        finally {
+          if (_pendingStop === aborting) _pendingStop = null;
+          syncTtsVoiceSuppression();
+        }
+        return;
+      }
+      if (_pendingStop) return _pendingStop;
+      const stopping = stopWebListening(false);
+      _pendingStop = stopping;
+      syncTtsVoiceSuppression();
+      try { await stopping; }
+      finally {
+        if (_pendingStop === stopping) _pendingStop = null;
+        syncTtsVoiceSuppression();
+      }
       return;
-    }
-    if (_pendingStop) return _pendingStop;
-    const stopping = stopWebListening(false);
-    _pendingStop = stopping;
-    try { await stopping; }
-    finally { if (_pendingStop === stopping) _pendingStop = null; }
-    return;
   }
 
   if (abort) {
@@ -5648,16 +5763,17 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     syncTtsVoiceSuppression();
   })();
 
-  _pendingStopMaxWaitMs = hadCaptureStarted || owner?.pendingInitialPcm || owner?.unstartedBufferedPcm
-    ? drainTimeoutMs + NATIVE_UNSTARTED_STOP_DRAIN_MS + 1_000
-    : unstartedWaitBudgetMs + 500;
-  _pendingStop = stopPromise;
+  setPendingStop(
+    stopPromise,
+    hadCaptureStarted || owner?.pendingInitialPcm || owner?.unstartedBufferedPcm
+      ? drainTimeoutMs + NATIVE_UNSTARTED_STOP_DRAIN_MS + 1_000
+      : unstartedWaitBudgetMs + 500,
+    isPlatformFallbackSession(session),
+  );
   try {
     await stopPromise;
   } finally {
-    if (_pendingStop === stopPromise) {
-      _pendingStop = null;
-    }
+    clearPendingStopIfCurrent(stopPromise);
   }
 }
 

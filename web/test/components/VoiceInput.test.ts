@@ -4517,4 +4517,184 @@ describe('Web Mobile final drain', () => {
       vi.useRealTimers();
     }
   });
+
+  it('serializes system->builtin and system->remote handoff behind IsBusy deactivation settlement without stale setActive(false) after takeover, and adds zero delay on clean stop', async () => {
+    vi.useFakeTimers();
+    const origCap = (globalThis as any).Capacitor;
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    const events: string[] = [];
+    let audioSessionOwner: 'none' | 'system' | 'builtin' | 'remote' = 'none';
+    let systemRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let simulateBusyOnSystemStop = false;
+
+    const platformListeners: Record<string, (data: any) => void> = {};
+    const streamingListeners: Record<string, (data: any) => void> = {};
+
+    speechApi.addListener.mockImplementation(async (event: string, cb: (data: any) => void) => {
+      platformListeners[event] = cb;
+      return { remove: vi.fn() };
+    });
+    speechApi.available.mockResolvedValue({ available: true });
+    speechApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+    speechApi.start.mockImplementation(async () => {
+      audioSessionOwner = 'system';
+      events.push('system.setActive(true)');
+      platformListeners.listeningState?.({ status: 'started' });
+    });
+    speechApi.stop.mockImplementation(async () => {
+      if (!simulateBusyOnSystemStop) {
+        audioSessionOwner = 'none';
+        events.push('system.setActive(false)@0ms');
+        platformListeners.listeningState?.({ status: 'stopped', reason: 'user_stop' });
+        return;
+      }
+      events.push('system.setActive(false)->IsBusy');
+      await new Promise<void>((resolve) => {
+        systemRetryTimer = setTimeout(() => {
+          systemRetryTimer = null;
+          if (audioSessionOwner === 'system') {
+            audioSessionOwner = 'none';
+            events.push('system.retry.setActive(false)->ok');
+          } else {
+            events.push('system.retry.aborted_preempted');
+          }
+          platformListeners.listeningState?.({ status: 'stopped', reason: 'user_stop' });
+          resolve();
+        }, 40);
+      });
+    });
+
+    streamingApi.addListener.mockImplementation(async (event: string, cb: (data: any) => void) => {
+      streamingListeners[event] = cb;
+      return { remove: vi.fn() };
+    });
+    streamingApi.available.mockResolvedValue({ available: true });
+    streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+    streamingApi.start.mockImplementation(async () => {
+      expect(audioSessionOwner).toBe('none');
+      audioSessionOwner = 'builtin';
+      events.push('builtin.setActive(true)');
+      streamingListeners.listeningState?.({ status: 'started' });
+    });
+    streamingApi.stop.mockImplementation(async () => {
+      audioSessionOwner = 'none';
+      events.push('builtin.setActive(false)');
+      streamingListeners.listeningState?.({ status: 'stopped' });
+    });
+    const startRawPcmCapture = vi.fn(async () => {
+      expect(audioSessionOwner).toBe('none');
+      audioSessionOwner = 'remote';
+      events.push('remote.rawPcm.setActive(true)');
+    });
+    const stopRawPcmCapture = vi.fn(async () => {
+      audioSessionOwner = 'none';
+      events.push('remote.rawPcm.setActive(false)');
+    });
+    (streamingApi as any).startRawPcmCapture = startRawPcmCapture;
+    (streamingApi as any).stopRawPcmCapture = stopRawPcmCapture;
+
+    try {
+      vi.stubGlobal('Capacitor', {
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [{
+          name: 'StreamingSpeech',
+          methods: [
+            { name: 'start' },
+            { name: 'stop' },
+            { name: 'startRawPcmCapture' },
+            { name: 'stopRawPcmCapture' },
+            { name: 'releaseAudioSession' },
+          ],
+        }],
+        getPlatform: () => 'ios',
+      });
+
+      // Case 1: Normal non-busy stop -> builtin starts immediately with 0 extra wait
+      VoiceInput.setVoiceRecognitionEngine('system');
+      await expect(VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn())).resolves.toBe(true);
+      await VoiceInput.stopListening();
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      await expect(VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn())).resolves.toBe(true);
+      expect(events).toEqual([
+        'system.setActive(true)',
+        'system.setActive(false)@0ms',
+        'builtin.setActive(true)',
+      ]);
+      await VoiceInput.stopListening();
+
+      // Case 2: System hits IsBusy on manual stop -> builtin must wait until retry settles; no stale setActive(false) after builtin activates
+      events.length = 0;
+      streamingApi.start.mockClear();
+      simulateBusyOnSystemStop = true;
+      VoiceInput.setVoiceRecognitionEngine('system');
+      await expect(VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn())).resolves.toBe(true);
+      const stopPending = VoiceInput.stopListening();
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      const builtinStartPending = VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn());
+      await vi.advanceTimersByTimeAsync(10);
+      expect(streamingApi.start).not.toHaveBeenCalled(); // still waiting on system IsBusy deactivation barrier
+      expect(audioSessionOwner).toBe('system');
+      await vi.advanceTimersByTimeAsync(35);
+      await Promise.all([stopPending, builtinStartPending]);
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        'system.setActive(true)',
+        'system.setActive(false)->IsBusy',
+        'system.retry.setActive(false)->ok',
+        'builtin.setActive(true)',
+      ]);
+      await VoiceInput.stopListening();
+
+      // Case 3: System automatic silence ('no_speech') while IsBusy -> switch to remote raw PCM capture waits cleanly before activating
+      events.length = 0;
+      const remoteSessionSpy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementation(async (opts) => {
+        const handle = { stop: vi.fn(async () => {}) };
+        opts.onCaptureStarted?.(handle);
+        return { ok: true, handle };
+      });
+      VoiceInput.setVoiceRecognitionEngine('system');
+      await expect(VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn())).resolves.toBe(true);
+      // Automatic no_speech triggers internal stopListening() while remote provider is selected next
+      platformListeners.listeningState?.({ status: 'stopped', reason: 'no_speech' });
+      remoteClient.resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'pc_remote_1',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'pc_remote_1',
+          displayName: 'Remote PC',
+          model: 'qwen3',
+          modelLabel: 'Qwen3',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          isOwnDevice: true,
+        }],
+      });
+      const remoteStartPending = VoiceInput.startListening(vi.fn(), vi.fn(), vi.fn());
+      await vi.advanceTimersByTimeAsync(10);
+      expect(startRawPcmCapture).not.toHaveBeenCalled();
+      expect(audioSessionOwner).toBe('system');
+      await vi.advanceTimersByTimeAsync(35);
+      await expect(remoteStartPending).resolves.toBe(true);
+      expect(startRawPcmCapture).toHaveBeenCalledTimes(1);
+      expect(events).toEqual([
+        'system.setActive(true)',
+        'system.setActive(false)->IsBusy',
+        'system.retry.setActive(false)->ok',
+        'remote.rawPcm.setActive(true)',
+      ]);
+      remoteSessionSpy.mockRestore();
+    } finally {
+      if (systemRetryTimer) clearTimeout(systemRetryTimer);
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      remoteClient.resetRemoteVoiceClientForTesting();
+      vi.restoreAllMocks();
+      delete (streamingApi as any).startRawPcmCapture;
+      delete (streamingApi as any).stopRawPcmCapture;
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      (globalThis as any).Capacitor = origCap;
+      vi.useRealTimers();
+    }
+  });
 });
