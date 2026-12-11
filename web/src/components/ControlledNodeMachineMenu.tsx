@@ -65,6 +65,7 @@ interface MenuPosition {
 }
 
 const MENU_ITEM_SELECTOR = '[role="menuitem"]:not([aria-disabled="true"])';
+type MachineStatusFilter = 'online' | 'offline' | 'all';
 
 /**
  * The controlled-node machine dropdown, shared by the sidebar launcher and the
@@ -109,6 +110,7 @@ function MachineMenuBody({
   const [container, setContainer] = useState<Element>(() => portalTarget(anchorRef.current));
   const [copiedLinkServerId, setCopiedLinkServerId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
+  const [statusFilter, setStatusFilter] = useState<MachineStatusFilter>('online');
   const menuRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const groups = machineGroupsOf(machines);
@@ -120,8 +122,14 @@ function MachineMenuBody({
     searchQuery,
     filterMachines,
     t('controlled_nodes.group_direct'),
-  );
-  const hasSearchNoMatch = Boolean(trimmedSearch && machines.length > 0);
+  ).filter(({ machine }) => (
+    statusFilter === 'online'
+      ? machine.online
+      : statusFilter === 'offline'
+        ? !machine.online
+        : true
+  ));
+  const hasFilterNoMatch = machines.length > 0 && visible.length === 0 && (Boolean(trimmedSearch) || statusFilter !== 'all');
   const title = label ?? t('controlled_nodes.machines_title');
 
   const updatePosition = useCallback(() => {
@@ -253,15 +261,35 @@ function MachineMenuBody({
           >×</button>
         )}
       </div>
+      <div
+        class="controlled-nodes-online-filter controlled-node-quick-status-filter"
+        role="group"
+        aria-label={t('controlled_nodes.filter_online')}
+      >
+        {([
+          ['online', 'controlled_nodes.online'],
+          ['offline', 'controlled_nodes.offline'],
+          ['all', 'controlled_nodes.filter_all'],
+        ] as const).map(([value, labelKey]) => (
+          <button
+            key={value}
+            type="button"
+            data-testid={`controlled-node-quick-status-${value}`}
+            class={`controlled-nodes-filter-pill${statusFilter === value ? ' is-active' : ''}`}
+            aria-pressed={statusFilter === value}
+            onClick={() => setStatusFilter(value)}
+          >{t(labelKey)}</button>
+        ))}
+      </div>
       {notice && <div class="controlled-node-quick-notice" role="status">{notice}</div>}
       {!loaded && !error && <div class="controlled-node-quick-state">{t('common.loading')}</div>}
       {error != null && machines.length === 0 && (
         <div class="controlled-node-quick-state is-error" role="alert">{errorText ?? t('controlled_nodes.refresh_error')}</div>
       )}
-      {loaded && visible.length === 0 && hasSearchNoMatch && (
+      {loaded && visible.length === 0 && hasFilterNoMatch && (
         <div class="controlled-node-quick-state">{t('controlled_nodes.no_matching_machines')}</div>
       )}
-      {loaded && visible.length === 0 && error == null && !hasSearchNoMatch && (
+      {loaded && visible.length === 0 && error == null && !hasFilterNoMatch && (
         <div class="controlled-node-quick-state">{emptyText ?? t('controlled_nodes.empty')}</div>
       )}
       {visible.length > 0 && (

@@ -4844,6 +4844,7 @@
     "search_clear": "清除搜尋",
     "filter_all": "全部",
     "filter_online": "僅線上",
+    "filter_offline": "僅離線",
     "no_matching_machines": "沒有符合條件的裝置。",
     "cite_action": "引用節點",
     "copy_link_action": "複製直達連結",

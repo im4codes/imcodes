@@ -4844,6 +4844,7 @@
     "search_clear": "検索をクリア",
     "filter_all": "すべて",
     "filter_online": "オンラインのみ",
+    "filter_offline": "オフラインのみ",
     "no_matching_machines": "一致するデバイスがありません。",
     "cite_action": "ノードを引用",
     "copy_link_action": "ダイレクトリンクをコピー",

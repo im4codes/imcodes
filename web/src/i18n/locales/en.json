@@ -4844,6 +4844,7 @@
     "search_clear": "Clear search",
     "filter_all": "All",
     "filter_online": "Online only",
+    "filter_offline": "Offline only",
     "no_matching_machines": "No matching devices.",
     "cite_action": "Cite node",
     "copy_link_action": "Copy direct link",

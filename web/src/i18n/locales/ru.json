@@ -4844,6 +4844,7 @@
     "search_clear": "Очистить поиск",
     "filter_all": "Все",
     "filter_online": "Только в сети",
+    "filter_offline": "Только не в сети",
     "no_matching_machines": "Подходящие устройства не найдены.",
     "cite_action": "Упомянуть узел",
     "copy_link_action": "Копировать прямую ссылку",

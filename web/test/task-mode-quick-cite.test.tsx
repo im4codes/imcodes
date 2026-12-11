@@ -407,6 +407,10 @@ describe('Task Mode & Workspace quick-cite + direct links', () => {
     const windowBtns = await screen.findAllByRole('menuitem', { name: 'remote_desktop.open_new_window' });
     expect(windowBtns[0].previousElementSibling?.classList.contains('controlled-node-quick-row')).toBe(true);
 
+    // Online-only default shows only NODE_A; switching to All reveals NODE_OFFLINE for citing.
+    expect(screen.getAllByRole('menuitem', { name: 'Cite node' })).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('controlled-node-quick-status-all'));
+
     const citeBtns = screen.getAllByRole('menuitem', { name: 'Cite node' });
     expect(citeBtns).toHaveLength(2);
     // Offline node with valid nodeId CAN still be cited

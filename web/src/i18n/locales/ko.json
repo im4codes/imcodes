@@ -4844,6 +4844,7 @@
     "search_clear": "검색 지우기",
     "filter_all": "전체",
     "filter_online": "온라인만",
+    "filter_offline": "오프라인만",
     "no_matching_machines": "일치하는 장치가 없습니다.",
     "cite_action": "노드 인용",
     "copy_link_action": "바로가기 링크 복사",

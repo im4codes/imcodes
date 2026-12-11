@@ -4844,6 +4844,7 @@
     "search_clear": "清除搜索",
     "filter_all": "全部",
     "filter_online": "仅在线",
+    "filter_offline": "仅离线",
     "no_matching_machines": "没有匹配的设备。",
     "cite_action": "引用节点",
     "copy_link_action": "复制直达链接",
