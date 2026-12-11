@@ -1075,7 +1075,7 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
       rmSync(join(dir, rel), { force: true });
     }
 
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
     vi.setSystemTime(new Date('2026-12-11T10:00:00Z'));
     let started!: () => void;
     const fetchStarted = new Promise<void>((resolve) => { started = resolve; });
@@ -1220,12 +1220,18 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     await hungFetchStarted;
     await vi.advanceTimersByTimeAsync(200);
     const desktopSecond = app.request('/api/downloads/latest/desktop-win?resolve=json');
-    await vi.advanceTimersByTimeAsync(1_000);
+    let secondDone = false;
+    void desktopSecond.then(() => { secondDone = true; });
+    for (let i = 0; i < 20 && !secondDone; i += 1) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(secondDone).toBe(true);
     const desktopSecondRes = await desktopSecond;
     expect(desktopSecondRes.status).toBe(200);
     expect((await desktopSecondRes.json()).mode).toBe('manifest');
     expect(hungFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
-    await vi.advanceTimersByTimeAsync(8_800);
+    await vi.advanceTimersByTimeAsync(9_000);
     expect(hungFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
     expect(await enrollFirst).toBeNull();
     expect(hungFetch).toHaveBeenCalledTimes(1);
