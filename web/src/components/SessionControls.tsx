@@ -1254,7 +1254,9 @@ interface ComposerUploadActionProps {
   buttonClass: string;
   r2RelayAvailable: boolean;
   uploadMenuOpen: boolean;
+  androidMediaTransport?: FileRelayMode | null;
   onToggleMenu: () => void;
+  onToggleAndroidMediaMenu?: (transport: FileRelayMode) => void;
   onOpenMenu: () => void;
   onDirectUpload: () => void;
   onRelayUpload: () => void;
@@ -1271,6 +1273,7 @@ interface ComposerUploadActionProps {
   uploadingGlyph: string;
   directLabel: string;
   relayLabel: string;
+  chooseFilesLabel?: string;
   menuLabel: string;
   preferAlignRight: boolean;
   preferOpenDown?: boolean;
@@ -1278,8 +1281,8 @@ interface ComposerUploadActionProps {
   showMediaActions?: boolean;
   takePhotoLabel?: string;
   photoLibraryLabel?: string;
-  onTakePhoto?: () => void;
-  onPhotoLibrary?: () => void;
+  onTakePhoto?: (transport?: FileRelayMode) => void;
+  onPhotoLibrary?: (transport?: FileRelayMode) => void;
 }
 
 interface UploadMenuPlacement {
@@ -1423,7 +1426,9 @@ function ComposerUploadAction({
   buttonClass,
   r2RelayAvailable,
   uploadMenuOpen,
+  androidMediaTransport = null,
   onToggleMenu,
+  onToggleAndroidMediaMenu,
   onOpenMenu,
   onDirectUpload,
   onRelayUpload,
@@ -1440,6 +1445,7 @@ function ComposerUploadAction({
   uploadingGlyph,
   directLabel,
   relayLabel,
+  chooseFilesLabel,
   menuLabel,
   preferAlignRight,
   preferOpenDown = false,
@@ -1455,8 +1461,9 @@ function ComposerUploadAction({
   const [placement, setPlacement] = useState<UploadMenuPlacement | null>(null);
 
   const isSplit = layout === 'split';
-  const hasAndroidMediaMenu = !isSplit && Boolean(showMediaActions);
-  const hasMenu = r2RelayAvailable || hasAndroidMediaMenu;
+  const hasAndroidMediaActions = Boolean(showMediaActions);
+  const activeAndroidMediaTransport = hasAndroidMediaActions ? androidMediaTransport : null;
+  const hasMenu = r2RelayAvailable || hasAndroidMediaActions;
   const gesture = useComposerUploadMenuGesture(
     scope,
     hasMenu && !disabled && !uploading && (!isSplit || Boolean(defaultTransport)),
@@ -1464,7 +1471,10 @@ function ComposerUploadAction({
     onOpenMenu,
     preventFocusLoss,
   );
-  const showMenuInCurrentLayout = uploadMenuOpen && !disabled && hasMenu && (!isSplit || Boolean(defaultTransport));
+  const showMenuInCurrentLayout = uploadMenuOpen
+    && !disabled
+    && hasMenu
+    && (!isSplit || Boolean(defaultTransport) || Boolean(activeAndroidMediaTransport));
 
   useLayoutEffect(() => {
     if (!showMenuInCurrentLayout) {
@@ -1562,7 +1572,94 @@ function ComposerUploadAction({
         ...(placement.maxWidth < 168 ? { minWidth: '0px' } : {}),
       }
     : undefined;
+  const renderAndroidMediaMenu = (transport: FileRelayMode) => (
+    <div
+      ref={menuElRef}
+      class={`composer-upload-menu is-align-${activeAlign} is-open-${activeVertical}`}
+      style={menuStyle}
+      role="menu"
+      data-testid="composer-upload-menu"
+      data-upload-transport={transport}
+      aria-label={transport === FILE_RELAY_MODE.R2 ? relayLabel : directLabel}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        class="composer-upload-menu-item"
+        data-testid="composer-upload-camera-btn"
+        onPointerDown={preventFocusLoss}
+        onClick={() => onTakePhoto?.(transport)}
+      >
+        <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F4F7}'}</span>
+        <span class="composer-upload-menu-label">{takePhotoLabel}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="composer-upload-menu-item"
+        data-testid="composer-upload-gallery-btn"
+        onPointerDown={preventFocusLoss}
+        onClick={() => onPhotoLibrary?.(transport)}
+      >
+        <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F5BC}\uFE0F'}</span>
+        <span class="composer-upload-menu-label">{photoLibraryLabel}</span>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        class="composer-upload-menu-item"
+        data-testid="composer-upload-files-btn"
+        onPointerDown={preventFocusLoss}
+        onClick={() => {
+          if (transport === FILE_RELAY_MODE.R2) {
+            onRelayUpload();
+          } else {
+            onDirectUpload();
+          }
+        }}
+      >
+        <span class="composer-upload-menu-icon" aria-hidden="true">{'\u{1F4CE}'}</span>
+        <span class="composer-upload-menu-label">{chooseFilesLabel ?? directLabel}</span>
+      </button>
+    </div>
+  );
   if (isSplit) {
+    if (!r2RelayAvailable) {
+      if (hasAndroidMediaActions) {
+        return (
+          <div ref={menuRef} class="composer-upload-menu-anchor">
+            <button
+              type="button"
+              class={`${buttonClass} composer-upload-trigger`}
+              data-testid="composer-upload-direct-btn"
+              aria-haspopup="menu"
+              aria-expanded={showMenuInCurrentLayout && activeAndroidMediaTransport === FILE_RELAY_MODE.DIRECT}
+              onPointerDown={preventFocusLoss}
+              onClick={() => onToggleAndroidMediaMenu?.(FILE_RELAY_MODE.DIRECT)}
+              disabled={disabled}
+              title={uploading ? uploadingText : directLabel}
+              aria-label={uploading ? uploadingText : directLabel}
+            >
+              {uploading ? uploadingGlyph : '\u{1F4CE}'}
+            </button>
+            {showMenuInCurrentLayout && renderAndroidMediaMenu(FILE_RELAY_MODE.DIRECT)}
+          </div>
+        );
+      }
+      return (
+        <button
+          type="button"
+          class={buttonClass}
+          onPointerDown={preventFocusLoss}
+          onClick={onDirectUpload}
+          disabled={disabled}
+          title={uploading ? uploadingText : directLabel}
+          aria-label={uploading ? uploadingText : directLabel}
+        >
+          {uploading ? uploadingGlyph : '\u{1F4CE}'}
+        </button>
+      );
+    }
     const isDirectDefault = defaultTransport === FILE_RELAY_MODE.DIRECT;
     const isRelayDefault = defaultTransport === FILE_RELAY_MODE.R2;
     return (
@@ -1572,10 +1669,22 @@ function ComposerUploadAction({
           class={`${buttonClass} composer-upload-trigger${isDirectDefault ? ' has-default-transport' : ''}`}
           data-testid="composer-upload-direct-btn"
           data-default-transport={isDirectDefault ? FILE_RELAY_MODE.DIRECT : undefined}
-          aria-haspopup={defaultTransport ? 'menu' : undefined}
-          aria-expanded={defaultTransport ? showMenuInCurrentLayout : undefined}
+          aria-haspopup={hasAndroidMediaActions || defaultTransport ? 'menu' : undefined}
+          aria-expanded={
+            hasAndroidMediaActions
+              ? showMenuInCurrentLayout && activeAndroidMediaTransport === FILE_RELAY_MODE.DIRECT
+              : defaultTransport
+                ? showMenuInCurrentLayout
+                : undefined
+          }
           onPointerDown={gesture.onPointerDown}
-          onClick={(e) => gesture.handleClick(e, onDirectUpload)}
+          onClick={(e) => gesture.handleClick(e, () => {
+            if (hasAndroidMediaActions && onToggleAndroidMediaMenu) {
+              onToggleAndroidMediaMenu(FILE_RELAY_MODE.DIRECT);
+            } else {
+              onDirectUpload();
+            }
+          })}
           onContextMenu={gesture.onContextMenu}
           disabled={disabled}
           title={uploading ? uploadingText : directLabel}
@@ -1591,10 +1700,22 @@ function ComposerUploadAction({
           class={`${buttonClass} composer-upload-trigger${isRelayDefault ? ' has-default-transport' : ''}`}
           data-testid="composer-r2-upload-btn"
           data-default-transport={isRelayDefault ? FILE_RELAY_MODE.R2 : undefined}
-          aria-haspopup={defaultTransport ? 'menu' : undefined}
-          aria-expanded={defaultTransport ? showMenuInCurrentLayout : undefined}
+          aria-haspopup={hasAndroidMediaActions || defaultTransport ? 'menu' : undefined}
+          aria-expanded={
+            hasAndroidMediaActions
+              ? showMenuInCurrentLayout && activeAndroidMediaTransport === FILE_RELAY_MODE.R2
+              : defaultTransport
+                ? showMenuInCurrentLayout
+                : undefined
+          }
           onPointerDown={gesture.onPointerDown}
-          onClick={(e) => gesture.handleClick(e, onRelayUpload)}
+          onClick={(e) => gesture.handleClick(e, () => {
+            if (hasAndroidMediaActions && onToggleAndroidMediaMenu) {
+              onToggleAndroidMediaMenu(FILE_RELAY_MODE.R2);
+            } else {
+              onRelayUpload();
+            }
+          })}
           onContextMenu={gesture.onContextMenu}
           disabled={disabled}
           title={uploading ? uploadingText : relayLabel}
@@ -1606,27 +1727,31 @@ function ComposerUploadAction({
           )}
         </button>
         {showMenuInCurrentLayout && (
-          <div
-            ref={menuElRef}
-            class={`composer-upload-menu is-align-${activeAlign} is-open-${activeVertical}`}
-            style={menuStyle}
-            role="menu"
-            data-testid="composer-upload-menu"
-            aria-label={menuLabel}
-          >
-            <button
-              type="button"
-              role="menuitemcheckbox"
-              aria-checked="true"
-              class="composer-upload-menu-item composer-upload-menu-checkbox"
-              data-testid="composer-upload-default-toggle"
-              onPointerDown={preventFocusLoss}
-              onClick={() => onClearDefaultTransport?.()}
-            >
-              <span class="composer-upload-menu-check" aria-hidden="true">{'\u2713'}</span>
-              <span class="composer-upload-menu-label">{defaultCheckedLabel}</span>
-            </button>
-          </div>
+          activeAndroidMediaTransport
+            ? renderAndroidMediaMenu(activeAndroidMediaTransport)
+            : (
+              <div
+                ref={menuElRef}
+                class={`composer-upload-menu is-align-${activeAlign} is-open-${activeVertical}`}
+                style={menuStyle}
+                role="menu"
+                data-testid="composer-upload-menu"
+                aria-label={menuLabel}
+              >
+                <button
+                  type="button"
+                  role="menuitemcheckbox"
+                  aria-checked="true"
+                  class="composer-upload-menu-item composer-upload-menu-checkbox"
+                  data-testid="composer-upload-default-toggle"
+                  onPointerDown={preventFocusLoss}
+                  onClick={() => onClearDefaultTransport?.()}
+                >
+                  <span class="composer-upload-menu-check" aria-hidden="true">{'\u2713'}</span>
+                  <span class="composer-upload-menu-label">{defaultCheckedLabel}</span>
+                </button>
+              </div>
+            )
         )}
       </div>
     );
@@ -1643,7 +1768,7 @@ function ComposerUploadAction({
         aria-expanded={uploadMenuOpen}
         onPointerDown={gesture.onPointerDown}
         onClick={(e) => gesture.handleClick(e, () => {
-          if (hasAndroidMediaMenu) {
+          if (hasAndroidMediaActions) {
             onToggleMenu();
             return;
           }
@@ -1680,7 +1805,7 @@ function ComposerUploadAction({
           data-testid="composer-upload-menu"
           aria-label={menuLabel}
         >
-          {hasAndroidMediaMenu && (
+          {hasAndroidMediaActions && (
             <>
               <button
                 type="button"
@@ -2768,9 +2893,13 @@ type UploadScope = {
   sessionName: string | null;
 };
 
+type UploadMenuScope = UploadScope & {
+  androidMediaTransport?: FileRelayMode | null;
+};
+
 type PendingUploadChoice = {
   files: File[];
-  source: 'paste' | 'drop';
+  source: 'paste' | 'drop' | 'camera' | 'gallery';
   scope: UploadScope;
 };
 
@@ -4825,9 +4954,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const fileInputRef = useRef<HTMLInputElement>(null);
   const relayFileInputRef = useRef<HTMLInputElement>(null);
   const androidFileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const isAndroidRef = useRef(false);
+  const pendingAndroidMediaTransportRef = useRef<{ scope: UploadScope; mode: FileRelayMode } | null>(null);
   const uploadMenuRef = useRef<HTMLDivElement>(null);
-  const [uploadMenuScope, setUploadMenuScope] = useState<UploadScope | null>(null);
-  const uploadMenuScopeRef = useRef<UploadScope | null>(null);
+  const [uploadMenuScope, setUploadMenuScope] = useState<UploadMenuScope | null>(null);
+  const uploadMenuScopeRef = useRef<UploadMenuScope | null>(null);
   uploadMenuScopeRef.current = uploadMenuScope;
   const [pendingUploadChoice, setPendingUploadChoice] = useState<PendingUploadChoice | null>(null);
   const pendingUploadChoiceRef = useRef<PendingUploadChoice | null>(null);
@@ -4846,9 +4979,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         setRememberUploadDefault(false);
       }
       const existingMenu = uploadMenuScopeRef.current;
-      if (existingMenu && (!nextR2Enabled || existingMenu.userId !== nextUserId)) {
+      if (
+        existingMenu
+        && (
+          existingMenu.userId !== nextUserId
+          || (!nextR2Enabled && (!isAndroidRef.current || existingMenu.androidMediaTransport !== FILE_RELAY_MODE.DIRECT))
+        )
+      ) {
         uploadMenuScopeRef.current = null;
         setUploadMenuScope(null);
+      }
+      if (!nextR2Enabled && pendingAndroidMediaTransportRef.current?.mode === FILE_RELAY_MODE.R2) {
+        pendingAndroidMediaTransportRef.current = null;
       }
       bumpRelayPrefsVersion((v) => v + 1);
     })
@@ -12755,7 +12897,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     await uploadAttachmentFiles(Array.from(files), options);
   }, [closeQuickSuggestions, uploadAttachmentFiles]);
 
-  const requestOrUploadFiles = useCallback((files: FileList | File[] | null, source: 'paste' | 'drop') => {
+  const requestOrUploadFiles = useCallback((files: FileList | File[] | null, source: 'paste' | 'drop' | 'camera' | 'gallery') => {
     if (!files || files.length === 0 || inputDisabled) return;
     // Snapshot FileList synchronously before clipboard/DataTransfer clears after event dispatch.
     const snapshot = Array.from(files);
@@ -13198,6 +13340,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const isMobileLayout = typeof window !== 'undefined' && window.innerWidth <= 640;
   const isAndroid = isAndroidDevice();
+  isAndroidRef.current = isAndroid;
   const mobileLayoutRef = useRef(isMobileLayout);
   mobileLayoutRef.current = isMobileLayout;
   const isTouchMobileDevice = isMobileDevice();
@@ -13373,10 +13516,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const openUploadMenu = useCallback(() => {
     const liveUserId = getFileRelayUser();
     if (!isServerR2RelayEnabled() || !serverId || uploadDisabled) return;
-    const nextScope: UploadScope = {
+    const nextScope: UploadMenuScope = {
       userId: liveUserId,
       serverId,
       sessionName: activeSession?.name ?? null,
+      androidMediaTransport: null,
     };
     uploadMenuScopeRef.current = nextScope;
     setUploadMenuScope(nextScope);
@@ -13398,9 +13542,29 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       openUploadMenu();
     }
   }, [activeSession?.name, closeUploadMenu, openUploadMenu, serverId]);
+  const toggleAndroidMediaMenu = useCallback((transport: FileRelayMode) => {
+    if (!isAndroidRef.current || !serverId || uploadDisabled) return;
+    if (transport === FILE_RELAY_MODE.R2 && !isServerR2RelayEnabled()) return;
+    const liveScope: UploadScope = {
+      userId: getFileRelayUser(),
+      serverId,
+      sessionName: activeSession?.name ?? null,
+    };
+    const cur = uploadMenuScopeRef.current;
+    if (cur && matchesUploadScope(cur, liveScope) && cur.androidMediaTransport === transport) {
+      closeUploadMenu();
+      return;
+    }
+    const nextScope: UploadMenuScope = {
+      ...liveScope,
+      androidMediaTransport: transport,
+    };
+    uploadMenuScopeRef.current = nextScope;
+    setUploadMenuScope(nextScope);
+  }, [activeSession?.name, closeUploadMenu, serverId, uploadDisabled]);
   const uploadMenuOpen = (
     uploadMenuScope !== null
-    && r2RelayAvailable
+    && (r2RelayAvailable || (isAndroid && uploadMenuScope.androidMediaTransport === FILE_RELAY_MODE.DIRECT))
     && !uploadDisabled
     && !!serverId
     && matchesUploadScope(uploadMenuScope, currentUploadChoiceScope)
@@ -13435,15 +13599,25 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useLayoutEffect(() => {
     closeUploadMenu();
     clearPendingUploadChoice();
+    pendingAndroidMediaTransportRef.current = null;
   }, [serverId, activeSession?.name, currentRelayUserId, closeUploadMenu, clearPendingUploadChoice]);
   useEffect(() => {
-    if (!r2RelayAvailable || uploadDisabled || !serverId || !effectiveDefaultUploadTransport) {
+    if (!uploadMenuScope) return;
+    if (
+      uploadDisabled
+      || !serverId
+      || (!r2RelayAvailable && (!isAndroid || uploadMenuScope.androidMediaTransport !== FILE_RELAY_MODE.DIRECT))
+      || (!uploadMenuScope.androidMediaTransport && !effectiveDefaultUploadTransport)
+    ) {
       closeUploadMenu();
     }
-  }, [r2RelayAvailable, uploadDisabled, serverId, effectiveDefaultUploadTransport, closeUploadMenu]);
+  }, [r2RelayAvailable, isAndroid, uploadDisabled, serverId, uploadMenuScope, effectiveDefaultUploadTransport, closeUploadMenu]);
   useEffect(() => {
     if (!r2RelayAvailable || inputDisabled || !serverId) {
       clearPendingUploadChoice();
+      if (pendingAndroidMediaTransportRef.current?.mode === FILE_RELAY_MODE.R2 || inputDisabled || !serverId) {
+        pendingAndroidMediaTransportRef.current = null;
+      }
     }
   }, [r2RelayAvailable, inputDisabled, serverId, clearPendingUploadChoice]);
   useLayoutEffect(() => {
@@ -13500,9 +13674,63 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     closeUploadMenu();
     relayFileInputRef.current?.click();
   };
+  const triggerCameraUpload = (transport?: FileRelayMode) => {
+    closeUploadMenu();
+    pendingAndroidMediaTransportRef.current = transport && serverId
+      ? {
+          scope: {
+            userId: getFileRelayUser(),
+            serverId,
+            sessionName: activeSession?.name ?? null,
+          },
+          mode: transport,
+        }
+      : null;
+    cameraInputRef.current?.click();
+  };
+  const triggerGalleryUpload = (transport?: FileRelayMode) => {
+    closeUploadMenu();
+    pendingAndroidMediaTransportRef.current = transport && serverId
+      ? {
+          scope: {
+            userId: getFileRelayUser(),
+            serverId,
+            sessionName: activeSession?.name ?? null,
+          },
+          mode: transport,
+        }
+      : null;
+    galleryInputRef.current?.click();
+  };
   const handleDirectUploadInputChange = (e: Event) => {
     const input = e.target as HTMLInputElement;
     void handleFileUpload(input.files);
+    input.value = '';
+  };
+  const handleAndroidUploadInputChange = (e: Event, source: 'camera' | 'gallery') => {
+    const input = e.target as HTMLInputElement;
+    const pending = pendingAndroidMediaTransportRef.current;
+    pendingAndroidMediaTransportRef.current = null;
+    const liveScope: UploadScope = {
+      userId: getFileRelayUser(),
+      serverId: serverId ?? null,
+      sessionName: activeSession?.name ?? null,
+    };
+    if (pending && matchesUploadScope(pending.scope, liveScope)) {
+      if (pending.mode === FILE_RELAY_MODE.R2) {
+        if (isServerR2RelayEnabled()) {
+          void handleFileUpload(input.files, { preferRelay: true });
+        }
+        input.value = '';
+        return;
+      }
+      if (pending.mode === FILE_RELAY_MODE.DIRECT) {
+        void handleFileUpload(input.files);
+        input.value = '';
+        return;
+      }
+    }
+    requestOrUploadFiles(input.files, source);
     input.value = '';
   };
   const defaultUploadModeLabel = effectiveDefaultUploadTransport === FILE_RELAY_MODE.R2
@@ -13513,10 +13741,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const sharedUploadActionProps = {
     r2RelayAvailable,
     uploadMenuOpen,
+    androidMediaTransport: uploadMenuScope?.androidMediaTransport ?? null,
     onToggleMenu: toggleUploadMenu,
+    onToggleAndroidMediaMenu: isAndroid ? toggleAndroidMediaMenu : undefined,
     onOpenMenu: openUploadMenu,
     onDirectUpload: isAndroid ? triggerAndroidFileUpload : triggerDirectFileUpload,
     onRelayUpload: triggerRelayFileUpload,
+    onTakePhoto: triggerCameraUpload,
+    onPhotoLibrary: triggerGalleryUpload,
+    showMediaActions: isAndroid,
+    takePhotoLabel: t('upload.take_photo'),
+    photoLibraryLabel: t('upload.photo_library'),
+    chooseFilesLabel: t('upload.upload_file'),
     defaultTransport: effectiveDefaultUploadTransport,
     resolveDefaultTransport: resolveLiveDefaultUploadTransport,
     onClearDefaultTransport: () => handleClearDefaultUploadTransport(currentRelayUserId, serverId ?? null),
@@ -16769,14 +17005,34 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               />
             )}
             {isAndroid && (
-              <input
-                ref={androidFileInputRef}
-                data-testid="composer-android-file-upload-input"
-                type="file"
-                multiple
-                style={{ display: 'none' }}
-                onChange={handleDirectUploadInputChange}
-              />
+              <>
+                <input
+                  ref={cameraInputRef}
+                  data-testid="composer-camera-upload-input"
+                  type="file"
+                  accept="image/*"
+                  capture="environment"
+                  style={{ display: 'none' }}
+                  onChange={(e) => handleAndroidUploadInputChange(e, 'camera')}
+                />
+                <input
+                  ref={galleryInputRef}
+                  data-testid="composer-gallery-upload-input"
+                  type="file"
+                  accept="image/*,video/*"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={(e) => handleAndroidUploadInputChange(e, 'gallery')}
+                />
+                <input
+                  ref={androidFileInputRef}
+                  data-testid="composer-android-file-upload-input"
+                  type="file"
+                  multiple
+                  style={{ display: 'none' }}
+                  onChange={handleDirectUploadInputChange}
+                />
+              </>
             )}
             {!isMobileLayout && (
               <ComposerUploadAction

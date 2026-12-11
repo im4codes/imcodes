@@ -13854,10 +13854,27 @@ afterEach(() => {
       expect(trailing!.querySelector('.btn-send-embedded-compact')).toBeTruthy();
       expect(input.classList.contains('controls-input-with-trailing-5')).toBe(true);
 
-      // Clicking Direct vs Relay triggers android direct input vs relay input with accurate preferRelay routing
+      // Clicking Direct opens the 3-item Direct media menu (Take photo, Photo library, Choose files);
+      // clicking Relay opens the 3-item Relay media menu; each route respects the chosen transport.
       const androidDirectInput = screen.getByTestId('composer-android-file-upload-input') as HTMLInputElement;
+      const cameraInput = screen.getByTestId('composer-camera-upload-input') as HTMLInputElement;
+      const galleryInput = screen.getByTestId('composer-gallery-upload-input') as HTMLInputElement;
+      expect(cameraInput.getAttribute('accept')).toBe('image/*');
+      expect(cameraInput.getAttribute('capture')).toBe('environment');
+      expect(galleryInput.getAttribute('accept')).toBe('image/*,video/*');
+      expect(galleryInput.multiple).toBe(true);
+
       const directSpy = vi.spyOn(androidDirectInput, 'click').mockImplementation(() => {});
+      const cameraSpy = vi.spyOn(cameraInput, 'click').mockImplementation(() => {});
+      const gallerySpy = vi.spyOn(galleryInput, 'click').mockImplementation(() => {});
+
       fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      const directMenu = screen.getByTestId('composer-upload-menu');
+      expect(directMenu.getAttribute('data-upload-transport')).toBe('direct');
+      expect(screen.getByTestId('composer-upload-camera-btn')).toBeTruthy();
+      expect(screen.getByTestId('composer-upload-gallery-btn')).toBeTruthy();
+      expect(screen.getByTestId('composer-upload-files-btn')).toBeTruthy();
+      fireEvent.click(screen.getByTestId('composer-upload-files-btn'));
       expect(directSpy).toHaveBeenCalledTimes(1);
       Object.defineProperty(androidDirectInput, 'files', { configurable: true, value: [new File(['d'], 'and-direct.txt')] });
       await act(async () => {
@@ -13866,15 +13883,42 @@ afterEach(() => {
       await waitFor(() => expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
       expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).not.toHaveProperty('preferRelay', true);
 
+      // Direct -> Take photo routes direct
+      fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      fireEvent.click(screen.getByTestId('composer-upload-camera-btn'));
+      expect(cameraSpy).toHaveBeenCalledTimes(1);
+      Object.defineProperty(cameraInput, 'files', { configurable: true, value: [new File(['c'], 'cam-direct.jpg', { type: 'image/jpeg' })] });
+      await act(async () => {
+        fireEvent(cameraInput, new Event('change', { bubbles: true }));
+      });
+      await waitFor(() => expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+      expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls[1]?.[0]).not.toHaveProperty('preferRelay', true);
+
       const relayInput = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
       const relaySpy = vi.spyOn(relayInput, 'click').mockImplementation(() => {});
       fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      const relayMenu = screen.getByTestId('composer-upload-menu');
+      expect(relayMenu.getAttribute('data-upload-transport')).toBe('r2_relay');
+      fireEvent.click(screen.getByTestId('composer-upload-files-btn'));
       expect(relaySpy).toHaveBeenCalledTimes(1);
       Object.defineProperty(relayInput, 'files', { configurable: true, value: [new File(['r'], 'and-relay.txt')] });
       await act(async () => {
         fireEvent(relayInput, new Event('change', { bubbles: true }));
       });
-      await waitFor(() => expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(3));
+      expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
+        expect.objectContaining({ serverId: 'srv-and', preferRelay: true }),
+      );
+
+      // Relay -> Photo library routes via relay (preferRelay: true)
+      fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      fireEvent.click(screen.getByTestId('composer-upload-gallery-btn'));
+      expect(gallerySpy).toHaveBeenCalledTimes(1);
+      Object.defineProperty(galleryInput, 'files', { configurable: true, value: [new File(['g'], 'gal-relay.jpg', { type: 'image/jpeg' })] });
+      await act(async () => {
+        fireEvent(galleryInput, new Event('change', { bubbles: true }));
+      });
+      await waitFor(() => expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(4));
       expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
         expect.objectContaining({ serverId: 'srv-and', preferRelay: true }),
       );
@@ -13902,7 +13946,7 @@ afterEach(() => {
       expect(container.querySelector('.controls-composer-mobile-expanded .composer-upload-split')).toBeTruthy();
       expect(input.classList.contains('controls-input-with-trailing-5')).toBe(true);
 
-      // Fallback when R2 is disabled renders 1 plain direct upload button identically to iOS
+      // Fallback when R2 is disabled renders 1 direct upload button (no + menu) with Take photo / Photo library / Choose files routed direct
       setServerR2RelayEnabled(false);
       rerender(
         <SessionControls
@@ -13917,7 +13961,18 @@ afterEach(() => {
       const singleBtn = container.querySelector('.btn-attachment-embedded') as HTMLButtonElement;
       expect(singleBtn).toBeTruthy();
       fireEvent.click(singleBtn);
+      expect(screen.getByTestId('composer-upload-menu').getAttribute('data-upload-transport')).toBe('direct');
+      fireEvent.click(screen.getByTestId('composer-upload-files-btn'));
       expect(directSpy).toHaveBeenCalledTimes(2);
+      fireEvent.click(singleBtn);
+      fireEvent.click(screen.getByTestId('composer-upload-camera-btn'));
+      expect(cameraSpy).toHaveBeenCalledTimes(2);
+      Object.defineProperty(cameraInput, 'files', { configurable: true, value: [new File(['c2'], 'cam-no-r2.jpg', { type: 'image/jpeg' })] });
+      await act(async () => {
+        fireEvent(cameraInput, new Event('change', { bubbles: true }));
+      });
+      await waitFor(() => expect(directFileTransferMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(5));
+      expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls[4]?.[0]).not.toHaveProperty('preferRelay', true);
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
       if (prevUaDesc) Object.defineProperty(window.navigator, 'userAgent', prevUaDesc);
@@ -13990,6 +14045,8 @@ afterEach(() => {
       expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
 
       fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      expect(screen.getByTestId('composer-upload-menu').getAttribute('data-upload-transport')).toBe('r2_relay');
+      fireEvent.click(screen.getByTestId('composer-upload-files-btn'));
       expect(screen.queryByTestId('composer-upload-menu')).toBeNull();
 
       const r2Input = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;

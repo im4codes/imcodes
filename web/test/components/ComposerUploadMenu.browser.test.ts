@@ -159,7 +159,8 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
         await page.goto(url);
 
         for (const zoomScale of [100, 125, 150]) {
-          // Android mobile uses the exact same split upload layout as iOS across zoom scales
+          // Android mobile uses the exact same split upload buttons as iOS across zoom scales,
+          // opening the 3-item media source menu scoped to Direct/Relay and clear-default on right-click.
           await page.evaluate((opts) => (window as unknown as { __mountScenario: (o: unknown) => Promise<void> }).__mountScenario(opts), {
             lang: 'es',
             mode: 'mobile',
@@ -172,16 +173,24 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
           const androidRelayBtn = page.getByTestId('composer-r2-upload-btn');
           await androidDirectBtn.waitFor({ state: 'visible' });
           await androidRelayBtn.waitFor({ state: 'visible' });
-          await androidRelayBtn.click({ button: 'right' });
+
+          // Prevent native OS file chooser while verifying menu item clicks reach file inputs + close menu.
+          await page.evaluate(() => {
+            document.querySelectorAll('input[type="file"]').forEach((inp) => {
+              inp.addEventListener('click', (ev) => ev.preventDefault(), { capture: true });
+            });
+          });
+
+          // 1) Tapping Direct opens the 3-item Android media menu inside viewport bounds
+          await androidDirectBtn.click();
           const menu = page.getByTestId('composer-upload-menu');
           await menu.waitFor({ state: 'visible' });
-
-          const bounds = await page.evaluate(() => {
+          const mediaBounds = await page.evaluate(() => {
             const controlsEl = document.querySelector('.controls') as HTMLElement;
             const directEl = document.querySelector('[data-testid="composer-upload-direct-btn"]') as HTMLElement;
             const relayEl = document.querySelector('[data-testid="composer-r2-upload-btn"]') as HTMLElement;
             const menuEl = document.querySelector('[data-testid="composer-upload-menu"]') as HTMLElement;
-            const items = Array.from(menuEl.querySelectorAll('button')) as HTMLElement[];
+            const items = Array.from(menuEl.querySelectorAll('[role="menuitem"]')) as HTMLElement[];
             return {
               vw: window.innerWidth,
               vh: window.innerHeight,
@@ -190,47 +199,65 @@ describe('Composer upload + menu real Chromium layout across CSS zoom & boundari
               direct: directEl.getBoundingClientRect().toJSON(),
               relay: relayEl.getBoundingClientRect().toJSON(),
               menuText: menuEl.innerText,
-              menuStyleMaxWidth: menuEl.style.maxWidth,
               menu: menuEl.getBoundingClientRect().toJSON(),
               items: items.map((el) => ({
                 testId: el.getAttribute('data-testid'),
-                text: el.textContent?.trim(),
                 rect: el.getBoundingClientRect().toJSON(),
               })),
             };
           });
-
-          expect(bounds.controlsScrollWidth).toBeLessThanOrEqual(bounds.controlsClientWidth + 1);
-          expect(bounds.direct.left).toBeGreaterThanOrEqual(0);
-          expect(bounds.relay.right).toBeLessThanOrEqual(bounds.vw);
-          expect(bounds.relay.left).toBeGreaterThanOrEqual(bounds.direct.right);
-          expect(bounds.menuText).not.toMatch(/\bR2\b/i);
-          expect(bounds.items.map((item) => item.testId)).toEqual(['composer-upload-default-toggle']);
-          expect(bounds.menu.left).toBeGreaterThanOrEqual(0);
-          expect(bounds.menu.right).toBeLessThanOrEqual(bounds.vw);
-          expect(bounds.menu.top).toBeGreaterThanOrEqual(0);
-          expect(bounds.menu.bottom).toBeLessThanOrEqual(bounds.vh);
-
-          for (const item of bounds.items) {
+          expect(mediaBounds.controlsScrollWidth).toBeLessThanOrEqual(mediaBounds.controlsClientWidth + 1);
+          expect(mediaBounds.direct.left).toBeGreaterThanOrEqual(0);
+          expect(mediaBounds.relay.right).toBeLessThanOrEqual(mediaBounds.vw);
+          expect(mediaBounds.relay.left).toBeGreaterThanOrEqual(mediaBounds.direct.right);
+          expect(mediaBounds.menuText).not.toMatch(/\bR2\b/i);
+          expect(mediaBounds.items.map((item) => item.testId)).toEqual([
+            'composer-upload-camera-btn',
+            'composer-upload-gallery-btn',
+            'composer-upload-files-btn',
+          ]);
+          expect(mediaBounds.menu.left).toBeGreaterThanOrEqual(0);
+          expect(mediaBounds.menu.right).toBeLessThanOrEqual(mediaBounds.vw);
+          expect(mediaBounds.menu.top).toBeGreaterThanOrEqual(0);
+          expect(mediaBounds.menu.bottom).toBeLessThanOrEqual(mediaBounds.vh);
+          for (const item of mediaBounds.items) {
             expect(item.rect.width).toBeGreaterThan(20);
             expect(item.rect.height).toBeGreaterThan(20);
             expect(item.rect.left).toBeGreaterThanOrEqual(0);
-            expect(item.rect.right).toBeLessThanOrEqual(bounds.vw);
+            expect(item.rect.right).toBeLessThanOrEqual(mediaBounds.vw);
             expect(item.rect.top).toBeGreaterThanOrEqual(0);
-            expect(item.rect.bottom).toBeLessThanOrEqual(bounds.vh);
+            expect(item.rect.bottom).toBeLessThanOrEqual(mediaBounds.vh);
           }
-
-          await page.getByTestId('composer-upload-default-toggle').click();
+          await page.getByTestId('composer-upload-files-btn').click();
           await menu.waitFor({ state: 'hidden' });
 
-          // Prevent native OS file chooser while proving real clicks reach Android direct & relay file inputs.
-          await page.evaluate(() => {
-            document.querySelectorAll('input[type="file"]').forEach((inp) => {
-              inp.addEventListener('click', (ev) => ev.preventDefault(), { capture: true });
-            });
-          });
-          await androidDirectBtn.click();
+          // 2) Tapping Relay opens the 3-item Android media menu scoped to r2_relay
           await androidRelayBtn.click();
+          await menu.waitFor({ state: 'visible' });
+          expect(await menu.getAttribute('data-upload-transport')).toBe('r2_relay');
+          await page.getByTestId('composer-upload-files-btn').click();
+          await menu.waitFor({ state: 'hidden' });
+
+          // 3) Right-clicking Relay opens clear-default menu inside viewport bounds
+          await androidRelayBtn.click({ button: 'right' });
+          await menu.waitFor({ state: 'visible' });
+          const defaultBounds = await page.evaluate(() => {
+            const menuEl = document.querySelector('[data-testid="composer-upload-menu"]') as HTMLElement;
+            const items = Array.from(menuEl.querySelectorAll('button')) as HTMLElement[];
+            return {
+              vw: window.innerWidth,
+              vh: window.innerHeight,
+              menu: menuEl.getBoundingClientRect().toJSON(),
+              items: items.map((el) => el.getAttribute('data-testid')),
+            };
+          });
+          expect(defaultBounds.items).toEqual(['composer-upload-default-toggle']);
+          expect(defaultBounds.menu.left).toBeGreaterThanOrEqual(0);
+          expect(defaultBounds.menu.right).toBeLessThanOrEqual(defaultBounds.vw);
+          expect(defaultBounds.menu.top).toBeGreaterThanOrEqual(0);
+          expect(defaultBounds.menu.bottom).toBeLessThanOrEqual(defaultBounds.vh);
+          await page.getByTestId('composer-upload-default-toggle').click();
+          await menu.waitFor({ state: 'hidden' });
 
           // Web/iOS mobile renders split upload buttons and opens the default clear menu inside viewport bounds
           await page.evaluate((opts) => (window as unknown as { __mountScenario: (o: unknown) => Promise<void> }).__mountScenario(opts), {
