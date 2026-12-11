@@ -23083,9 +23083,7 @@ button.quick-agent-delegation-preset.active {
   .task-pair-event-card { padding: 7px 10px; }
   .task-pair-card-toggle { gap: 4px; }
   .task-pair-card-top-row { gap: 4px 6px; }
-  .task-pair-card-heading { order: 1; }
-  .task-pair-card-meta { order: 2; }
-  .task-pair-card-progression { order: 3; flex: 1 0 100%; width: 100%; min-width: 0; }
+  .task-pair-card-progression { flex: 1 1 auto; min-width: 0; }
   .task-pair-event-card .task-pair-chip-status { align-self: center; }
 }
 /* The body changes main axis on compact layouts. Row-sized 100% bases must

@@ -4323,10 +4323,14 @@ describe('SupervisionTaskPairSnapshotBridge warm-cache recovery', () => {
     expect(globalStatusRule).toContain('flex-shrink: 0;');
     expect(globalStatusRule).toContain('white-space: nowrap;');
 
-    const mobile640Match = /@media\s*\(max-width:\s*640px\)\s*\{\s*\.task-pair-event-card\s*\{[\s\S]*?\.task-pair-card-progression\s*\{[^}]*\}/.exec(css);
-    expect(mobile640Match?.[0]).toContain('.task-pair-card-heading { order: 1; }');
-    expect(mobile640Match?.[0]).toContain('.task-pair-card-meta { order: 2; }');
-    expect(mobile640Match?.[0]).toMatch(/\.task-pair-card-progression\s*\{[^}]*order:\s*3;[^}]*flex:\s*1 0 100%;/);
+    const mobile640Match = /@media\s*\(max-width:\s*640px\)\s*\{\s*\.task-pair-event-card\s*\{[\s\S]*?\.task-pair-event-card\s+\.task-pair-chip-status\s*\{[^}]*\}\s*\}/.exec(css);
+    expect(mobile640Match?.[0]).not.toBeUndefined();
+    expect(mobile640Match?.[0]).not.toContain('.task-pair-card-heading');
+    expect(mobile640Match?.[0]).not.toContain('.task-pair-card-meta');
+    expect(mobile640Match?.[0]).not.toMatch(/order:\s*[123]/);
+    expect(mobile640Match?.[0]).not.toContain('flex: 1 0 100%');
+    expect(mobile640Match?.[0]).not.toContain('width: 100%');
+    expect(mobile640Match?.[0]).toMatch(/\.task-pair-card-progression\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;/);
   });
 
   it('renders bottom-left collapse buttons only when expanded and collapses TaskPairEventChip and TaskPairBrief cleanly', () => {
