@@ -725,6 +725,29 @@ export function sortSessionsByTabOrder<T extends { name: string }>(
   return [...pinnedArr, ...unpinnedArr];
 }
 
+/**
+ * Pick the first session (or session name) in visual tab order (`pinned` first,
+ * then `tabOrder`, then original order) matching an optional predicate.
+ */
+export function pickPreferredMainSession<T extends { name: string }>(
+  sessions: readonly T[],
+  tabOrder: readonly string[],
+  pinned: ReadonlySet<string>,
+  predicate?: (session: T) => boolean,
+): T | null {
+  const candidates = predicate ? sessions.filter(predicate) : sessions;
+  if (candidates.length === 0) return null;
+  return sortSessionsByTabOrder(candidates, tabOrder, pinned)[0] ?? null;
+}
+
+export function pickPreferredTabOrderSessionName(
+  names: readonly string[],
+  tabOrder: readonly string[],
+  pinned: ReadonlySet<string>,
+): string | null {
+  return pickPreferredMainSession(names.map((name) => ({ name })), tabOrder, pinned)?.name ?? null;
+}
+
 /** Cycle forward (+1) or backward (-1) across an ordered ID list with clean wrap-around. */
 export function cycleOrderedId(
   ids: readonly string[],
