@@ -1,5 +1,5 @@
 import { execFile as execFileCb, execFileSync } from 'node:child_process';
-import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -32,6 +32,7 @@ type Job = {
     };
   };
   steps: Array<{
+    id?: string;
     name?: string;
     run?: string;
     uses?: string;
@@ -321,26 +322,28 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(macRdTests['runs-on']).toBe('macos-15-intel');
     expect(macRdTests['timeout-minutes']).toBe(45);
     expect(jobs.docker!.needs).toEqual(expect.arrayContaining(['macos-unit-tests', 'macos-remote-desktop-tests']));
-    const brewCacheIdx = macUnit.steps.findIndex((s) => s.name === 'Cache Homebrew tmux bottles');
+    const tmuxCacheIdx = macUnit.steps.findIndex((s) => s.name === 'Cache bundled macOS tmux');
     const tmuxInstallIdx = macUnit.steps.findIndex((s) => s.name === 'Install tmux');
-    expect(brewCacheIdx).toBeGreaterThan(-1);
-    expect(tmuxInstallIdx).toBeGreaterThan(brewCacheIdx);
-    const brewCacheStep = macUnit.steps[brewCacheIdx]!;
-    expect(brewCacheStep.uses).toBe('actions/cache@v4');
-    expect(brewCacheStep.with?.path).toBe('${{ runner.temp }}/homebrew-cache');
-    expect(brewCacheStep.with?.key).toBe('${{ runner.os }}-${{ runner.arch }}-homebrew-tmux-v1');
+    expect(tmuxCacheIdx).toBeGreaterThan(-1);
+    expect(tmuxInstallIdx).toBeGreaterThan(tmuxCacheIdx);
+    const tmuxCacheStep = macUnit.steps[tmuxCacheIdx]!;
+    expect(tmuxCacheStep.id).toBe('tmux_cache');
+    expect(tmuxCacheStep.uses).toBe('actions/cache@v4');
+    expect(tmuxCacheStep.with?.path).toBe('${{ runner.temp }}/imcodes-tmux');
+    expect(tmuxCacheStep.with?.key).toBe(
+      "macos-bundled-tmux-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-macos-bundled-tmux.mjs') }}-v1",
+    );
     const tmuxInstallStep = macUnit.steps[tmuxInstallIdx]!;
     expect(tmuxInstallStep['timeout-minutes']).toBeLessThanOrEqual(15);
-    expect(tmuxInstallStep.env?.HOMEBREW_CACHE).toBe('${{ runner.temp }}/homebrew-cache');
-    expect(tmuxInstallStep.env?.HOMEBREW_NO_AUTO_UPDATE).toBe('1');
-    expect(tmuxInstallStep.env?.HOMEBREW_NO_INSTALL_CLEANUP).toBe('1');
-    expect(tmuxInstallStep.env?.HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK).toBe('1');
-    expect(tmuxInstallStep.env?.HOMEBREW_NO_ENV_HINTS).toBe('1');
+    expect(tmuxInstallStep.env?.HOMEBREW_CACHE).toBeUndefined();
     const tmuxInstallRun = tmuxInstallStep.run ?? '';
+    expect(tmuxInstallRun).not.toMatch(/\bbrew\b|HOMEBREW_/);
     expect(tmuxInstallRun).toContain('command -v tmux >/dev/null 2>&1');
-    expect(tmuxInstallRun).toContain('process.kill(-pgid, "SIGTERM")');
-    expect(tmuxInstallRun).toContain('process.kill(-pgid, "SIGKILL")');
-    expect(tmuxInstallRun).not.toMatch(/SIGKILL[\s\S]*\.unref\(\)/);
+    expect(tmuxInstallRun).toContain('node scripts/build-macos-bundled-tmux.mjs');
+    expect(tmuxInstallRun).toContain('--out-dir "${{ runner.temp }}/imcodes-tmux"');
+    expect(tmuxInstallRun).toContain('--src-cache "${{ runner.temp }}/imcodes-tmux-src"');
+    expect(tmuxInstallRun).toContain('echo "${{ runner.temp }}/imcodes-tmux/bin" >> "$GITHUB_PATH"');
+    expect(tmuxInstallRun).toContain('"${{ runner.temp }}/imcodes-tmux/bin/tmux" -V');
 
     // Sibling mobile-speech workflow triggers on speech paths for both push and pull_request.
     const mobileSpeech = parse(readFileSync('.github/workflows/mobile-speech.yml', 'utf8')) as {
@@ -681,82 +684,72 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('kills stubborn descendants in the brew process group before retrying or failing, and exits 0 cleanly on success', async () => {
+  it.skipIf(process.platform === 'win32')('resolves Install tmux from PATH, bundled cache hit, or bundled build fallback cleanly', async () => {
     const tmuxStep = ci().jobs['macos-unit-tests']!.steps.find((s) => s.name === 'Install tmux')!;
-    const script = tmuxStep.run!;
-    const dir = mkdtempSync(join(tmpdir(), 'imcodes-brew-retry-'));
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-bundled-tmux-step-'));
     try {
-      const fakeBin = join(dir, 'bin');
-      mkdirSync(fakeBin, { recursive: true });
-      const sleepBin = ['/bin/sleep', '/usr/bin/sleep'].find((p) => {
-        try { execFileSync(p, ['0']); return true; } catch { return false; }
-      });
-      if (sleepBin) symlinkSync(sleepBin, join(fakeBin, 'sleep'));
+      const repoDir = join(dir, 'repo');
+      const scriptsDir = join(repoDir, 'scripts');
+      const runnerTemp = join(dir, 'runner-temp');
+      const emptyBin = join(dir, 'empty-bin');
+      const pathTmuxBin = join(dir, 'path-tmux-bin');
+      const githubPath = join(dir, 'github-path');
+      const buildInvoked = join(dir, 'build-invoked');
+      mkdirSync(scriptsDir, { recursive: true });
+      mkdirSync(runnerTemp, { recursive: true });
+      mkdirSync(emptyBin, { recursive: true });
+      mkdirSync(pathTmuxBin, { recursive: true });
+
+      const script = tmuxStep.run!.replaceAll('${{ runner.temp }}', runnerTemp);
+      writeFileSync(join(scriptsDir, 'build-macos-bundled-tmux.mjs'), [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        'const args = process.argv.slice(2);',
+        'const outIdx = args.indexOf("--out-dir");',
+        'const outDir = args[outIdx + 1];',
+        `writeFileSync(${JSON.stringify(buildInvoked)}, JSON.stringify(args));`,
+        'mkdirSync(join(outDir, "bin"), { recursive: true });',
+        'writeFileSync(join(outDir, "bin", "tmux"), "#!/bin/bash\\necho \\"tmux 3.5a (built)\\"\\n", { mode: 0o755 });',
+      ].join('\n'));
 
       const nodeDir = dirname(process.execPath);
-      const childPidFile = join(dir, 'descendant.pid');
-      const markerFile = join(dir, 'attempt-1.seen');
 
-      // Attempt 1 stalls and spawns a SIGTERM-ignoring descendant; leader exits on SIGTERM while
-      // descendant stays alive until SIGKILL. Attempt 2 exits 0 cleanly.
-      writeFileSync(join(fakeBin, 'brew'), [
-        '#!/bin/bash',
-        'if [ ! -e "$FAKE_MARKER" ]; then',
-        '  : > "$FAKE_MARKER"',
-        '  "$NODE_BIN" -e "process.on(\\"SIGTERM\\", () => {}); require(\\"fs\\").writeFileSync(process.env.FAKE_CHILD_PID, String(process.pid)); setInterval(() => {}, 1000);" &',
-        '  child_pid=$!',
-        '  trap "exit 0" TERM',
-        '  wait "$child_pid"',
-        '  exit 0',
-        'fi',
-        'exit 0',
-      ].join('\n'), { mode: 0o755 });
+      // 1. Cache miss: builds via scripts/build-macos-bundled-tmux.mjs and adds bin to GITHUB_PATH.
+      writeFileSync(githubPath, '');
+      const missRes = await execFile('/bin/bash', ['-e', '-c', script], {
+        cwd: repoDir,
+        env: { PATH: `${emptyBin}:${nodeDir}`, GITHUB_PATH: githubPath },
+      });
+      expect(missRes.stdout).toContain('tmux 3.5a (built)');
+      expect(JSON.parse(readFileSync(buildInvoked, 'utf8'))).toEqual([
+        '--out-dir',
+        join(runnerTemp, 'imcodes-tmux'),
+        '--src-cache',
+        join(runnerTemp, 'imcodes-tmux-src'),
+      ]);
+      expect(readFileSync(githubPath, 'utf8').trim()).toBe(join(runnerTemp, 'imcodes-tmux', 'bin'));
 
-      const env = {
-        HOME: dir,
-        PATH: `${fakeBin}:${nodeDir}`,
-        NODE_BIN: process.execPath,
-        FAKE_CHILD_PID: childPidFile,
-        FAKE_MARKER: markerFile,
-        BREW_INSTALL_TIMEOUT_MS: '300',
-        BREW_INSTALL_GRACE_MS: '150',
-        BREW_RETRY_SLEEP_SECONDS: '0',
-      };
+      // 2. Cache hit: executable cached bin/tmux skips build script and still exports GITHUB_PATH.
+      rmSync(buildInvoked, { force: true });
+      writeFileSync(join(runnerTemp, 'imcodes-tmux', 'bin', 'tmux'), '#!/bin/bash\necho "tmux 3.5a (cached)"\n', { mode: 0o755 });
+      writeFileSync(githubPath, '');
+      const hitRes = await execFile('/bin/bash', ['-e', '-c', script], {
+        cwd: repoDir,
+        env: { PATH: `${emptyBin}:${nodeDir}`, GITHUB_PATH: githubPath },
+      });
+      expect(hitRes.stdout).toContain('tmux 3.5a (cached)');
+      expect(() => readFileSync(buildInvoked, 'utf8')).toThrow();
+      expect(readFileSync(githubPath, 'utf8').trim()).toBe(join(runnerTemp, 'imcodes-tmux', 'bin'));
 
-      const res = await execFile('/bin/bash', ['-e', '-c', script], { env, timeout: 10_000 });
-      expect(res.stdout).toContain('Install tmux attempt 1/3');
-      expect(res.stdout).toContain('Install tmux attempt 2/3');
-      expect(res.stderr).toContain('brew install tmux timed out after 300ms');
-
-      const childPid = Number(readFileSync(childPidFile, 'utf8').trim());
-      expect(childPid).toBeGreaterThan(0);
-      const stillAlive = (() => {
-        try { process.kill(childPid, 0); return true; } catch { return false; }
-      })();
-      expect(stillAlive).toBe(false);
-
-      // Exhausting all 3 stalled attempts returns bounded failure without leaking descendants.
-      const childPidFileFail = join(dir, 'descendant-fail.pid');
-      writeFileSync(join(fakeBin, 'brew'), [
-        '#!/bin/bash',
-        '"$NODE_BIN" -e "process.on(\\"SIGTERM\\", () => {}); require(\\"fs\\").writeFileSync(process.env.FAKE_CHILD_PID_FAIL, String(process.pid)); setInterval(() => {}, 1000);" &',
-        'child_pid=$!',
-        'trap "exit 0" TERM',
-        'wait "$child_pid"',
-      ].join('\n'), { mode: 0o755 });
-
-      const err = await execFile('/bin/bash', ['-e', '-c', script], {
-        env: { ...env, FAKE_CHILD_PID_FAIL: childPidFileFail },
-        timeout: 10_000,
-      }).catch((e: unknown) => e as { code?: number; stderr?: string });
-      expect(err.code).toBe(1);
-      expect(err.stderr).toContain('brew install tmux timed out after 300ms');
-      const leakedPid = Number(readFileSync(childPidFileFail, 'utf8').trim());
-      expect(leakedPid).toBeGreaterThan(0);
-      const failDescendantAlive = (() => {
-        try { process.kill(leakedPid, 0); return true; } catch { return false; }
-      })();
-      expect(failDescendantAlive).toBe(false);
+      // 3. System tmux already on PATH: exits immediately without building or mutating GITHUB_PATH.
+      writeFileSync(join(pathTmuxBin, 'tmux'), '#!/bin/bash\necho "tmux 3.5a (system)"\n', { mode: 0o755 });
+      writeFileSync(githubPath, '');
+      const sysRes = await execFile('/bin/bash', ['-e', '-c', script], {
+        cwd: repoDir,
+        env: { PATH: `${pathTmuxBin}:${nodeDir}`, GITHUB_PATH: githubPath },
+      });
+      expect(sysRes.stdout).toContain('tmux 3.5a (system)');
+      expect(readFileSync(githubPath, 'utf8')).toBe('');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
