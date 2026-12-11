@@ -54,6 +54,8 @@ import type { IdentityAuthorizationSnapshot, IdentitySessionRef } from './sessio
 import { deliverProcessInitialContext } from './process-initial-context.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import type { TaskPairCreatedSessionMetadata } from '../../shared/task-pair.js';
+import { IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
+import { rustPtyHost, usesRustPty } from './rust-pty-host.js';
 
 export interface SubSessionRecord {
   id: string;
@@ -400,17 +402,31 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   });
 
   const isShellLike = isShellLikeAgentType(agentType);
+  const useRustPty = usesRustPty(agentType);
   const releaseRecovery = (!sub.fresh && !isShellLike)
     ? claimProcessRestartContinuationRecovery(sessionName, resourceRuntimeEpoch)
     : undefined;
   let recoveryHandedOff = false;
   try {
-    await newSession(sessionName, resolvedLaunchCmd, {
-      cwd: sub.cwd ?? undefined,
-      env: launchEnv,
-      ...(winLaunch ? { winLaunch } : {}),
-    });
-    const paneId = await getPaneId(sessionName);
+    let paneId: string | undefined;
+    if (useRustPty) {
+      await rustPtyHost.openSession(sessionName, {
+        shellBin: sub.shellBin,
+        agentType,
+        cwd: sub.cwd ?? undefined,
+        env: {
+          ...launchEnv,
+          [IMCODES_SESSION_LABEL_ENV]: sub.label?.trim() || sessionName,
+        },
+      });
+    } else {
+      await newSession(sessionName, resolvedLaunchCmd, {
+        cwd: sub.cwd ?? undefined,
+        env: launchEnv,
+        ...(winLaunch ? { winLaunch } : {}),
+      });
+      paneId = await getPaneId(sessionName);
+    }
 
     if (agentType === 'opencode' && !sub.opencodeSessionId && sub.cwd) {
       const { waitForOpenCodeSessionId } = await import('./opencode-history.js');
@@ -424,8 +440,10 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
     // Rebind pipe-pane stream — on restart (stopSubSession killed the old tmux session),
     // the streamer's pipe broke and scheduleRebind may have a pending timer that will fail.
     // rebindSession clears old state + timers, then starts a fresh pipe.
-    const { terminalStreamer } = await import('./terminal-streamer.js');
-    void terminalStreamer.rebindSession(sessionName);
+    if (!useRustPty) {
+      const { terminalStreamer } = await import('./terminal-streamer.js');
+      void terminalStreamer.rebindSession(sessionName);
+    }
 
     // Auto-dismiss startup prompts, then resolve and inject init message (never for interactive shell/script panes)
     const hasResolverExport = (exportName: string): boolean => Object.keys(identityResolver).includes(exportName);
@@ -654,12 +672,17 @@ export async function stopSubSession(
       }
     },
     killProcessRuntime: async () => {
+      if (rustPtyHost.hasSession(sessionName)) {
+        await rustPtyHost.closeSession(sessionName, 'subsession_stopped');
+        return;
+      }
       await killSession(sessionName);
     },
     verifyClosed: async () => {
       const runtime = getTransportRuntime(sessionName);
       if (runtime) throw new Error('transport runtime still active');
-      if (record.runtimeType !== 'transport' && await sessionExists(sessionName)) {
+      if (rustPtyHost.hasSession(sessionName)) throw new Error('rust pty sub-session still active');
+      if (record.runtimeType !== 'transport' && !usesRustPty(record.agentType) && await sessionExists(sessionName)) {
         throw new Error('session still exists after kill');
       }
     },
@@ -873,7 +896,8 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
       }
       continue;
     }
-    const exists = await sessionExists(sessionName);
+    const useRustPty = usesRustPty(sub.type);
+    const exists = useRustPty ? rustPtyHost.isAlive(sessionName) : await sessionExists(sessionName);
     if (!exists) {
       if (existing && (existing.state === 'error' || isIncognitoSession(existing))) {
         continue;
@@ -888,13 +912,17 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
       // watcher gets restarted repeatedly, free to adopt another live
       // session's file via directory scan.
       const isStoppedSubSession = stored?.state === 'stopped';
-      const tmuxMod = await import('../agent/tmux.js');
-      const isPaneAliveFn = Object.prototype.hasOwnProperty.call(tmuxMod, 'isPaneAlive') && typeof tmuxMod.isPaneAlive === 'function'
-        ? tmuxMod.isPaneAlive
-        : null;
-      const paneAlive = isStoppedSubSession || !isPaneAliveFn
-        ? true
-        : await isPaneAliveFn(sessionName);
+      const paneAlive = useRustPty
+        ? rustPtyHost.isAlive(sessionName)
+        : await (async () => {
+            const tmuxMod = await import('../agent/tmux.js');
+            const isPaneAliveFn = Object.prototype.hasOwnProperty.call(tmuxMod, 'isPaneAlive') && typeof tmuxMod.isPaneAlive === 'function'
+              ? tmuxMod.isPaneAlive
+              : null;
+            return isStoppedSubSession || !isPaneAliveFn
+              ? true
+              : await isPaneAliveFn(sessionName);
+          })();
       if (!isStoppedSubSession && !paneAlive) {
         if (shouldAutoRespawnDeadProcessSubSession(stored)) {
           const sm = await import('../agent/session-manager.js');

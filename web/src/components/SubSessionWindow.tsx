@@ -11,6 +11,7 @@ import { recordCost } from '../cost-tracker.js';
 import { resolveTimelineBackedSessionState } from '../session-live-status.js';
 import { formatLabel } from '../format-label.js';
 import { TerminalView } from './TerminalView.js';
+import { createWsTerminalTransport } from '../ws-terminal-transport.js';
 import { ChatView } from './ChatView.js';
 import { SubSessionTaskTitle } from './SubSessionTaskTitle.js';
 import { FileBrowser, type FileBrowserPreviewRequest } from './FileBrowser.js';
@@ -751,6 +752,13 @@ export function SubSessionWindow({
   // `if (isShell && !active) return` and unsubscribed on focus loss, which froze
   // an open-but-unfocused shell window.) Ref-counted hold — see useTerminalRawHold.
   useTerminalRawHold(ws, connected, visible && isShell && !isTransport, sub.sessionName);
+  const [ptyResetGen, setPtyResetGen] = useState(0);
+  const shellTransport = useMemo(
+    () => (isShell && !isTransport && ws
+      ? createWsTerminalTransport(ws, sub.sessionName, () => setPtyResetGen((g) => g + 1))
+      : undefined),
+    [isShell, isTransport, sub.sessionName, ws],
+  );
 
   // These arrive from app.tsx as inline arrows and would otherwise change
   // identity on every timeline event, defeating ChatView's memo boundary.
@@ -1320,9 +1328,11 @@ export function SubSessionWindow({
             const terminalReadOnly = isShareScoped && sharedState?.effectiveRole !== 'participant';
             return (
               <TerminalView
+                key={`term-view-${ptyResetGen}`}
                 sessionName={sub.sessionName}
                 ws={ws}
                 connected={connected}
+                transport={shellTransport}
                 active={(isShell || active) && viewMode === 'terminal'}
                 autoFocus={active && viewMode === 'terminal'}
                 onDiff={(apply) => onDiff(sub.sessionName, apply)}

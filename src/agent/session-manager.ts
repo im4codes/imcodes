@@ -160,6 +160,7 @@ import { registerMasterCompaction } from '../daemon/master-compaction-registry.j
 import type { DaemonTransportQueuesSnapshot } from '../util/daemon-status.js';
 import { imcodesStateDirEnv } from '../util/imcodes-state-dir.js';
 import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from './shell-history.js';
+import { rustPtyHost, usesRustPty } from '../daemon/rust-pty-host.js';
 import { extractSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
 import { beginCrossVendorHandoffState, isCrossVendorHandoffLaunchCurrent, normalizeCrossVendorHandoffConfig, type CrossVendorHandoffCutoff } from '../../shared/cross-vendor-handoff.js';
 import { buildCrossVendorHandoffPack, resolveCrossVendorHandoffPack, shouldCreateCrossVendorHandoff } from '../daemon/cross-vendor-handoff.js';
@@ -523,6 +524,10 @@ export async function stopProject(
         await stopTransportRuntimeSession(record.name);
       },
       killProcessRuntime: async () => {
+        if (rustPtyHost.hasSession(record.name)) {
+          await rustPtyHost.closeSession(record.name, 'project_stopped');
+          return;
+        }
         await killSession(record.name);
       },
       verifyClosed: async () => {
@@ -530,7 +535,8 @@ export async function stopProject(
           if (transportRuntimes.has(record.name)) throw new Error('transport runtime still registered');
           return;
         }
-        if (await sessionExists(record.name)) throw new Error('session still exists after kill');
+        if (rustPtyHost.hasSession(record.name)) throw new Error('rust pty session still exists after close');
+        if (!usesRustPty(record.agentType) && await sessionExists(record.name)) throw new Error('session still exists after kill');
       },
       cleanupResources: async () => {
         const result = await releaseSessionResources(record);
@@ -631,6 +637,8 @@ export async function teardownProject(projectName: string): Promise<void> {
       if (transportRuntime.providerSessionId) unregisterProviderRoute(transportRuntime.providerSessionId);
       await transportRuntime.kill().catch(() => {});
       transportRuntimes.delete(s.name);
+    } else if (rustPtyHost.hasSession(s.name)) {
+      await rustPtyHost.closeSession(s.name, 'project_teardown').catch(() => {});
     } else {
       await killSession(s.name).catch(() => {});
     }
@@ -675,7 +683,11 @@ export async function initOnStartup(): Promise<void> {
       // The terminal-list sweep above is best-effort (ConPTY/tmux can be
       // unavailable during boot). Retry the backend kill by persisted name so
       // a leaked process cannot survive merely because enumeration failed.
-      await killSession(record.name).catch(() => {});
+      if (rustPtyHost.hasSession(record.name)) {
+        await rustPtyHost.closeSession(record.name, 'test_cleanup').catch(() => {});
+      } else {
+        await killSession(record.name).catch(() => {});
+      }
       removeSession(record.name);
       cleanupSessionSharedMachineAuthorityOnRemoval(record.name);
       if (record.agentType === 'shell') {
@@ -693,7 +705,10 @@ export async function initOnStartup(): Promise<void> {
     const activeProcessOwners: SessionRecord[] = [];
     for (const record of storeSessions()) {
       if (record.runtimeType === RUNTIME_TYPES.TRANSPORT) continue;
-      if (await sessionExists(record.name)) activeProcessOwners.push(record);
+      const alive = usesRustPty(record.agentType)
+        ? rustPtyHost.isAlive(record.name)
+        : await sessionExists(record.name);
+      if (alive) activeProcessOwners.push(record);
     }
     const swept = await initializeSessionResourceLifecycle(activeProcessOwners, {
       // initOnStartup runs only after loadStore. Passing this provider is an
@@ -912,8 +927,11 @@ export async function restoreFromStore(): Promise<void> {
       }
     }
 
-    const isLiveSession = live.includes(s.name);
-    const paneAlive = isLiveSession ? await isPaneAlive(s.name) : false;
+    const useRustPty = usesRustPty(s.agentType);
+    const isLiveSession = useRustPty ? rustPtyHost.isAlive(s.name) : live.includes(s.name);
+    const paneAlive = isLiveSession
+      ? (useRustPty ? rustPtyHost.isAlive(s.name) : await isPaneAlive(s.name))
+      : false;
     logger.debug({ session: s.name, agentType: s.agentType, isLive: isLiveSession, paneAlive, ccSessionId: s.ccSessionId ?? null, watching: isWatching(s.name) }, 'restoreFromStore: processing main session');
 
     // Durable cwd errors are intentionally not auto-retried. They remain
@@ -1092,6 +1110,9 @@ export async function restartSession(record: SessionRecord): Promise<boolean> {
   };
   upsertSession(updated);
 
+  if (usesRustPty(effectiveRecord.agentType) && rustPtyHost.hasSession(effectiveRecord.name)) {
+    await rustPtyHost.closeSession(effectiveRecord.name, 'restart').catch(() => {});
+  }
   try {
     await launchSession({
       name: effectiveRecord.name,
@@ -1193,6 +1214,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
 
   const hookCredential = mintHookCredential();
   const isShellLike = isShellLikeAgentType(effectiveRecord.agentType);
+  const useRustPty = usesRustPty(effectiveRecord.agentType);
   const resourceSessionInstanceId = record.sessionInstanceId?.trim() || randomUUID();
   const resourceRuntimeEpoch = randomUUID();
   const mergedEnv: Record<string, string> = {
@@ -1207,6 +1229,34 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
     ...hookCredentialEnv(hookCredential),
     ...shellHistoryEnv(record.name, effectiveRecord.agentType, effectiveRecord.shellBin),
   };
+
+  if (useRustPty) {
+    try {
+      await rustPtyHost.openSession(record.name, {
+        shellBin: effectiveRecord.shellBin,
+        agentType: effectiveRecord.agentType,
+        cwd: projectDir,
+        env: {
+          ...mergedEnv,
+          [IMCODES_SESSION_LABEL_ENV]: record.label?.trim() || record.name,
+        },
+      });
+    } catch (error) {
+      throw markLaunchFailure(record, error);
+    }
+    const updated: SessionRecord = {
+      ...effectiveRecord,
+      restarts: record.restarts + 1,
+      restartTimestamps: [...recentRestarts, now],
+      state: 'idle',
+      sessionInstanceId: resourceSessionInstanceId,
+      runtimeEpoch: resourceRuntimeEpoch,
+      hookCredential,
+      updatedAt: now,
+    };
+    upsertSession(updated);
+    return true;
+  }
 
   let preparedWinTargets: import('./win-launch.js').ResolvedWinTargetPlan | undefined;
   if (BACKEND === 'conpty' && winLaunch) {
@@ -1637,6 +1687,10 @@ async function teardownSessionRuntime(record: SessionRecord): Promise<void> {
   const transportRuntime = transportRuntimes.get(record.name);
   if (transportRuntime) {
     await stopTransportRuntimeSession(record.name).catch(() => {});
+    return;
+  }
+  if (rustPtyHost.hasSession(record.name)) {
+    await rustPtyHost.closeSession(record.name, 'teardown').catch(() => {});
     return;
   }
   await killSession(record.name).catch(() => {});
@@ -6321,7 +6375,8 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     await setupOpenCodePlugin(projectDir, name).catch((e) => logger.warn({ err: e }, 'OpenCode plugin setup failed'));
   }
 
-  const exists = await sessionExists(name);
+  const useRustPty = usesRustPty(agentType);
+  const exists = useRustPty ? rustPtyHost.isAlive(name) : await sessionExists(name);
   const storedBeforeLaunch = getSession(name);
   const pendingHandoffOnRestart = !fresh && !isShellLikeAgentType(agentType) ? storedBeforeLaunch?.crossVendorHandoff?.pending : undefined;
   const resourceSessionInstanceId = storedBeforeLaunch?.sessionInstanceId ?? randomUUID();
@@ -6428,12 +6483,24 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     const launchCmd = driver.buildLaunchCommand(name, launchOpts);
     const winLaunch = driver.buildWinLaunchSpec?.(name, launchOpts);
     try {
-      await newSession(name, launchCmd, {
-        cwd: projectDir,
-        env: mergedEnv,
-        ...(winLaunch ? { winLaunch } : {}),
-        ...(opts.preparedProcessLaunch?.preparedWinTargets ? { preparedWinTargets: opts.preparedProcessLaunch.preparedWinTargets } : {}),
-      });
+      if (useRustPty) {
+        await rustPtyHost.openSession(name, {
+          shellBin: opts.shellBin,
+          agentType,
+          cwd: projectDir,
+          env: {
+            ...mergedEnv,
+            [IMCODES_SESSION_LABEL_ENV]: label?.trim() || name,
+          },
+        });
+      } else {
+        await newSession(name, launchCmd, {
+          cwd: projectDir,
+          env: mergedEnv,
+          ...(winLaunch ? { winLaunch } : {}),
+          ...(opts.preparedProcessLaunch?.preparedWinTargets ? { preparedWinTargets: opts.preparedProcessLaunch.preparedWinTargets } : {}),
+        });
+      }
     } catch (error) {
       const existing = getSession(name);
       if (existing) throw markLaunchFailure(existing, error);
@@ -6461,7 +6528,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
   }
 
   // Always record paneId — it changes on each session creation/restart
-  const paneId = await getPaneId(name).catch(() => undefined);
+  const paneId = useRustPty ? undefined : await getPaneId(name).catch(() => undefined);
   if (paneId) {
     const existing = getSession(name);
     if (existing) {
@@ -6614,7 +6681,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     recoveryHandedOff = true;
     void (async () => {
       try {
-        if (driver.postLaunch) {
+        if (!useRustPty && driver.postLaunch) {
           await driver.postLaunch(
             () => capturePane(name),
             (key) => sendKey(name, key),

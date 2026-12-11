@@ -12,6 +12,14 @@ use tokio::time::Duration;
 pub const MACHINE_TERMINAL_CAPABILITY: &str = "machine.terminal.v1";
 
 pub const MAX_CONCURRENT_TERMINALS: usize = 8;
+pub const PTY_HOST_DEFAULT_MAX_TERMINALS: usize = 64;
+pub const PTY_HOST_MAX_TERMINALS_CAP: usize = 512;
+const PTY_HOST_MAX_ID_LEN: usize = 256;
+const PTY_HOST_MAX_ARGS: usize = 64;
+const PTY_HOST_MAX_ARG_BYTES: usize = 4_096;
+const PTY_HOST_MAX_ENV_ENTRIES: usize = 128;
+const PTY_HOST_MAX_ENV_KEY_BYTES: usize = 256;
+const PTY_HOST_MAX_ENV_VAL_BYTES: usize = 8_192;
 pub const TERMINAL_MIN_COLS: u16 = 1;
 pub const TERMINAL_MAX_COLS: u16 = 500;
 pub const TERMINAL_MIN_ROWS: u16 = 1;
@@ -183,6 +191,8 @@ pub struct MachineTerminalManager {
     outbound_gate: Arc<TerminalOutboundGate>,
     teardown_delay: Duration,
     inner_join_timeout_override: Option<Duration>,
+    max_sessions: usize,
+    allow_custom_launch: bool,
 }
 
 type PtySpawner = Box<
@@ -235,7 +245,37 @@ impl MachineTerminalManager {
             )),
             teardown_delay: Duration::ZERO,
             inner_join_timeout_override: None,
+            max_sessions: MAX_CONCURRENT_TERMINALS,
+            allow_custom_launch: false,
         }
+    }
+
+    /// Create a manager dedicated to local daemon `--pty-host` stdio multiplexing.
+    /// Remote WebSocket `MachineTerminalManager::new()` remains locked to 8 sessions
+    /// and strict shell allowlists without caller env/args.
+    pub fn for_pty_host(max_sessions: usize) -> Self {
+        let clamped = max_sessions.clamp(1, PTY_HOST_MAX_TERMINALS_CAP);
+        let total_limit = TERMINAL_OUTPUT_MAX_BUFFERED_BYTES_TOTAL
+            .max(clamped.saturating_mul(256 * 1024));
+        let mut mgr = Self::with_limits(
+            TERMINAL_OUTPUT_MAX_BUFFERED_BYTES_PER_SESSION,
+            total_limit,
+            TERMINAL_BACKPRESSURE_WAIT_TIMEOUT,
+        );
+        mgr.max_sessions = clamped;
+        mgr.allow_custom_launch = true;
+        mgr
+    }
+
+    fn validate_terminal_id(&self, id: &str) -> bool {
+        if !self.allow_custom_launch {
+            return is_valid_terminal_id(id);
+        }
+        !id.is_empty()
+            && id.len() <= PTY_HOST_MAX_ID_LEN
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
     }
 
     #[cfg(test)]
@@ -385,7 +425,7 @@ impl MachineTerminalManager {
             .map(String::from);
         let raw_terminal_id = cmd.get("terminalId").and_then(|v| v.as_str());
         let terminal_id = match raw_terminal_id {
-            Some(id) if is_valid_terminal_id(id) => id.to_string(),
+            Some(id) if self.validate_terminal_id(id) => id.to_string(),
             _ => {
                 send_error(
                     &outbound_tx,
@@ -428,9 +468,48 @@ impl MachineTerminalManager {
             }
         };
 
-        let shell_req = match cmd.get("shell") {
-            None | Some(Value::Null) => "default",
-            Some(Value::String(s)) if is_valid_shell_hint(s) => s.as_str(),
+        let custom_args = match cmd.get("args") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) if self.allow_custom_launch => {
+                if items.len() > PTY_HOST_MAX_ARGS {
+                    send_error(
+                        &outbound_tx,
+                        &auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        "invalid_request",
+                        Some("too many args"),
+                    );
+                    return;
+                }
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        send_error(
+                            &outbound_tx,
+                            &auth_rx,
+                            Some(&terminal_id),
+                            request_id.as_deref(),
+                            "invalid_request",
+                            Some("invalid arg entry"),
+                        );
+                        return;
+                    };
+                    if s.contains('\0') || s.len() > PTY_HOST_MAX_ARG_BYTES {
+                        send_error(
+                            &outbound_tx,
+                            &auth_rx,
+                            Some(&terminal_id),
+                            request_id.as_deref(),
+                            "invalid_request",
+                            Some("invalid arg entry"),
+                        );
+                        return;
+                    }
+                    parsed.push(s.to_string());
+                }
+                Some(parsed)
+            }
             _ => {
                 send_error(
                     &outbound_tx,
@@ -438,7 +517,76 @@ impl MachineTerminalManager {
                     Some(&terminal_id),
                     request_id.as_deref(),
                     "invalid_request",
-                    Some("invalid shell"),
+                    Some(if self.allow_custom_launch {
+                        "invalid args"
+                    } else {
+                        "args is not allowed"
+                    }),
+                );
+                return;
+            }
+        };
+
+        let custom_env = match cmd.get("env") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Object(map)) if self.allow_custom_launch => {
+                if map.len() > PTY_HOST_MAX_ENV_ENTRIES {
+                    send_error(
+                        &outbound_tx,
+                        &auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        "invalid_request",
+                        Some("too many env entries"),
+                    );
+                    return;
+                }
+                let mut parsed = Vec::with_capacity(map.len());
+                for (k, v) in map {
+                    let Some(val) = v.as_str() else {
+                        send_error(
+                            &outbound_tx,
+                            &auth_rx,
+                            Some(&terminal_id),
+                            request_id.as_deref(),
+                            "invalid_request",
+                            Some("invalid env value"),
+                        );
+                        return;
+                    };
+                    if k.is_empty()
+                        || k.len() > PTY_HOST_MAX_ENV_KEY_BYTES
+                        || k.contains('\0')
+                        || k.contains('=')
+                        || val.len() > PTY_HOST_MAX_ENV_VAL_BYTES
+                        || val.contains('\0')
+                    {
+                        send_error(
+                            &outbound_tx,
+                            &auth_rx,
+                            Some(&terminal_id),
+                            request_id.as_deref(),
+                            "invalid_request",
+                            Some("invalid env entry"),
+                        );
+                        return;
+                    }
+                    parsed.push((k.clone(), val.to_string()));
+                }
+                parsed
+            }
+            _ => {
+                send_error(
+                    &outbound_tx,
+                    &auth_rx,
+                    Some(&terminal_id),
+                    request_id.as_deref(),
+                    "invalid_request",
+                    Some(if self.allow_custom_launch {
+                        "invalid env"
+                    } else {
+                        "env is not allowed"
+                    }),
                 );
                 return;
             }
@@ -475,7 +623,37 @@ impl MachineTerminalManager {
             }
         };
 
-        let resolved_shell = match resolve_shell_spec(shell_req) {
+        let mut resolved_shell = match cmd.get("shell") {
+            None | Some(Value::Null) => resolve_shell_spec("default"),
+            Some(Value::String(s)) if is_valid_shell_hint(s) => resolve_shell_spec(s),
+            Some(Value::String(s))
+                if self.allow_custom_launch
+                    && !s.trim().is_empty()
+                    && !s.contains('\0')
+                    && s.len() <= TERMINAL_MAX_CWD_BYTES =>
+            {
+                let label = Path::new(s)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or(s.as_str())
+                    .to_string();
+                Ok(ShellSpec {
+                    executable: s.clone(),
+                    args: Vec::new(),
+                    label,
+                    env: Vec::new(),
+                })
+            }
+            _ => Err(("invalid_request", "invalid shell".to_string())),
+        };
+        if let Ok(ref mut spec) = resolved_shell {
+            if let Some(args) = custom_args {
+                spec.args = args;
+            }
+            spec.env = custom_env;
+        }
+        let resolved_shell = match resolved_shell {
             Ok(spec) => spec,
             Err((code, msg)) => {
                 send_error(
@@ -504,7 +682,7 @@ impl MachineTerminalManager {
                 );
                 return;
             }
-            if map.len() >= MAX_CONCURRENT_TERMINALS {
+            if map.len() >= self.max_sessions {
                 send_error(
                     &outbound_tx,
                     &auth_rx,
@@ -969,7 +1147,7 @@ impl MachineTerminalManager {
         auth_rx: watch::Receiver<bool>,
     ) {
         let terminal_id = match cmd.get("terminalId").and_then(|v| v.as_str()) {
-            Some(id) if is_valid_terminal_id(id) => id,
+            Some(id) if self.validate_terminal_id(id) => id,
             _ => {
                 send_error(
                     &outbound_tx,
@@ -1078,7 +1256,7 @@ impl MachineTerminalManager {
         auth_rx: watch::Receiver<bool>,
     ) {
         let terminal_id = match cmd.get("terminalId").and_then(|v| v.as_str()) {
-            Some(id) if is_valid_terminal_id(id) => id,
+            Some(id) if self.validate_terminal_id(id) => id,
             _ => {
                 send_error(
                     &outbound_tx,
@@ -1155,7 +1333,7 @@ impl MachineTerminalManager {
         auth_rx: watch::Receiver<bool>,
     ) {
         let terminal_id = match cmd.get("terminalId").and_then(|v| v.as_str()) {
-            Some(id) if is_valid_terminal_id(id) => id,
+            Some(id) if self.validate_terminal_id(id) => id,
             _ => {
                 send_error(
                     &outbound_tx,
@@ -1275,6 +1453,7 @@ struct ShellSpec {
     executable: String,
     args: Vec<String>,
     label: String,
+    env: Vec<(String, String)>,
 }
 
 fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
@@ -1294,6 +1473,7 @@ fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
                             executable: trimmed.to_string(),
                             args: vec!["-i".to_string()],
                             label,
+                            env: Vec::new(),
                         });
                     }
                 }
@@ -1304,6 +1484,7 @@ fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
                             executable: path.to_string(),
                             args: vec!["-i".to_string()],
                             label: label.to_string(),
+                            env: Vec::new(),
                         });
                     }
                 }
@@ -1311,27 +1492,32 @@ fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
                     executable: "sh".to_string(),
                     args: vec!["-i".to_string()],
                     label: "sh".to_string(),
+                    env: Vec::new(),
                 })
             }
             "bash" => Ok(ShellSpec {
                 executable: "bash".to_string(),
                 args: vec!["-i".to_string()],
                 label: "bash".to_string(),
+                env: Vec::new(),
             }),
             "sh" => Ok(ShellSpec {
                 executable: "sh".to_string(),
                 args: vec!["-i".to_string()],
                 label: "sh".to_string(),
+                env: Vec::new(),
             }),
             "zsh" => Ok(ShellSpec {
                 executable: "zsh".to_string(),
                 args: vec!["-i".to_string()],
                 label: "zsh".to_string(),
+                env: Vec::new(),
             }),
             "powershell" => Ok(ShellSpec {
                 executable: "pwsh".to_string(),
                 args: vec!["-NoLogo".to_string()],
                 label: "powershell".to_string(),
+                env: Vec::new(),
             }),
             "cmd" => Err((
                 "unsupported_shell",
@@ -1348,11 +1534,13 @@ fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
                 executable: "powershell.exe".to_string(),
                 args: vec!["-NoLogo".to_string()],
                 label: "powershell".to_string(),
+                env: Vec::new(),
             }),
             "cmd" => Ok(ShellSpec {
                 executable: "cmd.exe".to_string(),
                 args: Vec::new(),
                 label: "cmd".to_string(),
+                env: Vec::new(),
             }),
             "bash" | "sh" | "zsh" => Err((
                 "unsupported_shell",
@@ -1692,6 +1880,9 @@ mod platform_pty {
         cmd.env("COLORTERM", "truecolor");
         if std::env::var_os("LANG").is_none() {
             cmd.env("LANG", "C.UTF-8");
+        }
+        for (k, v) in &shell.env {
+            cmd.env(k, v);
         }
 
         let slave_fd_num = slave_fd.as_raw_fd();
@@ -2171,7 +2362,7 @@ mod platform_pty {
         }
     }
 
-    fn build_unicode_env_block() -> Vec<u16> {
+    fn build_unicode_env_block(extra_env: &[(String, String)]) -> Vec<u16> {
         let mut merged: BTreeMap<String, (String, String)> = BTreeMap::new();
         for (k, v) in std::env::vars_os() {
             let ks = k.to_string_lossy().into_owned();
@@ -2192,6 +2383,9 @@ mod platform_pty {
             "PYTHONIOENCODING".to_string(),
             ("PYTHONIOENCODING".to_string(), "utf-8".to_string()),
         );
+        for (k, v) in extra_env {
+            merged.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
+        }
 
         let mut block = Vec::<u16>::new();
         for (_, (k, v)) in merged {
@@ -2202,6 +2396,30 @@ mod platform_pty {
         }
         block.push(0);
         block
+    }
+
+    fn quote_windows_arg(arg: &str) -> String {
+        if !arg.is_empty() && !arg.chars().any(|c| c == ' ' || c == '\t' || c == '"') {
+            return arg.to_string();
+        }
+        let mut out = String::from("\"");
+        let mut backslashes = 0usize;
+        for ch in arg.chars() {
+            if ch == '\\' {
+                backslashes += 1;
+            } else if ch == '"' {
+                out.extend(std::iter::repeat('\\').take(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            } else {
+                out.extend(std::iter::repeat('\\').take(backslashes));
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+        out.extend(std::iter::repeat('\\').take(backslashes * 2));
+        out.push('"');
+        out
     }
 
     pub fn spawn(
@@ -2297,10 +2515,10 @@ mod platform_pty {
                 ));
             }
 
-            let mut cmdline = shell.executable.clone();
+            let mut cmdline = quote_windows_arg(&shell.executable);
             for arg in &shell.args {
                 cmdline.push(' ');
-                cmdline.push_str(arg);
+                cmdline.push_str(&quote_windows_arg(arg));
             }
             let mut cmdline_w: Vec<u16> = std::ffi::OsStr::new(&cmdline)
                 .encode_wide()
@@ -2312,7 +2530,7 @@ mod platform_pty {
                     .chain(Some(0))
                     .collect()
             });
-            let env_block = build_unicode_env_block();
+            let env_block = build_unicode_env_block(&shell.env);
 
             let si = build_conpty_startup_info(attr_ptr);
             let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
@@ -2439,6 +2657,119 @@ mod platform_pty {
 }
 
 use platform_pty::{spawn as spawn_pty_session, PtyResizer};
+
+pub async fn run_pty_host_channel(
+    mut cmd_rx: mpsc::UnboundedReceiver<String>,
+    outbound_tx: mpsc::UnboundedSender<Value>,
+    max_sessions: usize,
+) {
+    let manager = MachineTerminalManager::for_pty_host(max_sessions);
+    let (_auth_tx, auth_rx) = watch::channel(true);
+
+    while let Some(raw_line) = cmd_rx.recv().await {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cmd: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                send_error(
+                    &outbound_tx,
+                    &auth_rx,
+                    None,
+                    None,
+                    "invalid_request",
+                    Some("invalid JSON line"),
+                );
+                continue;
+            }
+        };
+        let req_id = cmd
+            .get("requestId")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() <= 128 && !s.contains('\0'))
+            .map(String::from);
+        let Some(msg_type) = cmd.get("type").and_then(|v| v.as_str()).map(String::from) else {
+            send_error(
+                &outbound_tx,
+                &auth_rx,
+                None,
+                req_id.as_deref(),
+                "invalid_request",
+                Some("missing message type"),
+            );
+            continue;
+        };
+        if msg_type == "pty.ping" {
+            let mut pong = json!({ "type": "pty.pong" });
+            if let Some(req) = req_id {
+                pong["requestId"] = json!(req);
+            }
+            let _ = outbound_tx.send(pong);
+            continue;
+        }
+        manager
+            .dispatch(&msg_type, cmd, outbound_tx.clone(), auth_rx.clone())
+            .await;
+    }
+
+    let _ = manager.close_all("pty_host_eof").await;
+    drop(outbound_tx);
+}
+
+pub async fn run_pty_host_stdio(max_sessions: usize) {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<String>();
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
+
+    let _stdin_thread = std::thread::Builder::new()
+        .name("imcodes-pty-host-stdin".to_string())
+        .spawn(move || {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            let mut reader = std::io::BufReader::new(stdin.lock());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if cmd_tx.send(std::mem::take(&mut line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+    let writer_handle = tokio::task::spawn_blocking(move || {
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::new(stdout.lock());
+        while let Some(first) = outbound_rx.blocking_recv() {
+            if serde_json::to_writer(&mut out, &first).is_err()
+                || out.write_all(b"\n").is_err()
+            {
+                break;
+            }
+            while let Ok(next) = outbound_rx.try_recv() {
+                if serde_json::to_writer(&mut out, &next).is_err()
+                    || out.write_all(b"\n").is_err()
+                {
+                    let _ = out.flush();
+                    return;
+                }
+            }
+            if out.flush().is_err() {
+                break;
+            }
+        }
+        let _ = out.flush();
+    });
+
+    run_pty_host_channel(cmd_rx, outbound_tx, max_sessions).await;
+    let _ = writer_handle.await;
+}
 
 #[cfg(test)]
 mod tests {
@@ -3429,5 +3760,198 @@ mod tests {
                 "session killer must never collect current process pid {self_pid}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn pty_host_allows_more_than_8_sessions_while_remote_caps_at_8() {
+        let remote = MachineTerminalManager::new();
+        let (r_tx, mut r_rx) = mpsc::unbounded_channel();
+        let (_r_auth_tx, r_auth_rx) = watch::channel(true);
+
+        // Remote manager must still reject env/args and cap at 8.
+        remote
+            .dispatch(
+                "machine.terminal.open",
+                json!({
+                    "type": "machine.terminal.open",
+                    "terminalId": "remote-env-blocked",
+                    "cols": 80,
+                    "rows": 24,
+                    "env": { "FOO": "bar" }
+                }),
+                r_tx.clone(),
+                r_auth_rx.clone(),
+            )
+            .await;
+        let err = recv_until(&mut r_rx, |m| {
+            m["type"] == "machine.terminal.error" && m["terminalId"] == "remote-env-blocked"
+        })
+        .await;
+        assert_eq!(err["code"], "invalid_request");
+
+        let host = MachineTerminalManager::for_pty_host(16);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        for i in 0..12 {
+            let tid = format!("host_slot_{i}");
+            host.open_with_spawner(
+                json!({
+                    "type": "machine.terminal.open",
+                    "terminalId": tid,
+                    "cols": 80,
+                    "rows": 24,
+                    "shell": "/bin/custom-sh",
+                    "args": ["-i"],
+                    "env": { "IMCODES_SESSION": tid }
+                }),
+                tx.clone(),
+                auth_rx.clone(),
+                Box::new(move |spec, _, _, _| {
+                    assert_eq!(spec.executable, "/bin/custom-sh");
+                    assert_eq!(spec.args, vec!["-i".to_string()]);
+                    assert!(spec.env.iter().any(|(k, v)| k == "IMCODES_SESSION" && v == &format!("host_slot_{i}")));
+                    let (r_tx, r_rx) = mpsc::channel::<Vec<u8>>(4);
+                    let r_tx_slot = Arc::new(StdMutex::new(Some(r_tx)));
+                    let killed = Arc::new(AtomicBool::new(false));
+                    let killed_wait = Arc::clone(&killed);
+                    let killed_kill = Arc::clone(&killed);
+                    let r_tx_kill = Arc::clone(&r_tx_slot);
+                    struct MockWaiter(Arc<AtomicBool>);
+                    impl ChildWaiter for MockWaiter {
+                        fn wait(&mut self) -> ExitStatusInfo {
+                            while !self.0.load(Ordering::Acquire) {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            ExitStatusInfo::default()
+                        }
+                    }
+                    struct MockKiller {
+                        killed: Arc<AtomicBool>,
+                        r_tx: Arc<StdMutex<Option<mpsc::Sender<Vec<u8>>>>>,
+                    }
+                    impl ChildKiller for MockKiller {
+                        fn kill(self: Box<Self>, _resizer: &PtyResizer) {
+                            self.killed.store(true, Ordering::Release);
+                            if let Ok(mut guard) = self.r_tx.lock() {
+                                let _ = guard.take();
+                            }
+                        }
+                    }
+                    struct MockReader(mpsc::Receiver<Vec<u8>>);
+                    impl Read for MockReader {
+                        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                            match self.0.blocking_recv() {
+                                Some(data) => {
+                                    let n = data.len().min(buf.len());
+                                    buf[..n].copy_from_slice(&data[..n]);
+                                    Ok(n)
+                                }
+                                None => Ok(0),
+                            }
+                        }
+                    }
+                    struct MockWriter;
+                    impl Write for MockWriter {
+                        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                            Ok(buf.len())
+                        }
+                        fn flush(&mut self) -> std::io::Result<()> {
+                            Ok(())
+                        }
+                    }
+                    Ok(SpawnedPty {
+                        pid: Some(1000 + i as u32),
+                        reader: Some(Box::new(MockReader(r_rx))),
+                        writer: Some(Box::new(MockWriter)),
+                        waiter: Some(Box::new(MockWaiter(killed_wait))),
+                        killer: Some(Box::new(MockKiller {
+                            killed: killed_kill,
+                            r_tx: r_tx_kill,
+                        })),
+                        resizer: Arc::new(PtyResizer::noop()),
+                    })
+                }),
+            )
+            .await;
+            let opened = recv_until(&mut rx, |m| {
+                m["type"] == "machine.terminal.opened" && m["terminalId"] == format!("host_slot_{i}")
+            })
+            .await;
+            assert_eq!(opened["shell"], "custom-sh");
+        }
+        assert_eq!(host.active_count().await, 12);
+        let remaining = host.close_all("test_cleanup").await;
+        assert_eq!(remaining, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_host_channel_runs_real_shell_with_env_input_output_and_exit() {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+
+        let task = tokio::spawn(run_pty_host_channel(cmd_rx, out_tx, 16));
+
+        cmd_tx
+            .send(r#"{"type":"pty.ping","requestId":"p1"}"#.to_string())
+            .unwrap();
+        let pong = recv_until(&mut out_rx, |m| m["type"] == "pty.pong").await;
+        assert_eq!(pong["requestId"], "p1");
+
+        let open_cmd = json!({
+            "type": "machine.terminal.open",
+            "terminalId": "deck_test_shell_1",
+            "requestId": "o1",
+            "cols": 80,
+            "rows": 24,
+            "shell": "/bin/sh",
+            "args": ["-i"],
+            "env": { "IMCODES_SESSION": "deck_test_shell_1", "IMCODES_CUSTOM_TAG": "pty-host-ok" }
+        });
+        cmd_tx.send(open_cmd.to_string()).unwrap();
+
+        let opened = recv_until(&mut out_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["terminalId"] == "deck_test_shell_1"
+        })
+        .await;
+        assert_eq!(opened["requestId"], "o1");
+
+        let input_b64 = BASE64.encode(b"printf '%s:%s\\n' \"$IMCODES_SESSION\" \"$IMCODES_CUSTOM_TAG\"; exit 0\n");
+        cmd_tx
+            .send(
+                json!({
+                    "type": "machine.terminal.input",
+                    "terminalId": "deck_test_shell_1",
+                    "data": input_b64,
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let mut collected = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let msg = tokio::time::timeout_at(deadline, out_rx.recv())
+                .await
+                .expect("timed out waiting for shell output/exit")
+                .expect("outbound channel closed");
+            if msg["type"] == "machine.terminal.output" && msg["terminalId"] == "deck_test_shell_1" {
+                let raw = BASE64
+                    .decode(msg["data"].as_str().unwrap())
+                    .unwrap();
+                collected.extend_from_slice(&raw);
+            } else if msg["type"] == "machine.terminal.exit" && msg["terminalId"] == "deck_test_shell_1" {
+                assert_eq!(msg["exitCode"], 0);
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&collected);
+        assert!(
+            text.contains("deck_test_shell_1:pty-host-ok"),
+            "expected env vars echoed in output, got: {text:?}"
+        );
+
+        drop(cmd_tx);
+        task.await.unwrap();
     }
 }

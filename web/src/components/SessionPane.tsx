@@ -10,6 +10,7 @@ import { recordPerfRender } from '../perf-render-debug.js';
 import { useState, useEffect, useCallback, useRef, useMemo } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
 import { TerminalView } from './TerminalView.js';
+import { createWsTerminalTransport } from '../ws-terminal-transport.js';
 import { ChatView } from './ChatView.js';
 import { StableSessionControls as SessionControls } from './StableSessionControls.js';
 import { UsageFooter } from './UsageFooter.js';
@@ -524,6 +525,11 @@ export function SessionPane({
   const terminalVisible = isActive && effectiveViewMode === 'terminal';
   const chatVisible = isActive && effectiveViewMode === 'chat';
   const isShellLike = session.agentType === 'shell' || session.agentType === 'script';
+  const [ptyResetGen, setPtyResetGen] = useState(0);
+  const shellTransport = useMemo(
+    () => (isShellLike && ws ? createWsTerminalTransport(ws, sessionName, () => setPtyResetGen((g) => g + 1)) : undefined),
+    [isShellLike, sessionName, ws],
+  );
   const isShellTerminal = terminalVisible && isShellLike;
   const isShareScopedSession = isShareScopedState(session.sharedState);
   const terminalReadOnly = isShareScopedSession
@@ -548,16 +554,18 @@ export function SessionPane({
         style={{ display: terminalVisible ? 'flex' : 'none', flex: 1, overflow: 'hidden' }}
       >
         {terminalVisible && <TerminalView
+            key={`term-view-${ptyResetGen}`}
             sessionName={sessionName}
             ws={ws}
             connected={connected}
+            transport={shellTransport}
             active={terminalVisible}
             onDiff={onDiff ? (apply) => onDiff(apply) : undefined}
             onHistory={onHistory ? (apply) => onHistory(apply) : undefined}
             onFocusFn={onFocusFn}
             onFitFn={onFitFn}
             onScrollBottomFn={handleTermScrollFn}
-            mobileInput={session.agentType === 'shell' && !terminalReadOnly}
+            mobileInput={isShellLike && !terminalReadOnly}
             readOnly={terminalReadOnly}
             onRestart={onRestart}
           />}

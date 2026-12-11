@@ -45,6 +45,7 @@ global.ResizeObserver = vi.fn().mockImplementation(() => ({
 }));
 
 import { TerminalView, type TerminalTransport } from '../../src/components/TerminalView.js';
+import { createWsTerminalTransport } from '../../src/ws-terminal-transport.js';
 import { Terminal as TerminalMock } from 'xterm';
 import type { TerminalDiff } from '../../src/types.js';
 
@@ -1404,5 +1405,80 @@ describe('TerminalView desktop autoFocus guard', () => {
     expect(onTruncated2).not.toHaveBeenCalled();
 
     unmount();
+  });
+
+  it('createWsTerminalTransport delegates to WsClient and preserves onDiff fallback for older daemons', async () => {
+    const { Terminal } = await import('xterm');
+    const mockWrite = vi.fn((_data: unknown, cb?: () => void) => cb?.());
+    (Terminal as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      open: vi.fn(),
+      write: mockWrite,
+      reset: vi.fn(),
+      loadAddon: vi.fn(),
+      dispose: vi.fn(),
+      options: {},
+      attachCustomKeyEventHandler: vi.fn(),
+      hasSelection: vi.fn().mockReturnValue(false),
+      getSelection: vi.fn().mockReturnValue(''),
+      onData: vi.fn(),
+      onResize: vi.fn(),
+      onScroll: vi.fn(),
+      focus: vi.fn(),
+      scrollToBottom: vi.fn(),
+      buffer: { active: { baseY: 0, viewportY: 0 } },
+      cols: 80,
+      rows: 24,
+    }));
+
+    let registeredRaw: ((data: Uint8Array) => void) | null = null;
+    const unsubRaw = vi.fn();
+    const fakeWs = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onTerminalRaw: vi.fn((_name: string, cb: (data: Uint8Array) => void) => {
+        registeredRaw = cb;
+        return unsubRaw;
+      }),
+    };
+    const onTruncated = vi.fn();
+    const transport = createWsTerminalTransport(fakeWs as never, 'deck_sub_sh1', onTruncated);
+
+    transport.sendInput('ls\n');
+    transport.sendResize(110, 32);
+    expect(fakeWs.sendInput).toHaveBeenCalledWith('deck_sub_sh1', 'ls\n');
+    expect(fakeWs.sendResize).toHaveBeenCalledWith('deck_sub_sh1', 110, 32);
+
+    let applyDiffFn: ((diff: TerminalDiff) => void) | null = null;
+    const { unmount } = render(
+      <TerminalView
+        sessionName="deck_sub_sh1"
+        ws={fakeWs as never}
+        connected={true}
+        transport={transport}
+        onDiff={(apply) => {
+          applyDiffFn = apply;
+          return () => { applyDiffFn = null; };
+        }}
+      />,
+    );
+
+    registeredRaw?.(new TextEncoder().encode('raw-pty-bytes'));
+    await vi.advanceTimersByTimeAsync(30);
+    expect(mockWrite).toHaveBeenCalled();
+
+    // Version skew: older daemon sending terminal.diff still renders when transport is attached
+    mockWrite.mockClear();
+    applyDiffFn?.({
+      sessionName: 'deck_sub_sh1',
+      timestamp: Date.now(),
+      fullFrame: true,
+      cols: 80,
+      rows: 24,
+      lines: [[0, 'legacy-tmux-frame']],
+    });
+    expect(mockWrite).toHaveBeenCalled();
+
+    unmount();
+    expect(unsubRaw).toHaveBeenCalled();
   });
 });

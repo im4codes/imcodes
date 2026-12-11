@@ -763,6 +763,7 @@ fn usage_text() -> String {
         "imcodes-edge {DAEMON_VERSION}\n\
 USAGE:\n\
   imcodes-edge --version\n\
+  imcodes-edge --pty-host [--max-sessions N]\n\
   imcodes-edge --open-local-panel [--state-dir DIR]\n\
   imcodes-edge --health-watchdog [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
@@ -992,6 +993,35 @@ async fn main() {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_usage();
+        return;
+    }
+    if args.first().map(|s| s.as_str()) == Some("--pty-host") {
+        let mut max_sessions: usize = terminal::PTY_HOST_DEFAULT_MAX_TERMINALS;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--max-sessions" if i + 1 < args.len() => {
+                    match args[i + 1].parse::<usize>() {
+                        Ok(n) if n > 0 && n <= terminal::PTY_HOST_MAX_TERMINALS_CAP => {
+                            max_sessions = n;
+                            i += 2;
+                        }
+                        _ => {
+                            eprintln!(
+                                "imcodes-edge: invalid --max-sessions value: {}",
+                                args[i + 1]
+                            );
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                other => {
+                    eprintln!("imcodes-edge: unrecognized --pty-host option: {other}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        terminal::run_pty_host_stdio(max_sessions).await;
         return;
     }
     if args.first().map(|s| s.as_str()) == Some("port-forward") {

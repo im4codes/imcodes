@@ -76,6 +76,7 @@ import { BACKEND, sendKeys, sendKeysDelayedEnter, sendRawInput, resizeSession, s
 import { listSessions, getSession, upsertSession, removeSession, type SessionRecord } from '../store/session-store.js';
 import { routeMessage, type InboundMessage, type RouterContext } from '../router/message-router.js';
 import { terminalStreamer, type StreamSubscriber } from './terminal-streamer.js';
+import { rustPtyHost, usesRustPty } from './rust-pty-host.js';
 import { terminalInputNeedsSessionMutex } from './terminal-input.js';
 import type { ServerLink } from './server-link.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
@@ -4901,10 +4902,18 @@ export function stopSessionNow(sessionName: string): boolean {
     logger.warn({ sessionName }, 'Failed to persist userStopped restart-continuation state on stopSessionNow');
   }
   const agentType = record.agentType;
-  // ESC interrupts CC/opencode; Codex and shell only stop on Ctrl+C.
-  const interruptKey = (agentType === 'codex' || agentType === 'shell')
+  // ESC interrupts CC/opencode; Codex, shell, and script only stop on Ctrl+C.
+  const interruptKey = (agentType === 'codex' || agentType === 'shell' || agentType === 'script')
     ? '\x03' // Ctrl+C
     : '\x1b'; // ESC
+  if (rustPtyHost.hasSession(sessionName)) {
+    try {
+      rustPtyHost.sendInput(sessionName, interruptKey);
+    } catch (err) {
+      logger.error({ sessionName, agentType, err }, 'stopSessionNow: rust-pty interrupt failed');
+    }
+    return true;
+  }
   void sendRawInput(sessionName, interruptKey).catch((err) => {
     logger.error({ sessionName, agentType, err }, 'stopSessionNow: terminal interrupt failed');
   });
@@ -4953,6 +4962,11 @@ export async function prepareProcessSessionPrivateWriter(sessionName: string): P
 
 async function sendShellAwareCommand(sessionName: string, text: string, agentType: string, verbatim?: boolean): Promise<void> {
   const isShellLike = agentType === 'shell' || agentType === 'script';
+  if (isShellLike && rustPtyHost.hasSession(sessionName)) {
+    const payload = (text.endsWith('\n') || text.endsWith('\r')) ? text : `${text}\r`;
+    rustPtyHost.sendInput(sessionName, payload);
+    return;
+  }
   const isVerbatim = Boolean(verbatim || isShellLike);
   const opts = resolveProcessSendOptions(sessionName, agentType, isVerbatim);
   if (isShellLike) {
@@ -8033,6 +8047,36 @@ async function handleInputBound(cmd: Record<string, unknown>, serverLink: Server
     return;
   }
 
+  if (rustPtyHost.hasSession(sessionName) || usesRustPty(getSession(sessionName)?.agentType)) {
+    const stageStartedAt = Date.now();
+    terminalStageTrace('browser_input_received', sessionName, stageStartedAt);
+    try {
+      rustPtyHost.sendInput(sessionName, data);
+      terminalStageTrace('sendRawInput_complete', sessionName, stageStartedAt);
+    } catch (err) {
+      const record = getSession(sessionName);
+      if (record && isShellLikeAgentType(record.agentType) && record.state !== 'stopped') {
+        try {
+          await runExclusiveSessionRelaunch(sessionName, async () => {
+            await relaunchSessionWithSettings(record, {
+              agentType: record.agentType as AgentType,
+              projectDir: record.projectDir,
+              label: record.label ?? null,
+              description: record.description ?? null,
+            });
+            handleSubscribe({ session: sessionName, raw: true }, serverLink);
+          });
+          rustPtyHost.sendInput(sessionName, data);
+        } catch (recoveryError) {
+          logger.warn({ sessionName, err, recoveryError }, 'rust-pty session.input recovery failed');
+        }
+      } else {
+        logger.error({ sessionName, err }, 'rust-pty session.input failed');
+      }
+    }
+    return;
+  }
+
   // node-pty writes are synchronous once the ConPTY module is loaded.  Do not
   // queue browser keystrokes behind the process-send mutex on Windows: that
   // mutex is also held while agent commands perform network/filesystem work,
@@ -8074,7 +8118,7 @@ async function handleInputBound(cmd: Record<string, unknown>, serverLink: Server
     logger.error({ sessionName, err }, 'session.input failed');
     const record = getSession(sessionName);
     const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-    const tmuxGone = record?.agentType === 'shell'
+    const tmuxGone = isShellLikeAgentType(record?.agentType)
       && (message.includes('no server running')
         || message.includes("can't find pane")
         || message.includes("can't find session")
@@ -8110,6 +8154,10 @@ async function handleResize(cmd: Record<string, unknown>): Promise<void> {
   if (!sessionName || !cols || !rows) return;
   const record = getSession(sessionName);
   if (record?.runtimeType === 'transport') return;
+  if (rustPtyHost.hasSession(sessionName) || usesRustPty(record?.agentType)) {
+    rustPtyHost.resizeSession(sessionName, Math.max(cols - 1, 40), Math.max(rows, 10));
+    return;
+  }
   try {
     // Subtract 1 col so tmux is always slightly narrower than the browser terminal.
     // xterm fitAddon rounds down but container width may have sub-character remainder,
@@ -8214,6 +8262,45 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
     rawBatchBytes = 0;
   };
 
+  const pushRawChunk = (data: Buffer): void => {
+    rawBatch.push(data);
+    rawBatchBytes += data.length;
+    if (rawBatchBytes >= RAW_BATCH_MAX_BYTES) {
+      flushRawBatch();
+    } else if (!rawBatchTimer) {
+      rawBatchTimer = setTimeout(flushRawBatch, RAW_BATCH_FLUSH_MS);
+    }
+  };
+
+  if (isShellLike && (rustPtyHost.hasSession(session) || usesRustPty(record?.agentType))) {
+    const existing = activeSubscriptions.get(session);
+    const dummySubscriber: StreamSubscriber = {
+      sessionName: session,
+      send: () => {},
+      sendRaw: pushRawChunk,
+      onError: () => {
+        if (rawBatchTimer) clearTimeout(rawBatchTimer);
+        activeSubscriptions.delete(session);
+      },
+    };
+    const unsubPty = rustPtyHost.subscribe(session, pushRawChunk, { replay: true });
+    flushRawBatch();
+    activeSubscriptions.set(session, {
+      subscriber: dummySubscriber,
+      unsubscribe: () => {
+        unsubPty();
+        if (rawBatchTimer) { clearTimeout(rawBatchTimer); rawBatchTimer = null; }
+        rawBatch = [];
+        rawBatchBytes = 0;
+      },
+    });
+    if (existing) {
+      existing.unsubscribe();
+    }
+    logger.debug({ session }, 'Rust PTY terminal subscribed via web');
+    return;
+  }
+
   const subscriber: StreamSubscriber = {
     sessionName: session,
     send: (diff) => {
@@ -8226,15 +8313,7 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
       flushRawBatch();
       try { serverLink.send({ type: 'terminal_update', diff }); } catch { /* ignore */ }
     },
-    sendRaw: (data: Buffer) => {
-      rawBatch.push(data);
-      rawBatchBytes += data.length;
-      if (rawBatchBytes >= RAW_BATCH_MAX_BYTES) {
-        flushRawBatch();
-      } else if (!rawBatchTimer) {
-        rawBatchTimer = setTimeout(flushRawBatch, RAW_BATCH_FLUSH_MS);
-      }
-    },
+    sendRaw: pushRawChunk,
     sendControl: (msg) => {
       // Same ordering rule as `send`: a reset must not be overtaken by bytes
       // that were forwarded before it.
@@ -8336,6 +8415,7 @@ function handleSnapshotRequest(cmd: Record<string, unknown>): void {
   if (!sessionName) return;
   const record = getSession(sessionName);
   if (record?.runtimeType === 'transport') return;
+  if (rustPtyHost.hasSession(sessionName) || usesRustPty(record?.agentType)) return;
   terminalStreamer.requestSnapshot(sessionName);
   logger.debug({ sessionName }, 'Snapshot requested via web');
 }

@@ -3269,4 +3269,93 @@ describe('SDK window startup budget', () => {
       expect(last?.asyncQuestions.map((q) => q.toolUseId)).toEqual(['toolu_fresh_async']);
     });
   });
+
+  it('wires concurrent shell and script SubSessionWindows via dedicated TerminalTransports while keeping non-shell AI agents on legacy mode', () => {
+    const fakeWs = {
+      sendInput: vi.fn(),
+      sendResize: vi.fn(),
+      onTerminalRaw: vi.fn(() => () => {}),
+      subscribeTerminal: vi.fn(),
+      holdTerminalRaw: vi.fn(() => () => {}),
+      sendSnapshotRequest: vi.fn(),
+      onMessage: vi.fn(() => () => {}),
+    } as any;
+
+    terminalViewMountSpy.mockClear();
+    render(
+      <div>
+        <SubSessionWindow
+          sub={{ id: 'sh1', sessionName: 'deck_sub_sh1', type: 'shell', state: 'idle', label: 'Shell 1', cwd: '/tmp', parentSession: null } as any}
+          ws={fakeWs}
+          connected={true}
+          active={true}
+          visible={true}
+          defaultViewMode="terminal"
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5000}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />
+        <SubSessionWindow
+          sub={{ id: 'sc1', sessionName: 'deck_sub_sc1', type: 'script', state: 'idle', label: 'Script 1', cwd: '/tmp', parentSession: null } as any}
+          ws={fakeWs}
+          connected={true}
+          active={false}
+          visible={true}
+          defaultViewMode="terminal"
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5001}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />
+        <SubSessionWindow
+          sub={{ id: 'cc1', sessionName: 'deck_sub_cc1', type: 'claude-code', state: 'idle', label: 'CC 1', cwd: '/tmp', parentSession: null } as any}
+          ws={fakeWs}
+          connected={true}
+          active={true}
+          visible={true}
+          defaultViewMode="terminal"
+          onDiff={vi.fn()}
+          onHistory={vi.fn()}
+          onMinimize={vi.fn()}
+          onClose={vi.fn()}
+          onRestart={vi.fn()}
+          onRename={vi.fn()}
+          zIndex={5002}
+          onFocus={vi.fn()}
+          serverId="srv-1"
+        />
+      </div>,
+    );
+
+    const calls = terminalViewMountSpy.mock.calls.map((c) => c[0] as any);
+    const shProps = calls.find((p) => p.sessionName === 'deck_sub_sh1');
+    const scProps = calls.find((p) => p.sessionName === 'deck_sub_sc1');
+    const ccProps = calls.find((p) => p.sessionName === 'deck_sub_cc1');
+
+    expect(shProps?.transport).toBeDefined();
+    expect(shProps?.active).toBe(true);
+    expect(typeof shProps?.onDiff).toBe('function');
+    shProps.transport.sendInput('pwd\n');
+    expect(fakeWs.sendInput).toHaveBeenCalledWith('deck_sub_sh1', 'pwd\n');
+
+    expect(scProps?.transport).toBeDefined();
+    // Unfocused visible script sub-window still stays active and raw-held
+    expect(scProps?.active).toBe(true);
+    expect(scProps?.mobileInput).toBe(true);
+    scProps.transport.sendResize(120, 40);
+    expect(fakeWs.sendResize).toHaveBeenCalledWith('deck_sub_sc1', 120, 40);
+
+    expect(ccProps?.transport).toBeUndefined();
+  });
 });

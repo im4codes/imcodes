@@ -257,6 +257,20 @@ function buildFishInitCommand(fishHistoryName: string): string {
   ].join('; ');
 }
 
+export function buildShellHistoryLaunchArgsArray(shellBin?: string | null, sessionName?: string): string[] {
+  const base = shellBinBaseName(resolveShellBin(shellBin));
+  if (base === 'bash') {
+    const rcPath = ensureBashRcWrapper();
+    return ['--rcfile', rcPath];
+  }
+  if (base === 'fish' && sessionName) {
+    const fishHistoryName = resolveFishHistoryName(sessionName);
+    if (!fishHistoryName) return [];
+    return ['-C', buildFishInitCommand(fishHistoryName)];
+  }
+  return [];
+}
+
 /**
  * Extra launch arguments for interactive shells whose history isolation requires startup flags:
  * - POSIX / Windows Git Bash: `--rcfile` wrapper enforcing per-session `HISTFILE`
@@ -265,17 +279,9 @@ function buildFishInitCommand(fishHistoryName: string): string {
  * Returns `''` for native Windows shells (`cmd`, `powershell`, `pwsh`) and other POSIX shells.
  */
 export function buildShellHistoryLaunchArgs(shellBin?: string | null, sessionName?: string): string {
-  const base = shellBinBaseName(resolveShellBin(shellBin));
-  if (base === 'bash') {
-    const rcPath = ensureBashRcWrapper();
-    return ` --rcfile ${shellArgQuote(rcPath)}`;
-  }
-  if (base === 'fish' && sessionName) {
-    const fishHistoryName = resolveFishHistoryName(sessionName);
-    if (!fishHistoryName) return '';
-    return ` -C ${shellArgQuote(buildFishInitCommand(fishHistoryName))}`;
-  }
-  return '';
+  const args = buildShellHistoryLaunchArgsArray(shellBin, sessionName);
+  if (args.length === 0) return '';
+  return args.map((arg, index) => (index === 0 ? ` ${arg}` : ` ${shellArgQuote(arg)}`)).join('');
 }
 
 /**

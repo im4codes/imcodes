@@ -1,0 +1,212 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const {
+  getSessionMock,
+  resizeSessionMock,
+  sendRawInputMock,
+  sendKeysDelayedEnterMock,
+  streamerSubscribeMock,
+  streamerRequestSnapshotMock,
+  sessionExistsMock,
+  killSessionMock,
+} = vi.hoisted(() => ({
+  getSessionMock: vi.fn(),
+  resizeSessionMock: vi.fn().mockResolvedValue(undefined),
+  sendRawInputMock: vi.fn().mockResolvedValue(undefined),
+  sendKeysDelayedEnterMock: vi.fn().mockResolvedValue(undefined),
+  streamerSubscribeMock: vi.fn(() => () => {}),
+  streamerRequestSnapshotMock: vi.fn(),
+  sessionExistsMock: vi.fn().mockResolvedValue(false),
+  killSessionMock: vi.fn().mockResolvedValue(undefined),
+}));
+
+vi.mock('../../src/store/session-store.js', () => ({
+  listSessions: vi.fn(() => []),
+  getSession: getSessionMock,
+  upsertSession: vi.fn(),
+  removeSession: vi.fn(),
+  updateSessionState: vi.fn(),
+  createRuntimeEpoch: vi.fn(() => 'epoch-1'),
+}));
+vi.mock('../../src/agent/session-manager.js', () => ({
+  startProject: vi.fn(),
+  stopProject: vi.fn(),
+  teardownProject: vi.fn(),
+  getTransportRuntime: vi.fn(() => undefined),
+  launchTransportSession: vi.fn(),
+  isProviderSessionBound: vi.fn(() => false),
+  persistSessionRecord: vi.fn(),
+  relaunchSessionWithSettings: vi.fn(),
+  stopTransportRuntimeSession: vi.fn(),
+  getDriver: vi.fn(),
+}));
+vi.mock('../../src/agent/tmux.js', () => ({
+  BACKEND: 'tmux',
+  sendKeys: vi.fn(),
+  sendKeysDelayedEnter: sendKeysDelayedEnterMock,
+  sendRawInput: sendRawInputMock,
+  resizeSession: resizeSessionMock,
+  sendKey: vi.fn(),
+  getPaneStartCommand: vi.fn(),
+  preparePrivateInputWriter: vi.fn(),
+  sessionExists: sessionExistsMock,
+  killSession: killSessionMock,
+  newSession: vi.fn(),
+  getPaneId: vi.fn(),
+  getPanePids: vi.fn().mockResolvedValue([]),
+}));
+vi.mock('../../src/router/message-router.js', () => ({ routeMessage: vi.fn() }));
+vi.mock('../../src/daemon/terminal-streamer.js', () => ({
+  terminalStreamer: {
+    subscribe: streamerSubscribeMock,
+    unsubscribe: vi.fn(),
+    start: vi.fn(),
+    stop: vi.fn(),
+    invalidateSize: vi.fn(),
+    scheduleResizeSnapshot: vi.fn(),
+    requestSnapshot: streamerRequestSnapshotMock,
+  },
+}));
+vi.mock('../../src/daemon/timeline-emitter.js', () => ({
+  timelineEmitter: { emit: vi.fn(), on: vi.fn(() => () => {}), off: vi.fn(), epoch: 0, replay: vi.fn(() => ({ events: [], truncated: false })) },
+}));
+vi.mock('../../src/daemon/timeline-store.js', () => ({ timelineStore: { append: vi.fn(), read: vi.fn(() => []), clear: vi.fn() } }));
+vi.mock('../../src/daemon/subsession-manager.js', () => ({
+  startSubSession: vi.fn(),
+  stopSubSession: vi.fn(),
+  rebuildSubSessions: vi.fn(),
+  detectShells: vi.fn().mockResolvedValue([]),
+  readSubSessionResponse: vi.fn(),
+  subSessionName: (id: string) => `deck_sub_${id}`,
+}));
+vi.mock('../../src/daemon/p2p-orchestrator.js', () => ({ startP2pRun: vi.fn(), cancelP2pRun: vi.fn(), getP2pRun: vi.fn(() => undefined), listP2pRuns: vi.fn(() => []), serializeP2pRun: vi.fn() }));
+vi.mock('../../src/daemon/session-list.js', () => ({ buildSessionList: vi.fn(async () => []) }));
+vi.mock('../../src/daemon/repo-handler.js', () => ({ handleRepoCommand: vi.fn() }));
+vi.mock('../../src/daemon/file-transfer-handler.js', () => ({ handleFileUpload: vi.fn(), handleFileUploadFetch: vi.fn(), handleFileDownload: vi.fn(), createProjectFileHandle: vi.fn(), createProjectFileHandleFromValidatedPath: vi.fn(), tryCreateProjectFileHandle: vi.fn(), lookupAttachment: vi.fn(() => undefined) }));
+vi.mock('../../src/daemon/provider-sessions.js', () => ({ listProviderSessions: vi.fn(() => []) }));
+vi.mock('../../src/util/logger.js', () => ({ default: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+vi.mock('../../src/util/imc-dir.js', () => ({ ensureImcDir: vi.fn().mockResolvedValue('/tmp/imc'), imcSubDir: vi.fn((dir: string, sub: string) => `${dir}/.imc/${sub}`) }));
+vi.mock('../../src/daemon/supervision-broker.js', () => ({ supervisionBroker: { decide: vi.fn() } }));
+vi.mock('../../src/daemon/supervision-automation.js', () => ({
+  supervisionAutomation: {
+    init: vi.fn(), setServerLink: vi.fn(), cancelSession: vi.fn(), cancelForUserStop: vi.fn(), queueTaskIntent: vi.fn(),
+    updateQueuedTaskIntent: vi.fn(), removeQueuedTaskIntent: vi.fn(), registerTaskIntent: vi.fn(), applySnapshotUpdate: vi.fn(),
+  },
+}));
+
+import { handleWebCommand, stopSessionNow } from '../../src/daemon/command-handler.js';
+import { rustPtyHost } from '../../src/daemon/rust-pty-host.js';
+import { killSessionProcesses } from '../../src/agent/session-close.js';
+
+function decodeRawFrames(frames: Buffer[]): Array<{ sessionName: string; payload: string }> {
+  return frames.map((buf) => {
+    const nameLen = buf.readUInt16BE(1);
+    return {
+      sessionName: buf.subarray(3, 3 + nameLen).toString('utf8'),
+      payload: buf.subarray(3 + nameLen).toString('utf8'),
+    };
+  });
+}
+
+describe('command-handler RustPtyHost routing', () => {
+  const tempDirs: string[] = [];
+  const prevBin = process.env.IMCODES_EDGE_BIN;
+  const binaryFrames: Buffer[] = [];
+  const serverLink = {
+    send: vi.fn(),
+    sendBinary: vi.fn((data: Buffer) => {
+      binaryFrames.push(data);
+    }),
+    sendTimelineEvent: vi.fn(),
+    daemonVersion: '0.1.0',
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    binaryFrames.length = 0;
+  });
+
+  afterEach(async () => {
+    await rustPtyHost.shutdownAll();
+    if (prevBin === undefined) delete process.env.IMCODES_EDGE_BIN;
+    else process.env.IMCODES_EDGE_BIN = prevBin;
+    for (const dir of tempDirs.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('routes shell and script input, resize, interrupt, subscribe/replay, and close through RustPtyHost without calling tmux', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cmd-rust-pty-'));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, 'fake-host.mjs');
+    writeFileSync(
+      fakeBin,
+      `import * as readline from 'node:readline';
+const sessions = new Map();
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const emit = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === 'machine.terminal.open') {
+    sessions.set(msg.terminalId, { cols: msg.cols, rows: msg.rows });
+    emit({ type: 'machine.terminal.opened', terminalId: msg.terminalId, requestId: msg.requestId, pid: 1234, shell: 'sh', cols: msg.cols, rows: msg.rows });
+    emit({ type: 'machine.terminal.output', terminalId: msg.terminalId, data: Buffer.from('BOOT:' + msg.terminalId + '\\n').toString('base64'), seq: 1 });
+  } else if (msg.type === 'machine.terminal.input') {
+    emit({ type: 'machine.terminal.output', terminalId: msg.terminalId, data: msg.data, seq: 2 });
+  } else if (msg.type === 'machine.terminal.resize') {
+    emit({ type: 'machine.terminal.output', terminalId: msg.terminalId, data: Buffer.from('SZ:' + msg.cols + 'x' + msg.rows + '\\n').toString('base64'), seq: 3 });
+  } else if (msg.type === 'machine.terminal.close') {
+    sessions.delete(msg.terminalId);
+    emit({ type: 'machine.terminal.exit', terminalId: msg.terminalId, reason: msg.reason || 'closed' });
+  }
+});`,
+      'utf8',
+    );
+    process.env.IMCODES_EDGE_BIN = fakeBin;
+
+    await rustPtyHost.openSession('deck_sub_sh1', { agentType: 'shell', shell: '/bin/sh', cwd: dir });
+    await rustPtyHost.openSession('deck_sub_sc1', { agentType: 'script', shell: '/bin/sh', cwd: dir });
+
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_sub_sh1') return { name, agentType: 'shell', projectName: 'proj', role: 'w1', projectDir: dir, state: 'idle', restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1 };
+      if (name === 'deck_sub_sc1') return { name, agentType: 'script', projectName: 'proj', role: 'w1', projectDir: dir, state: 'idle', restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1 };
+      if (name === 'deck_proj_w1') return { name, agentType: 'claude-code', projectName: 'proj', role: 'w1', projectDir: dir, state: 'idle', restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1 };
+      return undefined;
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+
+    handleWebCommand({ type: 'terminal.subscribe', session: 'deck_sub_sh1', raw: true }, serverLink as any);
+    handleWebCommand({ type: 'terminal.subscribe', session: 'deck_sub_sc1', raw: true }, serverLink as any);
+    handleWebCommand({ type: 'terminal.snapshot_request', sessionName: 'deck_sub_sh1' }, serverLink as any);
+    handleWebCommand({ type: 'session.resize', sessionName: 'deck_sub_sh1', cols: 101, rows: 35 }, serverLink as any);
+    handleWebCommand({ type: 'session.input', sessionName: 'deck_sub_sc1', data: 'echo script-ok\n' }, serverLink as any);
+    stopSessionNow('deck_sub_sc1'); // must send \x03 via RustPtyHost
+
+    await vi.waitFor(() => {
+      const decoded = decodeRawFrames(binaryFrames);
+      expect(decoded.some((f) => f.sessionName === 'deck_sub_sh1' && f.payload.includes('BOOT:deck_sub_sh1'))).toBe(true);
+      expect(decoded.some((f) => f.sessionName === 'deck_sub_sh1' && f.payload.includes('SZ:100x35'))).toBe(true);
+      expect(decoded.some((f) => f.sessionName === 'deck_sub_sc1' && f.payload.includes('echo script-ok'))).toBe(true);
+      expect(decoded.some((f) => f.sessionName === 'deck_sub_sc1' && f.payload.includes('\x03'))).toBe(true);
+    });
+
+    expect(sendRawInputMock).not.toHaveBeenCalled();
+    expect(resizeSessionMock).not.toHaveBeenCalled();
+    expect(streamerSubscribeMock).not.toHaveBeenCalled();
+    expect(streamerRequestSnapshotMock).not.toHaveBeenCalled();
+
+    // Non-shell AI agent still routes through tmux + terminalStreamer
+    handleWebCommand({ type: 'session.resize', sessionName: 'deck_proj_w1', cols: 90, rows: 25 }, serverLink as any);
+    expect(resizeSessionMock).toHaveBeenCalledWith('deck_proj_w1', 89, 25);
+
+    // killSessionProcesses must not call tmux getPanePids for Rust PTY session
+    await expect(killSessionProcesses('deck_sub_sh1')).resolves.toBeUndefined();
+
+    handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_sub_sh1' }, serverLink as any);
+    handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_sub_sc1' }, serverLink as any);
+  });
+});

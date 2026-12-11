@@ -2558,6 +2558,8 @@ async function performShutdown(exitCode: number): Promise<void> {
     stopSupervisorDefaultsCacheRefresh();
     const { stopRepoCallbackMonitor } = await import('./repo-callback-monitor.js');
     stopRepoCallbackMonitor();
+    const { rustPtyHost } = await import('./rust-pty-host.js');
+    await rustPtyHost.shutdownAll();
     await flushStore();
     logger.info('Store flushed');
   } catch (e) {
@@ -2680,7 +2682,26 @@ export async function checkSessionHealth(s: SessionRecord, probe: TmuxHealthProb
   // destroy-safety mechanism — teardown is not atomic). On pane death, mark for
   // the retention reap instead of resurrecting the worker.
   if (isExecutionClone(s)) {
-    if (s.runtimeType === 'transport' || isTransportAgent(s.agentType)) return; // no pane; bounded by hard-timeout / orchestrator / restart sweep
+    if (s.runtimeType === 'transport' || isTransportAgent(s.agentType)) return;
+  const { rustPtyHost, usesRustPty } = await import('./rust-pty-host.js');
+  const usingDefaultProbe = probe.exists === sessionExists && probe.paneAlive === isPaneAlive;
+  if (usingDefaultProbe && usesRustPty(s.agentType)) {
+    const alive = rustPtyHost.isAlive(s.name);
+    if (!alive) {
+      if (isExecutionClone(s)) {
+        completeExecutionCloneOnPaneDeath(s);
+        return;
+      }
+      if (s.name.startsWith('deck_sub_')) {
+        logger.info({ session: s.name }, 'Rust PTY sub-session gone, marking stopped');
+        upsertSession({ ...s, state: 'stopped', updatedAt: Date.now() });
+        return;
+      }
+      logger.warn({ session: s.name }, 'Rust PTY main session missing, attempting restart');
+      await restartSession(s);
+    }
+    return;
+  } // no pane; bounded by hard-timeout / orchestrator / restart sweep
     try {
       const exists = await probe.exists(s.name);
       if (!exists || !(await probe.paneAlive(s.name))) completeExecutionCloneOnPaneDeath(s);
@@ -2692,6 +2713,25 @@ export async function checkSessionHealth(s: SessionRecord, probe: TmuxHealthProb
   // the runtimeType field existed (or written by an older daemon) don't
   // fall through and trigger a tmux restart loop on transport sessions.
   if (s.runtimeType === 'transport' || isTransportAgent(s.agentType)) return;
+  const { rustPtyHost, usesRustPty } = await import('./rust-pty-host.js');
+  const usingDefaultProbe = probe.exists === sessionExists && probe.paneAlive === isPaneAlive;
+  if (usingDefaultProbe && usesRustPty(s.agentType)) {
+    const alive = rustPtyHost.isAlive(s.name);
+    if (!alive) {
+      if (isExecutionClone(s)) {
+        completeExecutionCloneOnPaneDeath(s);
+        return;
+      }
+      if (s.name.startsWith('deck_sub_')) {
+        logger.info({ session: s.name }, 'Rust PTY sub-session gone, marking stopped');
+        upsertSession({ ...s, state: 'stopped', updatedAt: Date.now() });
+        return;
+      }
+      logger.warn({ session: s.name }, 'Rust PTY main session missing, attempting restart');
+      await restartSession(s);
+    }
+    return;
+  }
   // Sub-sessions: auto-restart dead panes, mark stopped if tmux session gone entirely
   if (s.name.startsWith('deck_sub_')) {
     try {
