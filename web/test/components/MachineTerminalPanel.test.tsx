@@ -130,7 +130,11 @@ vi.mock('../../src/components/TerminalView.js', async () => {
   };
 });
 
-import { MachineTerminalPanel, type MachineTerminalTab } from '../../src/components/MachineTerminalPanel.js';
+import {
+  MACHINE_TERMINAL_RECOVERY_STABLE_MS,
+  MachineTerminalPanel,
+  type MachineTerminalTab,
+} from '../../src/components/MachineTerminalPanel.js';
 import { RemoteDesktopMinimizedDock } from '../../src/components/RemoteDesktopMinimizedDock.js';
 import { MachineTerminalStandalone } from '../../src/components/MachineTerminalStandalone.js';
 import type { WsClient } from '../../src/ws-client.js';
@@ -1754,7 +1758,9 @@ describe('MachineTerminalPanel', () => {
       }),
     ).toBeNull();
 
-    // 2. Receiving OPENED(S2) resets recovery guard; when S2 exits (EXIT), auto-opens fresh S3 cleanly instead of stopping on Exited banner
+    // 2. Receiving OPENED(S2) after recovery OPEN preserves openTried budget until stability;
+    // immediate EXIT(S2) stops cleanly at Exited without triggering an infinite OPEN loop,
+    // and explicit user Reconnect restores the budget and opens S3.
     act(() => {
       ws1.emitMachineEvent(tid2, {
         type: MACHINE_TERMINAL_MSG.OPENED,
@@ -1783,9 +1789,8 @@ describe('MachineTerminalPanel', () => {
         exitCode: 0,
       });
     });
-    await waitFor(() => expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(3));
-    const tid3 = (ws1.openMachineTerminal.mock.calls[2][0] as { terminalId: string }).terminalId;
-    expect(tid3).not.toBe(tid2);
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('Exited (0)'));
+    expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(2);
     expect(
       readMachineTerminalRecoveryClue({
         serverId: 'srv-reattach-recover',
@@ -1794,16 +1799,11 @@ describe('MachineTerminalPanel', () => {
       }),
     ).toBeNull();
 
-    // If recovery OPEN immediately fails with EXIT before OPENED, stop at Exited without looping
-    act(() => {
-      ws1.emitMachineEvent(tid3, {
-        type: MACHINE_TERMINAL_MSG.EXIT,
-        terminalId: tid3,
-        exitCode: 1,
-      });
-    });
-    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('Exited (1)'));
-    expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(3);
+    // User clicks Reconnect -> budget restored, opens S3 cleanly
+    fireEvent.click(screen.getByTestId('machine-terminal-reconnect-btn'));
+    await waitFor(() => expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(3));
+    const tid3 = (ws1.openMachineTerminal.mock.calls[2][0] as { terminalId: string }).terminalId;
+    expect(tid3).not.toBe(tid2);
     cleanup();
 
     // 3. Multi-window race counterexample: Window B starts with S1 and sends ATTACH(S1);
@@ -1866,5 +1866,146 @@ describe('MachineTerminalPanel', () => {
         shell: 'default',
       })?.sessionId,
     ).toBe('trm_win_s2');
+  });
+
+  it('bounds immediate startup-exit loop across OPENED(S1)->EXIT->OPENED(S2)->EXIT and restores budget after stability window', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const reattachMachine: MachineListItem = {
+      ...makeMachine('srv-reattach-loop-guard', 'Loop Guard Box'),
+      capabilities: [MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY],
+    };
+    const scope = resolveMachineTerminalAccountScope(null, 'usr-alpha');
+    const ws = createFakeWs();
+
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'mterm:srv-reattach-loop-guard', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="mterm:srv-reattach-loop-guard"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => ws as unknown as WsClient}
+      />,
+    );
+
+    await waitFor(() => expect(ws.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const tid1 = (ws.openMachineTerminal.mock.calls[0][0] as { terminalId: string }).terminalId;
+
+    // S1 opens then exits -> auto-opens S2 once
+    act(() => {
+      ws.emitMachineEvent(tid1, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: tid1,
+        sessionId: 'trm_loop_s1',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 2001,
+        resumable: true,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('PID 2001'));
+
+    act(() => {
+      ws.emitMachineEvent(tid1, {
+        type: MACHINE_TERMINAL_MSG.EXIT,
+        terminalId: tid1,
+        exitCode: 1,
+      });
+    });
+    await waitFor(() => expect(ws.openMachineTerminal).toHaveBeenCalledTimes(2));
+    const tid2 = (ws.openMachineTerminal.mock.calls[1][0] as { terminalId: string }).terminalId;
+    expect(tid2).not.toBe(tid1);
+
+    // S2 sends OPENED then immediately EXIT (e.g. broken shell startup script) -> MUST NOT open a 3rd PTY
+    act(() => {
+      ws.emitMachineEvent(tid2, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: tid2,
+        sessionId: 'trm_loop_s2',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 2002,
+        resumable: true,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('PID 2002'));
+
+    act(() => {
+      ws.emitMachineEvent(tid2, {
+        type: MACHINE_TERMINAL_MSG.EXIT,
+        terminalId: tid2,
+        exitCode: 1,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('Exited (1)'));
+    expect(ws.openMachineTerminal).toHaveBeenCalledTimes(2);
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach-loop-guard',
+        accountScope: scope,
+        shell: 'default',
+      }),
+    ).toBeNull();
+
+    // User clicks New session -> opens S3; once S3 stays open past stability window, budget is restored
+    fireEvent.click(screen.getByTestId('machine-terminal-reset-btn'));
+    await waitFor(() => expect(ws.openMachineTerminal).toHaveBeenCalledTimes(3));
+    const tid3 = (ws.openMachineTerminal.mock.calls[2][0] as { terminalId: string }).terminalId;
+
+    act(() => {
+      ws.emitMachineEvent(tid3, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: tid3,
+        sessionId: 'trm_loop_s3',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 2003,
+        resumable: true,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('PID 2003'));
+
+    // First exit on S3 consumes budget (S3 -> S4)
+    act(() => {
+      ws.emitMachineEvent(tid3, {
+        type: MACHINE_TERMINAL_MSG.EXIT,
+        terminalId: tid3,
+        exitCode: 0,
+      });
+    });
+    await waitFor(() => expect(ws.openMachineTerminal).toHaveBeenCalledTimes(4));
+    const tid4 = (ws.openMachineTerminal.mock.calls[3][0] as { terminalId: string }).terminalId;
+
+    act(() => {
+      ws.emitMachineEvent(tid4, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: tid4,
+        sessionId: 'trm_loop_s4',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 2004,
+        resumable: true,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('PID 2004'));
+
+    // S4 stays open past MACHINE_TERMINAL_RECOVERY_STABLE_MS -> budget restored -> subsequent EXIT auto-opens S5
+    act(() => {
+      vi.advanceTimersByTime(MACHINE_TERMINAL_RECOVERY_STABLE_MS);
+    });
+    act(() => {
+      ws.emitMachineEvent(tid4, {
+        type: MACHINE_TERMINAL_MSG.EXIT,
+        terminalId: tid4,
+        exitCode: 0,
+      });
+    });
+    await waitFor(() => expect(ws.openMachineTerminal).toHaveBeenCalledTimes(5));
   });
 });

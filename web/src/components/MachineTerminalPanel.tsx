@@ -91,6 +91,7 @@ const MOBILE_QUICK_KEYS: QuickKeyDef[] = [
 
 const MAX_PRESUB_OUTPUT_BYTES = 64 * 1024;
 const MACHINE_TERMINAL_STARTUP_TIMEOUT_MS = 15_000;
+export const MACHINE_TERMINAL_RECOVERY_STABLE_MS = 5_000;
 
 function formatErrorText(
   code: string,
@@ -333,6 +334,7 @@ export function MachineTerminalSession({
 
     let startupTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let stabilityTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectAttempt = 0;
     const clearStartupTimer = () => {
       if (startupTimer !== null) {
@@ -345,6 +347,25 @@ export function MachineTerminalSession({
         clearTimeout(reconnectRetryTimer);
         reconnectRetryTimer = null;
       }
+    };
+    const clearStabilityTimer = () => {
+      if (stabilityTimer !== null) {
+        clearTimeout(stabilityTimer);
+        stabilityTimer = null;
+      }
+    };
+    const armStabilityTimer = () => {
+      clearStabilityTimer();
+      if (!recoveryGuardRef.current.openTried && recoveryGuardRef.current.retriedSessions.size === 0) {
+        return;
+      }
+      stabilityTimer = setTimeout(() => {
+        stabilityTimer = null;
+        if (gen !== activeGenRef.current || closedManuallyRef.current) return;
+        if (statusRef.current === 'open' && openedRef.current) {
+          recoveryGuardRef.current = { key: shellKey, openTried: false, retriedSessions: new Set() };
+        }
+      }, MACHINE_TERMINAL_RECOVERY_STABLE_MS);
     };
 
     const flushPendingCloses = () => {
@@ -438,6 +459,7 @@ export function MachineTerminalSession({
       if (gen !== activeGenRef.current) return;
       clearStartupTimer();
       clearReconnectRetry();
+      clearStabilityTimer();
       attachInFlightRef.current = false;
       closedManuallyRef.current = true;
       openedRef.current = false;
@@ -469,6 +491,7 @@ export function MachineTerminalSession({
 
     const tryRecoverFromDeadSession = (failedSessionId: string | null): boolean => {
       if (gen !== activeGenRef.current) return false;
+      clearStabilityTimer();
       clearMachineTerminalRecoveryClue({
         recoveryKey,
         serverId: machine.serverId,
@@ -520,6 +543,7 @@ export function MachineTerminalSession({
       if (gen !== activeGenRef.current) return;
       clearStartupTimer();
       clearReconnectRetry();
+      clearStabilityTimer();
       attachInFlightRef.current = false;
       clearMachineTerminalRecoveryClue({
         recoveryKey,
@@ -563,7 +587,6 @@ export function MachineTerminalSession({
         attachInFlightRef.current = false;
         snapshotBufRef.current = null;
         liveSessionOpenedInGenRef.current = true;
-        recoveryGuardRef.current = { key: shellKey, openTried: false, retriedSessions: new Set() };
         const confirmedResumable = msg.resumable === true;
         resumableRef.current = confirmedResumable;
         resumableRequestedRef.current = confirmedResumable;
@@ -616,6 +639,7 @@ export function MachineTerminalSession({
         openedRef.current = true;
         statusRef.current = 'open';
         setStatus('open');
+        armStabilityTimer();
         const latest = latestDimsRef.current;
         if (latest && (latest.cols !== msg.cols || latest.rows !== msg.rows)) {
           ws.sendMachineTerminalResize(terminalId, latest.cols, latest.rows);
@@ -675,6 +699,7 @@ export function MachineTerminalSession({
             openedRef.current = true;
             statusRef.current = 'open';
             setStatus('open');
+            armStabilityTimer();
             const latest = latestDimsRef.current;
             const openedDims = lastOpenedDimsRef.current;
             if (latest && (!openedDims || latest.cols !== openedDims.cols || latest.rows !== openedDims.rows)) {
@@ -719,6 +744,7 @@ export function MachineTerminalSession({
         return;
       }
       if (msg.type === MACHINE_TERMINAL_MSG.EXIT) {
+        clearStabilityTimer();
         const exitedSessionId = sessionIdRef.current ?? initialClue?.sessionId ?? null;
         if (
           (resumableRef.current || (reattachCapable && !legacyOpenFallbackRef.current))
@@ -784,6 +810,7 @@ export function MachineTerminalSession({
             snapshotBufRef.current = null;
           }
           clearStartupTimer();
+          clearStabilityTimer();
           openedRef.current = false;
           statusRef.current = 'reconnecting';
           setStatus('reconnecting');
@@ -837,6 +864,7 @@ export function MachineTerminalSession({
           if (statusRef.current === 'open' || statusRef.current === 'opening' || statusRef.current === 'reconnecting') {
             clearStartupTimer();
             clearReconnectRetry();
+            clearStabilityTimer();
             openedRef.current = false;
             if (resumableRef.current || (resumableRequestedRef.current && openSentRef.current)) {
               statusRef.current = 'reconnecting';
@@ -859,6 +887,7 @@ export function MachineTerminalSession({
           if (resumableRef.current || (resumableRequestedRef.current && openSentRef.current)) {
             clearStartupTimer();
             clearReconnectRetry();
+            clearStabilityTimer();
             openedRef.current = false;
             statusRef.current = 'reconnecting';
             setStatus('reconnecting');
@@ -920,6 +949,7 @@ export function MachineTerminalSession({
     return () => {
       clearStartupTimer();
       clearReconnectRetry();
+      clearStabilityTimer();
       clearTimeout(fallbackOpenTimer);
       triggerAttachRef.current = null;
       resetSessionActionRef.current = null;
@@ -1083,6 +1113,7 @@ export function MachineTerminalSession({
   }, [reattachCapable, terminalId, maybeOpenOrAttach]);
 
   const handleReconnect = useCallback(() => {
+    recoveryGuardRef.current = { key: shellKey, openTried: false, retriedSessions: new Set() };
     if (
       statusRef.current === 'reconnecting'
       && (resumableRef.current || (resumableRequestedRef.current && openSentRef.current))
