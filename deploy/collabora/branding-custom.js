@@ -38,4 +38,434 @@ var brandProductFAQURL = '';
 	// 2. Set window-level welcome configuration to false
 	window.autoShowWelcome = false;
 	window.enableWelcomeMessage = false;
+
+	// 3. Viewport capture & restore bridge for seamless double-buffered reloads
+	if (window.__imcodesViewportBridgeInstalled) return;
+	window.__imcodesViewportBridgeInstalled = true;
+
+	function resolveAllowedOrigins() {
+		var origins = [];
+		function addOrigin(raw) {
+			if (!raw || typeof raw !== 'string') return;
+			var trimmed = raw.trim();
+			if (!trimmed || trimmed === '*') return;
+			try {
+				var parsed = new URL(trimmed, window.location.href);
+				if (parsed && parsed.origin && parsed.origin !== 'null' && origins.indexOf(parsed.origin) === -1) {
+					origins.push(parsed.origin);
+				}
+			} catch (e) {
+				// ignore malformed origin
+			}
+		}
+		try { addOrigin(window.postMessageOriginExt); } catch (e) {}
+		try { addOrigin(window.postMessageOrigin); } catch (e) {}
+		try { addOrigin(document.referrer); } catch (e) {}
+		if (origins.length === 0) {
+			try {
+				if (window.location && window.location.origin && window.location.origin !== 'null') {
+					origins.push(window.location.origin);
+				}
+			} catch (e) {}
+		}
+		return origins;
+	}
+
+	function parseMessagePayload(data) {
+		if (!data) return null;
+		if (typeof data === 'string') {
+			try {
+				var parsed = JSON.parse(data);
+				return parsed && typeof parsed === 'object' ? parsed : null;
+			} catch (e) {
+				return null;
+			}
+		}
+		return typeof data === 'object' ? data : null;
+	}
+
+	function getScrollContainer() {
+		var selectors = [
+			function() { return document.getElementById('document-container'); },
+			function() { return document.querySelector('.leaflet-container'); },
+			function() { return document.getElementById('map'); },
+			function() { return document.scrollingElement || document.documentElement || document.body; }
+		];
+		var firstFound = null;
+		for (var i = 0; i < selectors.length; i += 1) {
+			try {
+				var el = selectors[i]();
+				if (!el) continue;
+				if (!firstFound) firstFound = el;
+				var sh = Number(el.scrollHeight) || 0;
+				var ch = Number(el.clientHeight) || 0;
+				var st = Number(el.scrollTop) || 0;
+				var sl = Number(el.scrollLeft) || 0;
+				if (sh > ch || st > 0 || sl > 0) {
+					return el;
+				}
+			} catch (e) {
+				// ignore selector failure
+			}
+		}
+		return firstFound;
+	}
+
+	function getDocLayer() {
+		try {
+			return window.app && window.app.map ? window.app.map._docLayer : null;
+		} catch (e) {
+			return null;
+		}
+	}
+
+	function getDocType() {
+		var docLayer = getDocLayer();
+		try {
+			if (docLayer && typeof docLayer._docType === 'string') return docLayer._docType;
+		} catch (e) {}
+		try {
+			if (document.querySelector('.spreadsheet-tab')) return 'spreadsheet';
+			if (document.querySelector('.preview-frame')) return 'presentation';
+		} catch (e) {}
+		return '';
+	}
+
+	function isValidZoomLevel(z) {
+		return typeof z === 'number' && isFinite(z) && z > 0 && z <= 40;
+	}
+
+	function isValidZoomPercent(p) {
+		return typeof p === 'number' && isFinite(p) && p >= 10 && p <= 1000;
+	}
+
+	function captureCollaboraZoom(docLayer) {
+		var out = {};
+		try {
+			var map = window.app && window.app.map ? window.app.map : null;
+			if (map && typeof map.getZoom === 'function') {
+				var z = map.getZoom();
+				if (isValidZoomLevel(z)) out.zoom = z;
+			}
+			if (map && typeof map.zoomToFactor === 'function' && isValidZoomLevel(out.zoom)) {
+				var factor = map.zoomToFactor(out.zoom);
+				if (typeof factor === 'number' && isFinite(factor) && factor > 0) {
+					var pct = Math.round(factor * 100);
+					if (isValidZoomPercent(pct)) out.zoomPercent = pct;
+				}
+			}
+		} catch (e) {}
+		try {
+			if (!isValidZoomPercent(out.zoomPercent)) {
+				var zoomEl = document.querySelector('#zoom-input, #tb_actionbar_item_zoom .w2ui-tb-caption, #zoom .ui-combobox-input');
+				var rawZoomText = zoomEl ? (zoomEl.value !== undefined ? zoomEl.value : zoomEl.textContent) : '';
+				var match = String(rawZoomText || '').match(/(\d+(?:\.\d+)?)\s*%/);
+				if (match && match[1]) {
+					var parsedPct = parseFloat(match[1]);
+					if (isValidZoomPercent(parsedPct)) out.zoomPercent = parsedPct;
+				}
+			}
+		} catch (e) {}
+		if (!isValidZoomPercent(out.zoomPercent) && docLayer && isValidZoomLevel(docLayer._zoom)) {
+			// Ignore synthetic negative/zero _zoom; keep valid level only
+			if (!isValidZoomLevel(out.zoom)) out.zoom = docLayer._zoom;
+		}
+		return out;
+	}
+
+	function captureViewportSnapshot() {
+		var sc = getScrollContainer();
+		var scrollTop = sc ? Math.max(0, Number(sc.scrollTop) || 0) : 0;
+		var scrollLeft = sc ? Math.max(0, Number(sc.scrollLeft) || 0) : 0;
+		var maxScrollTop = sc ? Math.max(0, (Number(sc.scrollHeight) || 0) - (Number(sc.clientHeight) || 0)) : 0;
+		var maxScrollLeft = sc ? Math.max(0, (Number(sc.scrollWidth) || 0) - (Number(sc.clientWidth) || 0)) : 0;
+
+		var docLayer = getDocLayer();
+		var zoomInfo = captureCollaboraZoom(docLayer);
+
+		var snapshot = {
+			kind: 'collabora',
+			scrollTop: scrollTop,
+			scrollLeft: scrollLeft,
+			scrollRatioY: maxScrollTop > 0 ? Math.max(0, Math.min(1, scrollTop / maxScrollTop)) : 0,
+			scrollRatioX: maxScrollLeft > 0 ? Math.max(0, Math.min(1, scrollLeft / maxScrollLeft)) : 0
+		};
+		if (isValidZoomLevel(zoomInfo.zoom)) snapshot.zoom = zoomInfo.zoom;
+		if (isValidZoomPercent(zoomInfo.zoomPercent)) snapshot.zoomPercent = zoomInfo.zoomPercent;
+
+		var docType = getDocType();
+
+		// Sheet / slide index & name
+		try {
+			if (docLayer && typeof docLayer._selectedPart === 'number' && isFinite(docLayer._selectedPart)) {
+				if (docType === 'presentation') {
+					snapshot.slideIndex = docLayer._selectedPart;
+				} else {
+					snapshot.sheetIndex = docLayer._selectedPart;
+					if (Array.isArray(docLayer._partNames) && typeof docLayer._partNames[docLayer._selectedPart] === 'string') {
+						snapshot.sheetName = docLayer._partNames[docLayer._selectedPart];
+					}
+				}
+			}
+		} catch (e) {}
+
+		// DOM fallback for Calc tabs
+		try {
+			var selectedTab = document.querySelector('.spreadsheet-tab-selected');
+			if (selectedTab) {
+				var tabText = (selectedTab.textContent || '').trim();
+				if (tabText && !snapshot.sheetName) snapshot.sheetName = tabText;
+				var allTabs = document.querySelectorAll('.spreadsheet-tab');
+				for (var ti = 0; ti < allTabs.length; ti += 1) {
+					if (allTabs[ti] === selectedTab) {
+						if (typeof snapshot.sheetIndex !== 'number') snapshot.sheetIndex = ti;
+						break;
+					}
+				}
+			}
+		} catch (e) {}
+
+		// DOM fallback for Impress slide thumbnails
+		try {
+			if (typeof snapshot.slideIndex !== 'number') {
+				var selectedSlide = document.querySelector('.preview-frame-selected');
+				if (selectedSlide) {
+					var allSlides = document.querySelectorAll('.preview-frame');
+					for (var si = 0; si < allSlides.length; si += 1) {
+						if (allSlides[si] === selectedSlide) {
+							snapshot.slideIndex = si;
+							break;
+						}
+					}
+				}
+			}
+		} catch (e) {}
+
+		// Calc active cell ref from formula name box
+		try {
+			var addrInput = document.querySelector('#addressInput input, input#addressInput, #sc-inputbar input[aria-label]');
+			if (addrInput && typeof addrInput.value === 'string') {
+				var addr = addrInput.value.trim();
+				if (/^\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?$/i.test(addr)) {
+					snapshot.cellRef = addr;
+				}
+			}
+		} catch (e) {}
+
+		// Writer / PDF page index
+		try {
+			if (docLayer && typeof docLayer._currentPage === 'number' && isFinite(docLayer._currentPage)) {
+				snapshot.pageIndex = docLayer._currentPage;
+			} else {
+				var pageStatusEl = document.getElementById('StatePageNumber') || document.getElementById('PageStatus');
+				var statusText = pageStatusEl && pageStatusEl.textContent ? pageStatusEl.textContent : '';
+				var pageMatch = statusText.match(/\b(\d+)\s*(?:\/|of)\s*\d+\b/i);
+				if (pageMatch && pageMatch[1]) {
+					snapshot.pageIndex = Math.max(0, parseInt(pageMatch[1], 10) - 1);
+				}
+			}
+		} catch (e) {}
+
+		return snapshot;
+	}
+
+	function applyZoomFirst(snapshot) {
+		if (!snapshot || typeof snapshot !== 'object') return false;
+		var map = null;
+		try { map = window.app && window.app.map ? window.app.map : null; } catch (e) {}
+		if (!map) return false;
+		try {
+			if (isValidZoomLevel(snapshot.zoom) && typeof map.setZoom === 'function') {
+				var curZoom = typeof map.getZoom === 'function' ? map.getZoom() : null;
+				if (!isValidZoomLevel(curZoom) || Math.abs(curZoom - snapshot.zoom) > 0.001) {
+					map.setZoom(snapshot.zoom, { animate: false });
+					return true;
+				}
+				return false;
+			}
+			if (isValidZoomPercent(snapshot.zoomPercent) && typeof map.sendUnoCommand === 'function') {
+				map.sendUnoCommand('.uno:ScalingFactor', {
+					ScalingFactor: { type: 'long', value: Math.round(snapshot.zoomPercent) }
+				});
+				return true;
+			}
+		} catch (e) {}
+		return false;
+	}
+
+	function restorePartAndCell(snapshot) {
+		if (!snapshot || typeof snapshot !== 'object') return;
+		var docLayer = getDocLayer();
+		var map = null;
+		try { map = window.app && window.app.map ? window.app.map : null; } catch (e) {}
+
+		// 1. Restore Calc sheet or Impress slide part
+		try {
+			var targetPart = null;
+			if (typeof snapshot.slideIndex === 'number' && isFinite(snapshot.slideIndex)) {
+				targetPart = Math.max(0, Math.floor(snapshot.slideIndex));
+			} else {
+				if (typeof snapshot.sheetName === 'string' && snapshot.sheetName) {
+					if (docLayer && Array.isArray(docLayer._partNames)) {
+						var byName = docLayer._partNames.indexOf(snapshot.sheetName);
+						if (byName >= 0) targetPart = byName;
+					}
+					if (targetPart === null) {
+						var tabs = document.querySelectorAll('.spreadsheet-tab');
+						for (var i = 0; i < tabs.length; i += 1) {
+							if ((tabs[i].textContent || '').trim() === snapshot.sheetName) {
+								targetPart = i;
+								break;
+							}
+						}
+					}
+				}
+				if (targetPart === null && typeof snapshot.sheetIndex === 'number' && isFinite(snapshot.sheetIndex)) {
+					targetPart = Math.max(0, Math.floor(snapshot.sheetIndex));
+				}
+			}
+
+			if (targetPart !== null) {
+				var currentPart = (docLayer && typeof docLayer._selectedPart === 'number') ? docLayer._selectedPart : null;
+				if (map && typeof map.setPart === 'function') {
+					if (currentPart === null || currentPart !== targetPart) {
+						map.setPart(targetPart);
+					}
+				} else if (typeof snapshot.slideIndex !== 'number') {
+					var domTabs = document.querySelectorAll('.spreadsheet-tab');
+					var targetTab = domTabs && domTabs[targetPart];
+					if (targetTab && (!targetTab.classList || !targetTab.classList.contains('spreadsheet-tab-selected'))) {
+						if (typeof targetTab.click === 'function') targetTab.click();
+					}
+				} else {
+					var domSlides = document.querySelectorAll('.preview-frame');
+					var targetSlide = domSlides && domSlides[targetPart];
+					if (targetSlide && (!targetSlide.classList || !targetSlide.classList.contains('preview-frame-selected'))) {
+						if (typeof targetSlide.click === 'function') targetSlide.click();
+					}
+				}
+			}
+		} catch (e) {}
+
+		// 2. Restore Calc selected cell when safe and available
+		try {
+			if (typeof snapshot.cellRef === 'string' && /^\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?$/i.test(snapshot.cellRef)) {
+				if (map && typeof map.sendUnoCommand === 'function') {
+					map.sendUnoCommand('.uno:GoToCell', {
+						ToPoint: { type: 'string', value: snapshot.cellRef }
+					});
+				}
+			}
+		} catch (e) {}
+	}
+
+	function computeTargetOffset(wanted, ratio, maxScroll, zeroSizedDom) {
+		if (typeof wanted === 'number' && isFinite(wanted) && wanted >= 0) {
+			if (maxScroll > 0) return Math.min(maxScroll, wanted);
+			if (zeroSizedDom) return wanted;
+			return 0;
+		}
+		if (typeof ratio === 'number' && isFinite(ratio) && maxScroll > 0) {
+			return Math.round(Math.max(0, Math.min(1, ratio)) * maxScroll);
+		}
+		return 0;
+	}
+
+	function applyScrollPosition(snapshot) {
+		var sc = getScrollContainer();
+		if (!sc) return { applied: false, ready: true };
+		var sh = Number(sc.scrollHeight) || 0;
+		var ch = Number(sc.clientHeight) || 0;
+		var sw = Number(sc.scrollWidth) || 0;
+		var cw = Number(sc.clientWidth) || 0;
+		var maxTop = Math.max(0, sh - ch);
+		var maxLeft = Math.max(0, sw - cw);
+		var zeroSizedDom = sh === 0 && ch === 0 && sw === 0 && cw === 0;
+
+		var targetTop = computeTargetOffset(snapshot.scrollTop, snapshot.scrollRatioY, maxTop, zeroSizedDom);
+		var targetLeft = computeTargetOffset(snapshot.scrollLeft, snapshot.scrollRatioX, maxLeft, zeroSizedDom);
+
+		try {
+			if (typeof sc.scrollTo === 'function') {
+				sc.scrollTo({ top: targetTop, left: targetLeft, behavior: 'auto' });
+			}
+		} catch (e) {}
+		try { sc.scrollTop = targetTop; } catch (e) {}
+		try { sc.scrollLeft = targetLeft; } catch (e) {}
+		try {
+			if (typeof Event === 'function' && typeof sc.dispatchEvent === 'function') {
+				sc.dispatchEvent(new Event('scroll'));
+			}
+		} catch (e) {}
+
+		var needsVerticalScroll = (typeof snapshot.scrollTop === 'number' && snapshot.scrollTop > 0) || (typeof snapshot.scrollRatioY === 'number' && snapshot.scrollRatioY > 0);
+		var scrollableReady = zeroSizedDom || !needsVerticalScroll || maxTop > 0;
+		return { applied: true, ready: scrollableReady };
+	}
+
+	function scheduleFrame(fn) {
+		if (typeof window.requestAnimationFrame === 'function') {
+			window.requestAnimationFrame(fn);
+		} else {
+			window.setTimeout(fn, 16);
+		}
+	}
+
+	window.addEventListener('message', function(event) {
+		try {
+			if (!window.parent || window.parent === window || event.source !== window.parent) return;
+			var allowedOrigins = resolveAllowedOrigins();
+			if (!event.origin || allowedOrigins.indexOf(event.origin) === -1) return;
+			var msg = parseMessagePayload(event.data);
+			if (!msg || typeof msg.type !== 'string') return;
+
+			if (msg.type === 'imcodes_capture_viewport') {
+				var snap = captureViewportSnapshot();
+				event.source.postMessage({
+					type: 'imcodes_viewport_snapshot',
+					requestId: msg.requestId,
+					snapshot: snap
+				}, event.origin);
+				return;
+			}
+
+			if (msg.type === 'imcodes_restore_viewport') {
+				var targetSnap = msg.snapshot && typeof msg.snapshot === 'object' ? msg.snapshot : {};
+				var zoomChanged = applyZoomFirst(targetSnap);
+				var partRestored = false;
+				var attempts = 0;
+				var maxAttempts = zoomChanged ? 6 : 5;
+				var finishRestore = function(restored) {
+					try {
+						event.source.postMessage({
+							type: 'imcodes_viewport_restored',
+							requestId: msg.requestId,
+							restored: Boolean(restored)
+						}, event.origin);
+					} catch (e) {}
+				};
+				var step = function() {
+					if (!partRestored) {
+						restorePartAndCell(targetSnap);
+						partRestored = true;
+					}
+					attempts += 1;
+					var res = applyScrollPosition(targetSnap);
+					if ((res.ready && attempts >= 2) || attempts >= maxAttempts) {
+						finishRestore(res.applied);
+						return;
+					}
+					scheduleFrame(step);
+				};
+				if (zoomChanged) {
+					// Wait at least 1 layout frame after zoom change so post-zoom scrollHeight & canvas settle before restoring scroll.
+					scheduleFrame(step);
+				} else {
+					step();
+				}
+			}
+		} catch (e) {
+			// Fail soft; never disrupt Collabora UI
+		}
+	});
 })();

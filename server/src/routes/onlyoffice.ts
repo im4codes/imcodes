@@ -2863,6 +2863,136 @@ const ONLYOFFICE_LIVE_PLUGIN_SCRIPT = `'use strict';
           reason: reason,
         });
       });
+      return;
+    }
+
+    if (msg.type === 'oo_live_capture_viewport') {
+      if (!boundChannelToken || event.source !== boundSource) return;
+      if (msg.channelToken !== boundChannelToken || msg.editorGeneration !== boundGeneration) return;
+      var capReqId = typeof msg.requestId === 'string' ? msg.requestId : '';
+      if (!window.Asc || !window.Asc.plugin || typeof window.Asc.plugin.callCommand !== 'function') {
+        postToParent({
+          type: 'oo_live_viewport_snapshot',
+          channelToken: boundChannelToken,
+          editorGeneration: boundGeneration,
+          requestId: capReqId,
+          snapshot: null,
+        });
+        return;
+      }
+      window.Asc.plugin.callCommand(function () {
+        try {
+          if (typeof Api !== 'undefined' && Api) {
+            var zPct = undefined;
+            try {
+              if (typeof Api.GetZoom === 'function') {
+                var rawZ = Api.GetZoom();
+                if (typeof rawZ === 'number' && isFinite(rawZ) && rawZ >= 10 && rawZ <= 1000) {
+                  zPct = Math.round(rawZ);
+                }
+              }
+            } catch (_ze) {}
+            if (typeof Api.GetActiveSheet === 'function') {
+              var sheet = Api.GetActiveSheet();
+              if (sheet) {
+                var sName = typeof sheet.GetName === 'function' ? sheet.GetName() : undefined;
+                var cellAddr = undefined;
+                try {
+                  var activeCell = typeof sheet.GetActiveCell === 'function' ? sheet.GetActiveCell() : null;
+                  if (activeCell && typeof activeCell.GetAddress === 'function') {
+                    cellAddr = activeCell.GetAddress(false, false, 'xlA1', false);
+                  }
+                } catch (_ce) {}
+                var sheetOut = { kind: 'onlyoffice', sheetName: sName, cellRef: cellAddr };
+                if (zPct !== undefined) sheetOut.zoomPercent = zPct;
+                return sheetOut;
+              }
+            }
+            if (typeof Api.GetPresentation === 'function') {
+              var pres = Api.GetPresentation();
+              if (pres && typeof pres.GetCurrentSlideIndex === 'function') {
+                var presOut = { kind: 'onlyoffice', slideIndex: pres.GetCurrentSlideIndex() };
+                if (zPct !== undefined) presOut.zoomPercent = zPct;
+                return presOut;
+              }
+            }
+            if (zPct !== undefined) {
+              return { kind: 'onlyoffice', zoomPercent: zPct };
+            }
+          }
+        } catch (_e) {}
+        return null;
+      }, false, true, function (res) {
+        postToParent({
+          type: 'oo_live_viewport_snapshot',
+          channelToken: boundChannelToken,
+          editorGeneration: boundGeneration,
+          requestId: capReqId,
+          snapshot: res && typeof res === 'object' ? res : null,
+        });
+      });
+      return;
+    }
+
+    if (msg.type === 'oo_live_restore_viewport') {
+      if (!boundChannelToken || event.source !== boundSource) return;
+      if (msg.channelToken !== boundChannelToken || msg.editorGeneration !== boundGeneration) return;
+      var resReqId = typeof msg.requestId === 'string' ? msg.requestId : '';
+      var rawSnap = msg.snapshot && typeof msg.snapshot === 'object' ? msg.snapshot : null;
+      var sName = rawSnap && typeof rawSnap.sheetName === 'string' && rawSnap.sheetName.length <= 256 ? rawSnap.sheetName : '';
+      var cRef = rawSnap && typeof rawSnap.cellRef === 'string' && /^\\$?[A-Z]{1,3}\\$?\\d+(?::\\$?[A-Z]{1,3}\\$?\\d+)?$/i.test(rawSnap.cellRef) ? rawSnap.cellRef : '';
+      var sIdx = rawSnap && typeof rawSnap.slideIndex === 'number' && isFinite(rawSnap.slideIndex) && rawSnap.slideIndex >= 0 ? Math.floor(rawSnap.slideIndex) : null;
+      var zPct = rawSnap && typeof rawSnap.zoomPercent === 'number' && isFinite(rawSnap.zoomPercent) && rawSnap.zoomPercent >= 10 && rawSnap.zoomPercent <= 1000 ? Math.round(rawSnap.zoomPercent) : null;
+      if ((!sName && sIdx === null && zPct === null) || !window.Asc || !window.Asc.plugin || typeof window.Asc.plugin.callCommand !== 'function') {
+        postToParent({
+          type: 'oo_live_viewport_restored',
+          channelToken: boundChannelToken,
+          editorGeneration: boundGeneration,
+          requestId: resReqId,
+          restored: false,
+        });
+        return;
+      }
+      window.Asc.scope.imcodesViewport = { sheetName: sName, cellRef: cRef, slideIndex: sIdx, zoomPercent: zPct };
+      window.Asc.plugin.callCommand(function () {
+        try {
+          var args = Asc.scope.imcodesViewport;
+          if (!args || typeof Api === 'undefined' || !Api) return { restored: false };
+          var appliedAny = false;
+          if (typeof args.zoomPercent === 'number' && typeof Api.SetZoom === 'function') {
+            Api.SetZoom(args.zoomPercent);
+            appliedAny = true;
+          }
+          if (args.sheetName && typeof Api.GetSheet === 'function') {
+            var sheet = Api.GetSheet(args.sheetName);
+            if (sheet) {
+              if (typeof sheet.SetActive === 'function') sheet.SetActive();
+              if (args.cellRef && typeof sheet.GetRange === 'function') {
+                var range = sheet.GetRange(args.cellRef);
+                if (range && typeof range.Select === 'function') range.Select();
+              }
+              appliedAny = true;
+            }
+          }
+          if (typeof args.slideIndex === 'number' && typeof Api.GetPresentation === 'function') {
+            var pres = Api.GetPresentation();
+            if (pres && typeof pres.GoToSlide === 'function') {
+              pres.GoToSlide(args.slideIndex);
+              appliedAny = true;
+            }
+          }
+          return { restored: appliedAny };
+        } catch (_e) {}
+        return { restored: false };
+      }, false, true, function (res) {
+        postToParent({
+          type: 'oo_live_viewport_restored',
+          channelToken: boundChannelToken,
+          editorGeneration: boundGeneration,
+          requestId: resReqId,
+          restored: Boolean(res && res.restored === true),
+        });
+      });
     }
   });
 

@@ -34,6 +34,47 @@ export { isMobileOnlyOfficeViewport };
 export { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry };
 export const COLLABORA_LOAD_TIMEOUT_MS = 15_000;
 export const COLLABORA_RELOAD_UNMOUNT_WAIT_MS = 400;
+export const COLLABORA_VIEWPORT_CAPTURE_TIMEOUT_MS = 250;
+export const COLLABORA_VIEWPORT_RESTORE_TIMEOUT_MS = 400;
+export const ONLYOFFICE_VIEWPORT_CAPTURE_TIMEOUT_MS = 250;
+export const ONLYOFFICE_VIEWPORT_RESTORE_TIMEOUT_MS = 250;
+
+export interface CollaboraViewportSnapshot {
+  kind: 'collabora';
+  scrollTop: number;
+  scrollLeft: number;
+  scrollRatioY?: number;
+  scrollRatioX?: number;
+  zoom?: number;
+  zoomPercent?: number;
+  pageIndex?: number;
+  sheetIndex?: number;
+  sheetName?: string;
+  cellRef?: string;
+  slideIndex?: number;
+}
+
+export interface OnlyOfficeViewportSnapshot {
+  kind: 'onlyoffice';
+  sheetName?: string;
+  cellRef?: string;
+  slideIndex?: number;
+  zoomPercent?: number;
+}
+
+export type EditorViewportSnapshot = CollaboraViewportSnapshot | OnlyOfficeViewportSnapshot;
+
+interface EditorSlotEntry {
+  slotKey: number;
+  config: OnlyOfficeConfigResponse;
+  viewportToRestore?: EditorViewportSnapshot | null;
+  stagingGeneration?: number;
+  targetRevision?: LoadedDocRevision | null;
+}
+
+function nextViewportRequestId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
 
 export type OfficeEditSyncState = 'clean' | 'dirty' | 'syncing_to_server' | 'unknown';
 
@@ -608,15 +649,12 @@ function extractCollaboraOpIdFromRespValues(values: Record<string, unknown> | nu
   return null;
 }
 
-function OnlyOfficeEmbeddedEditor({
-  ooConfig,
+function OnlyOfficeEditorSlot({
+  slot,
+  isActive,
   mode,
-  onModeChange,
-  isFullscreen,
-  onToggleFullscreen,
   onFallbackLocal,
   onAutoFallbackLocal,
-  onOpenShare,
   onOnlyOfficeOpened,
   onEditorReady,
   onEditorStateChange,
@@ -627,20 +665,15 @@ function OnlyOfficeEmbeddedEditor({
   onSendLiveAck,
   expectedRoomId: expectedRoomIdProp,
   expectedMountId,
-  externalUpdateBanner,
-  onReloadLatest,
-  onKeepEditing,
-  downloadUrl,
-  onDownload,
+  captureViewportRef,
+  onStagingReady,
+  onStagingFailed,
 }: {
-  ooConfig: OnlyOfficeConfigResponse;
+  slot: EditorSlotEntry;
+  isActive: boolean;
   mode: 'view' | 'edit';
-  onModeChange: (next: 'view' | 'edit') => void;
-  isFullscreen: boolean;
-  onToggleFullscreen: () => void;
   onFallbackLocal?: () => void;
   onAutoFallbackLocal?: (reason: string) => void;
-  onOpenShare?: () => void;
   onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
   onEditorReady?: () => void;
   onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
@@ -651,22 +684,23 @@ function OnlyOfficeEmbeddedEditor({
   onSendLiveAck?: (ack: { opId: string; editorGeneration: number; applied: boolean; reason?: string }) => void;
   expectedRoomId?: string;
   expectedMountId?: string;
-  externalUpdateBanner?: boolean;
-  onReloadLatest?: () => void;
-  onKeepEditing?: () => void;
-  downloadUrl?: string;
-  onDownload?: () => void;
+  captureViewportRef?: { current: (() => Promise<EditorViewportSnapshot | null>) | null };
+  onStagingReady?: (generation: number) => void;
+  onStagingFailed?: (generation: number, reason: string) => void;
 }) {
+  const ooConfig = slot.config;
   const { t } = useTranslation();
   const holderIdRef = useRef(`onlyoffice-editor-${Math.random().toString(36).slice(2, 10)}`);
   const collaboraFrameNameRef = useRef(`collabora-frame-${Math.random().toString(36).slice(2, 10)}`);
   const collaboraIframeRef = useRef<HTMLIFrameElement>(null);
   const collaboraFormRef = useRef<HTMLFormElement>(null);
-  const editorWrapRef = useRef<HTMLDivElement | null>(null);
-  const editorHostRef = useRef<HTMLDivElement | null>(null);
-  const embeddedRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
+  const slotRootRef = useRef<HTMLDivElement | null>(null);
   const editorInstanceRef = useRef<{ destroyEditor?: () => void } | null>(null);
   const editorGenerationRef = useRef(0);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const readyFiredRef = useRef(false);
+  const wasPromotedRef = useRef(isActive);
   const onOnlyOfficeOpenedRef = useRef(onOnlyOfficeOpened);
   onOnlyOfficeOpenedRef.current = onOnlyOfficeOpened;
   const onEditorReadyRef = useRef(onEditorReady);
@@ -677,13 +711,21 @@ function OnlyOfficeEmbeddedEditor({
   onEditorGenerationChangeRef.current = onEditorGenerationChange;
   const allocateEditorGenerationRef = useRef(allocateEditorGeneration);
   allocateEditorGenerationRef.current = allocateEditorGeneration;
+  const onAutoFallbackLocalRef = useRef(onAutoFallbackLocal);
+  onAutoFallbackLocalRef.current = onAutoFallbackLocal;
   const onSendLiveAckRef = useRef(onSendLiveAck);
   onSendLiveAckRef.current = onSendLiveAck;
+  const onStagingReadyRef = useRef(onStagingReady);
+  onStagingReadyRef.current = onStagingReady;
+  const onStagingFailedRef = useRef(onStagingFailed);
+  onStagingFailedRef.current = onStagingFailed;
   const collaboraReadyRef = useRef(false);
   const collaboraRespWaitersRef = useRef<{
     uno: Map<string, (res: { ok: boolean; timedOut?: boolean; values?: Record<string, unknown> }) => void>;
     save: Map<string, (success: boolean) => void>;
-  }>({ uno: new Map(), save: new Map() });
+    capture: Map<string, (snap: CollaboraViewportSnapshot | null) => void>;
+    restore: Map<string, () => void>;
+  }>({ uno: new Map(), save: new Map(), capture: new Map(), restore: new Map() });
   const ooPluginChannelRef = useRef<{
     source: MessageEventSource;
     origin: string;
@@ -691,17 +733,21 @@ function OnlyOfficeEmbeddedEditor({
     generation: number;
     ready: boolean;
   } | null>(null);
+  const ooLiveReadyWaitersRef = useRef<Set<() => void>>(new Set());
+  const ooViewportWaitersRef = useRef<{
+    capture: Map<string, (snap: OnlyOfficeViewportSnapshot | null) => void>;
+    restore: Map<string, () => void>;
+  }>({ capture: new Map(), restore: new Map() });
   const pendingOoLiveOpsRef = useRef<Map<string, (ack: { applied: boolean; reason?: string }) => void>>(new Map());
   const modeRef = useRef(mode);
   modeRef.current = mode;
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const isCollabora = ooConfig.engine === 'collabora';
-  const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
 
   useEffect(() => {
-    if (!liveOpHandlerRef) return;
+    if (!liveOpHandlerRef || !isActive) return;
     let isActiveMount = true;
     const expectedKey = ooConfig.editorSessionKey ?? ooConfig.config?.document?.key ?? '';
     const expectedRoomId = (expectedRoomIdProp ?? ooConfig.editorRoomId ?? '').trim();
@@ -925,17 +971,132 @@ function OnlyOfficeEmbeddedEditor({
         liveOpHandlerRef.current = null;
       }
     };
-  }, [liveOpHandlerRef, ooConfig, expectedRoomIdProp, expectedMountId]);
+  }, [liveOpHandlerRef, isActive, ooConfig, expectedRoomIdProp, expectedMountId]);
+
+  // Sync generation, save callback, and ready state cleanly when a staging slot promotes to active.
+  useEffect(() => {
+    if (!isActive || wasPromotedRef.current) return;
+    wasPromotedRef.current = true;
+    onEditorGenerationChangeRef.current?.(editorGenerationRef.current);
+    if (isCollabora && readyFiredRef.current && ooConfig.collaboraUrl) {
+      const targetOrigin = (() => {
+        try {
+          return new URL(ooConfig.collaboraUrl!, window.location.origin).origin;
+        } catch {
+          return window.location.origin;
+        }
+      })();
+      const iframeEl = collaboraIframeRef.current;
+      saveCollaboraOnReleaseRef.current = (editorSessionToken) => {
+        if (ooConfig.editorSessionToken !== editorSessionToken) return false;
+        const frameWindow = iframeEl?.contentWindow;
+        if (!frameWindow || !readyFiredRef.current) return false;
+        try {
+          frameWindow.postMessage(JSON.stringify({
+            MessageId: 'Action_Save',
+            SendTime: Date.now(),
+            Values: { DontTerminateEdit: true, DontSaveIfUnmodified: true },
+          }), targetOrigin);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+    }
+    if (readyFiredRef.current) {
+      onEditorReadyRef.current?.();
+    }
+  }, [isActive, isCollabora, ooConfig.collaboraUrl, ooConfig.editorSessionToken, saveCollaboraOnReleaseRef]);
 
   useEffect(() => {
-    if (scriptError) return;
-    return observeOnlyOfficeEditorHostGeometry(editorWrapRef.current, editorHostRef.current);
-  }, [isFullscreen, scriptError]);
+    if (!captureViewportRef || !isActive) return;
+    const capture = (): Promise<EditorViewportSnapshot | null> => {
+      if (isCollabora) {
+        const frameWin = collaboraIframeRef.current?.contentWindow;
+        if (!readyFiredRef.current || !frameWin || !ooConfig.collaboraUrl) {
+          return Promise.resolve(null);
+        }
+        const targetOrigin = (() => {
+          try {
+            return new URL(ooConfig.collaboraUrl!, window.location.origin).origin;
+          } catch {
+            return window.location.origin;
+          }
+        })();
+        const requestId = nextViewportRequestId('collab_cap');
+        return new Promise<EditorViewportSnapshot | null>((resolve) => {
+          let done = false;
+          const timer = window.setTimeout(() => {
+            if (done) return;
+            done = true;
+            collaboraRespWaitersRef.current.capture.delete(requestId);
+            resolve(null);
+          }, COLLABORA_VIEWPORT_CAPTURE_TIMEOUT_MS);
+          collaboraRespWaitersRef.current.capture.set(requestId, (snap) => {
+            if (done) return;
+            done = true;
+            window.clearTimeout(timer);
+            resolve(snap);
+          });
+          try {
+            frameWin.postMessage({ type: 'imcodes_capture_viewport', requestId }, targetOrigin);
+          } catch {
+            if (!done) {
+              done = true;
+              window.clearTimeout(timer);
+              collaboraRespWaitersRef.current.capture.delete(requestId);
+              resolve(null);
+            }
+          }
+        });
+      }
 
-  useEffect(() => {
-    if (scriptError) return;
-    return installIframeZoomGuard(editorHostRef.current);
-  }, [scriptError]);
+      const ch = ooPluginChannelRef.current;
+      if (!ch || !ch.ready || ch.generation !== editorGenerationRef.current) {
+        return Promise.resolve(null);
+      }
+      const requestId = nextViewportRequestId('oo_cap');
+      return new Promise<EditorViewportSnapshot | null>((resolve) => {
+        let done = false;
+        const timer = window.setTimeout(() => {
+          if (done) return;
+          done = true;
+          ooViewportWaitersRef.current.capture.delete(requestId);
+          resolve(null);
+        }, ONLYOFFICE_VIEWPORT_CAPTURE_TIMEOUT_MS);
+        ooViewportWaitersRef.current.capture.set(requestId, (snap) => {
+          if (done) return;
+          done = true;
+          window.clearTimeout(timer);
+          resolve(snap);
+        });
+        try {
+          (ch.source as Window).postMessage(
+            {
+              type: 'oo_live_capture_viewport',
+              channelToken: ch.channelToken,
+              editorGeneration: ch.generation,
+              requestId,
+            },
+            ch.origin,
+          );
+        } catch {
+          if (!done) {
+            done = true;
+            window.clearTimeout(timer);
+            ooViewportWaitersRef.current.capture.delete(requestId);
+            resolve(null);
+          }
+        }
+      });
+    };
+    captureViewportRef.current = capture;
+    return () => {
+      if (captureViewportRef.current === capture) {
+        captureViewportRef.current = null;
+      }
+    };
+  }, [captureViewportRef, isActive, isCollabora, ooConfig.collaboraUrl]);
 
   useEffect(() => {
     setScriptError(null);
@@ -951,10 +1112,14 @@ function OnlyOfficeEmbeddedEditor({
       ? allocateEditorGenerationRef.current()
       : (editorGenerationRef.current + 1);
     editorGenerationRef.current = generation;
-    onEditorGenerationChangeRef.current?.(generation);
+    if (isActiveRef.current) {
+      onEditorGenerationChangeRef.current?.(generation);
+    }
     collaboraReadyRef.current = false;
+    readyFiredRef.current = false;
     let readyFired = false;
     let failedBeforeReady = false;
+    let disposed = false;
 
     const targetOrigin = (() => {
       try {
@@ -973,18 +1138,45 @@ function OnlyOfficeEmbeddedEditor({
     };
 
     const failCollabora = (reason: string) => {
-      if (editorGenerationRef.current !== generation || readyFired || failedBeforeReady) return;
+      if (disposed || editorGenerationRef.current !== generation || readyFired || failedBeforeReady) return;
       failedBeforeReady = true;
       clearLoadTimer();
-      if (onAutoFallbackLocal) {
-        onAutoFallbackLocal(reason);
+      if (!isActiveRef.current && typeof slot.stagingGeneration === 'number') {
+        onStagingFailedRef.current?.(slot.stagingGeneration, reason);
+        return;
+      }
+      if (onAutoFallbackLocalRef.current) {
+        onAutoFallbackLocalRef.current(reason);
       } else {
         setScriptError(reason);
       }
     };
 
+    const restoreCollaboraViewport = (snap: CollaboraViewportSnapshot): Promise<void> => {
+      const frameWin = collaboraIframeRef.current?.contentWindow;
+      if (!frameWin || disposed) return Promise.resolve();
+      const requestId = nextViewportRequestId('collab_res');
+      return new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          collaboraRespWaitersRef.current.restore.delete(requestId);
+          window.clearTimeout(timer);
+          resolve();
+        };
+        const timer = window.setTimeout(finish, COLLABORA_VIEWPORT_RESTORE_TIMEOUT_MS);
+        collaboraRespWaitersRef.current.restore.set(requestId, finish);
+        try {
+          frameWin.postMessage({ type: 'imcodes_restore_viewport', requestId, snapshot: snap }, targetOrigin);
+        } catch {
+          finish();
+        }
+      });
+    };
+
     const onWindowMessage = (event: MessageEvent) => {
-      if (editorGenerationRef.current !== generation || failedBeforeReady) return;
+      if (disposed || editorGenerationRef.current !== generation || failedBeforeReady) return;
       if (event.origin !== targetOrigin) return;
       const frameWin = collaboraIframeRef.current?.contentWindow;
       if (!frameWin || event.source !== frameWin) return;
@@ -997,7 +1189,26 @@ function OnlyOfficeEmbeddedEditor({
         }
       }
       if (!payload || typeof payload !== 'object') return;
-      const record = payload as { MessageId?: unknown; Values?: unknown };
+      const record = payload as { MessageId?: unknown; Values?: unknown; type?: unknown; requestId?: unknown; snapshot?: unknown };
+      if (record.type === 'imcodes_viewport_snapshot' && typeof record.requestId === 'string') {
+        const resolver = collaboraRespWaitersRef.current.capture.get(record.requestId);
+        if (resolver) {
+          collaboraRespWaitersRef.current.capture.delete(record.requestId);
+          const snap = record.snapshot && typeof record.snapshot === 'object'
+            ? (record.snapshot as CollaboraViewportSnapshot)
+            : null;
+          resolver(snap ? { ...snap, kind: 'collabora' } : null);
+        }
+        return;
+      }
+      if (record.type === 'imcodes_viewport_restored' && typeof record.requestId === 'string') {
+        const resolver = collaboraRespWaitersRef.current.restore.get(record.requestId);
+        if (resolver) {
+          collaboraRespWaitersRef.current.restore.delete(record.requestId);
+          resolver();
+        }
+        return;
+      }
       const values = record.Values && typeof record.Values === 'object'
         ? (record.Values as { Status?: unknown; error?: unknown; Modified?: unknown; CommandName?: unknown; success?: unknown })
         : null;
@@ -1026,7 +1237,9 @@ function OnlyOfficeEmbeddedEditor({
         return;
       }
       if (record.MessageId === 'Doc_ModifiedStatus' && typeof values?.Modified === 'boolean') {
-        onEditorStateChangeRef.current?.(values.Modified, 'collabora');
+        if (isActiveRef.current) {
+          onEditorStateChangeRef.current?.(values.Modified, 'collabora');
+        }
         return;
       }
       if (readyFired) return;
@@ -1042,34 +1255,52 @@ function OnlyOfficeEmbeddedEditor({
         || record.MessageId === 'Document_Loaded'
       ) {
         readyFired = true;
+        readyFiredRef.current = true;
         collaboraReadyRef.current = true;
         clearLoadTimer();
-        onEditorReadyRef.current?.();
-        onOnlyOfficeOpenedRef.current?.({
-          mode: modeRef.current,
-          fileType: resolvedFileType,
-        });
+        if (isActiveRef.current) {
+          onEditorReadyRef.current?.();
+          onOnlyOfficeOpenedRef.current?.({
+            mode: modeRef.current,
+            fileType: resolvedFileType,
+          });
+          return;
+        }
+        const stagingGen = slot.stagingGeneration;
+        const snap = slot.viewportToRestore;
+        if (typeof stagingGen === 'number') {
+          if (snap && snap.kind === 'collabora') {
+            void restoreCollaboraViewport(snap).then(() => {
+              if (disposed || failedBeforeReady || editorGenerationRef.current !== generation) return;
+              onStagingReadyRef.current?.(stagingGen);
+            });
+          } else {
+            onStagingReadyRef.current?.(stagingGen);
+          }
+        }
       }
     };
 
     const iframeEl = collaboraIframeRef.current;
-    saveCollaboraOnReleaseRef.current = (editorSessionToken) => {
-      if (ooConfig.editorSessionToken !== editorSessionToken) return false;
-      const frameWindow = iframeEl?.contentWindow;
-      if (!frameWindow || !readyFired) return false;
-      try {
-        frameWindow.postMessage(JSON.stringify({
-          MessageId: 'Action_Save',
-          SendTime: Date.now(),
-          Values: { DontTerminateEdit: true, DontSaveIfUnmodified: true },
-        }), targetOrigin);
-        return true;
-      } catch {
-        return false;
-      }
-    };
+    if (isActiveRef.current) {
+      saveCollaboraOnReleaseRef.current = (editorSessionToken) => {
+        if (ooConfig.editorSessionToken !== editorSessionToken) return false;
+        const frameWindow = iframeEl?.contentWindow;
+        if (!frameWindow || !readyFired) return false;
+        try {
+          frameWindow.postMessage(JSON.stringify({
+            MessageId: 'Action_Save',
+            SendTime: Date.now(),
+            Values: { DontTerminateEdit: true, DontSaveIfUnmodified: true },
+          }), targetOrigin);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+    }
     const onIframeLoad = () => {
-      if (editorGenerationRef.current !== generation || failedBeforeReady) return;
+      if (disposed || editorGenerationRef.current !== generation || failedBeforeReady) return;
       try {
         iframeEl?.contentWindow?.postMessage(
           JSON.stringify({ MessageId: 'Host_PostmessageReady', SendTime: Date.now(), Values: {} }),
@@ -1096,11 +1327,16 @@ function OnlyOfficeEmbeddedEditor({
     }
 
     return () => {
+      disposed = true;
       collaboraReadyRef.current = false;
       for (const resolve of collaboraRespWaitersRef.current.uno.values()) resolve({ ok: false, timedOut: true });
       collaboraRespWaitersRef.current.uno.clear();
       for (const resolve of collaboraRespWaitersRef.current.save.values()) resolve(false);
       collaboraRespWaitersRef.current.save.clear();
+      for (const resolve of collaboraRespWaitersRef.current.capture.values()) resolve(null);
+      collaboraRespWaitersRef.current.capture.clear();
+      for (const resolve of collaboraRespWaitersRef.current.restore.values()) resolve();
+      collaboraRespWaitersRef.current.restore.clear();
       clearLoadTimer();
       window.removeEventListener('message', onWindowMessage);
       iframeEl?.removeEventListener('load', onIframeLoad);
@@ -1113,8 +1349,11 @@ function OnlyOfficeEmbeddedEditor({
       ? allocateEditorGenerationRef.current()
       : (editorGenerationRef.current + 1);
     editorGenerationRef.current = generation;
-    onEditorGenerationChangeRef.current?.(generation);
+    if (isActiveRef.current) {
+      onEditorGenerationChangeRef.current?.(generation);
+    }
     ooPluginChannelRef.current = null;
+    readyFiredRef.current = false;
     let cancelled = false;
     let disposed = false;
     let readyFired = false;
@@ -1133,6 +1372,65 @@ function OnlyOfficeEmbeddedEditor({
       } catch { /* ignore */ }
     }
 
+    const waitForPluginReady = (): Promise<boolean> => {
+      const current = ooPluginChannelRef.current;
+      if (current && current.ready && current.generation === generation) {
+        return Promise.resolve(true);
+      }
+      return new Promise<boolean>((resolve) => {
+        let done = false;
+        const onReady = () => {
+          if (done) return;
+          done = true;
+          ooLiveReadyWaitersRef.current.delete(onReady);
+          window.clearTimeout(timer);
+          resolve(!cancelled && !disposed);
+        };
+        const timer = window.setTimeout(() => {
+          if (done) return;
+          done = true;
+          ooLiveReadyWaitersRef.current.delete(onReady);
+          resolve(false);
+        }, ONLYOFFICE_VIEWPORT_RESTORE_TIMEOUT_MS);
+        ooLiveReadyWaitersRef.current.add(onReady);
+      });
+    };
+
+    const restoreOnlyOfficeViewport = async (snap: OnlyOfficeViewportSnapshot): Promise<void> => {
+      if (!snap.sheetName && typeof snap.slideIndex !== 'number' && typeof snap.zoomPercent !== 'number') return;
+      const ready = await waitForPluginReady();
+      if (!ready || cancelled || disposed) return;
+      const ch = ooPluginChannelRef.current;
+      if (!ch || !ch.ready || ch.generation !== generation) return;
+      const requestId = nextViewportRequestId('oo_res');
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          ooViewportWaitersRef.current.restore.delete(requestId);
+          window.clearTimeout(timer);
+          resolve();
+        };
+        const timer = window.setTimeout(finish, ONLYOFFICE_VIEWPORT_RESTORE_TIMEOUT_MS);
+        ooViewportWaitersRef.current.restore.set(requestId, finish);
+        try {
+          (ch.source as Window).postMessage(
+            {
+              type: 'oo_live_restore_viewport',
+              channelToken: ch.channelToken,
+              editorGeneration: ch.generation,
+              requestId,
+              snapshot: snap,
+            },
+            ch.origin,
+          );
+        } catch {
+          finish();
+        }
+      });
+    };
+
     const onPluginMessage = (event: MessageEvent) => {
       if (cancelled || disposed || editorGenerationRef.current !== generation) return;
       if (!allowedOrigins.has(event.origin)) return;
@@ -1142,10 +1440,12 @@ function OnlyOfficeEmbeddedEditor({
         msg.type !== 'oo_live_hello'
         && msg.type !== 'oo_live_ready'
         && msg.type !== 'oo_live_ack'
+        && msg.type !== 'oo_live_viewport_snapshot'
+        && msg.type !== 'oo_live_viewport_restored'
       ) {
         return;
       }
-      if (!isActiveEditorHostDescendantSource(event.source, editorHostRef.current)) return;
+      if (!isActiveEditorHostDescendantSource(event.source, slotRootRef.current)) return;
 
       if (msg.type === 'oo_live_hello') {
         const msgDocKey = typeof msg.documentKey === 'string' ? msg.documentKey : '';
@@ -1208,6 +1508,42 @@ function OnlyOfficeEmbeddedEditor({
         const msgDocKey = typeof msg.documentKey === 'string' ? msg.documentKey : '';
         if (!expectedDocumentKey || msgDocKey !== expectedDocumentKey) return;
         ch.ready = true;
+        for (const notifyReady of Array.from(ooLiveReadyWaitersRef.current)) {
+          notifyReady();
+        }
+        return;
+      }
+
+      if (msg.type === 'oo_live_viewport_snapshot' || msg.type === 'oo_live_viewport_restored') {
+        const ch = ooPluginChannelRef.current;
+        if (
+          !ch
+          || !ch.ready
+          || ch.generation !== generation
+          || ch.source !== event.source
+          || msg.channelToken !== ch.channelToken
+          || msg.editorGeneration !== generation
+        ) {
+          return;
+        }
+        const reqId = typeof msg.requestId === 'string' ? msg.requestId : '';
+        if (!reqId) return;
+        if (msg.type === 'oo_live_viewport_snapshot') {
+          const resolver = ooViewportWaitersRef.current.capture.get(reqId);
+          if (resolver) {
+            ooViewportWaitersRef.current.capture.delete(reqId);
+            const rawSnap = msg.snapshot && typeof msg.snapshot === 'object'
+              ? (msg.snapshot as OnlyOfficeViewportSnapshot)
+              : null;
+            resolver(rawSnap ? { ...rawSnap, kind: 'onlyoffice' } : null);
+          }
+        } else {
+          const resolver = ooViewportWaitersRef.current.restore.get(reqId);
+          if (resolver) {
+            ooViewportWaitersRef.current.restore.delete(reqId);
+            resolver();
+          }
+        }
         return;
       }
 
@@ -1287,16 +1623,32 @@ function OnlyOfficeEmbeddedEditor({
                 return existingResult;
               }
               readyFired = true;
-              onEditorReadyRef.current?.();
-              onOnlyOfficeOpenedRef.current?.({
-                mode: modeRef.current,
-                fileType: ooConfig.config?.document?.fileType,
-              });
+              readyFiredRef.current = true;
+              if (isActiveRef.current) {
+                onEditorReadyRef.current?.();
+                onOnlyOfficeOpenedRef.current?.({
+                  mode: modeRef.current,
+                  fileType: ooConfig.config?.document?.fileType,
+                });
+                return existingResult;
+              }
+              const stagingGen = slot.stagingGeneration;
+              const snap = slot.viewportToRestore;
+              if (typeof stagingGen === 'number') {
+                if (snap && snap.kind === 'onlyoffice' && (snap.sheetName || typeof snap.slideIndex === 'number' || typeof snap.zoomPercent === 'number')) {
+                  void restoreOnlyOfficeViewport(snap).then(() => {
+                    if (isStaleInstance() || failedBeforeReady) return;
+                    onStagingReadyRef.current?.(stagingGen);
+                  });
+                } else {
+                  onStagingReadyRef.current?.(stagingGen);
+                }
+              }
               return existingResult;
             },
             onDocumentStateChange: (...args: unknown[]) => {
               const existingResult = prevOnDocumentStateChange?.(...args);
-              if (!isStaleInstance()) {
+              if (!isStaleInstance() && isActiveRef.current) {
                 const evt = args[0] as { data?: unknown } | boolean | undefined;
                 const modified = typeof evt === 'boolean'
                   ? evt
@@ -1308,6 +1660,9 @@ function OnlyOfficeEmbeddedEditor({
             onError: (...args: unknown[]) => {
               if (!readyFired) {
                 failedBeforeReady = true;
+                if (!isActiveRef.current && !isStaleInstance() && typeof slot.stagingGeneration === 'number') {
+                  onStagingFailedRef.current?.(slot.stagingGeneration, 'ONLYOFFICE staging error');
+                }
               }
               return prevOnError?.(...args);
             },
@@ -1328,8 +1683,12 @@ function OnlyOfficeEmbeddedEditor({
       } catch (err) {
         if (!cancelled && !disposed && editorGenerationRef.current === generation) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (onAutoFallbackLocal) {
-            onAutoFallbackLocal(msg);
+          if (!isActiveRef.current && typeof slot.stagingGeneration === 'number') {
+            onStagingFailedRef.current?.(slot.stagingGeneration, msg);
+            return;
+          }
+          if (onAutoFallbackLocalRef.current) {
+            onAutoFallbackLocalRef.current(msg);
           } else {
             setScriptError(msg);
           }
@@ -1342,6 +1701,12 @@ function OnlyOfficeEmbeddedEditor({
       disposed = true;
       window.removeEventListener('message', onPluginMessage);
       ooPluginChannelRef.current = null;
+      for (const resolve of ooLiveReadyWaitersRef.current) resolve();
+      ooLiveReadyWaitersRef.current.clear();
+      for (const resolve of ooViewportWaitersRef.current.capture.values()) resolve(null);
+      ooViewportWaitersRef.current.capture.clear();
+      for (const resolve of ooViewportWaitersRef.current.restore.values()) resolve();
+      ooViewportWaitersRef.current.restore.clear();
       for (const resolve of pendingOoLiveOpsRef.current.values()) {
         resolve({ applied: false, reason: 'editor_disposed' });
       }
@@ -1353,9 +1718,9 @@ function OnlyOfficeEmbeddedEditor({
     };
   }, [isCollabora, ooConfig, retryCount]);
 
-  if (scriptError) {
+  if (scriptError && isActive) {
     return (
-      <div style={{ padding: 16, textAlign: 'center', color: '#f87171' }} data-testid="onlyoffice-script-error">
+      <div style={{ padding: 16, textAlign: 'center', color: '#f87171', width: '100%', height: '100%' }} data-testid="onlyoffice-script-error">
         <div style={{ marginBottom: 8 }}>{t('office_preview.onlyoffice_load_failed', 'ONLYOFFICE failed to load')}: {scriptError}</div>
         <div style={{ display: 'flex', justifyContent: 'center', gap: 8 }}>
           {onFallbackLocal && (
@@ -1383,6 +1748,126 @@ function OnlyOfficeEmbeddedEditor({
       </div>
     );
   }
+
+  return (
+    <div
+      ref={slotRootRef}
+      className={`office-preview-editor-slot${isActive ? ' is-active' : ' is-staging'}`}
+      data-testid={isActive ? 'office-preview-slot-active' : 'office-preview-slot-staging'}
+      aria-hidden={isActive ? undefined : 'true'}
+      style={{
+        position: 'absolute',
+        inset: 0,
+        width: '100%',
+        height: '100%',
+        zIndex: isActive ? 2 : 1,
+        opacity: isActive ? 1 : 0,
+        pointerEvents: isActive ? 'auto' : 'none',
+      }}
+    >
+      {isCollabora && ooConfig.collaboraUrl && ooConfig.wopiAccessToken ? (
+        <div style={{ width: '100%', height: '100%' }}>
+          <iframe
+            ref={collaboraIframeRef}
+            name={collaboraFrameNameRef.current}
+            title={t('office_preview.collabora_frame_title', 'Collabora Document Editor')}
+            data-testid={isActive ? 'collabora-wopi-iframe' : 'collabora-wopi-iframe-staging'}
+            allow="clipboard-read; clipboard-write; fullscreen"
+            style={{ width: '100%', height: '100%', border: 'none', display: 'block' }}
+          />
+          <form
+            ref={collaboraFormRef}
+            method="POST"
+            action={ooConfig.collaboraUrl}
+            target={collaboraFrameNameRef.current}
+            data-testid={isActive ? 'collabora-wopi-form' : 'collabora-wopi-form-staging'}
+            style={{ display: 'none' }}
+          >
+            <input type="hidden" name="access_token" value={ooConfig.wopiAccessToken} />
+            {typeof ooConfig.wopiAccessTokenTtl === 'number' && (
+              <input type="hidden" name="access_token_ttl" value={String(ooConfig.wopiAccessTokenTtl)} />
+            )}
+          </form>
+        </div>
+      ) : (
+        <div id={holderIdRef.current} data-testid={isActive ? 'onlyoffice-editor-holder' : 'onlyoffice-editor-holder-staging'} style={{ width: '100%', height: '100%' }} />
+      )}
+    </div>
+  );
+}
+
+function OnlyOfficeEmbeddedEditor({
+  activeSlot,
+  stagingSlot,
+  mode,
+  onModeChange,
+  isFullscreen,
+  onToggleFullscreen,
+  onFallbackLocal,
+  onAutoFallbackLocal,
+  onOpenShare,
+  onOnlyOfficeOpened,
+  onEditorReady,
+  onEditorStateChange,
+  saveCollaboraOnReleaseRef,
+  allocateEditorGeneration,
+  onEditorGenerationChange,
+  liveOpHandlerRef,
+  onSendLiveAck,
+  expectedRoomId: expectedRoomIdProp,
+  expectedMountId,
+  externalUpdateBanner,
+  onReloadLatest,
+  onKeepEditing,
+  downloadUrl,
+  onDownload,
+  captureViewportRef,
+  onStagingReady,
+  onStagingFailed,
+}: {
+  activeSlot: EditorSlotEntry;
+  stagingSlot: EditorSlotEntry | null;
+  mode: 'view' | 'edit';
+  onModeChange: (next: 'view' | 'edit') => void;
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
+  onFallbackLocal?: () => void;
+  onAutoFallbackLocal?: (reason: string) => void;
+  onOpenShare?: () => void;
+  onOnlyOfficeOpened?: (info: { mode: 'view' | 'edit'; fileType?: string }) => void;
+  onEditorReady?: () => void;
+  onEditorStateChange?: (modified: boolean, engine: 'onlyoffice' | 'collabora') => void;
+  saveCollaboraOnReleaseRef: { current: ((editorSessionToken: string) => boolean) | null };
+  allocateEditorGeneration?: () => number;
+  onEditorGenerationChange?: (generation: number) => void;
+  liveOpHandlerRef?: { current: ((event: CloudDocLiveOpEvent) => void) | null };
+  onSendLiveAck?: (ack: { opId: string; editorGeneration: number; applied: boolean; reason?: string }) => void;
+  expectedRoomId?: string;
+  expectedMountId?: string;
+  externalUpdateBanner?: boolean;
+  onReloadLatest?: () => void;
+  onKeepEditing?: () => void;
+  downloadUrl?: string;
+  onDownload?: () => void;
+  captureViewportRef?: { current: (() => Promise<EditorViewportSnapshot | null>) | null };
+  onStagingReady?: (generation: number) => void;
+  onStagingFailed?: (generation: number, reason: string) => void;
+}) {
+  const { t } = useTranslation();
+  const ooConfig = activeSlot.config;
+  const editorWrapRef = useRef<HTMLDivElement | null>(null);
+  const editorHostRef = useRef<HTMLDivElement | null>(null);
+  const embeddedRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
+  const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
+  const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
+
+  useEffect(() => {
+    return observeOnlyOfficeEditorHostGeometry(editorWrapRef.current, editorHostRef.current);
+  }, [isFullscreen]);
+
+  useEffect(() => {
+    return installIframeZoomGuard(editorHostRef.current);
+  }, []);
 
   const canEdit =
     ooConfig.role === 'editor'
@@ -1681,32 +2166,41 @@ function OnlyOfficeEmbeddedEditor({
           className="office-preview-editor-host"
           data-testid="onlyoffice-editor-host"
         >
-          {isCollabora && ooConfig.collaboraUrl && ooConfig.wopiAccessToken ? (
-            <div style={{ width: '100%', height: '100%' }}>
-              <iframe
-                ref={collaboraIframeRef}
-                name={collaboraFrameNameRef.current}
-                title={t('office_preview.collabora_frame_title', 'Collabora Document Editor')}
-                data-testid="collabora-wopi-iframe"
-                allow="clipboard-read; clipboard-write; fullscreen"
-                style={{ width: '100%', height: '100%', border: 'none', display: 'block' }}
-              />
-              <form
-                ref={collaboraFormRef}
-                method="POST"
-                action={ooConfig.collaboraUrl}
-                target={collaboraFrameNameRef.current}
-                data-testid="collabora-wopi-form"
-                style={{ display: 'none' }}
-              >
-                <input type="hidden" name="access_token" value={ooConfig.wopiAccessToken} />
-                {typeof ooConfig.wopiAccessTokenTtl === 'number' && (
-                  <input type="hidden" name="access_token_ttl" value={String(ooConfig.wopiAccessTokenTtl)} />
-                )}
-              </form>
-            </div>
-          ) : (
-            <div id={holderIdRef.current} data-testid="onlyoffice-editor-holder" style={{ width: '100%', height: '100%' }} />
+          <OnlyOfficeEditorSlot
+            key={activeSlot.slotKey}
+            slot={activeSlot}
+            isActive={true}
+            mode={mode}
+            onFallbackLocal={onFallbackLocal}
+            onAutoFallbackLocal={onAutoFallbackLocal}
+            onOnlyOfficeOpened={onOnlyOfficeOpened}
+            onEditorReady={onEditorReady}
+            onEditorStateChange={onEditorStateChange}
+            saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
+            allocateEditorGeneration={allocateEditorGeneration}
+            onEditorGenerationChange={onEditorGenerationChange}
+            liveOpHandlerRef={liveOpHandlerRef}
+            onSendLiveAck={onSendLiveAck}
+            expectedRoomId={expectedRoomIdProp}
+            expectedMountId={expectedMountId}
+            captureViewportRef={captureViewportRef}
+          />
+          {stagingSlot && (
+            <OnlyOfficeEditorSlot
+              key={stagingSlot.slotKey}
+              slot={stagingSlot}
+              isActive={false}
+              mode={mode}
+              onEditorStateChange={onEditorStateChange}
+              saveCollaboraOnReleaseRef={saveCollaboraOnReleaseRef}
+              allocateEditorGeneration={allocateEditorGeneration}
+              onEditorGenerationChange={onEditorGenerationChange}
+              onSendLiveAck={onSendLiveAck}
+              expectedRoomId={expectedRoomIdProp}
+              expectedMountId={expectedMountId}
+              onStagingReady={onStagingReady}
+              onStagingFailed={onStagingFailed}
+            />
           )}
         </div>
       </div>
@@ -1793,12 +2287,67 @@ function OfficePreviewDocument({
         : `oo-mount-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   }
   const allocateLiveEditorGeneration = useCallback(() => {
-    const next = globalTaskModeStore.allocateCloudDocEditorGeneration?.()
+    return globalTaskModeStore.allocateCloudDocEditorGeneration?.()
       ?? ++liveEditorGenerationCounterRef.current;
-    liveEditorGenerationRef.current = next;
-    return next;
   }, []);
+  const [activeSlot, setActiveSlot] = useState<EditorSlotEntry | null>(null);
+  const [stagingSlot, setStagingSlot] = useState<EditorSlotEntry | null>(null);
+  const activeSlotRef = useRef<EditorSlotEntry | null>(null);
+  activeSlotRef.current = activeSlot;
+  const stagingSlotRef = useRef<EditorSlotEntry | null>(null);
+  stagingSlotRef.current = stagingSlot;
+  const slotKeyCounterRef = useRef(0);
+  const captureViewportRef = useRef<(() => Promise<EditorViewportSnapshot | null>) | null>(null);
+  const bgRefreshGenRef = useRef(0);
+  const bgRefreshAbortRef = useRef<AbortController | null>(null);
+  const inflightRevisionRef = useRef<LoadedDocRevision | null>(null);
+  const stagingTimeoutRef = useRef<number | null>(null);
+  const activeSessionRef = useRef<{ token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null>(null);
+  const stagingSessionRef = useRef<{ token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null>(null);
+
+  const releaseTrackedSession = useCallback((
+    session: { token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null,
+    allowCollaboraSave: boolean,
+  ) => {
+    if (!cloudDocId || !session?.token) return;
+    const collaboraSaving = allowCollaboraSave
+      && session.engine === 'collabora'
+      && editSyncStateRef.current === 'dirty'
+      && saveCollaboraOnReleaseRef.current?.(session.token) === true;
+    globalTaskModeStore.releaseCloudDocEditorSession?.(cloudDocId, session.token, collaboraSaving);
+    void releaseCloudDocEditorSession(cloudDocId, session.token, collaboraSaving).catch(() => {});
+  }, [cloudDocId]);
+
+  const cancelBackgroundRefresh = useCallback(() => {
+    bgRefreshGenRef.current += 1;
+    bgRefreshAbortRef.current?.abort();
+    bgRefreshAbortRef.current = null;
+    inflightRevisionRef.current = null;
+    if (stagingTimeoutRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(stagingTimeoutRef.current);
+      stagingTimeoutRef.current = null;
+    }
+    if (stagingSessionRef.current) {
+      const staleSession = stagingSessionRef.current;
+      stagingSessionRef.current = null;
+      releaseTrackedSession(staleSession, false);
+    }
+    setStagingSlot(null);
+  }, [releaseTrackedSession]);
+
+  const isAuthDeniedConfigError = useCallback((err: unknown): { denied: boolean; msg: string } => {
+    const status = err instanceof ApiError ? err.status : 0;
+    const msg = err instanceof Error ? err.message : String(err);
+    const denied = status === 401
+      || status === 403
+      || (Boolean(cloudDocId) && status === 404)
+      || (status === 0 && /\b(401|403)\b|forbidden|unauthorized|access_denied/i.test(msg));
+    return { denied, msg };
+  }, [cloudDocId]);
+
   const effectiveMode = readOnly || ooState.forceLocal ? 'view' : (ooState.config?.mode ?? mode);
+  const effectiveModeRef = useRef(effectiveMode);
+  effectiveModeRef.current = effectiveMode;
   const currentEditorSessionKey = ooState.config?.editorSessionKey ?? ooState.config?.config?.document?.key ?? '';
   const currentEditorSessionToken = effectiveMode === 'edit' ? ooState.config?.editorSessionToken ?? '' : '';
   const currentEditorRoomId = ooState.config?.editorRoomId ?? '';
@@ -1807,8 +2356,18 @@ function OfficePreviewDocument({
     hasRemoteTarget
     && !ooState.loading,
   );
+  const useOnlyOffice =
+    hasRemoteTarget &&
+    !ooState.forceLocal &&
+    ooState.config?.enabled === true &&
+    (ooState.config.engine === 'collabora'
+      ? Boolean(ooState.config.collaboraUrl && ooState.config.wopiAccessToken)
+      : Boolean(ooState.config?.config));
+  const useOnlyOfficeRef = useRef(useOnlyOffice);
+  useOnlyOfficeRef.current = useOnlyOffice;
 
   const triggerReloadLatest = useCallback(() => {
+    cancelBackgroundRefresh();
     if (docStateTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(docStateTimerRef.current);
       docStateTimerRef.current = null;
@@ -1825,6 +2384,7 @@ function OfficePreviewDocument({
       collaboraReloadTimerRef.current = null;
     }
     if (effectiveEngine === 'collabora' && typeof window !== 'undefined') {
+      setActiveSlot(null);
       setReloadingCollabora(true);
       collaboraReloadTimerRef.current = window.setTimeout(() => {
         collaboraReloadTimerRef.current = null;
@@ -1835,7 +2395,173 @@ function OfficePreviewDocument({
     }
     setReloadingCollabora(false);
     setOoRetryKey((k) => k + 1);
-  }, [effectiveEngine]);
+  }, [cancelBackgroundRefresh, effectiveEngine, effectiveMode]);
+
+  const handleStagingFailed = useCallback((generation: number, _reason: string) => {
+    if (generation !== bgRefreshGenRef.current) return;
+    triggerReloadLatest();
+  }, [triggerReloadLatest]);
+
+  const handleStagingReady = useCallback((generation: number) => {
+    if (generation !== bgRefreshGenRef.current) return;
+    const readyStaging = stagingSlotRef.current;
+    if (!readyStaging || readyStaging.stagingGeneration !== generation) return;
+    if (stagingTimeoutRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(stagingTimeoutRef.current);
+      stagingTimeoutRef.current = null;
+    }
+    if (effectiveModeRef.current === 'edit' && editSyncStateRef.current !== 'clean') {
+      if (stagingSessionRef.current) {
+        const unused = stagingSessionRef.current;
+        stagingSessionRef.current = null;
+        releaseTrackedSession(unused, false);
+      }
+      inflightRevisionRef.current = null;
+      if (readyStaging.targetRevision) {
+        pendingExternalRevisionRef.current = readyStaging.targetRevision;
+      }
+      setStagingSlot(null);
+      setExternalUpdateBanner(true);
+      return;
+    }
+
+    const previousActiveSession = activeSessionRef.current;
+    activeSessionRef.current = stagingSessionRef.current;
+    stagingSessionRef.current = null;
+
+    if (readyStaging.targetRevision) {
+      loadedRevisionRef.current = {
+        ...loadedRevisionRef.current,
+        ...readyStaging.targetRevision,
+      };
+    }
+    pendingExternalRevisionRef.current = null;
+    inflightRevisionRef.current = null;
+    setExternalUpdateBanner(false);
+    setActiveSlot({ slotKey: readyStaging.slotKey, config: readyStaging.config });
+    setStagingSlot(null);
+    setOoState({
+      loading: false,
+      config: readyStaging.config,
+      forceLocal: false,
+    });
+    if (previousActiveSession && previousActiveSession.token !== activeSessionRef.current?.token) {
+      releaseTrackedSession(previousActiveSession, false);
+    }
+  }, [releaseTrackedSession]);
+
+  const triggerBackgroundRefresh = useCallback((remote: LoadedDocRevision) => {
+    if (!hasRemoteTarget || authDeniedError || (!cloudDocId && !serverId)) {
+      triggerReloadLatest();
+      return;
+    }
+    if (inflightRevisionRef.current && !hasExternalDocRevisionChanged(inflightRevisionRef.current, remote)) {
+      return;
+    }
+    cancelBackgroundRefresh();
+    const gen = ++bgRefreshGenRef.current;
+    inflightRevisionRef.current = remote;
+    const controller = new AbortController();
+    bgRefreshAbortRef.current = controller;
+    const requestMode: 'view' | 'edit' = readOnly ? 'view' : effectiveModeRef.current;
+    const tracksEditor = Boolean(cloudDocId && !readOnly && requestMode === 'edit');
+
+    void (async () => {
+      const capturedViewport = await (captureViewportRef.current?.().catch(() => null) ?? Promise.resolve(null));
+      if (controller.signal.aborted || gen !== bgRefreshGenRef.current) return;
+
+      try {
+        const res = cloudDocId
+          ? await fetchCloudDocOnlyOfficeConfig(cloudDocId, { mode: requestMode, mobile: isMobileViewport, accountUserId })
+          : await fetchOnlyOfficeConfig(serverId!, {
+              path,
+              mode: requestMode,
+              shareToken,
+              deviceToken,
+              sessionName,
+              mobile: isMobileViewport,
+            });
+        const newSession = tracksEditor && res.editorSessionToken && (readOnly ? 'view' : res.mode) === 'edit'
+          ? { token: res.editorSessionToken, engine: res.engine }
+          : null;
+        if (controller.signal.aborted || gen !== bgRefreshGenRef.current) {
+          releaseTrackedSession(newSession, false);
+          return;
+        }
+        const resolvedUrl = res.fileUrl || res.config?.document?.url || '';
+        if (resolvedUrl) {
+          setAuthorizedFileUrl(resolvedUrl);
+        }
+        const usesEmbedded = res.enabled === true
+          && (res.engine === 'collabora'
+            ? Boolean(res.collaboraUrl && res.wopiAccessToken)
+            : Boolean(res.config));
+        if (!usesEmbedded) {
+          releaseTrackedSession(newSession, false);
+          cancelBackgroundRefresh();
+          setActiveSlot(null);
+          loadedRevisionRef.current = remote;
+          pendingExternalRevisionRef.current = null;
+          setOoState({ loading: false, config: res, forceLocal: false });
+          return;
+        }
+        if (effectiveModeRef.current === 'edit' && editSyncStateRef.current !== 'clean') {
+          releaseTrackedSession(newSession, false);
+          inflightRevisionRef.current = null;
+          pendingExternalRevisionRef.current = remote;
+          setExternalUpdateBanner(true);
+          return;
+        }
+
+        stagingSessionRef.current = newSession;
+        const nextSlotKey = ++slotKeyCounterRef.current;
+        if (typeof window !== 'undefined') {
+          stagingTimeoutRef.current = window.setTimeout(() => {
+            stagingTimeoutRef.current = null;
+            handleStagingFailed(gen, 'Background preload timed out');
+          }, COLLABORA_LOAD_TIMEOUT_MS);
+        }
+        setStagingSlot({
+          slotKey: nextSlotKey,
+          config: res,
+          stagingGeneration: gen,
+          targetRevision: remote,
+          viewportToRestore: capturedViewport,
+        });
+      } catch (err: unknown) {
+        if (controller.signal.aborted || gen !== bgRefreshGenRef.current) return;
+        const { denied, msg } = isAuthDeniedConfigError(err);
+        if (denied) {
+          cancelBackgroundRefresh();
+          setActiveSlot(null);
+          const staleActive = activeSessionRef.current;
+          activeSessionRef.current = null;
+          releaseTrackedSession(staleActive, false);
+          setAuthDeniedError(msg || 'Access denied');
+          setOoState({ loading: false, config: null, forceLocal: false });
+          return;
+        }
+        handleStagingFailed(gen, msg || 'Background preload failed');
+      }
+    })();
+  }, [
+    accountUserId,
+    authDeniedError,
+    cancelBackgroundRefresh,
+    cloudDocId,
+    deviceToken,
+    handleStagingFailed,
+    hasRemoteTarget,
+    isAuthDeniedConfigError,
+    isMobileViewport,
+    path,
+    readOnly,
+    releaseTrackedSession,
+    serverId,
+    sessionName,
+    shareToken,
+    triggerReloadLatest,
+  ]);
 
   const applyRevisionUpdate = useCallback((
     remote: LoadedDocRevision,
@@ -1882,11 +2608,15 @@ function OfficePreviewDocument({
 
     pendingExternalRevisionRef.current = remote;
     if (effectiveMode === 'view' || editSyncStateRef.current === 'clean') {
-      triggerReloadLatest();
+      if (useOnlyOfficeRef.current && activeSlotRef.current) {
+        triggerBackgroundRefresh(remote);
+      } else {
+        triggerReloadLatest();
+      }
       return;
     }
     setExternalUpdateBanner(true);
-  }, [currentEditorSessionKey, effectiveMode, triggerReloadLatest]);
+  }, [currentEditorSessionKey, effectiveMode, triggerBackgroundRefresh, triggerReloadLatest]);
 
   const runDocStateCheck = useCallback(async (options?: {
     expectedEcho?: { originEditorSessionKey: string; contentSha256: string };
@@ -1950,6 +2680,7 @@ function OfficePreviewDocument({
     return () => {
       docStateGenRef.current += 1;
       docStateAbortRef.current?.abort();
+      cancelBackgroundRefresh();
       if (docStateTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(docStateTimerRef.current);
       }
@@ -1957,7 +2688,7 @@ function OfficePreviewDocument({
         window.clearTimeout(collaboraReloadTimerRef.current);
       }
     };
-  }, []);
+  }, [cancelBackgroundRefresh]);
 
   // L1 WS subscription for Cloud Docs (GlobalTaskHub multiplex) & server_file (/api/onlyoffice/doc-ws)
   useEffect(() => {
@@ -1980,13 +2711,19 @@ function OfficePreviewDocument({
         },
         (event) => {
           if (event.type === 'doc.closed' && event.code === 4003) {
+            cancelBackgroundRefresh();
+            setActiveSlot(null);
             setAuthDeniedError(event.reason || 'Access denied');
             return;
           }
           if (event.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED) {
             if (!event.allowed) {
+              cancelBackgroundRefresh();
+              setActiveSlot(null);
               setAuthDeniedError(event.reason || 'Access denied');
             } else if (event.reason === 'role_downgraded') {
+              cancelBackgroundRefresh();
+              setActiveSlot(null);
               editSyncStateRef.current = 'clean';
               liveEditorGenerationRef.current = undefined;
               setExternalUpdateBanner(false);
@@ -2112,6 +2849,8 @@ function OfficePreviewDocument({
           ws = null;
           if (cancelled) return;
           if (ev.code === 4003) {
+            cancelBackgroundRefresh();
+            setActiveSlot(null);
             setAuthDeniedError(ev.reason || 'Access denied');
             return;
           }
@@ -2125,6 +2864,8 @@ function OfficePreviewDocument({
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          cancelBackgroundRefresh();
+          setActiveSlot(null);
           setAuthDeniedError(err.message || 'Access denied');
           return;
         }
@@ -2204,30 +2945,29 @@ function OfficePreviewDocument({
 
   // 1. When `cloudDocId` or `serverId` is provided, query ONLYOFFICE config first
   useEffect(() => {
+    cancelBackgroundRefresh();
     if (!hasRemoteTarget) {
+      setActiveSlot(null);
       setOoState({ loading: false, config: null, forceLocal: false });
       return;
     }
     if (ooState.forceLocal) {
+      setActiveSlot(null);
       setOoState((prev) => ({ ...prev, loading: false }));
       return;
     }
 
     let cancelled = false;
-    let editorSessionToken: string | undefined;
-    let editorEngine: OnlyOfficeConfigResponse['engine'];
-    let released = false;
     const tracksEditor = Boolean(cloudDocId && !readOnly && mode === 'edit');
     const release = () => {
-      if (!cloudDocId || !editorSessionToken || released) return;
-      released = true;
-      const collaboraSaving = editorEngine === 'collabora' && editSyncStateRef.current === 'dirty'
-        && saveCollaboraOnReleaseRef.current?.(editorSessionToken) === true;
-      globalTaskModeStore.releaseCloudDocEditorSession?.(cloudDocId, editorSessionToken, collaboraSaving);
-      void releaseCloudDocEditorSession(cloudDocId, editorSessionToken, collaboraSaving).catch(() => {});
+      const current = activeSessionRef.current;
+      if (!current) return;
+      activeSessionRef.current = null;
+      releaseTrackedSession(current, true);
     };
     const onPageLeaving = () => {
       cancelled = true;
+      cancelBackgroundRefresh();
       release();
     };
     const onPageShow = (event: PageTransitionEvent) => {
@@ -2239,6 +2979,7 @@ function OfficePreviewDocument({
       window.addEventListener('pageshow', onPageShow);
     }
     liveEditorGenerationRef.current = undefined;
+    setActiveSlot(null);
     setOoState((prev) => ({ ...prev, loading: true }));
     setAuthDeniedError(null);
     setOoConfigError(null);
@@ -2256,8 +2997,9 @@ function OfficePreviewDocument({
 
     requestPromise
       .then(async (res) => {
-        if (tracksEditor) editorSessionToken = res.editorSessionToken;
-        editorEngine = res.engine;
+        if (tracksEditor && res.editorSessionToken) {
+          activeSessionRef.current = { token: res.editorSessionToken, engine: res.engine };
+        }
         if (cancelled) {
           release();
           return;
@@ -2274,7 +3016,10 @@ function OfficePreviewDocument({
             // Fall through with empty resolvedUrl -> bounded error if local preview lacks source
           }
         }
-        if (cancelled) return;
+        if (cancelled) {
+          release();
+          return;
+        }
         if (resolvedUrl) {
           setAuthorizedFileUrl(resolvedUrl);
         }
@@ -2288,6 +3033,7 @@ function OfficePreviewDocument({
         if (!usesEmbedded || resolvedConfigMode === 'view') release();
         editSyncStateRef.current = resolvedConfigMode === 'view' || !usesEmbedded ? 'clean' : 'unknown';
         setExternalUpdateBanner(false);
+        setActiveSlot(usesEmbedded ? { slotKey: ++slotKeyCounterRef.current, config: res } : null);
         setOoState({
           loading: false,
           config: res,
@@ -2296,14 +3042,9 @@ function OfficePreviewDocument({
       })
       .catch((err: unknown) => {
         if (cancelled) return;
-        const status = err instanceof ApiError ? err.status : 0;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          status === 401 ||
-          status === 403 ||
-          (Boolean(cloudDocId) && status === 404) ||
-          (status === 0 && /\b(401|403)\b|forbidden|unauthorized|access_denied/i.test(msg))
-        ) {
+        const { denied, msg } = isAuthDeniedConfigError(err);
+        if (denied) {
+          setActiveSlot(null);
           setAuthDeniedError(msg || 'Access denied');
           setOoState({
             loading: false,
@@ -2313,6 +3054,7 @@ function OfficePreviewDocument({
           return;
         }
         setOoConfigError(msg || null);
+        setActiveSlot(null);
         // A missing/disabled ONLYOFFICE route is not a document permission
         // denial. Fall back on 404 as on 5xx/network errors; the authenticated
         // document download still enforces its own access checks. Structured
@@ -2326,6 +3068,7 @@ function OfficePreviewDocument({
 
     return () => {
       cancelled = true;
+      cancelBackgroundRefresh();
       if (tracksEditor) {
         window.removeEventListener('pagehide', onPageLeaving);
         window.removeEventListener('beforeunload', onPageLeaving);
@@ -2333,15 +3076,7 @@ function OfficePreviewDocument({
       }
       release();
     };
-  }, [hasRemoteTarget, cloudDocId, serverId, path, mode, shareToken, deviceToken, sessionName, accountUserId, readOnly, ooState.forceLocal, ooRetryKey, isMobileViewport]);
-
-  const useOnlyOffice =
-    hasRemoteTarget &&
-    !ooState.forceLocal &&
-    ooState.config?.enabled === true &&
-    (ooState.config.engine === 'collabora'
-      ? Boolean(ooState.config.collaboraUrl && ooState.config.wopiAccessToken)
-      : Boolean(ooState.config?.config));
+  }, [hasRemoteTarget, cloudDocId, serverId, path, mode, shareToken, deviceToken, sessionName, accountUserId, readOnly, ooState.forceLocal, ooRetryKey, isMobileViewport, cancelBackgroundRefresh, isAuthDeniedConfigError, releaseTrackedSession]);
 
   const effectiveSrcUrl =
     authorizedFileUrl ||
@@ -2395,10 +3130,11 @@ function OfficePreviewDocument({
       }
     : undefined;
 
-  if (useOnlyOffice && ooState.config) {
+  if (useOnlyOffice && ooState.config && activeSlot) {
     return (
       <OnlyOfficeEmbeddedEditor
-        ooConfig={ooState.config}
+        activeSlot={activeSlot}
+        stagingSlot={stagingSlot}
         mode={readOnly ? 'view' : ooState.config.mode}
         onModeChange={(nextMode) => {
           if (!readOnly) setMode(nextMode);
@@ -2470,6 +3206,9 @@ function OfficePreviewDocument({
         }}
         downloadUrl={handleCloudDocDownload ? undefined : effectiveSrcUrl}
         onDownload={handleCloudDocDownload}
+        captureViewportRef={captureViewportRef}
+        onStagingReady={handleStagingReady}
+        onStagingFailed={handleStagingFailed}
       />
     );
   }

@@ -359,6 +359,7 @@ describe('Phase 2 Cloud Docs L2 safe gate, XLSX cell reader, plugin security & E
       };
       const listeners: Array<(ev: { origin: string; source: unknown; data: unknown }) => void> = [];
       const setCellCalls: Array<{ sheet: string; cell: string; value: unknown }> = [];
+      const viewportOps: string[] = [];
       const fakeAsc = {
         scope: {} as Record<string, unknown>,
         plugin: {
@@ -371,12 +372,26 @@ describe('Phase 2 Cloud Docs L2 safe gate, XLSX cell reader, plugin security & E
             }
             const origApi = (globalThis as Record<string, unknown>).Api;
             (globalThis as Record<string, unknown>).Api = {
+              GetZoom: () => 135,
+              SetZoom: (z: number) => {
+                viewportOps.push(`SetZoom:${z}`);
+              },
+              GetActiveSheet: () => ({
+                GetName: () => 'Q2',
+                GetActiveCell: () => ({ GetAddress: () => 'D18' }),
+              }),
               GetSheet: (name: string) =>
-                name === 'Sheet1'
+                name === 'Sheet1' || name === 'Q2'
                   ? {
+                      SetActive: () => {
+                        viewportOps.push(`SetActive:${name}`);
+                      },
                       GetRange: (cell: string) => ({
                         SetValue: (value: unknown) => {
                           setCellCalls.push({ sheet: name, cell, value });
+                        },
+                        Select: () => {
+                          viewportOps.push(`Select:${name}:${cell}`);
                         },
                       }),
                     }
@@ -415,6 +430,7 @@ describe('Phase 2 Cloud Docs L2 safe gate, XLSX cell reader, plugin security & E
         hostWin,
         listeners,
         setCellCalls,
+        viewportOps,
         triggerInit: () => fakeAsc.plugin.init?.(),
       };
     };
@@ -505,6 +521,72 @@ describe('Phase 2 Cloud Docs L2 safe gate, XLSX cell reader, plugin security & E
         applied: true,
         reason: undefined,
       },
+    ]);
+
+    // Viewport capture & restore (zoom + sheet + cell) enforce channelToken/origin binding and ignore invalid zoom
+    for (const l of validCtx.listeners) {
+      l({
+        origin: 'https://app.im.codes',
+        source: validCtx.hostWin,
+        data: {
+          type: 'oo_live_capture_viewport',
+          channelToken: 'tok1',
+          editorGeneration: 1,
+          requestId: 'vp_cap_1',
+        },
+      });
+      l({
+        origin: 'https://app.im.codes',
+        source: validCtx.hostWin,
+        data: {
+          type: 'oo_live_restore_viewport',
+          channelToken: 'tok1',
+          editorGeneration: 1,
+          requestId: 'vp_res_1',
+          snapshot: { sheetName: 'Q2', cellRef: 'D18', zoomPercent: 135 },
+        },
+      });
+      l({
+        origin: 'https://app.im.codes',
+        source: validCtx.hostWin,
+        data: {
+          type: 'oo_live_restore_viewport',
+          channelToken: 'tok1',
+          editorGeneration: 1,
+          requestId: 'vp_res_bad_zoom',
+          snapshot: { sheetName: 'Q2', cellRef: 'D18', zoomPercent: 99999 },
+        },
+      });
+    }
+    expect(validCtx.parentMessages.slice(5)).toEqual([
+      {
+        type: 'oo_live_viewport_snapshot',
+        channelToken: 'tok1',
+        editorGeneration: 1,
+        requestId: 'vp_cap_1',
+        snapshot: { kind: 'onlyoffice', sheetName: 'Q2', cellRef: 'D18', zoomPercent: 135 },
+      },
+      {
+        type: 'oo_live_viewport_restored',
+        channelToken: 'tok1',
+        editorGeneration: 1,
+        requestId: 'vp_res_1',
+        restored: true,
+      },
+      {
+        type: 'oo_live_viewport_restored',
+        channelToken: 'tok1',
+        editorGeneration: 1,
+        requestId: 'vp_res_bad_zoom',
+        restored: true,
+      },
+    ]);
+    expect(validCtx.viewportOps).toEqual([
+      'SetZoom:135',
+      'SetActive:Q2',
+      'Select:Q2:D18',
+      'SetActive:Q2',
+      'Select:Q2:D18',
     ]);
 
     // Missing callCommand callback result MUST NOT emit rejected_before_apply (must keep outcome_unknown via plugin_callback_missing_result)
