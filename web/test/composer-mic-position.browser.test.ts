@@ -590,6 +590,87 @@ describe('Composer mic stationary geometry in real Chromium', () => {
         expect(expandedVoiceSendOnly.mic.bottom).toBeLessThanOrEqual(expandedVoiceSendOnly.sendRect.top + 0.5);
         expect(expandedVoiceSendOnly.sendRect.bottom).toBeLessThanOrEqual(expandedVoiceSendOnly.composerRect.bottom + 0.5);
       }
+
+      // 7. Short keyboard-compressed visual viewport (--sat: 47px, --vvh: 200/220/250px) with full 5-button expanded stack:
+      //    composer bottom MUST stay above --vvh, all 5 buttons fit inside composer without clipping, Voice top, Send bottom,
+      //    single-column padding-right <= 56px, and upload menu remains unclipped (overflow: visible).
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.setContent(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body>
+  <div id="app">
+    <div class="layout" data-testid="shell">
+      <main class="main">
+        <div class="controls-wrapper controls-wrapper-mobile-expanded">
+          <div class="controls" data-testid="controls">
+            <div class="controls-composer controls-composer-with-trailing controls-composer-with-send-compact controls-composer-mobile-expanded" data-testid="composer">
+              <div class="controls-input controls-input-with-trailing controls-input-with-trailing-5" data-testid="input" contenteditable="true" role="textbox">line 1\nline 2</div>
+              <div class="controls-composer-trailing-actions" data-testid="trailing">
+                <button type="button" class="btn btn-voice btn-voice-embedded btn-voice-embedded-compact" data-testid="mob-mic">M</button>
+                <button type="button" class="btn btn-paste-embedded" data-testid="mob-paste"></button>
+                <div class="composer-upload-menu-anchor composer-upload-split" data-testid="embedded-split">
+                  <button type="button" class="btn btn-voice btn-attachment-embedded composer-upload-trigger" data-testid="split-direct">📎</button>
+                  <button type="button" class="btn btn-voice btn-attachment-embedded composer-upload-trigger" data-testid="split-relay"><svg class="composer-upload-relay-icon" viewBox="0 0 20 20"></svg></button>
+                  <div class="composer-upload-menu" data-testid="upload-menu"><button type="button">Upload</button></div>
+                </div>
+                <button type="button" class="btn btn-primary btn-send-embedded-compact" data-testid="mob-send">↑</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>`);
+      await page.addStyleTag({ content: css });
+      for (const vvh of [200, 220, 250]) {
+        const metrics = await page.evaluate((visualHeight) => {
+          document.documentElement.style.setProperty('--sat', '47px');
+          document.documentElement.style.setProperty('--vvh', `${visualHeight}px`);
+          const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          const menu = document.querySelector('[data-testid="upload-menu"]') as HTMLElement;
+          const composerRect = composer.getBoundingClientRect();
+          const inputRect = input.getBoundingClientRect();
+          const trailingRect = trailing.getBoundingClientRect();
+          const menuRect = menu.getBoundingClientRect();
+          const mic = document.querySelector('[data-testid="mob-mic"]')!.getBoundingClientRect();
+          const paste = document.querySelector('[data-testid="mob-paste"]')!.getBoundingClientRect();
+          const direct = document.querySelector('[data-testid="split-direct"]')!.getBoundingClientRect();
+          const relay = document.querySelector('[data-testid="split-relay"]')!.getBoundingClientRect();
+          const send = document.querySelector('[data-testid="mob-send"]')!.getBoundingClientRect();
+          return {
+            composerRect,
+            menuWidth: menuRect.width,
+            trailingOverflowY: getComputedStyle(trailing).overflowY,
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: inputRect.right - trailingRect.left,
+            buttons: [mic, paste, direct, relay, send],
+          };
+        }, vvh);
+        expect(metrics.composerRect.bottom, `vvh=${vvh} composer bottom <= vvh`).toBeLessThanOrEqual(vvh + 0.5);
+        expect(metrics.paddingRight, `vvh=${vvh} padding-right <= 56`).toBeLessThanOrEqual(56);
+        expect(metrics.paddingRight, `vvh=${vvh} padding-right covers trailing`).toBeGreaterThanOrEqual(metrics.neededRight);
+        expect(metrics.trailingOverflowY, `vvh=${vvh} overflowY visible for upload menu`).toBe('visible');
+        expect(metrics.menuWidth, `vvh=${vvh} upload menu unclipped`).toBeGreaterThanOrEqual(168);
+        for (let i = 0; i < metrics.buttons.length; i += 1) {
+          const btn = metrics.buttons[i]!;
+          expect(btn.top, `vvh=${vvh} btn[${i}] top >= composer top`).toBeGreaterThanOrEqual(metrics.composerRect.top - 0.5);
+          expect(btn.bottom, `vvh=${vvh} btn[${i}] bottom <= composer bottom`).toBeLessThanOrEqual(metrics.composerRect.bottom + 0.5);
+          expect(btn.bottom, `vvh=${vvh} btn[${i}] bottom <= vvh`).toBeLessThanOrEqual(vvh + 0.5);
+          if (i > 0) {
+            expect(metrics.buttons[i - 1]!.bottom, `vvh=${vvh} btn[${i - 1}] above btn[${i}]`).toBeLessThanOrEqual(btn.top + 0.5);
+          }
+        }
+        if (vvh === 250) {
+          expect(Math.round(metrics.buttons[0]!.height)).toBe(30);
+          expect(Math.round(metrics.buttons[4]!.height)).toBe(30);
+          expect(Math.round(metrics.buttons[2]!.height)).toBe(26);
+        }
+      }
     } finally {
       await browser.close();
     }

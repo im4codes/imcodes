@@ -3730,8 +3730,12 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     right: 8px;
     width: calc(var(--imcodes-ui-vw, 100vw) - 16px);
     box-sizing: border-box;
-    height: calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - 16px);
-    min-height: 168px;
+    --expanded-h: calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - 16px);
+    --expanded-trailing-inset-y: clamp(4px, calc((var(--expanded-h) - 128px) * 0.2), 10px);
+    --expanded-trailing-gap: clamp(2px, calc((var(--expanded-h) - 128px) * 0.08), 4px);
+    --expanded-trailing-btn: clamp(18px, calc((var(--expanded-h) - 10px) * 0.175), 30px);
+    --expanded-trailing-split-btn: clamp(16px, calc((var(--expanded-h) - 10px) * 0.155), 26px);
+    height: var(--expanded-h);
     z-index: 4100;
     background: linear-gradient(180deg, rgba(17,27,45,0.98), rgba(8,13,22,0.98));
     border: 1px solid rgba(34,211,238,0.28);
@@ -3961,11 +3965,11 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     flex-direction: column;
     justify-content: flex-start;
     align-items: center;
-    top: 10px;
-    bottom: 10px;
+    top: var(--expanded-trailing-inset-y, 10px);
+    bottom: var(--expanded-trailing-inset-y, 10px);
     right: 10px;
     transform: none;
-    gap: 4px;
+    gap: var(--expanded-trailing-gap, 4px);
   }
   .composer-upload-menu {
     left: auto;
@@ -3988,9 +3992,10 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   .controls-composer-mobile-expanded .btn-voice-embedded,
   .controls-composer-mobile-expanded .btn-attachment-embedded,
   .controls-composer-mobile-expanded .btn-paste-embedded {
-    width: 30px;
-    height: 30px;
-    min-width: 30px;
+    width: var(--expanded-trailing-btn, 30px);
+    height: var(--expanded-trailing-btn, 30px);
+    min-width: var(--expanded-trailing-btn, 30px);
+    min-height: 0;
     border-radius: 999px;
     align-self: center;
   }
@@ -3999,13 +4004,13 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     align-items: center;
     align-self: center;
     min-height: 0;
-    gap: 4px;
+    gap: var(--expanded-trailing-gap, 4px);
   }
   .controls-composer-mobile-expanded .controls-composer-trailing-actions .composer-upload-split > .btn-attachment-embedded {
-    width: 26px;
-    height: 26px;
-    min-width: 26px;
-    min-height: 26px;
+    width: var(--expanded-trailing-split-btn, 26px);
+    height: var(--expanded-trailing-split-btn, 26px);
+    min-width: var(--expanded-trailing-split-btn, 26px);
+    min-height: var(--expanded-trailing-split-btn, 26px);
     padding: 0;
     font-size: 13px;
     align-self: center;
@@ -4015,15 +4020,17 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     height: 14px;
   }
   .controls-composer-mobile-expanded .btn-voice.btn-voice-embedded-compact {
-    width: 30px;
-    height: 30px;
-    min-width: 30px;
+    width: var(--expanded-trailing-btn, 30px);
+    height: var(--expanded-trailing-btn, 30px);
+    min-width: var(--expanded-trailing-btn, 30px);
+    min-height: 0;
     align-self: center;
   }
   .controls-composer-mobile-expanded .btn.btn-primary.btn-send-embedded-compact {
-    width: 30px;
-    height: 30px;
-    min-width: 30px;
+    width: var(--expanded-trailing-btn, 30px);
+    height: var(--expanded-trailing-btn, 30px);
+    min-width: var(--expanded-trailing-btn, 30px);
+    min-height: 0;
     align-self: center;
     margin-top: auto;
   }
