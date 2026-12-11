@@ -3121,6 +3121,7 @@ describe('summarizeTaskSummaryViaNativePro', () => {
         },
       },
     });
+    expect(await isNativeProUnlocked()).toBe(true);
 
     // Active low + queued low -> high-priority prewarm jumps ahead of queued low.
     const activeLow = summarizeTaskSummaryViaNativePro(
@@ -3173,5 +3174,95 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     await vi.waitFor(() => expect(callOrder.filter((id) => id === 'tsk_pw_retry')).toHaveLength(2));
     resolvers.get('tsk_pw_retry')!({ summary: 'AI:recovered-after-cooldown', summarized: true });
     await vi.waitFor(() => expect(getCachedNativeProTaskSummary(retryArgs)).toBe('AI:recovered-after-cooldown'));
+  });
+
+  it('aborts queued prewarm when Pro is revoked mid-wait while holding running physical slot until settle, and fails closed on unknown status', async () => {
+    const calls: string[] = [];
+    const resolvers = new Map<string, (res: { summary?: string; summarized?: boolean }) => void>();
+    const summarizeTaskSummary = vi.fn((args: { taskId: string }) => {
+      calls.push(args.taskId);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        resolvers.set(args.taskId, resolve);
+      });
+    });
+
+    // 1. Unknown/unexplicit entitlement (`{ verified: true }`) fails closed even when called directly.
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+    prewarmNativeProTaskSummary({
+      taskId: 'tsk_unknown_status',
+      title: 'Unknown',
+      rawText: 'Unknown status must fail closed',
+      status: 'rework',
+      round: 1,
+      locale: 'en-US',
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+
+    // 2. Unlocked -> A holds serial slot, B queues, Pro revoked mid-wait, A settles -> only A invoked native!
+    resetNativeProTaskSummaryCacheForTesting();
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+    expect(await isNativeProUnlocked()).toBe(true);
+
+    const argsA = {
+      taskId: 'tsk_slot_A',
+      title: 'Slot A',
+      rawText: 'Task A holds serial slot',
+      status: 'rework',
+      round: 1,
+      locale: 'en-US',
+    };
+    const argsB = {
+      taskId: 'tsk_queued_B',
+      title: 'Queued B',
+      rawText: 'Task B queued behind A',
+      status: 'rework',
+      round: 1,
+      locale: 'en-US',
+    };
+
+    prewarmNativeProTaskSummary(argsA);
+    await vi.waitFor(() => expect(calls).toEqual(['tsk_slot_A']));
+
+    prewarmNativeProTaskSummary(argsB);
+    await Promise.resolve();
+
+    // Revoke Pro while B is waiting on A's occupied serial slot.
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+      detail: { unlocked: false, active: false },
+    }));
+
+    // Physical slot remains held by A until A settles (non-prewarm serial caller cannot overlap A).
+    const serialCheckC = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_after_C', title: 'After C', rawText: 'Task C waits for A' },
+      { serial: true },
+    );
+    await Promise.resolve();
+    expect(calls).toEqual(['tsk_slot_A']);
+
+    // Release A -> B was aborted on revocation and NEVER invokes native; C acquires slot cleanly.
+    resolvers.get('tsk_slot_A')!({ summary: 'AI:slot-A', summarized: true });
+    await vi.waitFor(() => expect(calls).toEqual(['tsk_slot_A', 'tsk_after_C']));
+    resolvers.get('tsk_after_C')!({ summary: 'AI:after-C', summarized: true });
+    expect(await serialCheckC).toEqual({ summary: 'AI:after-C', summarized: true });
+    expect(calls).not.toContain('tsk_queued_B');
+    expect(getCachedNativeProTaskSummary(argsB)).toBeNull();
   });
 });

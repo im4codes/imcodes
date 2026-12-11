@@ -248,6 +248,18 @@ let cachedProUnlockedState: { plugin: NativeProPluginContract | null; unlocked: 
 };
 let entitlementStateGeneration = 0;
 let entitlementCacheListenerAttached = false;
+const activePrewarmControllers = new Set<AbortController>();
+
+function abortActivePrewarms(): void {
+  for (const controller of [...activePrewarmControllers]) {
+    try {
+      controller.abort();
+    } catch {
+      // Isolate abort listener errors.
+    }
+  }
+  activePrewarmControllers.clear();
+}
 
 function ensureEntitlementCacheListener(): void {
   if (entitlementCacheListenerAttached || typeof window === 'undefined') return;
@@ -258,12 +270,16 @@ function ensureEntitlementCacheListener(): void {
     const plugin = getNativeProPlugin();
     if (!plugin) {
       cachedProUnlockedState = { plugin: null, unlocked: false };
+      abortActivePrewarms();
       return;
     }
     if (detail && (typeof detail.unlocked === 'boolean' || typeof detail.active === 'boolean')) {
-      cachedProUnlockedState = { plugin, unlocked: resolveProUnlockedFromPayload(detail) };
+      const unlocked = resolveProUnlockedFromPayload(detail);
+      cachedProUnlockedState = { plugin, unlocked };
+      if (!unlocked) abortActivePrewarms();
     } else {
       cachedProUnlockedState = { plugin, unlocked: null };
+      abortActivePrewarms();
     }
   });
 }
@@ -321,6 +337,7 @@ export async function getNativeProStatus(): Promise<NativeProStatus> {
     }
     const unlocked = resolveProUnlockedFromPayload(res);
     cachedProUnlockedState = { plugin: requestPlugin, unlocked };
+    if (!unlocked) abortActivePrewarms();
     const verified = res.verified === true;
     const isTrialEligible = res.isTrialEligible === true;
     const trialPeriodLabel = typeof res.trialPeriodLabel === 'string' && res.trialPeriodLabel.trim()
@@ -634,6 +651,7 @@ function clearTaskSummaryState(): void {
   taskSummaryCacheListeners.clear();
   entitlementStateGeneration += 1;
   cachedProUnlockedState = { plugin: null, unlocked: null };
+  abortActivePrewarms();
   for (const hook of taskSummaryResetHooks) {
     try {
       hook();
@@ -998,12 +1016,19 @@ export function subscribeNativeProTaskSummaryCache(listener: () => void): () => 
   };
 }
 
-export function prewarmNativeProTaskSummary(args: NativeProTaskSummaryArgs): void {
-  const cleaned = cleanGlobalTaskCardSummary(args.rawText);
-  if (!cleaned) return;
-  const plugin = getNativeProPlugin();
-  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') return;
-  if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === false) return;
+function dispatchPrewarmForPlugin(
+  args: NativeProTaskSummaryArgs,
+  plugin: NativeProPluginContract,
+  reqGen: number,
+): void {
+  if (
+    getNativeProPlugin() !== plugin
+    || entitlementStateGeneration !== reqGen
+    || cachedProUnlockedState.plugin !== plugin
+    || cachedProUnlockedState.unlocked !== true
+  ) {
+    return;
+  }
   const scope = ensureTaskSummaryPluginScope(plugin);
   const key = buildTaskSummaryFingerprint(args);
   if (scope.cache.has(key) || scope.inFlight.has(key) || scope.nativeInFlight.has(key)) return;
@@ -1012,7 +1037,40 @@ export function prewarmNativeProTaskSummary(args: NativeProTaskSummaryArgs): voi
     if (Date.now() < cooldownUntil) return;
     scope.cooldown.delete(key);
   }
-  void summarizeTaskSummaryViaNativePro(args, { serial: true, priority: 'high' }).catch(() => {});
+  const controller = new AbortController();
+  activePrewarmControllers.add(controller);
+  void summarizeTaskSummaryViaNativePro(args, {
+    serial: true,
+    priority: 'high',
+    signal: controller.signal,
+    shouldStart: () => (
+      !controller.signal.aborted
+      && getNativeProPlugin() === plugin
+      && entitlementStateGeneration === reqGen
+      && cachedProUnlockedState.plugin === plugin
+      && cachedProUnlockedState.unlocked === true
+    ),
+  }).catch(() => {}).finally(() => {
+    activePrewarmControllers.delete(controller);
+  });
+}
+
+export function prewarmNativeProTaskSummary(args: NativeProTaskSummaryArgs): void {
+  const cleaned = cleanGlobalTaskCardSummary(args.rawText);
+  if (!cleaned) return;
+  ensureEntitlementCacheListener();
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') return;
+  if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === false) return;
+  const reqGen = entitlementStateGeneration;
+  if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === true) {
+    dispatchPrewarmForPlugin(args, plugin, reqGen);
+    return;
+  }
+  void isNativeProUnlocked().then((unlocked) => {
+    if (!unlocked || getNativeProPlugin() !== plugin || entitlementStateGeneration !== reqGen) return;
+    dispatchPrewarmForPlugin(args, plugin, reqGen);
+  }).catch(() => {});
 }
 
 export function buildLiveOverviewFingerprint(
