@@ -415,4 +415,86 @@ describe('Human user message right-alignment in virtualized and non-virtualized 
     expect(recoveredBadges[0].querySelector('.chat-path-link')?.textContent).toBe('real file (1).mp4');
     expect(unclosedBubble.textContent).toContain('#1:(oops unclosed');
   });
+
+  it('keeps extensionless relative paths and bare spaced filenames as attachments, and protects embedded IDs/URLs inside attachment paths', async () => {
+    const { fireEvent } = await import('@testing-library/preact');
+    const ws = {
+      fsReadFile: vi.fn(() => 'read-relative-image'),
+      onMessage: vi.fn(() => () => undefined),
+    };
+    const onCloudDocClick = vi.fn();
+    const onPreviewFile = vi.fn();
+    const events = [
+      makeMessage({
+        text: '#1:(docs/README) #2:(My Photo 1.png) #3:(ScreenRecording_12-12-2026 04-32-07_1.mp4)',
+      }),
+      makeMessage({
+        text: '#1:(/tmp/cdoc_890e0a3b8f45450cbc58 notes.pdf) #2:(/tmp/icon@2x.png) #3:(/tmp/^^1234567890 notes.mp4) [CloudDoc: Spec.md | id=cdoc_11111111111111111111]',
+      }),
+      makeMessage({
+        text: '#1:(console.log) #2:(google.com) https://example.com/#1:(/a/b.mp4)',
+      }),
+    ];
+
+    const { container } = render(
+      <ChatView
+        events={events}
+        loading={false}
+        hasOlderHistory={false}
+        sessionId="s_relative_and_embedded_ids"
+        serverId="srv-1"
+        ws={ws as any}
+        onCloudDocClick={onCloudDocClick}
+        onPreviewFile={onPreviewFile}
+      />,
+    );
+
+    const userBubbles = container.querySelectorAll('.chat-user.chat-user-origin-user');
+    expect(userBubbles).toHaveLength(3);
+
+    // 1. Extensionless historical relative path (#1 docs/README), bare spaced image (#2 My Photo 1.png), and bare spaced video (#3)
+    const relBubble = userBubbles[0];
+    expect(relBubble.querySelectorAll('.chat-user-media-pane .chat-local-image-preview')).toHaveLength(1);
+    const relImgCaption = relBubble.querySelector('.chat-local-image-preview-caption .chat-path-actions-badge');
+    expect(relImgCaption?.querySelector('.chat-path-badge-index')?.textContent).toBe('#2');
+    expect(relImgCaption?.querySelector('.chat-path-link')?.textContent).toBe('My Photo 1.png');
+
+    const relTextBadges = Array.from(relBubble.querySelectorAll('.chat-user-text-pane .chat-path-actions-badge'));
+    expect(relTextBadges).toHaveLength(2);
+    expect(relTextBadges[0].querySelector('.chat-path-badge-index')?.textContent).toBe('#1');
+    expect(relTextBadges[0].querySelector('.chat-path-link')?.textContent).toBe('README');
+    expect(relTextBadges[0].querySelector('.chat-path-link')?.getAttribute('title')).toBe('docs/README');
+    expect(relTextBadges[0].querySelector('[data-file-icon="file"]')).toBeTruthy();
+    expect(relTextBadges[1].querySelector('.chat-path-badge-index')?.textContent).toBe('#3');
+    expect(relTextBadges[1].querySelector('.chat-path-link')?.textContent).toBe('ScreenRecording_12-12-2026 04-32-07_1.mp4');
+    expect(relTextBadges[1].querySelector('[data-file-icon="video"]')).toBeTruthy();
+
+    // 2. Embedded cdoc_ / @ / ^^ IDs inside #N:(path) are NOT split into CloudDoc/RemoteDesktop chips, while standalone CloudDoc still works
+    const idBubble = userBubbles[1];
+    const idTextBadges = Array.from(idBubble.querySelectorAll('.chat-user-text-pane .chat-path-actions-badge'));
+    expect(idTextBadges).toHaveLength(2);
+    expect(idTextBadges[0].querySelector('.chat-path-badge-index')?.textContent).toBe('#1');
+    expect(idTextBadges[0].querySelector('.chat-path-link')?.textContent).toBe('cdoc_890e0a3b8f45450cbc58 notes.pdf');
+    expect(idTextBadges[0].querySelector('.chat-path-link')?.getAttribute('title')).toBe('/tmp/cdoc_890e0a3b8f45450cbc58 notes.pdf');
+    expect(idTextBadges[0].querySelector('[data-file-icon="pdf"]')).toBeTruthy();
+    expect(idTextBadges[1].querySelector('.chat-path-badge-index')?.textContent).toBe('#3');
+    expect(idTextBadges[1].querySelector('.chat-path-link')?.textContent).toBe('^^1234567890 notes.mp4');
+    expect(idTextBadges[1].querySelector('[data-file-icon="video"]')).toBeTruthy();
+    const idImgCaption = idBubble.querySelector('.chat-local-image-preview-caption .chat-path-actions-badge');
+    expect(idImgCaption?.querySelector('.chat-path-badge-index')?.textContent).toBe('#2');
+    expect(idImgCaption?.querySelector('.chat-path-link')?.textContent).toBe('icon@2x.png');
+    expect(idBubble.textContent).not.toContain('/tmp/');
+
+    const cloudDocChips = idBubble.querySelectorAll('[data-cloud-doc-id]');
+    expect(cloudDocChips).toHaveLength(1);
+    expect(cloudDocChips[0].getAttribute('data-cloud-doc-id')).toBe('cdoc_11111111111111111111');
+    fireEvent.click(cloudDocChips[0]);
+    expect(onCloudDocClick).toHaveBeenCalledWith('cdoc_11111111111111111111');
+
+    // 3. Code globals, web domains, and URLs containing #1:(/...) never become local attachment badges
+    const guardBubble = userBubbles[2];
+    expect(guardBubble.querySelectorAll('.chat-path-actions-badge')).toHaveLength(0);
+    expect(guardBubble.textContent).toContain('#1:(console.log)');
+    expect(guardBubble.textContent).toContain('#2:(google.com)');
+  });
 });

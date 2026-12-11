@@ -9240,11 +9240,33 @@ html.pro-unlocked .login-brand-logo {
   .chat-top-actions { top: 5px; right: 6px; gap: 5px; }
   .chat-sdk-agents-toggle { max-width: 112px; }
 }
-.chat-attachment-row { display: inline-flex; align-items: center; gap: 4px; margin-top: 4px; }
+.chat-attachment-row { display: inline-flex; align-items: center; gap: 4px; margin-top: 4px; max-width: 100%; }
 .chat-attachment-dl { background: #172337; border: 1px solid #334155; border-radius: 6px; color: #94a3b8; padding: 3px 8px; font-size: 12px; cursor: pointer; text-align: left; }
 .chat-attachment-dl:hover { color: #e2e8f0; border-color: #475569; }
 .chat-attachment-dl-btn { background: #172337; border: 1px solid #334155; border-radius: 6px; color: #64748b; padding: 3px 6px; font-size: 11px; cursor: pointer; line-height: 1; }
 .chat-attachment-dl-btn:hover { color: #60a5fa; border-color: #3b82f6; }
+.chat-attachment-row.chat-path-actions-badge { margin-top: 4px; }
+.chat-attachment-row.chat-path-actions-badge .chat-attachment-dl {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.chat-attachment-row.chat-path-actions-badge .chat-attachment-dl-btn {
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  color: #7dd3fc;
+  flex-shrink: 0;
+}
+.chat-attachment-row.chat-path-actions-badge .chat-attachment-dl-btn:hover {
+  color: #e0f2fe;
+}
 .chat-event { margin: 2px 0; min-width: 0; transition: background 0.15s; border-radius: 6px; }
 .chat-event.chat-highlight { background: rgba(52,211,153,0.12); box-shadow: inset 0 0 0 1.5px rgba(52,211,153,0.5); }
 

@@ -158,6 +158,7 @@ import {
   findNonLocalReferenceRanges,
   hasExplicitLocalPathPrefix,
   isImagePreviewPath,
+  isKnownBareFilename,
   isLikelyDomainPath,
   isLocalChatPath,
   renderChatPathActions,
@@ -165,6 +166,7 @@ import {
   type ChatPathDownloadHandler,
   type ChatRemoteDesktopActionLabels,
 } from '../chat-path-actions.js';
+import { FileTypeIcon } from './FileTypeIcon.js';
 import { FontPrefsDropdown, useFontPrefs, DEFAULT_CHAT_FONT } from './FontPrefsDropdown.js';
 import { scaledCssFontPx, CHAT_FONT_SIZE_VAR } from '../global-font.js';
 const CHAT_FONT_FAMILY_VAR = '--imcodes-chat-font-family';
@@ -8770,6 +8772,8 @@ const AssistantBlock = memo(function AssistantBlock({
 function AttachmentDownloadButton({
   att,
   copyReference,
+  badgePrefix,
+  taggedPath,
   serverId,
   onPathClick,
   onHtmlPreview,
@@ -8777,6 +8781,8 @@ function AttachmentDownloadButton({
 }: {
   att: { id?: string; originalName?: string; size?: number; daemonPath?: string };
   copyReference?: string;
+  badgePrefix?: string;
+  taggedPath?: string;
   serverId: string;
   onPathClick?: (p: string) => void;
   onHtmlPreview?: (p: string) => void;
@@ -8788,6 +8794,7 @@ function AttachmentDownloadButton({
   const downloadId = attachmentDownloadId(att.id, att.daemonPath);
   const label = attachmentDisplayName(att.id, att.originalName, att.daemonPath);
   const sizeLabel = att.size ? ` (${(att.size / 1024).toFixed(0)}KB)` : '';
+  const fullPathTitle = taggedPath || att.daemonPath;
 
   const handleError = (err: unknown) => {
     const msg = err instanceof Error ? err.message : String(err);
@@ -8799,7 +8806,11 @@ function AttachmentDownloadButton({
   };
 
   return (
-    <span class="chat-attachment-row" style={error ? { color: '#ef4444' } : undefined}>
+    <span
+      class={`chat-attachment-row${badgePrefix ? ' chat-path-actions chat-path-actions-badge' : ''}`}
+      style={error ? { color: '#ef4444' } : undefined}
+      title={badgePrefix && fullPathTitle ? fullPathTitle : undefined}
+    >
       <button
         class="chat-attachment-dl"
         data-copy-text={copyReference || att.daemonPath || label}
@@ -8824,7 +8835,19 @@ function AttachmentDownloadButton({
         }}
         title={error || label}
       >
-        {error ? `\u{26A0} ${error}` : `\u{1F4CE} ${label}${sizeLabel}`}
+        {error ? (
+          `\u{26A0} ${error}`
+        ) : badgePrefix ? (
+          <span class="chat-path-badge-content">
+            <span class="chat-path-badge-icon" data-copy-ignore="true" aria-hidden="true">
+              <FileTypeIcon name={label} isDir={false} />
+            </span>
+            <span class="chat-path-badge-index">{badgePrefix}</span>
+            <span class="chat-path-link" title={fullPathTitle || label}>{`${label}${sizeLabel}`}</span>
+          </span>
+        ) : (
+          `\u{1F4CE} ${label}${sizeLabel}`
+        )}
       </button>
       <button
         type="button"
@@ -9268,14 +9291,20 @@ const ChatEvent = memo(function ChatEvent({
           }
         }
         const refs = new Set<string>();
+        let badgePrefix: string | undefined;
+        let taggedPath: string | undefined;
         if (att.daemonPath) {
           const path = escapeRegExp(att.daemonPath);
-          userText = userText.replace(new RegExp(`#\\d+:\\(${path}\\)|@${path}(?=\\s|$|[,;!?)])`, 'g'), (ref) => {
+          userText = userText.replace(new RegExp(`#(\\d+):\\(${path}\\)|@${path}(?=\\s|$|[,;!?)])`, 'g'), (ref, tagIdx?: string) => {
             refs.add(ref);
+            if (tagIdx && !badgePrefix) {
+              badgePrefix = `#${tagIdx}`;
+              taggedPath = att.daemonPath;
+            }
             return '';
           }).trim();
         }
-        return [{ att, copyReference: Array.from(refs).join(' ') }];
+        return [{ att, copyReference: Array.from(refs).join(' '), badgePrefix, taggedPath }];
       }) : undefined;
       const isPending = !!event.payload.pending;
       const isFailed = !!event.payload.failed;
@@ -9337,8 +9366,8 @@ const ChatEvent = memo(function ChatEvent({
           )}
           {attachmentBadges && serverId && attachmentBadges.length > 0 && (
             <div class="chat-user-attachments">
-              {attachmentBadges.map(({ att, copyReference }) => (
-                <AttachmentDownloadButton key={att.id} att={att} copyReference={copyReference} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
+              {attachmentBadges.map(({ att, copyReference, badgePrefix, taggedPath }) => (
+                <AttachmentDownloadButton key={att.id} att={att} copyReference={copyReference} badgePrefix={badgePrefix} taggedPath={taggedPath} serverId={serverId} sessionName={sessionName} onPathClick={onPathClick} onHtmlPreview={onHtmlPreview} />
               ))}
             </div>
           )}
@@ -10595,17 +10624,23 @@ interface TaggedAttachmentSpan {
   path: string;
 }
 
+const HISTORICAL_TAGGED_RELATIVE_PATH_RE = /^[a-zA-Z_~][\w\p{L}.\-~]*(?:\/[\w\p{L}.\-~]+)+$/u;
+const ALL_CAPS_ACRONYM_SLASH_RE = /^[A-Z0-9]{1,8}(?:\/[A-Z0-9]{1,8})+$/;
+
 function isTaggedLocalAttachmentPath(raw: string): boolean {
   if (!raw || raw !== raw.trim()) return false;
   if (/[\r\n\t\0]/.test(raw)) return false;
   if (/^(?:\/\/|\\\\)/.test(raw)) return false;
   if (/^(?:https?:\/\/|mailto:|javascript:|vbscript:|data:|blob:)/i.test(raw)) return false;
   if (/^file:\/\//i.test(raw)) return isLocalChatPath(raw);
-  if (!raw.includes('/') && !raw.includes('\\')) return false;
+  if (!raw.includes('/') && !raw.includes('\\')) {
+    return isKnownBareFilename(raw, { allowSpaces: true });
+  }
   const firstToken = raw.split(/\s+/)[0] ?? '';
   if (isLikelyDomainPath(raw) || isLikelyDomainPath(firstToken)) return false;
   if (!isLocalChatPath(raw)) return false;
-  return hasExplicitLocalPathPrefix(raw) || chatPathHasFileExtension(raw);
+  if (hasExplicitLocalPathPrefix(raw) || chatPathHasFileExtension(raw)) return true;
+  return HISTORICAL_TAGGED_RELATIVE_PATH_RE.test(raw) && !ALL_CAPS_ACRONYM_SLASH_RE.test(raw);
 }
 
 /**
@@ -10645,7 +10680,7 @@ function extractTaggedAttachmentSpans(
     const tagEnd = closeIdx + 1;
     const rawInner = text.slice(innerStart, closeIdx);
     if (
-      nonLocalRanges.some(([left, right]) => tagStart < right && tagEnd > left)
+      nonLocalRanges.some(([left, right]) => left <= tagStart && tagStart < right)
       || !isTaggedLocalAttachmentPath(rawInner)
     ) {
       tagStartRe.lastIndex = tagStart + 1;
@@ -10722,164 +10757,151 @@ function splitPathsAndUrlsCore(
   }
 
   const imagePreviews: h.JSX.Element[] = [];
+  const nodes: h.JSX.Element[] = [];
   let hasNonBadgeProse = false;
   let hasBodyNodes = false;
-  let plainNodeCount = 0;
 
-  const nodes = splitTextWithCloudDocsAndUrls(text, {
-    onCloudDocClick,
-    onRemoteDesktopClick,
-    onRemoteDesktopQuote,
-    remoteDesktopLabels,
-    onUrlClick,
-    onOpenLocalWebPreview,
-    omitEmptyFallback: hoistImagePreviews && compactPathBadge,
-    renderPlainText: (chunkText, baseOffset) => {
-      if (
-        (!onPathClick && !onImagePreview && !compactPathBadge)
-        || (!chunkText.includes('/') && !chunkText.includes('\\'))
-        || (taggedAttachmentPathsOnly && !/#\d+:\(/.test(chunkText))
-      ) {
-        if (chunkText.trim().length > 0) {
-          hasNonBadgeProse = true;
-          hasBodyNodes = true;
-        }
-        plainNodeCount += 1;
-        return [<span key={`t${baseOffset}`}>{chunkText}</span>];
+  const emitPathItem = (
+    targetNodes: h.JSX.Element[],
+    path: string,
+    keyOffset: number,
+    isTaggedAttachment: boolean,
+    badgePrefix?: string,
+  ) => {
+    const useCompactBadge = compactPathBadge && isCompactBadgePath(path, isTaggedAttachment);
+    const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
+    const shouldHoist = hoistImagePreviews && isImage;
+    const badgeNode = renderChatPathActions({
+      key: `p${keyOffset}`,
+      path,
+      compactPathBadge: useCompactBadge,
+      badgePrefix,
+      hideInlineImagePreview: shouldHoist,
+      labels: { download: downloadLabel, htmlPreview: htmlPreviewLabel },
+      handlers: { onPathClick, onDownload, onHtmlPreview, onImagePreview },
+    });
+    if (shouldHoist && onImagePreview) {
+      imagePreviews.push(
+        <ChatLocalImagePreview
+          key={`img${keyOffset}`}
+          path={path}
+          loadImagePreview={onImagePreview}
+          caption={useCompactBadge ? badgeNode : undefined}
+          onDownload={onDownload
+            ? async (downloadPath) => { await onDownload(downloadPath); }
+            : undefined}
+        />,
+      );
+      if (!useCompactBadge) {
+        hasBodyNodes = true;
+        targetNodes.push(badgeNode);
       }
-      const parts: h.JSX.Element[] = [];
-      const nonLocalRanges = findNonLocalReferenceRanges(chunkText);
-      const taggedSpans = compactPathBadge
-        ? extractTaggedAttachmentSpans(chunkText, nonLocalRanges)
-        : [];
-      if (taggedAttachmentPathsOnly && taggedSpans.length === 0) {
-        if (chunkText.trim().length > 0) {
-          hasNonBadgeProse = true;
-          hasBodyNodes = true;
-        }
-        plainNodeCount += 1;
-        return [<span key={`t${baseOffset}`}>{chunkText}</span>];
+    } else {
+      hasBodyNodes = true;
+      targetNodes.push(badgeNode);
+    }
+  };
+
+  const renderGapRichSegment = (gapText: string, gapOffset: number, beforeHoisted: boolean) => {
+    if (!gapText) return;
+    if (gapText.trim().length === 0) {
+      if (!beforeHoisted && nodes.length > 0) {
+        nodes.push(<span key={`t${gapOffset}`}>{gapText}</span>);
       }
-
-      let emittedPathCount = 0;
-      const emitPathItem = (
-        path: string,
-        itemOffset: number,
-        isTaggedAttachment: boolean,
-        badgePrefix?: string,
-      ) => {
-        emittedPathCount += 1;
-        const useCompactBadge = compactPathBadge && isCompactBadgePath(path, isTaggedAttachment);
-        const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
-        const shouldHoist = hoistImagePreviews && isImage;
-        const badgeNode = renderChatPathActions({
-          key: `p${baseOffset + itemOffset}`,
-          path,
-          compactPathBadge: useCompactBadge,
-          badgePrefix,
-          hideInlineImagePreview: shouldHoist,
-          labels: { download: downloadLabel, htmlPreview: htmlPreviewLabel },
-          handlers: { onPathClick, onDownload, onHtmlPreview, onImagePreview },
-        });
-        if (shouldHoist && onImagePreview) {
-          imagePreviews.push(
-            <ChatLocalImagePreview
-              key={`img${baseOffset + itemOffset}`}
-              path={path}
-              loadImagePreview={onImagePreview}
-              caption={useCompactBadge ? badgeNode : undefined}
-              onDownload={onDownload
-                ? async (downloadPath) => { await onDownload(downloadPath); }
-                : undefined}
-            />,
-          );
-          if (!useCompactBadge) {
-            hasBodyNodes = true;
-            parts.push(badgeNode);
-          }
-        } else {
-          hasBodyNodes = true;
-          parts.push(badgeNode);
-        }
-      };
-
-      const appendGapText = (gapText: string, gapOffset: number, beforeHoisted: boolean) => {
-        if (!gapText) return;
-        if (taggedAttachmentPathsOnly) {
-          if (gapText.trim().length > 0) {
+      return;
+    }
+    let plainNodeCount = 0;
+    const segmentNodes = splitTextWithCloudDocsAndUrls(gapText, {
+      onCloudDocClick,
+      onRemoteDesktopClick,
+      onRemoteDesktopQuote,
+      remoteDesktopLabels,
+      onUrlClick,
+      onOpenLocalWebPreview,
+      omitEmptyFallback: hoistImagePreviews && compactPathBadge,
+      renderPlainText: (chunkText, baseOffset) => {
+        const absBaseOffset = gapOffset + baseOffset;
+        if (
+          taggedAttachmentPathsOnly
+          || (!onPathClick && !onImagePreview && !compactPathBadge)
+          || (!chunkText.includes('/') && !chunkText.includes('\\'))
+        ) {
+          if (chunkText.trim().length > 0) {
             hasNonBadgeProse = true;
             hasBodyNodes = true;
-            parts.push(<span key={`t${baseOffset + gapOffset}`}>{gapText}</span>);
-          } else if (!beforeHoisted || parts.length > 0) {
-            if (parts.length > 0) {
-              parts.push(<span key={`t${baseOffset + gapOffset}`}>{gapText}</span>);
-            }
           }
-          return;
+          plainNodeCount += 1;
+          return [<span key={`t${absBaseOffset}`}>{chunkText}</span>];
         }
+        const parts: h.JSX.Element[] = [];
+        const nonLocalRanges = findNonLocalReferenceRanges(chunkText);
         let pathLast = 0;
+        let matchedAnyPath = false;
         PATH_REGEX.lastIndex = 0;
         let pm: RegExpExecArray | null;
-        while ((pm = PATH_REGEX.exec(gapText)) !== null) {
+        while ((pm = PATH_REGEX.exec(chunkText)) !== null) {
           const path = pm[1];
           if (path.length < 3) continue;
-          const matchStart = gapOffset + pm.index;
+          const matchStart = pm.index;
           const matchEnd = matchStart + pm[0].length;
           if (nonLocalRanges.some(([left, right]) => matchStart < right && matchEnd > left)) continue;
           if (isLikelyDomainPath(path) || /^(?:\/\/|\\\\)/.test(path)) continue;
-          const leadingSlice = gapText.slice(pathLast, pm.index);
+          matchedAnyPath = true;
+          const leadingSlice = chunkText.slice(pathLast, pm.index);
           const isImage = !!onImagePreview && isLocalChatPath(path) && isImagePreviewPath(path);
           const shouldHoist = hoistImagePreviews && isImage;
           if (leadingSlice.trim().length > 0) {
             hasNonBadgeProse = true;
             hasBodyNodes = true;
-            parts.push(<span key={`t${baseOffset + gapOffset + pathLast}`}>{leadingSlice}</span>);
+            parts.push(<span key={`t${absBaseOffset + pathLast}`}>{leadingSlice}</span>);
           } else if (leadingSlice && (!shouldHoist || parts.length > 0)) {
-            parts.push(<span key={`t${baseOffset + gapOffset + pathLast}`}>{leadingSlice}</span>);
+            parts.push(<span key={`t${absBaseOffset + pathLast}`}>{leadingSlice}</span>);
           }
-          emitPathItem(path, gapOffset + pm.index, false, undefined);
+          emitPathItem(parts, path, absBaseOffset + pm.index, false, undefined);
           pathLast = pm.index + pm[0].length;
         }
-        if (pathLast < gapText.length) {
-          const trailing = gapText.slice(pathLast);
+        if (pathLast < chunkText.length) {
+          const trailing = chunkText.slice(pathLast);
           if (trailing.trim().length > 0) {
             hasNonBadgeProse = true;
             hasBodyNodes = true;
-            parts.push(<span key={`t${baseOffset + gapOffset + pathLast}`}>{trailing}</span>);
-          } else if (trailing && (!beforeHoisted || parts.length > 0)) {
-            if (parts.length > 0 || !taggedAttachmentPathsOnly) {
-              parts.push(<span key={`t${baseOffset + gapOffset + pathLast}`}>{trailing}</span>);
-            }
+            parts.push(<span key={`t${absBaseOffset + pathLast}`}>{trailing}</span>);
+          } else if (trailing && parts.length > 0) {
+            parts.push(<span key={`t${absBaseOffset + pathLast}`}>{trailing}</span>);
           }
         }
-      };
+        const resolved = parts.length
+          ? parts
+          : (!matchedAnyPath ? [<span key={`t${absBaseOffset}`}>{chunkText}</span>] : []);
+        if (!matchedAnyPath && chunkText.trim().length > 0) {
+          hasNonBadgeProse = true;
+          hasBodyNodes = true;
+        }
+        plainNodeCount += resolved.length;
+        return resolved;
+      },
+    });
+    if (segmentNodes.length > plainNodeCount) {
+      hasNonBadgeProse = true;
+      hasBodyNodes = true;
+    }
+    nodes.push(...segmentNodes);
+  };
 
-      let cursor = 0;
-      for (const span of taggedSpans) {
-        const isImage = !!onImagePreview && isLocalChatPath(span.path) && isImagePreviewPath(span.path);
-        const beforeHoisted = hoistImagePreviews && isImage;
-        appendGapText(chunkText.slice(cursor, span.tagStart), cursor, beforeHoisted);
-        emitPathItem(span.path, span.tagStart, true, span.badgePrefix);
-        cursor = span.tagEnd;
-      }
-      if (cursor < chunkText.length) {
-        appendGapText(chunkText.slice(cursor), cursor, false);
-      }
-      const resolved = parts.length
-        ? parts
-        : (emittedPathCount === 0 ? [<span key={`t${baseOffset}`}>{chunkText}</span>] : []);
-      if (emittedPathCount === 0 && !parts.length && chunkText.trim().length > 0) {
-        hasNonBadgeProse = true;
-        hasBodyNodes = true;
-      }
-      plainNodeCount += resolved.length;
-      return resolved;
-    },
-  });
-
-  if (nodes.length > plainNodeCount) {
-    hasNonBadgeProse = true;
-    hasBodyNodes = true;
+  // Scan explicit `#N:(path)` attachment tags on the raw text BEFORE rich-text tokenization
+  // so embedded IDs/URLs inside filenames (e.g. `cdoc_... notes.pdf`) stay intact.
+  const taggedSpans = compactPathBadge
+    ? extractTaggedAttachmentSpans(text, findNonLocalReferenceRanges(text))
+    : [];
+  let cursor = 0;
+  for (const span of taggedSpans) {
+    const isImage = !!onImagePreview && isLocalChatPath(span.path) && isImagePreviewPath(span.path);
+    renderGapRichSegment(text.slice(cursor, span.tagStart), cursor, hoistImagePreviews && isImage);
+    emitPathItem(nodes, span.path, span.tagStart, true, span.badgePrefix);
+    cursor = span.tagEnd;
+  }
+  if (cursor < text.length) {
+    renderGapRichSegment(text.slice(cursor), cursor, false);
   }
 
   return { nodes, imagePreviews, hasNonBadgeProse, hasBodyNodes };

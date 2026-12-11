@@ -10,6 +10,7 @@ import {
   chatPathHasFileExtension,
   findNonLocalReferenceRanges,
   hasExplicitLocalPathPrefix,
+  isKnownBareFilename,
   isLikelyDomainPath,
   isLocalChatPath,
 } from '@shared/chat-local-path.js';
@@ -87,7 +88,7 @@ const IMAGE_PREVIEW_EXTENSIONS = new Set([
   'webp',
 ]);
 
-export { chatPathHasFileExtension, findNonLocalReferenceRanges, hasExplicitLocalPathPrefix, isLikelyDomainPath, isLocalChatPath };
+export { chatPathHasFileExtension, findNonLocalReferenceRanges, hasExplicitLocalPathPrefix, isKnownBareFilename, isLikelyDomainPath, isLocalChatPath };
 
 export function isImagePreviewPath(path: string): boolean {
   const basename = path.split(/[/\\]/).pop() ?? '';
