@@ -402,7 +402,7 @@ rl.on('line', (line) => {
             emit({ type: 'machine.terminal.output', terminalId: cmd.terminalId, data: Buffer.from('STALE_LEAK').toString('base64') });
             emit({ type: 'machine.terminal.exit', terminalId: cmd.terminalId, reason: 'slow_done' });
           }
-        }, 150);
+        }, 500);
       }
       return;
     }
@@ -412,8 +412,12 @@ rl.on('line', (line) => {
       'utf8',
     );
 
-    const host = new RustPtyHost({ binaryPath: trickyBin, disableAutoResolve: true, closeWaitMs: 50 });
+    const host = new RustPtyHost({ binaryPath: trickyBin, disableAutoResolve: true, closeWaitMs: 300 });
     hosts.push(host);
+
+    // Warm up host process so child spawn latency does not skew the close race window
+    await host.openSession('deck_warmup', { shell: '/bin/sh' });
+    await host.closeSession('deck_warmup', 'warmup_done');
 
     // 1. Cancel while Opening: waits for cancelled_during_open exit, then reopens cleanly on new ptyId
     const openPending = host.openSession('deck_race', { shell: '/bin/sh', env: { HOLD_OPEN: '1' } });
