@@ -869,7 +869,7 @@ describe('streaming render mode', () => {
     const primary = vi.fn();
     const terminal = vi.fn();
     const { container, unmount } = render(
-      <ChatMachinePresenceProvider onTerminalClick={terminal} terminalLabel="打开终端">
+      <ChatMachinePresenceProvider scope="account-a" onTerminalClick={terminal} terminalLabel="打开终端">
         <ChatMarkdown text="[RemoteDesktop: Dual | id=6000000001]" onRemoteDesktopClick={primary} />
         {renderRemoteDesktopAction({ targetId: 'dual', content: 'Dual', onRemoteDesktopClick: primary })}
         <ChatMarkdown text="^^(7000000001)-(Unknown)" onRemoteDesktopClick={primary} />

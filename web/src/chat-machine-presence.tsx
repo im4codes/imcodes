@@ -14,15 +14,17 @@ export interface ChatMachinePresence {
 export const ChatMachinePresenceContext = createContext<ChatMachinePresence>({ machines: [], servers: [], terminalLabel: '' });
 
 /** One account-scoped inventory for every chat citation, including subwindows.
- * A remount on account change prevents an old request from exposing stale presence.
+ * Scope-tagged snapshots prevent an old account request from exposing stale presence.
  */
-export function ChatMachinePresenceProvider({ children, servers, onTerminalClick, terminalLabel }: {
+export function ChatMachinePresenceProvider({ children, scope, servers, onTerminalClick, terminalLabel }: {
   children: ComponentChildren;
+  scope: string;
   servers?: readonly RemoteDesktopServerCandidate[];
   onTerminalClick: (targetId: string) => void;
   terminalLabel: string;
 }) {
-  const [machines, setMachines] = useState<readonly MachineListItem[]>([]);
+  const [snapshot, setSnapshot] = useState<{ scope: string; machines: readonly MachineListItem[] }>({ scope, machines: [] });
+  const machines = useMemo(() => snapshot.scope === scope ? snapshot.machines : [], [snapshot, scope]);
   const [referenceCount, setReferenceCount] = useState(0);
   const subscribePresence = useCallback(() => {
     setReferenceCount((count) => count + 1);
@@ -38,9 +40,9 @@ export function ChatMachinePresenceProvider({ children, servers, onTerminalClick
       loading = true;
       try {
         const next = await listControllableMachines();
-        if (active) setMachines(next);
+        if (active) setSnapshot({ scope, machines: next });
       } catch {
-        if (active) setMachines([]);
+        if (active) setSnapshot({ scope, machines: [] });
       } finally {
         loading = false;
       }
@@ -53,7 +55,7 @@ export function ChatMachinePresenceProvider({ children, servers, onTerminalClick
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', refresh);
     };
-  }, [hasReferences]);
+  }, [hasReferences, scope]);
   const value = useMemo(() => ({ machines, servers: servers ?? [], onTerminalClick, terminalLabel, subscribePresence }), [machines, servers, onTerminalClick, terminalLabel, subscribePresence]);
   return <ChatMachinePresenceContext.Provider value={value}>{children}</ChatMachinePresenceContext.Provider>;
 }

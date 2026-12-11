@@ -17359,7 +17359,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   return (
     <ChatMachinePresenceProvider
-      key={`${auth.baseUrl}:${auth.userId ?? ""}`}
+      scope={accountScope}
       servers={servers}
       onTerminalClick={handleOpenMachineTerminalRef}
       terminalLabel={trans('machine_terminal.open_from_citation')}
