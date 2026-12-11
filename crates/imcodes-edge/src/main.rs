@@ -1228,13 +1228,16 @@ async fn main() {
             std::process::exit(1);
         }
         if let Some(payload) = explicit_payload {
-            let cred = match redeem_enrollment_v2(&payload).await {
+            let mut cred = match redeem_enrollment_v2(&payload).await {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("imcodes-edge: enroll v2 redeem failed: {e}");
                     std::process::exit(1);
                 }
             };
+            if cred.bound_user.is_none() {
+                cred.bound_user = enrollment::detect_binding_user();
+            }
             if let Err(e) = persist_credential_and_identity(&cfg, &cred) {
                 eprintln!("imcodes-edge: failed to persist credential: {e}");
                 std::process::exit(1);
@@ -1296,7 +1299,13 @@ async fn main() {
                     service_dir_ref,
                 )
             },
-            |payload| async move { redeem_enrollment_v2(&payload).await },
+            |payload| async move {
+                let mut cred = redeem_enrollment_v2(&payload).await?;
+                if cred.bound_user.is_none() {
+                    cred.bound_user = enrollment::detect_binding_user();
+                }
+                Ok(cred)
+            },
             &|peers| persist_trust_peers(&cfg.state_dir, peers),
             &|cred| persist_credential_and_identity(&cfg, cred),
             &|| {
@@ -1600,6 +1609,7 @@ mod tests {
             ref_name: None,
             display_name: Some("edge-host".to_string()),
             enrolled_at: Some(1234),
+            bound_user: None,
         }
     }
 

@@ -194,6 +194,9 @@ pub struct MachineTerminalManager {
     inner_join_timeout_override: Option<Duration>,
     max_sessions: usize,
     allow_custom_launch: bool,
+    bound_user: Option<String>,
+    #[cfg(test)]
+    simulate_root: bool,
 }
 
 type PtySpawner = Box<
@@ -230,6 +233,12 @@ impl MachineTerminalManager {
         )
     }
 
+    pub fn with_bound_user(bound_user: Option<String>) -> Self {
+        let mut mgr = Self::new();
+        mgr.bound_user = bound_user.filter(|u| !u.is_empty());
+        mgr
+    }
+
     pub fn with_limits(
         session_limit: usize,
         total_limit: usize,
@@ -248,6 +257,9 @@ impl MachineTerminalManager {
             inner_join_timeout_override: None,
             max_sessions: MAX_CONCURRENT_TERMINALS,
             allow_custom_launch: false,
+            bound_user: None,
+            #[cfg(test)]
+            simulate_root: false,
         }
     }
 
@@ -635,9 +647,52 @@ impl MachineTerminalManager {
             }
         };
 
+        #[cfg(unix)]
+        let resolved_target_user = {
+            #[cfg(test)]
+            let is_root = self.simulate_root || unsafe { libc::geteuid() } == 0;
+            #[cfg(not(test))]
+            let is_root = unsafe { libc::geteuid() } == 0;
+            match resolve_bound_user_for_spawn_with(is_root, self.bound_user.as_deref()) {
+                Ok(user) => user,
+                Err((code, msg)) => {
+                    send_error(
+                        &outbound_tx,
+                        &auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        code,
+                        Some(&msg),
+                    );
+                    return;
+                }
+            }
+        };
+
+        #[cfg(unix)]
+        let cwd = effective_cwd_for_user(cwd, resolved_target_user.as_ref());
+
         let mut resolved_shell = match cmd.get("shell") {
-            None | Some(Value::Null) => resolve_shell_spec("default"),
-            Some(Value::String(s)) if is_valid_shell_hint(s) => resolve_shell_spec(s),
+            None | Some(Value::Null) => {
+                #[cfg(unix)]
+                {
+                    resolve_shell_spec_for_user("default", resolved_target_user.as_ref())
+                }
+                #[cfg(not(unix))]
+                {
+                    resolve_shell_spec("default")
+                }
+            }
+            Some(Value::String(s)) if is_valid_shell_hint(s) => {
+                #[cfg(unix)]
+                {
+                    resolve_shell_spec_for_user(s, resolved_target_user.as_ref())
+                }
+                #[cfg(not(unix))]
+                {
+                    resolve_shell_spec(s)
+                }
+            }
             Some(Value::String(s))
                 if self.allow_custom_launch
                     && !s.trim().is_empty()
@@ -655,6 +710,8 @@ impl MachineTerminalManager {
                     args: Vec::new(),
                     label,
                     env: Vec::new(),
+                    #[cfg(unix)]
+                    target_user: resolved_target_user.clone(),
                 })
             }
             _ => Err(("invalid_request", "invalid shell".to_string())),
@@ -1486,106 +1543,258 @@ fn is_valid_shell_hint(shell: &str) -> bool {
     )
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnixTargetUser {
+    username: String,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    home_dir: String,
+    login_shell: String,
+}
+
 #[derive(Debug, Clone)]
 struct ShellSpec {
     executable: String,
     args: Vec<String>,
     label: String,
     env: Vec<(String, String)>,
+    #[cfg(unix)]
+    target_user: Option<UnixTargetUser>,
 }
 
-fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
-    #[cfg(unix)]
-    {
-        match hint {
-            "default" => {
-                if let Ok(env_shell) = std::env::var("SHELL") {
-                    let trimmed = env_shell.trim();
-                    if !trimmed.is_empty() && Path::new(trimmed).is_file() {
-                        let label = Path::new(trimmed)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("sh")
-                            .to_string();
-                        return Ok(ShellSpec {
-                            executable: trimmed.to_string(),
-                            args: vec!["-i".to_string()],
-                            label,
-                            env: Vec::new(),
-                        });
-                    }
-                }
-                for (path, label) in [("/bin/bash", "bash"), ("/bin/zsh", "zsh"), ("/bin/sh", "sh")]
-                {
-                    if Path::new(path).is_file() {
-                        return Ok(ShellSpec {
-                            executable: path.to_string(),
-                            args: vec!["-i".to_string()],
-                            label: label.to_string(),
-                            env: Vec::new(),
-                        });
-                    }
-                }
-                Ok(ShellSpec {
-                    executable: "sh".to_string(),
-                    args: vec!["-i".to_string()],
-                    label: "sh".to_string(),
-                    env: Vec::new(),
-                })
+#[cfg(unix)]
+fn should_drop_privileges_for_bound_user(is_root: bool, bound_user: Option<&str>) -> Option<&str> {
+    if !is_root {
+        return None;
+    }
+    bound_user.filter(|u| !u.is_empty() && *u != "root")
+}
+
+#[cfg(unix)]
+fn lookup_unix_user(username: &str) -> Result<UnixTargetUser, (&'static str, String)> {
+    let c_name = std::ffi::CString::new(username).map_err(|_| {
+        (
+            "spawn_failed",
+            format!("invalid bound user name '{username}'"),
+        )
+    })?;
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_name.as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf.len() >= 1024 * 1024 {
+                return Err((
+                    "spawn_failed",
+                    format!("passwd buffer overflow looking up bound user '{username}'"),
+                ));
             }
-            "bash" => Ok(ShellSpec {
-                executable: "bash".to_string(),
-                args: vec!["-i".to_string()],
-                label: "bash".to_string(),
-                env: Vec::new(),
-            }),
-            "sh" => Ok(ShellSpec {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 {
+            return Err((
+                "spawn_failed",
+                format!(
+                    "failed to look up bound user '{username}': {}",
+                    std::io::Error::from_raw_os_error(rc)
+                ),
+            ));
+        }
+        if result.is_null() {
+            return Err((
+                "spawn_failed",
+                format!("bound user '{username}' does not exist"),
+            ));
+        }
+        let pw = unsafe { &*result };
+        let home_dir = if pw.pw_dir.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        let login_shell = if pw.pw_shell.is_null() {
+            String::new()
+        } else {
+            unsafe { std::ffi::CStr::from_ptr(pw.pw_shell) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        return Ok(UnixTargetUser {
+            username: username.to_string(),
+            uid: pw.pw_uid,
+            gid: pw.pw_gid,
+            home_dir,
+            login_shell,
+        });
+    }
+}
+
+#[cfg(unix)]
+fn effective_cwd_for_user(
+    cwd: Option<String>,
+    target_user: Option<&UnixTargetUser>,
+) -> Option<String> {
+    cwd.or_else(|| {
+        target_user
+            .filter(|u| !u.home_dir.is_empty() && Path::new(&u.home_dir).is_dir())
+            .map(|u| u.home_dir.clone())
+    })
+}
+
+#[cfg(unix)]
+fn build_target_user_env<'a>(
+    user: &'a UnixTargetUser,
+    shell_executable: &'a str,
+) -> Vec<(&'static str, &'a str)> {
+    let mut vars = Vec::with_capacity(4);
+    if !user.home_dir.is_empty() {
+        vars.push(("HOME", user.home_dir.as_str()));
+    }
+    vars.push(("USER", user.username.as_str()));
+    vars.push(("LOGNAME", user.username.as_str()));
+    vars.push(("SHELL", shell_executable));
+    vars
+}
+
+#[cfg(unix)]
+fn resolve_bound_user_for_spawn_with(
+    is_root: bool,
+    bound_user: Option<&str>,
+) -> Result<Option<UnixTargetUser>, (&'static str, String)> {
+    let Some(username) = should_drop_privileges_for_bound_user(is_root, bound_user) else {
+        return Ok(None);
+    };
+    lookup_unix_user(username).map(Some)
+}
+
+#[cfg(unix)]
+fn resolve_shell_spec_for_user(
+    hint: &str,
+    target_user: Option<&UnixTargetUser>,
+) -> Result<ShellSpec, (&'static str, String)> {
+    match hint {
+        "default" => {
+            if let Some(user) = target_user {
+                let login_shell = user.login_shell.trim();
+                if !login_shell.is_empty() && Path::new(login_shell).is_file() {
+                    let label = Path::new(login_shell)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("sh")
+                        .to_string();
+                    return Ok(ShellSpec {
+                        executable: login_shell.to_string(),
+                        args: vec!["-i".to_string()],
+                        label,
+                        env: Vec::new(),
+                        target_user: Some(user.clone()),
+                    });
+                }
+            } else if let Ok(env_shell) = std::env::var("SHELL") {
+                let trimmed = env_shell.trim();
+                if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                    let label = Path::new(trimmed)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("sh")
+                        .to_string();
+                    return Ok(ShellSpec {
+                        executable: trimmed.to_string(),
+                        args: vec!["-i".to_string()],
+                        label,
+                        env: Vec::new(),
+                        target_user: None,
+                    });
+                }
+            }
+            for (path, label) in [("/bin/bash", "bash"), ("/bin/zsh", "zsh"), ("/bin/sh", "sh")] {
+                if Path::new(path).is_file() {
+                    return Ok(ShellSpec {
+                        executable: path.to_string(),
+                        args: vec!["-i".to_string()],
+                        label: label.to_string(),
+                        env: Vec::new(),
+                        target_user: target_user.cloned(),
+                    });
+                }
+            }
+            Ok(ShellSpec {
                 executable: "sh".to_string(),
                 args: vec!["-i".to_string()],
                 label: "sh".to_string(),
                 env: Vec::new(),
-            }),
-            "zsh" => Ok(ShellSpec {
-                executable: "zsh".to_string(),
-                args: vec!["-i".to_string()],
-                label: "zsh".to_string(),
-                env: Vec::new(),
-            }),
-            "powershell" => Ok(ShellSpec {
-                executable: "pwsh".to_string(),
-                args: vec!["-NoLogo".to_string()],
-                label: "powershell".to_string(),
-                env: Vec::new(),
-            }),
-            "cmd" => Err((
-                "unsupported_shell",
-                "cmd shell is only supported on Windows".to_string(),
-            )),
-            other => Err(("invalid_request", format!("invalid shell: {other}"))),
+                target_user: target_user.cloned(),
+            })
         }
+        "bash" => Ok(ShellSpec {
+            executable: "bash".to_string(),
+            args: vec!["-i".to_string()],
+            label: "bash".to_string(),
+            env: Vec::new(),
+            target_user: target_user.cloned(),
+        }),
+        "sh" => Ok(ShellSpec {
+            executable: "sh".to_string(),
+            args: vec!["-i".to_string()],
+            label: "sh".to_string(),
+            env: Vec::new(),
+            target_user: target_user.cloned(),
+        }),
+        "zsh" => Ok(ShellSpec {
+            executable: "zsh".to_string(),
+            args: vec!["-i".to_string()],
+            label: "zsh".to_string(),
+            env: Vec::new(),
+            target_user: target_user.cloned(),
+        }),
+        "powershell" => Ok(ShellSpec {
+            executable: "pwsh".to_string(),
+            args: vec!["-NoLogo".to_string()],
+            label: "powershell".to_string(),
+            env: Vec::new(),
+            target_user: target_user.cloned(),
+        }),
+        "cmd" => Err((
+            "unsupported_shell",
+            "cmd shell is only supported on Windows".to_string(),
+        )),
+        other => Err(("invalid_request", format!("invalid shell: {other}"))),
     }
+}
 
-    #[cfg(windows)]
-    {
-        match hint {
-            "default" | "powershell" => Ok(ShellSpec {
-                executable: "powershell.exe".to_string(),
-                args: vec!["-NoLogo".to_string()],
-                label: "powershell".to_string(),
-                env: Vec::new(),
-            }),
-            "cmd" => Ok(ShellSpec {
-                executable: "cmd.exe".to_string(),
-                args: Vec::new(),
-                label: "cmd".to_string(),
-                env: Vec::new(),
-            }),
-            "bash" | "sh" | "zsh" => Err((
-                "unsupported_shell",
-                format!("shell '{hint}' is not supported natively on Windows"),
-            )),
-            other => Err(("invalid_request", format!("invalid shell: {other}"))),
-        }
+#[cfg(not(unix))]
+fn resolve_shell_spec(hint: &str) -> Result<ShellSpec, (&'static str, String)> {
+    match hint {
+        "default" | "powershell" => Ok(ShellSpec {
+            executable: "powershell.exe".to_string(),
+            args: vec!["-NoLogo".to_string()],
+            label: "powershell".to_string(),
+            env: Vec::new(),
+        }),
+        "cmd" => Ok(ShellSpec {
+            executable: "cmd.exe".to_string(),
+            args: Vec::new(),
+            label: "cmd".to_string(),
+            env: Vec::new(),
+        }),
+        "bash" | "sh" | "zsh" => Err((
+            "unsupported_shell",
+            format!("shell '{hint}' is not supported natively on Windows"),
+        )),
+        other => Err(("invalid_request", format!("invalid shell: {other}"))),
     }
 }
 
@@ -1919,6 +2128,20 @@ mod platform_pty {
         if std::env::var_os("LANG").is_none() {
             cmd.env("LANG", "C.UTF-8");
         }
+        let drop_privs = if let Some(ref user) = shell.target_user {
+            for (k, v) in build_target_user_env(user, &shell.executable) {
+                cmd.env(k, v);
+            }
+            let c_username = std::ffi::CString::new(user.username.as_str()).map_err(|_| {
+                (
+                    "spawn_failed",
+                    format!("invalid bound user name '{}'", user.username),
+                )
+            })?;
+            Some((c_username, user.uid, user.gid))
+        } else {
+            None
+        };
         for (k, v) in &shell.env {
             cmd.env(k, v);
         }
@@ -1926,6 +2149,11 @@ mod platform_pty {
         let slave_fd_num = slave_fd.as_raw_fd();
         unsafe {
             cmd.pre_exec(move || {
+                if let Some((_, uid, gid)) = drop_privs.as_ref() {
+                    if libc::fchown(slave_fd_num, *uid, *gid) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -1952,6 +2180,17 @@ mod platform_pty {
                     if fd >= 0 {
                         let _ = libc::write(fd, VAL.as_ptr().cast::<libc::c_void>(), VAL.len());
                         let _ = libc::close(fd);
+                    }
+                }
+                if let Some((ref c_user, uid, gid)) = drop_privs {
+                    if libc::initgroups(c_user.as_ptr(), gid as _) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setgid(gid) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::setuid(uid) == -1 {
+                        return Err(std::io::Error::last_os_error());
                     }
                 }
                 Ok(())
@@ -4220,5 +4459,271 @@ mod tests {
 
         drop(cmd_tx);
         host_task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bound_user_privilege_drop_gate_and_shell_resolution_work() {
+        // Non-root processes never attempt setuid/initgroups even with boundUser set.
+        assert_eq!(should_drop_privileges_for_bound_user(false, Some("ai")), None);
+        assert_eq!(should_drop_privileges_for_bound_user(true, None), None);
+        assert_eq!(should_drop_privileges_for_bound_user(true, Some("")), None);
+        assert_eq!(should_drop_privileges_for_bound_user(true, Some("root")), None);
+        assert_eq!(should_drop_privileges_for_bound_user(true, Some("ai")), Some("ai"));
+
+        // Nonexistent bound user fails closed instead of falling back to root.
+        let missing = lookup_unix_user("imcodes_nonexistent_bound_user_999999");
+        assert!(missing.is_err());
+        assert_eq!(missing.unwrap_err().0, "spawn_failed");
+
+        // Resolve a real local user (e.g. current euid user) and verify shell resolution
+        // uses user's login_shell (or standard fallback) instead of parent SHELL.
+        let fake_target = UnixTargetUser {
+            username: "ai".to_string(),
+            uid: 1000,
+            gid: 1000,
+            home_dir: "/home/ai".to_string(),
+            login_shell: "/bin/sh".to_string(),
+        };
+        let resolved_default = resolve_shell_spec_for_user("default", Some(&fake_target)).unwrap();
+        assert_eq!(resolved_default.executable, "/bin/sh");
+        assert_eq!(resolved_default.target_user.as_ref(), Some(&fake_target));
+
+        let fake_missing_shell = UnixTargetUser {
+            username: "ai".to_string(),
+            uid: 1000,
+            gid: 1000,
+            home_dir: "/home/ai".to_string(),
+            login_shell: "/nonexistent/custom/shell_xyz".to_string(),
+        };
+        let resolved_fallback =
+            resolve_shell_spec_for_user("default", Some(&fake_missing_shell)).unwrap();
+        assert!(
+            matches!(
+                resolved_fallback.executable.as_str(),
+                "/bin/bash" | "/bin/zsh" | "/bin/sh" | "sh"
+            ),
+            "expected standard fallback shell, got {}",
+            resolved_fallback.executable
+        );
+        assert_eq!(
+            resolved_fallback.target_user.as_ref(),
+            Some(&fake_missing_shell)
+        );
+
+        let temp_home = std::env::temp_dir().join(format!(
+            "imcodes-bound-user-home-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_home).unwrap();
+        let temp_home_str = temp_home.to_string_lossy().into_owned();
+        let target_with_home = UnixTargetUser {
+            username: "ai".to_string(),
+            uid: 1000,
+            gid: 1000,
+            home_dir: temp_home_str.clone(),
+            login_shell: "/bin/bash".to_string(),
+        };
+        assert_eq!(
+            effective_cwd_for_user(None, Some(&target_with_home)),
+            Some(temp_home_str.clone())
+        );
+        assert_eq!(
+            effective_cwd_for_user(Some("/tmp".to_string()), Some(&target_with_home)),
+            Some("/tmp".to_string())
+        );
+        assert_eq!(
+            build_target_user_env(&target_with_home, "/bin/bash"),
+            vec![
+                ("HOME", temp_home_str.as_str()),
+                ("USER", "ai"),
+                ("LOGNAME", "ai"),
+                ("SHELL", "/bin/bash"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_bound_user_for_spawn_with_non_root_keeps_default_target_and_pty_host_unaffected() {
+        let mgr = MachineTerminalManager::with_bound_user(Some(
+            "imcodes_nonexistent_bound_user_999999".to_string(),
+        ));
+        assert_eq!(
+            mgr.bound_user.as_deref(),
+            Some("imcodes_nonexistent_bound_user_999999")
+        );
+        let host = MachineTerminalManager::for_pty_host(8);
+        assert_eq!(host.bound_user, None);
+
+        // When running as non-root in tests, opening with bound_user does not attempt getpwnam/setuid.
+        if unsafe { libc::geteuid() } != 0 {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_auth_tx, auth_rx) = watch::channel(true);
+            mgr.open_with_spawner(
+                json!({
+                    "type": "machine.terminal.open",
+                    "terminalId": "non-root-bound",
+                    "cols": 80,
+                    "rows": 24,
+                    "shell": "sh",
+                }),
+                tx,
+                auth_rx,
+                Box::new(|spec, _, _, _| {
+                    assert_eq!(spec.target_user, None);
+                    let (r_tx, r_rx) = mpsc::channel::<Vec<u8>>(1);
+                    drop(r_tx);
+                    struct ImmediateReader(mpsc::Receiver<Vec<u8>>);
+                    impl std::io::Read for ImmediateReader {
+                        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                            match self.0.blocking_recv() {
+                                Some(_) => Ok(0),
+                                None => Ok(0),
+                            }
+                        }
+                    }
+                    struct ImmediateWaiter;
+                    impl ChildWaiter for ImmediateWaiter {
+                        fn wait(&mut self) -> ExitStatusInfo {
+                            ExitStatusInfo {
+                                exit_code: Some(0),
+                                signal: None,
+                            }
+                        }
+                    }
+                    struct NoopKiller;
+                    impl ChildKiller for NoopKiller {
+                        fn kill(self: Box<Self>, _resizer: &PtyResizer) {}
+                    }
+                    Ok(SpawnedPty {
+                        pid: None,
+                        reader: Some(Box::new(ImmediateReader(r_rx))),
+                        writer: Some(Box::new(std::io::sink())),
+                        waiter: Some(Box::new(ImmediateWaiter)),
+                        killer: Some(Box::new(NoopKiller)),
+                        resizer: Arc::new(PtyResizer::noop()),
+                    })
+                }),
+            )
+            .await;
+            let opened = recv_until(&mut rx, |m| {
+                m["type"] == "machine.terminal.opened" && m["terminalId"] == "non-root-bound"
+            })
+            .await;
+            assert_eq!(opened["type"], "machine.terminal.opened");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn simulated_root_open_fails_closed_for_missing_user_and_resolves_valid_bound_user() {
+        // 1. Missing/invalid boundUser as root must fail closed with spawn_failed (never fall back to root).
+        let mut missing_mgr = MachineTerminalManager::with_bound_user(Some(
+            "imcodes_nonexistent_bound_user_999999".to_string(),
+        ));
+        missing_mgr.simulate_root = true;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let spawner_called = Arc::new(AtomicBool::new(false));
+        let spawner_called_ref = Arc::clone(&spawner_called);
+        missing_mgr
+            .open_with_spawner(
+                json!({
+                    "type": "machine.terminal.open",
+                    "terminalId": "missing-user-term",
+                    "cols": 80,
+                    "rows": 24,
+                }),
+                tx,
+                auth_rx,
+                Box::new(move |_, _, _, _| {
+                    spawner_called_ref.store(true, Ordering::SeqCst);
+                    Err(("spawn_failed", "should never be called".to_string()))
+                }),
+            )
+            .await;
+        let err = recv_until(&mut rx, |m| {
+            m["type"] == "machine.terminal.error" && m["terminalId"] == "missing-user-term"
+        })
+        .await;
+        assert_eq!(err["code"], "spawn_failed");
+        assert!(!spawner_called.load(Ordering::SeqCst));
+
+        // 2. Valid non-root user resolved via getpwnam_r sets target_user, login shell, and home cwd.
+        let current_euid = unsafe { libc::geteuid() };
+        let pw_ptr = unsafe { libc::getpwuid(current_euid) };
+        if !pw_ptr.is_null() {
+            let username = unsafe { std::ffi::CStr::from_ptr((*pw_ptr).pw_name) }
+                .to_str()
+                .unwrap()
+                .to_string();
+            if username != "root" {
+                let expected = lookup_unix_user(&username).unwrap();
+                let mut valid_mgr = MachineTerminalManager::with_bound_user(Some(username.clone()));
+                valid_mgr.simulate_root = true;
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (_auth_tx, auth_rx) = watch::channel(true);
+                let expected_clone = expected.clone();
+                valid_mgr
+                    .open_with_spawner(
+                        json!({
+                            "type": "machine.terminal.open",
+                            "terminalId": "valid-user-term",
+                            "cols": 80,
+                            "rows": 24,
+                        }),
+                        tx,
+                        auth_rx,
+                        Box::new(move |spec, cwd, _, _| {
+                            assert_eq!(spec.target_user.as_ref(), Some(&expected_clone));
+                            if !expected_clone.home_dir.is_empty()
+                                && Path::new(&expected_clone.home_dir).is_dir()
+                            {
+                                assert_eq!(cwd, Some(expected_clone.home_dir.as_str()));
+                            }
+                            let (r_tx, r_rx) = mpsc::channel::<Vec<u8>>(1);
+                            drop(r_tx);
+                            struct ImmediateReader(mpsc::Receiver<Vec<u8>>);
+                            impl std::io::Read for ImmediateReader {
+                                fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                                    match self.0.blocking_recv() {
+                                        Some(_) => Ok(0),
+                                        None => Ok(0),
+                                    }
+                                }
+                            }
+                            struct ImmediateWaiter;
+                            impl ChildWaiter for ImmediateWaiter {
+                                fn wait(&mut self) -> ExitStatusInfo {
+                                    ExitStatusInfo {
+                                        exit_code: Some(0),
+                                        signal: None,
+                                    }
+                                }
+                            }
+                            struct NoopKiller;
+                            impl ChildKiller for NoopKiller {
+                                fn kill(self: Box<Self>, _resizer: &PtyResizer) {}
+                            }
+                            Ok(SpawnedPty {
+                                pid: None,
+                                reader: Some(Box::new(ImmediateReader(r_rx))),
+                                writer: Some(Box::new(std::io::sink())),
+                                waiter: Some(Box::new(ImmediateWaiter)),
+                                killer: Some(Box::new(NoopKiller)),
+                                resizer: Arc::new(PtyResizer::noop()),
+                            })
+                        }),
+                    )
+                    .await;
+                let opened = recv_until(&mut rx, |m| {
+                    m["type"] == "machine.terminal.opened" && m["terminalId"] == "valid-user-term"
+                })
+                .await;
+                assert_eq!(opened["type"], "machine.terminal.opened");
+            }
+        }
     }
 }

@@ -52,6 +52,8 @@ pub struct ControlledNodeCredential {
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enrolled_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_user: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -390,7 +392,103 @@ pub async fn redeem_enrollment_v2(payload: &EnrollmentPayload) -> Result<Control
             .and_then(|v| v.as_str())
             .map(String::from),
         enrolled_at: Some(now_epoch_ms()),
+        bound_user: None,
     })
+}
+
+fn normalize_non_root_binding_user(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed == "root"
+        || trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains(':')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Pure helper determining which non-root user bound/installed the controlled node.
+pub fn detect_binding_user_with(
+    is_root: bool,
+    sudo_user: Option<&str>,
+    doas_user: Option<&str>,
+    current_user: Option<&str>,
+    env_user: Option<&str>,
+    logname: Option<&str>,
+) -> Option<String> {
+    if is_root {
+        normalize_non_root_binding_user(sudo_user)
+            .or_else(|| normalize_non_root_binding_user(doas_user))
+    } else {
+        normalize_non_root_binding_user(current_user)
+            .or_else(|| normalize_non_root_binding_user(env_user))
+            .or_else(|| normalize_non_root_binding_user(logname))
+    }
+}
+
+#[cfg(unix)]
+fn current_unix_username(uid: libc::uid_t) -> Option<String> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf.len() >= 1024 * 1024 {
+                return None;
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let name_ptr = unsafe { (*result).pw_name };
+        if name_ptr.is_null() {
+            return None;
+        }
+        let cstr = unsafe { std::ffi::CStr::from_ptr(name_ptr) };
+        return cstr.to_str().ok().map(String::from);
+    }
+}
+
+#[cfg(unix)]
+pub fn detect_binding_user() -> Option<String> {
+    let euid = unsafe { libc::geteuid() };
+    let is_root = euid == 0;
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    let doas_user = std::env::var("DOAS_USER").ok();
+    let current_user = if is_root {
+        None
+    } else {
+        current_unix_username(euid)
+    };
+    let env_user = std::env::var("USER").ok();
+    let logname = std::env::var("LOGNAME").ok();
+    detect_binding_user_with(
+        is_root,
+        sudo_user.as_deref(),
+        doas_user.as_deref(),
+        current_user.as_deref(),
+        env_user.as_deref(),
+        logname.as_deref(),
+    )
+}
+
+#[cfg(not(unix))]
+pub fn detect_binding_user() -> Option<String> {
+    None
 }
 
 pub fn persist_credential_and_identity(
@@ -832,5 +930,63 @@ mod tests {
             let (decoded, _) = decode_enrollment_trailer(&bin).unwrap().unwrap();
             assert_eq!(decoded.with_remote_desktop, Some(flag));
         }
+    }
+
+    #[test]
+    fn detect_binding_user_with_handles_sudo_direct_root_and_non_root() {
+        // Sudo install captures SUDO_USER.
+        assert_eq!(
+            detect_binding_user_with(true, Some("ai"), None, Some("root"), Some("root"), None),
+            Some("ai".to_string())
+        );
+        // DOAS_USER fallback when SUDO_USER is absent.
+        assert_eq!(
+            detect_binding_user_with(true, None, Some("alice"), Some("root"), None, None),
+            Some("alice".to_string())
+        );
+        // Direct root install (SUDO_USER absent/empty/root) stays None.
+        assert_eq!(
+            detect_binding_user_with(true, None, None, Some("root"), Some("root"), None),
+            None
+        );
+        assert_eq!(
+            detect_binding_user_with(true, Some(""), Some("root"), Some("root"), None, None),
+            None
+        );
+        // Non-root install prefers passwd username, falling back to USER/LOGNAME.
+        assert_eq!(
+            detect_binding_user_with(false, None, None, Some("bob"), Some("ignored"), None),
+            Some("bob".to_string())
+        );
+        assert_eq!(
+            detect_binding_user_with(false, None, None, None, Some("carol"), Some("dave")),
+            Some("carol".to_string())
+        );
+        // Invalid/unsafe values are rejected.
+        assert_eq!(
+            detect_binding_user_with(true, Some("bad/user"), None, None, None, None),
+            None
+        );
+    }
+
+    #[test]
+    fn controlled_node_credential_bound_user_serde_is_backward_compatible() {
+        let legacy_json = r#"{
+            "version": 2,
+            "serverId": "srv_1",
+            "serverUrl": "https://im.example.com",
+            "token": "tok_1"
+        }"#;
+        let legacy: ControlledNodeCredential = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.bound_user, None);
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_legacy.get("boundUser").is_none());
+
+        let mut with_user = legacy;
+        with_user.bound_user = Some("ai".to_string());
+        let serialized = serde_json::to_value(&with_user).unwrap();
+        assert_eq!(serialized["boundUser"], serde_json::json!("ai"));
+        let roundtrip: ControlledNodeCredential = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip.bound_user.as_deref(), Some("ai"));
     }
 }

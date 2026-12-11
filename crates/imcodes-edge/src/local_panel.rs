@@ -1993,6 +1993,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(
             crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(

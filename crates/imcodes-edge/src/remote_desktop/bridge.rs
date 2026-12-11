@@ -3124,6 +3124,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         }
     }
 

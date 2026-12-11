@@ -5262,6 +5262,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let auth = DummyAuthVerifier { allow: true };
         let res = refresh_aidesk_local_ui_sidecar_full_with(
@@ -5775,6 +5776,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let auth = DummyAuthVerifier { allow: true };
         let res = refresh_aidesk_local_ui_sidecar_full_with(
@@ -6469,6 +6471,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
 
         // 3a. Recovery + injected final ACL verification failure -> rolls back gen-1 to final_dir and reports AclFailed!

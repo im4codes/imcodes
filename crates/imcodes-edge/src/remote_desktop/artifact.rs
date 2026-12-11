@@ -4033,6 +4033,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let dl = download_rd_artifact(
             &client,
@@ -4162,6 +4163,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let dl1 = download_rd_artifact_with_options(
             &client,
@@ -5105,6 +5107,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
 
         // 1. Failing shared-lib check on staged artifact must fail closed, return VERIFICATION_FAILED,
@@ -5211,6 +5214,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let is_cancelled = || cancelled.load(Ordering::Acquire);
         let outcome =
@@ -5723,6 +5727,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let deadline = std::time::Instant::now() + Duration::from_millis(80);
@@ -6237,6 +6242,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let out = install_or_refresh_platform_worker_cancellable_for_target(
             &state_dir, &cred, None, "win", "x64", &|| false,

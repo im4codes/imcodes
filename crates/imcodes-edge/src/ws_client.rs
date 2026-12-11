@@ -511,7 +511,7 @@ async fn run_ws_loop_with_heartbeat(
 
     let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::new();
-    let terminal_manager = MachineTerminalManager::new();
+    let terminal_manager = MachineTerminalManager::with_bound_user(initial_cred.bound_user.clone());
     let file_state = Arc::new(FileTransferState::new(
         initial_cred.server_id.clone(),
         initial_cred.server_url.clone(),
@@ -930,6 +930,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let auth = build_auth_frame(&cred, &NoopRemoteDesktopBridge);
         assert_eq!(auth["type"], "auth");
@@ -991,6 +992,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let exec_worker = MachineExecWorker::new();
@@ -1236,6 +1238,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let exec_worker = MachineExecWorker::new();
@@ -1441,6 +1444,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let rec = crate::upgrade::UpgradeResultRecord {
@@ -1610,6 +1614,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let rec = crate::upgrade::UpgradeResultRecord {
@@ -1754,6 +1759,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let exec_worker = MachineExecWorker::new();
@@ -1943,6 +1949,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let spy = Arc::new(LoopSpyBridge::default());
         let bridge: Arc<dyn RemoteDesktopBridge> = spy.clone();
@@ -2100,6 +2107,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let (cred_watch_tx, cred_watch_rx) = watch::channel(cred.clone());
@@ -2195,6 +2203,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let exec_worker = MachineExecWorker::new();
@@ -2366,6 +2375,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
@@ -2530,6 +2540,7 @@ mod tests {
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -2666,6 +2677,7 @@ Connection: close\r\n\r\n"
             ref_name: None,
             display_name: None,
             enrolled_at: None,
+            bound_user: None,
         };
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
