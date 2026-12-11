@@ -25,7 +25,7 @@ use crate::port_forward::{
     UDP_PUNCH_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -119,6 +119,39 @@ struct TunnelState {
     closed: bool,
 }
 
+const RECENT_CLOSED_ROLE_CACHE_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct RecentClosedRoles {
+    roles: HashMap<String, PortForwardRole>,
+    order: VecDeque<String>,
+}
+
+impl RecentClosedRoles {
+    fn record(&mut self, tunnel_id: &str, role: PortForwardRole) {
+        if self.roles.contains_key(tunnel_id) {
+            self.order.retain(|id| id != tunnel_id);
+        }
+        self.roles.insert(tunnel_id.to_string(), role);
+        self.order.push_back(tunnel_id.to_string());
+        while self.order.len() > RECENT_CLOSED_ROLE_CACHE_LIMIT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.roles.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, tunnel_id: &str) -> Option<PortForwardRole> {
+        self.roles.get(tunnel_id).copied()
+    }
+
+    fn remove(&mut self, tunnel_id: &str) {
+        if self.roles.remove(tunnel_id).is_some() {
+            self.order.retain(|id| id != tunnel_id);
+        }
+    }
+}
+
 pub struct PortForwardManager {
     state_dir: PathBuf,
     identity: EndpointIdentityKeyPair,
@@ -126,6 +159,7 @@ pub struct PortForwardManager {
     ws_buffered_bytes: Arc<AtomicUsize>,
     options: ManagerOptions,
     tunnels: Mutex<HashMap<String, Arc<Mutex<TunnelState>>>>,
+    recent_closed_roles: Mutex<RecentClosedRoles>,
 }
 
 impl PortForwardManager {
@@ -145,6 +179,7 @@ impl PortForwardManager {
             ws_buffered_bytes,
             options,
             tunnels: Mutex::new(HashMap::new()),
+            recent_closed_roles: Mutex::new(RecentClosedRoles::default()),
         }))
     }
 
@@ -235,17 +270,34 @@ impl PortForwardManager {
                 reason,
                 role,
             } => {
-                let t = self.tunnels.lock().unwrap().get(&tunnel_id).cloned();
-                if let Some(t) = t {
-                    let expected_role = t.lock().unwrap().role;
-                    if role.is_none() || role == Some(expected_role) {
-                        self.close_tunnel(
-                            &tunnel_id,
-                            reason.as_deref().unwrap_or("peer_closed"),
-                            false,
-                            Some(expected_role),
-                        );
+                let ack_role = {
+                    let tunnels = self.tunnels.lock().unwrap();
+                    if let Some(t) = tunnels.get(&tunnel_id) {
+                        let expected_role = t.lock().unwrap().role;
+                        if role.is_none() || role == Some(expected_role) {
+                            Some(expected_role)
+                        } else {
+                            None
+                        }
+                    } else if let Some(expected_role) =
+                        self.recent_closed_roles.lock().unwrap().get(&tunnel_id)
+                    {
+                        if role.is_none() || role == Some(expected_role) {
+                            Some(expected_role)
+                        } else {
+                            None
+                        }
+                    } else {
+                        role
                     }
+                };
+                if let Some(ack_role) = ack_role {
+                    self.close_tunnel(
+                        &tunnel_id,
+                        reason.as_deref().unwrap_or("peer_closed"),
+                        false,
+                        Some(ack_role),
+                    );
                 }
             }
             InboundWireMessage::RelayFrame { tunnel_id, data } => {
@@ -324,10 +376,14 @@ impl PortForwardManager {
             closed: false,
         }));
 
-        self.tunnels
-            .lock()
-            .unwrap()
-            .insert(msg_p.tunnel_id.clone(), Arc::clone(&tunnel_arc));
+        {
+            let mut tunnels = self.tunnels.lock().unwrap();
+            tunnels.insert(msg_p.tunnel_id.clone(), Arc::clone(&tunnel_arc));
+            self.recent_closed_roles
+                .lock()
+                .unwrap()
+                .remove(&msg_p.tunnel_id);
+        }
 
         // TTL expiry watchdog
         let me_ttl = Arc::clone(self);
@@ -2130,21 +2186,36 @@ impl PortForwardManager {
         send_close_msg: bool,
         send_close_ack_role: Option<PortForwardRole>,
     ) {
-        let removed = self.tunnels.lock().unwrap().remove(tunnel_id);
-        let Some(tunnel_arc) = removed else {
-            if let Some(role) = send_close_ack_role {
-                self.send_ws(json!({
-                    "type": msg::CLOSE_ACK,
-                    "tunnelId": tunnel_id,
-                    "role": role.as_str(),
-                }));
-            }
-            return;
-        };
+        let extracted = {
+            let mut tunnels = self.tunnels.lock().unwrap();
+            let Some(tunnel_arc) = tunnels.remove(tunnel_id) else {
+                drop(tunnels);
+                if let Some(role) = send_close_ack_role {
+                    self.send_ws(json!({
+                        "type": msg::CLOSE_ACK,
+                        "tunnelId": tunnel_id,
+                        "role": role.as_str(),
+                    }));
+                }
+                return;
+            };
 
-        let (mux, carrier, relay) = {
             let mut g = tunnel_arc.lock().unwrap();
+            let role = g.role;
+            self.recent_closed_roles
+                .lock()
+                .unwrap()
+                .record(tunnel_id, role);
             if g.closed {
+                drop(g);
+                drop(tunnels);
+                if let Some(ack_role) = send_close_ack_role {
+                    self.send_ws(json!({
+                        "type": msg::CLOSE_ACK,
+                        "tunnelId": tunnel_id,
+                        "role": ack_role.as_str(),
+                    }));
+                }
                 return;
             }
             g.closed = true;
@@ -2162,6 +2233,8 @@ impl PortForwardManager {
             g.pre_connect_tcp_sockets.clear();
             (g.mux.take(), g.carrier.take(), g.relay_fallback.take())
         };
+
+        let (mux, carrier, relay) = extracted;
 
         if let Some(m) = mux {
             m.close_all(reason);
@@ -3857,5 +3930,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&dir_l);
         let _ = std::fs::remove_dir_all(&dir_t);
+    }
+
+    #[tokio::test]
+    async fn inbound_close_after_carrier_eof_still_emits_close_ack_and_validates_role() {
+        let dir = std::env::temp_dir().join(format!("pf_close_ack_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let buf = Arc::new(AtomicUsize::new(0));
+        let mgr = PortForwardManager::new(
+            dir.clone(),
+            tx,
+            buf,
+            ManagerOptions {
+                disable_direct_tcp: true,
+                disable_direct_udp: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let cap = B64URL.encode([0x77u8; 32]);
+        let tid = "pf_close_after_eof_1";
+        mgr.handle_inbound_message(&json!({
+            "type": msg::PREPARE,
+            "tunnelId": tid,
+            "role": "target",
+            "capability": cap,
+            "selfServerId": "srv-t",
+            "peerServerId": "srv-l",
+            "targetHost": "127.0.0.1",
+            "targetPort": 22,
+            "transport": "relay",
+            "iceServers": [],
+            "ttlMs": 60_000
+        }))
+        .await;
+        let ready = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ready timeout")
+            .unwrap();
+        assert_eq!(ready["type"], msg::READY, "unexpected ready msg: {ready:?}");
+
+        // Carrier closes locally first (like DirectTCP FIN before router CLOSE arrives).
+        mgr.close_tunnel(tid, "tcp_peer_ended", true, None);
+        let local_close = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("local_close timeout")
+            .unwrap();
+        assert_eq!(local_close["type"], msg::CLOSE);
+        assert_eq!(local_close["reason"], "tcp_peer_ended");
+        assert_eq!(mgr.active_tunnel_count(), 0);
+
+        // Mismatched role must NOT emit close_ack.
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": tid,
+            "reason": "user_closed",
+            "role": "listen"
+        }))
+        .await;
+        assert!(rx.try_recv().is_err(), "mismatched role must not emit close_ack");
+
+        // Matching role (and role omitted) MUST emit close_ack with the cached expected role ("target").
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": tid,
+            "reason": "user_closed",
+            "role": "target"
+        }))
+        .await;
+        let ack_explicit = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ack_explicit timeout")
+            .unwrap();
+        assert_eq!(ack_explicit["type"], msg::CLOSE_ACK);
+        assert_eq!(ack_explicit["tunnelId"], tid);
+        assert_eq!(ack_explicit["role"], "target");
+
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": tid,
+            "reason": "user_closed"
+        }))
+        .await;
+        let ack_inferred = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ack_inferred timeout")
+            .unwrap();
+        assert_eq!(ack_inferred["type"], msg::CLOSE_ACK);
+        assert_eq!(ack_inferred["tunnelId"], tid);
+        assert_eq!(ack_inferred["role"], "target");
+
+        // Unknown tunnel with explicit role still emits close_ack; without role does not.
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": "pf_unknown_tunnel_1",
+            "reason": "user_closed"
+        }))
+        .await;
+        assert!(rx.try_recv().is_err());
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": "pf_unknown_tunnel_1",
+            "reason": "user_closed",
+            "role": "listen"
+        }))
+        .await;
+        let ack_unknown = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ack_unknown timeout")
+            .unwrap();
+        assert_eq!(ack_unknown["type"], msg::CLOSE_ACK);
+        assert_eq!(ack_unknown["tunnelId"], "pf_unknown_tunnel_1");
+        assert_eq!(ack_unknown["role"], "listen");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

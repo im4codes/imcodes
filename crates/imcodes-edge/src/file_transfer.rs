@@ -3775,6 +3775,51 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn build_transfer_http_client_with_returns_err_on_invalid_builder() {
+        let err = build_transfer_http_client_with(reqwest::Client::builder().user_agent("invalid\nua"))
+            .expect_err("invalid user-agent header must return reqwest build error without panicking");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn cleanup_empty_staged_dir_removes_empty_child_and_preserves_siblings() {
+        let dir = std::env::temp_dir().join(format!("imcodes_clean_staged_{}", Uuid::new_v4()));
+        let upload_root = dir.join("uploads");
+        let empty_child = upload_root.join("att_empty");
+        let non_empty = upload_root.join("att_nonempty");
+        let outside_empty = dir.join("outside_empty");
+        fs::create_dir_all(&empty_child).unwrap();
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::create_dir_all(&outside_empty).unwrap();
+        fs::write(non_empty.join("keep.txt"), b"keep").unwrap();
+
+        cleanup_empty_staged_dir(&empty_child, &upload_root);
+        assert!(!empty_child.exists());
+
+        cleanup_empty_staged_dir(&non_empty, &upload_root);
+        assert!(non_empty.join("keep.txt").is_file());
+
+        cleanup_empty_staged_dir(&upload_root, &upload_root);
+        assert!(upload_root.is_dir());
+
+        cleanup_empty_staged_dir(&outside_empty, &upload_root);
+        assert!(outside_empty.is_dir());
+
+        #[cfg(unix)]
+        {
+            let sym_dir = upload_root.join("dir_sym");
+            std::os::unix::fs::symlink(&outside_empty, &sym_dir).unwrap();
+            cleanup_empty_staged_dir(&sym_dir, &upload_root);
+            assert!(outside_empty.is_dir());
+            assert!(fs::symlink_metadata(&sym_dir).is_ok());
+            let _ = fs::remove_file(&sym_dir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn handle_download_stream_reports_client_build_error_without_panicking() {
         let dir = std::env::temp_dir().join(format!("imcodes_dl_client_err_{}", Uuid::new_v4()));
@@ -3844,6 +3889,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn failed_upload_staging_removes_empty_attachment_dir_and_preserves_siblings() {
         let dir = std::env::temp_dir().join(format!("imcodes_upl_cleanup_{}", Uuid::new_v4()));
