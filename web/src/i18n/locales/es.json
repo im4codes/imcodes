@@ -6519,6 +6519,7 @@
     "focus_keyboard": "Teclado",
     "status_connecting": "Conectando…",
     "status_opening": "Iniciando shell…",
+    "status_reconnecting": "Reconectando…",
     "status_exited": "Sesión finalizada",
     "status_exited_code": "Finalizó ({{code}})",
     "status_error": "Error",

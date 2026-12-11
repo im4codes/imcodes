@@ -4,16 +4,21 @@
  */
 
 export const MACHINE_TERMINAL_CAPABILITY = 'machine.terminal.v1' as const;
+export const MACHINE_TERMINAL_REATTACH_CAPABILITY = 'machine.terminal.reattach.v1' as const;
 
 export const MACHINE_TERMINAL_PROTOCOL_NAMESPACE = 'machine.terminal' as const;
 
 export const MACHINE_TERMINAL_MSG = {
   OPEN: 'machine.terminal.open',
+  ATTACH: 'machine.terminal.attach',
+  DETACH: 'machine.terminal.detach',
   OPENED: 'machine.terminal.opened',
   INPUT: 'machine.terminal.input',
   RESIZE: 'machine.terminal.resize',
   CLOSE: 'machine.terminal.close',
   OUTPUT: 'machine.terminal.output',
+  SNAPSHOT: 'machine.terminal.snapshot',
+  SYNC: 'machine.terminal.sync',
   EXIT: 'machine.terminal.exit',
   ERROR: 'machine.terminal.error',
 } as const;
@@ -23,6 +28,7 @@ export type MachineTerminalMessageType =
 
 export const MACHINE_TERMINAL_BROWSER_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   MACHINE_TERMINAL_MSG.OPEN,
+  MACHINE_TERMINAL_MSG.ATTACH,
   MACHINE_TERMINAL_MSG.INPUT,
   MACHINE_TERMINAL_MSG.RESIZE,
   MACHINE_TERMINAL_MSG.CLOSE,
@@ -31,6 +37,8 @@ export const MACHINE_TERMINAL_BROWSER_MESSAGE_TYPES: ReadonlySet<string> = new S
 export const MACHINE_TERMINAL_DAEMON_MESSAGE_TYPES: ReadonlySet<string> = new Set([
   MACHINE_TERMINAL_MSG.OPENED,
   MACHINE_TERMINAL_MSG.OUTPUT,
+  MACHINE_TERMINAL_MSG.SNAPSHOT,
+  MACHINE_TERMINAL_MSG.SYNC,
   MACHINE_TERMINAL_MSG.EXIT,
   MACHINE_TERMINAL_MSG.ERROR,
 ]);
@@ -64,12 +72,18 @@ export const MACHINE_TERMINAL_LIMITS = {
   MAX_ERROR_CODE_CHARS: 64,
   MAX_ERROR_MESSAGE_CHARS: 512,
   MAX_SHELL_NAME_CHARS: 64,
+  MAX_OWNER_ID_CHARS: 128,
+  SNAPSHOT_CHUNK_RAW_BYTES: 16_384,
+  MAX_SNAPSHOT_CHUNKS: 64,
+  MAX_SNAPSHOT_BYTES: 64 * 16_384,
   TERMINAL_ID_MIN_LEN: 1,
   TERMINAL_ID_MAX_LEN: 64,
   SERVER_BROWSER_BACKPRESSURE_HIGH_WATER_BYTES: 524_288,
   SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES: 524_288,
   EDGE_OUTPUT_BACKPRESSURE_SESSION_BYTES: 524_288,
   EDGE_OUTPUT_BACKPRESSURE_TOTAL_BYTES: 2_097_152,
+  EDGE_REPLAY_MAX_BYTES_PER_SESSION: 262_144,
+  EDGE_REPLAY_MAX_BYTES_TOTAL: 2_097_152,
 } as const;
 
 export const MACHINE_TERMINAL_ERROR = {
@@ -106,6 +120,18 @@ export interface MachineTerminalOpen {
   shell?: MachineTerminalShell;
   cwd?: string;
   requestId?: string;
+  resumable?: boolean;
+}
+
+export interface MachineTerminalAttach {
+  type: typeof MACHINE_TERMINAL_MSG.ATTACH;
+  terminalId: string;
+  sessionId?: string;
+  cols: number;
+  rows: number;
+  afterSeq?: number;
+  forceSnapshot?: boolean;
+  requestId?: string;
 }
 
 export interface MachineTerminalInput {
@@ -129,9 +155,12 @@ export interface MachineTerminalClose {
 
 export type MachineTerminalBrowserMessage =
   | MachineTerminalOpen
+  | MachineTerminalAttach
   | MachineTerminalInput
   | MachineTerminalResize
   | MachineTerminalClose;
+
+export type MachineTerminalReplayMode = 'none' | 'delta' | 'snapshot';
 
 export interface MachineTerminalOpened {
   type: typeof MACHINE_TERMINAL_MSG.OPENED;
@@ -141,6 +170,12 @@ export interface MachineTerminalOpened {
   rows: number;
   pid?: number;
   requestId?: string;
+  resumable?: boolean;
+  resumed?: boolean;
+  sessionId?: string;
+  attachEpoch?: number;
+  replayMode?: MachineTerminalReplayMode;
+  snapshotSeq?: number;
 }
 
 export interface MachineTerminalOutput {
@@ -148,6 +183,38 @@ export interface MachineTerminalOutput {
   terminalId: string;
   data: string;
   seq: number;
+}
+
+export interface MachineTerminalSnapshot {
+  type: typeof MACHINE_TERMINAL_MSG.SNAPSHOT;
+  terminalId: string;
+  data: string;
+  seq: number;
+  chunkIndex: number;
+  totalChunks: number;
+}
+
+export interface MachineTerminalSyncSession {
+  terminalId: string;
+  ownerId: string;
+  shell: string;
+  cols: number;
+  rows: number;
+  pid?: number;
+}
+
+export interface MachineTerminalSyncExited {
+  terminalId: string;
+  ownerId: string;
+  exitCode: number | null;
+  signal?: string | null;
+  reason?: string;
+}
+
+export interface MachineTerminalSync {
+  type: typeof MACHINE_TERMINAL_MSG.SYNC;
+  sessions: MachineTerminalSyncSession[];
+  exited?: MachineTerminalSyncExited[];
 }
 
 export interface MachineTerminalExit {
@@ -169,6 +236,8 @@ export interface MachineTerminalError {
 export type MachineTerminalDaemonMessage =
   | MachineTerminalOpened
   | MachineTerminalOutput
+  | MachineTerminalSnapshot
+  | MachineTerminalSync
   | MachineTerminalExit
   | MachineTerminalError;
 
@@ -230,15 +299,35 @@ function fail(message: string): { ok: false; code: typeof MACHINE_TERMINAL_ERROR
   return { ok: false, code: MACHINE_TERMINAL_ERROR.INVALID_REQUEST, message };
 }
 
-const OPEN_KEYS = new Set(['type', 'terminalId', 'cols', 'rows', 'shell', 'cwd', 'requestId']);
+const OPEN_KEYS = new Set(['type', 'terminalId', 'cols', 'rows', 'shell', 'cwd', 'requestId', 'resumable']);
+const ATTACH_KEYS = new Set(['type', 'terminalId', 'sessionId', 'cols', 'rows', 'afterSeq', 'forceSnapshot', 'requestId']);
 const INPUT_KEYS = new Set(['type', 'terminalId', 'data']);
 const RESIZE_KEYS = new Set(['type', 'terminalId', 'cols', 'rows']);
 const CLOSE_KEYS = new Set(['type', 'terminalId', 'reason']);
 
-const OPENED_KEYS = new Set(['type', 'terminalId', 'shell', 'cols', 'rows', 'pid', 'requestId']);
+const OPENED_KEYS = new Set([
+  'type',
+  'terminalId',
+  'shell',
+  'cols',
+  'rows',
+  'pid',
+  'requestId',
+  'resumable',
+  'resumed',
+  'sessionId',
+  'attachEpoch',
+  'replayMode',
+  'snapshotSeq',
+]);
 const OUTPUT_KEYS = new Set(['type', 'terminalId', 'data', 'seq']);
+const SNAPSHOT_KEYS = new Set(['type', 'terminalId', 'data', 'seq', 'chunkIndex', 'totalChunks']);
+const SYNC_KEYS = new Set(['type', 'sessions', 'exited']);
+const SYNC_SESSION_KEYS = new Set(['terminalId', 'ownerId', 'shell', 'cols', 'rows', 'pid']);
+const SYNC_EXITED_KEYS = new Set(['terminalId', 'ownerId', 'exitCode', 'signal', 'reason']);
 const EXIT_KEYS = new Set(['type', 'terminalId', 'exitCode', 'signal', 'reason']);
 const ERROR_KEYS = new Set(['type', 'terminalId', 'code', 'message', 'requestId']);
+const VALID_REPLAY_MODES: ReadonlySet<string> = new Set(['none', 'delta', 'snapshot']);
 
 function utf8ByteLength(value: string): number {
   return new TextEncoder().encode(value).byteLength;
@@ -281,6 +370,9 @@ export function validateMachineTerminalBrowserMessage(
       if (!isOptionalBoundedString(value.requestId, MACHINE_TERMINAL_LIMITS.MAX_REQUEST_ID_CHARS)) {
         return fail('invalid requestId');
       }
+      if (value.resumable !== undefined && typeof value.resumable !== 'boolean') {
+        return fail('invalid resumable');
+      }
       return {
         ok: true,
         value: {
@@ -290,6 +382,42 @@ export function validateMachineTerminalBrowserMessage(
           rows: value.rows,
           ...(value.shell !== undefined ? { shell: value.shell as MachineTerminalShell } : {}),
           ...(value.cwd !== undefined ? { cwd: value.cwd } : {}),
+          ...(value.requestId !== undefined ? { requestId: value.requestId } : {}),
+          ...(value.resumable !== undefined ? { resumable: value.resumable } : {}),
+        },
+      };
+    }
+
+    case MACHINE_TERMINAL_MSG.ATTACH: {
+      if (!hasOnlyKeys(value, ATTACH_KEYS)) return fail('unexpected property in attach');
+      if (value.sessionId !== undefined && !isValidMachineTerminalId(value.sessionId)) {
+        return fail('invalid sessionId');
+      }
+      if (!isBoundedInt(value.cols, MACHINE_TERMINAL_LIMITS.MIN_COLS, MACHINE_TERMINAL_LIMITS.MAX_COLS)) {
+        return fail('invalid cols');
+      }
+      if (!isBoundedInt(value.rows, MACHINE_TERMINAL_LIMITS.MIN_ROWS, MACHINE_TERMINAL_LIMITS.MAX_ROWS)) {
+        return fail('invalid rows');
+      }
+      if (value.afterSeq !== undefined && !isBoundedInt(value.afterSeq, 0, Number.MAX_SAFE_INTEGER)) {
+        return fail('invalid afterSeq');
+      }
+      if (value.forceSnapshot !== undefined && typeof value.forceSnapshot !== 'boolean') {
+        return fail('invalid forceSnapshot');
+      }
+      if (!isOptionalBoundedString(value.requestId, MACHINE_TERMINAL_LIMITS.MAX_REQUEST_ID_CHARS)) {
+        return fail('invalid requestId');
+      }
+      return {
+        ok: true,
+        value: {
+          type,
+          terminalId,
+          ...(value.sessionId !== undefined ? { sessionId: value.sessionId } : {}),
+          cols: value.cols,
+          rows: value.rows,
+          ...(value.afterSeq !== undefined ? { afterSeq: value.afterSeq } : {}),
+          ...(value.forceSnapshot !== undefined ? { forceSnapshot: value.forceSnapshot } : {}),
           ...(value.requestId !== undefined ? { requestId: value.requestId } : {}),
         },
       };
@@ -373,6 +501,24 @@ export function validateMachineTerminalDaemonMessage(
       if (!isOptionalBoundedString(value.requestId, MACHINE_TERMINAL_LIMITS.MAX_REQUEST_ID_CHARS)) {
         return fail('invalid requestId');
       }
+      if (value.resumable !== undefined && typeof value.resumable !== 'boolean') {
+        return fail('invalid resumable');
+      }
+      if (value.resumed !== undefined && typeof value.resumed !== 'boolean') {
+        return fail('invalid resumed');
+      }
+      if (value.sessionId !== undefined && !isValidMachineTerminalId(value.sessionId)) {
+        return fail('invalid sessionId');
+      }
+      if (value.attachEpoch !== undefined && !isBoundedInt(value.attachEpoch, 1, Number.MAX_SAFE_INTEGER)) {
+        return fail('invalid attachEpoch');
+      }
+      if (value.replayMode !== undefined && (typeof value.replayMode !== 'string' || !VALID_REPLAY_MODES.has(value.replayMode))) {
+        return fail('invalid replayMode');
+      }
+      if (value.snapshotSeq !== undefined && !isBoundedInt(value.snapshotSeq, 0, Number.MAX_SAFE_INTEGER)) {
+        return fail('invalid snapshotSeq');
+      }
       return {
         ok: true,
         value: {
@@ -383,6 +529,12 @@ export function validateMachineTerminalDaemonMessage(
           rows: value.rows,
           ...(value.pid !== undefined ? { pid: value.pid } : {}),
           ...(value.requestId !== undefined ? { requestId: value.requestId } : {}),
+          ...(value.resumable !== undefined ? { resumable: value.resumable } : {}),
+          ...(value.resumed !== undefined ? { resumed: value.resumed } : {}),
+          ...(value.sessionId !== undefined ? { sessionId: value.sessionId } : {}),
+          ...(value.attachEpoch !== undefined ? { attachEpoch: value.attachEpoch } : {}),
+          ...(value.replayMode !== undefined ? { replayMode: value.replayMode as MachineTerminalReplayMode } : {}),
+          ...(value.snapshotSeq !== undefined ? { snapshotSeq: value.snapshotSeq } : {}),
         },
       };
     }
@@ -405,6 +557,134 @@ export function validateMachineTerminalDaemonMessage(
       return {
         ok: true,
         value: { type, terminalId: value.terminalId, data: value.data, seq: value.seq },
+      };
+    }
+
+    case MACHINE_TERMINAL_MSG.SNAPSHOT: {
+      if (!hasOnlyKeys(value, SNAPSHOT_KEYS)) return fail('unexpected property in snapshot');
+      if (!isValidMachineTerminalId(value.terminalId)) return fail('invalid terminalId');
+      if (
+        !isValidStrictBase64Chunk(
+          value.data,
+          MACHINE_TERMINAL_LIMITS.MAX_OUTPUT_CHUNK_BYTES,
+          MACHINE_TERMINAL_LIMITS.MAX_OUTPUT_BASE64_CHARS,
+        )
+      ) {
+        return fail('invalid base64 snapshot chunk');
+      }
+      if (!isBoundedInt(value.seq, 0, Number.MAX_SAFE_INTEGER)) {
+        return fail('invalid snapshot seq');
+      }
+      if (!isBoundedInt(value.totalChunks, 1, MACHINE_TERMINAL_LIMITS.MAX_SNAPSHOT_CHUNKS)) {
+        return fail('invalid totalChunks');
+      }
+      if (!isBoundedInt(value.chunkIndex, 0, value.totalChunks - 1)) {
+        return fail('invalid chunkIndex');
+      }
+      return {
+        ok: true,
+        value: {
+          type,
+          terminalId: value.terminalId,
+          data: value.data,
+          seq: value.seq,
+          chunkIndex: value.chunkIndex,
+          totalChunks: value.totalChunks,
+        },
+      };
+    }
+
+    case MACHINE_TERMINAL_MSG.SYNC: {
+      if (!hasOnlyKeys(value, SYNC_KEYS)) return fail('unexpected property in sync');
+      if (!Array.isArray(value.sessions) || value.sessions.length > MACHINE_TERMINAL_LIMITS.MAX_CONCURRENT_SESSIONS) {
+        return fail('invalid sync sessions');
+      }
+      const sessions: MachineTerminalSyncSession[] = [];
+      for (const item of value.sessions) {
+        if (!isPlainRecord(item) || !hasOnlyKeys(item, SYNC_SESSION_KEYS)) {
+          return fail('invalid sync session entry');
+        }
+        if (!isValidMachineTerminalId(item.terminalId)) return fail('invalid sync terminalId');
+        if (
+          typeof item.ownerId !== 'string'
+          || item.ownerId.length === 0
+          || item.ownerId.length > MACHINE_TERMINAL_LIMITS.MAX_OWNER_ID_CHARS
+          || item.ownerId.includes('\0')
+        ) {
+          return fail('invalid sync ownerId');
+        }
+        if (
+          typeof item.shell !== 'string'
+          || item.shell.length === 0
+          || item.shell.length > MACHINE_TERMINAL_LIMITS.MAX_SHELL_NAME_CHARS
+          || item.shell.includes('\0')
+        ) {
+          return fail('invalid sync shell');
+        }
+        if (!isBoundedInt(item.cols, MACHINE_TERMINAL_LIMITS.MIN_COLS, MACHINE_TERMINAL_LIMITS.MAX_COLS)) {
+          return fail('invalid sync cols');
+        }
+        if (!isBoundedInt(item.rows, MACHINE_TERMINAL_LIMITS.MIN_ROWS, MACHINE_TERMINAL_LIMITS.MAX_ROWS)) {
+          return fail('invalid sync rows');
+        }
+        if (item.pid !== undefined && !isBoundedInt(item.pid, 0, Number.MAX_SAFE_INTEGER)) {
+          return fail('invalid sync pid');
+        }
+        sessions.push({
+          terminalId: item.terminalId,
+          ownerId: item.ownerId,
+          shell: item.shell,
+          cols: item.cols,
+          rows: item.rows,
+          ...(item.pid !== undefined ? { pid: item.pid } : {}),
+        });
+      }
+      let exited: MachineTerminalSyncExited[] | undefined;
+      if (value.exited !== undefined) {
+        if (!Array.isArray(value.exited) || value.exited.length > MACHINE_TERMINAL_LIMITS.MAX_CONCURRENT_SESSIONS * 2) {
+          return fail('invalid sync exited list');
+        }
+        exited = [];
+        for (const item of value.exited) {
+          if (!isPlainRecord(item) || !hasOnlyKeys(item, SYNC_EXITED_KEYS)) {
+            return fail('invalid sync exited entry');
+          }
+          if (!isValidMachineTerminalId(item.terminalId)) return fail('invalid sync exited terminalId');
+          if (
+            typeof item.ownerId !== 'string'
+            || item.ownerId.length === 0
+            || item.ownerId.length > MACHINE_TERMINAL_LIMITS.MAX_OWNER_ID_CHARS
+            || item.ownerId.includes('\0')
+          ) {
+            return fail('invalid sync exited ownerId');
+          }
+          if (item.exitCode !== null && !isBoundedInt(item.exitCode, -2_147_483_648, 2_147_483_647)) {
+            return fail('invalid sync exitCode');
+          }
+          if (item.signal !== undefined && item.signal !== null) {
+            if (typeof item.signal !== 'string' || item.signal.length > 64 || item.signal.includes('\0')) {
+              return fail('invalid sync signal');
+            }
+          }
+          if (!isOptionalBoundedString(item.reason, MACHINE_TERMINAL_LIMITS.MAX_REASON_CHARS)) {
+            return fail('invalid sync reason');
+          }
+          exited.push({
+            terminalId: item.terminalId,
+            ownerId: item.ownerId,
+            exitCode: item.exitCode,
+            ...(item.signal !== undefined ? { signal: item.signal } : {}),
+            ...(item.reason !== undefined ? { reason: item.reason } : {}),
+          });
+        }
+      }
+      return {
+        ok: true,
+        value: {
+          type,
+          sessions,
+          ...(exited !== undefined ? { exited } : {}),
+        },
       };
     }
 

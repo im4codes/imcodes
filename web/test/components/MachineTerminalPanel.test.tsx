@@ -8,11 +8,17 @@ import {
   MACHINE_TERMINAL_CAPABILITY,
   MACHINE_TERMINAL_ERROR,
   MACHINE_TERMINAL_MSG,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
   encodeMachineTerminalBytes,
   type MachineTerminalDaemonMessage,
 } from '@shared/machine-terminal.js';
 import type { MachineListItem } from '../../src/api/machines.js';
 import type { TerminalTransport } from '../../src/components/TerminalView.js';
+import {
+  readMachineTerminalRecoveryClue,
+  resolveMachineTerminalAccountScope,
+  writeMachineTerminalRecoveryClue,
+} from '../../src/controlled-node-terminal.js';
 
 let mockIsMobile = false;
 let mockPopupResult: Window | null = {} as Window;
@@ -99,9 +105,14 @@ vi.mock('../../src/components/TerminalView.js', async () => {
           receivedRef.current.push(new TextDecoder().decode(bytes));
           setTick((n) => n + 1);
         });
+        const unsubReplay = props.transport?.onRawReplay?.((bytes) => {
+          receivedRef.current = [`[REPLAY]${new TextDecoder().decode(bytes)}`];
+          setTick((n) => n + 1);
+        });
         props.transport?.onReady?.({ cols: 110, rows: 32 });
         return () => {
           unsub?.();
+          unsubReplay?.();
         };
       }, [props.sessionName]); // eslint-disable-line react-hooks/exhaustive-deps
       return (
@@ -140,10 +151,11 @@ function createFakeWs() {
     disconnect: vi.fn(() => {
       connected = false;
     }),
-    openMachineTerminal: vi.fn(() => true),
-    sendMachineTerminalInput: vi.fn(() => true),
+    openMachineTerminal: vi.fn(() => connected),
+    attachMachineTerminal: vi.fn(() => connected),
+    sendMachineTerminalInput: vi.fn(() => connected),
     sendMachineTerminalResize: vi.fn(),
-    closeMachineTerminal: vi.fn(() => true),
+    closeMachineTerminal: vi.fn(() => connected),
     onMachineTerminalEvent: vi.fn((terminalId: string, handler: (msg: MachineTerminalDaemonMessage) => void) => {
       let set = eventHandlers.get(terminalId);
       if (!set) {
@@ -940,5 +952,475 @@ describe('MachineTerminalPanel', () => {
     fireEvent.click(screen.getByTestId('machine-terminal-add'));
     await screen.findByRole('menu');
     expect(screen.queryByLabelText('remote_desktop.open_new_window')).toBeNull();
+  });
+
+  it('auto-reattaches resumable terminals across WS and daemon disconnects, preserves xterm, handles pagehide/reload clues, and isolates windows/accounts', async () => {
+    window.name = '';
+    window.sessionStorage.clear();
+    const fakeWs = createFakeWs();
+    const reattachMachine: MachineListItem = {
+      ...makeMachine('srv-reattach', 'Reattach Box'),
+      capabilities: [MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY],
+    };
+
+    const { unmount } = render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-r1', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-r1"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => fakeWs as unknown as WsClient}
+      />,
+    );
+
+    await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const openCall = fakeWs.openMachineTerminal.mock.calls[0][0] as { terminalId: string };
+    act(() => {
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: openCall.terminalId,
+        sessionId: 'trm_persist_1',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 31337,
+        resumable: true,
+      });
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OUTPUT,
+        terminalId: openCall.terminalId,
+        data: encodeMachineTerminalBytes('first-line\n'),
+        seq: 1,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toContain('/bin/bash · PID 31337');
+    });
+
+    // Browser pagehide (app background / reload) MUST NOT kill resumable PTY
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(fakeWs.closeMachineTerminal).not.toHaveBeenCalled();
+    act(() => {
+      window.dispatchEvent(new Event('pageshow'));
+    });
+
+    // Browser WS disconnect -> status becomes reconnecting (NOT exited), xterm stays mounted
+    act(() => {
+      fakeWs.emitSessionEvent({ type: 'session.event', event: 'disconnected', reason: 'network_drop' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Reconnecting…');
+    });
+
+    // Browser WS reconnects BEFORE daemon re-registers -> sends attach, gets TARGET_OFFLINE, stays reconnecting
+    act(() => {
+      fakeWs.connect();
+    });
+    await waitFor(() => expect(fakeWs.attachMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(fakeWs.attachMachineTerminal.mock.calls[0][0]).toMatchObject({
+      terminalId: openCall.terminalId,
+      sessionId: 'trm_persist_1',
+      afterSeq: 1,
+    });
+
+    act(() => {
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: openCall.terminalId,
+        code: MACHINE_TERMINAL_ERROR.TARGET_OFFLINE,
+      });
+    });
+    expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Reconnecting…');
+
+    // Daemon finishes re-registering (`daemon.reconnected`) -> automatically reattaches
+    act(() => {
+      fakeWs.emitSessionEvent({ type: 'daemon.reconnected' });
+    });
+    await waitFor(() => expect(fakeWs.attachMachineTerminal).toHaveBeenCalledTimes(2));
+
+    act(() => {
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: openCall.terminalId,
+        sessionId: 'trm_persist_1',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 31337,
+        resumable: true,
+        resumed: true,
+        replayMode: 'delta',
+      });
+      // Duplicate seq 1 must be ignored; seq 2 delivered cleanly
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OUTPUT,
+        terminalId: openCall.terminalId,
+        data: encodeMachineTerminalBytes('DUP_MUST_NOT_APPEAR'),
+        seq: 1,
+      });
+      fakeWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OUTPUT,
+        terminalId: openCall.terminalId,
+        data: encodeMachineTerminalBytes('missed-while-offline\n'),
+        seq: 2,
+      });
+    });
+    const viewEl = screen.getByTestId(`mock-terminal-view-machine:srv-reattach:${openCall.terminalId}`);
+    expect(viewEl.textContent).toContain('first-line');
+    expect(viewEl.textContent).toContain('missed-while-offline');
+    expect(viewEl.textContent).not.toContain('DUP_MUST_NOT_APPEAR');
+
+    // Simulate actual page reload in SAME window & account: pagehide + unmount keeps sessionStorage clue
+    act(() => {
+      window.dispatchEvent(new Event('beforeunload'));
+    });
+    unmount();
+    expect(fakeWs.closeMachineTerminal).not.toHaveBeenCalled();
+
+    const reloadWs = createFakeWs();
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-r1', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-r1"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => reloadWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(reloadWs.attachMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(reloadWs.openMachineTerminal).not.toHaveBeenCalled();
+    expect(reloadWs.attachMachineTerminal.mock.calls[0][0]).toMatchObject({
+      terminalId: openCall.terminalId,
+      sessionId: 'trm_persist_1',
+      afterSeq: 0,
+    });
+
+    // Snapshot reassembly across 2 chunks delivers to onRawReplay on reload
+    act(() => {
+      reloadWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: openCall.terminalId,
+        sessionId: 'trm_persist_1',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 31337,
+        resumable: true,
+        resumed: true,
+        replayMode: 'snapshot',
+        snapshotSeq: 4,
+      });
+      reloadWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.SNAPSHOT,
+        terminalId: openCall.terminalId,
+        seq: 4,
+        chunkIndex: 0,
+        totalChunks: 2,
+        data: encodeMachineTerminalBytes('SNAP_A|'),
+      });
+      reloadWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.SNAPSHOT,
+        terminalId: openCall.terminalId,
+        seq: 4,
+        chunkIndex: 1,
+        totalChunks: 2,
+        data: encodeMachineTerminalBytes('SNAP_B'),
+      });
+    });
+    const reloadViewEl = screen.getByTestId(`mock-terminal-view-machine:srv-reattach:${openCall.terminalId}`);
+    expect(reloadViewEl.textContent).toContain('[REPLAY]SNAP_A|SNAP_B');
+
+    // Different account OR different window must NOT pick up usr-alpha's reload clue
+    cleanup();
+    window.name = '';
+    const otherWinWs = createFakeWs();
+    const { unmount: unmountOther } = render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-r1', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-r1"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => otherWinWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(otherWinWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(otherWinWs.attachMachineTerminal).not.toHaveBeenCalled();
+
+    // Explicit panel unmount (not unloading) DOES close PTY
+    unmountOther();
+    expect(otherWinWs.closeMachineTerminal).toHaveBeenCalled();
+
+    // NOT_FOUND during attach must clear reload clue and enter error state WITHOUT silently reopening a new shell
+    window.name = 'imc_mterm_win_test_nf';
+    const nfScope = resolveMachineTerminalAccountScope(reattachMachine.accountUserId, 'usr-alpha');
+    writeMachineTerminalRecoveryClue('tab-nf', {
+      terminalId: 'mt_expired_1',
+      sessionId: 'trm_expired_1',
+      shell: 'default',
+      serverId: 'srv-reattach',
+      accountScope: nfScope,
+    });
+    const nfWs = createFakeWs();
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-nf', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-nf"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => nfWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(nfWs.attachMachineTerminal).toHaveBeenCalledTimes(1));
+    act(() => {
+      nfWs.emitMachineEvent('mt_expired_1', {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: 'mt_expired_1',
+        code: MACHINE_TERMINAL_ERROR.NOT_FOUND,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Error');
+    });
+    expect(nfWs.openMachineTerminal).not.toHaveBeenCalled();
+    expect(
+      readMachineTerminalRecoveryClue({
+        recoveryKey: 'tab-nf',
+        serverId: 'srv-reattach',
+        accountScope: nfScope,
+        shell: 'default',
+      }),
+    ).toBeNull();
+  });
+
+  it('handles pre-OPENED disconnect, offline Reconnect click, legacy server downgrade, snapshot completion gate, backpressure retry, and offline explicit close persistence', async () => {
+    window.name = '';
+    window.sessionStorage.clear();
+    const reattachMachine: MachineListItem = {
+      ...makeMachine('srv-reattach-2', 'Reattach Box 2'),
+      capabilities: [MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY],
+    };
+
+    // 1. Pre-OPENED disconnect -> stays reconnecting; offline Reconnect click does NOT create new shell/generation; WS reconnect sends attach -> TARGET_OFFLINE -> daemon.reconnected -> OPENED -> offline explicit close persists & flushes
+    const ws1 = createFakeWs();
+    const { unmount: unmount1 } = render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-pending', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-pending"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => ws1 as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(ws1.openMachineTerminal.mock.calls[0][0]).toMatchObject({ resumable: true });
+    const pendingTid = (ws1.openMachineTerminal.mock.calls[0][0] as { terminalId: string }).terminalId;
+
+    // Disconnect BEFORE OPENED arrives
+    act(() => {
+      ws1.disconnect();
+      ws1.emitSessionEvent({ type: 'session.event', event: 'disconnected', reason: 'drop_during_open' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Reconnecting…');
+    });
+
+    // Clicking Reconnect while offline MUST NOT increment generation or call openMachineTerminal again; it wakes connect() -> sends ATTACH for original pendingTid!
+    ws1.connect.mockImplementationOnce(() => {});
+    act(() => {
+      fireEvent.click(screen.getByTestId('machine-terminal-reconnect-btn'));
+    });
+    expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      ws1.connect();
+    });
+    await waitFor(() => expect(ws1.attachMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(ws1.attachMachineTerminal.mock.calls[0][0]).toMatchObject({ terminalId: pendingTid });
+
+    // Early browser recovery gets TARGET_OFFLINE even before OPENED once completed -> stays reconnecting!
+    act(() => {
+      ws1.emitMachineEvent(pendingTid, {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: pendingTid,
+        code: MACHINE_TERMINAL_ERROR.TARGET_OFFLINE,
+      });
+    });
+    expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Reconnecting…');
+
+    // Daemon returns -> attach completes with snapshot -> stays Reconnecting… until ALL snapshot chunks arrive!
+    act(() => {
+      ws1.emitSessionEvent({ type: 'daemon.reconnected' });
+    });
+    await waitFor(() => expect(ws1.attachMachineTerminal).toHaveBeenCalledTimes(2));
+    act(() => {
+      ws1.emitMachineEvent(pendingTid, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: pendingTid,
+        sessionId: 'trm_pending_ok',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 4242,
+        resumable: true,
+        resumed: true,
+        replayMode: 'snapshot',
+        snapshotSeq: 7,
+      });
+      // Only 1 of 2 chunks arrives -> MUST stay Reconnecting… (readOnly=true)
+      ws1.emitMachineEvent(pendingTid, {
+        type: MACHINE_TERMINAL_MSG.SNAPSHOT,
+        terminalId: pendingTid,
+        seq: 7,
+        chunkIndex: 0,
+        totalChunks: 2,
+        data: encodeMachineTerminalBytes('PART1|'),
+      });
+    });
+    expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Reconnecting…');
+    expect(
+      screen.getByTestId(`mock-terminal-view-machine:srv-reattach-2:${pendingTid}`).getAttribute('data-readonly'),
+    ).toBe('true');
+
+    // Backpressure interrupts snapshot mid-flight -> stays Reconnecting…, keeps session, retries with forceSnapshot!
+    act(() => {
+      ws1.emitMachineEvent(pendingTid, {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: pendingTid,
+        code: MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE,
+      });
+    });
+    expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Reconnecting…');
+    act(() => {
+      fireEvent.click(screen.getByTestId('machine-terminal-reconnect-btn'));
+    });
+    await waitFor(() => expect(ws1.attachMachineTerminal).toHaveBeenCalledTimes(3));
+    expect(ws1.attachMachineTerminal.mock.calls[2][0]).toMatchObject({
+      terminalId: pendingTid,
+      sessionId: 'trm_pending_ok',
+      forceSnapshot: true,
+      afterSeq: 0,
+    });
+
+    act(() => {
+      ws1.emitMachineEvent(pendingTid, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: pendingTid,
+        sessionId: 'trm_pending_ok',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 4242,
+        resumable: true,
+        resumed: true,
+        replayMode: 'snapshot',
+        snapshotSeq: 7,
+      });
+      ws1.emitMachineEvent(pendingTid, {
+        type: MACHINE_TERMINAL_MSG.SNAPSHOT,
+        terminalId: pendingTid,
+        seq: 7,
+        chunkIndex: 0,
+        totalChunks: 2,
+        data: encodeMachineTerminalBytes('FULL_A|'),
+      });
+      ws1.emitMachineEvent(pendingTid, {
+        type: MACHINE_TERMINAL_MSG.SNAPSHOT,
+        terminalId: pendingTid,
+        seq: 7,
+        chunkIndex: 1,
+        totalChunks: 2,
+        data: encodeMachineTerminalBytes('FULL_B'),
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toContain('/bin/bash · PID 4242');
+    });
+    const viewPending = screen.getByTestId(`mock-terminal-view-machine:srv-reattach-2:${pendingTid}`);
+    expect(viewPending.getAttribute('data-readonly')).toBe('false');
+    expect(viewPending.textContent).toContain('[REPLAY]FULL_A|FULL_B');
+
+    // Explicit panel unmount while browser WS is offline -> records pending close and flushes CLOSE on next session mount!
+    act(() => {
+      ws1.disconnect();
+    });
+    unmount1();
+    const wsAfterClose = createFakeWs();
+    const { unmount: unmountAfterClose } = render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-pending-2', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-pending-2"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => wsAfterClose as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => {
+      expect(wsAfterClose.closeMachineTerminal).toHaveBeenCalledWith('trm_pending_ok', 'panel_closed');
+    });
+    unmountAfterClose();
+    cleanup();
+
+    // 2. Old server rejecting `OPEN { resumable: true }` with INVALID_REQUEST downgrades cleanly to legacy OPEN without resumable
+    const oldServerWs = createFakeWs();
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-old-srv', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-old-srv"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => oldServerWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(oldServerWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const oldSrvTid = (oldServerWs.openMachineTerminal.mock.calls[0][0] as { terminalId: string }).terminalId;
+    act(() => {
+      oldServerWs.emitMachineEvent(oldSrvTid, {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: oldSrvTid,
+        code: MACHINE_TERMINAL_ERROR.INVALID_REQUEST,
+        message: 'unexpected property in open',
+      });
+    });
+    await waitFor(() => expect(oldServerWs.openMachineTerminal).toHaveBeenCalledTimes(2));
+    expect((oldServerWs.openMachineTerminal.mock.calls[1][0] as { resumable?: boolean }).resumable).toBeUndefined();
+    act(() => {
+      oldServerWs.emitMachineEvent(oldSrvTid, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: oldSrvTid,
+        shell: '/bin/sh',
+        cols: 110,
+        rows: 32,
+        pid: 99,
+      });
+      oldServerWs.emitSessionEvent({ type: 'session.event', event: 'disconnected', reason: 'drop' });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Session ended');
+    });
+    expect(oldServerWs.attachMachineTerminal).not.toHaveBeenCalled();
   });
 });

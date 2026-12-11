@@ -10,6 +10,7 @@ mod port_forward;
 mod remote_desktop;
 mod service;
 mod terminal;
+mod terminal_screen;
 mod upgrade;
 mod ws_client;
 

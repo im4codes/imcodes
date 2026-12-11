@@ -34732,8 +34732,14 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
 }
 
 .machine-terminal-status-pill.is-connecting .machine-terminal-status-dot,
-.machine-terminal-status-pill.is-opening .machine-terminal-status-dot {
+.machine-terminal-status-pill.is-opening .machine-terminal-status-dot,
+.machine-terminal-status-pill.is-reconnecting .machine-terminal-status-dot {
   background: #f59e0b;
+}
+
+.machine-terminal-status-pill.is-reconnecting {
+  border-color: rgba(245, 158, 11, 0.36);
+  color: #fde68a;
 }
 
 .machine-terminal-status-pill.is-open {

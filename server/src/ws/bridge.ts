@@ -61,6 +61,7 @@ import { CommandAckOriginRouter } from './command-ack-origin-router.js';
 import { MachineTerminalRouter } from './machine-terminal-router.js';
 import {
   MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
   MACHINE_TERMINAL_ERROR,
   MACHINE_TERMINAL_LIMITS,
   MACHINE_TERMINAL_MSG,
@@ -3264,6 +3265,10 @@ export class WsBridge {
     daemonSupportsTerminal: () => (
       this.daemonNodeRole === NODE_ROLE.CONTROLLED
       && this.hasDaemonCapability(MACHINE_TERMINAL_CAPABILITY)
+    ),
+    daemonSupportsTerminalReattach: () => (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.hasDaemonCapability(MACHINE_TERMINAL_REATTACH_CAPABILITY)
     ),
     daemonGeneration: () => this.daemonGeneration,
     sendDaemon: (message, generation) => this.trySendMachineTerminal(message, generation),
@@ -16154,7 +16159,11 @@ export class WsBridge {
       this.controlledNodeArtifactUnavailableReason = null;
       this.resetLegacyUpgradeRescueForGeneration(this.daemonGeneration);
       this.remoteDesktopRouter.stopAll(REMOTE_DESKTOP_TERMINAL_REASON.DAEMON_REPLACED);
-      this.machineTerminalRouter.stopAll(MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED);
+      if (close.code === 1001) {
+        this.machineTerminalRouter.suspendDaemonGeneration(closingGeneration);
+      } else {
+        this.machineTerminalRouter.stopAll(MACHINE_TERMINAL_ERROR.AUTHORITY_REVOKED);
+      }
     }
   }
 
@@ -16355,7 +16364,8 @@ export class WsBridge {
     // even when input/resize/open are blocked under congestion.
     if ((message.type === MACHINE_TERMINAL_MSG.INPUT
       || message.type === MACHINE_TERMINAL_MSG.RESIZE
-      || message.type === MACHINE_TERMINAL_MSG.OPEN)
+      || message.type === MACHINE_TERMINAL_MSG.OPEN
+      || message.type === MACHINE_TERMINAL_MSG.ATTACH)
       && typeof this.daemonWs.bufferedAmount === 'number'
       && this.daemonWs.bufferedAmount >= MACHINE_TERMINAL_LIMITS.SERVER_DAEMON_BACKPRESSURE_HIGH_WATER_BYTES * 2) {
       return false;

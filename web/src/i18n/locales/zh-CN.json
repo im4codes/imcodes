@@ -6519,6 +6519,7 @@
     "focus_keyboard": "键盘",
     "status_connecting": "正在连接…",
     "status_opening": "正在启动 Shell…",
+    "status_reconnecting": "正在重连…",
     "status_exited": "会话已结束",
     "status_exited_code": "已退出 ({{code}})",
     "status_error": "错误",

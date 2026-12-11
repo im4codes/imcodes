@@ -761,6 +761,8 @@ export class WsClient {
   private machineTerminalHandlers = new Map<string, Set<MachineTerminalEventHandler>>();
   /** Correlates open requestId -> terminalId so errors without terminalId still reach the owner. */
   private machineTerminalRequestToId = new Map<string, string>();
+  /** Bounded pending close intents queued when browser WS was disconnected. */
+  private pendingMachineTerminalCloses = new Map<string, { terminalId: string; reason?: string }>();
 
   constructor(
     baseUrl: string,
@@ -1615,6 +1617,7 @@ export class WsClient {
     shell?: MachineTerminalShell;
     cwd?: string;
     requestId?: string;
+    resumable?: boolean;
   }): boolean {
     if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return false;
@@ -1631,6 +1634,37 @@ export class WsClient {
       rows,
       ...(params.shell ? { shell: params.shell } : {}),
       ...(params.cwd ? { cwd: params.cwd } : {}),
+      ...(params.requestId ? { requestId: params.requestId } : {}),
+      ...(params.resumable ? { resumable: true } : {}),
+    });
+    return true;
+  }
+
+  attachMachineTerminal(params: {
+    terminalId: string;
+    sessionId?: string;
+    cols: number;
+    rows: number;
+    afterSeq?: number;
+    forceSnapshot?: boolean;
+    requestId?: string;
+  }): boolean {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const { cols, rows } = clampMachineTerminalDims(params.cols, params.rows);
+    this.lastSentMachineResize.set(params.terminalId, `${cols}x${rows}`);
+    if (params.requestId) {
+      this.machineTerminalRequestToId.set(params.requestId, params.terminalId);
+    }
+    this.send({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: params.terminalId,
+      ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+      cols,
+      rows,
+      ...(params.afterSeq !== undefined ? { afterSeq: params.afterSeq } : {}),
+      ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
       ...(params.requestId ? { requestId: params.requestId } : {}),
     });
     return true;
@@ -1675,16 +1709,47 @@ export class WsClient {
         this.machineTerminalRequestToId.delete(reqId);
       }
     }
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      if (this.pendingMachineTerminalCloses.size >= 32) {
+        const oldest = this.pendingMachineTerminalCloses.keys().next().value;
+        if (oldest) this.pendingMachineTerminalCloses.delete(oldest);
+      }
+      this.pendingMachineTerminalCloses.set(terminalId, {
+        terminalId,
+        ...(reason ? { reason } : {}),
+      });
+      return false;
+    }
     try {
       this.ws.send(JSON.stringify({
         type: MACHINE_TERMINAL_MSG.CLOSE,
         terminalId,
         ...(reason ? { reason } : {}),
       }));
+      this.pendingMachineTerminalCloses.delete(terminalId);
       return true;
     } catch {
+      this.pendingMachineTerminalCloses.set(terminalId, {
+        terminalId,
+        ...(reason ? { reason } : {}),
+      });
       return false;
+    }
+  }
+
+  private flushPendingMachineTerminalCloses(): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.pendingMachineTerminalCloses.size === 0) return;
+    for (const [key, item] of [...this.pendingMachineTerminalCloses]) {
+      try {
+        this.ws.send(JSON.stringify({
+          type: MACHINE_TERMINAL_MSG.CLOSE,
+          terminalId: item.terminalId,
+          ...(item.reason ? { reason: item.reason } : {}),
+        }));
+        this.pendingMachineTerminalCloses.delete(key);
+      } catch {
+        break;
+      }
     }
   }
 
@@ -2746,6 +2811,7 @@ export class WsClient {
       // this signature; a new socket receives one fresh rebuild payload.
       this.sentSubSessionRebuildSignature = null;
       this.flushPendingInput();
+      this.flushPendingMachineTerminalCloses();
       this.clearReconnectTimer();
       this.reconnectAttempt = 0;
       this.postConnectNonCriticalUntil = Date.now() + POST_CONNECT_NON_CRITICAL_WINDOW_MS;
@@ -3440,6 +3506,7 @@ export class WsClient {
     if (
       msg.type === MACHINE_TERMINAL_MSG.OPENED
       || msg.type === MACHINE_TERMINAL_MSG.OUTPUT
+      || msg.type === MACHINE_TERMINAL_MSG.SNAPSHOT
       || msg.type === MACHINE_TERMINAL_MSG.EXIT
       || msg.type === MACHINE_TERMINAL_MSG.ERROR
     ) {

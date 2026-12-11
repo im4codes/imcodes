@@ -138,6 +138,8 @@ export function MachineTerminalStandalone({
           isActive={true}
           isMobile={isMobile}
           standalone={true}
+          recoveryKey="standalone"
+          authUserId={accountUserId ?? null}
           onShellChange={setShell}
         />
       </div>

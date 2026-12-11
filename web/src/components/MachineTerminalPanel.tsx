@@ -12,9 +12,17 @@ import type { MachineListItem } from '../api/machines.js';
 import { getApiBaseUrl } from '../api.js';
 import {
   canOpenMachineTerminal,
+  canReattachMachineTerminal,
   clampMachineTerminalDims,
+  clearMachineTerminalRecoveryClue,
   createMachineTerminalId,
+  readMachineTerminalRecoveryClue,
+  readPendingMachineTerminalCloses,
+  recordPendingMachineTerminalClose,
+  removePendingMachineTerminalClose,
+  resolveMachineTerminalAccountScope,
   resolveMachineTerminalDisabledReason,
+  writeMachineTerminalRecoveryClue,
 } from '../controlled-node-terminal.js';
 import { openMachineTerminalWindow } from '../machine-terminal-window.js';
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
@@ -35,7 +43,13 @@ export interface MachineTerminalTab {
   shell: MachineTerminalShell;
 }
 
-export type MachineTerminalStatus = 'connecting' | 'opening' | 'open' | 'exited' | 'error';
+export type MachineTerminalStatus =
+  | 'connecting'
+  | 'opening'
+  | 'open'
+  | 'reconnecting'
+  | 'exited'
+  | 'error';
 
 export interface MachineTerminalSessionProps {
   machine: MachineListItem;
@@ -43,6 +57,8 @@ export interface MachineTerminalSessionProps {
   isActive: boolean;
   isMobile: boolean;
   standalone?: boolean;
+  recoveryKey?: string;
+  authUserId?: string | null;
   wsFactory?: (machine: MachineListItem) => WsClient;
   onShellChange: (shell: MachineTerminalShell) => void;
   onPopOut?: () => void;
@@ -104,6 +120,8 @@ export function MachineTerminalSession({
   isActive,
   isMobile,
   standalone = false,
+  recoveryKey,
+  authUserId,
   wsFactory,
   onShellChange,
   onPopOut,
@@ -117,8 +135,20 @@ export function MachineTerminalSession({
   const [exitInfo, setExitInfo] = useState<{ exitCode: number | null; signal?: string | null; reason?: string } | null>(null);
   const [errorInfo, setErrorInfo] = useState<{ code: string; message?: string } | null>(null);
 
+  const accountScope = resolveMachineTerminalAccountScope(machine.accountUserId, authUserId);
+  const reattachCapable = canReattachMachineTerminal(machine);
+  const initialClue = useMemo(() => {
+    if (generation !== 0 || !reattachCapable) return null;
+    return readMachineTerminalRecoveryClue({
+      recoveryKey,
+      serverId: machine.serverId,
+      accountScope,
+      shell,
+    });
+  }, [accountScope, generation, machine.serverId, reattachCapable, recoveryKey, shell]);
+
   const terminalId = useMemo(
-    () => createMachineTerminalId(),
+    () => initialClue?.terminalId ?? createMachineTerminalId(),
     [machine.serverId, shell, generation], // eslint-disable-line react-hooks/exhaustive-deps
   );
 
@@ -130,6 +160,23 @@ export function MachineTerminalSession({
   const activeGenRef = useRef(0);
   const openSentRef = useRef(false);
   const openedRef = useRef(false);
+  const openedOnceRef = useRef(Boolean(initialClue));
+  const resumableRef = useRef(Boolean(initialClue));
+  const resumableRequestedRef = useRef(Boolean(initialClue) || reattachCapable);
+  const legacyOpenFallbackRef = useRef(false);
+  const sessionIdRef = useRef<string | null>(initialClue?.sessionId ?? null);
+  const lastSeqRef = useRef(0);
+  const attachInFlightRef = useRef(false);
+  const pendingSnapshotSeqRef = useRef<number | null>(null);
+  const needSnapshotRetryRef = useRef(false);
+  const lastOpenedDimsRef = useRef<{ cols: number; rows: number } | null>(null);
+  const unloadingRef = useRef(false);
+  const snapshotBufRef = useRef<{
+    seq: number;
+    totalChunks: number;
+    parts: Array<Uint8Array | null>;
+    received: number;
+  } | null>(null);
   const latestDimsRef = useRef<{ cols: number; rows: number } | null>(null);
   const rawListenersRef = useRef<{ terminalId: string; listeners: Set<(data: Uint8Array) => void> }>({
     terminalId: '',
@@ -138,43 +185,102 @@ export function MachineTerminalSession({
   if (rawListenersRef.current.terminalId !== terminalId) {
     rawListenersRef.current = { terminalId, listeners: new Set() };
   }
+  const rawReplayListenersRef = useRef<{ terminalId: string; listeners: Set<(data: Uint8Array) => void> }>({
+    terminalId: '',
+    listeners: new Set(),
+  });
+  if (rawReplayListenersRef.current.terminalId !== terminalId) {
+    rawReplayListenersRef.current = { terminalId, listeners: new Set() };
+  }
   const bufferedRawRef = useRef<{ chunks: Uint8Array[]; bytes: number; gen: number }>({
     chunks: [],
     bytes: 0,
+    gen: 0,
+  });
+  const bufferedReplayRef = useRef<{ data: Uint8Array | null; gen: number }>({
+    data: null,
     gen: 0,
   });
   const activeSessionRef = useRef<{ terminalId: string; ws: WsClient } | null>(null);
   const focusTerminalRef = useRef<(() => void) | null>(null);
   const fitTerminalRef = useRef<(() => void) | null>(null);
   const closedManuallyRef = useRef(false);
+  const triggerAttachRef = useRef<((forceSnapshot?: boolean) => void) | null>(null);
 
-  const maybeOpenTerminal = useCallback(() => {
+  const maybeOpenOrAttach = useCallback((forceSnapshot = false) => {
     const ws = wsRef.current;
-    if (!ws || !ws.connected || openSentRef.current || closedManuallyRef.current) return;
-    if (statusRef.current !== 'connecting') return;
+    if (!ws || !ws.connected || closedManuallyRef.current) return;
     const dims = latestDimsRef.current ?? { cols: 80, rows: 24 };
     const clamped = clampMachineTerminalDims(dims.cols, dims.rows);
     const requestId = `req_${terminalId}`;
+
+    const isPendingResumableOpen = resumableRequestedRef.current && openSentRef.current && statusRef.current === 'reconnecting';
+    if ((resumableRef.current || isPendingResumableOpen) && (sessionIdRef.current || openedOnceRef.current || isPendingResumableOpen)) {
+      if (attachInFlightRef.current && !forceSnapshot) return;
+      if (typeof ws.attachMachineTerminal !== 'function') return;
+      const wantSnapshot = forceSnapshot || needSnapshotRetryRef.current;
+      const sent = ws.attachMachineTerminal({
+        terminalId,
+        ...(sessionIdRef.current ? { sessionId: sessionIdRef.current } : {}),
+        cols: clamped.cols,
+        rows: clamped.rows,
+        afterSeq: wantSnapshot ? 0 : lastSeqRef.current,
+        ...(wantSnapshot ? { forceSnapshot: true } : {}),
+        requestId,
+      });
+      if (sent) {
+        attachInFlightRef.current = true;
+        openSentRef.current = true;
+        if (statusRef.current === 'connecting') {
+          statusRef.current = 'reconnecting';
+          setStatus('reconnecting');
+        }
+      }
+      return;
+    }
+
+    if (openSentRef.current || statusRef.current !== 'connecting') return;
+    const requestResumable = reattachCapable && !legacyOpenFallbackRef.current;
+    resumableRequestedRef.current = requestResumable;
     const sent = ws.openMachineTerminal({
       terminalId,
       cols: clamped.cols,
       rows: clamped.rows,
       shell,
       requestId,
+      ...(requestResumable ? { resumable: true } : {}),
     });
     if (sent) {
       openSentRef.current = true;
       statusRef.current = 'opening';
       setStatus('opening');
     }
-  }, [shell, terminalId]);
+  }, [reattachCapable, shell, terminalId]);
 
   useEffect(() => {
     const gen = ++activeGenRef.current;
     openSentRef.current = false;
     openedRef.current = false;
     closedManuallyRef.current = false;
+    unloadingRef.current = false;
+    attachInFlightRef.current = false;
+    pendingSnapshotSeqRef.current = null;
+    needSnapshotRetryRef.current = false;
+    lastOpenedDimsRef.current = null;
+    snapshotBufRef.current = null;
+    resumableRef.current = Boolean(initialClue);
+    resumableRequestedRef.current = Boolean(initialClue) || (reattachCapable && !legacyOpenFallbackRef.current);
+    if (initialClue && initialClue.terminalId === terminalId) {
+      sessionIdRef.current = initialClue.sessionId;
+      openedOnceRef.current = true;
+      lastSeqRef.current = 0;
+    } else {
+      sessionIdRef.current = null;
+      openedOnceRef.current = false;
+      lastSeqRef.current = 0;
+    }
     bufferedRawRef.current = { chunks: [], bytes: 0, gen };
+    bufferedReplayRef.current = { data: null, gen };
     statusRef.current = 'connecting';
     setStatus('connecting');
     setResolvedShell(null);
@@ -192,54 +298,257 @@ export function MachineTerminalSession({
     setWsConnected(ws.connected);
 
     let startupTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectRetryTimer: ReturnType<typeof setTimeout> | null = null;
+    let reconnectAttempt = 0;
     const clearStartupTimer = () => {
       if (startupTimer !== null) {
         clearTimeout(startupTimer);
         startupTimer = null;
       }
     };
+    const clearReconnectRetry = () => {
+      if (reconnectRetryTimer !== null) {
+        clearTimeout(reconnectRetryTimer);
+        reconnectRetryTimer = null;
+      }
+    };
+
+    const flushPendingCloses = () => {
+      if (gen !== activeGenRef.current || !ws.connected) return;
+      const pending = readPendingMachineTerminalCloses({
+        serverId: machine.serverId,
+        accountScope,
+      });
+      for (const item of pending) {
+        if (ws.closeMachineTerminal(item.terminalId, item.reason)) {
+          removePendingMachineTerminalClose({
+            terminalId: item.terminalId,
+            serverId: machine.serverId,
+            accountScope,
+          });
+        }
+      }
+    };
+
+    const sendOrPersistClose = (reason: string) => {
+      const targetId = ws.connected ? terminalId : (sessionIdRef.current ?? terminalId);
+      const wasResumable = resumableRef.current || Boolean(sessionIdRef.current) || (resumableRequestedRef.current && openSentRef.current);
+      const sent = ws.closeMachineTerminal(targetId, reason);
+      if (!sent && wasResumable) {
+        recordPendingMachineTerminalClose({
+          terminalId: sessionIdRef.current ?? terminalId,
+          reason,
+          serverId: machine.serverId,
+          accountScope,
+        });
+      }
+    };
+
+    const armStartupTimer = () => {
+      clearStartupTimer();
+      startupTimer = setTimeout(() => {
+        startupTimer = null;
+        if (gen !== activeGenRef.current) return;
+        if (
+          statusRef.current === 'connecting'
+          || statusRef.current === 'opening'
+          || statusRef.current === 'reconnecting'
+        ) {
+          if (
+            (resumableRef.current && (openedOnceRef.current || Boolean(sessionIdRef.current)))
+            || (resumableRequestedRef.current && openSentRef.current)
+          ) {
+            attachInFlightRef.current = false;
+            if (pendingSnapshotSeqRef.current !== null) {
+              needSnapshotRetryRef.current = true;
+              pendingSnapshotSeqRef.current = null;
+              snapshotBufRef.current = null;
+            }
+            statusRef.current = 'reconnecting';
+            setStatus('reconnecting');
+            scheduleReconnectRetry();
+            return;
+          }
+          failGeneration(MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED, 'startup_timeout', 'startup_timeout');
+        }
+      }, MACHINE_TERMINAL_STARTUP_TIMEOUT_MS);
+    };
+
+    const scheduleReconnectRetry = () => {
+      if (gen !== activeGenRef.current || closedManuallyRef.current) return;
+      clearReconnectRetry();
+      const delayMs = Math.min(1_500 * (2 ** reconnectAttempt), 5_000);
+      reconnectAttempt += 1;
+      reconnectRetryTimer = setTimeout(() => {
+        reconnectRetryTimer = null;
+        if (gen !== activeGenRef.current || closedManuallyRef.current) return;
+        if (ws.connected && (statusRef.current === 'reconnecting' || statusRef.current === 'connecting')) {
+          maybeOpenOrAttach();
+          armStartupTimer();
+        }
+      }, delayMs);
+    };
 
     const failGeneration = (code: string, message?: string, closeReason?: string) => {
       if (gen !== activeGenRef.current) return;
       clearStartupTimer();
+      clearReconnectRetry();
+      attachInFlightRef.current = false;
       closedManuallyRef.current = true;
       openedRef.current = false;
       bufferedRawRef.current = { chunks: [], bytes: 0, gen };
+      bufferedReplayRef.current = { data: null, gen };
+      clearMachineTerminalRecoveryClue({
+        recoveryKey,
+        serverId: machine.serverId,
+        accountScope,
+      });
       statusRef.current = 'error';
       if (closeReason) {
-        ws.closeMachineTerminal(terminalId, closeReason);
+        sendOrPersistClose(closeReason);
       }
       setStatus('error');
       setErrorInfo({ code, ...(message ? { message } : {}) });
     };
 
-    startupTimer = setTimeout(() => {
-      startupTimer = null;
-      if (gen !== activeGenRef.current) return;
-      if (statusRef.current === 'connecting' || statusRef.current === 'opening') {
-        failGeneration(MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED, 'startup_timeout', 'startup_timeout');
-      }
-    }, MACHINE_TERMINAL_STARTUP_TIMEOUT_MS);
+    triggerAttachRef.current = (forceSnapshot = false) => {
+      if (gen !== activeGenRef.current || closedManuallyRef.current) return;
+      maybeOpenOrAttach(forceSnapshot);
+      armStartupTimer();
+    };
+
+    armStartupTimer();
 
     const unsubEvents = ws.onMachineTerminalEvent(terminalId, (msg: MachineTerminalDaemonMessage) => {
       if (gen !== activeGenRef.current || closedManuallyRef.current) return;
       if (msg.type === MACHINE_TERMINAL_MSG.OPENED) {
-        clearStartupTimer();
-        openedRef.current = true;
-        statusRef.current = 'open';
-        setStatus('open');
+        clearReconnectRetry();
+        reconnectAttempt = 0;
+        attachInFlightRef.current = false;
+        snapshotBufRef.current = null;
+        const confirmedResumable = msg.resumable === true;
+        resumableRef.current = confirmedResumable;
+        resumableRequestedRef.current = confirmedResumable;
+        openedOnceRef.current = true;
+        if (typeof msg.sessionId === 'string' && msg.sessionId) {
+          sessionIdRef.current = msg.sessionId;
+        }
+        if (confirmedResumable && sessionIdRef.current) {
+          writeMachineTerminalRecoveryClue(recoveryKey, {
+            terminalId,
+            sessionId: sessionIdRef.current,
+            shell,
+            serverId: machine.serverId,
+            accountScope,
+          });
+        } else {
+          clearMachineTerminalRecoveryClue({
+            recoveryKey,
+            serverId: machine.serverId,
+            accountScope,
+          });
+          if (!confirmedResumable) {
+            sessionIdRef.current = null;
+          }
+        }
         setResolvedShell(msg.shell);
         setPid(typeof msg.pid === 'number' ? msg.pid : null);
         setErrorInfo(null);
         setExitInfo(null);
+        lastOpenedDimsRef.current = { cols: msg.cols, rows: msg.rows };
+
+        if (msg.replayMode === 'snapshot' && typeof msg.snapshotSeq === 'number') {
+          pendingSnapshotSeqRef.current = msg.snapshotSeq;
+          openedRef.current = false;
+          statusRef.current = 'reconnecting';
+          setStatus('reconnecting');
+          armStartupTimer();
+          return;
+        }
+
+        clearStartupTimer();
+        pendingSnapshotSeqRef.current = null;
+        needSnapshotRetryRef.current = false;
+        if (msg.replayMode === 'none' && typeof msg.snapshotSeq === 'number') {
+          lastSeqRef.current = Math.max(lastSeqRef.current, msg.snapshotSeq);
+        }
+        openedRef.current = true;
+        statusRef.current = 'open';
+        setStatus('open');
         const latest = latestDimsRef.current;
         if (latest && (latest.cols !== msg.cols || latest.rows !== msg.rows)) {
           ws.sendMachineTerminalResize(terminalId, latest.cols, latest.rows);
         }
         return;
       }
+      if (msg.type === MACHINE_TERMINAL_MSG.SNAPSHOT) {
+        if (statusRef.current === 'error' || statusRef.current === 'exited') return;
+        const decoded = decodeMachineTerminalBytes(msg.data);
+        if (
+          !snapshotBufRef.current
+          || snapshotBufRef.current.seq !== msg.seq
+          || snapshotBufRef.current.totalChunks !== msg.totalChunks
+        ) {
+          snapshotBufRef.current = {
+            seq: msg.seq,
+            totalChunks: msg.totalChunks,
+            parts: Array.from({ length: msg.totalChunks }, () => null),
+            received: 0,
+          };
+        }
+        const buf = snapshotBufRef.current;
+        if (msg.chunkIndex >= 0 && msg.chunkIndex < buf.totalChunks && buf.parts[msg.chunkIndex] === null) {
+          buf.parts[msg.chunkIndex] = decoded;
+          buf.received += 1;
+        }
+        if (buf.received === buf.totalChunks) {
+          snapshotBufRef.current = null;
+          let totalBytes = 0;
+          for (const part of buf.parts) {
+            if (part) totalBytes += part.byteLength;
+          }
+          const assembled = new Uint8Array(totalBytes);
+          let offset = 0;
+          for (const part of buf.parts) {
+            if (!part) continue;
+            assembled.set(part, offset);
+            offset += part.byteLength;
+          }
+          lastSeqRef.current = Math.max(lastSeqRef.current, msg.seq);
+          bufferedRawRef.current = { chunks: [], bytes: 0, gen };
+          if (rawReplayListenersRef.current.listeners.size === 0) {
+            bufferedReplayRef.current = { data: assembled, gen };
+          } else {
+            for (const listener of rawReplayListenersRef.current.listeners) {
+              try {
+                listener(assembled);
+              } catch {
+                // ignore xterm replay listener error
+              }
+            }
+          }
+          if (pendingSnapshotSeqRef.current === null || msg.seq >= pendingSnapshotSeqRef.current) {
+            clearStartupTimer();
+            pendingSnapshotSeqRef.current = null;
+            needSnapshotRetryRef.current = false;
+            openedRef.current = true;
+            statusRef.current = 'open';
+            setStatus('open');
+            const latest = latestDimsRef.current;
+            const openedDims = lastOpenedDimsRef.current;
+            if (latest && (!openedDims || latest.cols !== openedDims.cols || latest.rows !== openedDims.rows)) {
+              ws.sendMachineTerminalResize(terminalId, latest.cols, latest.rows);
+            }
+          }
+        }
+        return;
+      }
       if (msg.type === MACHINE_TERMINAL_MSG.OUTPUT) {
         if (statusRef.current === 'error' || statusRef.current === 'exited') return;
+        if (typeof msg.seq === 'number' && msg.seq <= lastSeqRef.current) return;
+        if (typeof msg.seq === 'number') {
+          lastSeqRef.current = msg.seq;
+        }
         const bytes = decodeMachineTerminalBytes(msg.data);
         if (bytes.byteLength === 0) return;
         if (rawListenersRef.current.listeners.size === 0) {
@@ -247,6 +556,11 @@ export function MachineTerminalSession({
             bufferedRawRef.current = { chunks: [], bytes: 0, gen };
           }
           if (bufferedRawRef.current.bytes + bytes.byteLength > MAX_PRESUB_OUTPUT_BYTES) {
+            if (resumableRef.current) {
+              bufferedRawRef.current = { chunks: [], bytes: 0, gen };
+              maybeOpenOrAttach(true);
+              return;
+            }
             failGeneration(MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE, 'presub_overflow', 'output_overflow');
             return;
           }
@@ -265,7 +579,15 @@ export function MachineTerminalSession({
       }
       if (msg.type === MACHINE_TERMINAL_MSG.EXIT) {
         clearStartupTimer();
+        clearReconnectRetry();
+        attachInFlightRef.current = false;
         openedRef.current = false;
+        sessionIdRef.current = null;
+        clearMachineTerminalRecoveryClue({
+          recoveryKey,
+          serverId: machine.serverId,
+          accountScope,
+        });
         statusRef.current = 'exited';
         setStatus('exited');
         setExitInfo({
@@ -276,6 +598,46 @@ export function MachineTerminalSession({
         return;
       }
       if (msg.type === MACHINE_TERMINAL_MSG.ERROR) {
+        attachInFlightRef.current = false;
+        if (
+          !openedOnceRef.current
+          && openSentRef.current
+          && resumableRequestedRef.current
+          && !legacyOpenFallbackRef.current
+          && msg.code === MACHINE_TERMINAL_ERROR.INVALID_REQUEST
+        ) {
+          legacyOpenFallbackRef.current = true;
+          resumableRequestedRef.current = false;
+          resumableRef.current = false;
+          openSentRef.current = false;
+          statusRef.current = 'connecting';
+          setStatus('connecting');
+          maybeOpenOrAttach();
+          armStartupTimer();
+          return;
+        }
+        if (
+          (resumableRef.current || (resumableRequestedRef.current && openSentRef.current))
+          && (openedOnceRef.current || openSentRef.current)
+          && (
+            msg.code === MACHINE_TERMINAL_ERROR.TARGET_OFFLINE
+            || msg.code === MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED
+            || msg.code === MACHINE_TERMINAL_ERROR.BUSY
+            || msg.code === MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE
+          )
+        ) {
+          if (msg.code === MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE || pendingSnapshotSeqRef.current !== null) {
+            needSnapshotRetryRef.current = true;
+            pendingSnapshotSeqRef.current = null;
+            snapshotBufRef.current = null;
+          }
+          clearStartupTimer();
+          openedRef.current = false;
+          statusRef.current = 'reconnecting';
+          setStatus('reconnecting');
+          scheduleReconnectRetry();
+          return;
+        }
         failGeneration(msg.code, msg.message);
       }
     });
@@ -285,30 +647,77 @@ export function MachineTerminalSession({
       if (msg.type === 'session.event') {
         if (msg.event === 'connected') {
           setWsConnected(true);
-          if (!openSentRef.current && statusRef.current === 'connecting') {
-            maybeOpenTerminal();
+          reconnectAttempt = 0;
+          flushPendingCloses();
+          if (
+            statusRef.current === 'connecting'
+            || statusRef.current === 'reconnecting'
+            || ((resumableRef.current || resumableRequestedRef.current) && (openedOnceRef.current || openSentRef.current) && statusRef.current === 'opening')
+          ) {
+            maybeOpenOrAttach();
+            armStartupTimer();
           }
         } else if (msg.event === 'connect_error') {
           setWsConnected(false);
           if (
-            (statusRef.current === 'connecting' || statusRef.current === 'opening')
+            (statusRef.current === 'connecting' || statusRef.current === 'opening' || statusRef.current === 'reconnecting')
             && (msg.reason === 'ws_auth_401' || msg.reason === 'ws_auth_403')
           ) {
             failGeneration(MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN, msg.reason);
           }
         } else if (msg.event === 'disconnected') {
           setWsConnected(false);
-          if (statusRef.current === 'open' || statusRef.current === 'opening') {
+          attachInFlightRef.current = false;
+          if (pendingSnapshotSeqRef.current !== null) {
+            needSnapshotRetryRef.current = true;
+            pendingSnapshotSeqRef.current = null;
+            snapshotBufRef.current = null;
+          }
+          if (statusRef.current === 'open' || statusRef.current === 'opening' || statusRef.current === 'reconnecting') {
             clearStartupTimer();
+            clearReconnectRetry();
             openedRef.current = false;
-            statusRef.current = 'exited';
-            setStatus('exited');
-            setExitInfo({ exitCode: null, reason: msg.reason ?? 'connection_lost' });
+            if (resumableRef.current || (resumableRequestedRef.current && openSentRef.current)) {
+              statusRef.current = 'reconnecting';
+              setStatus('reconnecting');
+            } else {
+              statusRef.current = 'exited';
+              setStatus('exited');
+              setExitInfo({ exitCode: null, reason: msg.reason ?? 'connection_lost' });
+            }
           }
         }
       } else if (msg.type === 'daemon.disconnected') {
-        if (statusRef.current === 'open' || statusRef.current === 'opening') {
-          failGeneration(MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED);
+        attachInFlightRef.current = false;
+        if (pendingSnapshotSeqRef.current !== null) {
+          needSnapshotRetryRef.current = true;
+          pendingSnapshotSeqRef.current = null;
+          snapshotBufRef.current = null;
+        }
+        if (statusRef.current === 'open' || statusRef.current === 'opening' || statusRef.current === 'reconnecting') {
+          if (resumableRef.current || (resumableRequestedRef.current && openSentRef.current)) {
+            clearStartupTimer();
+            clearReconnectRetry();
+            openedRef.current = false;
+            statusRef.current = 'reconnecting';
+            setStatus('reconnecting');
+          } else {
+            failGeneration(MACHINE_TERMINAL_ERROR.DAEMON_DISCONNECTED);
+          }
+        }
+      } else if (msg.type === 'daemon.reconnected') {
+        if (
+          (resumableRef.current || (resumableRequestedRef.current && openSentRef.current))
+          && ws.connected
+          && (
+            statusRef.current === 'reconnecting'
+            || (statusRef.current === 'connecting' && openedOnceRef.current)
+          )
+        ) {
+          reconnectAttempt = 0;
+          clearReconnectRetry();
+          maybeOpenOrAttach();
+          armStartupTimer();
         }
       }
     });
@@ -316,43 +725,68 @@ export function MachineTerminalSession({
     const fallbackOpenTimer = setTimeout(() => {
       if (gen !== activeGenRef.current) return;
       if (!openSentRef.current && statusRef.current === 'connecting') {
-        maybeOpenTerminal();
+        maybeOpenOrAttach();
       }
     }, 500);
 
     const handlePageHide = () => {
       if (gen !== activeGenRef.current) return;
+      if (resumableRef.current) {
+        unloadingRef.current = true;
+        return;
+      }
       closedManuallyRef.current = true;
       ws.closeMachineTerminal(terminalId, 'window_closed');
     };
+    const handlePageShow = () => {
+      if (gen !== activeGenRef.current) return;
+      unloadingRef.current = false;
+      if (resumableRef.current && statusRef.current === 'reconnecting' && ws.connected) {
+        maybeOpenOrAttach();
+        armStartupTimer();
+      }
+    };
     window.addEventListener('pagehide', handlePageHide);
     window.addEventListener('beforeunload', handlePageHide);
+    window.addEventListener('pageshow', handlePageShow);
 
     ws.connect();
+    flushPendingCloses();
     if (ws.connected && latestDimsRef.current) {
-      maybeOpenTerminal();
+      maybeOpenOrAttach();
     }
 
     return () => {
       clearStartupTimer();
+      clearReconnectRetry();
       clearTimeout(fallbackOpenTimer);
+      triggerAttachRef.current = null;
       window.removeEventListener('pagehide', handlePageHide);
       window.removeEventListener('beforeunload', handlePageHide);
+      window.removeEventListener('pageshow', handlePageShow);
       closedManuallyRef.current = true;
       openedRef.current = false;
       bufferedRawRef.current = { chunks: [], bytes: 0, gen };
+      bufferedReplayRef.current = { data: null, gen };
       unsubEvents();
       unsubSocket();
       if (activeSessionRef.current?.terminalId === terminalId && activeSessionRef.current?.ws === ws) {
         activeSessionRef.current = null;
       }
-      ws.closeMachineTerminal(terminalId, 'panel_closed');
+      if (!unloadingRef.current) {
+        clearMachineTerminalRecoveryClue({
+          recoveryKey,
+          serverId: machine.serverId,
+          accountScope,
+        });
+        sendOrPersistClose('panel_closed');
+      }
       ws.disconnect();
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
     };
-  }, [machine.serverId, machine.accountUserId, shell, generation, terminalId, wsFactory, maybeOpenTerminal]);
+  }, [accountScope, initialClue, machine.accountUserId, machine.serverId, reattachCapable, recoveryKey, shell, generation, terminalId, wsFactory, maybeOpenOrAttach]);
 
   // Refit xterm when switching back to an active tab
   useEffect(() => {
@@ -406,14 +840,48 @@ export function MachineTerminalSession({
           bucket.delete(handler);
         };
       },
+      onRawReplay: (handler) => {
+        if (!isRenderCurrent()) return () => {};
+        if (rawReplayListenersRef.current.terminalId !== terminalId) {
+          rawReplayListenersRef.current = { terminalId, listeners: new Set() };
+        }
+        const bucket = rawReplayListenersRef.current.listeners;
+        bucket.add(handler);
+        if (bufferedReplayRef.current.gen === activeGenRef.current && bufferedReplayRef.current.data) {
+          const pending = bufferedReplayRef.current.data;
+          bufferedReplayRef.current.data = null;
+          try {
+            handler(pending);
+          } catch {
+            // ignore
+          }
+        }
+        return () => {
+          bucket.delete(handler);
+        };
+      },
+      ...(reattachCapable
+        ? {
+            requestSnapshot: () => {
+              if (!isActiveSession() || closedManuallyRef.current) return;
+              if (statusRef.current === 'open') {
+                triggerAttachRef.current?.(true);
+              }
+            },
+          }
+        : {}),
       onReady: ({ cols, rows }) => {
         if (!isRenderCurrent()) return;
         latestDimsRef.current = clampMachineTerminalDims(cols, rows);
-        maybeOpenTerminal();
+        maybeOpenOrAttach();
       },
       onStreamTruncated: (reason: string) => {
         if (!isActiveSession()) return;
         if (closedManuallyRef.current || statusRef.current === 'exited' || statusRef.current === 'error') return;
+        if (resumableRef.current) {
+          triggerAttachRef.current?.(true);
+          return;
+        }
         closedManuallyRef.current = true;
         openedRef.current = false;
         statusRef.current = 'error';
@@ -422,12 +890,28 @@ export function MachineTerminalSession({
         setErrorInfo({ code: MACHINE_TERMINAL_ERROR.OUTPUT_BACKPRESSURE, message: reason });
       },
     };
-  }, [terminalId, maybeOpenTerminal]);
+  }, [reattachCapable, terminalId, maybeOpenOrAttach]);
 
   const handleReconnect = useCallback(() => {
+    if (
+      statusRef.current === 'reconnecting'
+      && (resumableRef.current || (resumableRequestedRef.current && openSentRef.current))
+    ) {
+      if (wsRef.current?.connected) {
+        triggerAttachRef.current?.(false);
+      } else {
+        wsRef.current?.connect();
+      }
+      return;
+    }
+    clearMachineTerminalRecoveryClue({
+      recoveryKey,
+      serverId: machine.serverId,
+      accountScope,
+    });
     statusRef.current = 'connecting';
     setGeneration((g) => g + 1);
-  }, []);
+  }, [accountScope, machine.serverId, recoveryKey]);
 
   const handleSendQuickKey = useCallback((seq: string) => {
     const active = activeSessionRef.current;
@@ -462,6 +946,7 @@ export function MachineTerminalSession({
   const statusText = useMemo(() => {
     if (status === 'connecting') return t('machine_terminal.status_connecting', { defaultValue: 'Connecting…' });
     if (status === 'opening') return t('machine_terminal.status_opening', { defaultValue: 'Starting shell…' });
+    if (status === 'reconnecting') return t('machine_terminal.status_reconnecting', { defaultValue: 'Reconnecting…' });
     if (status === 'open') {
       const shellPart = resolvedShell ?? shell;
       return pid
@@ -644,6 +1129,7 @@ export function MachineTerminalSession({
 export interface MachineTerminalPanelProps {
   tabs: MachineTerminalTab[];
   activeTabId: string | null;
+  authUserId?: string | null;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onChangeShell: (tabId: string, shell: MachineTerminalShell) => void;
@@ -660,6 +1146,7 @@ export interface MachineTerminalPanelProps {
 export function MachineTerminalPanel({
   tabs,
   activeTabId,
+  authUserId,
   onSelectTab,
   onCloseTab,
   onChangeShell,
@@ -790,6 +1277,8 @@ export function MachineTerminalPanel({
             shell={tab.shell}
             isActive={tab.tabId === activeTab.tabId}
             isMobile={isMobile}
+            recoveryKey={tab.tabId}
+            authUserId={authUserId}
             wsFactory={wsFactory}
             onShellChange={(shell) => onChangeShell(tab.tabId, shell)}
             onPopOut={() => onCloseTab(tab.tabId)}

@@ -2,6 +2,7 @@
  * @vitest-environment jsdom
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Terminal } from 'xterm';
 import {
   MACHINE_TERMINAL_CAPABILITY,
   MACHINE_TERMINAL_ERROR,
@@ -293,5 +294,77 @@ describe('WsClient machine terminal transport', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('queues offline closeMachineTerminal intents and flushes on WS open, and forwards resumable flag when requested', async () => {
+    const client = new WsClient('http://localhost:8787', 'srv-q');
+    // Offline close is queued (returns false) and flushed when WS connects
+    expect(client.closeMachineTerminal('trm_off_1', 'panel_closed')).toBe(false);
+
+    client.connect();
+    await flushAsync();
+    lastWs!.emit('open');
+
+    expect(lastWs!.send).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(lastWs!.send.mock.calls[0][0] as string)).toEqual({
+      type: MACHINE_TERMINAL_MSG.CLOSE,
+      terminalId: 'trm_off_1',
+      reason: 'panel_closed',
+    });
+
+    expect(client.openMachineTerminal({
+      terminalId: 'mt_res_1',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+    })).toBe(true);
+    expect(JSON.parse(lastWs!.send.mock.calls[1][0] as string)).toEqual({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_res_1',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+    });
+
+    client.disconnect();
+  });
+
+  it('restores saved primary cursor and active screen cleanly in real xterm.js after alternate-screen TUI exit', async () => {
+    const writeTerm = (term: Terminal, data: string) => new Promise<void>((resolve) => term.write(data, resolve));
+
+    const orig = new Terminal({ cols: 60, rows: 12, convertEol: true, allowProposedApi: true });
+    await writeTerm(orig, 'primary-before\r\n\x1b[33;1m$ \x1b[4;10H');
+    await writeTerm(orig, '\x1b[?1049h\x1b[?25l\x1b[2J\x1b[1;1HTOP BAR\x1b[6;15HITEM');
+
+    // Exact restore sequence emitted by TerminalScreen::serialize_restore_ansi_bounded:
+    // primary rows -> saved_primary attrs+cursor -> ?1049h\x1b[2J\x1b[H -> alt rows -> final cursor
+    const restored = new Terminal({ cols: 60, rows: 12, convertEol: true, allowProposedApi: true });
+    const snapshotAnsi = [
+      'primary-before\r\n\x1b[33;1m$ ',
+      '\r\n'.repeat(10),
+      '\x1b[33;1m\x1b[4;10H',
+      '\x1b[?1049h\x1b[2J\x1b[H\x1b[0m',
+      'TOP BAR\r\n\r\n\r\n\r\n\r\n              ITEM',
+      '\x1b[?25l\x1b[6;19H',
+    ].join('');
+    await writeTerm(restored, snapshotAnsi);
+
+    expect(restored.buffer.active.type).toBe('alternate');
+    expect(restored.buffer.active.cursorY).toBe(orig.buffer.active.cursorY);
+    expect(restored.buffer.active.cursorX).toBe(orig.buffer.active.cursorX);
+    expect(restored.buffer.active.getLine(0)?.translateToString(true)).toBe('TOP BAR');
+
+    // Exit alternate screen & continue typing on primary shell prompt
+    await writeTerm(orig, '\x1b[?1049l\x1b[?25hls');
+    await writeTerm(restored, '\x1b[?1049l\x1b[?25hls');
+
+    expect(restored.buffer.active.type).toBe('normal');
+    expect(restored.buffer.active.cursorY).toBe(orig.buffer.active.cursorY);
+    expect(restored.buffer.active.cursorX).toBe(orig.buffer.active.cursorX);
+    expect(restored.buffer.active.getLine(0)?.translateToString(true)).toBe('primary-before');
+    expect(restored.buffer.active.getLine(3)?.translateToString(true)).toBe('         ls');
+
+    orig.dispose();
+    restored.dispose();
   });
 });

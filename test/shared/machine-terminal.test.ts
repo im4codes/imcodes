@@ -4,6 +4,7 @@ import {
   MACHINE_TERMINAL_ERROR,
   MACHINE_TERMINAL_LIMITS,
   MACHINE_TERMINAL_MSG,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
   decodeMachineTerminalBytes,
   encodeMachineTerminalBytes,
   isMachineTerminalMessageType,
@@ -161,6 +162,120 @@ describe('machine.terminal shared protocol and policy', () => {
       terminalId: 'term-01',
       code: MACHINE_TERMINAL_ERROR.BUSY,
       message: 'too many sessions',
+    }).ok).toBe(true);
+  });
+
+  it('validates reattach capability, browser attach, and daemon snapshot/sync frames', () => {
+    expect(CONTROLLED_NODE_CAPABILITIES).toContain(MACHINE_TERMINAL_REATTACH_CAPABILITY);
+    expect(isControlledNodeCapability(MACHINE_TERMINAL_REATTACH_CAPABILITY)).toBe(true);
+    expect(isMachineTerminalMessageType(MACHINE_TERMINAL_MSG.ATTACH)).toBe(true);
+    expect(isMachineTerminalMessageType(MACHINE_TERMINAL_MSG.SNAPSHOT)).toBe(true);
+    expect(isMachineTerminalMessageType(MACHINE_TERMINAL_MSG.SYNC)).toBe(true);
+
+    expect(validateMachineTerminalBrowserMessage({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_1',
+      sessionId: 'trm_abc123',
+      cols: 100,
+      rows: 30,
+      afterSeq: 42,
+      forceSnapshot: false,
+      requestId: 'req-att-1',
+    }).ok).toBe(true);
+
+    // Browser may negotiate resumable capability on open, but must never spoof ownerId on open or attach
+    expect(validateMachineTerminalBrowserMessage({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_1',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+    }).ok).toBe(true);
+    expect(validateMachineTerminalBrowserMessage({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_1',
+      cols: 80,
+      rows: 24,
+      resumable: 'yes',
+    }).ok).toBe(false);
+    expect(validateMachineTerminalBrowserMessage({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_1',
+      cols: 80,
+      rows: 24,
+      ownerId: 'spoofed',
+    }).ok).toBe(false);
+    expect(validateMachineTerminalBrowserMessage({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_1',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+    }).ok).toBe(false);
+    expect(
+      MACHINE_TERMINAL_LIMITS.MAX_SNAPSHOT_BYTES,
+    ).toBe(MACHINE_TERMINAL_LIMITS.MAX_SNAPSHOT_CHUNKS * MACHINE_TERMINAL_LIMITS.SNAPSHOT_CHUNK_RAW_BYTES);
+    expect(validateMachineTerminalBrowserMessage({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_1',
+      cols: 80,
+      rows: 24,
+      afterSeq: -1,
+    }).ok).toBe(false);
+
+    expect(validateMachineTerminalDaemonMessage({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: 'trm_abc123',
+      shell: 'bash',
+      cols: 100,
+      rows: 30,
+      resumable: true,
+      resumed: true,
+      sessionId: 'trm_abc123',
+      attachEpoch: 2,
+      replayMode: 'snapshot',
+      snapshotSeq: 99,
+    }).ok).toBe(true);
+
+    expect(validateMachineTerminalDaemonMessage({
+      type: MACHINE_TERMINAL_MSG.SNAPSHOT,
+      terminalId: 'trm_abc123',
+      data: encodeMachineTerminalBytes('\x1b[2Jready'),
+      seq: 99,
+      chunkIndex: 0,
+      totalChunks: 1,
+    }).ok).toBe(true);
+
+    expect(validateMachineTerminalDaemonMessage({
+      type: MACHINE_TERMINAL_MSG.SNAPSHOT,
+      terminalId: 'trm_abc123',
+      data: encodeMachineTerminalBytes('x'),
+      seq: 1,
+      chunkIndex: 1,
+      totalChunks: 1,
+    }).ok).toBe(false);
+
+    expect(validateMachineTerminalDaemonMessage({
+      type: MACHINE_TERMINAL_MSG.SYNC,
+      sessions: [
+        {
+          terminalId: 'trm_abc123',
+          ownerId: 'usr-1',
+          shell: 'bash',
+          cols: 80,
+          rows: 24,
+          pid: 1234,
+        },
+      ],
+      exited: [
+        {
+          terminalId: 'trm_exited',
+          ownerId: 'usr-1',
+          exitCode: 0,
+          signal: null,
+          reason: 'eof',
+        },
+      ],
     }).ok).toBe(true);
   });
 });

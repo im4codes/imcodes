@@ -322,7 +322,11 @@ import { SharedContextManagementPanel } from './components/SharedContextManageme
 import { ControlledNodesPanel } from './components/ControlledNodesPanel.js';
 import { ControlledNodeQuickMenu } from './components/ControlledNodeQuickMenu.js';
 import type { MachineTerminalTab } from './components/MachineTerminalPanel.js';
-import { canOpenMachineTerminal } from './controlled-node-terminal.js';
+import {
+  canOpenMachineTerminal,
+  readPersistedMachineTerminalState,
+  writePersistedMachineTerminalState,
+} from './controlled-node-terminal.js';
 import { RemoteDesktopWorkspace } from './components/RemoteDesktopWorkspace.js';
 import { RemoteDesktopWall, REMOTE_DESKTOP_WALL_WINDOW_ID } from './components/RemoteDesktopWall.js';
 import { RemoteDesktopGuestAccess } from './components/RemoteDesktopGuestAccess.js';
@@ -5900,6 +5904,72 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     activeTabId: string | null;
   }>({ tabs: [], activeTabId: null });
   const [machineTerminalMinimized, setMachineTerminalMinimized] = useState(false);
+  const machineTerminalAuthUserRef = useRef<string | null | undefined>(undefined);
+
+  useEffect(() => {
+    const uid = auth?.userId ?? null;
+    if (machineTerminalAuthUserRef.current === uid) return;
+    const prevUid = machineTerminalAuthUserRef.current;
+    machineTerminalAuthUserRef.current = uid;
+    if (!uid) {
+      if (prevUid) {
+        setMachineTerminalState({ tabs: [], activeTabId: null });
+        setMachineTerminalMinimized(false);
+      }
+      return;
+    }
+    if (prevUid && prevUid !== uid) {
+      setMachineTerminalState({ tabs: [], activeTabId: null });
+      setMachineTerminalMinimized(false);
+    }
+    const persisted = readPersistedMachineTerminalState(uid);
+    if (!persisted || persisted.tabs.length === 0) return;
+    const restoredTabs: MachineTerminalTab[] = persisted.tabs.map((t) => ({
+      tabId: t.tabId,
+      shell: t.shell,
+      machine: {
+        serverId: t.serverId,
+        displayName: t.displayName || t.serverId,
+        refName: t.refName || t.displayName || t.serverId,
+        online: true,
+        execEnabled: t.execEnabled ?? true,
+        accessRole: t.accessRole ?? 'owner',
+        capabilities: (t.capabilities ?? []) as MachineListItem['capabilities'],
+        ...(t.os ? { os: t.os } : {}),
+        lastSeen: null,
+        ...(typeof t.accountUserId === 'string' && t.accountUserId ? { accountUserId: t.accountUserId } : {}),
+      },
+    }));
+    setMachineTerminalState((cur) => (cur.tabs.length > 0 ? cur : {
+      tabs: restoredTabs,
+      activeTabId: persisted.activeTabId,
+    }));
+    setMachineTerminalMinimized(persisted.minimized);
+    ensureDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal, {
+      kind: DESKTOP_WINDOW_KINDS.machineTerminal,
+    }, { bringToFront: !persisted.minimized });
+  }, [auth?.userId, ensureDesktopWindow]);
+
+  useEffect(() => {
+    const uid = auth?.userId ?? null;
+    if (!uid || machineTerminalAuthUserRef.current !== uid) return;
+    writePersistedMachineTerminalState(uid, {
+      tabs: machineTerminalState.tabs.map((t) => ({
+        tabId: t.tabId,
+        serverId: t.machine.serverId,
+        displayName: t.machine.displayName,
+        refName: t.machine.refName,
+        accountUserId: t.machine.accountUserId ?? null,
+        shell: t.shell,
+        capabilities: t.machine.capabilities as string[] | undefined,
+        os: t.machine.os ?? undefined,
+        execEnabled: t.machine.execEnabled,
+        accessRole: t.machine.accessRole,
+      })),
+      activeTabId: machineTerminalState.activeTabId,
+      minimized: machineTerminalMinimized,
+    });
+  }, [auth?.userId, machineTerminalMinimized, machineTerminalState]);
 
   const openMachineTerminal = useCallback((machine: MachineListItem) => {
     if (!canOpenMachineTerminal(machine)) return;
@@ -19086,6 +19156,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           <MachineTerminalPanel
             tabs={machineTerminalState.tabs}
             activeTabId={machineTerminalState.activeTabId}
+            authUserId={auth?.userId ?? null}
             onSelectMachine={openMachineTerminal}
             onSelectTab={(tabId) => setMachineTerminalState((s) => ({ ...s, activeTabId: tabId }))}
             onCloseTab={(tabId) => setMachineTerminalState((s) => {

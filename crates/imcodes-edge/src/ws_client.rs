@@ -8,7 +8,10 @@ use crate::extension::RemoteDesktopBridge;
 use crate::file_transfer::{handle_file_message, FileTransferState};
 use crate::port_forward::manager::{ManagerOptions, PortForwardManager};
 use crate::service::{write_health_lease, write_liveness_lease};
-use crate::terminal::{MachineTerminalManager, MeteredTerminalFrame, MACHINE_TERMINAL_CAPABILITY};
+use crate::terminal::{
+    MachineTerminalManager, MeteredTerminalFrame, MACHINE_TERMINAL_CAPABILITY,
+    MACHINE_TERMINAL_REATTACH_CAPABILITY,
+};
 use crate::upgrade::UpgradeCoordinator;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -360,6 +363,7 @@ pub fn build_advertised_capabilities_for(
     let mut caps = vec![
         "controlled-node.safe-self-upgrade.v2".to_string(),
         MACHINE_TERMINAL_CAPABILITY.to_string(),
+        MACHINE_TERMINAL_REATTACH_CAPABILITY.to_string(),
     ];
     if posix_edge_supported {
         caps.extend([
@@ -559,7 +563,6 @@ async fn run_ws_loop_with_heartbeat(
                 let (pty_out_tx, mut pty_out_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
                 let (auth_tx, auth_rx) = watch::channel(false);
                 let ws_buffered_bytes = Arc::new(AtomicUsize::new(0));
-                terminal_manager.bind_metered_sink(pty_out_tx, Arc::clone(&ws_buffered_bytes));
                 let pf_manager = match PortForwardManager::new(
                     cfg.state_dir.clone(),
                     out_tx.clone(),
@@ -600,8 +603,7 @@ async fn run_ws_loop_with_heartbeat(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         exec_worker.cancel_all().await;
-                        close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
-                        terminal_manager.clear_metered_sink();
+                        terminal_manager.detach_transport("ws_disconnected").await;
                         pf_manager.close_all("ws_disconnected").await;
                         if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms))
                             .await
@@ -639,8 +641,7 @@ async fn run_ws_loop_with_heartbeat(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         exec_worker.cancel_all().await;
-                        close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
-                        terminal_manager.clear_metered_sink();
+                        terminal_manager.detach_transport("ws_disconnected").await;
                         pf_manager.close_all("ws_disconnected").await;
                         if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms))
                             .await
@@ -816,6 +817,14 @@ async fn run_ws_loop_with_heartbeat(
                                     .await;
                                     if !was_auth && session_auth.authenticated {
                                         backoff_ms = INITIAL_BACKOFF_MS;
+                                        terminal_manager
+                                            .on_ws_authenticated(
+                                                out_tx.clone(),
+                                                pty_out_tx.clone(),
+                                                Arc::clone(&ws_buffered_bytes),
+                                                auth_rx.clone(),
+                                            )
+                                            .await;
                                         if let Some(ref tx) = ws_state_tx {
                                             let _ = tx.send("connected".to_string());
                                         }
@@ -867,12 +876,16 @@ async fn run_ws_loop_with_heartbeat(
                 }
                 if permanent_close.is_some() {
                     bridge.on_auth_revoked();
-                } else if !authority_revoked {
+                    close_all_terminals_checked(&terminal_manager, "authority_revoked").await;
+                    terminal_manager.clear_metered_sink();
+                } else if authority_revoked {
+                    close_all_terminals_checked(&terminal_manager, "authority_revoked").await;
+                    terminal_manager.clear_metered_sink();
+                } else {
                     bridge.on_disconnected();
+                    terminal_manager.detach_transport("ws_disconnected").await;
                 }
                 exec_worker.cancel_all().await;
-                close_all_terminals_checked(&terminal_manager, "ws_disconnected").await;
-                terminal_manager.clear_metered_sink();
                 pf_manager.close_all("ws_disconnected").await;
                 if *shutdown_rx.borrow() {
                     return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
@@ -948,7 +961,8 @@ mod tests {
             non_posix_caps,
             vec![
                 "controlled-node.safe-self-upgrade.v2",
-                MACHINE_TERMINAL_CAPABILITY
+                MACHINE_TERMINAL_CAPABILITY,
+                MACHINE_TERMINAL_REATTACH_CAPABILITY,
             ]
         );
         assert!(
@@ -959,6 +973,7 @@ mod tests {
         let posix_caps = build_advertised_capabilities_for(&NoopRemoteDesktopBridge, true);
         assert!(posix_caps.contains(&"controlled-node.safe-self-upgrade.v2".to_string()));
         assert!(posix_caps.contains(&MACHINE_TERMINAL_CAPABILITY.to_string()));
+        assert!(posix_caps.contains(&MACHINE_TERMINAL_REATTACH_CAPABILITY.to_string()));
         assert!(posix_caps.contains(&"file.transfer.upload_fetch.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.download_stream.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.path_handle.v1".to_string()));
@@ -966,7 +981,7 @@ mod tests {
         assert!(posix_caps.contains(&"file.transfer.directory.query.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.machine_direct.v1".to_string()));
         assert!(posix_caps.contains(&"file.transfer.machine_direct_fetch.v1".to_string()));
-        assert_eq!(posix_caps.len(), 9);
+        assert_eq!(posix_caps.len(), 10);
     }
 
     #[tokio::test]
@@ -2500,6 +2515,280 @@ mod tests {
         .await
         .expect("inbound close must stop flooding PTY cleanly and emit exit");
         assert_eq!(exit_msg["reason"], "sched_close");
+
+        let _ = shutdown_tx.send(true);
+        let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert_eq!(exit, ConnectionExitReason::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_ws_loop_preserves_resumable_pty_across_real_ws_disconnect_and_reattach() {
+        use base64::Engine as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_ws_reattach_e2e_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let work_cwd = dir.join("work_dir");
+        std::fs::create_dir_all(&work_cwd).unwrap();
+        let work_cwd_canon = std::fs::canonicalize(&work_cwd).unwrap();
+
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_reattach_1".to_string(),
+            server_url: format!("http://{addr}"),
+            token: "tok_reattach_1".to_string(),
+            node_id: Some("5287571499".to_string()),
+            install_id: "inst_reattach".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let loop_handle = tokio::spawn(run_ws_loop_with_heartbeat(
+            cfg,
+            cred_shared,
+            bridge,
+            shutdown_rx,
+            shutdown_tx.clone(),
+            None,
+            None,
+            80,
+        ));
+
+        // Connection 1
+        let (tcp1, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept conn 1")
+            .unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+        let auth1: Value = serde_json::from_str(&ws1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        let caps1 = auth1["capabilities"].as_array().unwrap();
+        assert!(caps1.iter().any(|c| c == MACHINE_TERMINAL_REATTACH_CAPABILITY));
+        let _hb1 = ws1.next().await.unwrap().unwrap();
+
+        ws1.send(Message::Text(
+            json!({
+                "type": "heartbeat_ack",
+                "abiProfile": ABI_PROFILE_EDGE,
+                "serverId": "srv_reattach_1",
+                "nodeId": "5287571499",
+                "daemonVersion": DAEMON_VERSION,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        ws1.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "trm_e2e_1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+                "resumable": true,
+                "ownerId": "usr_owner_1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let opened1 = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let v: Value = serde_json::from_str(&ws1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                if v["type"] == "machine.terminal.opened" {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("opened1");
+        let shell_pid = opened1["pid"].as_u64().unwrap();
+
+        let setup_cmd = format!(
+            "cd '{}'\nprintf 'PID1=%s\\n' \"$$\"\n(sleep 0.25; printf 'WHILE_OFFLINE_ALIVE\\n') &\n",
+            work_cwd_canon.display()
+        );
+        ws1.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "trm_e2e_1",
+                "data": base64::engine::general_purpose::STANDARD.encode(setup_cmd.as_bytes()),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut max_seq = 0u64;
+        let mut seen1 = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !seen1.contains(&format!("PID1={shell_pid}")) {
+                let v: Value = serde_json::from_str(&ws1.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                if v["type"] == "machine.terminal.output" {
+                    max_seq = max_seq.max(v["seq"].as_u64().unwrap());
+                    seen1.push_str(&String::from_utf8_lossy(
+                        &base64::engine::general_purpose::STANDARD
+                            .decode(v["data"].as_str().unwrap())
+                            .unwrap(),
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("initial shell output");
+
+        // Abruptly sever WS connection 1
+        drop(ws1);
+
+        // Accept Connection 2 and verify NO buffered terminal frames leak before heartbeat_ack
+        let (tcp2, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("accept conn 2")
+            .unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+        let auth2: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(auth2["type"], "auth");
+        let hb2: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+        assert_eq!(hb2["type"], "heartbeat");
+
+        // Wait briefly while still unauthenticated to assert zero pre-auth terminal frames
+        let pre_auth_deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+        loop {
+            let remaining = pre_auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, ws2.next()).await {
+                Err(_) => break,
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    let v: Value = serde_json::from_str(&txt).unwrap();
+                    assert_eq!(
+                        v["type"], "heartbeat",
+                        "no buffered terminal frames may be emitted before heartbeat_ack; got: {v}"
+                    );
+                }
+                Ok(other) => {
+                    panic!("unexpected pre-auth frame on ws2 before heartbeat_ack: {other:?}");
+                }
+            }
+        }
+
+        ws2.send(Message::Text(
+            json!({
+                "type": "heartbeat_ack",
+                "abiProfile": ABI_PROFILE_EDGE,
+                "serverId": "srv_reattach_1",
+                "nodeId": "5287571499",
+                "daemonVersion": DAEMON_VERSION,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let sync = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let v: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                if v["type"] == "machine.terminal.sync" {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("machine.terminal.sync on reconnect");
+        assert_eq!(sync["sessions"][0]["terminalId"], "trm_e2e_1");
+
+        // Reattach and verify missed offline output + same shell PID & cwd + interactive input
+        ws2.send(Message::Text(
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "trm_e2e_1",
+                "ownerId": "usr_owner_1",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": max_seq,
+                "requestId": "req_reattach_2",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        ws2.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "trm_e2e_1",
+                "data": base64::engine::general_purpose::STANDARD.encode(
+                    b"printf 'AFTER=%s:%s\\n' \"$$\" \"$(pwd)\"\n",
+                ),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut seen2 = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let expected_after = format!("AFTER={shell_pid}:{}", work_cwd_canon.display());
+            while !seen2.contains("WHILE_OFFLINE_ALIVE") || !seen2.contains(&expected_after) {
+                let v: Value = serde_json::from_str(&ws2.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
+                if v["type"] == "machine.terminal.output" {
+                    let s = v["seq"].as_u64().unwrap();
+                    assert!(s > max_seq);
+                    max_seq = s;
+                    seen2.push_str(&String::from_utf8_lossy(
+                        &base64::engine::general_purpose::STANDARD
+                            .decode(v["data"].as_str().unwrap())
+                            .unwrap(),
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("missed output and post-reattach command");
+
+        ws2.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "trm_e2e_1",
+                "reason": "e2e_done",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
 
         let _ = shutdown_tx.send(true);
         let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)

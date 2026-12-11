@@ -6519,6 +6519,7 @@
     "focus_keyboard": "Keyboard",
     "status_connecting": "Connecting…",
     "status_opening": "Starting shell…",
+    "status_reconnecting": "Reconnecting…",
     "status_exited": "Session ended",
     "status_exited_code": "Exited ({{code}})",
     "status_error": "Error",

@@ -6519,6 +6519,7 @@
     "focus_keyboard": "Клавиатура",
     "status_connecting": "Подключение…",
     "status_opening": "Запуск оболочки…",
+    "status_reconnecting": "Переподключение…",
     "status_exited": "Сеанс завершён",
     "status_exited_code": "Завершён ({{code}})",
     "status_error": "Ошибка",

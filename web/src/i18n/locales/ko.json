@@ -6519,6 +6519,7 @@
     "focus_keyboard": "키보드",
     "status_connecting": "연결 중…",
     "status_opening": "셸 시작 중…",
+    "status_reconnecting": "다시 연결 중…",
     "status_exited": "세션 종료됨",
     "status_exited_code": "종료됨 ({{code}})",
     "status_error": "오류",

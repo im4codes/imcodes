@@ -10,7 +10,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WsBridge } from '../src/ws/bridge.js';
 import { daemonPodRebalancer, DaemonPodRebalancer, MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL } from '../src/ws/daemon-pod-rebalance.js';
 import { MachineTerminalRouter } from '../src/ws/machine-terminal-router.js';
-import { MACHINE_TERMINAL_CAPABILITY } from '../../shared/controlled-node-capabilities.js';
+import {
+  MACHINE_TERMINAL_CAPABILITY,
+  MACHINE_TERMINAL_REATTACH_CAPABILITY,
+} from '../../shared/controlled-node-capabilities.js';
 import {
   MACHINE_TERMINAL_ERROR,
   MACHINE_TERMINAL_LIMITS,
@@ -929,5 +932,331 @@ describe('WsBridge controlled-node interactive terminal routing', () => {
       && m.terminalId === 'bridge-term-old'
       && m.code === MACHINE_TERMINAL_ERROR.UNSUPPORTED
     ))).toBe(true);
+  });
+
+  it('preserves resumable sessions across browser/daemon disconnects, bridge rebuilds, early browser recovery, stale socket close, and revokes on permission loss', async () => {
+    const accessState: MockAccessState = {
+      ownerId: 'owner-1',
+      execEnabled: true,
+      shares: {
+        'part-1': { role: 'participant', execGranted: true },
+      },
+    };
+    const { db } = makeControlledDb(serverId, accessState);
+    const reattachCaps = [MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY];
+    const { bridge, daemon } = await connectControlledDaemon(db, reattachCaps);
+
+    const tab1 = new MockWs();
+    bridge.handleBrowserConnection(tab1 as never, 'owner-1', db, false, true);
+    await flushAsync();
+
+    // Owner opens a resumable terminal (explicitly negotiated)
+    tab1.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_win1',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+      requestId: 'req-open-1',
+    })));
+    await flushAsync();
+
+    const openForwarded = daemon.parsed().find((m) => m.type === MACHINE_TERMINAL_MSG.OPEN)!;
+    expect(openForwarded.resumable).toBe(true);
+    expect(openForwarded.ownerId).toBe('owner-1');
+    const daemonTid = String(openForwarded.terminalId);
+
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonTid,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+      pid: 9001,
+      resumable: true,
+      requestId: 'req-open-1',
+    })));
+    await flushAsync();
+
+    const openedToBrowser = tab1.parsed().find((m) => m.type === MACHINE_TERMINAL_MSG.OPENED)!;
+    expect(openedToBrowser.sessionId).toBe(daemonTid);
+
+    // 1. Browser disconnects -> router sends DETACH (not CLOSE) and retains route
+    tab1.close();
+    await flushAsync();
+    expect(daemon.parsed().some((m) => m.type === MACHINE_TERMINAL_MSG.CLOSE)).toBe(false);
+    expect(daemon.parsed().some((m) => m.type === MACHINE_TERMINAL_MSG.DETACH && m.terminalId === daemonTid)).toBe(true);
+
+    // 2. Daemon also disconnects (simulating double drop) -> bridge route retained, no CLOSE
+    daemon.close();
+    await flushAsync();
+
+    // 3. Browser reconnects BEFORE daemon re-registers -> receives TARGET_OFFLINE while route stays retained
+    const tab2 = new MockWs();
+    bridge.handleBrowserConnection(tab2 as never, 'owner-1', db, false, true);
+    await flushAsync();
+
+    // Cross-user attach attempt must be forbidden
+    const otherUserWs = new MockWs();
+    bridge.handleBrowserConnection(otherUserWs as never, 'part-1', db, false, true);
+    await flushAsync();
+    otherUserWs.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_other',
+      sessionId: daemonTid,
+      cols: 80,
+      rows: 24,
+      afterSeq: 0,
+      requestId: 'req-hijack',
+    })));
+    await flushAsync();
+    expect(otherUserWs.parsed().some((m) => (
+      m.type === MACHINE_TERMINAL_MSG.ERROR && m.code === MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN
+    ))).toBe(true);
+
+    tab2.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_win1',
+      sessionId: daemonTid,
+      cols: 80,
+      rows: 24,
+      afterSeq: 1,
+      requestId: 'req-early-att',
+    })));
+    await flushAsync();
+    expect(tab2.parsed().some((m) => (
+      m.type === MACHINE_TERMINAL_MSG.ERROR
+      && m.requestId === 'req-early-att'
+      && m.code === MACHINE_TERMINAL_ERROR.TARGET_OFFLINE
+    ))).toBe(true);
+
+    // 4. Bridge is disposed & rebuilt while daemon reconnects (simulating bridge route reconstruction)
+    tab2.close();
+    bridge.dispose();
+    const { bridge: bridge2, daemon: daemon2 } = await connectControlledDaemon(db, reattachCaps);
+    daemon2.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.SYNC,
+      sessions: [{
+        terminalId: daemonTid,
+        ownerId: 'owner-1',
+        shell: 'bash',
+        cols: 80,
+        rows: 24,
+        pid: 9001,
+      }],
+    })));
+    await flushAsync();
+
+    const tab3 = new MockWs();
+    bridge2.handleBrowserConnection(tab3 as never, 'owner-1', db, false, true);
+    await flushAsync();
+
+    // Old zombie socket tab2's close/disconnect or a newly replaced socket's late close cannot kill tab3
+    const tabStale = new MockWs();
+    bridge2.handleBrowserConnection(tabStale as never, 'owner-1', db, false, true);
+    await flushAsync();
+    tabStale.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_win1',
+      sessionId: daemonTid,
+      cols: 80,
+      rows: 24,
+      afterSeq: 1,
+      requestId: 'req-att-stale',
+    })));
+    await flushAsync();
+
+    // Newer socket tab3 supersedes tabStale immediately
+    tab3.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_win1',
+      sessionId: daemonTid,
+      cols: 100,
+      rows: 30,
+      afterSeq: 1,
+      requestId: 'req-att-3',
+    })));
+    await flushAsync();
+
+    // Late close from tabStale must NOT detach/close tab3
+    tabStale.close();
+    await flushAsync();
+
+    daemon2.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonTid,
+      shell: 'bash',
+      cols: 100,
+      rows: 30,
+      pid: 9001,
+      resumable: true,
+      resumed: true,
+      replayMode: 'snapshot',
+      snapshotSeq: 12,
+      requestId: 'req-att-3',
+    })));
+    daemon2.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.SNAPSHOT,
+      terminalId: daemonTid,
+      data: encodeMachineTerminalBytes(new TextEncoder().encode('\x1b[Hrecovered')),
+      seq: 12,
+      chunkIndex: 0,
+      totalChunks: 1,
+    })));
+    await flushAsync();
+
+    expect(tab3.parsed().some((m) => m.type === MACHINE_TERMINAL_MSG.OPENED && m.requestId === 'req-att-3')).toBe(true);
+    expect(tab3.parsed().some((m) => m.type === MACHINE_TERMINAL_MSG.SNAPSHOT && m.seq === 12)).toBe(true);
+
+    // 5. Detached share revocation kills PTY immediately
+    tab3.close();
+    await flushAsync();
+    accessState.execEnabled = false;
+    await bridge2.revalidateMachineGroupAccess();
+    expect(daemon2.parsed().some((m) => m.type === MACHINE_TERMINAL_MSG.CLOSE && m.terminalId === daemonTid)).toBe(true);
+
+    bridge2.dispose();
+  });
+
+  it('negotiates legacy non-resumable lifecycle for old Web clients and fences offline closes and revocations across SYNC', async () => {
+    const accessState: MockAccessState = {
+      ownerId: 'owner-1',
+      execEnabled: true,
+      shares: {
+        'part-1': { role: 'participant', execGranted: true },
+      },
+    };
+    const { db } = makeControlledDb(serverId, accessState);
+    const reattachCaps = [MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY];
+    const { bridge, daemon } = await connectControlledDaemon(db, reattachCaps);
+
+    // 1. Old Web client sends OPEN without resumable=true -> server must NOT enable resumable and closes PTY on disconnect
+    const legacyWeb = new MockWs();
+    bridge.handleBrowserConnection(legacyWeb as never, 'owner-1', db, false, true);
+    await flushAsync();
+    legacyWeb.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_legacy_web',
+      cols: 80,
+      rows: 24,
+      requestId: 'req-leg',
+    })));
+    await flushAsync();
+    const legOpen = daemon.parsed().find((m) => m.requestId === 'req-leg')!;
+    expect(legOpen.resumable).toBeUndefined();
+    const legTid = String(legOpen.terminalId);
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: legTid,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+    })));
+    await flushAsync();
+    const legOpened = legacyWeb.parsed().find((m) => m.type === MACHINE_TERMINAL_MSG.OPENED)!;
+    expect(legOpened.resumable).toBe(false);
+    legacyWeb.close();
+    await flushAsync();
+    expect(daemon.parsed().some((m) => m.type === MACHINE_TERMINAL_MSG.CLOSE && m.terminalId === legTid)).toBe(true);
+
+    // 2. New Web opens resumable session; daemon drops offline; browser sends explicit CLOSE while daemon offline
+    const newWeb = new MockWs();
+    bridge.handleBrowserConnection(newWeb as never, 'owner-1', db, false, true);
+    await flushAsync();
+    newWeb.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_close_off',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+      requestId: 'req-co',
+    })));
+    await flushAsync();
+    const coOpen = daemon.parsed().find((m) => m.requestId === 'req-co')!;
+    const coTid = String(coOpen.terminalId);
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: coTid,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+    })));
+    await flushAsync();
+
+    // Also open a second session that will be revoked while daemon is offline
+    newWeb.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_rev_off',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+      requestId: 'req-ro',
+    })));
+    await flushAsync();
+    const roOpen = daemon.parsed().find((m) => m.requestId === 'req-ro')!;
+    const roTid = String(roOpen.terminalId);
+    daemon.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: roTid,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+    })));
+    await flushAsync();
+
+    // Daemon goes offline
+    daemon.close();
+    await flushAsync();
+
+    // Browser closes mt_close_off while daemon offline
+    newWeb.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.CLOSE,
+      terminalId: 'mt_close_off',
+      reason: 'user_closed_offline',
+    })));
+    await flushAsync();
+
+    // Browser disconnects from mt_rev_off, then bridge shuts down & exec_enabled is disabled while completely offline
+    newWeb.close();
+    await flushAsync();
+    bridge.dispose();
+    accessState.execEnabled = false;
+    await daemonPodRebalancer.stopMachineExecution(db, [serverId]);
+
+    // Daemon reconnects & sends SYNC claiming both PTYs are still alive -> server MUST send CLOSE for both and refuse attach!
+    const { bridge: bridge2, daemon: daemon2 } = await connectControlledDaemon(db, reattachCaps);
+    daemon2.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.SYNC,
+      sessions: [
+        { terminalId: coTid, ownerId: 'owner-1', shell: 'bash', cols: 80, rows: 24, pid: 101 },
+        { terminalId: roTid, ownerId: 'owner-1', shell: 'bash', cols: 80, rows: 24, pid: 102 },
+      ],
+    })));
+    await flushAsync();
+
+    expect(daemon2.parsed().some((m) => m.type === MACHINE_TERMINAL_MSG.CLOSE && m.terminalId === coTid)).toBe(true);
+    expect(daemon2.parsed().some((m) => m.type === MACHINE_TERMINAL_MSG.CLOSE && m.terminalId === roTid)).toBe(true);
+
+    // Attempting to attach to closed/revoked session MUST return NOT_FOUND (not re-adopt)
+    const lateWeb = new MockWs();
+    bridge2.handleBrowserConnection(lateWeb as never, 'owner-1', db, false, true);
+    await flushAsync();
+    lateWeb.emit('message', Buffer.from(JSON.stringify({
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_close_off',
+      sessionId: coTid,
+      cols: 80,
+      rows: 24,
+      afterSeq: 0,
+      requestId: 'att-closed',
+    })));
+    await flushAsync();
+    expect(lateWeb.parsed().some((m) => (
+      m.type === MACHINE_TERMINAL_MSG.ERROR && m.requestId === 'att-closed' && m.code === MACHINE_TERMINAL_ERROR.NOT_FOUND
+    ))).toBe(true);
+
+    bridge2.dispose();
   });
 });

@@ -6519,6 +6519,7 @@
     "focus_keyboard": "キーボード",
     "status_connecting": "接続中…",
     "status_opening": "シェルを起動中…",
+    "status_reconnecting": "再接続中…",
     "status_exited": "セッション終了",
     "status_exited_code": "終了 ({{code}})",
     "status_error": "エラー",

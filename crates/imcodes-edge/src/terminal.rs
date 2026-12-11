@@ -1,15 +1,24 @@
+use crate::terminal_screen::{TerminalScreen, DEFAULT_MAX_SNAPSHOT_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::Duration;
 
 pub const MACHINE_TERMINAL_CAPABILITY: &str = "machine.terminal.v1";
+pub const MACHINE_TERMINAL_REATTACH_CAPABILITY: &str = "machine.terminal.reattach.v1";
+pub const TERMINAL_REPLAY_MAX_BYTES_PER_SESSION: usize = 256 * 1024;
+pub const TERMINAL_REPLAY_MAX_BYTES_TOTAL: usize = 2 * 1024 * 1024;
+const SNAPSHOT_CHUNK_RAW_BYTES: usize = 16 * 1024;
+const MAX_SNAPSHOT_CHUNKS: usize = 64;
+const MAX_SNAPSHOT_BYTES: usize = DEFAULT_MAX_SNAPSHOT_BYTES;
+const MAX_EXITED_TOMBSTONES: usize = 16;
+const EXITED_TOMBSTONE_TTL: Duration = Duration::from_secs(300);
 
 pub const MAX_CONCURRENT_TERMINALS: usize = 8;
 pub const PTY_HOST_DEFAULT_MAX_TERMINALS: usize = 64;
@@ -109,6 +118,7 @@ impl TerminalOutboundGate {
         bytes: usize,
         stop_reader: &AtomicBool,
         auth_rx: &watch::Receiver<bool>,
+        attached_flag: Option<&AtomicBool>,
     ) -> Result<OutputPermit, ReserveError> {
         let deadline = std::time::Instant::now() + self.wait_timeout;
         let mut guard = match self.state.lock() {
@@ -116,7 +126,14 @@ impl TerminalOutboundGate {
             Err(_) => return Err(ReserveError::Stopped),
         };
         loop {
-            if stop_reader.load(Ordering::Acquire) || !*auth_rx.borrow() {
+            if stop_reader.load(Ordering::Acquire) {
+                return Err(ReserveError::Stopped);
+            }
+            if let Some(flag) = attached_flag {
+                if !flag.load(Ordering::Acquire) {
+                    return Err(ReserveError::Detached);
+                }
+            } else if !*auth_rx.borrow() {
                 return Err(ReserveError::Stopped);
             }
             let session_cur = guard.per_session.get(terminal_id).copied().unwrap_or(0);
@@ -174,6 +191,7 @@ impl Drop for OutputPermit {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum ReserveError {
     Stopped,
+    Detached,
     Backpressure,
 }
 
@@ -184,12 +202,68 @@ enum ReaderStopReason {
     Backpressure,
 }
 
+#[derive(Debug, Default, Clone)]
+struct TransportSink {
+    generation: u64,
+    authenticated: bool,
+    ctrl_tx: Option<mpsc::UnboundedSender<Value>>,
+    pty_tx: Option<mpsc::UnboundedSender<MeteredTerminalFrame>>,
+    auth_rx: Option<watch::Receiver<bool>>,
+}
+
+#[derive(Debug, Clone)]
+struct ReplayChunk {
+    seq: u64,
+    raw: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct TerminalSessionLiveState {
+    cols: u16,
+    rows: u16,
+    shell: String,
+    pid: Option<u32>,
+    next_seq: u64,
+    last_live_sent_seq: u64,
+    attached: bool,
+    attach_epoch: u64,
+    attached_sink_gen: u64,
+    replay_trimmed: bool,
+    replay_bytes: usize,
+    replay_chunks: VecDeque<ReplayChunk>,
+    screen: TerminalScreen,
+    active_replay_flag: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug, Clone)]
+struct ExitedSessionTombstone {
+    terminal_id: String,
+    owner_id: Option<String>,
+    shell: String,
+    cols: u16,
+    rows: u16,
+    pid: Option<u32>,
+    exit_code: Option<i32>,
+    signal: Option<String>,
+    reason: Option<String>,
+    final_seq: u64,
+    replay_trimmed: bool,
+    replay_chunks: Vec<ReplayChunk>,
+    snapshot_ansi: Option<Vec<u8>>,
+    exited_at: tokio::time::Instant,
+}
+
 #[derive(Debug, Clone)]
 pub struct MachineTerminalManager {
     sessions: Arc<Mutex<HashMap<String, SessionSlot>>>,
     tasks: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    exited_tombstones: Arc<StdMutex<VecDeque<ExitedSessionTombstone>>>,
     metered_sink: Arc<StdMutex<Option<mpsc::UnboundedSender<MeteredTerminalFrame>>>>,
+    transport_sink: Arc<StdMutex<TransportSink>>,
     outbound_gate: Arc<TerminalOutboundGate>,
+    total_replay_bytes: Arc<AtomicUsize>,
+    replay_session_limit: usize,
+    replay_total_limit: usize,
     teardown_delay: Duration,
     inner_join_timeout_override: Option<Duration>,
     max_sessions: usize,
@@ -206,7 +280,13 @@ type PtySpawner = Box<
 
 #[derive(Debug, Clone)]
 enum SessionSlot {
-    Opening { cancel_tx: watch::Sender<bool> },
+    Opening {
+        cancel_tx: watch::Sender<bool>,
+        owner_id: Option<String>,
+        resumable: bool,
+        detached: Arc<AtomicBool>,
+        ready_notify: Arc<Notify>,
+    },
     Active(Arc<TerminalSessionHandle>),
     Closing,
 }
@@ -216,6 +296,10 @@ struct TerminalSessionHandle {
     input_tx: mpsc::Sender<Vec<u8>>,
     close_tx: watch::Sender<Option<String>>,
     resizer: Arc<PtyResizer>,
+    resumable: bool,
+    owner_id: Option<String>,
+    attached_flag: Arc<AtomicBool>,
+    state: Arc<StdMutex<TerminalSessionLiveState>>,
 }
 
 impl Default for MachineTerminalManager {
@@ -244,15 +328,36 @@ impl MachineTerminalManager {
         total_limit: usize,
         backpressure_timeout: Duration,
     ) -> Self {
+        Self::with_replay_limits(
+            session_limit,
+            total_limit,
+            backpressure_timeout,
+            TERMINAL_REPLAY_MAX_BYTES_PER_SESSION,
+            TERMINAL_REPLAY_MAX_BYTES_TOTAL,
+        )
+    }
+
+    pub fn with_replay_limits(
+        session_limit: usize,
+        total_limit: usize,
+        backpressure_timeout: Duration,
+        replay_session_limit: usize,
+        replay_total_limit: usize,
+    ) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
+            exited_tombstones: Arc::new(StdMutex::new(VecDeque::new())),
             metered_sink: Arc::new(StdMutex::new(None)),
+            transport_sink: Arc::new(StdMutex::new(TransportSink::default())),
             outbound_gate: Arc::new(TerminalOutboundGate::new(
                 session_limit,
                 total_limit,
                 backpressure_timeout,
             )),
+            total_replay_bytes: Arc::new(AtomicUsize::new(0)),
+            replay_session_limit: replay_session_limit.max(1024),
+            replay_total_limit: replay_total_limit.max(1024),
             teardown_delay: Duration::ZERO,
             inner_join_timeout_override: None,
             max_sessions: MAX_CONCURRENT_TERMINALS,
@@ -339,6 +444,209 @@ impl MachineTerminalManager {
         self.metered_sink.lock().ok().and_then(|g| g.clone())
     }
 
+    /// Rebind live outbound channels ONLY after `auth_ack` succeeds, and emit `machine.terminal.sync`
+    /// so the server bridge can reconcile/reconstruct routes for surviving resumable sessions.
+    pub async fn on_ws_authenticated(
+        &self,
+        ctrl_tx: mpsc::UnboundedSender<Value>,
+        pty_tx: mpsc::UnboundedSender<MeteredTerminalFrame>,
+        ws_buffered_bytes: Arc<AtomicUsize>,
+        auth_rx: watch::Receiver<bool>,
+    ) {
+        self.bind_metered_sink(pty_tx.clone(), ws_buffered_bytes);
+        let gen = {
+            let mut guard = self.transport_sink.lock().unwrap();
+            guard.generation = guard.generation.saturating_add(1);
+            guard.authenticated = *auth_rx.borrow();
+            guard.ctrl_tx = Some(ctrl_tx.clone());
+            guard.pty_tx = Some(pty_tx);
+            guard.auth_rx = Some(auth_rx.clone());
+            guard.generation
+        };
+        self.outbound_gate.wake_all();
+
+        let sync = self.build_sync_frame().await;
+        if *auth_rx.borrow() && gen > 0 {
+            let has_entries = sync
+                .get("sessions")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+                || sync
+                    .get("exited")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|a| !a.is_empty());
+            if has_entries {
+                let _ = ctrl_tx.send(sync);
+            }
+        }
+    }
+
+    /// Detach the transport on transient WebSocket disconnect:
+    /// - Immediately marks transport unauthenticated and clears sinks so no buffered data leaks pre-auth.
+    /// - Marks all resumable sessions detached (keeps PTYs running and draining into bounded ring+screen).
+    /// - Closes only non-resumable sessions with `ws_disconnected`.
+    pub async fn detach_transport(&self, reason: &str) {
+        if let Ok(mut guard) = self.transport_sink.lock() {
+            guard.authenticated = false;
+            guard.ctrl_tx = None;
+            guard.pty_tx = None;
+            guard.auth_rx = None;
+        }
+        self.clear_metered_sink();
+
+        let slots: Vec<(String, SessionSlot)> = {
+            let map = self.sessions.lock().await;
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut non_resumable_ids = Vec::new();
+        for (tid, slot) in slots {
+            match slot {
+                SessionSlot::Opening {
+                    cancel_tx,
+                    resumable,
+                    detached,
+                    ..
+                } => {
+                    if resumable {
+                        detached.store(true, Ordering::Release);
+                    } else {
+                        let _ = cancel_tx.send(true);
+                        non_resumable_ids.push(tid);
+                    }
+                }
+                SessionSlot::Active(handle) => {
+                    if handle.resumable {
+                        handle.attached_flag.store(false, Ordering::Release);
+                        if let Ok(mut st) = handle.state.lock() {
+                            st.attached = false;
+                            if let Some(flag) = st.active_replay_flag.take() {
+                                flag.store(false, Ordering::Release);
+                            }
+                        }
+                    } else {
+                        let _ = handle.close_tx.send(Some(reason.to_string()));
+                        non_resumable_ids.push(tid);
+                    }
+                }
+                SessionSlot::Closing => {}
+            }
+        }
+        self.outbound_gate.wake_all();
+
+        for tid in non_resumable_ids {
+            let maybe_handle = { self.tasks.lock().await.remove(&tid) };
+            if let Some(mut handle) = maybe_handle {
+                if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                    .await
+                    .is_err()
+                    && !handle.is_finished()
+                {
+                    self.tasks.lock().await.insert(tid, handle);
+                }
+            }
+        }
+    }
+
+    async fn build_sync_frame(&self) -> Value {
+        let slots: Vec<(String, SessionSlot)> = {
+            let map = self.sessions.lock().await;
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        };
+        let mut live = Vec::new();
+        for (tid, slot) in slots {
+            if let SessionSlot::Active(handle) = slot {
+                if !handle.resumable {
+                    continue;
+                }
+                let Some(owner_id) = handle.owner_id.clone() else {
+                    continue;
+                };
+                if let Ok(st) = handle.state.lock() {
+                    let mut entry = json!({
+                        "terminalId": tid,
+                        "ownerId": owner_id,
+                        "shell": st.shell,
+                        "cols": st.cols,
+                        "rows": st.rows,
+                    });
+                    if let Some(pid) = st.pid {
+                        entry["pid"] = json!(pid);
+                    }
+                    live.push(entry);
+                }
+            }
+        }
+        let now = tokio::time::Instant::now();
+        let mut exited = Vec::new();
+        if let Ok(mut tombstones) = self.exited_tombstones.lock() {
+            tombstones.retain(|t| now.duration_since(t.exited_at) < EXITED_TOMBSTONE_TTL);
+            for t in tombstones.iter() {
+                let Some(ref owner_id) = t.owner_id else {
+                    continue;
+                };
+                let mut entry = json!({
+                    "terminalId": t.terminal_id,
+                    "ownerId": owner_id,
+                    "exitCode": t.exit_code,
+                });
+                if let Some(ref sig) = t.signal {
+                    entry["signal"] = json!(sig);
+                }
+                if let Some(ref rsn) = t.reason {
+                    entry["reason"] = json!(rsn);
+                }
+                exited.push(entry);
+            }
+        }
+        json!({
+            "type": "machine.terminal.sync",
+            "sessions": live,
+            "exited": exited,
+        })
+    }
+
+    fn resolve_live_delivery(
+        &self,
+        fallback_ctrl: &mpsc::UnboundedSender<Value>,
+        fallback_auth: &watch::Receiver<bool>,
+    ) -> Option<(
+        u64,
+        mpsc::UnboundedSender<Value>,
+        Option<mpsc::UnboundedSender<MeteredTerminalFrame>>,
+        watch::Receiver<bool>,
+    )> {
+        if let Ok(guard) = self.transport_sink.lock() {
+            if guard.generation > 0 {
+                let auth_ok = guard.authenticated
+                    && guard
+                        .auth_rx
+                        .as_ref()
+                        .is_some_and(|rx| *rx.borrow());
+                if !auth_ok {
+                    return None;
+                }
+                let ctrl = guard.ctrl_tx.clone()?;
+                let auth = guard.auth_rx.clone()?;
+                let pty = guard.pty_tx.clone();
+                return Some((guard.generation, ctrl, pty, auth));
+            }
+        }
+        if !*fallback_auth.borrow() {
+            return None;
+        }
+        Some((
+            0,
+            fallback_ctrl.clone(),
+            self.current_metered_sink(),
+            fallback_auth.clone(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn total_replay_bytes(&self) -> usize {
+        self.total_replay_bytes.load(Ordering::Acquire)
+    }
+
     #[allow(dead_code)]
     pub fn notify_ws_flushed(&self) {
         self.outbound_gate.wake_all();
@@ -366,14 +674,24 @@ impl MachineTerminalManager {
         };
         for slot in slots {
             match slot {
-                SessionSlot::Opening { cancel_tx } => {
+                SessionSlot::Opening { cancel_tx, .. } => {
                     let _ = cancel_tx.send(true);
                 }
                 SessionSlot::Active(handle) => {
+                    handle.attached_flag.store(false, Ordering::Release);
+                    if let Ok(mut st) = handle.state.lock() {
+                        st.attached = false;
+                        if let Some(flag) = st.active_replay_flag.take() {
+                            flag.store(false, Ordering::Release);
+                        }
+                    }
                     let _ = handle.close_tx.send(Some(reason.to_string()));
                 }
                 SessionSlot::Closing => {}
             }
+        }
+        if let Ok(mut tombstones) = self.exited_tombstones.lock() {
+            tombstones.clear();
         }
         self.outbound_gate.wake_all();
 
@@ -411,6 +729,12 @@ impl MachineTerminalManager {
         match msg_type {
             "machine.terminal.open" => {
                 self.handle_open(cmd, outbound_tx, auth_rx).await;
+            }
+            "machine.terminal.attach" => {
+                self.handle_attach(cmd, outbound_tx, auth_rx).await;
+            }
+            "machine.terminal.detach" => {
+                self.handle_detach(cmd).await;
             }
             "machine.terminal.input" => {
                 self.handle_input(cmd, outbound_tx, auth_rx).await;
@@ -753,7 +1077,17 @@ impl MachineTerminalManager {
             }
         };
 
+        let resumable = !self.allow_custom_launch
+            && cmd.get("resumable").and_then(|v| v.as_bool()) == Some(true);
+        let owner_id = cmd
+            .get("ownerId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('\0'))
+            .map(String::from);
+
         let (cancel_open_tx, cancel_open_rx) = watch::channel(false);
+        let opening_detached = Arc::new(AtomicBool::new(false));
+        let ready_notify = Arc::new(Notify::new());
         {
             let mut map = self.sessions.lock().await;
             if map.contains_key(&terminal_id) {
@@ -782,8 +1116,15 @@ impl MachineTerminalManager {
                 terminal_id.clone(),
                 SessionSlot::Opening {
                     cancel_tx: cancel_open_tx,
+                    owner_id: owner_id.clone(),
+                    resumable,
+                    detached: Arc::clone(&opening_detached),
+                    ready_notify: Arc::clone(&ready_notify),
                 },
             );
+        }
+        if let Ok(mut tombstones) = self.exited_tombstones.lock() {
+            tombstones.retain(|t| t.terminal_id != terminal_id);
         }
 
         let manager = self.clone();
@@ -831,11 +1172,12 @@ impl MachineTerminalManager {
                 }
             };
 
-            if *cancel_open_rx.borrow() || !*auth_rx.borrow() {
+            if *cancel_open_rx.borrow() || (!resumable && !*auth_rx.borrow()) {
                 let send_cancel_exit = manager.allow_custom_launch && *cancel_open_rx.borrow() && *auth_rx.borrow();
                 if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
                     *slot = SessionSlot::Closing;
                 }
+                ready_notify.notify_waiters();
                 let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
                 if send_cancel_exit {
                     let exit_frame = json!({
@@ -854,22 +1196,52 @@ impl MachineTerminalManager {
                 return;
             }
 
+            let initial_delivery = if !opening_detached.load(Ordering::Acquire) {
+                manager.resolve_live_delivery(&outbound_tx, &auth_rx)
+            } else {
+                None
+            };
+            let initial_attached = !resumable || initial_delivery.is_some();
+            let initial_sink_gen = initial_delivery.as_ref().map(|d| d.0).unwrap_or(0);
+            let attached_flag = Arc::new(AtomicBool::new(resumable && initial_attached));
+            let live_state = Arc::new(StdMutex::new(TerminalSessionLiveState {
+                cols,
+                rows,
+                shell: shell_label.clone(),
+                pid: spawned.pid,
+                next_seq: 0,
+                last_live_sent_seq: 0,
+                attached: initial_attached,
+                attach_epoch: 1,
+                attached_sink_gen: initial_sink_gen,
+                replay_trimmed: false,
+                replay_bytes: 0,
+                replay_chunks: VecDeque::new(),
+                screen: TerminalScreen::new(cols, rows),
+                active_replay_flag: None,
+            }));
+
             let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(TERMINAL_INPUT_QUEUE_CAPACITY);
             let (close_tx, mut close_rx) = watch::channel::<Option<String>>(None);
             let handle = Arc::new(TerminalSessionHandle {
                 input_tx,
                 close_tx,
                 resizer: Arc::clone(&spawned.resizer),
+                resumable,
+                owner_id: owner_id.clone(),
+                attached_flag: Arc::clone(&attached_flag),
+                state: Arc::clone(&live_state),
             });
 
             {
                 let mut map = manager.sessions.lock().await;
-                if *cancel_open_rx.borrow() || !*auth_rx.borrow() || !map.contains_key(&tid) {
+                if *cancel_open_rx.borrow() || (!resumable && !*auth_rx.borrow()) || !map.contains_key(&tid) {
                     let send_cancel_exit = manager.allow_custom_launch && *cancel_open_rx.borrow() && *auth_rx.borrow();
                     if let Some(slot) = map.get_mut(&tid) {
                         *slot = SessionSlot::Closing;
                     }
                     drop(map);
+                    ready_notify.notify_waiters();
                     let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
                     if send_cancel_exit {
                         let exit_frame = json!({
@@ -897,27 +1269,49 @@ impl MachineTerminalManager {
                 "cols": cols,
                 "rows": rows,
             });
+            if resumable {
+                opened["resumable"] = json!(true);
+                opened["attachEpoch"] = json!(1);
+            }
             if let Some(pid) = spawned.pid {
                 opened["pid"] = json!(pid);
             }
             if let Some(ref req) = req_id_clone {
                 opened["requestId"] = json!(req);
             }
-            let send_opened_ok = if !*auth_rx.borrow() {
-                true
-            } else if let Some(ref pty_tx) = metered_sink {
-                pty_tx.send(MeteredTerminalFrame::control(opened)).is_ok()
-            } else {
-                outbound_tx.send(opened).is_ok()
-            };
-            if !send_opened_ok {
-                if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
-                    *slot = SessionSlot::Closing;
+            let send_opened_ok = if !resumable {
+                if !*auth_rx.borrow() {
+                    true
+                } else if let Some(ref pty_tx) = metered_sink {
+                    pty_tx.send(MeteredTerminalFrame::control(opened)).is_ok()
+                } else {
+                    outbound_tx.send(opened).is_ok()
                 }
-                let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
-                manager.sessions.lock().await.remove(&tid);
-                manager.tasks.lock().await.remove(&tid);
-                return;
+            } else if let Some((_, ref ctrl_tx, ref pty_tx_opt, _)) = initial_delivery {
+                if let Some(ref pty_tx) = pty_tx_opt {
+                    pty_tx.send(MeteredTerminalFrame::control(opened)).is_ok()
+                } else {
+                    ctrl_tx.send(opened).is_ok()
+                }
+            } else {
+                true
+            };
+            ready_notify.notify_waiters();
+            if !send_opened_ok {
+                if !resumable {
+                    if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
+                        *slot = SessionSlot::Closing;
+                    }
+                    let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
+                    manager.sessions.lock().await.remove(&tid);
+                    manager.tasks.lock().await.remove(&tid);
+                    return;
+                } else {
+                    attached_flag.store(false, Ordering::Release);
+                    if let Ok(mut st) = live_state.lock() {
+                        st.attached = false;
+                    }
+                }
             }
 
             // Start I/O workers strictly AFTER sending `machine.terminal.opened`
@@ -938,7 +1332,6 @@ impl MachineTerminalManager {
                 drop(writer_file);
             }));
 
-            let output_seq = Arc::new(AtomicU64::new(0));
             let stop_reader = Arc::new(AtomicBool::new(false));
             let stop_reader_flag = Arc::clone(&stop_reader);
             let tid_out = tid.clone();
@@ -946,58 +1339,169 @@ impl MachineTerminalManager {
             let metered_reader = metered_sink.clone();
             let gate_reader = Arc::clone(&gate);
             let auth_rx_reader = auth_rx.clone();
+            let attached_flag_reader = Arc::clone(&attached_flag);
+            let live_state_reader = Arc::clone(&live_state);
+            let manager_reader = manager.clone();
             let (reader_done_tx, mut reader_done_rx) = oneshot::channel::<ReaderStopReason>();
 
             let mut reader_task = Some(tokio::task::spawn_blocking(move || {
                 let mut reader = reader_file;
                 let mut buf = vec![0u8; TERMINAL_OUTPUT_CHUNK_BYTES];
                 let reason = loop {
-                    if stop_reader_flag.load(Ordering::Acquire) || !*auth_rx_reader.borrow() {
+                    if stop_reader_flag.load(Ordering::Acquire) || (!resumable && !*auth_rx_reader.borrow()) {
                         break ReaderStopReason::Eof;
                     }
                     match reader.read(&mut buf) {
                         Ok(0) => break ReaderStopReason::Eof,
                         Ok(n) => {
-                            if stop_reader_flag.load(Ordering::Acquire) || !*auth_rx_reader.borrow()
+                            if stop_reader_flag.load(Ordering::Acquire) || (!resumable && !*auth_rx_reader.borrow())
                             {
                                 break ReaderStopReason::Eof;
                             }
-                            let seq = output_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                            let encoded = BASE64.encode(&buf[..n]);
+                            let chunk_bytes = buf[..n].to_vec();
+                            let encoded = BASE64.encode(&chunk_bytes);
+                            if !resumable {
+                                let seq = {
+                                    let mut st = live_state_reader.lock().unwrap();
+                                    st.next_seq += 1;
+                                    st.next_seq
+                                };
+                                let frame = json!({
+                                    "type": "machine.terminal.output",
+                                    "terminalId": tid_out,
+                                    "data": encoded,
+                                    "seq": seq,
+                                });
+                                if let Some(ref pty_tx) = metered_reader {
+                                    let charge = encoded.len().saturating_add(96);
+                                    match gate_reader.reserve_or_wait(
+                                        &tid_out,
+                                        charge,
+                                        &stop_reader_flag,
+                                        &auth_rx_reader,
+                                        None,
+                                    ) {
+                                        Ok(permit) => {
+                                            if pty_tx
+                                                .send(MeteredTerminalFrame {
+                                                    payload: frame,
+                                                    _permit: Some(permit),
+                                                })
+                                                .is_err()
+                                            {
+                                                break ReaderStopReason::IoError;
+                                            }
+                                        }
+                                        Err(ReserveError::Backpressure) => {
+                                            break ReaderStopReason::Backpressure;
+                                        }
+                                        Err(ReserveError::Stopped) | Err(ReserveError::Detached) => {
+                                            break ReaderStopReason::Eof;
+                                        }
+                                    }
+                                } else if out_tx_reader.send(frame).is_err() {
+                                    break ReaderStopReason::IoError;
+                                }
+                                continue;
+                            }
+
+                            // Resumable session: always update bounded replay ring & shadow screen,
+                            // and only forward live when transport is authenticated and viewer attached.
+                            let (seq, is_attached, epoch, expected_sink_gen) = {
+                                let mut st = live_state_reader.lock().unwrap();
+                                st.next_seq += 1;
+                                let seq = st.next_seq;
+                                st.screen.process(&chunk_bytes);
+                                manager_reader.record_replay_chunk_locked(&mut st, seq, chunk_bytes);
+                                (seq, st.attached, st.attach_epoch, st.attached_sink_gen)
+                            };
+
+                            if !is_attached || !attached_flag_reader.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            let Some((cur_gen, ctrl_tx, pty_tx_opt, cur_auth_rx)) =
+                                manager_reader.resolve_live_delivery(&out_tx_reader, &auth_rx_reader)
+                            else {
+                                attached_flag_reader.store(false, Ordering::Release);
+                                if let Ok(mut st) = live_state_reader.lock() {
+                                    st.attached = false;
+                                }
+                                continue;
+                            };
+                            if expected_sink_gen != 0 && cur_gen != expected_sink_gen {
+                                attached_flag_reader.store(false, Ordering::Release);
+                                if let Ok(mut st) = live_state_reader.lock() {
+                                    st.attached = false;
+                                }
+                                continue;
+                            }
                             let frame = json!({
                                 "type": "machine.terminal.output",
                                 "terminalId": tid_out,
                                 "data": encoded,
                                 "seq": seq,
                             });
-                            if let Some(ref pty_tx) = metered_reader {
+                            if let Some(ref pty_tx) = pty_tx_opt {
                                 let charge = encoded.len().saturating_add(96);
                                 match gate_reader.reserve_or_wait(
                                     &tid_out,
                                     charge,
                                     &stop_reader_flag,
-                                    &auth_rx_reader,
+                                    &cur_auth_rx,
+                                    Some(&attached_flag_reader),
                                 ) {
                                     Ok(permit) => {
-                                        if pty_tx
-                                            .send(MeteredTerminalFrame {
-                                                payload: frame,
-                                                _permit: Some(permit),
-                                            })
-                                            .is_err()
+                                        let mut st = live_state_reader.lock().unwrap();
+                                        if st.attached
+                                            && st.attach_epoch == epoch
+                                            && st.attached_sink_gen == cur_gen
+                                            && st.last_live_sent_seq < seq
                                         {
-                                            break ReaderStopReason::IoError;
+                                            if pty_tx
+                                                .send(MeteredTerminalFrame {
+                                                    payload: frame,
+                                                    _permit: Some(permit),
+                                                })
+                                                .is_ok()
+                                            {
+                                                st.last_live_sent_seq = seq;
+                                            } else {
+                                                st.attached = false;
+                                                attached_flag_reader.store(false, Ordering::Release);
+                                            }
                                         }
                                     }
                                     Err(ReserveError::Backpressure) => {
-                                        break ReaderStopReason::Backpressure;
+                                        attached_flag_reader.store(false, Ordering::Release);
+                                        if let Ok(mut st) = live_state_reader.lock() {
+                                            st.attached = false;
+                                        }
+                                        send_error(
+                                            &ctrl_tx,
+                                            &cur_auth_rx,
+                                            Some(&tid_out),
+                                            None,
+                                            "output_backpressure",
+                                            Some("terminal output backpressure limit exceeded"),
+                                        );
                                     }
-                                    Err(ReserveError::Stopped) => {
-                                        break ReaderStopReason::Eof;
+                                    Err(ReserveError::Detached) => continue,
+                                    Err(ReserveError::Stopped) => break ReaderStopReason::Eof,
+                                }
+                            } else {
+                                let mut st = live_state_reader.lock().unwrap();
+                                if st.attached
+                                    && st.attach_epoch == epoch
+                                    && st.attached_sink_gen == cur_gen
+                                    && st.last_live_sent_seq < seq
+                                {
+                                    if ctrl_tx.send(frame).is_ok() {
+                                        st.last_live_sent_seq = seq;
+                                    } else {
+                                        st.attached = false;
+                                        attached_flag_reader.store(false, Ordering::Release);
                                     }
                                 }
-                            } else if out_tx_reader.send(frame).is_err() {
-                                break ReaderStopReason::IoError;
                             }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1038,10 +1542,17 @@ impl MachineTerminalManager {
                     };
                     TerminationOrigin::CloseRequested(reason)
                 }
-                revoked = wait_for_auth_loss(&mut auth_rx) => {
+                revoked = wait_for_auth_loss(&mut auth_rx), if !resumable => {
                     TerminationOrigin::AuthChanged(revoked)
                 }
             };
+
+            attached_flag.store(false, Ordering::Release);
+            if let Ok(mut st) = live_state.lock() {
+                if !resumable {
+                    st.attached = false;
+                }
+            }
 
             // Transition to Closing BEFORE teardown: drops Active's `input_tx`
             // (waking writer_task) while keeping the concurrency slot occupied until
@@ -1055,6 +1566,7 @@ impl MachineTerminalManager {
             }
 
             let suppress_wait_exit = matches!(origin, TerminationOrigin::AuthChanged(_));
+            let was_explicit_close = matches!(origin, TerminationOrigin::CloseRequested(_));
             let (mut exit_status, close_reason): (Option<ExitStatusInfo>, Option<String>) =
                 match origin {
                     TerminationOrigin::ChildExited(info) => {
@@ -1226,7 +1738,60 @@ impl MachineTerminalManager {
                 }
             }
 
-            if *auth_rx.borrow() {
+            let suppress_exit_for_revocation = suppress_wait_exit
+                || (was_explicit_close
+                    && matches!(
+                        close_reason.as_deref(),
+                        Some("authority_revoked") | Some("shutdown")
+                    ));
+            if !resumable {
+                if *auth_rx.borrow() && !suppress_exit_for_revocation {
+                    let mut exit_frame = json!({
+                        "type": "machine.terminal.exit",
+                        "terminalId": tid,
+                        "exitCode": exit_status.as_ref().and_then(|s| s.exit_code),
+                    });
+                    if let Some(sig) = exit_status.as_ref().and_then(|s| s.signal.as_ref()) {
+                        exit_frame["signal"] = json!(sig);
+                    }
+                    if let Some(reason) = close_reason {
+                        exit_frame["reason"] = json!(reason);
+                    }
+                    if let Some(ref pty_tx) = metered_sink {
+                        let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
+                    } else {
+                        let _ = outbound_tx.send(exit_frame);
+                    }
+                }
+            } else if !suppress_exit_for_revocation {
+                let mut delivered_exit = false;
+                let (was_attached, expected_sink_gen, st_snapshot) = {
+                    let mut st = live_state.lock().unwrap();
+                    let was_attached = st.attached;
+                    let expected_gen = st.attached_sink_gen;
+                    let snap = if !was_explicit_close {
+                        let chunks: Vec<ReplayChunk> = st.replay_chunks.iter().cloned().collect();
+                        let ansi = if st.replay_trimmed {
+                            Some(st.screen.serialize_restore_ansi())
+                        } else {
+                            None
+                        };
+                        Some((
+                            st.shell.clone(),
+                            st.cols,
+                            st.rows,
+                            st.pid,
+                            st.next_seq,
+                            st.replay_trimmed,
+                            chunks,
+                            ansi,
+                        ))
+                    } else {
+                        None
+                    };
+                    st.attached = false;
+                    (was_attached, expected_gen, snap)
+                };
                 let mut exit_frame = json!({
                     "type": "machine.terminal.exit",
                     "terminalId": tid,
@@ -1235,20 +1800,742 @@ impl MachineTerminalManager {
                 if let Some(sig) = exit_status.as_ref().and_then(|s| s.signal.as_ref()) {
                     exit_frame["signal"] = json!(sig);
                 }
-                if let Some(reason) = close_reason {
+                if let Some(ref reason) = close_reason {
                     exit_frame["reason"] = json!(reason);
                 }
-                if let Some(ref pty_tx) = metered_sink {
-                    let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
-                } else {
-                    let _ = outbound_tx.send(exit_frame);
+                if let Some((cur_gen, ctrl_tx, pty_tx_opt, _)) =
+                    manager.resolve_live_delivery(&outbound_tx, &auth_rx)
+                {
+                    if was_attached && (expected_sink_gen == 0 || cur_gen == expected_sink_gen) {
+                        delivered_exit = if let Some(ref pty_tx) = pty_tx_opt {
+                            pty_tx.send(MeteredTerminalFrame::control(exit_frame)).is_ok()
+                        } else {
+                            ctrl_tx.send(exit_frame).is_ok()
+                        };
+                    }
+                }
+                if !delivered_exit {
+                    if let Some((shell, cols, rows, pid, final_seq, replay_trimmed, replay_chunks, snapshot_ansi)) = st_snapshot {
+                        manager.store_exited_tombstone(ExitedSessionTombstone {
+                            terminal_id: tid.clone(),
+                            owner_id: owner_id.clone(),
+                            shell,
+                            cols,
+                            rows,
+                            pid,
+                            exit_code: exit_status.as_ref().and_then(|s| s.exit_code),
+                            signal: exit_status.as_ref().and_then(|s| s.signal.clone()),
+                            reason: close_reason.clone(),
+                            final_seq,
+                            replay_trimmed,
+                            replay_chunks,
+                            snapshot_ansi,
+                            exited_at: tokio::time::Instant::now(),
+                        });
+                    }
                 }
             }
 
+            {
+                let mut st = live_state.lock().unwrap();
+                manager.release_replay_bytes_locked(&mut st);
+            }
             manager.sessions.lock().await.remove(&tid);
             manager.tasks.lock().await.remove(&tid);
         });
         tasks_guard.insert(tid_task, supervisor);
+    }
+
+    fn record_replay_chunk_locked(
+        &self,
+        st: &mut TerminalSessionLiveState,
+        seq: u64,
+        raw: Vec<u8>,
+    ) {
+        let len = raw.len();
+        if len == 0 {
+            return;
+        }
+        if len > self.replay_session_limit || len > self.replay_total_limit {
+            self.release_replay_bytes_locked(st);
+            st.replay_trimmed = true;
+            return;
+        }
+        while st.replay_bytes.saturating_add(len) > self.replay_session_limit {
+            let Some(dropped) = st.replay_chunks.pop_front() else {
+                break;
+            };
+            st.replay_bytes = st.replay_bytes.saturating_sub(dropped.raw.len());
+            self.total_replay_bytes
+                .fetch_sub(dropped.raw.len(), Ordering::AcqRel);
+            st.replay_trimmed = true;
+        }
+        loop {
+            let cur_total = self.total_replay_bytes.load(Ordering::Acquire);
+            if cur_total.saturating_add(len) <= self.replay_total_limit {
+                break;
+            }
+            let Some(dropped) = st.replay_chunks.pop_front() else {
+                break;
+            };
+            st.replay_bytes = st.replay_bytes.saturating_sub(dropped.raw.len());
+            self.total_replay_bytes
+                .fetch_sub(dropped.raw.len(), Ordering::AcqRel);
+            st.replay_trimmed = true;
+        }
+        if self.total_replay_bytes.load(Ordering::Acquire).saturating_add(len) <= self.replay_total_limit {
+            st.replay_bytes = st.replay_bytes.saturating_add(len);
+            self.total_replay_bytes.fetch_add(len, Ordering::AcqRel);
+            st.replay_chunks.push_back(ReplayChunk { seq, raw });
+        } else {
+            st.replay_trimmed = true;
+        }
+    }
+
+    fn release_replay_bytes_locked(&self, st: &mut TerminalSessionLiveState) {
+        st.replay_chunks.clear();
+        if st.replay_bytes > 0 {
+            self.total_replay_bytes
+                .fetch_sub(st.replay_bytes, Ordering::AcqRel);
+            st.replay_bytes = 0;
+        }
+    }
+
+    fn store_exited_tombstone(&self, tombstone: ExitedSessionTombstone) {
+        let now = tokio::time::Instant::now();
+        if let Ok(mut guard) = self.exited_tombstones.lock() {
+            guard.retain(|t| {
+                t.terminal_id != tombstone.terminal_id
+                    && now.duration_since(t.exited_at) < EXITED_TOMBSTONE_TTL
+            });
+            while guard.len() >= MAX_EXITED_TOMBSTONES {
+                guard.pop_front();
+            }
+            guard.push_back(tombstone);
+        }
+    }
+
+    async fn handle_attach(
+        &self,
+        cmd: Value,
+        outbound_tx: mpsc::UnboundedSender<Value>,
+        auth_rx: watch::Receiver<bool>,
+    ) {
+        let request_id = cmd
+            .get("requestId")
+            .and_then(|v| v.as_str())
+            .filter(|s| s.len() <= 128 && !s.contains('\0'))
+            .map(String::from);
+        let terminal_id = match cmd.get("terminalId").and_then(|v| v.as_str()) {
+            Some(id) if self.validate_terminal_id(id) => id.to_string(),
+            _ => {
+                send_error(
+                    &outbound_tx,
+                    &auth_rx,
+                    None,
+                    request_id.as_deref(),
+                    "invalid_request",
+                    Some("invalid terminalId"),
+                );
+                return;
+            }
+        };
+        let cols = match parse_bounded_u16(cmd.get("cols"), TERMINAL_MIN_COLS, TERMINAL_MAX_COLS) {
+            Some(v) => v,
+            None => {
+                send_error(
+                    &outbound_tx,
+                    &auth_rx,
+                    Some(&terminal_id),
+                    request_id.as_deref(),
+                    "invalid_request",
+                    Some("invalid cols"),
+                );
+                return;
+            }
+        };
+        let rows = match parse_bounded_u16(cmd.get("rows"), TERMINAL_MIN_ROWS, TERMINAL_MAX_ROWS) {
+            Some(v) => v,
+            None => {
+                send_error(
+                    &outbound_tx,
+                    &auth_rx,
+                    Some(&terminal_id),
+                    request_id.as_deref(),
+                    "invalid_request",
+                    Some("invalid rows"),
+                );
+                return;
+            }
+        };
+        let after_seq = match cmd.get("afterSeq") {
+            None | Some(Value::Null) => 0,
+            Some(v) => match v.as_u64() {
+                Some(n) => n,
+                None => {
+                    send_error(
+                        &outbound_tx,
+                        &auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        "invalid_request",
+                        Some("invalid afterSeq"),
+                    );
+                    return;
+                }
+            },
+        };
+        let force_snapshot = cmd
+            .get("forceSnapshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let caller_owner_id = cmd
+            .get("ownerId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.contains('\0'))
+            .map(String::from);
+
+        let mut slot = { self.sessions.lock().await.get(&terminal_id).cloned() };
+        if let Some(SessionSlot::Opening {
+            ref owner_id,
+            resumable,
+            ref detached,
+            ref ready_notify,
+            ..
+        }) = slot
+        {
+            if !resumable {
+                send_error(
+                    &outbound_tx,
+                    &auth_rx,
+                    Some(&terminal_id),
+                    request_id.as_deref(),
+                    "unsupported",
+                    Some("terminal session does not support reattach"),
+                );
+                return;
+            }
+            if let Some(ref expected) = owner_id {
+                if caller_owner_id.as_deref() != Some(expected.as_str()) {
+                    send_error(
+                        &outbound_tx,
+                        &auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        "target_forbidden",
+                        Some("terminal session belongs to another user"),
+                    );
+                    return;
+                }
+            }
+            detached.store(false, Ordering::Release);
+            let _ = tokio::time::timeout(Duration::from_secs(5), ready_notify.notified()).await;
+            slot = self.sessions.lock().await.get(&terminal_id).cloned();
+        }
+
+        let Some((sink_gen, ctrl_tx, pty_tx_opt, cur_auth_rx)) =
+            self.resolve_live_delivery(&outbound_tx, &auth_rx)
+        else {
+            return;
+        };
+
+        match slot {
+            Some(SessionSlot::Active(handle)) => {
+                if !handle.resumable {
+                    send_error(
+                        &ctrl_tx,
+                        &cur_auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        "unsupported",
+                        Some("terminal session does not support reattach"),
+                    );
+                    return;
+                }
+                if let Some(ref expected) = handle.owner_id {
+                    if caller_owner_id.as_deref() != Some(expected.as_str()) {
+                        send_error(
+                            &ctrl_tx,
+                            &cur_auth_rx,
+                            Some(&terminal_id),
+                            request_id.as_deref(),
+                            "target_forbidden",
+                            Some("terminal session belongs to another user"),
+                        );
+                        return;
+                    }
+                }
+                let need_resize = {
+                    let st = handle.state.lock().unwrap();
+                    st.cols != cols || st.rows != rows
+                };
+                if need_resize {
+                    let _ = handle.resizer.resize(cols, rows);
+                }
+
+                let (opened, epoch, replay_frames, sent_seq) = {
+                    let mut st = handle.state.lock().unwrap();
+                    if need_resize {
+                        st.cols = cols;
+                        st.rows = rows;
+                        st.screen.resize(cols, rows);
+                    }
+                    if let Some(prev_flag) = st.active_replay_flag.take() {
+                        prev_flag.store(false, Ordering::Release);
+                    }
+                    handle.attached_flag.store(false, Ordering::Release);
+                    st.attach_epoch = st.attach_epoch.saturating_add(1);
+                    let attach_epoch = st.attach_epoch;
+                    st.attached = true;
+                    st.attached_sink_gen = sink_gen;
+
+                    let (replay_mode, snapshot_seq, delta_frames, snapshot_frames) =
+                        build_attach_replay(&terminal_id, &st, after_seq, force_snapshot);
+                    let mut frames =
+                        Vec::with_capacity(snapshot_frames.len() + delta_frames.len());
+                    frames.extend(snapshot_frames);
+                    frames.extend(delta_frames);
+
+                    let mut opened = json!({
+                        "type": "machine.terminal.opened",
+                        "terminalId": terminal_id,
+                        "shell": st.shell,
+                        "cols": st.cols,
+                        "rows": st.rows,
+                        "resumable": true,
+                        "resumed": true,
+                        "attachEpoch": attach_epoch,
+                        "replayMode": replay_mode,
+                        "snapshotSeq": snapshot_seq,
+                    });
+                    if let Some(pid) = st.pid {
+                        opened["pid"] = json!(pid);
+                    }
+                    if let Some(ref req) = request_id {
+                        opened["requestId"] = json!(req);
+                    }
+                    if frames.is_empty() {
+                        st.last_live_sent_seq = st.next_seq;
+                        handle.attached_flag.store(true, Ordering::Release);
+                    }
+                    (opened, attach_epoch, frames, snapshot_seq)
+                };
+                self.outbound_gate.wake_all();
+
+                let send_ok = send_terminal_frame(&ctrl_tx, pty_tx_opt.as_ref(), opened);
+                if !send_ok {
+                    if let Ok(mut st) = handle.state.lock() {
+                        if st.attach_epoch == epoch {
+                            st.attached = false;
+                        }
+                    }
+                    handle.attached_flag.store(false, Ordering::Release);
+                    return;
+                }
+                if replay_frames.is_empty() {
+                    return;
+                }
+
+                let replay_flag = Arc::new(AtomicBool::new(true));
+                {
+                    let mut st = handle.state.lock().unwrap();
+                    if !st.attached || st.attach_epoch != epoch || st.attached_sink_gen != sink_gen {
+                        return;
+                    }
+                    st.active_replay_flag = Some(Arc::clone(&replay_flag));
+                }
+
+                let handle_replay = Arc::clone(&handle);
+                let gate_replay = Arc::clone(&self.outbound_gate);
+                let tid_replay = terminal_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let never_stop = AtomicBool::new(false);
+                    let send_batch = |batch: Vec<Value>| -> Result<(), bool> {
+                        for frame in batch {
+                            if !replay_flag.load(Ordering::Acquire) || !*cur_auth_rx.borrow() {
+                                return Err(false);
+                            }
+                            if let Some(ref pty_tx) = pty_tx_opt {
+                                let charge = frame
+                                    .get("data")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.len())
+                                    .unwrap_or(0)
+                                    .saturating_add(96);
+                                match gate_replay.reserve_or_wait(
+                                    &tid_replay,
+                                    charge,
+                                    &never_stop,
+                                    &cur_auth_rx,
+                                    Some(&replay_flag),
+                                ) {
+                                    Ok(permit) => {
+                                        let still_valid = {
+                                            let st = handle_replay.state.lock().unwrap();
+                                            st.attached
+                                                && st.attach_epoch == epoch
+                                                && st.attached_sink_gen == sink_gen
+                                        };
+                                        if !still_valid || !replay_flag.load(Ordering::Acquire) {
+                                            return Err(false);
+                                        }
+                                        if pty_tx
+                                            .send(MeteredTerminalFrame {
+                                                payload: frame,
+                                                _permit: Some(permit),
+                                            })
+                                            .is_err()
+                                        {
+                                            return Err(false);
+                                        }
+                                    }
+                                    Err(ReserveError::Backpressure) => return Err(true),
+                                    Err(ReserveError::Detached) | Err(ReserveError::Stopped) => {
+                                        return Err(false);
+                                    }
+                                }
+                            } else {
+                                let still_valid = {
+                                    let st = handle_replay.state.lock().unwrap();
+                                    st.attached
+                                        && st.attach_epoch == epoch
+                                        && st.attached_sink_gen == sink_gen
+                                };
+                                if !still_valid || !replay_flag.load(Ordering::Acquire) {
+                                    return Err(false);
+                                }
+                                if ctrl_tx.send(frame).is_err() {
+                                    return Err(false);
+                                }
+                            }
+                        }
+                        Ok(())
+                    };
+
+                    if let Err(is_backpressure) = send_batch(replay_frames) {
+                        if let Ok(mut st) = handle_replay.state.lock() {
+                            if st.attach_epoch == epoch {
+                                st.attached = false;
+                                st.active_replay_flag = None;
+                            }
+                        }
+                        handle_replay.attached_flag.store(false, Ordering::Release);
+                        if is_backpressure {
+                            send_error(
+                                &ctrl_tx,
+                                &cur_auth_rx,
+                                Some(&tid_replay),
+                                None,
+                                "output_backpressure",
+                                Some("replay backpressure; session preserved"),
+                            );
+                        }
+                        return;
+                    }
+
+                    let mut cur_sent_seq = sent_seq;
+                    for _ in 0..4 {
+                        let catchup = {
+                            let mut st = handle_replay.state.lock().unwrap();
+                            if !st.attached
+                                || st.attach_epoch != epoch
+                                || st.attached_sink_gen != sink_gen
+                                || !replay_flag.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            if st.next_seq <= cur_sent_seq {
+                                st.last_live_sent_seq = st.next_seq;
+                                st.active_replay_flag = None;
+                                handle_replay.attached_flag.store(true, Ordering::Release);
+                                return;
+                            }
+                            let first_seq = st.replay_chunks.front().map(|c| c.seq);
+                            if first_seq.is_some_and(|first| cur_sent_seq.saturating_add(1) >= first)
+                            {
+                                let next_target = st.next_seq;
+                                let frames: Vec<Value> = st
+                                    .replay_chunks
+                                    .iter()
+                                    .filter(|c| c.seq > cur_sent_seq)
+                                    .map(|c| {
+                                        json!({
+                                            "type": "machine.terminal.output",
+                                            "terminalId": tid_replay,
+                                            "data": BASE64.encode(&c.raw),
+                                            "seq": c.seq,
+                                        })
+                                    })
+                                    .collect();
+                                Ok((next_target, frames))
+                            } else {
+                                Err(())
+                            }
+                        };
+                        match catchup {
+                            Ok((next_target, frames)) => {
+                                if let Err(is_backpressure) = send_batch(frames) {
+                                    if let Ok(mut st) = handle_replay.state.lock() {
+                                        if st.attach_epoch == epoch {
+                                            st.attached = false;
+                                            st.active_replay_flag = None;
+                                        }
+                                    }
+                                    handle_replay.attached_flag.store(false, Ordering::Release);
+                                    if is_backpressure {
+                                        send_error(
+                                            &ctrl_tx,
+                                            &cur_auth_rx,
+                                            Some(&tid_replay),
+                                            None,
+                                            "output_backpressure",
+                                            Some("replay backpressure; session preserved"),
+                                        );
+                                    }
+                                    return;
+                                }
+                                cur_sent_seq = next_target;
+                            }
+                            Err(()) => {
+                                if let Ok(mut st) = handle_replay.state.lock() {
+                                    if st.attach_epoch == epoch {
+                                        st.attached = false;
+                                        st.active_replay_flag = None;
+                                    }
+                                }
+                                handle_replay.attached_flag.store(false, Ordering::Release);
+                                send_error(
+                                    &ctrl_tx,
+                                    &cur_auth_rx,
+                                    Some(&tid_replay),
+                                    None,
+                                    "output_backpressure",
+                                    Some("replay ring overflowed during attach; session preserved"),
+                                );
+                                return;
+                            }
+                        }
+                    }
+
+                    // Final check after bounded catch-up iterations
+                    let mut detach_bp = false;
+                    if let Ok(mut st) = handle_replay.state.lock() {
+                        if st.attached
+                            && st.attach_epoch == epoch
+                            && st.attached_sink_gen == sink_gen
+                            && replay_flag.load(Ordering::Acquire)
+                        {
+                            if st.next_seq <= cur_sent_seq {
+                                st.last_live_sent_seq = st.next_seq;
+                                st.active_replay_flag = None;
+                                handle_replay.attached_flag.store(true, Ordering::Release);
+                            } else {
+                                st.attached = false;
+                                st.active_replay_flag = None;
+                                handle_replay.attached_flag.store(false, Ordering::Release);
+                                detach_bp = true;
+                            }
+                        }
+                    }
+                    if detach_bp {
+                        send_error(
+                            &ctrl_tx,
+                            &cur_auth_rx,
+                            Some(&tid_replay),
+                            None,
+                            "output_backpressure",
+                            Some("replay backpressure; session preserved"),
+                        );
+                    }
+                });
+            }
+            Some(SessionSlot::Opening { .. }) | Some(SessionSlot::Closing) => {
+                send_error(
+                    &ctrl_tx,
+                    &cur_auth_rx,
+                    Some(&terminal_id),
+                    request_id.as_deref(),
+                    "not_found",
+                    Some("terminal session is not available"),
+                );
+            }
+            None => {
+                let tombstone = {
+                    let now = tokio::time::Instant::now();
+                    let mut guard = self.exited_tombstones.lock().unwrap();
+                    guard.retain(|t| now.duration_since(t.exited_at) < EXITED_TOMBSTONE_TTL);
+                    let pos = guard.iter().position(|t| t.terminal_id == terminal_id);
+                    match pos {
+                        Some(idx) => {
+                            let matches_owner = match (&guard[idx].owner_id, &caller_owner_id) {
+                                (Some(exp), got) => got.as_deref() == Some(exp.as_str()),
+                                (None, _) => true,
+                            };
+                            if !matches_owner {
+                                drop(guard);
+                                send_error(
+                                    &ctrl_tx,
+                                    &cur_auth_rx,
+                                    Some(&terminal_id),
+                                    request_id.as_deref(),
+                                    "target_forbidden",
+                                    Some("terminal session belongs to another user"),
+                                );
+                                return;
+                            }
+                            guard.get(idx).cloned()
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(t) = tombstone {
+                    let (replay_mode, snapshot_frames, delta_frames) =
+                        build_tombstone_replay(&t, after_seq, force_snapshot);
+                    let mut opened = json!({
+                        "type": "machine.terminal.opened",
+                        "terminalId": t.terminal_id,
+                        "shell": t.shell,
+                        "cols": t.cols,
+                        "rows": t.rows,
+                        "resumable": true,
+                        "resumed": true,
+                        "attachEpoch": 1,
+                        "replayMode": replay_mode,
+                        "snapshotSeq": t.final_seq,
+                    });
+                    if let Some(pid) = t.pid {
+                        opened["pid"] = json!(pid);
+                    }
+                    if let Some(ref req) = request_id {
+                        opened["requestId"] = json!(req);
+                    }
+                    let mut exit_frame = json!({
+                        "type": "machine.terminal.exit",
+                        "terminalId": t.terminal_id,
+                        "exitCode": t.exit_code,
+                    });
+                    if let Some(sig) = t.signal {
+                        exit_frame["signal"] = json!(sig);
+                    }
+                    if let Some(reason) = t.reason {
+                        exit_frame["reason"] = json!(reason);
+                    }
+                    if !send_terminal_frame(&ctrl_tx, pty_tx_opt.as_ref(), opened) {
+                        return;
+                    }
+                    let mut replay_frames =
+                        Vec::with_capacity(snapshot_frames.len() + delta_frames.len());
+                    replay_frames.extend(snapshot_frames);
+                    replay_frames.extend(delta_frames);
+                    if replay_frames.is_empty() {
+                        if send_terminal_frame(&ctrl_tx, pty_tx_opt.as_ref(), exit_frame) {
+                            if let Ok(mut guard) = self.exited_tombstones.lock() {
+                                guard.retain(|x| x.terminal_id != t.terminal_id);
+                            }
+                        }
+                        return;
+                    }
+                    let gate_replay = Arc::clone(&self.outbound_gate);
+                    let tombstones_ref = Arc::clone(&self.exited_tombstones);
+                    let tid_tomb = t.terminal_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let never_stop = AtomicBool::new(false);
+                        for frame in replay_frames {
+                            if !*cur_auth_rx.borrow() {
+                                return;
+                            }
+                            if let Some(ref pty_tx) = pty_tx_opt {
+                                let charge = frame
+                                    .get("data")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.len())
+                                    .unwrap_or(0)
+                                    .saturating_add(96);
+                                match gate_replay.reserve_or_wait(
+                                    &tid_tomb,
+                                    charge,
+                                    &never_stop,
+                                    &cur_auth_rx,
+                                    None,
+                                ) {
+                                    Ok(permit) => {
+                                        if pty_tx
+                                            .send(MeteredTerminalFrame {
+                                                payload: frame,
+                                                _permit: Some(permit),
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Err(ReserveError::Backpressure) => {
+                                        send_error(
+                                            &ctrl_tx,
+                                            &cur_auth_rx,
+                                            Some(&tid_tomb),
+                                            None,
+                                            "output_backpressure",
+                                            Some("replay backpressure; session preserved"),
+                                        );
+                                        return;
+                                    }
+                                    Err(ReserveError::Detached) | Err(ReserveError::Stopped) => {
+                                        return;
+                                    }
+                                }
+                            } else if ctrl_tx.send(frame).is_err() {
+                                return;
+                            }
+                        }
+                        if send_terminal_frame(&ctrl_tx, pty_tx_opt.as_ref(), exit_frame) {
+                            if let Ok(mut guard) = tombstones_ref.lock() {
+                                guard.retain(|x| x.terminal_id != tid_tomb);
+                            }
+                        }
+                    });
+                } else {
+                    send_error(
+                        &ctrl_tx,
+                        &cur_auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        "not_found",
+                        Some("terminal session not found"),
+                    );
+                }
+            }
+        }
+    }
+
+    async fn handle_detach(&self, cmd: Value) {
+        let Some(terminal_id) = cmd.get("terminalId").and_then(|v| v.as_str()) else {
+            return;
+        };
+        if !self.validate_terminal_id(terminal_id) {
+            return;
+        }
+        let slot = { self.sessions.lock().await.get(terminal_id).cloned() };
+        match slot {
+            Some(SessionSlot::Opening {
+                resumable: true,
+                detached,
+                ..
+            }) => {
+                detached.store(true, Ordering::Release);
+            }
+            Some(SessionSlot::Active(handle)) if handle.resumable => {
+                handle.attached_flag.store(false, Ordering::Release);
+                if let Ok(mut st) = handle.state.lock() {
+                    st.attached = false;
+                    if let Some(flag) = st.active_replay_flag.take() {
+                        flag.store(false, Ordering::Release);
+                    }
+                }
+                self.outbound_gate.wake_all();
+            }
+            _ => {}
+        }
     }
 
     async fn handle_input(
@@ -1421,6 +2708,10 @@ impl MachineTerminalManager {
                         "io_error",
                         Some(&err),
                     );
+                } else if let Ok(mut st) = handle.state.lock() {
+                    st.cols = cols;
+                    st.rows = rows;
+                    st.screen.resize(cols, rows);
                 }
             }
             Some(SessionSlot::Opening { .. }) | Some(SessionSlot::Closing) => {}
@@ -1464,18 +2755,139 @@ impl MachineTerminalManager {
             .unwrap_or("closed")
             .to_string();
 
+        if let Ok(mut tombstones) = self.exited_tombstones.lock() {
+            tombstones.retain(|t| t.terminal_id != terminal_id);
+        }
         let slot = { self.sessions.lock().await.get(terminal_id).cloned() };
         match slot {
-            Some(SessionSlot::Opening { cancel_tx }) => {
+            Some(SessionSlot::Opening { cancel_tx, .. }) => {
                 let _ = cancel_tx.send(true);
             }
             Some(SessionSlot::Active(handle)) => {
+                handle.attached_flag.store(false, Ordering::Release);
                 let _ = handle.close_tx.send(Some(reason));
                 self.outbound_gate.wake_all();
             }
             Some(SessionSlot::Closing) | None => {}
         }
     }
+}
+
+fn send_terminal_frame(
+    ctrl_tx: &mpsc::UnboundedSender<Value>,
+    pty_tx: Option<&mpsc::UnboundedSender<MeteredTerminalFrame>>,
+    payload: Value,
+) -> bool {
+    if let Some(tx) = pty_tx {
+        tx.send(MeteredTerminalFrame::control(payload)).is_ok()
+    } else {
+        ctrl_tx.send(payload).is_ok()
+    }
+}
+
+fn build_snapshot_frames(terminal_id: &str, snapshot_seq: u64, ansi: &[u8]) -> Vec<Value> {
+    if ansi.is_empty() {
+        return Vec::new();
+    }
+    let bounded = if ansi.len() > MAX_SNAPSHOT_BYTES {
+        &ansi[ansi.len() - MAX_SNAPSHOT_BYTES..]
+    } else {
+        ansi
+    };
+    let chunks: Vec<&[u8]> = bounded.chunks(SNAPSHOT_CHUNK_RAW_BYTES).collect();
+    debug_assert!(chunks.len() <= MAX_SNAPSHOT_CHUNKS);
+    let total = chunks.len().min(MAX_SNAPSHOT_CHUNKS);
+    chunks
+        .into_iter()
+        .take(total)
+        .enumerate()
+        .map(|(idx, part)| {
+            json!({
+                "type": "machine.terminal.snapshot",
+                "terminalId": terminal_id,
+                "data": BASE64.encode(part),
+                "seq": snapshot_seq,
+                "chunkIndex": idx,
+                "totalChunks": total,
+            })
+        })
+        .collect()
+}
+
+fn build_attach_replay(
+    terminal_id: &str,
+    st: &TerminalSessionLiveState,
+    after_seq: u64,
+    force_snapshot: bool,
+) -> (&'static str, u64, Vec<Value>, Vec<Value>) {
+    if !force_snapshot && after_seq >= st.next_seq {
+        return ("none", st.next_seq, Vec::new(), Vec::new());
+    }
+    let earliest_seq = st.replay_chunks.front().map(|c| c.seq);
+    let can_delta = !force_snapshot
+        && ((after_seq == 0 && !st.replay_trimmed && earliest_seq == Some(1))
+            || (after_seq > 0
+                && earliest_seq.is_some_and(|first| after_seq.saturating_add(1) >= first)));
+    if can_delta {
+        let delta: Vec<Value> = st
+            .replay_chunks
+            .iter()
+            .filter(|c| c.seq > after_seq)
+            .map(|c| {
+                json!({
+                    "type": "machine.terminal.output",
+                    "terminalId": terminal_id,
+                    "data": BASE64.encode(&c.raw),
+                    "seq": c.seq,
+                })
+            })
+            .collect();
+        return ("delta", st.next_seq, delta, Vec::new());
+    }
+    let ansi = st.screen.serialize_restore_ansi_bounded(MAX_SNAPSHOT_BYTES);
+    let snapshots = build_snapshot_frames(terminal_id, st.next_seq, &ansi);
+    if snapshots.is_empty() {
+        return ("none", st.next_seq, Vec::new(), Vec::new());
+    }
+    ("snapshot", st.next_seq, Vec::new(), snapshots)
+}
+
+fn build_tombstone_replay(
+    t: &ExitedSessionTombstone,
+    after_seq: u64,
+    force_snapshot: bool,
+) -> (&'static str, Vec<Value>, Vec<Value>) {
+    if !force_snapshot && after_seq >= t.final_seq {
+        return ("none", Vec::new(), Vec::new());
+    }
+    let earliest_seq = t.replay_chunks.first().map(|c| c.seq);
+    let can_delta = !force_snapshot
+        && ((after_seq == 0 && !t.replay_trimmed && earliest_seq == Some(1))
+            || (after_seq > 0
+                && earliest_seq.is_some_and(|first| after_seq.saturating_add(1) >= first)));
+    if can_delta {
+        let delta: Vec<Value> = t
+            .replay_chunks
+            .iter()
+            .filter(|c| c.seq > after_seq)
+            .map(|c| {
+                json!({
+                    "type": "machine.terminal.output",
+                    "terminalId": t.terminal_id,
+                    "data": BASE64.encode(&c.raw),
+                    "seq": c.seq,
+                })
+            })
+            .collect();
+        return ("delta", Vec::new(), delta);
+    }
+    if let Some(ref ansi) = t.snapshot_ansi {
+        let snapshots = build_snapshot_frames(&t.terminal_id, t.final_seq, ansi);
+        if !snapshots.is_empty() {
+            return ("snapshot", snapshots, Vec::new());
+        }
+    }
+    ("none", Vec::new(), Vec::new())
 }
 
 async fn wait_for_auth_loss(auth_rx: &mut watch::Receiver<bool>) -> bool {
@@ -5207,5 +6619,485 @@ mod tests {
 
         let _ = std::fs::set_permissions(&denied_dir, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[tokio::test]
+    async fn resumable_pty_survives_detach_double_disconnect_and_recovers_delta_tui_and_tombstone() {
+        let mgr = MachineTerminalManager::with_replay_limits(
+            64 * 1024,
+            128 * 1024,
+            Duration::from_secs(2),
+            16 * 1024,
+            32 * 1024,
+        );
+        let (ctrl1_tx, mut ctrl1_rx) = mpsc::unbounded_channel();
+        let (pty1_tx, mut pty1_rx) = mpsc::unbounded_channel();
+        let ws_buf1 = Arc::new(AtomicUsize::new(0));
+        let (_auth1_tx, auth1_rx) = watch::channel(true);
+        mgr.on_ws_authenticated(ctrl1_tx.clone(), pty1_tx.clone(), ws_buf1, auth1_rx.clone())
+            .await;
+
+        let tmp_cwd = std::env::temp_dir().join(format!("imcodes_reattach_cwd_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_cwd).unwrap();
+        let tmp_cwd_canon = std::fs::canonicalize(&tmp_cwd).unwrap();
+
+        mgr.dispatch(
+            "machine.terminal.open",
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "res-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+                "resumable": true,
+                "ownerId": "usr-alice",
+            }),
+            ctrl1_tx.clone(),
+            auth1_rx.clone(),
+        )
+        .await;
+
+        let opened = recv_metered_until(&mut ctrl1_rx, &mut pty1_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["terminalId"] == "res-1"
+        })
+        .await;
+        assert_eq!(opened["resumable"], true);
+        let initial_pid = opened["pid"].as_u64().unwrap();
+
+        // Capture shell PID & change cwd
+        let cmd1 = format!("cd '{}'\nprintf 'PRE:%s:%s\\n' \"$$\" \"$(pwd)\"\n", tmp_cwd_canon.display());
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-1",
+                "data": BASE64.encode(cmd1.as_bytes()),
+            }),
+            ctrl1_tx.clone(),
+            auth1_rx.clone(),
+        )
+        .await;
+
+        let mut max_seq = 0u64;
+        let mut live_text = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !live_text.contains(&format!("PRE:{initial_pid}:{}", tmp_cwd_canon.display())) {
+                let frame = pty1_rx.recv().await.unwrap().payload;
+                if frame["type"] == "machine.terminal.output" {
+                    let s = frame["seq"].as_u64().unwrap();
+                    assert!(s > max_seq, "seq must strictly advance");
+                    max_seq = s;
+                    live_text.push_str(&String::from_utf8_lossy(
+                        &BASE64.decode(frame["data"].as_str().unwrap()).unwrap(),
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("expected initial prompt output");
+
+        // Trigger a command that writes AFTER detach #1
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-1",
+                "data": BASE64.encode(b"(sleep 0.15; printf 'DETACH1_BG_OK\\n') &\n"),
+            }),
+            ctrl1_tx.clone(),
+            auth1_rx.clone(),
+        )
+        .await;
+
+        // Disconnect #1
+        mgr.detach_transport("ws_disconnected").await;
+        assert_eq!(mgr.active_count().await, 1);
+
+        // Wait for background child output while detached
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Pre-auth connect must NOT emit any frames before on_ws_authenticated
+        let (ctrl2_tx, mut ctrl2_rx) = mpsc::unbounded_channel();
+        let (pty2_tx, mut pty2_rx) = mpsc::unbounded_channel();
+        let ws_buf2 = Arc::new(AtomicUsize::new(0));
+        let (auth2_tx, auth2_rx) = watch::channel(false);
+        assert!(ctrl2_rx.try_recv().is_err());
+        assert!(pty2_rx.try_recv().is_err());
+
+        // Complete auth -> emits machine.terminal.sync on ctrl2_tx
+        let _ = auth2_tx.send(true);
+        mgr.on_ws_authenticated(ctrl2_tx.clone(), pty2_tx.clone(), ws_buf2, auth2_rx.clone())
+            .await;
+        let sync = recv_until(&mut ctrl2_rx, |m| m["type"] == "machine.terminal.sync").await;
+        assert_eq!(sync["sessions"][0]["terminalId"], "res-1");
+        assert_eq!(sync["sessions"][0]["ownerId"], "usr-alice");
+
+        // Reject cross-user attach
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-1",
+                "ownerId": "usr-bob",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": max_seq,
+                "requestId": "att-bad",
+            }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+        let forbid = recv_until(&mut ctrl2_rx, |m| m["type"] == "machine.terminal.error").await;
+        assert_eq!(forbid["code"], "target_forbidden");
+
+        // Owner attaches with afterSeq -> delta replay recovers DETACH1_BG_OK without duplicates
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-1",
+                "ownerId": "usr-alice",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": max_seq,
+                "requestId": "att-1",
+            }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+        let att1 = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-1"
+        })
+        .await;
+        assert_eq!(att1["resumed"], true);
+        assert_eq!(att1["replayMode"], "delta");
+
+        let mut delta_text = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !delta_text.contains("DETACH1_BG_OK") {
+                let frame = pty2_rx.recv().await.unwrap().payload;
+                if frame["type"] == "machine.terminal.output" {
+                    let s = frame["seq"].as_u64().unwrap();
+                    assert!(s > max_seq, "must not duplicate seq <= afterSeq ({s} <= {max_seq})");
+                    max_seq = s;
+                    delta_text.push_str(&String::from_utf8_lossy(
+                        &BASE64.decode(frame["data"].as_str().unwrap()).unwrap(),
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("expected delta replay after detach #1");
+
+        // Verify same shell PID & cwd still active after attach #1, then trigger high-output + alt-screen TUI during detach #2
+        mgr.dispatch(
+            "machine.terminal.detach",
+            json!({ "type": "machine.terminal.detach", "terminalId": "res-1" }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+
+        // Emit > 16 KiB replay cap + alternate screen TUI draw while detached
+        let flood_tui = b"i=0; while [ $i -lt 400 ]; do printf 'LINE-%04d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[?1049h\\033[2J\\033[4;8HTUI_SURVIVED_REATTACH'\n";
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-1",
+                "data": BASE64.encode(flood_tui),
+            }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+
+        // Wait until TUI finished drawing while detached
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(
+            mgr.total_replay_bytes() <= 32 * 1024,
+            "replay bytes must remain strictly bounded ({})",
+            mgr.total_replay_bytes()
+        );
+
+        // Attach #2 -> must restore via chunked snapshot containing TUI screen!
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-1",
+                "ownerId": "usr-alice",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": max_seq,
+                "requestId": "att-2",
+            }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+        let att2 = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-2"
+        })
+        .await;
+        assert_eq!(att2["replayMode"], "snapshot");
+        let snap_seq = att2["snapshotSeq"].as_u64().unwrap();
+
+        let snap = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
+            m["type"] == "machine.terminal.snapshot"
+        })
+        .await;
+        let snap_bytes = BASE64.decode(snap["data"].as_str().unwrap()).unwrap();
+        let snap_str = String::from_utf8_lossy(&snap_bytes);
+        assert!(snap_str.contains("\x1b[?1049h"), "snapshot must preserve alt-screen mode");
+        assert!(snap_str.contains("TUI_SURVIVED_REATTACH"), "snapshot must recover TUI text");
+        max_seq = snap_seq;
+
+        // Exit alt-screen and check same shell PID & cwd & detach exit tombstone
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-1",
+                "data": BASE64.encode(format!("printf '\\033[?1049lPOST:%s:%s\\n' \"$$\" \"$(pwd)\"\n").as_bytes()),
+            }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+        let mut post_text = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !post_text.contains(&format!("POST:{initial_pid}:{}", tmp_cwd_canon.display())) {
+                let frame = pty2_rx.recv().await.unwrap().payload;
+                if frame["type"] == "machine.terminal.output" {
+                    let s = frame["seq"].as_u64().unwrap();
+                    assert!(s > max_seq);
+                    max_seq = s;
+                    post_text.push_str(&String::from_utf8_lossy(
+                        &BASE64.decode(frame["data"].as_str().unwrap()).unwrap(),
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("expected same PID and cwd after double reattach");
+
+        // Detach and exit shell naturally while offline -> tombstone must deliver EXIT(7) on next attach, never respawn
+        mgr.detach_transport("ws_disconnected").await;
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-1",
+                "data": BASE64.encode(b"exit 7\n"),
+            }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+        for _ in 0..40 {
+            if mgr.active_count().await == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(mgr.active_count().await, 0);
+        assert_eq!(mgr.total_replay_bytes(), 0);
+
+        let (ctrl3_tx, mut ctrl3_rx) = mpsc::unbounded_channel();
+        let (pty3_tx, mut pty3_rx) = mpsc::unbounded_channel();
+        let ws_buf3 = Arc::new(AtomicUsize::new(0));
+        let (_auth3_tx, auth3_rx) = watch::channel(true);
+        mgr.on_ws_authenticated(ctrl3_tx.clone(), pty3_tx.clone(), ws_buf3, auth3_rx.clone())
+            .await;
+
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-1",
+                "ownerId": "usr-alice",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": max_seq,
+                "requestId": "att-exit",
+            }),
+            ctrl3_tx.clone(),
+            auth3_rx.clone(),
+        )
+        .await;
+        let tomb_exit = recv_metered_until(&mut ctrl3_rx, &mut pty3_rx, |m| {
+            m["type"] == "machine.terminal.exit" && m["terminalId"] == "res-1"
+        })
+        .await;
+        assert_eq!(tomb_exit["exitCode"], 7);
+
+        // Second attach after tombstone delivered must return not_found
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-1",
+                "ownerId": "usr-alice",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": max_seq,
+                "requestId": "att-gone",
+            }),
+            ctrl3_tx.clone(),
+            auth3_rx.clone(),
+        )
+        .await;
+        let not_found = recv_until(&mut ctrl3_rx, |m| m["type"] == "machine.terminal.error").await;
+        assert_eq!(not_found["code"], "not_found");
+
+        let _ = std::fs::remove_dir_all(&tmp_cwd);
+    }
+
+    #[tokio::test]
+    async fn resumable_pty_replay_backpressure_detaches_without_killing_pty() {
+        let mgr = MachineTerminalManager::with_replay_limits(
+            512,
+            1024,
+            Duration::from_millis(120),
+            16 * 1024,
+            32 * 1024,
+        );
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let (pty_tx, mut pty_rx) = mpsc::unbounded_channel();
+        let ws_buf = Arc::new(AtomicUsize::new(0));
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        mgr.on_ws_authenticated(ctrl_tx.clone(), pty_tx.clone(), Arc::clone(&ws_buf), auth_rx.clone())
+            .await;
+
+        mgr.dispatch(
+            "machine.terminal.open",
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "res-bp",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+                "resumable": true,
+                "ownerId": "usr-bob",
+                "requestId": "open-bp",
+            }),
+            ctrl_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let opened = recv_metered_until(&mut ctrl_rx, &mut pty_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["requestId"] == "open-bp"
+        })
+        .await;
+        let pid = opened["pid"].as_u64().unwrap();
+
+        mgr.detach_transport("browser_detached").await;
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-bp",
+                "data": BASE64.encode(b"printf 'BP_LINE_A_0123456789abcdefghijklmnopqrstuvwxyz\\n'\n"),
+            }),
+            ctrl_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // Re-auth with congested ws_buffered_bytes so metered replay hits Backpressure
+        let (ctrl2_tx, mut ctrl2_rx) = mpsc::unbounded_channel();
+        let (pty2_tx, mut pty2_rx) = mpsc::unbounded_channel();
+        let ws_buf2 = Arc::new(AtomicUsize::new(900));
+        mgr.on_ws_authenticated(ctrl2_tx.clone(), pty2_tx.clone(), Arc::clone(&ws_buf2), auth_rx.clone())
+            .await;
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-bp",
+                "ownerId": "usr-bob",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": 0,
+                "forceSnapshot": true,
+                "requestId": "att-bp-fail",
+            }),
+            ctrl2_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+
+        let bp_err = recv_until(&mut ctrl2_rx, |m| {
+            m["type"] == "machine.terminal.error" && m["terminalId"] == "res-bp"
+        })
+        .await;
+        assert_eq!(bp_err["code"], "output_backpressure");
+        assert_eq!(mgr.active_count().await, 1, "PTY must stay alive after replay backpressure");
+
+        // Drain any frames already queued and clear congestion -> subsequent attach must recover cleanly
+        while pty2_rx.try_recv().is_ok() {}
+        ws_buf2.store(0, Ordering::Release);
+        mgr.notify_ws_flushed();
+
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-bp",
+                "ownerId": "usr-bob",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": 0,
+                "forceSnapshot": true,
+                "requestId": "att-bp-ok",
+            }),
+            ctrl2_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let ok_open = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-bp-ok"
+        })
+        .await;
+        assert_eq!(ok_open["replayMode"], "snapshot");
+        let snap = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
+            m["type"] == "machine.terminal.snapshot"
+        })
+        .await;
+        let snap_text = String::from_utf8_lossy(&BASE64.decode(snap["data"].as_str().unwrap()).unwrap()).into_owned();
+        assert!(snap_text.contains("BP_LINE_A_0123456789"));
+
+        // Verify shell PID still alive & interactive
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-bp",
+                "data": BASE64.encode(b"printf 'AFTER_BP=%s\\n' \"$$\"\n"),
+            }),
+            ctrl2_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let mut out_after = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !out_after.contains(&format!("AFTER_BP={pid}")) {
+                let frame = pty2_rx.recv().await.unwrap().payload;
+                if frame["type"] == "machine.terminal.output" {
+                    out_after.push_str(&String::from_utf8_lossy(
+                        &BASE64.decode(frame["data"].as_str().unwrap()).unwrap(),
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("interactive input after replay backpressure recovery");
+
+        mgr.close_all("test_done").await;
     }
 }
