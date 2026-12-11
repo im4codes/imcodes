@@ -528,6 +528,7 @@ interface PrimedWebOutcome {
   error: string | null;
   text: string | null;
   endedWithCapture: boolean;
+  recoverableSilentStop?: boolean;
   accountKey?: string | null;
   scopeEpoch?: number;
   startedHotwordsKey?: string;
@@ -1195,6 +1196,7 @@ function recordPrimedOutcome(params: {
   error: string | null;
   text: string | null;
   endedWithCapture: boolean;
+  recoverableSilentStop?: boolean;
   session?: { accountKey: string | null; scopeEpoch: number };
   scope?: VoiceHotwordsScopeSnapshot;
   startedHotwordsKey?: string;
@@ -1210,6 +1212,7 @@ function recordPrimedOutcome(params: {
     error: params.error,
     text: params.text,
     endedWithCapture: params.endedWithCapture,
+    ...(params.recoverableSilentStop ? { recoverableSilentStop: true } : {}),
     accountKey,
     scopeEpoch,
     ...(params.startedHotwordsKey !== undefined ? { startedHotwordsKey: params.startedHotwordsKey } : {}),
@@ -2242,7 +2245,10 @@ async function attachSessionListeners(
             startedHotwordsKey: session.startedHotwordsKey,
           });
         } else {
-          clearPrewarmCaches();
+          const recoverableSilentStop = !primedError && !unexpectedPlatformEmptyStop;
+          if (!recoverableSilentStop) {
+            clearPrewarmCaches();
+          }
           recordPrimedOutcome({
             generation: _generation,
             error: primedError ?? (
@@ -2252,6 +2258,7 @@ async function attachSessionListeners(
             ),
             text: null,
             endedWithCapture: false,
+            recoverableSilentStop,
             session,
           });
         }
@@ -3471,13 +3478,17 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       const msg = err instanceof Error ? err.message : String(err ?? 'Failed to start speech recognition');
       const mapped = /permission|denied|not allowed/i.test(msg) ? 'permission_denied' : msg;
       if (session.primed) {
-        clearPrewarmCaches();
+        const recoverableSilentStop = /cancelled during startup/i.test(mapped);
+        if (!recoverableSilentStop) {
+          clearPrewarmCaches();
+        }
         _generation++;
         recordPrimedOutcome({
           generation: _generation,
           error: mapped,
           text: null,
           endedWithCapture: false,
+          recoverableSilentStop,
           session,
         });
       } else {
@@ -3882,6 +3893,11 @@ export function primeWebGesture(options?: {
 }): boolean {
   if (isNative() || !isAvailable() || !getWebSpeechCtor()) return false;
   if (_webSession && _webSession.primed && !_webSession.retired && !_webSession.ended) {
+    if (options?.deferAudioPause === false && _webSession.deferAudioPause) {
+      _webSession.deferAudioPause = false;
+      syncTtsVoiceSuppression();
+      pauseBackgroundAudio();
+    }
     return true;
   }
   forceAbortPreviousForFreshStart({ preservePrimed: true });
@@ -3930,10 +3946,19 @@ function primeNativeGesture(options?: {
   latencyAttemptToken?: symbol;
 }): boolean {
   if (!isNative() || !isAvailable()) return false;
-  if (_nativeSession && _nativeSession.primed && !_nativeSession.retired && !_nativeSession.aborted) {
-    return true;
-  }
-  if (_pendingStart && _pendingStart.session.primed && !_pendingStart.session.retired && !_pendingStart.session.aborted) {
+  const existingPrimed =
+    (_nativeSession && _nativeSession.primed && !_nativeSession.retired && !_nativeSession.aborted
+      ? _nativeSession
+      : null)
+    ?? (_pendingStart && _pendingStart.session.primed && !_pendingStart.session.retired && !_pendingStart.session.aborted
+      ? _pendingStart.session
+      : null);
+  if (existingPrimed) {
+    if (options?.deferAudioPause === false && existingPrimed.deferAudioPause) {
+      existingPrimed.deferAudioPause = false;
+      syncTtsVoiceSuppression();
+      pauseBackgroundAudio();
+    }
     return true;
   }
   forceAbortPreviousForFreshStart({ preservePrimed: true });
@@ -4200,9 +4225,24 @@ export function primeVoiceGesture(options?: {
 
 /** Silently abort an un-adopted Web, native, or remote gesture prime (e.g. short tap / scroll). */
 export function cancelVoiceGesturePrime(): void {
-  cancelVoiceLatencyAttempt(_primedLatencyAttemptToken ?? _currentGestureLatencyToken ?? undefined);
-  cancelPendingDeferredRemotePrime();
-  cancelRemoteVoiceCapturePrime();
+  const hasAdoptedNonPrimedCapture = Boolean(
+    _pendingRemoteStart
+    || _activeRemoteSession
+    || (_nativeSession && !_nativeSession.primed && !_nativeSession.retired && !_nativeSession.aborted)
+    || (_pendingStart && !_pendingStart.session.primed && !_pendingStart.session.retired && !_pendingStart.session.aborted)
+    || (_webSession && !_webSession.primed && !_webSession.retired && !_webSession.ended),
+  );
+  if (!hasAdoptedNonPrimedCapture) {
+    cancelVoiceLatencyAttempt(_primedLatencyAttemptToken ?? _currentGestureLatencyToken ?? undefined);
+  } else if (_primedLatencyAttemptToken) {
+    cancelVoiceLatencyAttempt(_primedLatencyAttemptToken);
+  }
+  if (!_pendingRemoteStart) {
+    cancelPendingDeferredRemotePrime();
+    cancelRemoteVoiceCapturePrime();
+  } else if (_pendingDeferredRemotePrime) {
+    cancelPendingDeferredRemotePrime();
+  }
   if (isNative()) {
     cancelNativeGesturePrime();
     return;
@@ -4518,6 +4558,9 @@ function consumePrimedOutcome(
     return { handled: false };
   }
   if (outcome.error !== null) {
+    if (outcome.recoverableSilentStop) {
+      return { handled: false };
+    }
     clearPrewarmCaches();
     _lastError = outcome.error;
     (onError ?? _onError)?.(outcome.error);

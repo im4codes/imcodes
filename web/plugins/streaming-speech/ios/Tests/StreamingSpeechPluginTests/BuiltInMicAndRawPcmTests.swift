@@ -904,4 +904,81 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         XCTAssertEqual(stream.captureToken(for: owner2), "tok_attempt_2")
         XCTAssertEqual(stream.captureToken(for: owner1), "tok_attempt_1")
     }
+
+    func testAudioConfigurationChangePolicyHandlesForegroundRecoveryStaleEngineAndTtsPreservation() {
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: false,
+                hasActiveCapture: true,
+                isBackgrounded: false,
+                sessionHardwareOwner: .asr(11)
+            ),
+            .ignoreStaleEngine
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: false,
+                isBackgrounded: false,
+                sessionHardwareOwner: .tts
+            ),
+            .deactivateIdleSession(preserveTts: true)
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: false,
+                isBackgrounded: false,
+                sessionHardwareOwner: .none
+            ),
+            .deactivateIdleSession(preserveTts: false)
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: true,
+                isBackgrounded: true,
+                sessionHardwareOwner: .asr(11)
+            ),
+            .teardownForBackground
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: true,
+                isBackgrounded: false,
+                sessionHardwareOwner: .asr(11)
+            ),
+            .recoverActiveCapture
+        )
+        XCTAssertEqual(
+            AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: true,
+                isBackgrounded: false,
+                sessionHardwareOwner: .rawPcm(12)
+            ),
+            .recoverActiveCapture
+        )
+    }
+
+    func testAudioConfigurationRecoveryTrackerBoundsAttemptsPerOwnerAndResetsOnNewOwner() {
+        let tracker = AudioConfigurationRecoveryTracker(maxAttemptsPerOwner: 3)
+        XCTAssertFalse(tracker.recordAttemptAndShouldRecover(for: .none))
+        XCTAssertFalse(tracker.recordAttemptAndShouldRecover(for: .tts))
+
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+        XCTAssertFalse(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+
+        // A new capture owner gets a fresh bounded recovery budget.
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .rawPcm(2)))
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .rawPcm(2)))
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .rawPcm(2)))
+        XCTAssertFalse(tracker.recordAttemptAndShouldRecover(for: .rawPcm(2)))
+
+        tracker.reset()
+        XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
+    }
 }

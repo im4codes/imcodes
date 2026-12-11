@@ -5303,4 +5303,127 @@ describe('Web Mobile final drain', () => {
       (globalThis as any).Capacitor = origCap;
     }
   });
+
+  it('keeps active eager remote capture and latency attempt intact when deferred cancelVoiceGesturePrime fires', async () => {
+    const remoteClient = await import('../../src/remote-voice-client.js');
+    const getUserMedia = vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] }));
+    vi.stubGlobal('Capacitor', undefined);
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia },
+      permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
+      language: 'en-US',
+      languages: ['en-US'],
+    });
+    vi.stubGlobal('AudioContext', class {
+      sampleRate = 16_000;
+      state = 'running';
+      destination = {};
+      close = vi.fn(async () => {});
+      createMediaStreamSource = () => ({ connect: vi.fn(), disconnect: vi.fn() });
+      createScriptProcessor = () => ({ connect: vi.fn(), disconnect: vi.fn(), onaudioprocess: null });
+      createGain = () => ({ gain: { value: 1 }, connect: vi.fn(), disconnect: vi.fn() });
+    });
+
+    const provider = {
+      deviceId: 'remote-dev-cancel-guard',
+      displayName: 'Remote ASR',
+      model: 'qwen3-1.7b',
+      modelLabel: 'Qwen3-ASR 1.7B',
+      ready: true,
+      busy: false,
+      isOwnDevice: true,
+    };
+    remoteClient.resetRemoteVoiceClientForTesting({
+      primaryDeviceId: provider.deviceId,
+      fetchedAt: Date.now(),
+      providers: [provider],
+    });
+
+    const routeGate = deferred<{ route: 'remote'; targetDeviceId: string; provider: typeof provider }>();
+    const routeSpy = vi.spyOn(remoteClient, 'resolveRemoteVoiceRoute').mockReturnValueOnce(routeGate.promise);
+    const cancelPrimeSpy = vi.spyOn(remoteClient, 'cancelRemoteVoiceCapturePrime');
+    const remoteStop = vi.fn(async () => {});
+    const remoteStartSpy = vi.spyOn(remoteClient, 'startRemoteVoiceSession').mockImplementation(async (opts) => {
+      const handle = { stop: remoteStop };
+      opts.onCaptureStarted?.(handle);
+      opts.onValidAudioFrame?.({ backend: 'remote_web_audio' });
+      return { ok: true, cancelled: false, aborted: false };
+    });
+
+    try {
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      VoiceInput.markVoicePressTimestamp();
+      const startPromise = VoiceInput.startListening(vi.fn());
+
+      // While resolveRemoteVoiceRoute is still pending, _pendingRemoteStart holds an eager un-adopted prime.
+      // A deferred cancelVoiceGesturePrime() from composer focus must NOT cancel it or clear its latency token.
+      VoiceInput.cancelVoiceGesturePrime();
+      expect(cancelPrimeSpy).not.toHaveBeenCalled();
+
+      routeGate.resolve({
+        route: 'remote',
+        targetDeviceId: provider.deviceId,
+        provider,
+      });
+      await expect(startPromise).resolves.toBe(true);
+      await waitFor(() => expect(VoiceInput.getVoiceStartupLatencyHistory()).toHaveLength(1));
+      expect(VoiceInput.getVoiceStartupLatencyHistory()[0]!.backend).toBe('remote_web_audio');
+    } finally {
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      remoteClient.resetRemoteVoiceClientForTesting();
+      routeSpy.mockRestore();
+      cancelPrimeSpy.mockRestore();
+      remoteStartSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('pauses active audio when native prime escalates to deferAudioPause:false and recovers cleanly after a silent speculative prime stop', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    const origDocAudio = document.querySelectorAll.bind(document);
+    const pauseSpy = vi.fn();
+    const fakeMedia = { tagName: 'AUDIO', paused: false, pause: pauseSpy };
+    const qsSpy = vi.spyOn(document, 'querySelectorAll').mockImplementation(((selector: string) => (
+      selector === 'audio, video' ? ([fakeMedia] as unknown as NodeListOf<Element>) : origDocAudio(selector)
+    )) as typeof document.querySelectorAll);
+
+    try {
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      });
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      streamingApi.startWithoutPrompt.mockImplementation(async () => {
+        return {};
+      });
+      streamingApi.start.mockImplementation(async () => {
+        listeners.listeningState?.({ status: 'started' });
+        return {};
+      });
+
+      await VoiceInput.prewarm({ requestPermission: false });
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      expect(pauseSpy).not.toHaveBeenCalled();
+
+      // Upgrading an already-primed session to deferAudioPause: false pauses active media immediately.
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: false })).toBe(true);
+      expect(pauseSpy).toHaveBeenCalledTimes(1);
+
+      // Simulate silent speculative prime stopping before captureStarted (no recognitionError).
+      listeners.listeningState?.({ status: 'stopped' });
+
+      // Subsequent startListening must recover seamlessly instead of surfacing 'Speech recognition stopped before capture started'.
+      const onError = vi.fn();
+      const started = await VoiceInput.startListening(vi.fn(), undefined, onError);
+      expect(started).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+    } finally {
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      qsSpy.mockRestore();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
 });

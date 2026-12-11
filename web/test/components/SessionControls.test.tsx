@@ -15687,6 +15687,75 @@ afterEach(() => {
       expect(deskMic.getAttribute('data-auto-dictate')).toBe('false');
       deskView.unmount();
     });
+
+    it('keeps inline auto-dictate active across primed touch tap, deferred timer, no-op WKWebView input event, and trailing click, while manual edits stop inline voice', async () => {
+      const dispatchTouchPointer = (el: Element, type: string, clientX: number, clientY: number, pointerId: number) => {
+        const ev = new Event(type, { bubbles: true, cancelable: true });
+        Object.assign(ev, { clientX, clientY, pointerId, pointerType: 'touch', isPrimary: true, button: 0 });
+        fireEvent(el, ev);
+      };
+      const VoiceInputMock = await import('../../src/components/VoiceInput.js');
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      getUserPrefMock.mockImplementation(async (key: unknown) => (
+        key === PREF_KEY_AUTO_DICTATE_ON_FOCUS ? true : null
+      ));
+      const view = render(
+        <SessionControls ws={makeWs() as any} serverId="srv-wkwebview-inline-race" activeSession={makeSession()} quickData={makeQuickData() as any} />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+      vi.mocked(VoiceInputMock.primeVoiceGesture).mockClear();
+      vi.mocked(VoiceInputMock.cancelVoiceGesturePrime).mockClear();
+      voiceOverlayMock.startListening?.mockClear();
+      voiceOverlayMock.stopListening?.mockClear();
+
+      vi.useFakeTimers();
+      try {
+        // 1. Touch tap on unfocused composer: pointerdown primes with deferAudioPause:true,
+        // pointerup focuses composer + activates inline auto-dictation cleanly.
+        dispatchTouchPointer(input, 'pointerdown', 20, 20, 301);
+        expect(VoiceInputMock.primeVoiceGesture).toHaveBeenCalledWith(expect.objectContaining({ deferAudioPause: true }));
+        dispatchTouchPointer(input, 'pointerup', 20, 20, 301);
+
+        expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+        expect(document.querySelector('.btn-voice-inline-active')).toBeTruthy();
+
+        // 2. Advancing past setTimeout(0) deferred prime cancel must NOT fire cancelVoiceGesturePrime
+        // or stop inline voice after WKWebView focus / keyboard stall.
+        await vi.advanceTimersByTimeAsync(50);
+        expect(VoiceInputMock.cancelVoiceGesturePrime).not.toHaveBeenCalled();
+        expect(voiceOverlayMock.stopListening).not.toHaveBeenCalled();
+        expect(document.querySelector('.btn-voice-inline-active')).toBeTruthy();
+
+        // 3. No-op WKWebView input event and trailing synthetic click must NOT interrupt inline voice.
+        fireEvent.input(input);
+        fireEvent.click(input, { button: 0, clientX: 20, clientY: 20 });
+        expect(voiceOverlayMock.stopListening).not.toHaveBeenCalled();
+        expect(document.querySelector('.btn-voice-inline-active')).toBeTruthy();
+
+        // Partial transcript + another benign no-op input still preserves active inline voice.
+        act(() => {
+          voiceOverlayMock.onResult?.('dictated words', false);
+        });
+        fireEvent.input(input);
+        expect(voiceOverlayMock.stopListening).not.toHaveBeenCalled();
+        expect(document.querySelector('.btn-voice-inline-active')).toBeTruthy();
+
+        // 4. Genuine manual typing changes composer text and MUST stop inline voice immediately.
+        input.textContent = 'dictated words + manual edit';
+        fireEvent.input(input);
+        expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: true });
+        expect(document.querySelector('.btn-voice-inline-active')).toBeNull();
+      } finally {
+        vi.useRealTimers();
+        view.unmount();
+      }
+    });
   });
 
   describe('mobile composer paste button', () => {

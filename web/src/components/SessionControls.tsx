@@ -5265,6 +5265,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     const sel = typeof window !== 'undefined' ? window.getSelection() : null;
     const hasSelectionInEl = Boolean(sel && sel.rangeCount > 0 && sel.focusNode && el.contains(sel.focusNode));
+    if (inlineVoiceActiveRef.current) {
+      return true;
+    }
     if (confirm.caret) {
       const matchesConfirmCaret = hasSelectionInEl
         && sel!.isCollapsed
@@ -9719,13 +9722,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const openStandardVoiceOverlay = useCallback(() => {
     if (inputDisabledRef.current) return;
+    clearDeferredPrimeCancel();
+    didPrimeVoiceGestureRef.current = false;
     if (!hasVoiceNotepadDraft && VoiceInput.isAvailable()) {
       primeVoiceInputGesture({ deferAudioPause: false, projectKey: resolvedVoiceHotwordProjectKey });
     }
     setVoiceOverlayInitialText(null);
     setVoiceOverlayAutoStart(true);
     setVoiceOpen(true);
-  }, [hasVoiceNotepadDraft, resolvedVoiceHotwordProjectKey]);
+  }, [clearDeferredPrimeCancel, hasVoiceNotepadDraft, resolvedVoiceHotwordProjectKey]);
 
   const pulseInlineRecognizing = useCallback(() => {
     setInlineVoiceRecognizing(true);
@@ -9768,14 +9773,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   }, []);
   interruptInlineVoiceRef.current = interruptInlineVoiceForManualEdit;
-  const invalidateInlineVoiceIfPendingEdit = useCallback(() => {
-    if (!programmaticVoiceWriteRef.current) {
-      inlineVoicePolishTokenRef.current += 1;
-    }
+  const invalidateInlineVoiceIfPendingEdit = useCallback((options?: { onlyIfTextChanged?: boolean }) => {
+    if (programmaticVoiceWriteRef.current) return;
+    const el = divRef.current;
     if (
-      !programmaticVoiceWriteRef.current
-      && (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null)
+      options?.onlyIfTextChanged
+      && !imeComposingRef.current
+      && inlineVoiceActiveRef.current
+      && el
+      && readComposerElementText(el, { preserveEditingLines: true }) === inlineVoiceSegmentRef.current.lastWrittenEditingText
     ) {
+      return;
+    }
+    inlineVoicePolishTokenRef.current += 1;
+    if (inlineVoiceActiveRef.current || inlineVoiceDrainingTokenRef.current !== null) {
       interruptInlineVoiceForManualEdit();
     }
   }, [interruptInlineVoiceForManualEdit]);
@@ -9785,6 +9796,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (inputDisabledRef.current || !VoiceInput.isAvailable()) return false;
     const el = divRef.current;
     if (!el || !el.isConnected) return false;
+    clearDeferredPrimeCancel();
+    didPrimeVoiceGestureRef.current = false;
     const liveSel = getComposerSelectionOffsets(el);
     const initialText = readComposerElementText(el, { preserveEditingLines: true });
     const savedSel = !liveSel && lastComposerSelectionRef.current?.textSnapshot === initialText
@@ -9793,6 +9806,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const existingSel = liveSel ?? savedSel;
     if (typeof document === 'undefined' || document.activeElement !== el) {
       focusComposerForTyping(existingSel ? undefined : { moveCursorToEnd: true });
+      clearDeferredPrimeCancel();
+      didPrimeVoiceGestureRef.current = false;
       if (existingSel) {
         setComposerSelectionOffsets(el, existingSel.start, existingSel.end);
       }
@@ -17041,6 +17056,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               const clickY = event.clientX === 0 && event.clientY === 0 && tapState ? tapState.y : event.clientY;
               if (
                 !skipZoomCaretForInitialVoiceTap
+                && !inlineVoiceActiveRef.current
                 && !imeComposingRef.current
                 && !tapState?.moved
                 && !event.shiftKey
@@ -17074,7 +17090,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
               }
             }}
             onInput={(event) => {
-              invalidateInlineVoiceIfPendingEdit();
+              invalidateInlineVoiceIfPendingEdit({ onlyIfTextChanged: true });
               const currentText = divRef.current ? readComposerElementText(divRef.current) : '';
               const editingText = divRef.current
                 ? readComposerElementText(divRef.current, { preserveEditingLines: true })

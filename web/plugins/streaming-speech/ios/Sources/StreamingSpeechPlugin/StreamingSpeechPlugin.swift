@@ -6,6 +6,7 @@ import AudioCommon
 import MLXCommon
 import Qwen3ASR
 import UIKit
+import os
 
 enum StreamingSpeechSystemPcmHelper {
     static let targetSampleRate: Double = 16_000
@@ -1149,6 +1150,71 @@ enum AudioCaptureTeardownPolicy {
     }
 }
 
+enum AudioConfigurationChangeAction: Equatable {
+    case ignoreStaleEngine
+    case deactivateIdleSession(preserveTts: Bool)
+    case teardownForBackground
+    case recoverActiveCapture
+}
+
+final class AudioConfigurationRecoveryTracker {
+    private let lock = NSLock()
+    private var owner: AudioSessionOwnerKind = .none
+    private var attempts: Int = 0
+    private let maxAttemptsPerOwner: Int
+
+    init(maxAttemptsPerOwner: Int = 3) {
+        self.maxAttemptsPerOwner = max(1, maxAttemptsPerOwner)
+    }
+
+    func recordAttemptAndShouldRecover(for currentOwner: AudioSessionOwnerKind) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        switch currentOwner {
+        case .none, .tts:
+            return false
+        case .asr, .rawPcm:
+            if owner != currentOwner {
+                owner = currentOwner
+                attempts = 1
+                return true
+            }
+            guard attempts < maxAttemptsPerOwner else {
+                return false
+            }
+            attempts += 1
+            return true
+        }
+    }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        owner = .none
+        attempts = 0
+    }
+}
+
+enum AudioConfigurationChangePolicy {
+    static func decide(
+        notifiedEngineMatchesActive: Bool,
+        hasActiveCapture: Bool,
+        isBackgrounded: Bool,
+        sessionHardwareOwner: AudioSessionOwnerKind
+    ) -> AudioConfigurationChangeAction {
+        guard notifiedEngineMatchesActive else {
+            return .ignoreStaleEngine
+        }
+        guard hasActiveCapture else {
+            return .deactivateIdleSession(preserveTts: sessionHardwareOwner == .tts)
+        }
+        if isBackgrounded {
+            return .teardownForBackground
+        }
+        return .recoverActiveCapture
+    }
+}
+
 /// Low-overhead single-monotonic-clock (`ProcessInfo.processInfo.systemUptime`) startup latency tracker
 /// measuring capture invocation -> first valid non-zero captured frame (excluding permission prompts).
 final class VoiceCaptureStartupMetrics {
@@ -2245,12 +2311,26 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         CAPPluginMethod(name: "getTtsVoiceQuality", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "openTtsSettings", returnType: CAPPluginReturnPromise)
     ]
+    private static let speechLogger = Logger(subsystem: "com.im.codes.speech", category: "speech")
+
+    private func logSpeechEvent(_ message: String) {
+        Self.speechLogger.notice("\(message, privacy: .public)")
+    }
+
+    private func describeAudioRoute(_ session: AVAudioSession) -> String {
+        let inputs = session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")
+        let outputs = session.currentRoute.outputs.map { $0.portType.rawValue }.joined(separator: ",")
+        return "in=[\(inputs)] out=[\(outputs)]"
+    }
+
     private lazy var coordinator = SpeechCoordinator { [weak self] event in
         guard let self = self else { return }
         switch event {
         case .started:
+            self.logSpeechEvent("coordinator_event status=started")
             self.notifyListeners("listeningState", data: ["status": "started"])
         case .stopped:
+            self.logSpeechEvent("coordinator_event status=stopped")
             self.notifyListeners("listeningState", data: ["status": "stopped"])
         case .audioLevel(let level):
             self.notifyListeners("audioLevel", data: ["level": level])
@@ -2259,6 +2339,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         case .final(let text):
             self.notifyListeners("partialResults", data: ["matches": [text], "isFinal": true])
         case .error(let message):
+            self.logSpeechEvent("coordinator_event status=error message=\(message)")
             self.notifyListeners("recognitionError", data: ["message": message])
         }
     }
@@ -2305,11 +2386,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             hasInstalledTap: { [weak self] in
                 self?.tapInstalled ?? false
             },
-            logMessage: { CAPLog.print($0) }
+            logMessage: { message in
+                CAPLog.print(message)
+                StreamingSpeechPlugin.speechLogger.notice("\(message, privacy: .public)")
+            }
         )
         _audioSessionCoordinator = created
         return created
     }
+    private let audioConfigRecoveryTracker = AudioConfigurationRecoveryTracker()
     private var ttsSessionReleaseWorkItem: DispatchWorkItem? // audioQueue only
     private var ttsSessionReleaseGeneration: UInt64 = 0 // audioQueue only
     private var activeAsrTapOwner: UInt64? // audioQueue only
@@ -2957,6 +3042,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         activeRawPcmTapOwner = nil
         asrZeroWatchdog.clear()
         rawPcmZeroWatchdog.clear()
+        if deactivateSession {
+            audioConfigRecoveryTracker.reset()
+        }
         let wasTts = sessionHardwareOwnerOnAudioQueue == .tts
         let capturedMetricEpoch = sessionHardwareOwnerEpochOnAudioQueue != 0 ? sessionHardwareOwnerEpochOnAudioQueue : metricsEpoch
         let wasSessionActive =
@@ -2997,6 +3085,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     @objc public func releaseAudioSession(_ call: CAPPluginCall) {
         let onlyIfIdle = call.getBool("onlyIfIdle") ?? false
         DispatchQueue.main.async {
+            self.logSpeechEvent("release_audio_session_call onlyIfIdle=\(onlyIfIdle)")
             let hasActiveOwnerOnMain =
                 self.isTtsPlaybackActiveOnMain
                 || self.ttsGraceTracker.isActive()
@@ -3071,7 +3160,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
 
         DispatchQueue.main.async {
+            self.logSpeechEvent("start_speech_call requireGrantedPermission=\(requireGrantedPermission)")
             guard UIApplication.shared.applicationState != .background else {
+                self.logSpeechEvent("start_speech_rejected reason=background")
                 call.reject("Speech requires a foreground app"); return
             }
             if requireGrantedPermission && AVAudioSession.sharedInstance().recordPermission != .granted {
@@ -3173,6 +3264,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     }
                     DispatchQueue.main.async {
                         if self.startingCall === expectedCall {
+                            self.logSpeechEvent("start_speech_cancelled_pre_install owner=\(owner)")
                             self.settleStartingCall(errorMessage: "Offline speech cancelled during startup")
                         }
                     }
@@ -3180,6 +3272,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 }
                 let session = AVAudioSession.sharedInstance()
                 guard session.recordPermission == .granted else {
+                    self.logSpeechEvent("start_speech_denied owner=\(owner)")
                     self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
                     _ = self.takeAsrCaptureToken(for: metricsEpoch)
                     self.coordinator.cancelStartSetup(owner: owner)
@@ -3223,6 +3316,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false, metricsEpoch: metricsEpoch)
                         DispatchQueue.main.async {
                             if self.startingCall === expectedCall {
+                                self.logSpeechEvent("start_speech_cancelled_post_install owner=\(owner)")
                                 self.settleStartingCall(errorMessage: "Offline speech cancelled during startup")
                             }
                         }
@@ -3230,8 +3324,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     }
                     // Hardware capture is live; resolve start() and emit .started immediately
                     // while SpeechInbox still drops warmupSamples before feeding gain/window/levels.
+                    self.logSpeechEvent("start_speech_live owner=\(owner) epoch=\(metricsEpoch) route=\(self.describeAudioRoute(session))")
                     self.coordinator.markStarted(owner: owner)
                 } catch {
+                    self.logSpeechEvent("start_speech_failed owner=\(owner) err=\(error.localizedDescription)")
                     self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
                     let shouldStopAudio = self.coordinator.isCurrent(owner)
                         || self.activeAsrTapOwner == owner
@@ -3522,7 +3618,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         let rawToken = call.getString("captureToken")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let captureToken = (rawToken?.isEmpty == false) ? rawToken : nil
         DispatchQueue.main.async {
+            self.logSpeechEvent("start_speech_call requireGrantedPermission=\(requireGrantedPermission)")
             guard UIApplication.shared.applicationState != .background else {
+                self.logSpeechEvent("start_speech_rejected reason=background")
                 call.reject("Speech requires a foreground app"); return
             }
             if !allowPrompt && AVAudioSession.sharedInstance().recordPermission != .granted {
@@ -3547,6 +3645,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             self.captureStartupMetrics.beginAttempt(epoch: metricsEpoch)
             let startController = self.rawPcmStartController
             let (startToken, superseded) = startController.beginStart(call)
+            self.logSpeechEvent("raw_pcm_start epoch=\(metricsEpoch) allowPrompt=\(allowPrompt) supersededPending=\(superseded != nil)")
             superseded?.reject("Raw PCM capture superseded by new session")
 
             let startOnAudioQueue = { [weak self] (permissionPromptMs: Double?) in
@@ -3781,6 +3880,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             pending.reject("Raw PCM capture stopped before ready")
         }
         let capturedOwner = rawPcmStream.beginStopAdmission(flush: flush)
+        logSpeechEvent("raw_pcm_stop owner=\(capturedOwner) epoch=\(capturedEpoch) deactivate=\(deactivateSession) flush=\(flush) force=\(forceTeardown)")
         if cancelledPendingStart != nil && capturedOwner == 0 {
             captureStartupMetrics.cancelAttempt(epoch: capturedEpoch)
         }
@@ -3854,6 +3954,141 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
     }
 
+    private func failActiveCaptureOnAudioQueue(kind: CaptureTapKind, owner: UInt64, detail: String) {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        let message = detail.isEmpty ? "Microphone audio rebuild failed" : detail
+        let kindLabel = kind == .rawPcm ? "rawPcm" : "asr"
+        logSpeechEvent("capture_fail kind=\(kindLabel) owner=\(owner) detail=\(message)")
+        switch kind {
+        case .rawPcm:
+            let captureToken = rawPcmStream.captureToken(for: owner)
+            rawPcmStream.invalidateIfCurrent(owner: owner)
+            if activeRawPcmTapOwner == owner {
+                stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.activeMainOwner == 0,
+                   !self.isRawPcmCaptureActive,
+                   !self.rawPcmStartController.hasPendingStart {
+                    SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
+                }
+                let currentEmittable = self.rawPcmStream.currentEmittableOwner
+                guard currentEmittable == 0 || currentEmittable == owner else {
+                    return
+                }
+                self.emitRawPcmChunk(
+                    pcmBase64: "",
+                    level: 0.0,
+                    owner: owner,
+                    captureToken: captureToken,
+                    error: message
+                )
+            }
+        case .asr:
+            if activeAsrTapOwner == owner {
+                stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
+            }
+            coordinator.failCapture(owner: owner, message: message) { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    if self.startingCall != nil && (self.activeMainOwner == 0 || self.activeMainOwner == owner) {
+                        self.settleStartingCall(errorMessage: message)
+                    }
+                    guard self.activeMainOwner == owner else { return }
+                    self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false, expectedOwner: owner)
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func recoverActiveCaptureOnAudioQueue(source: String) -> Bool {
+        dispatchPrecondition(condition: .onQueue(audioQueue))
+        let target: (kind: CaptureTapKind, owner: UInt64, ownerKind: AudioSessionOwnerKind)?
+        if let asrOwner = activeAsrTapOwner, coordinator.isCurrent(asrOwner) {
+            target = (.asr, asrOwner, .asr(asrOwner))
+        } else if rawPcmStream.activeOwner != 0,
+                  activeRawPcmTapOwner == rawPcmStream.activeOwner,
+                  rawPcmStream.isActiveSession(owner: rawPcmStream.activeOwner) {
+            let rawOwner = rawPcmStream.activeOwner
+            target = (.rawPcm, rawOwner, .rawPcm(rawOwner))
+        } else {
+            target = nil
+        }
+        guard let target else {
+            return false
+        }
+        let kindLabel = target.kind == .rawPcm ? "rawPcm" : "asr"
+        let session = AVAudioSession.sharedInstance()
+        guard audioConfigRecoveryTracker.recordAttemptAndShouldRecover(for: target.ownerKind) else {
+            logSpeechEvent("capture_recover_exhausted source=\(source) kind=\(kindLabel) owner=\(target.owner) route=\(describeAudioRoute(session))")
+            failActiveCaptureOnAudioQueue(
+                kind: target.kind,
+                owner: target.owner,
+                detail: "Microphone audio configuration recovery exhausted"
+            )
+            return false
+        }
+        logSpeechEvent("capture_recover_start source=\(source) kind=\(kindLabel) owner=\(target.owner) route=\(describeAudioRoute(session))")
+
+        let isTargetStillCurrent: () -> Bool = {
+            switch target.kind {
+            case .asr:
+                return self.coordinator.isCurrent(target.owner)
+            case .rawPcm:
+                return self.rawPcmStream.isActiveSession(owner: target.owner)
+            }
+        }
+        let reinstallTargetTap: () throws -> Void = {
+            switch target.kind {
+            case .asr:
+                self.asrZeroWatchdog.noteTapRestarted(owner: target.owner)
+                try self.installTapAndStartOnAudioQueue(owner: target.owner, resetWatchdogBudget: false)
+            case .rawPcm:
+                self.rawPcmZeroWatchdog.noteTapRestarted(owner: target.owner)
+                try self.installRawPcmTapAndStartOnAudioQueue(owner: target.owner, resetWatchdogBudget: false)
+            }
+        }
+
+        do {
+            invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: audioSessionActive)
+            try configureAudioSessionCategoryIfNeeded(session: session)
+            if !audioSessionActive {
+                try session.setActive(true)
+                audioSessionActive = true
+            }
+            preferBuiltInMicIfAvailable(session: session)
+            guard isTargetStillCurrent() else { return false }
+            try reinstallTargetTap()
+            logSpeechEvent("capture_recover_ok source=\(source) kind=\(kindLabel) owner=\(target.owner) cycled=false route=\(describeAudioRoute(session))")
+            return true
+        } catch {
+            logSpeechEvent("capture_recover_retry source=\(source) kind=\(kindLabel) owner=\(target.owner) err=\(error.localizedDescription)")
+        }
+
+        guard isTargetStillCurrent() else { return false }
+        do {
+            try activateAudioSessionForCaptureOnAudioQueue(
+                cycleSessionFirst: true,
+                preserveActiveTapOwnership: true,
+                ownerKind: target.ownerKind
+            )
+            guard isTargetStillCurrent() else { return false }
+            try reinstallTargetTap()
+            logSpeechEvent("capture_recover_ok source=\(source) kind=\(kindLabel) owner=\(target.owner) cycled=true route=\(describeAudioRoute(session))")
+            return true
+        } catch {
+            logSpeechEvent("capture_recover_failed source=\(source) kind=\(kindLabel) owner=\(target.owner) err=\(error.localizedDescription)")
+            failActiveCaptureOnAudioQueue(
+                kind: target.kind,
+                owner: target.owner,
+                detail: error.localizedDescription.isEmpty ? "Microphone audio recovery failed" : error.localizedDescription
+            )
+            return false
+        }
+    }
+
     private func rebuildCaptureEngineOnAudioQueue(kind: CaptureTapKind, owner: UInt64, attempt: Int) {
         dispatchPrecondition(condition: .onQueue(audioQueue))
         let isStillActive: () -> Bool = {
@@ -3866,7 +4101,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             }
         }
         let watchdog = kind == .rawPcm ? rawPcmZeroWatchdog : asrZeroWatchdog
-        CAPLog.print("[StreamingSpeech] Zero-PCM watchdog rebuilding AVAudioEngine (kind=\(kind == .rawPcm ? "rawPcm" : "asr"), owner=\(owner), attempt=\(attempt))")
+        let kindLabel = kind == .rawPcm ? "rawPcm" : "asr"
+        let rebuildMsg = "[StreamingSpeech] Zero-PCM watchdog rebuilding AVAudioEngine (kind=\(kindLabel), owner=\(owner), attempt=\(attempt))"
+        CAPLog.print(rebuildMsg)
+        logSpeechEvent("zero_pcm_rebuild_start kind=\(kindLabel) owner=\(owner) attempt=\(attempt)")
         let outcome = ZeroPcmRebuildCoordinator.executeRebuild(
             owner: owner,
             attempt: attempt,
@@ -3911,45 +4149,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     )
                 }
             },
-            failActiveCapture: { detail in
-                let message = detail.isEmpty ? "Microphone audio rebuild failed" : detail
-                switch kind {
-                case .rawPcm:
-                    let captureToken = self.rawPcmStream.captureToken(for: owner)
-                    self.rawPcmStream.invalidateIfCurrent(owner: owner)
-                    if self.activeRawPcmTapOwner == owner {
-                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
-                    }
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self = self else { return }
-                        if self.activeMainOwner == 0,
-                           !self.isRawPcmCaptureActive,
-                           !self.rawPcmStartController.hasPendingStart {
-                            SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
-                        }
-                        let currentEmittable = self.rawPcmStream.currentEmittableOwner
-                        guard currentEmittable == 0 || currentEmittable == owner else {
-                            return
-                        }
-                        self.emitRawPcmChunk(
-                            pcmBase64: "",
-                            level: 0.0,
-                            owner: owner,
-                            captureToken: captureToken,
-                            error: message
-                        )
-                    }
-                case .asr:
-                    if self.activeAsrTapOwner == owner {
-                        self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
-                    }
-                    self.coordinator.failCapture(owner: owner, message: message) { [weak self] in
-                        DispatchQueue.main.async {
-                            guard let self = self, self.activeMainOwner == owner else { return }
-                            self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false, expectedOwner: owner)
-                        }
-                    }
-                }
+            failActiveCapture: { [weak self] detail in
+                self?.failActiveCaptureOnAudioQueue(kind: kind, owner: owner, detail: detail)
             }
         )
         switch outcome {
@@ -3957,8 +4158,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             break
         case .scheduledRetry(let nextAttempt, let detail):
             CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild attempt \(attempt) failed (\(detail)); scheduling attempt \(nextAttempt)")
+            logSpeechEvent("zero_pcm_rebuild_retry kind=\(kindLabel) owner=\(owner) attempt=\(attempt) next=\(nextAttempt) err=\(detail)")
         case .exhaustedFailed(let detail):
             CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild exhausted after attempt \(attempt): \(detail)")
+            logSpeechEvent("zero_pcm_rebuild_exhausted kind=\(kindLabel) owner=\(owner) attempt=\(attempt) err=\(detail)")
         }
     }
 
@@ -4179,6 +4382,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             let session = AVAudioSession.sharedInstance()
             let routeChangedFromBuiltIn = session.currentRoute.inputs.isEmpty
                 || session.currentRoute.inputs.contains { $0.portType != .builtInMic }
+            self.logSpeechEvent("route_change reason=\(reasonRaw) active=\(hasActive) sessionActive=\(self.audioSessionActive) cat=\(session.category.rawValue) route=\(self.describeAudioRoute(session))")
             if !hasActive {
                 if BuiltInMicRoutePolicy.shouldInvalidateIdleEngineOnRouteChange(
                     hasActiveTap: false,
@@ -4200,11 +4404,18 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 hasActiveCapture: self.coordinator.hasActiveCapture || asrOwner != nil,
                 hasActiveRawPcmCapture: rawPcmOwner != 0,
                 audioSessionActive: self.audioSessionActive
-            ), session.category == .playAndRecord else {
+            ) else {
+                return
+            }
+            try? self.configureAudioSessionCategoryIfNeeded(session: session)
+            guard session.category == .playAndRecord else {
                 return
             }
             self.preferBuiltInMicIfAvailable(session: session)
-            guard let activeEngine = self.engine else { return }
+            guard let activeEngine = self.engine else {
+                _ = self.recoverActiveCaptureOnAudioQueue(source: "routeChangeMissingEngine(reason=\(reasonRaw))")
+                return
+            }
             let currentFormat = activeEngine.inputNode.outputFormat(forBus: 0)
             guard BuiltInMicRoutePolicy.shouldRestartActiveTapOnRouteChange(
                 hasActiveTap: hasActive,
@@ -4215,16 +4426,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             ) else {
                 return
             }
-            self.invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: self.audioSessionActive)
-            if let asrOwner = asrOwner, self.coordinator.isCurrent(asrOwner) {
-                self.asrZeroWatchdog.noteTapRestarted(owner: asrOwner)
-                try? self.installTapAndStartOnAudioQueue(owner: asrOwner, resetWatchdogBudget: false)
-            } else if rawPcmOwner != 0,
-                      self.rawPcmStream.isActiveSession(owner: rawPcmOwner),
-                      self.activeRawPcmTapOwner == rawPcmOwner {
-                self.rawPcmZeroWatchdog.noteTapRestarted(owner: rawPcmOwner)
-                try? self.installRawPcmTapAndStartOnAudioQueue(owner: rawPcmOwner, resetWatchdogBudget: false)
-            }
+            _ = self.recoverActiveCaptureOnAudioQueue(source: "routeChange(reason=\(reasonRaw))")
         }
     }
 
@@ -4244,6 +4446,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             @unknown default:
                 return
             }
+            logSpeechEvent("audio_interruption type=\(type == .began ? "began" : "ended")")
             audioQueue.async { [weak self] in
                 guard let self = self else { return }
                 if !self.tapInstalled {
@@ -4261,6 +4464,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     @objc private func didEnterBackground(_ notification: Notification) {
         coordinator.setBackgrounded(true)
+        logSpeechEvent("app_did_enter_background")
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             if !self.tapInstalled {
@@ -4276,26 +4480,47 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     @objc private func engineConfigurationChanged(_ notification: Notification) {
         let notifiedEngine = notification.object as? AVAudioEngine
         audioQueue.async { [weak self] in
-            guard let self = self, let activeEngine = self.engine else { return }
-            if let notifiedEngine = notifiedEngine, notifiedEngine !== activeEngine {
+            guard let self = self else { return }
+            let notifiedMatches = self.engine != nil && (notifiedEngine == nil || notifiedEngine === self.engine)
+            let hasActiveCapture = self.tapInstalled || self.activeAsrTapOwner != nil || self.activeRawPcmTapOwner != nil
+            let isBackgrounded = self.coordinator.isBackgroundedNow()
+            let sessionOwner = self.sessionHardwareOwnerOnAudioQueue
+            let action = AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: notifiedMatches,
+                hasActiveCapture: hasActiveCapture,
+                isBackgrounded: isBackgrounded,
+                sessionHardwareOwner: sessionOwner
+            )
+            let session = AVAudioSession.sharedInstance()
+            self.logSpeechEvent("engine_config_changed matches=\(notifiedMatches) activeCapture=\(hasActiveCapture) bg=\(isBackgrounded) action=\(action) route=\(self.describeAudioRoute(session))")
+            switch action {
+            case .ignoreStaleEngine:
                 return
-            }
-            let wasCapturing = self.tapInstalled
-            self.cancelWarmHoldDeactivationOnAudioQueue()
-            self.cancelTtsSessionReleaseOnAudioQueue()
-            self.invalidateEngineOnAudioQueue()
-            self.deactivateAudioSessionOnAudioQueue()
-            DispatchQueue.main.async {
-                guard wasCapturing else { return }
-                if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
-                    self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true)
+            case .deactivateIdleSession(let preserveTts):
+                self.cancelWarmHoldDeactivationOnAudioQueue()
+                self.invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: preserveTts && self.audioSessionActive)
+                if !preserveTts {
+                    self.cancelTtsSessionReleaseOnAudioQueue()
+                    self.deactivateAudioSessionOnAudioQueue()
                 }
-                if self.startingCall != nil {
-                    self.settleStartingCall(errorMessage: "Offline speech interrupted by audio configuration change")
+            case .teardownForBackground:
+                self.cancelWarmHoldDeactivationOnAudioQueue()
+                self.cancelTtsSessionReleaseOnAudioQueue()
+                self.invalidateEngineOnAudioQueue()
+                self.deactivateAudioSessionOnAudioQueue()
+                DispatchQueue.main.async {
+                    if self.isRawPcmCaptureActive || self.rawPcmStartController.hasPendingStart {
+                        self.stopRawPcmCaptureOnMain(nil, deactivateSession: true, flush: false, forceTeardown: true)
+                    }
+                    if self.startingCall != nil {
+                        self.settleStartingCall(errorMessage: "Offline speech interrupted by audio configuration change")
+                    }
+                    if self.activeMainOwner != 0 {
+                        self.endCapture(nil, deactivateSession: true, forceTeardown: true)
+                    }
                 }
-                if self.activeMainOwner != 0 {
-                    self.endCapture(nil, deactivateSession: true, forceTeardown: true)
-                }
+            case .recoverActiveCapture:
+                _ = self.recoverActiveCaptureOnAudioQueue(source: "engineConfigurationChanged")
             }
         }
     }
@@ -4312,6 +4537,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     @objc public func stop(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
+            self.logSpeechEvent("stop_call activeOwner=\(self.activeMainOwner) starting=\(self.startingCall != nil)")
             let hasCaptureToStop =
                 self.activeMainOwner != 0
                 || self.startingCall != nil
@@ -4344,6 +4570,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             capturedAsrOwner = activeMainOwner
         }
         let capturedMetricsEpoch = currentAudioOwnerEpochSnapshot()
+        logSpeechEvent("end_capture owner=\(capturedAsrOwner) activeOwner=\(activeMainOwner) deactivate=\(deactivateSession) force=\(forceTeardown) warmHold=\(allowWarmHold)")
         if expectedOwner == nil || activeMainOwner == expectedOwner {
             activeMainOwner = 0
         }

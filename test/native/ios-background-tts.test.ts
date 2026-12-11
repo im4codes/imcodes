@@ -44,6 +44,17 @@ describe('iOS background & lock-screen TTS contract', () => {
     expect(source).toContain('(audioPlayer?.isPlaying ?? false)');
     expect(source).toContain('call.getString("playbackId")');
     expect(source).toContain('ttsInterruptionGuard.admitStart');
+    expect(source).toContain('import os');
+    expect(source).toContain('Logger(subsystem: "com.im.codes.speech", category: "speech")');
+    expect(source).toContain('AudioConfigurationChangePolicy');
+    expect(source).toContain('AudioConfigurationRecoveryTracker');
+    expect(source).toContain('recoverActiveCaptureOnAudioQueue(');
+    // Privacy safety: route logger inspects portType only (never portName) and coordinator partial/final never log text.
+    expect(source).not.toContain('portName');
+    const partialLogMatch = source.match(/case \.partial[\s\S]*?case \.final[\s\S]*?case \.error/);
+    expect(partialLogMatch?.[0]).toBeTruthy();
+    expect(partialLogMatch?.[0]).not.toContain('logSpeechEvent');
+    expect(partialLogMatch?.[0]).not.toContain('speechLogger');
 
     const policyStart = source.indexOf('struct RawPcmEncodedChunk: Equatable {');
     const policyEnd = source.indexOf('/// Thread-safe foreground gate');
@@ -292,6 +303,30 @@ require(
     ),
     "zero-PCM cycle deactivation preserving tap ownership must NOT finalize capture release"
 )
+require(
+    AudioConfigurationChangePolicy.decide(
+        notifiedEngineMatchesActive: true,
+        hasActiveCapture: true,
+        isBackgrounded: false,
+        sessionHardwareOwner: .asr(5)
+    ) == .recoverActiveCapture,
+    "foreground active capture engine configuration change must recover instead of killing capture"
+)
+require(
+    AudioConfigurationChangePolicy.decide(
+        notifiedEngineMatchesActive: true,
+        hasActiveCapture: false,
+        isBackgrounded: false,
+        sessionHardwareOwner: .tts
+    ) == .deactivateIdleSession(preserveTts: true),
+    "idle engine configuration change during TTS playback must preserve TTS audio session"
+)
+let recoveryTracker = AudioConfigurationRecoveryTracker(maxAttemptsPerOwner: 3)
+require(recoveryTracker.recordAttemptAndShouldRecover(for: .asr(5)), "attempt 1 recovers")
+require(recoveryTracker.recordAttemptAndShouldRecover(for: .asr(5)), "attempt 2 recovers")
+require(recoveryTracker.recordAttemptAndShouldRecover(for: .asr(5)), "attempt 3 recovers")
+require(!recoveryTracker.recordAttemptAndShouldRecover(for: .asr(5)), "attempt 4 exceeds budget")
+require(recoveryTracker.recordAttemptAndShouldRecover(for: .rawPcm(6)), "new owner resets budget")
 require(
     !AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
         preserveCaptureAttemptMetrics: false,
