@@ -6507,6 +6507,7 @@
     "live_overview_ai": "IM.codes Pro AI 实时总览"
   },
   "machine_terminal": {
+    "open_from_citation": "打开终端",
     "title": "终端",
     "restore": "恢复终端（{{count}}）",
     "open": "终端",

@@ -6507,6 +6507,7 @@
     "live_overview_ai": "Живой обзор IM.codes Pro AI"
   },
   "machine_terminal": {
+    "open_from_citation": "Открыть терминал",
     "title": "Терминал",
     "restore": "Восстановить терминал ({{count}})",
     "open": "Терминал",

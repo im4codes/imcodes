@@ -84,6 +84,12 @@ describe('styles.css regression contracts', () => {
     : '';
   const cssWithoutComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
 
+  it('keeps online chat node chips green and offline/unknown chips gray', () => {
+    const chip = css.match(/\.chat-remote-desktop-chip\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(chip).toContain('rgba(16, 185, 129, 0.14)');
+    expect(css).toMatch(/\.chat-remote-desktop-chip\.is-offline,\s*\.chat-remote-desktop-chip\.is-unknown\s*\{[^}]*background:\s*rgba\(148, 163, 184, 0\.14\)/);
+  });
+
   it('fits the folded section across the mobile grid and gives its active desktop toggle a visible border', () => {
     expect(css).toMatch(/\.server-folded-toggle-wide\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
     const foldedMenu = css.match(/\.mobile-server-menu-folded\s*\{[^}]*\}/)?.[0] ?? '';

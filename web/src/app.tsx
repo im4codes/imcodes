@@ -349,6 +349,7 @@ import { DaemonRemoteDesktopControl, resolveServerRemoteDesktopTarget } from './
 import { listControllableMachines, type MachineListItem } from './api/machines.js';
 import { peekMachinesSnapshot, reloadMachines } from './hooks/useMachines.js';
 import { openRemoteDesktopReference } from './remote-desktop-open.js';
+import { ChatMachinePresenceProvider } from './chat-machine-presence.js';
 import { buildMachineComposerReference } from '@shared/machine-reference.js';
 import { copyToClipboard } from './util/clipboard.js';
 import {
@@ -6032,7 +6033,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     });
   }, []);
 
-  const handleOpenRemoteDesktopRef = useCallback((targetId: string) => {
+  const handleOpenRemoteDesktopRef = useCallback((targetId: string, terminalOnly = false) => {
     void openRemoteDesktopReference(targetId, {
       workspace: remoteDesktopWorkspaceRef.current,
       machines: [],
@@ -6041,6 +6042,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       selectedServerId,
       selectedServerCapabilities: wsRef.current?.getDaemonCapabilitySnapshot()?.capabilities ?? [],
       openRemoteDesktop,
+      openMachineTerminal,
+      terminalOnly,
       openRemoteDesktopById,
       openControlledNodes,
       notifyUnavailable: ({ reason, displayName }) => {
@@ -6051,7 +6054,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         );
       },
     });
-  }, [openControlledNodes, openRemoteDesktop, openRemoteDesktopById, selectedServerId, showErrorToast, trans]);
+  }, [openControlledNodes, openRemoteDesktop, openMachineTerminal, openRemoteDesktopById, selectedServerId, showErrorToast, trans]);
+
+  const handleOpenMachineTerminalRef = useCallback((targetId: string) => {
+    handleOpenRemoteDesktopRef(targetId, true);
+  }, [handleOpenRemoteDesktopRef]);
 
   const handleCiteMachineIntoComposer = useCallback((machine: MachineListItem) => {
     if (!machine.nodeId) return;
@@ -17351,6 +17358,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     && (isMobile ? pinchTouchSupported : taskModeOnboardingShortcutKeycaps.length > 0);
 
   return (
+    <ChatMachinePresenceProvider
+      key={`${auth.baseUrl}:${auth.userId ?? ""}`}
+      servers={servers}
+      onTerminalClick={handleOpenMachineTerminalRef}
+      terminalLabel={trans('machine_terminal.open_from_citation')}
+    >
     <NodeGroupsNavContext.Provider value={openControlledNodes}>
     <AskQuestionDismissContext.Provider value={askQuestionDismissal}>
     <div
@@ -20234,5 +20247,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     </div>
     </AskQuestionDismissContext.Provider>
     </NodeGroupsNavContext.Provider>
+    </ChatMachinePresenceProvider>
   );
 }

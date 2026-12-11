@@ -15153,6 +15153,17 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   background: rgba(16, 185, 129, 0.24);
   border-color: rgba(52, 211, 153, 0.72);
 }
+.chat-remote-desktop-chip.is-offline,
+.chat-remote-desktop-chip.is-unknown {
+  border-color: rgba(148, 163, 184, 0.42);
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-secondary, #94a3b8);
+}
+.chat-remote-desktop-chip.is-offline:hover:not(:disabled),
+.chat-remote-desktop-chip.is-unknown:hover:not(:disabled) {
+  background: rgba(148, 163, 184, 0.24);
+  border-color: rgba(148, 163, 184, 0.72);
+}
 .chat-remote-desktop-chip:disabled {
   cursor: default;
   opacity: 0.85;

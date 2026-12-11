@@ -6507,6 +6507,7 @@
     "live_overview_ai": "IM.codes Pro AI 即時總覽"
   },
   "machine_terminal": {
+    "open_from_citation": "開啟終端",
     "title": "終端機",
     "restore": "還原終端機（{{count}}）",
     "open": "終端機",

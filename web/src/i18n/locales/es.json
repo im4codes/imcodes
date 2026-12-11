@@ -6507,6 +6507,7 @@
     "live_overview_ai": "Vista en vivo IA de IM.codes Pro"
   },
   "machine_terminal": {
+    "open_from_citation": "Abrir terminal",
     "title": "Terminal",
     "restore": "Restaurar terminal ({{count}})",
     "open": "Terminal",

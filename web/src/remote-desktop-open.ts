@@ -3,6 +3,7 @@ import { REMOTE_DESKTOP_CAPABILITY } from '../../shared/remote-desktop.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import { nfc } from '../../shared/machine-reference.js';
 import { daemonRemoteDesktopMachine, type MachineListItem } from './api/machines.js';
+import { canOpenMachineTerminal } from './controlled-node-terminal.js';
 import { canOpenRemoteDesktopMachine } from './remote-desktop-profile.js';
 import { remoteDesktopHostKey } from './remote-desktop-connection-manager.js';
 import type { RemoteDesktopWorkspaceState } from './remote-desktop-workspace-state.js';
@@ -27,6 +28,8 @@ export interface OpenRemoteDesktopReferenceDeps {
   selectedServerId?: string | null;
   selectedServerCapabilities?: readonly string[];
   openRemoteDesktop: (machine: MachineListItem) => void;
+  openMachineTerminal?: (machine: MachineListItem) => void;
+  terminalOnly?: boolean;
   openRemoteDesktopById: (initialPublicNodeId?: string) => void;
   openControlledNodes?: () => void;
   notifyUnavailable?: (info: RemoteDesktopUnavailableInfo) => void;
@@ -87,13 +90,27 @@ function matchLegacyAliasByRefName(
   return null;
 }
 
+export function resolveMachineReferenceMachine(
+  rawId: string,
+  machines: readonly MachineListItem[],
+  servers: readonly RemoteDesktopServerCandidate[] = [],
+): MachineListItem | null {
+  const id = sanitizeRemoteDesktopCitationId(rawId);
+  if (!id) return null;
+  const explicit = matchExplicitMachineByRefId(machines, id);
+  if (explicit) return explicit.machine;
+  if (servers.some((server) => server.id === id)) return null;
+  const alias = matchLegacyAliasByRefName(machines, id);
+  return alias?.kind === 'match' ? alias.machine : null;
+}
+
 function resolveMatchedMachine(
   match: ExplicitMachineMatch,
   id: string,
   deps: OpenRemoteDesktopReferenceDeps,
   openResult: 'workspace' | 'machine' = 'machine',
-): 'workspace' | 'machine' | 'nodes' | 'offline' | 'unavailable' {
-  if (match.openable) {
+): 'workspace' | 'machine' | 'terminal' | 'nodes' | 'offline' | 'unavailable' {
+  if (match.openable && !deps.terminalOnly) {
     deps.openRemoteDesktop(match.machine);
     return openResult;
   }
@@ -105,6 +122,10 @@ function resolveMatchedMachine(
       machine: match.machine,
     });
     return 'offline';
+  }
+  if (deps.openMachineTerminal && canOpenMachineTerminal(match.machine)) {
+    deps.openMachineTerminal(match.machine);
+    return 'terminal';
   }
   if (deps.notifyUnavailable) {
     deps.notifyUnavailable({
@@ -128,14 +149,14 @@ function resolveMatchedMachine(
 export async function openRemoteDesktopReference(
   rawId: string,
   deps: OpenRemoteDesktopReferenceDeps,
-): Promise<'workspace' | 'machine' | 'daemon' | 'guest' | 'nodes' | 'offline' | 'unavailable' | 'ignored'> {
+): Promise<'workspace' | 'machine' | 'terminal' | 'daemon' | 'guest' | 'nodes' | 'offline' | 'unavailable' | 'ignored'> {
   const id = sanitizeRemoteDesktopCitationId(rawId);
   if (!id) return 'ignored';
 
   // 1. Check already-open workspace hosts by explicit identity first (zero-fetch focus).
   const openMachines = Object.values(deps.workspace.hosts).map((entry) => entry.machine);
   const openExplicit = matchExplicitMachineByRefId(openMachines, id);
-  if (openExplicit && deps.workspace.hosts[remoteDesktopHostKey(openExplicit.machine)]) {
+  if (!deps.terminalOnly && openExplicit && deps.workspace.hosts[remoteDesktopHostKey(openExplicit.machine)]) {
     deps.openRemoteDesktop(openExplicit.machine);
     return 'workspace';
   }
@@ -164,6 +185,10 @@ export async function openRemoteDesktopReference(
   const selectedCapable = deps.selectedServerId === id
     && (deps.selectedServerCapabilities?.includes(REMOTE_DESKTOP_CAPABILITY) ?? false);
   if (matchedServer || selectedCapable) {
+    if (deps.terminalOnly) {
+      deps.notifyUnavailable?.({ reason: 'unavailable', displayName: matchedServer?.name || id });
+      return 'unavailable';
+    }
     if (matchedServer && matchedServer.status === 'offline' && !selectedCapable) {
       deps.notifyUnavailable?.({
         reason: 'offline',
@@ -196,6 +221,11 @@ export async function openRemoteDesktopReference(
   if (aliasMatch?.kind === 'match') {
     const isAlreadyOpen = Boolean(deps.workspace.hosts[remoteDesktopHostKey(aliasMatch.machine)]);
     return resolveMatchedMachine(aliasMatch, id, deps, isAlreadyOpen ? 'workspace' : 'machine');
+  }
+
+  if (deps.terminalOnly) {
+    deps.notifyUnavailable?.({ reason: 'unavailable', displayName: id });
+    return 'unavailable';
   }
 
   // 5. Fallback to 10-digit public guest node ID dialog.

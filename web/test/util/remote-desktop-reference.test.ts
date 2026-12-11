@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import { describe, expect, it, vi } from 'vitest';
+import { MACHINE_TERMINAL_CAPABILITY } from '@shared/machine-terminal.js';
 import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import type { MachineListItem } from '../../src/api/machines.js';
 import {
@@ -7,7 +8,7 @@ import {
   formatCloudDocQuoteText,
   getCloudDocQuoteKey,
 } from '../../src/cloud-docs-reference.js';
-import { openRemoteDesktopReference } from '../../src/remote-desktop-open.js';
+import { openRemoteDesktopReference, resolveMachineReferenceMachine } from '../../src/remote-desktop-open.js';
 import {
   createRemoteDesktopWorkspaceState,
   openRemoteDesktopWorkspaceHost,
@@ -28,6 +29,39 @@ function makeMachine(overrides: Partial<MachineListItem> = {}): MachineListItem 
 }
 
 describe('remote desktop quote & open helpers', () => {
+  it('opens a terminal for an eligible headless node and preserves Remote Desktop as the primary action for dual-capability nodes', async () => {
+    const headless = makeMachine({ nodeId: '6000000041', refName: 'headless', capabilities: [MACHINE_TERMINAL_CAPABILITY] });
+    const dual = makeMachine({ serverId: 'dual', nodeId: '6000000042', capabilities: [REMOTE_DESKTOP_CAPABILITY, MACHINE_TERMINAL_CAPABILITY] });
+    const offline = makeMachine({ serverId: 'offline', nodeId: '6000000043', online: false, capabilities: [MACHINE_TERMINAL_CAPABILITY] });
+    const viewer = makeMachine({ serverId: 'viewer', nodeId: '6000000044', accessRole: 'viewer', capabilities: [MACHINE_TERMINAL_CAPABILITY] });
+    const noExec = makeMachine({ serverId: 'no-exec', nodeId: '6000000045', execEnabled: false, capabilities: [MACHINE_TERMINAL_CAPABILITY] });
+    const deps = {
+      workspace: createRemoteDesktopWorkspaceState(), machines: [headless, dual, offline, viewer, noExec],
+      openRemoteDesktop: vi.fn(), openMachineTerminal: vi.fn(), openRemoteDesktopById: vi.fn(), notifyUnavailable: vi.fn(),
+    };
+    expect(await openRemoteDesktopReference(headless.nodeId!, deps)).toBe('terminal');
+    expect(await openRemoteDesktopReference('headless', deps)).toBe('terminal');
+    expect(deps.openMachineTerminal).toHaveBeenCalledTimes(2);
+    expect(deps.openMachineTerminal).toHaveBeenLastCalledWith(headless);
+    expect(deps.openRemoteDesktop).not.toHaveBeenCalled();
+    expect(await openRemoteDesktopReference(dual.nodeId!, deps)).toBe('machine');
+    expect(deps.openRemoteDesktop).toHaveBeenCalledWith(dual);
+    expect(await openRemoteDesktopReference(dual.nodeId!, { ...deps, terminalOnly: true })).toBe('terminal');
+    expect(deps.openMachineTerminal).toHaveBeenLastCalledWith(dual);
+    expect(deps.openRemoteDesktop).toHaveBeenCalledTimes(1);
+    expect(await openRemoteDesktopReference(offline.nodeId!, deps)).toBe('offline');
+    expect(await openRemoteDesktopReference(viewer.nodeId!, deps)).toBe('unavailable');
+    expect(await openRemoteDesktopReference(noExec.nodeId!, deps)).toBe('unavailable');
+    expect(await openRemoteDesktopReference('7123456789', { ...deps, terminalOnly: true })).toBe('unavailable');
+    expect(deps.openRemoteDesktopById).not.toHaveBeenCalled();
+    expect(deps.openMachineTerminal).toHaveBeenCalledTimes(3);
+    expect(resolveMachineReferenceMachine('headless', deps.machines)).toBe(headless);
+    expect(resolveMachineReferenceMachine(offline.nodeId!, deps.machines)).toBe(offline);
+    expect(resolveMachineReferenceMachine('7123456789', deps.machines)).toBeNull();
+    expect(resolveMachineReferenceMachine('headless', [headless, { ...dual, refName: 'headless' }])).toBeNull();
+    expect(resolveMachineReferenceMachine('headless', deps.machines, [{ id: 'headless', name: 'Full daemon' }])).toBeNull();
+  });
+
   it('formats remote_desktop quote keys, badges, and sanitized send text', () => {
     const target = {
       kind: 'remote_desktop' as const,

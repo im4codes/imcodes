@@ -16,6 +16,11 @@ vi.mock('react-i18next', () => ({
 }));
 
 import { ChatMarkdown } from '../../src/components/ChatMarkdown';
+import { ChatMachinePresenceProvider } from '../../src/chat-machine-presence.js';
+import { renderRemoteDesktopAction } from '../../src/chat-path-actions.js';
+import * as machinesApi from '../../src/api/machines.js';
+import { MACHINE_TERMINAL_CAPABILITY } from '@shared/machine-terminal.js';
+import { REMOTE_DESKTOP_CAPABILITY } from '@shared/remote-desktop.js';
 import { domNodeToPlainText } from '../../src/util/dom-to-text';
 import { RICH_TEXT_ENHANCEMENT_CHAR_LIMIT } from '../../src/chat-render-limits';
 import { STREAMING_MARKDOWN_REFRESH_MS } from '../../src/streaming-markdown';
@@ -850,6 +855,52 @@ describe('streaming render mode', () => {
       }
       expect(elapsedMs).toBeLessThan(400);
       unmount();
+    }
+  });
+
+  it('shares live node presence across markdown and plain chat citations and opens the terminal independently', async () => {
+    const online: machinesApi.MachineListItem = {
+      serverId: 'dual', nodeId: '6000000001', refName: 'dual', displayName: 'Dual',
+      online: true, execEnabled: true, accessRole: 'owner',
+      capabilities: [REMOTE_DESKTOP_CAPABILITY, MACHINE_TERMINAL_CAPABILITY],
+    };
+    const offline = { ...online, online: false };
+    const inventory = vi.spyOn(machinesApi, 'listControllableMachines').mockResolvedValue([online]);
+    const primary = vi.fn();
+    const terminal = vi.fn();
+    const { container, unmount } = render(
+      <ChatMachinePresenceProvider onTerminalClick={terminal} terminalLabel="打开终端">
+        <ChatMarkdown text="[RemoteDesktop: Dual | id=6000000001]" onRemoteDesktopClick={primary} />
+        {renderRemoteDesktopAction({ targetId: 'dual', content: 'Dual', onRemoteDesktopClick: primary })}
+        <ChatMarkdown text="^^(7000000001)-(Unknown)" onRemoteDesktopClick={primary} />
+      </ChatMachinePresenceProvider>,
+    );
+    try {
+      await waitFor(() => expect(container.querySelectorAll('.chat-remote-desktop-chip.is-online')).toHaveLength(2));
+      expect(inventory).toHaveBeenCalledTimes(1);
+      expect(container.querySelectorAll('.chat-remote-desktop-chip.is-unknown')).toHaveLength(1);
+      const terminalButtons = container.querySelectorAll<HTMLButtonElement>('[data-testid="chat-machine-terminal-btn"]');
+      expect(terminalButtons).toHaveLength(2);
+      expect(terminalButtons[0]?.getAttribute('aria-label')).toBe('打开终端: Dual');
+      fireEvent.click(terminalButtons[0]!);
+      expect(terminal).toHaveBeenCalledWith('6000000001');
+      expect(primary).not.toHaveBeenCalled();
+      fireEvent.click(container.querySelector('.chat-remote-desktop-chip')!);
+      expect(primary).toHaveBeenCalledWith('6000000001');
+      expect(terminal).toHaveBeenCalledTimes(1);
+      expect(domNodeToPlainText(container)).not.toContain('打开终端');
+      inventory.mockResolvedValue([offline]);
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(container.querySelectorAll('.chat-remote-desktop-chip.is-offline')).toHaveLength(2));
+      expect(container.querySelectorAll('[data-testid="chat-machine-terminal-btn"]')).toHaveLength(0);
+      expect(inventory).toHaveBeenCalledTimes(2);
+      inventory.mockResolvedValue([{ ...online, accessRole: 'viewer' }]);
+      document.dispatchEvent(new Event('visibilitychange'));
+      await waitFor(() => expect(container.querySelectorAll('.chat-remote-desktop-chip.is-online')).toHaveLength(2));
+      expect(container.querySelectorAll('[data-testid="chat-machine-terminal-btn"]')).toHaveLength(0);
+    } finally {
+      unmount();
+      inventory.mockRestore();
     }
   });
 

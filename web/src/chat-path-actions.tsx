@@ -1,5 +1,9 @@
 import { h, type ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useContext, useEffect, useRef, useState } from 'preact/hooks';
+import { ChatMachinePresenceContext } from './chat-machine-presence.js';
+import { resolveMachineReferenceMachine } from './remote-desktop-open.js';
+import { canOpenMachineTerminal } from './controlled-node-terminal.js';
+import { canOpenRemoteDesktopMachine } from './remote-desktop-profile.js';
 import { copyToClipboard } from './util/clipboard.js';
 import { isHtmlPreviewPath } from '@shared/html-preview.js';
 import {
@@ -358,6 +362,14 @@ function ChatRemoteDesktopActions({
     if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
   }, []);
 
+  const { machines, servers, onTerminalClick, terminalLabel, subscribePresence } = useContext(ChatMachinePresenceContext);
+  useEffect(() => subscribePresence?.(), [subscribePresence]);
+  const machine = resolveMachineReferenceMachine(targetId, machines, servers);
+  const serverStatus = servers.find((server) => server.id === targetId)?.status;
+  const presence = machine ? (machine.online ? 'online' : 'offline')
+    : serverStatus === 'online' || serverStatus === 'offline' ? serverStatus : 'unknown';
+  const showTerminal = Boolean(onRemoteDesktopClick && onTerminalClick && machine
+    && canOpenRemoteDesktopMachine(machine) && canOpenMachineTerminal(machine));
   const rawLabel = typeof content === 'string' ? content.trim() : '';
   const title = formatMachineComposerReference(targetId, rawLabel);
   const copyLabel = labels?.copy ?? 'Copy';
@@ -392,7 +404,8 @@ function ChatRemoteDesktopActions({
     <span class="chat-remote-desktop-actions-wrap">
       <button
         type="button"
-        class="chat-remote-desktop-chip"
+        class={`chat-remote-desktop-chip is-${presence}`}
+        data-machine-presence={presence}
         data-testid="chat-remote-desktop-link"
         data-remote-desktop-id={targetId}
         data-copy-text={title}
@@ -408,6 +421,25 @@ function ChatRemoteDesktopActions({
         <span class="chat-remote-desktop-label">{content}</span>
       </button>
       <span class="chat-remote-desktop-actions" data-copy-ignore="true">
+        {showTerminal && (
+          <button
+            type="button"
+            class="chat-remote-desktop-action-btn is-terminal"
+            data-testid="chat-machine-terminal-btn"
+            data-copy-ignore="true"
+            title={`${terminalLabel}: ${rawLabel || targetId}`}
+            aria-label={`${terminalLabel}: ${rawLabel || targetId}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onTerminalClick?.(targetId);
+            }}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="4" width="20" height="16" rx="2" />
+              <path d="m6 9 3 3-3 3m6 0h5" />
+            </svg>
+          </button>
+        )}
         <button
           type="button"
           class={`chat-remote-desktop-action-btn is-copy${copied ? ' is-copied' : ''}`}
