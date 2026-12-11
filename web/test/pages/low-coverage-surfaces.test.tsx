@@ -98,9 +98,11 @@ vi.mock('../../src/native.js', () => ({
   addServerToList: (...args: unknown[]) => nativeApi.addServerToList(...args),
   getLocaleDefaultServers: () => [],
   getServerList: (...args: unknown[]) => nativeApi.getServerList(...args),
+  isBuiltInDefaultServerUrl: (url: string) => url === 'https://cloud.im.codes',
   isDefaultServerUrl: (url: string) => url === 'https://cloud.im.codes',
   isNative: (...args: unknown[]) => nativeApi.isNative(...args),
   isValidServerUrl: (url: string) => /^https?:\/\//.test(url),
+  normalizeServerUrl: (url: string | null | undefined) => (url ? String(url).trim().replace(/\/+$/, '') : null),
   removeServerFromList: (...args: unknown[]) => nativeApi.removeServerFromList(...args),
   setServerUrl: (...args: unknown[]) => nativeApi.setServerUrl(...args),
 }));

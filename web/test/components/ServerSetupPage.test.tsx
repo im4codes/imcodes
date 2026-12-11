@@ -424,4 +424,73 @@ describe('ServerSetupPage locale-default servers', () => {
       getSpy.mockRestore();
     }
   });
+
+  it('exempts all compiled locale default servers from custom count and pro sync across zh->en switch and uppercase/trailing-slash manual entry', async () => {
+    vi.stubGlobal('__LOCALE_DEFAULT_SERVERS__', [
+      { url: 'https://cn.example.test', locales: ['zh'], label: 'CN Placeholder' },
+    ]);
+    const canAddCustomServer = vi.fn(async ({ count }: { count: number }) => ({
+      allowed: count < 1,
+      reason: count >= 1 ? 'server_limit' : undefined,
+    }));
+    const openPaywall = vi.fn(async () => ({ unlocked: false }));
+    const syncCustomServers = vi.fn(async () => undefined);
+    stubNativeCapacitor({
+      ImcodesPro: {
+        canAddCustomServer,
+        openPaywall,
+        syncCustomServers,
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true })));
+
+    const onConnect = vi.fn();
+    const { rerender } = render(<ServerSetupPage onConnect={onConnect} />);
+
+    // 1. In zh-CN with DEFAULT_SERVER_URL + https://cn.example.test, adding the 1st real custom server sees count === 0.
+    await waitFor(() => expect(screen.getByText('https://cn.example.test')).toBeTruthy());
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
+      target: { value: 'https://custom-one.example.test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://custom-one.example.test'));
+    expect(canAddCustomServer).toHaveBeenCalledWith({ count: 0 });
+    expect(openPaywall).not.toHaveBeenCalled();
+
+    // 2. Connect to https://cn.example.test while in zh-CN (persisting it into deck_server_list), then remove custom-one and switch to en.
+    fireEvent.click(screen.getByText('https://cn.example.test'));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://cn.example.test'));
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    await waitFor(() => expect(screen.queryByText('https://custom-one.example.test')).toBeNull());
+
+    canAddCustomServer.mockClear();
+    syncCustomServers.mockClear();
+    i18nState.language = 'en';
+    rerender(<ServerSetupPage onConnect={onConnect} />);
+    await waitFor(() => expect(screen.getByText('https://cn.example.test')).toBeTruthy());
+
+    // 3. In en with persisted https://cn.example.test in list, adding a 1st real custom server still sees count === 0 and sync excludes built-ins.
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
+      target: { value: 'https://custom-two.example.test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://custom-two.example.test'));
+    expect(canAddCustomServer).toHaveBeenCalledWith({ count: 0 });
+    expect(openPaywall).not.toHaveBeenCalled();
+    await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://custom-two.example.test'] }));
+
+    // 4. In en, manually entering https://CN.EXAMPLE.TEST/ (uppercase + trailing slash) never triggers checkCanAddCustomServer / paywall.
+    canAddCustomServer.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
+      target: { value: 'https://CN.EXAMPLE.TEST/' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledTimes(4));
+    expect(canAddCustomServer).not.toHaveBeenCalled();
+    expect(openPaywall).not.toHaveBeenCalled();
+    await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://custom-two.example.test'] }));
+  });
 });

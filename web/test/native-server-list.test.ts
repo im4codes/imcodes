@@ -141,4 +141,41 @@ describe('native server URL list', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('recognizes all compiled locale default servers via isBuiltInDefaultServerUrl across locales and normalizes case and trailing slashes', async () => {
+    vi.stubGlobal('__LOCALE_DEFAULT_SERVERS__', [
+      { url: 'https://cn.example.test', locales: ['zh'], label: 'CN Placeholder' },
+    ]);
+    try {
+      const {
+        DEFAULT_SERVER_URL,
+        getAllCompiledDefaultServerUrls,
+        getServerList,
+        isBuiltInDefaultServerUrl,
+        isDefaultServerUrl,
+        normalizeServerUrl,
+      } = await import('../src/native.js');
+
+      expect(getAllCompiledDefaultServerUrls()).toEqual([
+        DEFAULT_SERVER_URL,
+        'https://cn.example.test',
+      ]);
+      await expect(getServerList('zh')).resolves.toEqual([
+        DEFAULT_SERVER_URL,
+        'https://cn.example.test',
+      ]);
+      await expect(getServerList('en')).resolves.toEqual([DEFAULT_SERVER_URL]);
+
+      expect(normalizeServerUrl('https://CN.EXAMPLE.TEST/')).toBe('https://cn.example.test');
+      expect(isBuiltInDefaultServerUrl('https://cn.example.test')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('https://CN.EXAMPLE.TEST/')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('https://APP.IM.CODES:443/')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('https://custom.example.test')).toBe(false);
+
+      expect(isDefaultServerUrl('https://CN.EXAMPLE.TEST/', 'zh-CN')).toBe(true);
+      expect(isDefaultServerUrl('https://CN.EXAMPLE.TEST/', 'en')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

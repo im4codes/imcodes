@@ -1,6 +1,17 @@
 import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { isNative, isValidServerUrl, setServerUrl, getServerList, addServerToList, removeServerFromList, getLocaleDefaultServers, isDefaultServerUrl } from '../native.js';
+import {
+  isNative,
+  isValidServerUrl,
+  normalizeServerUrl,
+  setServerUrl,
+  getServerList,
+  addServerToList,
+  removeServerFromList,
+  getLocaleDefaultServers,
+  isDefaultServerUrl,
+  isBuiltInDefaultServerUrl,
+} from '../native.js';
 import { readFromClipboard } from '../util/clipboard.js';
 import {
   checkCanAddCustomServer,
@@ -20,7 +31,8 @@ export function ServerSetupPage({ onConnect }: Props) {
   const localeDefaultByUrl = useMemo(() => {
     const map = new Map<string, string>();
     for (const rule of getLocaleDefaultServers(activeLocale)) {
-      if (rule.label) map.set(rule.url, rule.label);
+      const normalized = normalizeServerUrl(rule.url);
+      if (normalized && rule.label) map.set(normalized, rule.label);
     }
     return map;
   }, [activeLocale]);
@@ -62,9 +74,10 @@ export function ServerSetupPage({ onConnect }: Props) {
         });
         if (!updatedList || listMutationGenRef.current !== expectedGen) return;
         await syncCustomServersToNativePro(
-          updatedList.filter(
-            (u) => !isDefaultServerUrl(u, locale) && !removedUrlsInSessionRef.current.has(u),
-          ),
+          updatedList.filter((u) => {
+            const normalized = normalizeServerUrl(u) ?? u;
+            return !isBuiltInDefaultServerUrl(normalized) && !removedUrlsInSessionRef.current.has(normalized);
+          }),
         );
       })
       .catch(() => {});
@@ -89,12 +102,15 @@ export function ServerSetupPage({ onConnect }: Props) {
       if (!hasNativeProPlugin()) return;
       void readSyncedCustomServersFromNativePro().then(async (synced) => {
         if (cancelled || synced.length === 0 || listMutationGenRef.current !== mountListGen) return;
-        const extraSynced = synced.filter(
-          (url) =>
-            isValidServerUrl(url)
-            && !serversRef.current.includes(url)
-            && !removedUrlsInSessionRef.current.has(url),
-        );
+        const extraSynced = synced
+          .map((raw) => normalizeServerUrl(raw) ?? raw)
+          .filter(
+            (url) =>
+              isValidServerUrl(url)
+              && !isBuiltInDefaultServerUrl(url)
+              && !serversRef.current.some((s) => (normalizeServerUrl(s) ?? s) === url)
+              && !removedUrlsInSessionRef.current.has(url),
+          );
         if (extraSynced.length === 0) return;
         const persistedUrls: string[] = [];
         for (const url of extraSynced) {
@@ -159,7 +175,7 @@ export function ServerSetupPage({ onConnect }: Props) {
         const res = await fetch(`${url}/health`, { signal: AbortSignal.timeout(8000) });
         if (!res.ok) throw new Error('not_ok');
       }
-      const normalized = url.trim().replace(/\/+$/, '');
+      const normalized = normalizeServerUrl(url) ?? url.trim().replace(/\/+$/, '');
       removedUrlsInSessionRef.current.delete(normalized);
       const mutationGen = ++listMutationGenRef.current;
       await runLocalListWrite(async () => {
@@ -182,12 +198,13 @@ export function ServerSetupPage({ onConnect }: Props) {
   };
 
   const handleAdd = async () => {
-    const trimmed = inputUrl.trim().replace(/\/$/, '');
-    if (!trimmed) return;
-    if (!isValidServerUrl(trimmed)) {
+    const rawTrimmed = inputUrl.trim().replace(/\/$/, '');
+    if (!rawTrimmed) return;
+    if (!isValidServerUrl(rawTrimmed)) {
       setError(t('serverSetup.errorNotHttps'));
       return;
     }
+    const trimmed = normalizeServerUrl(rawTrimmed) ?? rawTrimmed;
     if (hasNativeProPlugin()) {
       const requestGen = ++addRequestGenRef.current;
       setCheckingProQuota(true);
@@ -196,9 +213,12 @@ export function ServerSetupPage({ onConnect }: Props) {
           ? serversRef.current
           : await getServerList(activeLocale);
         if (addRequestGenRef.current !== requestGen) return;
-        const isNewCustomServer = !isDefaultServerUrl(trimmed, activeLocale) && !knownServers.includes(trimmed);
+        const normalizedKnown = knownServers.map((u) => normalizeServerUrl(u) ?? u);
+        const isNewCustomServer =
+          !isBuiltInDefaultServerUrl(trimmed)
+          && !normalizedKnown.includes(trimmed);
         if (isNewCustomServer) {
-          const customCount = knownServers.filter((u) => !isDefaultServerUrl(u, activeLocale)).length;
+          const customCount = normalizedKnown.filter((u) => !isBuiltInDefaultServerUrl(u)).length;
           const quota = await checkCanAddCustomServer(customCount);
           if (addRequestGenRef.current !== requestGen) return;
           if (!quota.allowed) {
@@ -232,11 +252,11 @@ export function ServerSetupPage({ onConnect }: Props) {
 
   const handleRemove = async (url: string, e: MouseEvent) => {
     e.stopPropagation();
-    const normalized = url.trim().replace(/\/+$/, '');
+    const normalized = normalizeServerUrl(url) ?? url.trim().replace(/\/+$/, '');
     removedUrlsInSessionRef.current.add(normalized);
     const mutationGen = ++listMutationGenRef.current;
     await runLocalListWrite(() => removeServerFromList(url));
-    setServers((prev) => prev.filter((u) => u !== url));
+    setServers((prev) => prev.filter((u) => (normalizeServerUrl(u) ?? u) !== normalized));
     scheduleNativeCustomServersSync(activeLocale, mutationGen);
   };
 
@@ -288,7 +308,7 @@ export function ServerSetupPage({ onConnect }: Props) {
           {servers.map((url) => {
             const isVerifying = connecting === url;
             const isDimmed = Boolean(connecting && !isVerifying);
-            const defaultLabel = localeDefaultByUrl.get(url);
+            const defaultLabel = localeDefaultByUrl.get(normalizeServerUrl(url) ?? url);
             const removable = !isDefaultServerUrl(url, activeLocale);
             return (
               <div

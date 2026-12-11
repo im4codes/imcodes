@@ -47,6 +47,16 @@ export function getDefaultServerUrls(
   ]);
 }
 
+export function getAllCompiledDefaultServerUrls(
+  rulesOverride?: readonly LocaleDefaultServerRule[],
+): string[] {
+  const rules = rulesOverride ?? readCompiledLocaleDefaultServers();
+  return mergeServerUrlList([
+    DEFAULT_SERVER_URL,
+    ...rules.map((rule) => rule.url),
+  ]);
+}
+
 export function isDefaultServerUrl(
   url: string,
   locale?: string,
@@ -55,6 +65,15 @@ export function isDefaultServerUrl(
   const normalized = normalizeServerUrl(url);
   if (!normalized) return false;
   return getDefaultServerUrls(locale, rulesOverride).includes(normalized);
+}
+
+export function isBuiltInDefaultServerUrl(
+  url: string,
+  rulesOverride?: readonly LocaleDefaultServerRule[],
+): boolean {
+  const normalized = normalizeServerUrl(url);
+  if (!normalized) return false;
+  return getAllCompiledDefaultServerUrls(rulesOverride).includes(normalized);
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -169,11 +188,17 @@ function getCurrentOrigin(): string {
   }
 }
 
-function normalizeServerUrl(url: string | null | undefined): string | null {
+export function normalizeServerUrl(url: string | null | undefined): string | null {
   const trimmed = String(url ?? '').trim();
   if (!trimmed) return null;
-  const normalized = trimmed.replace(/\/+$/, '');
-  return isValidServerUrl(normalized) ? normalized : null;
+  try {
+    const parsed = new URL(trimmed);
+    if (!isValidServerUrl(parsed.href)) return null;
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}${parsed.search}${parsed.hash}`.replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
 }
 
 function parseServerListValue(value: string | null): string[] {
