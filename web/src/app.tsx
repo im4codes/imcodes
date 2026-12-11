@@ -1,4 +1,5 @@
 import { R2RelayToggle } from './components/R2RelayToggle.js';
+import { OpenSpecAutoStopConfirmDialog } from './components/OpenSpecAutoStopConfirmDialog.js';
 import { isPresetCompatibleCrossSdkSwitch } from './components/quick-sdk-model.js';
 import { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } from '@shared/cc-presets.js';
 import {
@@ -20152,42 +20153,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       {/* First-install native UI scale onboarding card */}
       <UiScaleOnboardingCard />
 
-      {openSpecAutoStopConfirmTarget && (
-        <div
-          class="dialog-overlay"
-          role="dialog"
-          aria-modal="true"
-          data-testid="openspec-auto-stop-confirm-dialog"
-          onClick={(e) => { if (e.target === e.currentTarget) setOpenSpecAutoStopConfirmTarget(null); }}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.stopPropagation();
-              setOpenSpecAutoStopConfirmTarget(null);
-            }
-          }}
-        >
-          <div class="dialog" style={{ maxWidth: '420px' }} onClick={(e) => e.stopPropagation()}>
-            <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-              <div style={{ fontSize: '14px', color: '#e2e8f0', lineHeight: 1.5 }}>{trans('openspec.auto.confirm_stop')}</div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
-                <button
-                  type="button"
-                  class="btn btn-secondary"
-                  data-testid="openspec-auto-stop-cancel"
-                  onClick={() => setOpenSpecAutoStopConfirmTarget(null)}
-                >{trans('common.cancel')}</button>
-                <button
-                  type="button"
-                  class="btn btn-danger"
-                  data-testid="openspec-auto-stop-confirm"
-                  autoFocus
-                  onClick={handleConfirmOpenSpecAutoStop}
-                >{trans('common.confirm')}</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      <OpenSpecAutoStopConfirmDialog
+        open={openSpecAutoStopConfirmTarget !== null}
+        message={trans('openspec.auto.confirm_stop')}
+        cancelLabel={trans('common.cancel')}
+        confirmLabel={trans('common.confirm')}
+        onClose={() => setOpenSpecAutoStopConfirmTarget(null)}
+        onConfirm={handleConfirmOpenSpecAutoStop}
+      />
 
       {/* Toasts: idle completions + CC notifications */}
       {toasts.length > 0 && (

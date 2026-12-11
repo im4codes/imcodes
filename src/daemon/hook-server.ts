@@ -16,6 +16,7 @@
 import { isLocalHookRequest } from './hook-request-guard.js';
 import { hookClaimAllowed, hookCredentialMatches } from './hook-session-credential.js';
 import { HOOK_SESSION_CREDENTIAL_ERROR } from '../../shared/hook-session-credential.js';
+import { FS_READ_ERROR_CODES } from '../../shared/fs-read-error-codes.js';
 import {
   EXECUTION_POOL_DAEMON_RPC_PATH,
   EXECUTION_POOL_SDKS_HOOK_PATH,
@@ -2806,7 +2807,7 @@ export async function startHookServer(
       logger.error({ err, url: req.url, method: req.method }, 'Hook server: unhandled request error');
       if (!res.headersSent && !res.writableEnded) {
         res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: 'internal_error' }));
+        res.end(JSON.stringify({ ok: false, error: FS_READ_ERROR_CODES.INTERNAL_ERROR }));
       } else if (!res.writableEnded) {
         res.end();
       }

@@ -2750,10 +2750,14 @@ describe('p2p-workflow reverse-regression', () => {
       orchestrator.text.includes('POST_SUMMARY_CONFIRMATION_DELAY_MS'),
       'execution marker proof must not keep a stale delay hook that stalls the confirmation follow-up',
     ).toBe(false);
+    const staleRecoveryAnchor = orchestrator.text.indexOf('async function maybeStopStaleP2pTransportQueue');
+    expect(staleRecoveryAnchor, 'maybeStopStaleP2pTransportQueue must exist').toBeGreaterThan(0);
+    const staleRecoveryEnd = orchestrator.text.indexOf('\nasync function dispatchP2pPromptToSession', staleRecoveryAnchor);
+    expect(staleRecoveryEnd, 'maybeStopStaleP2pTransportQueue end boundary must exist').toBeGreaterThan(staleRecoveryAnchor);
+    const staleRecoveryWindow = orchestrator.text.slice(staleRecoveryAnchor, staleRecoveryEnd);
     expect(
-      /async\s+function\s+maybeStopStaleP2pTransportQueue\s*\(/.test(orchestrator.text)
-        && /runtime\.cancelStaleActiveTurnWithPending\(/.test(orchestrator.text)
-        && !/await\s+runtime\.cancel\(\)/.test(orchestrator.text),
+      /runtime\.cancelStaleActiveTurnWithPending\(/.test(staleRecoveryWindow)
+        && !/await\s+runtime\.cancel\(\)/.test(staleRecoveryWindow),
       'P2P stale recovery must use pending-aware runtime recovery instead of raw cancelling active turns',
     ).toBe(true);
     expect(

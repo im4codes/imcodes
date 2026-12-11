@@ -2,7 +2,7 @@ import * as fsp from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import * as path from 'node:path';
 import type { ApprovalRequest, ToolExecutionGuardDecision } from '../agent/transport-provider.js';
-import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
+import { imcodesStateDir, imcodesStateDirForHome } from '../util/imcodes-state-dir.js';
 
 export interface SensitivePathCheckOptions {
   homeDir?: string;
@@ -190,9 +190,10 @@ export function isParticipantSensitivePath(pathOrText: string, options: Sensitiv
 export async function resolveCanonicalUploadStorageRoot(
   options: SensitivePathCheckOptions = {},
 ): Promise<string | null> {
-  const lexicalRoot = options.homeDir
-    ? path.join(options.homeDir, '.imcodes', 'uploads')
-    : path.join(resolveImcodesHome(), 'uploads');
+  const lexicalRoot = path.join(
+    options.homeDir ? imcodesStateDirForHome(options.homeDir) : imcodesStateDir(),
+    'uploads',
+  );
   try {
     return path.resolve(await fsp.realpath(lexicalRoot));
   } catch {

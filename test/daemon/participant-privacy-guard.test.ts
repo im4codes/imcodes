@@ -14,6 +14,7 @@ import {
   isParticipantUploadDestinationSensitive,
   isSharedParticipantActor,
   recordPreEvaluatedParticipantToolDecision,
+  resolveCanonicalUploadStorageRoot,
 } from '../../src/daemon/participant-privacy-guard.js';
 
 describe('participant-privacy-guard', () => {
@@ -571,6 +572,26 @@ describe('participant-privacy-guard', () => {
       await mkdir(cleanSibling, { recursive: true });
       await writeFile(path.join(cleanSibling, 'ok.txt'), 'ok');
       expect(await assertParticipantSubtreeSafe(cleanSibling, opts)).toBe(true);
+    });
+
+    it('resolveCanonicalUploadStorageRoot honors explicit homeDir when IMCODES_HOME is unset and honors IMCODES_HOME when homeDir is omitted', async () => {
+      const prevImcodesHome = process.env.IMCODES_HOME;
+      try {
+        delete process.env.IMCODES_HOME;
+        const homeUploads = path.join(fakeHome, '.imcodes', 'uploads');
+        await mkdir(homeUploads, { recursive: true });
+        expect(await resolveCanonicalUploadStorageRoot({ homeDir: fakeHome })).toBe(path.resolve(homeUploads));
+
+        const scopedStateDir = path.join(rootDir, 'scoped-imcodes-home');
+        const scopedUploads = path.join(scopedStateDir, 'uploads');
+        await mkdir(scopedUploads, { recursive: true });
+        process.env.IMCODES_HOME = scopedStateDir;
+        expect(await resolveCanonicalUploadStorageRoot()).toBe(path.resolve(scopedUploads));
+        expect(await resolveCanonicalUploadStorageRoot({ homeDir: fakeHome })).toBe(path.resolve(homeUploads));
+      } finally {
+        if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
+        else process.env.IMCODES_HOME = prevImcodesHome;
+      }
     });
   });
 });
