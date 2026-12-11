@@ -1,0 +1,411 @@
+import type { Plugin, PluginListenerHandle } from '@capacitor/core';
+import { base64ToFile, type RawSharedFileItem } from '../services/share-receiver.js';
+
+export interface NativePasteSyncParams {
+  ownerId: string;
+  visible: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  cornerRadius: number;
+  backgroundColor: string;
+  foregroundColor: string;
+  disabled: boolean;
+}
+
+export interface RawNativePasteEvent {
+  ownerId?: string;
+  kind?: 'text' | 'files' | 'empty' | string;
+  text?: string;
+  files?: RawSharedFileItem[];
+  error?: string;
+}
+
+export type ParsedNativePasteEvent =
+  | { ownerId: string; kind: 'text'; text: string }
+  | { ownerId: string; kind: 'files'; files: File[] }
+  | { ownerId: string; kind: 'empty'; error?: string };
+
+export interface NativePasteControlPluginContract extends Plugin {
+  isSupported(): Promise<{ supported?: boolean }>;
+  syncOverlay(options: NativePasteSyncParams): Promise<{ ok?: boolean; visible?: boolean; supported?: boolean }>;
+  hideOverlay(options?: { ownerId?: string }): Promise<{ ok?: boolean }>;
+  addListener(
+    eventName: 'nativePaste',
+    listenerFunc: (payload: RawNativePasteEvent) => void,
+  ): Promise<PluginListenerHandle>;
+}
+
+const NATIVE_PASTE_CONTROL_PLUGIN_NAME = 'NativePasteControl';
+const DEFAULT_DARK_BG: [number, number, number] = [15, 23, 42];
+const DEFAULT_LIGHT_BG: [number, number, number] = [255, 255, 255];
+const DEFAULT_DARK_FG = 'rgb(203, 213, 225)';
+const DEFAULT_LIGHT_FG = 'rgb(30, 41, 59)';
+
+let cachedPluginPromise: Promise<NativePasteControlPluginContract | null> | null = null;
+let cachedSupportedPromise: Promise<boolean> | null = null;
+let activeOwnerId: string | null = null;
+let lastSyncedKey: string | null = null;
+
+function getCapacitorGlobal(): {
+  isNativePlatform?: () => boolean;
+  getPlatform?: () => string;
+  isPluginAvailable?: (name: string) => boolean;
+} | undefined {
+  return (globalThis as {
+    Capacitor?: {
+      isNativePlatform?: () => boolean;
+      getPlatform?: () => string;
+      isPluginAvailable?: (name: string) => boolean;
+    };
+  }).Capacitor;
+}
+
+/** True only when running inside a native iOS Capacitor shell. */
+export function isNativeIosRuntime(): boolean {
+  const cap = getCapacitorGlobal();
+  if (!cap || typeof cap.isNativePlatform !== 'function' || !cap.isNativePlatform()) {
+    return false;
+  }
+  return typeof cap.getPlatform === 'function' && cap.getPlatform() === 'ios';
+}
+
+function hasNativePastePluginCandidate(): boolean {
+  if (!isNativeIosRuntime()) return false;
+  const cap = getCapacitorGlobal();
+  if (typeof cap?.isPluginAvailable === 'function' && !cap.isPluginAvailable(NATIVE_PASTE_CONTROL_PLUGIN_NAME)) {
+    return false;
+  }
+  return true;
+}
+
+async function getNativePasteControlPlugin(): Promise<NativePasteControlPluginContract | null> {
+  if (!hasNativePastePluginCandidate()) return null;
+  if (cachedPluginPromise) return cachedPluginPromise;
+  cachedPluginPromise = (async () => {
+    try {
+      const { registerPlugin } = await import('@capacitor/core');
+      const raw = registerPlugin<NativePasteControlPluginContract>(NATIVE_PASTE_CONTROL_PLUGIN_NAME);
+      return {
+        isSupported: () => raw.isSupported(),
+        syncOverlay: (options: NativePasteSyncParams) => raw.syncOverlay(options),
+        hideOverlay: (options?: { ownerId?: string }) => raw.hideOverlay(options),
+        addListener: (eventName: 'nativePaste', listenerFunc: (payload: RawNativePasteEvent) => void) => (
+          raw.addListener(eventName, listenerFunc)
+        ),
+      } as NativePasteControlPluginContract;
+    } catch {
+      return null;
+    }
+  })();
+  return cachedPluginPromise;
+}
+
+/** Reset cached plugin/coordinator state for isolated unit tests. */
+export function resetIosPasteControlStateForTests(): void {
+  cachedPluginPromise = null;
+  cachedSupportedPromise = null;
+  activeOwnerId = null;
+  lastSyncedKey = null;
+}
+
+/** Checks whether native iOS UIPasteControl overlay is supported on the current runtime. */
+export async function isIosNativePasteControlSupported(): Promise<boolean> {
+  if (!hasNativePastePluginCandidate()) return false;
+  if (cachedSupportedPromise) return cachedSupportedPromise;
+  cachedSupportedPromise = (async () => {
+    const plugin = await getNativePasteControlPlugin();
+    if (!plugin) return false;
+    try {
+      const res = await plugin.isSupported();
+      return res?.supported === true;
+    } catch {
+      return false;
+    }
+  })();
+  return cachedSupportedPromise;
+}
+
+/** Parse and validate raw `nativePaste` event payload into a typed frontend result. */
+export function parseNativePasteEvent(raw: unknown): ParsedNativePasteEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as RawNativePasteEvent;
+  const ownerId = typeof candidate.ownerId === 'string' ? candidate.ownerId.trim() : '';
+  if (!ownerId) return null;
+
+  if (candidate.kind === 'files') {
+    const rawFiles = Array.isArray(candidate.files) ? candidate.files : [];
+    const files: File[] = [];
+    for (const item of rawFiles) {
+      const file = base64ToFile(item);
+      if (file && file.size > 0) files.push(file);
+    }
+    if (files.length > 0) {
+      return { ownerId, kind: 'files', files };
+    }
+    const err = typeof candidate.error === 'string' && candidate.error.trim()
+      ? candidate.error.trim()
+      : 'read_failed';
+    return { ownerId, kind: 'empty', error: err };
+  }
+
+  if (candidate.kind === 'text') {
+    const text = typeof candidate.text === 'string' ? candidate.text : '';
+    if (text.length > 0) {
+      return { ownerId, kind: 'text', text };
+    }
+    return { ownerId, kind: 'empty' };
+  }
+
+  const error = typeof candidate.error === 'string' && candidate.error.trim()
+    ? candidate.error.trim()
+    : undefined;
+  return error ? { ownerId, kind: 'empty', error } : { ownerId, kind: 'empty' };
+}
+
+type RgbaTuple = [number, number, number, number];
+
+function parseCssRgba(raw: string | null | undefined): RgbaTuple | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'transparent') return [0, 0, 0, 0];
+  if (trimmed.startsWith('#')) {
+    const hex = trimmed.slice(1);
+    if (hex.length === 3) {
+      return [
+        parseInt(hex[0] + hex[0], 16),
+        parseInt(hex[1] + hex[1], 16),
+        parseInt(hex[2] + hex[2], 16),
+        1,
+      ];
+    }
+    if (hex.length === 6) {
+      return [
+        parseInt(hex.slice(0, 2), 16),
+        parseInt(hex.slice(2, 4), 16),
+        parseInt(hex.slice(4, 6), 16),
+        1,
+      ];
+    }
+  }
+  const match = trimmed.match(/^rgba?\(([^)]+)\)$/);
+  if (!match) return null;
+  const rawParts = match[1]
+    .replace(/\//g, ',')
+    .split(/[\s,]+/)
+    .filter(Boolean);
+  const parts = rawParts.map((raw, idx) => {
+    if (!raw.endsWith('%')) return Number(raw);
+    const pct = Number(raw.slice(0, -1));
+    return idx < 3 ? (pct / 100) * 255 : pct / 100;
+  });
+  if (parts.length < 3 || parts.slice(0, 3).some((n) => Number.isNaN(n))) return null;
+  const a = parts.length >= 4 && !Number.isNaN(parts[3]) ? Math.min(Math.max(parts[3], 0), 1) : 1;
+  return [
+    Math.round(Math.min(Math.max(parts[0], 0), 255)),
+    Math.round(Math.min(Math.max(parts[1], 0), 255)),
+    Math.round(Math.min(Math.max(parts[2], 0), 255)),
+    a,
+  ];
+}
+
+function compositeOver(fg: RgbaTuple, bg: [number, number, number]): [number, number, number] {
+  const a = fg[3];
+  return [
+    Math.round(fg[0] * a + bg[0] * (1 - a)),
+    Math.round(fg[1] * a + bg[1] * (1 - a)),
+    Math.round(fg[2] * a + bg[2] * (1 - a)),
+  ];
+}
+
+function isLightThemeActive(): boolean {
+  if (typeof document === 'undefined') return false;
+  const explicit = document.documentElement?.dataset?.theme;
+  if (explicit === 'light') return true;
+  if (explicit === 'dark') return false;
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-color-scheme: light)').matches;
+}
+
+/** Resolve opaque background/foreground colors and corner radius for UIPasteControl contrast compliance. */
+export function resolveOpaqueButtonColors(el: HTMLElement): {
+  backgroundColor: string;
+  foregroundColor: string;
+  cornerRadius: number;
+} {
+  const light = isLightThemeActive();
+  const baseRgb: [number, number, number] = light ? DEFAULT_LIGHT_BG : DEFAULT_DARK_BG;
+  const layers: RgbaTuple[] = [];
+  let cursor: HTMLElement | null = el;
+  while (cursor) {
+    const cs = getComputedStyle(cursor);
+    const parsed = parseCssRgba(cs.backgroundColor);
+    if (parsed && parsed[3] > 0.001) {
+      layers.push(parsed);
+      if (parsed[3] >= 0.99) break;
+    }
+    cursor = cursor.parentElement;
+  }
+  let resolvedBg: [number, number, number] = [...baseRgb];
+  for (let i = layers.length - 1; i >= 0; i -= 1) {
+    resolvedBg = compositeOver(layers[i], resolvedBg);
+  }
+
+  const elStyle = getComputedStyle(el);
+  const fgParsed = parseCssRgba(elStyle.color);
+  let foregroundColor = light ? DEFAULT_LIGHT_FG : DEFAULT_DARK_FG;
+  if (fgParsed && fgParsed[3] > 0.05) {
+    const fgRgb = fgParsed[3] >= 0.99 ? [fgParsed[0], fgParsed[1], fgParsed[2]] : compositeOver(fgParsed, resolvedBg);
+    foregroundColor = `rgb(${fgRgb[0]}, ${fgRgb[1]}, ${fgRgb[2]})`;
+  }
+
+  const parsedRadius = parseFloat(elStyle.borderTopLeftRadius || elStyle.borderRadius || '999');
+  const cornerRadius = Number.isFinite(parsedRadius) && parsedRadius >= 0 ? parsedRadius : 999;
+  return {
+    backgroundColor: `rgb(${resolvedBg[0]}, ${resolvedBg[1]}, ${resolvedBg[2]})`,
+    foregroundColor,
+    cornerRadius,
+  };
+}
+
+/** Checks that the anchor button is visible, enabled, within viewport, and unobstructed at center + inset corners. */
+export function isElementTopmostForPasteOverlay(el: HTMLElement): { visible: boolean; rect?: DOMRect } {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return { visible: false };
+  }
+  if (document.visibilityState === 'hidden' || !el.isConnected) {
+    return { visible: false };
+  }
+  if ((el as HTMLButtonElement).disabled) {
+    return { visible: false };
+  }
+  const style = getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.05) {
+    return { visible: false };
+  }
+  const rect = el.getBoundingClientRect();
+  if (!Number.isFinite(rect.left) || !Number.isFinite(rect.top) || rect.width < 4 || rect.height < 4) {
+    return { visible: false };
+  }
+  const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+  const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+  if (rect.left < -1 || rect.top < -1 || rect.right > vw + 1 || rect.bottom > vh + 1) {
+    return { visible: false };
+  }
+
+  if (typeof document.elementFromPoint === 'function') {
+    const inset = Math.min(4, Math.max(1, Math.floor(Math.min(rect.width, rect.height) / 4)));
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const samplePoints: Array<[number, number]> = [
+      [cx, cy],
+      [rect.left + inset, rect.top + inset],
+      [rect.right - inset, rect.top + inset],
+      [rect.left + inset, rect.bottom - inset],
+      [rect.right - inset, rect.bottom - inset],
+    ];
+    for (const [px, py] of samplePoints) {
+      const hit = document.elementFromPoint(px, py);
+      if (!hit || (hit !== el && !el.contains(hit))) {
+        return { visible: false };
+      }
+    }
+  }
+  return { visible: true, rect };
+}
+
+/** Sync native UIPasteControl overlay geometry/state with multi-composer owner coordination and IPC deduplication. */
+export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promise<void> {
+  const ownerId = params.ownerId.trim();
+  if (!ownerId) return;
+  if (!params.visible || params.disabled) {
+    await hideIosPasteOverlay(ownerId);
+    return;
+  }
+  const rounded: NativePasteSyncParams = {
+    ...params,
+    ownerId,
+    x: Math.round(params.x * 100) / 100,
+    y: Math.round(params.y * 100) / 100,
+    width: Math.round(params.width * 100) / 100,
+    height: Math.round(params.height * 100) / 100,
+    cornerRadius: Math.round(params.cornerRadius * 100) / 100,
+  };
+  const key = JSON.stringify(rounded);
+  if (activeOwnerId === ownerId && lastSyncedKey === key) return;
+
+  const plugin = await getNativePasteControlPlugin();
+  if (!plugin) return;
+  activeOwnerId = ownerId;
+  lastSyncedKey = key;
+  try {
+    await plugin.syncOverlay(rounded);
+  } catch {
+    // Ignore transient native bridge errors
+  }
+}
+
+/**
+ * Hide the native UIPasteControl overlay. When `ownerId` is provided, hiding only applies
+ * if that composer currently owns (or nobody exclusively owns) the overlay.
+ */
+export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
+  if (ownerId !== undefined) {
+    if (activeOwnerId !== null && activeOwnerId !== ownerId) {
+      return;
+    }
+    if (activeOwnerId === null && lastSyncedKey === null) {
+      return;
+    }
+  } else if (activeOwnerId === null && lastSyncedKey === null) {
+    return;
+  }
+
+  activeOwnerId = null;
+  lastSyncedKey = null;
+  const plugin = await getNativePasteControlPlugin();
+  if (!plugin) return;
+  try {
+    await plugin.hideOverlay(ownerId !== undefined ? { ownerId } : {});
+  } catch {
+    // Ignore transient native bridge errors
+  }
+}
+
+/** Subscribe to `nativePaste` events from the native iOS UIPasteControl plugin. */
+export function subscribeIosNativePaste(
+  handler: (event: ParsedNativePasteEvent) => void,
+): () => void {
+  let disposed = false;
+  let listenerHandle: PluginListenerHandle | null = null;
+
+  void (async () => {
+    const plugin = await getNativePasteControlPlugin();
+    if (!plugin || disposed) return;
+    try {
+      const handle = await plugin.addListener('nativePaste', (raw) => {
+        if (disposed) return;
+        const parsed = parseNativePasteEvent(raw);
+        if (parsed) handler(parsed);
+      });
+      if (disposed) {
+        void handle.remove().catch(() => {});
+        return;
+      }
+      listenerHandle = handle;
+    } catch {
+      // Native paste listener unavailable
+    }
+  })();
+
+  return () => {
+    disposed = true;
+    if (listenerHandle) {
+      const handle = listenerHandle;
+      listenerHandle = null;
+      void handle.remove().catch(() => {});
+    }
+  };
+}
