@@ -436,6 +436,22 @@ describe('Qwen3-ASR mobile assets', () => {
     expect(iosInfoPlist).toContain('<string>audio</string>');
     expect(ios).toContain('enum TtsBackgroundLifecyclePolicy');
     expect(ios).toContain('allowWarmHold && audioSessionActive');
+    const stopRawPcmBody = ios.slice(
+      ios.indexOf('@objc public func stopRawPcmCapture(_ call: CAPPluginCall)'),
+      ios.indexOf('private func stopRawPcmCaptureOnMain('),
+    );
+    expect(stopRawPcmBody).toContain('deactivateSession: true');
+    expect(stopRawPcmBody).toContain('forceTeardown: true');
+    expect(stopRawPcmBody).toContain('allowWarmHold: false');
+    expect(stopRawPcmBody).not.toContain('isBackgrounded');
+    const stopSpeechBody = ios.slice(
+      ios.indexOf('@objc public func stop(_ call: CAPPluginCall)'),
+      ios.indexOf('private func endCapture('),
+    );
+    expect(stopSpeechBody).toContain('deactivateSession: true');
+    expect(stopSpeechBody).toContain('forceTeardown: true');
+    expect(stopSpeechBody).toContain('allowWarmHold: false');
+    expect(stopSpeechBody).not.toContain('isBackgrounded');
     const didEnterBackgroundBody = ios.slice(ios.indexOf('func didEnterBackground('), ios.indexOf('func engineConfigurationChanged('));
     expect(didEnterBackgroundBody).not.toContain('stopTtsPlaybackOnMain');
     const androidOnPauseBody = android.slice(android.indexOf('protected void handleOnPause()'), android.indexOf('protected void handleOnDestroy()'));

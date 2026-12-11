@@ -1068,6 +1068,129 @@ enum TtsAudioSessionReleasePolicy {
     }
 }
 
+enum VoiceCaptureTeardownPolicy {
+    static func shouldDeactivateAudioSessionOnCaptureStop(
+        hasPendingOrActiveTts: Bool,
+        hasOtherCapture: Bool
+    ) -> Bool {
+        !hasPendingOrActiveTts && !hasOtherCapture
+    }
+}
+
+/// Low-overhead single-monotonic-clock (`ProcessInfo.processInfo.systemUptime`) startup latency tracker
+/// measuring capture invocation -> first valid non-zero captured frame (excluding permission prompts).
+final class VoiceCaptureStartupMetrics {
+    enum Kind: String, Equatable {
+        case first
+        case afterRelease = "after_release"
+    }
+
+    struct Record: Equatable {
+        let seq: Int
+        let kind: Kind
+        let backend: String
+        let startupMs: Double
+        let excludedPromptMs: Double
+        let hadPermissionPrompt: Bool
+        let releaseGapMs: Double?
+    }
+
+    static let maxRecords = 16
+
+    private let lock = NSLock()
+    private var attemptActive = false
+    private var attemptStartUptime: TimeInterval = 0
+    private var excludedPromptSeconds: TimeInterval = 0
+    private var hadPermissionPrompt = false
+    private var firstValidFrameRecorded = false
+    private var lastReleasedUptime: TimeInterval?
+    private var recordingSeq = 0
+    private var records: [Record] = []
+
+    func beginAttempt(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        attemptActive = true
+        attemptStartUptime = now
+        excludedPromptSeconds = 0
+        hadPermissionPrompt = false
+        firstValidFrameRecorded = false
+        lock.unlock()
+    }
+
+    func excludePermissionPrompt(durationSeconds: TimeInterval) {
+        lock.lock()
+        if attemptActive && !firstValidFrameRecorded {
+            hadPermissionPrompt = true
+            if durationSeconds > 0 && durationSeconds.isFinite {
+                excludedPromptSeconds += durationSeconds
+            }
+        }
+        lock.unlock()
+    }
+
+    @discardableResult
+    func noteTapSamples(
+        _ samples: [Float],
+        backend: String,
+        now: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> Record? {
+        lock.lock()
+        guard attemptActive, !firstValidFrameRecorded else {
+            lock.unlock()
+            return nil
+        }
+        lock.unlock()
+
+        guard !samples.isEmpty, samples.contains(where: { $0 != 0 && $0.isFinite }) else {
+            return nil
+        }
+
+        lock.lock()
+        guard attemptActive, !firstValidFrameRecorded else {
+            lock.unlock()
+            return nil
+        }
+        firstValidFrameRecorded = true
+        recordingSeq += 1
+        let startupMs = max(0, (now - attemptStartUptime - excludedPromptSeconds) * 1000.0)
+        let releaseGapMs = lastReleasedUptime.map { max(0, (attemptStartUptime - $0) * 1000.0) }
+        let record = Record(
+            seq: recordingSeq,
+            kind: lastReleasedUptime == nil ? .first : .afterRelease,
+            backend: backend,
+            startupMs: startupMs,
+            excludedPromptMs: max(0, excludedPromptSeconds * 1000.0),
+            hadPermissionPrompt: hadPermissionPrompt,
+            releaseGapMs: releaseGapMs
+        )
+        records.append(record)
+        if records.count > Self.maxRecords {
+            records.removeFirst(records.count - Self.maxRecords)
+        }
+        lock.unlock()
+        return record
+    }
+
+    func markCaptureReleased(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.lock()
+        attemptActive = false
+        lastReleasedUptime = now
+        lock.unlock()
+    }
+
+    func cancelAttempt() {
+        lock.lock()
+        attemptActive = false
+        lock.unlock()
+    }
+
+    func snapshotRecords() -> [Record] {
+        lock.lock()
+        defer { lock.unlock() }
+        return records
+    }
+}
+
 enum TtsAudioPayloadValidationError: Error, Equatable {
     case empty
     case invalidBase64
@@ -2108,6 +2231,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     private let audioOwnerEpochLock = NSLock()
     private var audioOwnerEpoch: UInt64 = 0
+    private var ttsOwnsAudioSessionOnAudioQueue = false // audioQueue only
+    private let captureStartupMetrics = VoiceCaptureStartupMetrics()
     private let rawPcmStream = RawPcmCaptureStream()
     private var isRawPcmCaptureActive: Bool {
         rawPcmStream.activeOwner != 0
@@ -2429,7 +2554,17 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     private func deactivateAudioSessionOnAudioQueue() {
-        _ = audioSessionCoordinator.deactivateAudioSession()
+        let wasTts = ttsOwnsAudioSessionOnAudioQueue
+        ttsOwnsAudioSessionOnAudioQueue = false
+        let wasSessionActive = audioSessionCoordinator.audioSessionActive || audioSessionCoordinator.deactivationNeedsConfirm
+        let outcome = audioSessionCoordinator.deactivateAudioSession()
+        if outcome != .uncertainNeedsConfirm {
+            if wasSessionActive && !wasTts {
+                captureStartupMetrics.markCaptureReleased()
+            } else {
+                captureStartupMetrics.cancelAttempt()
+            }
+        }
     }
 
     private func invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: Bool = false) {
@@ -2481,6 +2616,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         cycleSessionFirst: Bool = false,
         preserveActiveTapOwnership: Bool = false
     ) throws {
+        ttsOwnsAudioSessionOnAudioQueue = false
         let session = AVAudioSession.sharedInstance()
         try resetStaleEngineAndConfigureSessionOnAudioQueue(
             session: session,
@@ -2619,6 +2755,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         activeRawPcmTapOwner = nil
         asrZeroWatchdog.clear()
         rawPcmZeroWatchdog.clear()
+        let wasTts = ttsOwnsAudioSessionOnAudioQueue
+        let wasSessionActive = audioSessionCoordinator.audioSessionActive || audioSessionCoordinator.deactivationNeedsConfirm
+        if deactivateSession {
+            ttsOwnsAudioSessionOnAudioQueue = false
+        }
         audioSessionCoordinator.stopCaptureAudio(
             deactivateSession: deactivateSession,
             forceTeardown: forceTeardown,
@@ -2636,6 +2777,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: audioSessionActive)
             }
         )
+        if deactivateSession && !audioSessionCoordinator.audioSessionActive && !audioSessionCoordinator.deactivationNeedsConfirm {
+            if wasSessionActive && !wasTts {
+                captureStartupMetrics.markCaptureReleased()
+            } else {
+                captureStartupMetrics.cancelAttempt()
+            }
+        }
     }
 
     @objc public func releaseAudioSession(_ call: CAPPluginCall) {
@@ -2738,6 +2886,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
             self.advanceAudioOwnerEpoch()
+            self.captureStartupMetrics.beginAttempt()
             let expectedCall = call
             self.startingCall = call
             let targetLanguage = Qwen3LanguageMapper.resolve(call.getString("language"))
@@ -2774,7 +2923,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 },
                 onSetupFailureTeardown: { [weak self] in
                     self?.settleStartingCall(errorMessage: "Offline speech model initialization failed")
-                    self?.endCapture(nil)
+                    self?.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
                 }
             )
             self.activeMainOwner = owner
@@ -2782,7 +2931,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 // Enqueue pre-fallback PCM strictly before live AVAudioEngine capture starts
                 // so initial words are decoded ahead of any newly captured mic audio.
                 self.coordinator.offerSamples(initialSamples, owner: owner) { [weak self] in
-                    self?.endCapture(nil)
+                    self?.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
                 }
             }
             let watchdog = DispatchWorkItem { [weak self, weak expectedCall] in
@@ -2790,7 +2939,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                       self.startingCall === expectedCall else { return }
                 self.settleStartingCall(errorMessage: "Offline speech microphone failed to start")
                 self.coordinator.cancelStartSetup(owner: owner)
-                self.endCapture(nil)
+                self.endCapture(nil, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
             }
             self.cancelWarmupWatchdog()
             self.warmupWatchdog = watchdog
@@ -3166,11 +3315,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
             self.advanceAudioOwnerEpoch()
+            self.captureStartupMetrics.beginAttempt()
             let startController = self.rawPcmStartController
             let (startToken, superseded) = startController.beginStart(call)
             superseded?.reject("Raw PCM capture superseded by new session")
 
-            let startOnAudioQueue = { [weak self] in
+            let startOnAudioQueue = { [weak self] (permissionPromptMs: Double?) in
                 guard let self = self else {
                     if let unsettled = startController.takePendingIfCurrent(token: startToken) {
                         DispatchQueue.main.async {
@@ -3225,7 +3375,15 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                                 activeRawPcmTapOwner: self.activeRawPcmTapOwner,
                                 activeAsrTapOwner: self.activeAsrTapOwner
                             ) {
-                                self.stopCaptureAudioOnAudioQueue(deactivateSession: false, forceTeardown: false)
+                                let hasOtherOwner =
+                                    startController.hasPendingStart
+                                    || self.ttsOwnsAudioSessionOnAudioQueue
+                                    || self.coordinator.hasActiveCapture
+                                self.stopCaptureAudioOnAudioQueue(
+                                    deactivateSession: !hasOtherOwner,
+                                    forceTeardown: !hasOtherOwner,
+                                    allowWarmHold: false
+                                )
                             }
                             return
                         }
@@ -3235,6 +3393,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                                 if let captureToken {
                                     result["captureToken"] = captureToken
                                 }
+                                if let permissionPromptMs, permissionPromptMs > 0 {
+                                    result["permissionPromptMs"] = permissionPromptMs
+                                }
                                 settled.resolve(result)
                             }
                         }
@@ -3243,7 +3404,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                             self.rawPcmStream.invalidateIfCurrent(owner: owner)
                         }
                         if self.activeAsrTapOwner == nil && (startedOwner == nil || self.activeRawPcmTapOwner == startedOwner) {
-                            self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true)
+                            self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false)
                         }
                         DispatchQueue.main.async {
                             self.finishRawPcmStartErrorOnMain(
@@ -3257,8 +3418,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             }
 
             let permission = AVAudioSession.sharedInstance().recordPermission
+            let promptStart = allowPrompt && permission == .undetermined ? ProcessInfo.processInfo.systemUptime : 0
             if allowPrompt && permission == .undetermined {
                 self.requestRecordPermission { [weak self] allowed in
+                    let promptSeconds = max(0, ProcessInfo.processInfo.systemUptime - promptStart)
+                    self?.captureStartupMetrics.excludePermissionPrompt(durationSeconds: promptSeconds)
                     guard let self = self else {
                         if let unsettled = startController.takePendingIfCurrent(token: startToken) {
                             DispatchQueue.main.async {
@@ -3284,10 +3448,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         )
                         return
                     }
-                    startOnAudioQueue()
+                    startOnAudioQueue(promptSeconds * 1000.0)
                 }
             } else {
-                startOnAudioQueue()
+                startOnAudioQueue(nil)
             }
         }
     }
@@ -3327,7 +3491,13 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
 
     @objc public func stopRawPcmCapture(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
-            self.stopRawPcmCaptureOnMain(call, deactivateSession: self.coordinator.isBackgrounded, flush: true)
+            self.stopRawPcmCaptureOnMain(
+                call,
+                deactivateSession: true,
+                flush: true,
+                forceTeardown: true,
+                allowWarmHold: false
+            )
         }
     }
 
@@ -3339,6 +3509,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         allowWarmHold: Bool = true
     ) {
         dispatchPrecondition(condition: .onQueue(.main))
+        let capturedEpoch = currentAudioOwnerEpochSnapshot()
         if let pending = rawPcmStartController.invalidateAndTakePending() {
             pending.reject("Raw PCM capture stopped before ready")
         }
@@ -3351,7 +3522,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 DispatchQueue.main.async { call?.resolve() }
                 return
             }
-            if RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
+            let skipStaleAudioStop = capturedOwner == 0 && (
+                self.ttsOwnsAudioSessionOnAudioQueue
+                || self.rawPcmStartController.hasPendingStart
+                || self.currentAudioOwnerEpochSnapshot() > capturedEpoch
+            )
+            if !skipStaleAudioStop && RawPcmCaptureLifecyclePolicy.shouldStopAudioOnRawPcmStop(
                 activeAsrTapOwner: self.activeAsrTapOwner,
                 activeRawPcmTapOwner: self.activeRawPcmTapOwner,
                 capturedOwner: capturedOwner
@@ -3440,7 +3616,16 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 let ownsTap = (kind == .rawPcm && self.activeRawPcmTapOwner == owner)
                     || (kind == .asr && self.activeAsrTapOwner == owner)
                 if ownsTap {
-                    self.stopCaptureAudioOnAudioQueue(deactivateSession: false, forceTeardown: false)
+                    let hasOtherOwner =
+                        self.rawPcmStartController.hasPendingStart
+                        || self.ttsOwnsAudioSessionOnAudioQueue
+                        || (kind == .rawPcm && (self.coordinator.hasActiveCapture || self.activeAsrTapOwner != nil))
+                        || (kind == .asr && (self.isRawPcmCaptureActive || self.activeRawPcmTapOwner != nil))
+                    self.stopCaptureAudioOnAudioQueue(
+                        deactivateSession: !hasOtherOwner,
+                        forceTeardown: !hasOtherOwner,
+                        allowWarmHold: false
+                    )
                 }
             },
             failActiveCapture: { detail in
@@ -3520,9 +3705,16 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             return
         }
         let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono)
-        if let samples,
-           case .triggerRebuild(let attempt) = rawPcmZeroWatchdog.observe(samples: samples, owner: owner) {
-            scheduleZeroPcmRebuildOnAudioQueue(kind: .rawPcm, owner: owner, attempt: attempt)
+        if let samples {
+            if case .triggerRebuild(let attempt) = rawPcmZeroWatchdog.observe(samples: samples, owner: owner) {
+                scheduleZeroPcmRebuildOnAudioQueue(kind: .rawPcm, owner: owner, attempt: attempt)
+            } else if let metric = captureStartupMetrics.noteTapSamples(samples, backend: "raw_pcm") {
+                let gapText = metric.releaseGapMs.map { String(format: ", gapMs=%.1f", $0) } ?? ""
+                CAPLog.print(String(
+                    format: "[StreamingSpeech] startup_latency seq=%d kind=%@ backend=%@ startupMs=%.1f promptMs=%.1f%@",
+                    metric.seq, metric.kind.rawValue, metric.backend, metric.startupMs, metric.excludedPromptMs, gapText
+                ))
+            }
         }
         let captureToken = rawPcmStream.captureToken(for: owner)
         rawPcmStream.finishCallback(owner: owner, samples: samples) { [weak self] chunks in
@@ -3567,6 +3759,12 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             let samples = Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
             if case .triggerRebuild(let attempt) = asrZeroWatchdog.observe(samples: samples, owner: owner) {
                 scheduleZeroPcmRebuildOnAudioQueue(kind: .asr, owner: owner, attempt: attempt)
+            } else if let metric = captureStartupMetrics.noteTapSamples(samples, backend: "asr") {
+                let gapText = metric.releaseGapMs.map { String(format: ", gapMs=%.1f", $0) } ?? ""
+                CAPLog.print(String(
+                    format: "[StreamingSpeech] startup_latency seq=%d kind=%@ backend=%@ startupMs=%.1f promptMs=%.1f%@",
+                    metric.seq, metric.kind.rawValue, metric.backend, metric.startupMs, metric.excludedPromptMs, gapText
+                ))
             }
             return .samples(samples)
         }
@@ -3820,15 +4018,23 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     @objc public func stop(_ call: CAPPluginCall) {
         DispatchQueue.main.async {
-            // Keep AVAudioSession warm briefly in foreground so consecutive presses start immediately;
-            // backgrounding, audio interruptions, and the idle timer deactivate the session cleanly.
-            self.endCapture(call, deactivateSession: self.coordinator.isBackgrounded)
+            let hasCaptureToStop =
+                self.activeMainOwner != 0
+                || self.startingCall != nil
+                || self.coordinator.hasActiveCapture
+            if !hasCaptureToStop && (self.isTtsPlaybackActiveOnMain || self.ttsGraceTracker.isActive()) {
+                call.resolve()
+                return
+            }
+            // Destroy recording engine and deactivate AVAudioSession immediately on stop/send/cancel.
+            self.endCapture(call, deactivateSession: true, forceTeardown: true, allowWarmHold: false)
         }
     }
     // Capture teardown dispatches CoreAudio/AVAudioSession work off main onto audioQueue;
     // serial decoder flush still precedes .stopped emission and stop() resolution.
     private func endCapture(_ call: CAPPluginCall?, deactivateSession: Bool = true, forceTeardown: Bool = false, allowWarmHold: Bool = true) {
         cancelWarmupWatchdog()
+        let hadAsrCaptureOnMain = activeMainOwner != 0 || startingCall != nil || coordinator.hasActiveCapture
         activeMainOwner = 0
         if !isRawPcmCaptureActive && !rawPcmStartController.hasPendingStart {
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(false)
@@ -3843,6 +4049,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             stopAudio: {
                 audioQueue.async { [weak self] in
                     guard let self = self else { return }
+                    if !hadAsrCaptureOnMain && self.ttsOwnsAudioSessionOnAudioQueue {
+                        return
+                    }
                     guard RawPcmCaptureLifecyclePolicy.shouldStopAudioOnAsrEndCapture(
                         activeRawPcmTapOwner: self.activeRawPcmTapOwner,
                         isRawPcmCaptureActive: self.isRawPcmCaptureActive,
@@ -3942,6 +4151,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playback, mode: .default, options: [])
         try session.setActive(true)
+        ttsOwnsAudioSessionOnAudioQueue = true
         markAudioSessionActivatedOnAudioQueue()
     }
 

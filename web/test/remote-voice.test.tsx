@@ -9383,4 +9383,168 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
     }
   });
+
+  it('releases native raw PCM capture immediately on send/abort before WS handshake settles and tracks first vs post-release non-zero latency', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-11T10:30:00.000Z'));
+    VoiceInput.clearVoiceStartupLatencyHistory();
+    const prevStartRaw = streamingBridge.startRawPcmCapture;
+    const prevStopRaw = streamingBridge.stopRawPcmCapture;
+    const prevStartWithoutPrompt = streamingBridge.startRawPcmCaptureWithoutPrompt;
+    let ticketResolver: ((v: { ticket: string }) => void) | null = null;
+    try {
+      const fakeAudio = setupFakeWebAudio({ sampleRate: 16_000 });
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available' },
+              { name: 'checkPermissions' },
+              { name: 'requestPermissions' },
+              { name: 'startRawPcmCapture' },
+              { name: 'startRawPcmCaptureWithoutPrompt' },
+              { name: 'stopRawPcmCapture' },
+            ],
+          },
+        ],
+      });
+      const tokensPassed: Array<string | undefined> = [];
+      let stopRawCalls = 0;
+      const startRawPcmCapture = vi.fn(async (opts?: { captureToken?: string }) => {
+        tokensPassed.push(opts?.captureToken);
+        return { owner: tokensPassed.length, captureToken: opts?.captureToken };
+      });
+      const stopRawPcmCapture = vi.fn(async () => {
+        stopRawCalls += 1;
+      });
+      streamingBridge.startRawPcmCapture = startRawPcmCapture;
+      streamingBridge.startRawPcmCaptureWithoutPrompt = startRawPcmCapture;
+      streamingBridge.stopRawPcmCapture = stopRawPcmCapture;
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-raw',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-raw',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      apiMocks.fetchRemoteVoiceProviders.mockResolvedValue({
+        providers: [{
+          deviceId: 'm3-raw',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementation(() => new Promise<{ ticket: string }>((res) => {
+        ticketResolver = res;
+      }));
+      await probeRemoteMicPermission();
+      markNativeRawPcmPermissionKnownGranted(true);
+      FakeWebSocket.instances.length = 0;
+
+      // 1. Hold starts -> all-zero rawPcmChunk must NOT record latency; non-zero chunk records 'first'.
+      VoiceInput.markVoicePressTimestamp();
+      const start1P = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(20);
+      expect(startRawPcmCapture).toHaveBeenCalledTimes(1);
+      const tok1 = tokensPassed[0]!;
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([0, 0, 0, 0])),
+        level: 0,
+        owner: 1,
+        captureToken: tok1,
+      });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toEqual([]);
+
+      await vi.advanceTimersByTimeAsync(25);
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([0, 120, -120, 0])),
+        level: 0.25,
+        owner: 1,
+        captureToken: tok1,
+      });
+      const h1 = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(h1).toHaveLength(1);
+      expect(h1[0]!.kind).toBe('first');
+      expect(h1[0]!.backend).toBe('remote_native_raw_pcm');
+
+      // Release to SEND while fetchTicket is STILL pending (WS handshake never opened!):
+      // stopRawPcmCapture MUST run immediately without waiting for WS upload/ready/transcription!
+      const stop1P = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(stopRawCalls).toBe(1);
+      expect(FakeWebSocket.instances).toHaveLength(0);
+
+      // Abort/settle ticket so stop1P settles cleanly.
+      ticketResolver?.({ ticket: 't-late' });
+      await vi.advanceTimersByTimeAsync(20);
+      const ws1 = FakeWebSocket.instances[0];
+      if (ws1) {
+        ws1.emitOpen();
+        const s1 = JSON.parse(ws1.sent[0]!) as { sessionId: string };
+        ws1.emitMessage({ type: 'voice.session.ready', sessionId: s1.sessionId });
+        await vi.advanceTimersByTimeAsync(10);
+        ws1.emitMessage({ type: 'voice.session.end', sessionId: s1.sessionId });
+      }
+      await stop1P;
+      await start1P;
+
+      // 2. Subsequent press after full release -> records 'after_release', and abort before WS handshake stops mic immediately.
+      await vi.advanceTimersByTimeAsync(180);
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementation(() => new Promise<{ ticket: string }>((res) => {
+        ticketResolver = res;
+      }));
+      VoiceInput.markVoicePressTimestamp();
+      const start2P = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(30);
+      expect(startRawPcmCapture).toHaveBeenCalledTimes(2);
+      const tok2 = tokensPassed[1]!;
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([50, -50])),
+        level: 0.15,
+        owner: 2,
+        captureToken: tok2,
+      });
+      const h2 = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(h2).toHaveLength(2);
+      expect(h2[1]!.kind).toBe('after_release');
+      expect(h2[1]!.releaseGapMs).toBeGreaterThanOrEqual(150);
+
+      await VoiceInput.stopListening({ abort: true });
+      expect(stopRawCalls).toBe(2);
+      await start2P;
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+    } finally {
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      cancelRemoteVoiceCapturePrime();
+      clearPendingRemoteNativeMicRelease();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      resetRemoteVoiceClientForTesting();
+      if (prevStartRaw === undefined) delete (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+      else (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture = prevStartRaw;
+      if (prevStopRaw === undefined) delete (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+      else (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture = prevStopRaw;
+      if (prevStartWithoutPrompt === undefined) delete (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
+      vi.useRealTimers();
+    }
+  });
 });

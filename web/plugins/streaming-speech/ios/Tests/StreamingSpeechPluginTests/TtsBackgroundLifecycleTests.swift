@@ -519,4 +519,113 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
             )
         )
     }
+
+    func testForegroundCaptureStopDeactivatesImmediatelyWithoutWarmHoldAndSupportsConsecutiveAndDuplicateStops() {
+        let queue = DispatchQueue(label: "test.streaming-speech.audio.immediate-release")
+        let busyCode = 560_030_580
+        var hardwareActive = false
+        var setActiveCalls: [Bool] = []
+        var invalidateCalls = 0
+        var stopEngineCalls = 0
+
+        let coordinator = AudioSessionDeactivationCoordinator(
+            queue: queue,
+            warmHoldTimeout: 12.0,
+            isBusyErrorCode: busyCode,
+            deactivateSystemSession: {
+                setActiveCalls.append(false)
+                hardwareActive = false
+            },
+            onInvalidateEngine: {
+                invalidateCalls += 1
+            },
+            hasInstalledTap: { false }
+        )
+
+        queue.sync {
+            // 1. First recording: activate -> stop immediately with allowWarmHold=false -> must deactivate & destroy engine, zero warm hold.
+            hardwareActive = true
+            setActiveCalls.append(true)
+            coordinator.markActivated()
+            coordinator.stopCaptureAudio(
+                deactivateSession: true,
+                forceTeardown: true,
+                allowWarmHold: false,
+                removeTapIfNeeded: {},
+                stopRunningEngine: { stopEngineCalls += 1 }
+            )
+            XCTAssertFalse(hardwareActive)
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertFalse(coordinator.hasPendingWarmHold)
+            XCTAssertFalse(coordinator.warmHoldScheduledForTesting)
+            XCTAssertEqual(invalidateCalls, 1)
+            XCTAssertEqual(stopEngineCalls, 0)
+            XCTAssertEqual(setActiveCalls, [true, false])
+
+            // 2. Duplicate stop when already idle -> no extra deactivation, no warm hold.
+            coordinator.stopCaptureAudio(
+                deactivateSession: true,
+                forceTeardown: true,
+                allowWarmHold: false,
+                removeTapIfNeeded: {},
+                stopRunningEngine: { stopEngineCalls += 1 }
+            )
+            XCTAssertEqual(setActiveCalls, [true, false])
+            XCTAssertFalse(coordinator.warmHoldScheduledForTesting)
+
+            // 3. Second recording after full release -> reactivates cleanly and releases immediately on stop.
+            XCTAssertFalse(coordinator.audioSessionActive)
+            hardwareActive = true
+            setActiveCalls.append(true)
+            coordinator.markActivated()
+            coordinator.stopCaptureAudio(
+                deactivateSession: true,
+                forceTeardown: true,
+                allowWarmHold: false,
+                removeTapIfNeeded: {},
+                stopRunningEngine: { stopEngineCalls += 1 }
+            )
+            XCTAssertFalse(hardwareActive)
+            XCTAssertFalse(coordinator.audioSessionActive)
+            XCTAssertFalse(coordinator.hasPendingWarmHold)
+            XCTAssertFalse(coordinator.warmHoldScheduledForTesting)
+            XCTAssertEqual(setActiveCalls, [true, false, true, false])
+            XCTAssertEqual(invalidateCalls, 3)
+        }
+    }
+
+    func testVoiceCaptureStartupMetricsTracksMonotonicFirstAndAfterReleaseExcludingPromptsAndZeroFrames() {
+        let metrics = VoiceCaptureStartupMetrics()
+        metrics.beginAttempt(now: 10.0)
+        metrics.excludePermissionPrompt(durationSeconds: 1.75)
+
+        // All-zero buffers (stale RemoteIO) and empty buffers must NOT count as first valid frame.
+        XCTAssertNil(metrics.noteTapSamples([], backend: "raw_pcm", now: 11.76))
+        XCTAssertNil(metrics.noteTapSamples([0.0, 0.0, 0.0], backend: "raw_pcm", now: 11.78))
+
+        // First valid non-zero frame computes net latency excluding prompt.
+        let first = metrics.noteTapSamples([0.0, 0.004, -0.003], backend: "raw_pcm", now: 11.83)
+        XCTAssertEqual(first?.seq, 1)
+        XCTAssertEqual(first?.kind, .first)
+        XCTAssertEqual(first?.hadPermissionPrompt, true)
+        XCTAssertEqual(first?.excludedPromptMs ?? -1, 1750.0, accuracy: 0.01)
+        XCTAssertEqual(first?.startupMs ?? -1, 80.0, accuracy: 0.01)
+        XCTAssertNil(first?.releaseGapMs)
+
+        // Subsequent tap frames in the same recording short-circuit with zero additional records.
+        XCTAssertNil(metrics.noteTapSamples([0.1, -0.1], backend: "raw_pcm", now: 11.90))
+
+        // Release and second recording -> records .afterRelease with exact gap.
+        metrics.markCaptureReleased(now: 14.0)
+        metrics.beginAttempt(now: 14.2)
+        let second = metrics.noteTapSamples([0.02], backend: "asr", now: 14.265)
+        XCTAssertEqual(second?.seq, 2)
+        XCTAssertEqual(second?.kind, .afterRelease)
+        XCTAssertEqual(second?.backend, "asr")
+        XCTAssertEqual(second?.hadPermissionPrompt, false)
+        XCTAssertEqual(second?.excludedPromptMs ?? -1, 0.0, accuracy: 0.01)
+        XCTAssertEqual(second?.startupMs ?? -1, 65.0, accuracy: 0.01)
+        XCTAssertEqual(second?.releaseGapMs ?? -1, 200.0, accuracy: 0.01)
+        XCTAssertEqual(metrics.snapshotRecords().count, 2)
+    }
 }

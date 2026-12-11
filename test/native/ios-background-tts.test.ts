@@ -53,6 +53,8 @@ describe('iOS background & lock-screen TTS contract', () => {
     expect(policySlice).toContain('final class RawPcmChunkEncoder');
     expect(policySlice).toContain('RawPcmCaptureStream');
     expect(policySlice).toContain('TtsBackgroundLifecyclePolicy');
+    expect(policySlice).toContain('VoiceCaptureTeardownPolicy');
+    expect(policySlice).toContain('VoiceCaptureStartupMetrics');
     expect(policySlice).not.toMatch(/\b(import\s+UIKit|import\s+AVFoundation|import\s+Capacitor|CAPPlugin)\b/);
     const policyCodeOnly = policySlice
       .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -196,6 +198,29 @@ coordQueue.sync {
     require(!coord.audioSessionActive && !coord.deactivationNeedsConfirm, "deactivatedByBusy must clear active/confirm state")
     require(coordLogs.count == 1 && coordLogs[0].contains("isBusy"), "logMessage must receive coordinator diagnostic")
 }
+
+// 8. VoiceCaptureTeardownPolicy & VoiceCaptureStartupMetrics enforce immediate release and monotonic startup latency.
+require(
+    VoiceCaptureTeardownPolicy.shouldDeactivateAudioSessionOnCaptureStop(hasPendingOrActiveTts: false, hasOtherCapture: false),
+    "idle capture stop must deactivate session immediately"
+)
+require(
+    !VoiceCaptureTeardownPolicy.shouldDeactivateAudioSessionOnCaptureStop(hasPendingOrActiveTts: true, hasOtherCapture: false),
+    "active TTS must not be deactivated by stale capture stop"
+)
+let startupMetrics = VoiceCaptureStartupMetrics()
+startupMetrics.beginAttempt(now: 100.0)
+startupMetrics.excludePermissionPrompt(durationSeconds: 2.5)
+require(startupMetrics.noteTapSamples([0, 0, 0], backend: "raw_pcm", now: 102.52) == nil, "all-zero buffer must not count as first valid frame")
+let firstRec = startupMetrics.noteTapSamples([0, 0.01, -0.02], backend: "raw_pcm", now: 102.60)
+require(firstRec?.seq == 1 && firstRec?.kind == .first, "first valid non-zero frame must record .first")
+require(abs((firstRec?.startupMs ?? 0) - 100.0) < 0.01, "permission prompt duration must be excluded")
+require(startupMetrics.noteTapSamples([0.05], backend: "raw_pcm", now: 102.70) == nil, "subsequent frames in same recording must short-circuit")
+startupMetrics.markCaptureReleased(now: 105.0)
+startupMetrics.beginAttempt(now: 105.25)
+let secondRec = startupMetrics.noteTapSamples([0.02], backend: "raw_pcm", now: 105.33)
+require(secondRec?.seq == 2 && secondRec?.kind == .afterRelease, "post-release capture must record .afterRelease")
+require(abs((secondRec?.releaseGapMs ?? 0) - 250.0) < 0.01, "releaseGapMs must track gap from prior full release")
 
 print("IOS_BACKGROUND_TTS_SWIFT:PASS")
 `,

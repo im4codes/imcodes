@@ -873,6 +873,8 @@ export function encodeInt16PcmToBase64(samples: Int16Array): string {
 
 export interface ActiveRemoteVoiceSessionHandle {
   stop: (abort?: boolean) => Promise<void>;
+  /** Stop local mic / native capture immediately while preserving buffered PCM for drain/fallback. */
+  stopCapture?: () => Promise<void>;
   /** Resolves as soon as local microphone / native capture hardware is released (before remote WS drain finishes). */
   micReleased?: Promise<void>;
 }
@@ -890,6 +892,8 @@ export interface PrimeRemoteVoiceCaptureOptions {
   onCaptureStarted?: () => void;
   /** Fired with live audio levels while pre-rolling before WS session adoption. */
   onLevel?: (level: number) => void;
+  /** Fired once on the first valid non-zero captured audio frame. */
+  onValidAudioFrame?: (info: { backend: 'remote_native_raw_pcm' | 'remote_web_audio'; permissionPromptMs?: number }) => void;
   /** Fired if pre-roll mic setup fails prior to adoption. */
   onError?: (reason: string, isPermissionDenied?: boolean) => void;
 }
@@ -915,6 +919,8 @@ export interface StartRemoteVoiceSessionOptions {
   resolveStartPayload?: () => StartRemoteVoiceSessionPayloadResolution;
   onResult: (text: string, isFinal: boolean) => void;
   onLevel?: (level: number) => void;
+  onValidAudioFrame?: (info: { backend: 'remote_native_raw_pcm' | 'remote_web_audio'; permissionPromptMs?: number }) => void;
+  onSessionCreated?: (handle: ActiveRemoteVoiceSessionHandle) => void;
   onCaptureStarted?: (handle: ActiveRemoteVoiceSessionHandle) => void;
   onEnd?: () => void;
   onError?: (code: string) => void;
@@ -965,8 +971,16 @@ interface NativeCaptureState {
   captureToken: string;
   minNativeOwner: number;
   nativeOwner?: number;
+  permissionPromptMs?: number;
   stopped?: boolean;
   drainingStop?: boolean;
+}
+
+function hasNonZeroInt16Sample(samples: Int16Array): boolean {
+  for (let i = 0; i < samples.length; i += 1) {
+    if (samples[i] !== 0) return true;
+  }
+  return false;
 }
 
 function createNativeCaptureState(bridge: NativeRawPcmCapture): NativeCaptureState {
@@ -1050,6 +1064,7 @@ interface PrimedRemoteVoiceCapture {
   sink: AudioFrameSink;
   onCaptureStarted: (() => void) | null;
   onLevel: ((level: number) => void) | null;
+  onValidAudioFrame?: ((info: { backend: 'remote_native_raw_pcm' | 'remote_web_audio'; permissionPromptMs?: number }) => void) | null;
   onError: ((reason: string, isPermissionDenied?: boolean) => void) | null;
   onAdoptedReady: ((prime: PrimedRemoteVoiceCapture) => void) | null;
   onAdoptedError: ((reason: string) => void) | null;
@@ -1187,6 +1202,10 @@ async function startNativeRawPcmCaptureWithTimeout(
         _highestObservedNativeRawPcmOwner = startResult.owner;
       }
     }
+    const promptMs = (startResult as { permissionPromptMs?: unknown } | void)?.permissionPromptMs;
+    if (typeof promptMs === 'number' && Number.isFinite(promptMs) && promptMs > 0) {
+      nativeState.permissionPromptMs = promptMs;
+    }
     return true;
   }
   if (!allowPrompt && typeof bridge.checkPermissions === 'function') {
@@ -1225,6 +1244,10 @@ async function startNativeRawPcmCaptureWithTimeout(
     if (startResult.owner > _highestObservedNativeRawPcmOwner) {
       _highestObservedNativeRawPcmOwner = startResult.owner;
     }
+  }
+  const promptMs = (startResult as { permissionPromptMs?: unknown } | void)?.permissionPromptMs;
+  if (typeof promptMs === 'number' && Number.isFinite(promptMs) && promptMs > 0) {
+    nativeState.permissionPromptMs = promptMs;
   }
   return true;
 }
@@ -1550,6 +1573,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
       if (options?.ownerToken !== undefined) _primedCapture.ownerToken = options.ownerToken;
       if (options?.onCaptureStarted) _primedCapture.onCaptureStarted = options.onCaptureStarted;
       if (options?.onLevel) _primedCapture.onLevel = options.onLevel;
+      if (options?.onValidAudioFrame) _primedCapture.onValidAudioFrame = options.onValidAudioFrame;
       if (options?.onError) _primedCapture.onError = options.onError;
       if (_primedCapture.captureReady) {
         _primedCapture.onCaptureStarted?.();
@@ -1572,11 +1596,25 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
     }
   };
 
+  let primeFirstValidFrameReported = false;
+  let primePromptMs = 0;
+
   const sink: AudioFrameSink = {
     active: true,
     onFrame: (level, samples) => {
       prime.lastLevel = level;
       prime.hasLevel = true;
+      if (!primeFirstValidFrameReported && hasNonZeroInt16Sample(samples)) {
+        primeFirstValidFrameReported = true;
+        const backend = prime.webAttempted ? 'remote_web_audio' : 'remote_native_raw_pcm';
+        const promptMs = backend === 'remote_native_raw_pcm'
+          ? (prime.native?.permissionPromptMs ?? 0)
+          : primePromptMs;
+        prime.onValidAudioFrame?.({
+          backend,
+          ...(promptMs > 0 ? { permissionPromptMs: promptMs } : {}),
+        });
+      }
       if (!prime.adopted) {
         prime.onLevel?.(level);
       }
@@ -1605,6 +1643,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
     sink,
     onCaptureStarted: options?.onCaptureStarted ?? null,
     onLevel: options?.onLevel ?? null,
+    onValidAudioFrame: options?.onValidAudioFrame ?? null,
     onError: options?.onError ?? null,
     onAdoptedReady: null,
     onAdoptedError: null,
@@ -1618,8 +1657,13 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
         return Promise.resolve(null);
       }
       prime.webAttempted = true;
+      const mayPromptWeb = !isWebMicPermissionKnownGranted() && typeof performance !== 'undefined';
+      const webPromptStart = mayPromptWeb ? performance.now() : 0;
       return acquireRemoteMicStream(nav!.mediaDevices, _preferredBuiltInMicDeviceId, () => !prime.cancelled)
         .then((acquired) => {
+          if (mayPromptWeb && typeof performance !== 'undefined') {
+            primePromptMs += Math.max(0, performance.now() - webPromptStart);
+          }
           recordRuntimeWebCaptureSuccess();
           void refreshWebMicPermissionFromQuery();
           if (_preferredBuiltInMicDeviceId === null) {
@@ -2096,7 +2140,6 @@ export async function startRemoteVoiceSession(
     if (directNativeRef) {
       pendingDirectNative = null;
       directNativeRef.sink.active = false;
-      void teardownNativeCapture(directNativeRef.state, false);
     }
 
     const cancelUnstartedPrime = (prime: PrimedRemoteVoiceCapture) => {
@@ -2143,7 +2186,7 @@ export async function startRemoteVoiceSession(
       activePrimeRef && (activePrimeRef.native || (!activePrimeRef.captureReady && !activePrimeRef.captureEnded && activePrimeRef.failedReason === null)),
     );
 
-    if (!primeHasNativePending && !nativeRef) {
+    if (!primeHasNativePending && !nativeRef && !directNativeRef) {
       if (activePrimeRef) {
         cancelUnstartedPrime(activePrimeRef);
       }
@@ -2160,6 +2203,9 @@ export async function startRemoteVoiceSession(
     }
 
     const drainTask = (async () => {
+      if (directNativeRef) {
+        await teardownNativeCapture(directNativeRef.state, false);
+      }
       if (activePrimeRef) {
         if (!activePrimeRef.captureReady && !activePrimeRef.captureEnded && activePrimeRef.failedReason === null) {
           activePrimeRef.stopOnReady = true;
@@ -2439,6 +2485,11 @@ export async function startRemoteVoiceSession(
 
   const handle: ActiveRemoteVoiceSessionHandle = {
     micReleased: micReleasedPromise,
+    stopCapture: async () => {
+      stoppedByCaller = true;
+      await stopCaptureBeforeDrain();
+      await micReleasedPromise;
+    },
     stop: async (abort = false) => {
       if (abort) {
         const nativeAbortDrain = cancelOrStopEarly();
@@ -2507,6 +2558,7 @@ export async function startRemoteVoiceSession(
   };
 
   try {
+    opts.onSessionCreated?.(handle);
     const nativeCapture = getNativeRawPcmCapture();
     const nav = typeof navigator !== 'undefined' ? navigator : undefined;
     const AC = getAudioContextConstructor();
@@ -2533,8 +2585,21 @@ export async function startRemoteVoiceSession(
       };
     }
 
+    let sessionFirstValidFrameReported = false;
+    let directWebPromptMs = 0;
     const onSessionFrame = (level: number, samples: Int16Array) => {
       if (cancelled) return;
+      if (!sessionFirstValidFrameReported && hasNonZeroInt16Sample(samples)) {
+        sessionFirstValidFrameReported = true;
+        const backend = activeNative || pendingDirectNative ? 'remote_native_raw_pcm' : 'remote_web_audio';
+        const promptMs = backend === 'remote_native_raw_pcm'
+          ? ((activeNative ?? pendingDirectNative?.state)?.permissionPromptMs ?? 0)
+          : directWebPromptMs;
+        opts.onValidAudioFrame?.({
+          backend,
+          ...(promptMs > 0 ? { permissionPromptMs: promptMs } : {}),
+        });
+      }
       opts.onLevel?.(level);
       enqueueSamples(samples);
       if (!terminated && !setupFailed) {
@@ -2580,12 +2645,17 @@ export async function startRemoteVoiceSession(
       if (_preferredBuiltInMicDeviceId === null) {
         void refreshPreferredBuiltInMicDeviceId();
       }
+      const mayPromptWeb = !isWebMicPermissionKnownGranted() && typeof performance !== 'undefined';
+      const webPromptStart = mayPromptWeb ? performance.now() : 0;
       return acquireRemoteMicStream(
         nav.mediaDevices,
         _preferredBuiltInMicDeviceId,
         () => !cancelled && !terminated && !setupFailed && !stoppedByCaller,
       )
         .then((acquired) => {
+          if (mayPromptWeb && typeof performance !== 'undefined') {
+            directWebPromptMs += Math.max(0, performance.now() - webPromptStart);
+          }
           recordRuntimeWebCaptureSuccess();
           void refreshWebMicPermissionFromQuery();
           if (_preferredBuiltInMicDeviceId === null) {

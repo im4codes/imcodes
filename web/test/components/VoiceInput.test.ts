@@ -4986,4 +4986,95 @@ describe('Web Mobile final drain', () => {
       (globalThis as any).Capacitor = origCap;
     }
   });
+
+  it('calls native stop immediately when released before listeningState started and records monotonic press-to-first-frame latency excluding prompts', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-11T10:00:00.000Z'));
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      };
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      streamingApi.available.mockResolvedValue({ available: true });
+      streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'prompt' });
+      const permGate = deferred<{ speechRecognition: string }>();
+      streamingApi.requestPermissions.mockImplementation(() => permGate.promise);
+      streamingApi.start.mockResolvedValue({});
+      streamingApi.stop.mockResolvedValue(undefined);
+
+      // 1. Start #1 triggers permission prompt (2000ms), then resolves start() BEFORE listeningState:'started'.
+      VoiceInput.markVoicePressTimestamp();
+      const start1P = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(2_000);
+      permGate.resolve({ speechRecognition: 'granted' });
+      await expect(start1P).resolves.toBe(true);
+      expect(streamingApi.start).toHaveBeenCalledTimes(1);
+
+      // Neither start() resolve, listeningState:'started', partialResults, nor audioLevel:0 counts as first valid frame.
+      listeners.listeningState?.({ status: 'started' });
+      listeners.partialResults?.({ matches: ['hello'], isFinal: false });
+      listeners.audioLevel?.({ level: 0 });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toEqual([]);
+
+      // First non-zero audioLevel at +45ms after prompt -> records 'first' with prompt excluded (~45ms).
+      await vi.advanceTimersByTimeAsync(45);
+      listeners.audioLevel?.({ level: 0.22 });
+      listeners.audioLevel?.({ level: 0.45 });
+      const firstHistory = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(firstHistory).toHaveLength(1);
+      expect(firstHistory[0]!.kind).toBe('first');
+      expect(firstHistory[0]!.backend).toBe('local_builtin');
+      expect(firstHistory[0]!.hadPermissionPrompt).toBe(true);
+      expect(firstHistory[0]!.excludedPromptMs).toBeGreaterThanOrEqual(1990);
+      expect(firstHistory[0]!.startupMs).toBeGreaterThanOrEqual(40);
+      expect(firstHistory[0]!.startupMs).toBeLessThan(150);
+      expect(firstHistory[0]!.releaseGapMs).toBeNull();
+
+      await VoiceInput.stopListening();
+      expect(streamingApi.stop).toHaveBeenCalledTimes(1);
+
+      // 2. Release before listeningState:'started' (after start() already invoked) still calls native stop()!
+      await vi.advanceTimersByTimeAsync(300);
+      streamingApi.available.mockResolvedValue({ available: true });
+      streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      const start2Gate = deferred<void>();
+      streamingApi.start.mockImplementationOnce(() => start2Gate.promise);
+      VoiceInput.markVoicePressTimestamp();
+      const start2P = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(1);
+      expect(streamingApi.start).toHaveBeenCalledTimes(2);
+      const stop2P = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(1);
+      start2Gate.resolve();
+      await stop2P;
+      await start2P;
+      expect(streamingApi.stop).toHaveBeenCalledTimes(2);
+
+      // 3. Second recording after full release records 'after_release' with releaseGapMs.
+      await vi.advanceTimersByTimeAsync(250);
+      streamingApi.start.mockResolvedValueOnce({});
+      VoiceInput.markVoicePressTimestamp();
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      await vi.advanceTimersByTimeAsync(35);
+      listeners.audioLevel?.({ level: 0.3 });
+      const secondHistory = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(secondHistory).toHaveLength(2);
+      expect(secondHistory[1]!.kind).toBe('after_release');
+      expect(secondHistory[1]!.hadPermissionPrompt).toBe(false);
+      expect(secondHistory[1]!.releaseGapMs).toBeGreaterThanOrEqual(240);
+      expect(secondHistory[1]!.startupMs).toBeGreaterThanOrEqual(30);
+      expect(secondHistory[1]!.startupMs).toBeLessThan(150);
+    } finally {
+      vi.useRealTimers();
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      vi.restoreAllMocks();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
 });

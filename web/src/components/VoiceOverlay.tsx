@@ -1891,6 +1891,12 @@ export function VoiceOverlay({
             if (!listeningRef.current
               && pendingFlushRef.current === null
               && stoppingTokenRef.current === null
+              && Object.prototype.hasOwnProperty.call(VoiceInput, 'markVoicePressTimestamp')) {
+              (VoiceInput as { markVoicePressTimestamp?: () => void }).markVoicePressTimestamp?.();
+            }
+            if (!listeningRef.current
+              && pendingFlushRef.current === null
+              && stoppingTokenRef.current === null
               && Object.prototype.hasOwnProperty.call(VoiceInput, 'primeVoiceGesture')
               && (
                 Object.prototype.hasOwnProperty.call(VoiceInput, 'needsVoiceOverlayPointerDownGesturePrime')
