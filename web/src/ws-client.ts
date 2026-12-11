@@ -763,6 +763,8 @@ export class WsClient {
   private machineTerminalRequestToId = new Map<string, string>();
   /** Bounded pending close intents queued when browser WS was disconnected. */
   private pendingMachineTerminalCloses = new Map<string, { terminalId: string; reason?: string }>();
+  /** IDs sent by flushPendingMachineTerminalCloses so out-of-panel storage cleanup avoids duplicate CLOSE frames. */
+  private recentlyFlushedMachineTerminalCloses = new Set<string>();
 
   constructor(
     baseUrl: string,
@@ -1709,7 +1711,7 @@ export class WsClient {
         this.machineTerminalRequestToId.delete(reqId);
       }
     }
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!this._connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
       if (this.pendingMachineTerminalCloses.size >= 32) {
         const oldest = this.pendingMachineTerminalCloses.keys().next().value;
         if (oldest) this.pendingMachineTerminalCloses.delete(oldest);
@@ -1737,6 +1739,13 @@ export class WsClient {
     }
   }
 
+  consumeFlushedMachineTerminalCloseIds(): string[] {
+    if (this.recentlyFlushedMachineTerminalCloses.size === 0) return [];
+    const ids = [...this.recentlyFlushedMachineTerminalCloses];
+    this.recentlyFlushedMachineTerminalCloses.clear();
+    return ids;
+  }
+
   private flushPendingMachineTerminalCloses(): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || this.pendingMachineTerminalCloses.size === 0) return;
     for (const [key, item] of [...this.pendingMachineTerminalCloses]) {
@@ -1747,6 +1756,7 @@ export class WsClient {
           ...(item.reason ? { reason: item.reason } : {}),
         }));
         this.pendingMachineTerminalCloses.delete(key);
+        this.recentlyFlushedMachineTerminalCloses.add(item.terminalId);
       } catch {
         break;
       }

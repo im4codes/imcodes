@@ -16,9 +16,11 @@ import type { MachineListItem } from '../../src/api/machines.js';
 import type { TerminalTransport } from '../../src/components/TerminalView.js';
 import {
   readMachineTerminalRecoveryClue,
+  readPendingMachineTerminalCloses,
   resolveMachineTerminalAccountScope,
   writeMachineTerminalRecoveryClue,
 } from '../../src/controlled-node-terminal.js';
+import { clearPendingMachineTerminalCloseDeliverers } from '../../src/machine-terminal-close-deliverer.js';
 
 let mockIsMobile = false;
 let mockPopupResult: Window | null = {} as Window;
@@ -206,6 +208,7 @@ describe('MachineTerminalPanel', () => {
   });
 
   afterEach(() => {
+    clearPendingMachineTerminalCloseDeliverers();
     vi.useRealTimers();
     cleanup();
     document.getElementById('splash')?.remove();
@@ -1422,5 +1425,77 @@ describe('MachineTerminalPanel', () => {
       expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Session ended');
     });
     expect(oldServerWs.attachMachineTerminal).not.toHaveBeenCalled();
+  });
+
+  it('delivers persisted offline explicit close when network recovers without ever remounting MachineTerminalPanel', async () => {
+    window.name = '';
+    window.sessionStorage.clear();
+    const reattachMachine: MachineListItem = {
+      ...makeMachine('srv-unmount-deliver', 'Unmount Close Box'),
+      capabilities: [MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY],
+    };
+
+    const ws = createFakeWs();
+    const { unmount } = render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-offline-unmount', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-offline-unmount"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => ws as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(ws.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const clientTid = (ws.openMachineTerminal.mock.calls[0][0] as { terminalId: string }).terminalId;
+
+    act(() => {
+      ws.emitMachineEvent(clientTid, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: clientTid,
+        sessionId: 'trm_unmount_offline',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 7777,
+        resumable: true,
+        resumed: false,
+      });
+    });
+
+    // Drop WS and explicitly unmount panel while offline; never remount MachineTerminalPanel!
+    act(() => {
+      ws.disconnect();
+      ws.emitSessionEvent({ type: 'session.event', event: 'disconnected', reason: 'network_lost' });
+    });
+    unmount();
+
+    const accountScope = resolveMachineTerminalAccountScope(null, 'usr-alpha');
+    expect(readPendingMachineTerminalCloses({
+      serverId: 'srv-unmount-deliver',
+      accountScope,
+    })).toHaveLength(1);
+    expect(ws.closeMachineTerminal).toHaveBeenCalledTimes(1); // called once on unmount while offline -> returned false
+    ws.closeMachineTerminal.mockClear();
+    ws.connect.mockClear();
+    ws.disconnect.mockClear();
+
+    // Browser regains connectivity while terminal panel stays unmounted -> out-of-panel deliverer
+    // reconnects, delivers CLOSE for the original daemon sessionId, clears storage, and tears down.
+    act(() => {
+      window.dispatchEvent(new Event('online'));
+    });
+
+    await waitFor(() => {
+      expect(ws.connect).toHaveBeenCalledTimes(1);
+      expect(ws.closeMachineTerminal).toHaveBeenCalledWith('trm_unmount_offline', 'panel_closed');
+    });
+    expect(readPendingMachineTerminalCloses({
+      serverId: 'srv-unmount-deliver',
+      accountScope,
+    })).toEqual([]);
+    expect(ws.disconnect).toHaveBeenCalledTimes(1);
   });
 });

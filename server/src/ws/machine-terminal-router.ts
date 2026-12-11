@@ -68,6 +68,7 @@ interface MachineTerminalSessionRoute {
   openedOnce: boolean;
   browserDetached: boolean;
   daemonDetached: boolean;
+  pendingAuthGeneration?: number;
   closeTimer?: ReturnType<typeof setTimeout>;
   exitedInfo?: {
     exitCode: number | null;
@@ -281,12 +282,18 @@ export class MachineTerminalRouter {
           this.sendError(socket, msg.terminalId, MACHINE_TERMINAL_ERROR.NOT_FOUND, 'terminal session not found');
           return true;
         }
-        if (route.state === 'authorizing' || route.state === 'closing' || route.state === 'exited') {
+        if (
+          route.state === 'authorizing'
+          || route.pendingAuthGeneration !== undefined
+          || route.state === 'closing'
+          || route.state === 'exited'
+        ) {
+          const awaitingAuth = route.state === 'authorizing' || route.pendingAuthGeneration !== undefined;
           this.sendError(
             socket,
             msg.terminalId,
-            route.state === 'authorizing' ? MACHINE_TERMINAL_ERROR.BUSY : MACHINE_TERMINAL_ERROR.NOT_FOUND,
-            route.state === 'authorizing' ? 'terminal session is authorizing' : 'terminal session is closing',
+            awaitingAuth ? MACHINE_TERMINAL_ERROR.BUSY : MACHINE_TERMINAL_ERROR.NOT_FOUND,
+            awaitingAuth ? 'terminal session is authorizing' : 'terminal session is closing',
           );
           return true;
         }
@@ -324,7 +331,12 @@ export class MachineTerminalRouter {
           this.sendError(socket, msg.terminalId, MACHINE_TERMINAL_ERROR.NOT_FOUND, 'terminal session not found');
           return true;
         }
-        if (route.state === 'authorizing' || route.state === 'closing' || route.state === 'exited') {
+        if (
+          route.state === 'authorizing'
+          || route.pendingAuthGeneration !== undefined
+          || route.state === 'closing'
+          || route.state === 'exited'
+        ) {
           return true;
         }
         route.cols = msg.cols;
@@ -459,7 +471,7 @@ export class MachineTerminalRouter {
     };
 
     if (msg.type === MACHINE_TERMINAL_MSG.OPENED) {
-      if (route.state === 'closing') {
+      if (route.state === 'closing' || route.pendingAuthGeneration !== undefined) {
         return true;
       }
       if (route.state === 'opening' || route.state === 'active') {
@@ -502,7 +514,12 @@ export class MachineTerminalRouter {
     }
 
     if (msg.type === MACHINE_TERMINAL_MSG.OUTPUT || msg.type === MACHINE_TERMINAL_MSG.SNAPSHOT) {
-      if (route.state === 'closing' || route.browserDetached || !route.socket) {
+      if (
+        route.state === 'closing'
+        || route.pendingAuthGeneration !== undefined
+        || route.browserDetached
+        || !route.socket
+      ) {
         return true;
       }
       if (this.getBrowserBufferedBytes(route.socket) >= this.browserBackpressureLimitBytes()) {
@@ -577,7 +594,12 @@ export class MachineTerminalRouter {
         this.removeSocketClientMapping(route);
         this.deleteRouteRecord(route);
       }
-      if (route.state !== 'closing' && !route.browserDetached && route.socket) {
+      if (
+        route.state !== 'closing'
+        && route.pendingAuthGeneration === undefined
+        && !route.browserDetached
+        && route.socket
+      ) {
         this.hooks.sendBrowser(route.socket, clientFrame);
       }
       this.audit('machine_terminal.daemon_error', {
@@ -790,11 +812,29 @@ export class MachineTerminalRouter {
     }
 
     const decision = await this.evaluateRevalidationAccess(userId);
+    const liveCandidate = candidateRoute ? this.routesByDaemonId.get(candidateRoute.daemonTerminalId) : undefined;
     if (!decision.allowed) {
-      if (candidateRoute) {
-        this.revokeRoute(candidateRoute, decision.code);
+      if (liveCandidate && liveCandidate === candidateRoute) {
+        this.revokeRoute(liveCandidate, decision.code);
       }
       this.sendError(socket, msg.terminalId, decision.code, 'terminal access denied', msg.requestId);
+      return;
+    }
+
+    if (candidateRoute && liveCandidate !== candidateRoute) {
+      this.sendError(socket, msg.terminalId, MACHINE_TERMINAL_ERROR.NOT_FOUND, 'terminal session not found', msg.requestId);
+      return;
+    }
+
+    const postAuthPending = this.findPendingCloseForUser(userId, msg.sessionId ?? msg.terminalId);
+    if (postAuthPending || (msg.sessionId && pendingClosesByServer.get(this.hooks.serverId())?.has(msg.sessionId))) {
+      this.sendError(
+        socket,
+        msg.terminalId,
+        MACHINE_TERMINAL_ERROR.NOT_FOUND,
+        'terminal session was closed',
+        msg.requestId,
+      );
       return;
     }
 
@@ -865,13 +905,17 @@ export class MachineTerminalRouter {
 
     const generation = this.hooks.daemonGeneration();
     if (candidateRoute) {
-      if (candidateRoute.state === 'closing') {
+      if (candidateRoute.state === 'closing' || candidateRoute.state === 'exited') {
         this.sendError(socket, msg.terminalId, MACHINE_TERMINAL_ERROR.NOT_FOUND, 'terminal session is closing', msg.requestId);
         return;
       }
       this.bindSocketToRoute(socket, msg.terminalId, candidateRoute, { keepDetachedState: false });
       candidateRoute.daemonGeneration = generation;
+      candidateRoute.pendingAuthGeneration = undefined;
       candidateRoute.daemonDetached = false;
+      if (candidateRoute.state === 'opening' && candidateRoute.openedOnce) {
+        candidateRoute.state = 'active';
+      }
       candidateRoute.cols = msg.cols;
       candidateRoute.rows = msg.rows;
       this.syncRetainedRoute(candidateRoute);
@@ -1019,10 +1063,10 @@ export class MachineTerminalRouter {
       if (existing) {
         if (existing.userId !== s.ownerId) continue;
         existing.daemonGeneration = generation;
-        existing.daemonDetached = false;
+        existing.daemonDetached = true;
+        existing.pendingAuthGeneration = generation;
         existing.openedOnce = true;
         existing.resumable = true;
-        if (existing.state === 'opening') existing.state = 'active';
         existing.shell = s.shell;
         existing.cols = s.cols;
         existing.rows = s.rows;
@@ -1036,6 +1080,7 @@ export class MachineTerminalRouter {
           userId: s.ownerId,
           socket: null,
           daemonGeneration: generation,
+          pendingAuthGeneration: generation,
           state: 'active',
           shell: s.shell,
           cols: s.cols,
@@ -1044,7 +1089,7 @@ export class MachineTerminalRouter {
           resumable: true,
           openedOnce: true,
           browserDetached: true,
-          daemonDetached: false,
+          daemonDetached: true,
         };
         this.routesByDaemonId.set(s.terminalId, adopted);
         this.syncRetainedRoute(adopted);
@@ -1239,10 +1284,31 @@ export class MachineTerminalRouter {
   private async revalidateAdoptedSyncUsers(generation: number, userIds: string[]): Promise<void> {
     for (const uid of userIds) {
       const outcome = await this.evaluateRevalidationAccess(uid);
-      if (outcome.allowed) continue;
+      if (!outcome.allowed) {
+        for (const route of [...this.routesByDaemonId.values()]) {
+          if (route.userId !== uid || route.daemonGeneration !== generation || route.state === 'exited') continue;
+          this.revokeRoute(route, outcome.code);
+        }
+        continue;
+      }
+      const daemonReady = this.hooks.daemonAvailable() && this.hooks.daemonGeneration() === generation;
       for (const route of [...this.routesByDaemonId.values()]) {
-        if (route.userId !== uid || route.daemonGeneration !== generation || route.state === 'exited') continue;
-        this.revokeRoute(route, outcome.code);
+        if (
+          route.userId !== uid
+          || route.daemonGeneration !== generation
+          || route.state === 'exited'
+          || route.state === 'closing'
+        ) {
+          continue;
+        }
+        if (route.pendingAuthGeneration === generation) {
+          route.pendingAuthGeneration = undefined;
+        }
+        route.daemonDetached = !daemonReady;
+        if (route.state === 'opening' && route.openedOnce) {
+          route.state = 'active';
+        }
+        this.syncRetainedRoute(route);
       }
     }
   }

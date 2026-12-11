@@ -1259,4 +1259,199 @@ describe('WsBridge controlled-node interactive terminal routing', () => {
 
     bridge2.dispose();
   });
+
+  it('gates SYNC-recovered routes until async revalidation settles (blocks INPUT/RESIZE/OUTPUT and revokes on denial)', async () => {
+    const serverId = `srv-sync-gate-${Math.random().toString(36).slice(2)}`;
+    const accessState: MockAccessState = {
+      ownerId: 'owner-1',
+      execEnabled: true,
+      shares: {},
+    };
+    const { db } = makeControlledDb(serverId, accessState);
+
+    let pendingRevalResolve: ((res: { allowed: true } | { allowed: false; code: 'target_forbidden' }) => void) | null = null;
+    let delayNextReval = false;
+    const daemonFrames: Array<{ msg: Record<string, unknown>; generation: number }> = [];
+    const browserFrames = new Map<MockWs, Array<Record<string, unknown>>>();
+    let daemonGeneration = 1;
+    let daemonAvailable = true;
+
+    const router = new MachineTerminalRouter({
+      serverId: () => serverId,
+      database: () => db,
+      daemonAvailable: () => daemonAvailable,
+      daemonSupportsTerminal: () => true,
+      daemonSupportsTerminalReattach: () => true,
+      daemonGeneration: () => daemonGeneration,
+      checkTerminalAccess: async () => {
+        if (delayNextReval) {
+          return await new Promise((resolve) => {
+            pendingRevalResolve = resolve;
+          });
+        }
+        return accessState.execEnabled ? { allowed: true } : { allowed: false, code: MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN };
+      },
+      sendDaemon: (msg, generation) => {
+        if (!daemonAvailable) return false;
+        daemonFrames.push({ msg, generation });
+        return true;
+      },
+      sendBrowser: (socket, msg) => {
+        const ws = socket as unknown as MockWs;
+        const list = browserFrames.get(ws) ?? [];
+        list.push(msg);
+        browserFrames.set(ws, list);
+      },
+    });
+    router.setDaemonGeneration(1);
+
+    const browser = new MockWs();
+    await router.handleBrowser(browser as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_gate_1',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+      requestId: 'req-open-gate',
+    });
+    const openMsg = daemonFrames.find((f) => f.msg.type === MACHINE_TERMINAL_MSG.OPEN)!;
+    const daemonTid = String(openMsg.msg.terminalId);
+    router.handleDaemon({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonTid,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+      requestId: 'req-open-gate',
+    }, 1);
+
+    // Daemon drops and reconnects while browser socket stays mapped; delay async revalidation on SYNC
+    router.suspendDaemonGeneration(1);
+    daemonFrames.length = 0;
+    browserFrames.set(browser, []);
+    daemonGeneration = 2;
+    router.setDaemonGeneration(2);
+    delayNextReval = true;
+
+    router.handleDaemon({
+      type: MACHINE_TERMINAL_MSG.SYNC,
+      sessions: [{
+        terminalId: daemonTid,
+        ownerId: 'owner-1',
+        shell: 'bash',
+        cols: 80,
+        rows: 24,
+        pid: 1234,
+      }],
+    }, 2);
+    await flushAsync();
+
+    // While revalidation is still pending: INPUT, RESIZE, and daemon OUTPUT/SNAPSHOT MUST NOT flow!
+    await router.handleBrowser(browser as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.INPUT,
+      terminalId: 'mt_gate_1',
+      data: encodeMachineTerminalBytes('whoami\n'),
+    });
+    await router.handleBrowser(browser as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.RESIZE,
+      terminalId: 'mt_gate_1',
+      cols: 120,
+      rows: 40,
+    });
+    router.handleDaemon({
+      type: MACHINE_TERMINAL_MSG.OUTPUT,
+      terminalId: daemonTid,
+      data: encodeMachineTerminalBytes('SECRET_BEFORE_REAUTH'),
+      seq: 2,
+    }, 2);
+
+    expect(daemonFrames.some((f) => f.msg.type === MACHINE_TERMINAL_MSG.INPUT || f.msg.type === MACHINE_TERMINAL_MSG.RESIZE)).toBe(false);
+    const pendingBrowserMsgs = browserFrames.get(browser) ?? [];
+    expect(pendingBrowserMsgs.some((m) => m.type === MACHINE_TERMINAL_MSG.OUTPUT)).toBe(false);
+    expect(pendingBrowserMsgs.some((m) => m.type === MACHINE_TERMINAL_MSG.ERROR && m.code === MACHINE_TERMINAL_ERROR.BUSY)).toBe(true);
+
+    // Also verify ATTACH stalls behind checkTerminalAccess before forwarding to daemon
+    const attachPromise = router.handleBrowser(browser as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.ATTACH,
+      terminalId: 'mt_gate_1',
+      sessionId: daemonTid,
+      cols: 120,
+      rows: 40,
+      afterSeq: 1,
+      requestId: 'req-att-gated',
+    });
+    await flushAsync();
+    expect(daemonFrames.some((f) => f.msg.type === MACHINE_TERMINAL_MSG.ATTACH)).toBe(false);
+
+    // Now deny revalidation -> route is revoked, CLOSE sent to daemon, ATTACH denied, nothing leaks
+    pendingRevalResolve!({ allowed: false, code: MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN });
+    // Release any delayed ATTACH revalidation check too with denial
+    pendingRevalResolve?.({ allowed: false, code: MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN });
+    await attachPromise;
+    await flushAsync();
+
+    expect(daemonFrames.some((f) => f.msg.type === MACHINE_TERMINAL_MSG.CLOSE && f.msg.terminalId === daemonTid)).toBe(true);
+    expect(daemonFrames.some((f) => f.msg.type === MACHINE_TERMINAL_MSG.ATTACH)).toBe(false);
+    expect((browserFrames.get(browser) ?? []).some((m) => (
+      m.type === MACHINE_TERMINAL_MSG.ERROR && m.code === MACHINE_TERMINAL_ERROR.TARGET_FORBIDDEN
+    ))).toBe(true);
+
+    // Now test positive path: second session unlocked ONLY after delayed revalidation allows
+    delayNextReval = false;
+    pendingRevalResolve = null;
+    daemonFrames.length = 0;
+    browserFrames.set(browser, []);
+
+    await router.handleBrowser(browser as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.OPEN,
+      terminalId: 'mt_gate_2',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+      requestId: 'req-open-gate-2',
+    });
+    const openMsg2 = daemonFrames.find((f) => f.msg.type === MACHINE_TERMINAL_MSG.OPEN)!;
+    const daemonTid2 = String(openMsg2.msg.terminalId);
+    router.handleDaemon({
+      type: MACHINE_TERMINAL_MSG.OPENED,
+      terminalId: daemonTid2,
+      shell: 'bash',
+      cols: 80,
+      rows: 24,
+      resumable: true,
+      requestId: 'req-open-gate-2',
+    }, 2);
+
+    router.suspendDaemonGeneration(2);
+    daemonFrames.length = 0;
+    browserFrames.set(browser, []);
+    daemonGeneration = 3;
+    router.setDaemonGeneration(3);
+    delayNextReval = true;
+    router.handleDaemon({
+      type: MACHINE_TERMINAL_MSG.SYNC,
+      sessions: [{
+        terminalId: daemonTid2,
+        ownerId: 'owner-1',
+        shell: 'bash',
+        cols: 80,
+        rows: 24,
+        pid: 5678,
+      }],
+    }, 3);
+    await flushAsync();
+
+    // Allow SYNC revalidation
+    pendingRevalResolve!({ allowed: true });
+    delayNextReval = false;
+    await flushAsync();
+
+    await router.handleBrowser(browser as never, 'owner-1', {
+      type: MACHINE_TERMINAL_MSG.INPUT,
+      terminalId: 'mt_gate_2',
+      data: encodeMachineTerminalBytes('echo ok\n'),
+    });
+    expect(daemonFrames.some((f) => f.msg.type === MACHINE_TERMINAL_MSG.INPUT && f.msg.terminalId === daemonTid2)).toBe(true);
+  });
 });

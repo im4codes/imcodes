@@ -327,6 +327,10 @@ import {
   readPersistedMachineTerminalState,
   writePersistedMachineTerminalState,
 } from './controlled-node-terminal.js';
+import {
+  clearPendingMachineTerminalCloseDeliverers,
+  registerAppWsForPendingMachineTerminalCloses,
+} from './machine-terminal-close-deliverer.js';
 import { RemoteDesktopWorkspace } from './components/RemoteDesktopWorkspace.js';
 import { RemoteDesktopWall, REMOTE_DESKTOP_WALL_WINDOW_ID } from './components/RemoteDesktopWall.js';
 import { RemoteDesktopGuestAccess } from './components/RemoteDesktopGuestAccess.js';
@@ -10175,6 +10179,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       accountUserId: selectedServerAccountUserId,
     });
     wsRef.current = ws;
+    const unregisterPendingTerminalCloses = registerAppWsForPendingMachineTerminalCloses({
+      ws,
+      serverId: targetServerId,
+      authUserId: auth.userId ?? null,
+      accountUserId: selectedServerAccountUserId,
+      baseUrl: auth.baseUrl,
+    });
     let hasOpenedMainSocket = false;
     // Test-only, opt-in via an explicit query param: lets the identity-over-lease
     // real-machine harness (test/perf/browser/identity-p2p.spec.mjs) call
@@ -11885,6 +11896,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       removeAppStateListener?.();
       unsub();
       unsubStats();
+      unregisterPendingTerminalCloses();
       ws.onLatency(null);
       ws.onPongLiveness?.(null);
       ws.disconnect();
@@ -11900,6 +11912,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       resubscribeTimersRef.current.clear();
     };
   }, [auth, selectedServerId, selectedShareTarget, selectedServerAccountUserId, selectedCompanionInvalidated, sharedHashRestorePending, requestP2pStatusWithCachedRunConfirmation, remoteDesktopConnectionManager]);
+
+  useEffect(() => {
+    const activeAuthUserId = auth?.userId ?? null;
+    return () => {
+      clearPendingMachineTerminalCloseDeliverers(activeAuthUserId);
+    };
+  }, [auth?.userId]);
 
   // Subscribe to terminal streams for process-backed sessions when connected.
   // Transport/SDK sessions have no PTY stream; their timeline updates are

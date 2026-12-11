@@ -516,12 +516,14 @@ impl MachineTerminalManager {
                 }
                 SessionSlot::Active(handle) => {
                     if handle.resumable {
-                        handle.attached_flag.store(false, Ordering::Release);
                         if let Ok(mut st) = handle.state.lock() {
                             st.attached = false;
+                            handle.attached_flag.store(false, Ordering::Release);
                             if let Some(flag) = st.active_replay_flag.take() {
                                 flag.store(false, Ordering::Release);
                             }
+                        } else {
+                            handle.attached_flag.store(false, Ordering::Release);
                         }
                     } else {
                         let _ = handle.close_tx.send(Some(reason.to_string()));
@@ -678,12 +680,14 @@ impl MachineTerminalManager {
                     let _ = cancel_tx.send(true);
                 }
                 SessionSlot::Active(handle) => {
-                    handle.attached_flag.store(false, Ordering::Release);
                     if let Ok(mut st) = handle.state.lock() {
                         st.attached = false;
+                        handle.attached_flag.store(false, Ordering::Release);
                         if let Some(flag) = st.active_replay_flag.take() {
                             flag.store(false, Ordering::Release);
                         }
+                    } else {
+                        handle.attached_flag.store(false, Ordering::Release);
                     }
                     let _ = handle.close_tx.send(Some(reason.to_string()));
                 }
@@ -1422,16 +1426,25 @@ impl MachineTerminalManager {
                             let Some((cur_gen, ctrl_tx, pty_tx_opt, cur_auth_rx)) =
                                 manager_reader.resolve_live_delivery(&out_tx_reader, &auth_rx_reader)
                             else {
-                                attached_flag_reader.store(false, Ordering::Release);
                                 if let Ok(mut st) = live_state_reader.lock() {
-                                    st.attached = false;
+                                    if st.attach_epoch == epoch
+                                        && (expected_sink_gen == 0
+                                            || st.attached_sink_gen == expected_sink_gen)
+                                    {
+                                        st.attached = false;
+                                        attached_flag_reader.store(false, Ordering::Release);
+                                    }
                                 }
                                 continue;
                             };
                             if expected_sink_gen != 0 && cur_gen != expected_sink_gen {
-                                attached_flag_reader.store(false, Ordering::Release);
                                 if let Ok(mut st) = live_state_reader.lock() {
-                                    st.attached = false;
+                                    if st.attach_epoch == epoch
+                                        && st.attached_sink_gen == expected_sink_gen
+                                    {
+                                        st.attached = false;
+                                        attached_flag_reader.store(false, Ordering::Release);
+                                    }
                                 }
                                 continue;
                             }
@@ -1472,18 +1485,30 @@ impl MachineTerminalManager {
                                         }
                                     }
                                     Err(ReserveError::Backpressure) => {
-                                        attached_flag_reader.store(false, Ordering::Release);
-                                        if let Ok(mut st) = live_state_reader.lock() {
-                                            st.attached = false;
+                                        let should_send_bp = if let Ok(mut st) = live_state_reader.lock() {
+                                            if st.attached
+                                                && st.attach_epoch == epoch
+                                                && st.attached_sink_gen == cur_gen
+                                            {
+                                                st.attached = false;
+                                                attached_flag_reader.store(false, Ordering::Release);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        };
+                                        if should_send_bp {
+                                            send_error(
+                                                &ctrl_tx,
+                                                &cur_auth_rx,
+                                                Some(&tid_out),
+                                                None,
+                                                "output_backpressure",
+                                                Some("terminal output backpressure limit exceeded"),
+                                            );
                                         }
-                                        send_error(
-                                            &ctrl_tx,
-                                            &cur_auth_rx,
-                                            Some(&tid_out),
-                                            None,
-                                            "output_backpressure",
-                                            Some("terminal output backpressure limit exceeded"),
-                                        );
                                     }
                                     Err(ReserveError::Detached) => continue,
                                     Err(ReserveError::Stopped) => break ReaderStopReason::Eof,
@@ -2073,7 +2098,8 @@ impl MachineTerminalManager {
                     let _ = handle.resizer.resize(cols, rows);
                 }
 
-                let (opened, epoch, replay_frames, sent_seq) = {
+                let replay_flag = Arc::new(AtomicBool::new(true));
+                let (epoch, replay_frames, sent_seq) = {
                     let mut st = handle.state.lock().unwrap();
                     if need_resize {
                         st.cols = cols;
@@ -2114,42 +2140,49 @@ impl MachineTerminalManager {
                     if let Some(ref req) = request_id {
                         opened["requestId"] = json!(req);
                     }
+                    // Enqueue OPENED while holding `st` lock so no stale replay worker
+                    // or live reader frame from another epoch can interleave around OPENED.
+                    if !send_terminal_frame(&ctrl_tx, pty_tx_opt.as_ref(), opened) {
+                        st.attached = false;
+                        handle.attached_flag.store(false, Ordering::Release);
+                        drop(st);
+                        self.outbound_gate.wake_all();
+                        return;
+                    }
                     if frames.is_empty() {
                         st.last_live_sent_seq = st.next_seq;
                         handle.attached_flag.store(true, Ordering::Release);
-                    }
-                    (opened, attach_epoch, frames, snapshot_seq)
-                };
-                self.outbound_gate.wake_all();
-
-                let send_ok = send_terminal_frame(&ctrl_tx, pty_tx_opt.as_ref(), opened);
-                if !send_ok {
-                    if let Ok(mut st) = handle.state.lock() {
-                        if st.attach_epoch == epoch {
-                            st.attached = false;
-                        }
-                    }
-                    handle.attached_flag.store(false, Ordering::Release);
-                    return;
-                }
-                if replay_frames.is_empty() {
-                    return;
-                }
-
-                let replay_flag = Arc::new(AtomicBool::new(true));
-                {
-                    let mut st = handle.state.lock().unwrap();
-                    if !st.attached || st.attach_epoch != epoch || st.attached_sink_gen != sink_gen {
+                        drop(st);
+                        self.outbound_gate.wake_all();
                         return;
                     }
                     st.active_replay_flag = Some(Arc::clone(&replay_flag));
-                }
+                    (attach_epoch, frames, snapshot_seq)
+                };
+                self.outbound_gate.wake_all();
 
                 let handle_replay = Arc::clone(&handle);
                 let gate_replay = Arc::clone(&self.outbound_gate);
                 let tid_replay = terminal_id.clone();
                 tokio::task::spawn_blocking(move || {
                     let never_stop = AtomicBool::new(false);
+                    let detach_if_owner = |send_bp: bool| -> bool {
+                        if let Ok(mut st) = handle_replay.state.lock() {
+                            if st.attach_epoch == epoch
+                                && st.attached_sink_gen == sink_gen
+                                && st
+                                    .active_replay_flag
+                                    .as_ref()
+                                    .is_some_and(|f| Arc::ptr_eq(f, &replay_flag))
+                            {
+                                st.attached = false;
+                                st.active_replay_flag = None;
+                                handle_replay.attached_flag.store(false, Ordering::Release);
+                                return send_bp;
+                            }
+                        }
+                        false
+                    };
                     let send_batch = |batch: Vec<Value>| -> Result<(), bool> {
                         for frame in batch {
                             if !replay_flag.load(Ordering::Acquire) || !*cur_auth_rx.borrow() {
@@ -2170,13 +2203,16 @@ impl MachineTerminalManager {
                                     Some(&replay_flag),
                                 ) {
                                     Ok(permit) => {
-                                        let still_valid = {
-                                            let st = handle_replay.state.lock().unwrap();
-                                            st.attached
-                                                && st.attach_epoch == epoch
-                                                && st.attached_sink_gen == sink_gen
-                                        };
-                                        if !still_valid || !replay_flag.load(Ordering::Acquire) {
+                                        let st = handle_replay.state.lock().unwrap();
+                                        let still_valid = st.attached
+                                            && st.attach_epoch == epoch
+                                            && st.attached_sink_gen == sink_gen
+                                            && replay_flag.load(Ordering::Acquire)
+                                            && st
+                                                .active_replay_flag
+                                                .as_ref()
+                                                .is_some_and(|f| Arc::ptr_eq(f, &replay_flag));
+                                        if !still_valid {
                                             return Err(false);
                                         }
                                         if pty_tx
@@ -2195,13 +2231,16 @@ impl MachineTerminalManager {
                                     }
                                 }
                             } else {
-                                let still_valid = {
-                                    let st = handle_replay.state.lock().unwrap();
-                                    st.attached
-                                        && st.attach_epoch == epoch
-                                        && st.attached_sink_gen == sink_gen
-                                };
-                                if !still_valid || !replay_flag.load(Ordering::Acquire) {
+                                let st = handle_replay.state.lock().unwrap();
+                                let still_valid = st.attached
+                                    && st.attach_epoch == epoch
+                                    && st.attached_sink_gen == sink_gen
+                                    && replay_flag.load(Ordering::Acquire)
+                                    && st
+                                        .active_replay_flag
+                                        .as_ref()
+                                        .is_some_and(|f| Arc::ptr_eq(f, &replay_flag));
+                                if !still_valid {
                                     return Err(false);
                                 }
                                 if ctrl_tx.send(frame).is_err() {
@@ -2213,14 +2252,7 @@ impl MachineTerminalManager {
                     };
 
                     if let Err(is_backpressure) = send_batch(replay_frames) {
-                        if let Ok(mut st) = handle_replay.state.lock() {
-                            if st.attach_epoch == epoch {
-                                st.attached = false;
-                                st.active_replay_flag = None;
-                            }
-                        }
-                        handle_replay.attached_flag.store(false, Ordering::Release);
-                        if is_backpressure {
+                        if detach_if_owner(is_backpressure) {
                             send_error(
                                 &ctrl_tx,
                                 &cur_auth_rx,
@@ -2241,6 +2273,10 @@ impl MachineTerminalManager {
                                 || st.attach_epoch != epoch
                                 || st.attached_sink_gen != sink_gen
                                 || !replay_flag.load(Ordering::Acquire)
+                                || !st
+                                    .active_replay_flag
+                                    .as_ref()
+                                    .is_some_and(|f| Arc::ptr_eq(f, &replay_flag))
                             {
                                 return;
                             }
@@ -2275,14 +2311,7 @@ impl MachineTerminalManager {
                         match catchup {
                             Ok((next_target, frames)) => {
                                 if let Err(is_backpressure) = send_batch(frames) {
-                                    if let Ok(mut st) = handle_replay.state.lock() {
-                                        if st.attach_epoch == epoch {
-                                            st.attached = false;
-                                            st.active_replay_flag = None;
-                                        }
-                                    }
-                                    handle_replay.attached_flag.store(false, Ordering::Release);
-                                    if is_backpressure {
+                                    if detach_if_owner(is_backpressure) {
                                         send_error(
                                             &ctrl_tx,
                                             &cur_auth_rx,
@@ -2297,21 +2326,16 @@ impl MachineTerminalManager {
                                 cur_sent_seq = next_target;
                             }
                             Err(()) => {
-                                if let Ok(mut st) = handle_replay.state.lock() {
-                                    if st.attach_epoch == epoch {
-                                        st.attached = false;
-                                        st.active_replay_flag = None;
-                                    }
+                                if detach_if_owner(true) {
+                                    send_error(
+                                        &ctrl_tx,
+                                        &cur_auth_rx,
+                                        Some(&tid_replay),
+                                        None,
+                                        "output_backpressure",
+                                        Some("replay ring overflowed during attach; session preserved"),
+                                    );
                                 }
-                                handle_replay.attached_flag.store(false, Ordering::Release);
-                                send_error(
-                                    &ctrl_tx,
-                                    &cur_auth_rx,
-                                    Some(&tid_replay),
-                                    None,
-                                    "output_backpressure",
-                                    Some("replay ring overflowed during attach; session preserved"),
-                                );
                                 return;
                             }
                         }
@@ -2324,6 +2348,10 @@ impl MachineTerminalManager {
                             && st.attach_epoch == epoch
                             && st.attached_sink_gen == sink_gen
                             && replay_flag.load(Ordering::Acquire)
+                            && st
+                                .active_replay_flag
+                                .as_ref()
+                                .is_some_and(|f| Arc::ptr_eq(f, &replay_flag))
                         {
                             if st.next_seq <= cur_sent_seq {
                                 st.last_live_sent_seq = st.next_seq;
@@ -2525,12 +2553,14 @@ impl MachineTerminalManager {
                 detached.store(true, Ordering::Release);
             }
             Some(SessionSlot::Active(handle)) if handle.resumable => {
-                handle.attached_flag.store(false, Ordering::Release);
                 if let Ok(mut st) = handle.state.lock() {
                     st.attached = false;
+                    handle.attached_flag.store(false, Ordering::Release);
                     if let Some(flag) = st.active_replay_flag.take() {
                         flag.store(false, Ordering::Release);
                     }
+                } else {
+                    handle.attached_flag.store(false, Ordering::Release);
                 }
                 self.outbound_gate.wake_all();
             }
@@ -2764,7 +2794,15 @@ impl MachineTerminalManager {
                 let _ = cancel_tx.send(true);
             }
             Some(SessionSlot::Active(handle)) => {
-                handle.attached_flag.store(false, Ordering::Release);
+                if let Ok(mut st) = handle.state.lock() {
+                    st.attached = false;
+                    handle.attached_flag.store(false, Ordering::Release);
+                    if let Some(flag) = st.active_replay_flag.take() {
+                        flag.store(false, Ordering::Release);
+                    }
+                } else {
+                    handle.attached_flag.store(false, Ordering::Release);
+                }
                 let _ = handle.close_tx.send(Some(reason));
                 self.outbound_gate.wake_all();
             }
@@ -7097,6 +7135,170 @@ mod tests {
         })
         .await
         .expect("interactive input after replay backpressure recovery");
+
+        mgr.close_all("test_done").await;
+    }
+
+    #[tokio::test]
+    async fn resumable_pty_superseding_attach_ignores_stale_replay_worker_cleanup() {
+        // Use a long backpressure timeout so epoch 1's replay worker blocks inside reserve_or_wait
+        // until woken/cancelled by epoch 2 attach, then let epoch 1 unwind AFTER epoch 2 is live.
+        let mgr = MachineTerminalManager::with_replay_limits(
+            512,
+            1024,
+            Duration::from_millis(600),
+            16 * 1024,
+            32 * 1024,
+        );
+        let (ctrl1_tx, mut ctrl1_rx) = mpsc::unbounded_channel();
+        let (pty1_tx, mut pty1_rx) = mpsc::unbounded_channel();
+        let ws_buf1 = Arc::new(AtomicUsize::new(0));
+        let (_auth1_tx, auth1_rx) = watch::channel(true);
+        mgr.on_ws_authenticated(ctrl1_tx.clone(), pty1_tx.clone(), Arc::clone(&ws_buf1), auth1_rx.clone())
+            .await;
+
+        mgr.dispatch(
+            "machine.terminal.open",
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "res-sup",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+                "resumable": true,
+                "ownerId": "usr-sup",
+                "requestId": "open-sup",
+            }),
+            ctrl1_tx.clone(),
+            auth1_rx.clone(),
+        )
+        .await;
+        let opened = recv_metered_until(&mut ctrl1_rx, &mut pty1_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["requestId"] == "open-sup"
+        })
+        .await;
+        let pid = opened["pid"].as_u64().unwrap();
+
+        mgr.detach_transport("browser_detached").await;
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-sup",
+                "data": BASE64.encode(b"printf 'SUP_PRE_OUTPUT_0123456789\\n'\n"),
+            }),
+            ctrl1_tx.clone(),
+            auth1_rx.clone(),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        // Grab handle directly so we can inspect attached_flag and next_seq deterministically
+        let handle = match mgr.sessions.lock().await.get("res-sup").cloned() {
+            Some(SessionSlot::Active(h)) => h,
+            _ => panic!("expected active resumable session"),
+        };
+        let cur_seq = { handle.state.lock().unwrap().next_seq };
+
+        // Epoch 1 attach starts on re-authenticated congested transport so replay worker blocks in reserve_or_wait
+        ws_buf1.store(900, Ordering::Release);
+        mgr.on_ws_authenticated(ctrl1_tx.clone(), pty1_tx.clone(), Arc::clone(&ws_buf1), auth1_rx.clone())
+            .await;
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-sup",
+                "ownerId": "usr-sup",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": 0,
+                "forceSnapshot": true,
+                "requestId": "att-epoch-1",
+            }),
+            ctrl1_tx.clone(),
+            auth1_rx.clone(),
+        )
+        .await;
+        let att1_open = recv_metered_until(&mut ctrl1_rx, &mut pty1_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-epoch-1"
+        })
+        .await;
+        assert_eq!(att1_open["attachEpoch"], 2);
+        // Yield briefly so epoch 1 spawn_blocking enters reserve_or_wait
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // While epoch 1 replay worker is still blocked, reconnect transport (sink 2) and issue epoch 2 attach with afterSeq = cur_seq (empty replay -> immediate live!)
+        let (ctrl2_tx, mut ctrl2_rx) = mpsc::unbounded_channel();
+        let (pty2_tx, mut pty2_rx) = mpsc::unbounded_channel();
+        let ws_buf2 = Arc::new(AtomicUsize::new(0));
+        let (_auth2_tx, auth2_rx) = watch::channel(true);
+        mgr.on_ws_authenticated(ctrl2_tx.clone(), pty2_tx.clone(), Arc::clone(&ws_buf2), auth2_rx.clone())
+            .await;
+
+        mgr.dispatch(
+            "machine.terminal.attach",
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "res-sup",
+                "ownerId": "usr-sup",
+                "cols": 80,
+                "rows": 24,
+                "afterSeq": cur_seq,
+                "requestId": "att-epoch-2",
+            }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+        let att2_open = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
+            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-epoch-2"
+        })
+        .await;
+        assert_eq!(att2_open["attachEpoch"], 3);
+
+        // Give superseded epoch 1 replay worker time to observe cancellation and exit
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            handle.attached_flag.load(Ordering::Acquire),
+            "stale epoch 1 worker cleanup must never clear epoch 2 attached_flag"
+        );
+        while let Ok(err) = ctrl2_rx.try_recv() {
+            assert_ne!(
+                err["type"], "machine.terminal.error",
+                "stale epoch 1 worker must not emit errors to epoch 2"
+            );
+        }
+
+        // Real PTY output after supersession must keep streaming live in exact order on epoch 2
+        mgr.dispatch(
+            "machine.terminal.input",
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "res-sup",
+                "data": BASE64.encode(b"printf 'LIVE_AFTER_SUPERSEDE=%s\\n' \"$$\"\n"),
+            }),
+            ctrl2_tx.clone(),
+            auth2_rx.clone(),
+        )
+        .await;
+        let mut live_out = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !live_out.contains(&format!("LIVE_AFTER_SUPERSEDE={pid}")) {
+                let frame = pty2_rx.recv().await.unwrap().payload;
+                assert_ne!(
+                    frame["type"], "machine.terminal.snapshot",
+                    "stale epoch 1 snapshot frames must never leak into epoch 2 sink"
+                );
+                if frame["type"] == "machine.terminal.output" {
+                    live_out.push_str(&String::from_utf8_lossy(
+                        &BASE64.decode(frame["data"].as_str().unwrap()).unwrap(),
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("live PTY output continued cleanly after epoch 1 supersession");
 
         mgr.close_all("test_done").await;
     }

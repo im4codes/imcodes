@@ -245,6 +245,7 @@ export interface PendingMachineTerminalCloseRecord {
   reason: string;
   serverId: string;
   accountScope: string;
+  accountUserId?: string | null;
   createdAt: number;
 }
 
@@ -283,6 +284,7 @@ export function recordPendingMachineTerminalClose(params: {
   reason: string;
   serverId: string;
   accountScope: string;
+  accountUserId?: string | null;
 }): void {
   if (typeof window === 'undefined' || !params.terminalId) return;
   try {
@@ -295,6 +297,7 @@ export function recordPendingMachineTerminalClose(params: {
       reason: params.reason,
       serverId: params.serverId,
       accountScope: params.accountScope,
+      ...(params.accountUserId !== undefined ? { accountUserId: params.accountUserId } : {}),
       createdAt: Date.now(),
     });
     const bounded = existing.slice(-MAX_PENDING_TERMINAL_CLOSES);
@@ -327,6 +330,73 @@ export function removePendingMachineTerminalClose(params: {
   } catch {
     // ignore
   }
+}
+
+export function doesPendingCloseScopeMatchAuthUser(
+  accountScope: string,
+  authUserId?: string | null,
+): boolean {
+  const uid = typeof authUserId === 'string' ? authUserId.trim() : '';
+  if (uid) {
+    return accountScope === `user:${uid}` || accountScope.startsWith(`${uid}:`);
+  }
+  return accountScope === 'primary' || accountScope.startsWith('companion:');
+}
+
+export function listPendingMachineTerminalCloseBucketsForAuthUser(
+  authUserId?: string | null,
+): Array<{
+  serverId: string;
+  accountScope: string;
+  accountUserId: string | null;
+  items: PendingMachineTerminalCloseRecord[];
+}> {
+  if (typeof window === 'undefined' || !window.sessionStorage) return [];
+  const prefix = `${MACHINE_TERMINAL_PENDING_CLOSE_PREFIX}:`;
+  const now = Date.now();
+  const buckets: Array<{
+    serverId: string;
+    accountScope: string;
+    accountUserId: string | null;
+    items: PendingMachineTerminalCloseRecord[];
+  }> = [];
+  try {
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const storageKey = window.sessionStorage.key(i);
+      if (!storageKey || !storageKey.startsWith(prefix)) continue;
+      const raw = window.sessionStorage.getItem(storageKey);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed) || parsed.length === 0) continue;
+      const valid = parsed.filter((item): item is PendingMachineTerminalCloseRecord => Boolean(
+        item
+        && typeof item.terminalId === 'string'
+        && item.terminalId.length > 0
+        && typeof item.reason === 'string'
+        && typeof item.serverId === 'string'
+        && item.serverId.length > 0
+        && typeof item.accountScope === 'string'
+        && item.accountScope.length > 0
+        && typeof item.createdAt === 'number'
+        && now - item.createdAt <= MACHINE_TERMINAL_CLUE_MAX_AGE_MS,
+      ));
+      if (valid.length === 0) continue;
+      const first = valid[0]!;
+      if (pendingCloseStorageKey(first.serverId, first.accountScope) !== storageKey) continue;
+      if (!doesPendingCloseScopeMatchAuthUser(first.accountScope, authUserId)) continue;
+      const scoped = valid.filter((item) => item.serverId === first.serverId && item.accountScope === first.accountScope);
+      if (scoped.length === 0) continue;
+      buckets.push({
+        serverId: first.serverId,
+        accountScope: first.accountScope,
+        accountUserId: typeof first.accountUserId === 'string' ? first.accountUserId : null,
+        items: scoped,
+      });
+    }
+  } catch {
+    return [];
+  }
+  return buckets;
 }
 
 export interface PersistedMachineTerminalTabRecord {

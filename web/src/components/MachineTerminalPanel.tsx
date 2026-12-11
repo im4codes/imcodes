@@ -25,6 +25,10 @@ import {
   writeMachineTerminalRecoveryClue,
 } from '../controlled-node-terminal.js';
 import { openMachineTerminalWindow } from '../machine-terminal-window.js';
+import {
+  disposePendingCloseDelivererIfEmpty,
+  handoffWsForPendingMachineTerminalCloses,
+} from '../machine-terminal-close-deliverer.js';
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { isNative } from '../native.js';
 import { WsClient } from '../ws-client.js';
@@ -315,6 +319,15 @@ export function MachineTerminalSession({
 
     const flushPendingCloses = () => {
       if (gen !== activeGenRef.current || !ws.connected) return;
+      const alreadyFlushed = (ws as { consumeFlushedMachineTerminalCloseIds?: () => string[] })
+        .consumeFlushedMachineTerminalCloseIds?.() ?? [];
+      for (const id of alreadyFlushed) {
+        removePendingMachineTerminalClose({
+          terminalId: id,
+          serverId: machine.serverId,
+          accountScope,
+        });
+      }
       const pending = readPendingMachineTerminalCloses({
         serverId: machine.serverId,
         accountScope,
@@ -328,6 +341,7 @@ export function MachineTerminalSession({
           });
         }
       }
+      disposePendingCloseDelivererIfEmpty(machine.serverId, accountScope);
     };
 
     const sendOrPersistClose = (reason: string) => {
@@ -340,6 +354,7 @@ export function MachineTerminalSession({
           reason,
           serverId: machine.serverId,
           accountScope,
+          accountUserId: machine.accountUserId ?? null,
         });
       }
     };
@@ -773,6 +788,7 @@ export function MachineTerminalSession({
       if (activeSessionRef.current?.terminalId === terminalId && activeSessionRef.current?.ws === ws) {
         activeSessionRef.current = null;
       }
+      let handedOffClose = false;
       if (!unloadingRef.current) {
         clearMachineTerminalRecoveryClue({
           recoveryKey,
@@ -780,13 +796,23 @@ export function MachineTerminalSession({
           accountScope,
         });
         sendOrPersistClose('panel_closed');
+        if (readPendingMachineTerminalCloses({ serverId: machine.serverId, accountScope }).length > 0) {
+          handedOffClose = handoffWsForPendingMachineTerminalCloses({
+            ws,
+            serverId: machine.serverId,
+            accountScope,
+            authUserId: authUserId ?? null,
+          });
+        }
       }
-      ws.disconnect();
+      if (!handedOffClose) {
+        ws.disconnect();
+      }
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
     };
-  }, [accountScope, initialClue, machine.accountUserId, machine.serverId, reattachCapable, recoveryKey, shell, generation, terminalId, wsFactory, maybeOpenOrAttach]);
+  }, [accountScope, authUserId, initialClue, machine.accountUserId, machine.serverId, reattachCapable, recoveryKey, shell, generation, terminalId, wsFactory, maybeOpenOrAttach]);
 
   // Refit xterm when switching back to an active tab
   useEffect(() => {

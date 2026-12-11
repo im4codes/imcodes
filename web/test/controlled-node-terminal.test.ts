@@ -18,8 +18,16 @@ import {
   createMachineTerminalId,
   hasMachineTerminalCapability,
   isValidMachineTerminalShell,
+  readPendingMachineTerminalCloses,
+  recordPendingMachineTerminalClose,
+  resolveMachineTerminalAccountScope,
   resolveMachineTerminalDisabledReason,
 } from '../src/controlled-node-terminal.js';
+import {
+  clearPendingMachineTerminalCloseDeliverers,
+  registerAppWsForPendingMachineTerminalCloses,
+  type PendingCloseWsLike,
+} from '../src/machine-terminal-close-deliverer.js';
 import {
   buildMachineTerminalWindowUrl,
   readMachineTerminalWindowParams,
@@ -366,5 +374,144 @@ describe('WsClient machine terminal transport', () => {
 
     orig.dispose();
     restored.dispose();
+  });
+
+  it('queues closeMachineTerminal on probing/unconnected WS, avoids duplicate CLOSE via WsClient flush, and drains cross-server pending closes on App WS within same account only', async () => {
+    window.sessionStorage.clear();
+    clearPendingMachineTerminalCloseDeliverers();
+
+    // 1. Disconnected/dropped WS (CONNECTING before 'open') must queue offline and avoid duplicate CLOSE on open
+    const client = new WsClient('http://localhost:8787', 'srv-probe');
+    client.connect();
+    await flushAsync();
+    // WebSocket is now in CONNECTING/pre-open state (_connected === false)
+    expect(client.connected).toBe(false);
+    expect(client.closeMachineTerminal('trm_probe_1', 'panel_closed')).toBe(false);
+
+    lastWs!.emit('open');
+    const closeCalls = lastWs!.send.mock.calls.filter((c) => {
+      const p = JSON.parse(String(c[0])) as { type?: string };
+      return p.type === MACHINE_TERMINAL_MSG.CLOSE;
+    });
+    expect(closeCalls).toHaveLength(1);
+    expect(client.consumeFlushedMachineTerminalCloseIds()).toEqual(['trm_probe_1']);
+    expect(client.consumeFlushedMachineTerminalCloseIds()).toEqual([]);
+    client.disconnect();
+
+    // 2. App-level out-of-panel delivery: isolated per account, flushes same server directly
+    // and uses bounded transient client for other servers of the same account
+    const scopeA = resolveMachineTerminalAccountScope(null, 'usr-a');
+    const scopeB = resolveMachineTerminalAccountScope(null, 'usr-b');
+    recordPendingMachineTerminalClose({
+      terminalId: 'trm_app_same',
+      reason: 'panel_closed',
+      serverId: 'srv-app-main',
+      accountScope: scopeA,
+      accountUserId: null,
+    });
+    recordPendingMachineTerminalClose({
+      terminalId: 'trm_other_srv',
+      reason: 'panel_closed',
+      serverId: 'srv-app-other',
+      accountScope: scopeA,
+      accountUserId: null,
+    });
+    recordPendingMachineTerminalClose({
+      terminalId: 'trm_acct_b',
+      reason: 'panel_closed',
+      serverId: 'srv-app-main',
+      accountScope: scopeB,
+      accountUserId: null,
+    });
+
+    const makeMockCloseWs = () => {
+      let isConnected = false;
+      const handlers = new Set<(msg: { type: string; event?: unknown; reason?: unknown }) => void>();
+      const ws: PendingCloseWsLike & {
+        emitConnected: () => void;
+        closeCalls: Array<{ terminalId: string; reason?: string }>;
+        disconnectCount: number;
+      } = {
+        closeCalls: [],
+        disconnectCount: 0,
+        get connected() {
+          return isConnected;
+        },
+        connect: () => {
+          isConnected = true;
+          for (const h of handlers) h({ type: 'session.event', event: 'connected' });
+        },
+        disconnect: () => {
+          isConnected = false;
+          ws.disconnectCount += 1;
+        },
+        closeMachineTerminal: (terminalId: string, reason?: string) => {
+          if (!isConnected) return false;
+          ws.closeCalls.push({ terminalId, reason });
+          return true;
+        },
+        onSessionMessage: (_s, fn) => {
+          handlers.add(fn);
+          return () => handlers.delete(fn);
+        },
+        emitConnected: () => {
+          isConnected = true;
+          for (const h of handlers) h({ type: 'session.event', event: 'connected' });
+        },
+      };
+      return ws;
+    };
+
+    // Account B App WS connected to srv-app-other must NEVER flush Account A pending closes on srv-app-other
+    // (nor Account A's close on srv-app-main), while still draining Account B's own cross-server close on srv-app-main.
+    const appWsB = makeMockCloseWs();
+    const transientBWs = makeMockCloseWs();
+    appWsB.emitConnected();
+    const unregisterB = registerAppWsForPendingMachineTerminalCloses({
+      ws: appWsB,
+      serverId: 'srv-app-other',
+      authUserId: 'usr-b',
+      baseUrl: 'http://localhost:8787',
+      createWs: () => transientBWs,
+    });
+    expect(appWsB.closeCalls).toEqual([]);
+    expect(transientBWs.closeCalls).toEqual([{ terminalId: 'trm_acct_b', reason: 'panel_closed' }]);
+    expect(readPendingMachineTerminalCloses({ serverId: 'srv-app-other', accountScope: scopeA })).toHaveLength(1);
+    expect(readPendingMachineTerminalCloses({ serverId: 'srv-app-main', accountScope: scopeA })).toHaveLength(1);
+    unregisterB();
+
+    // Record another Account B close on srv-app-main; Account A must NOT touch it!
+    recordPendingMachineTerminalClose({
+      terminalId: 'trm_acct_b_2',
+      reason: 'panel_closed',
+      serverId: 'srv-app-main',
+      accountScope: scopeB,
+      accountUserId: null,
+    });
+
+    // Account A App WS on srv-app-main drains BOTH srv-app-main directly AND srv-app-other via bounded transient client
+    const appWsA = makeMockCloseWs();
+    const transientOtherWs = makeMockCloseWs();
+    const createWsMock = vi.fn(() => transientOtherWs);
+    const unregisterA = registerAppWsForPendingMachineTerminalCloses({
+      ws: appWsA,
+      serverId: 'srv-app-main',
+      authUserId: 'usr-a',
+      baseUrl: 'http://localhost:8787',
+      createWs: createWsMock,
+    });
+    appWsA.emitConnected();
+
+    expect(appWsA.closeCalls).toEqual([{ terminalId: 'trm_app_same', reason: 'panel_closed' }]);
+    expect(createWsMock).toHaveBeenCalledWith('srv-app-other', null);
+    expect(transientOtherWs.closeCalls).toEqual([{ terminalId: 'trm_other_srv', reason: 'panel_closed' }]);
+    expect(transientOtherWs.disconnectCount).toBe(1);
+    expect(readPendingMachineTerminalCloses({ serverId: 'srv-app-main', accountScope: scopeA })).toEqual([]);
+    expect(readPendingMachineTerminalCloses({ serverId: 'srv-app-other', accountScope: scopeA })).toEqual([]);
+    // Account B's close on srv-app-main was NOT touched by Account A!
+    expect(readPendingMachineTerminalCloses({ serverId: 'srv-app-main', accountScope: scopeB })).toHaveLength(1);
+
+    unregisterA();
+    clearPendingMachineTerminalCloseDeliverers();
   });
 });
