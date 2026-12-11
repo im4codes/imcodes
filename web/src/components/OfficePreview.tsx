@@ -1816,7 +1816,6 @@ function OnlyOfficeEditorSlot({
     );
   }
 
-<<<<<<< HEAD
   return (
     <div
       ref={slotRootRef}
@@ -2518,9 +2517,9 @@ function OfficePreviewDocument({
       config: null,
       forceLocal: false,
     });
-    setMode('view');
+    updateMode('view');
     setOoRetryKey((k) => k + 1);
-  }, [cancelBackgroundRefresh, releaseTrackedSession]);
+  }, [cancelBackgroundRefresh, releaseTrackedSession, updateMode]);
 
   const isAuthDeniedConfigError = useCallback((err: unknown): { denied: boolean; msg: string } => {
     const status = err instanceof ApiError ? err.status : 0;

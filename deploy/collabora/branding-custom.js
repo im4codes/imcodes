@@ -674,6 +674,8 @@ var brandProductFAQURL = '';
 		}
 	}
 
+	if (typeof window.addEventListener !== 'function') return;
+
 	window.addEventListener('message', function(event) {
 		try {
 			if (!window.parent || window.parent === window || event.source !== window.parent) return;
