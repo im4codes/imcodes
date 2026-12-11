@@ -48,6 +48,8 @@ vi.mock('../src/pages/LoginPage.js', () => ({
 const { FloatingPanel } = await import('../src/components/FloatingPanel.js');
 const { MachineTerminalPanel } = await import('../src/components/MachineTerminalPanel.js');
 const { RemoteDesktopGuestAccess } = await import('../src/components/RemoteDesktopGuestAccess.js');
+const { RemoteDesktopMinimizedDock } = await import('../src/components/RemoteDesktopMinimizedDock.js');
+const { RemoteDesktopWall } = await import('../src/components/RemoteDesktopWall.js');
 
 function makeMachine(): MachineListItem {
   return {
@@ -219,6 +221,73 @@ describe('AI Desk / FloatingPanel / MachineTerminalPanel / GuestAccess real stac
     const guestOverlay = container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
     expect(guestOverlay).toBeTruthy();
     expect(Number(guestOverlay.style.zIndex)).toBeGreaterThan(floatingZ);
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUa });
+    }
+  });
+
+  it('keeps real minimized dock buttons above Enterprise-elevated mobile and desktop AI Desk while staying below GuestAccess, and raises wall on restore', () => {
+    const originalUa = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      const originRef = { current: null };
+      const restoreDock = vi.fn();
+      const restoreWall = vi.fn();
+      const focusWall = vi.fn();
+      const fakeManager = {
+        getWallSnapshot: () => ({ hosts: [] }),
+        subscribeWall: () => () => {},
+        stop: vi.fn(),
+      } as any;
+
+      const view = render(
+        <>
+          <FloatingPanel id="controlled-nodes" title="AI Desk" onClose={vi.fn()} zIndex={12010}>
+            <div>ai desk body</div>
+          </FloatingPanel>
+          <RemoteDesktopMinimizedDock
+            originRef={originRef}
+            zIndex={14030}
+            label="Remote Desktop · 1"
+            onRestore={restoreDock}
+          />
+          <RemoteDesktopWall
+            manager={fakeManager}
+            retainedHostKeys={new Set()}
+            minimized={true}
+            zIndex={12030}
+            dockZIndex={14030}
+            onRestore={restoreWall}
+            onFocus={focusWall}
+            onOpenHost={vi.fn()}
+            onHostKeysChange={vi.fn()}
+            onClose={vi.fn()}
+          />
+          <RemoteDesktopGuestAccess standalone={false} zIndex={20000} onExit={vi.fn()} />
+        </>,
+      );
+
+      const floatingZ = Number(screen.getByTestId('floating-panel-controlled-nodes').style.zIndex);
+      expect(floatingZ).toBe(14010);
+      const docks = Array.from(view.container.querySelectorAll('.remote-desktop-minimized-dock')) as HTMLButtonElement[];
+      expect(docks).toHaveLength(2);
+      for (const dock of docks) {
+        expect(Number(dock.style.zIndex)).toBeGreaterThan(floatingZ);
+        expect(Number(dock.style.zIndex)).toBeLessThan(20000);
+      }
+
+      fireEvent.click(docks[0]!);
+      fireEvent.click(docks[1]!);
+      expect(restoreDock).toHaveBeenCalledTimes(1);
+      expect(restoreWall).toHaveBeenCalledTimes(1);
+      expect(focusWall).toHaveBeenCalledTimes(1);
+
+      // Default un-elevated dock omits inline zIndex so CSS 10020 fallback stays intact.
+      view.rerender(
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Default Dock" onRestore={vi.fn()} />,
+      );
+      const defaultDock = view.container.querySelector('.remote-desktop-minimized-dock') as HTMLButtonElement;
+      expect(defaultDock.style.zIndex).toBe('');
     } finally {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUa });
     }

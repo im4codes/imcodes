@@ -30,6 +30,7 @@ import {
   DESKTOP_WINDOW_KINDS,
   getFrontmostSubSessionId,
   openSubIdsKey,
+  resolveMobileFloatingPanelZIndex,
   type DesktopWindowMeta,
 } from './window-stack.js';
 import {
@@ -10119,6 +10120,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // above the zIndex=9999 Enterprise Console overlay while preserving relative stack order.
     return enterpriseOverlayActive ? z + 5000 : z;
   }, [enterpriseOverlayActive, getDesktopWindowZIndex]);
+  const controlledNodesZIndex = getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100);
+  const effectiveControlledNodesZIndex = isMobile
+    ? resolveMobileFloatingPanelZIndex(controlledNodesZIndex)
+    : controlledNodesZIndex;
+  const remoteMinimizedDockZIndex = enterpriseOverlayActive || isMobile || effectiveControlledNodesZIndex >= 10000
+    ? Math.min(19990, Math.max(10020, effectiveControlledNodesZIndex + 20))
+    : undefined;
 
   const mobileRemoteSurfaceActive = isMobile
     && ((remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
@@ -19232,7 +19240,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onClose={closeControlledNodes}
           defaultW={860}
           defaultH={680}
-          zIndex={getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100)}
+          zIndex={controlledNodesZIndex}
           onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.controlledNodes)}
           className="controlled-nodes-floating-panel"
         >
@@ -19318,6 +19326,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               removeDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal);
             }}
             zIndex={getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.machineTerminal, isMobile ? 6530 : 5110)}
+            dockZIndex={remoteMinimizedDockZIndex}
             onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.machineTerminal)}
           />
         </Suspense>
@@ -19337,6 +19346,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             REMOTE_DESKTOP_WORKSPACE_WINDOW_ID,
             isMobile ? 7000 : 5110,
           )}
+          dockZIndex={remoteMinimizedDockZIndex}
           onFocus={() => bringDesktopWindowToFront(
             REMOTE_DESKTOP_WORKSPACE_WINDOW_ID,
           )}
@@ -19375,6 +19385,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           retainedHostKeys={new Set(remoteDesktopWorkspace.orderedHostKeys)}
           minimized={remoteDesktopWallMinimized}
           zIndex={getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.remoteDesktopWall, isMobile ? 7000 : 5105)}
+          dockZIndex={remoteMinimizedDockZIndex}
           onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.remoteDesktopWall)}
           onMinimize={() => setRemoteDesktopWallMinimized(true)}
           onRestore={() => setRemoteDesktopWallMinimized(false)}

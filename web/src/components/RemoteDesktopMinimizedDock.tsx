@@ -53,11 +53,13 @@ export function RemoteDesktopMinimizedDock({
   label,
   ariaLabel,
   originRef,
+  zIndex,
   onRestore,
 }: {
   label: string;
   ariaLabel?: string;
   originRef: RemoteDesktopMinimizeOriginRef;
+  zIndex?: number;
   onRestore(): void;
 }) {
   const dockRef = useRef<HTMLButtonElement | null>(null);
@@ -114,13 +116,20 @@ export function RemoteDesktopMinimizedDock({
     return () => { animation.onfinish = null; animation.oncancel = null; animation.cancel(); };
   }, [ghost]);
 
+  const dockStyle = position || zIndex !== undefined
+    ? {
+        ...(position ? { left: `${position.left}px`, top: `${position.top}px`, right: 'auto', bottom: 'auto' } : {}),
+        ...(zIndex !== undefined ? { zIndex } : {}),
+      }
+    : undefined;
+
   return (
     <>
       <button
         ref={dockRef}
         type="button"
         class="remote-desktop-minimized-dock"
-        style={position ? { left: `${position.left}px`, top: `${position.top}px`, right: 'auto', bottom: 'auto' } : undefined}
+        style={dockStyle}
         onClick={onRestore}
         aria-label={ariaLabel}
       >{label}</button>
@@ -129,7 +138,13 @@ export function RemoteDesktopMinimizedDock({
           ref={ghostRef}
           class="remote-desktop-minimize-ghost"
           aria-hidden="true"
-          style={{ left: `${ghost.left}px`, top: `${ghost.top}px`, width: `${ghost.width}px`, height: `${ghost.height}px` }}
+          style={{
+            left: `${ghost.left}px`,
+            top: `${ghost.top}px`,
+            width: `${ghost.width}px`,
+            height: `${ghost.height}px`,
+            ...(zIndex !== undefined ? { zIndex: zIndex - 1 } : {}),
+          }}
         />
       )}
     </>

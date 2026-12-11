@@ -87,6 +87,7 @@ export interface RemoteDesktopWorkspaceProps {
   ws?: WsClient | null;
   minimized?: boolean;
   zIndex?: number;
+  dockZIndex?: number;
   onFocus?(): void;
   onMinimize?(): void;
   onRestore?(): void;
@@ -120,6 +121,7 @@ export function RemoteDesktopWorkspace({
   ws = null,
   minimized = false,
   zIndex,
+  dockZIndex,
   onFocus,
   onMinimize,
   onRestore,
@@ -554,6 +556,7 @@ export function RemoteDesktopWorkspace({
       {minimized && (
         <RemoteDesktopMinimizedDock
           originRef={minimizeOriginRef}
+          zIndex={dockZIndex}
           onRestore={() => {
             onRestore?.();
             onFocus?.();

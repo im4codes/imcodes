@@ -1733,7 +1733,7 @@ vi.mock('../src/components/RemoteDesktopPanel.js', () => ({
   ),
 }));
 vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({
-  RemoteDesktopWorkspace: ({ state, minimized, onCloseWorkspace, onMinimize, onRestore, zIndex, onFocus }: any) => (
+  RemoteDesktopWorkspace: ({ state, minimized, onCloseWorkspace, onMinimize, onRestore, zIndex, dockZIndex, onFocus }: any) => (
     <div
       class="remote-desktop-workspace-window"
       data-testid="remote-desktop-workspace"
@@ -1744,18 +1744,30 @@ vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({
       remote-desktop-workspace
       <span>remote-desktop-minimized:{String(Boolean(minimized))}</span>
       <button onClick={onMinimize}>remote-desktop-minimize</button>
-      {minimized && <button onClick={onRestore}>remote-desktop-restore</button>}
+      {minimized && (
+        <button
+          data-testid="remote-desktop-restore-dock"
+          style={dockZIndex !== undefined ? { zIndex: dockZIndex } : undefined}
+          onClick={() => { onRestore?.(); onFocus?.(); }}
+        >remote-desktop-restore</button>
+      )}
       <button onClick={onCloseWorkspace}>remote-desktop-close</button>
     </div>
   ),
 }));
 vi.mock('../src/components/MachineTerminalPanel.js', () => ({
-  MachineTerminalPanel: ({ tabs, activeTabId, zIndex, minimized, onMinimize, onRestore, onFocus, onCloseTab, onClosePanel }: any) => (
+  MachineTerminalPanel: ({ tabs, activeTabId, zIndex, dockZIndex, minimized, onMinimize, onRestore, onFocus, onCloseTab, onClosePanel }: any) => (
     <div class="machine-terminal-panel" data-testid="machine-terminal-panel" style={{ zIndex }} onMouseDown={onFocus}>
       machine-terminal:{activeTabId ?? ''}:{tabs?.length ?? 0}
       <span>machine-terminal-minimized:{String(Boolean(minimized))}</span>
       <button onClick={onMinimize}>machine-terminal-minimize</button>
-      {minimized && <button onClick={onRestore}>machine-terminal-restore</button>}
+      {minimized && (
+        <button
+          data-testid="machine-terminal-restore-dock"
+          style={dockZIndex !== undefined ? { zIndex: dockZIndex } : undefined}
+          onClick={() => { onRestore?.(); onFocus?.(); }}
+        >machine-terminal-restore</button>
+      )}
       <button onClick={() => activeTabId && onCloseTab?.(activeTabId)}>machine-terminal-close-tab</button>
       <button onClick={onClosePanel}>machine-terminal-close</button>
     </div>
@@ -1763,10 +1775,18 @@ vi.mock('../src/components/MachineTerminalPanel.js', () => ({
 }));
 vi.mock('../src/components/RemoteDesktopWall.js', () => ({
   REMOTE_DESKTOP_WALL_WINDOW_ID: 'remote-desktop-wall',
-  RemoteDesktopWall: ({ minimized, zIndex, onFocus, onClose, onConnectById, onHostKeysChange }: any) => (
+  RemoteDesktopWall: ({ minimized, zIndex, dockZIndex, onFocus, onMinimize, onRestore, onClose, onConnectById, onHostKeysChange }: any) => (
     <div class="remote-desktop-wall-window" data-testid="remote-desktop-wall" style={{ zIndex }} onMouseDown={onFocus}>
       remote-desktop-wall
       <span>remote-desktop-wall-minimized:{String(Boolean(minimized))}</span>
+      <button onClick={onMinimize}>remote-desktop-wall-minimize</button>
+      {minimized && (
+        <button
+          data-testid="remote-desktop-wall-restore-dock"
+          style={dockZIndex !== undefined ? { zIndex: dockZIndex } : undefined}
+          onClick={() => { onRestore?.(); onFocus?.(); }}
+        >remote-desktop-wall-restore</button>
+      )}
       <button onClick={() => onHostKeysChange?.(['srv-1'])}>remote-desktop-wall-bind-srv1</button>
       <button onClick={() => onConnectById?.()}>remote-desktop-wall-connect-by-id</button>
       <button onClick={() => onClose?.([])}>remote-desktop-wall-close</button>
@@ -20831,7 +20851,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(screen.getByTestId('floating-panel-controlled-nodes')).toBeTruthy();
       });
 
-      // 2b) Remote Desktop
+      // 2b) Remote Desktop: open -> minimize -> AI Desk restores -> dock sits above real mobile FloatingPanel (> 14000) & < Guest (20000) -> restore RD hides AI Desk again -> close
+      const { resolveMobileFloatingPanelZIndex } = await import('../src/window-stack.js');
       fireEvent.click(screen.getByText('controlled-nodes-panel'));
       const eeRd = await screen.findByTestId('remote-desktop-workspace');
       await waitFor(() => {
@@ -20839,19 +20860,53 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         expect(eeOverlay.style.display).toBe('none');
         expect(Number((eeRd as HTMLElement).style.zIndex)).toBeGreaterThan(9999);
       });
+      fireEvent.click(screen.getByText('remote-desktop-minimize'));
+      const restoredCnForRd = await screen.findByTestId('floating-panel-controlled-nodes');
+      const rdDock = await screen.findByTestId('remote-desktop-restore-dock');
+      await waitFor(() => {
+        expect(eeOverlay.style.display).toBe('flex');
+        expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(false);
+        expect(Number(rdDock.style.zIndex)).toBeGreaterThan(
+          resolveMobileFloatingPanelZIndex(Number(restoredCnForRd.style.zIndex)),
+        );
+        expect(Number(rdDock.style.zIndex)).toBeLessThan(20000);
+      });
+      fireEvent.click(rdDock);
+      await waitFor(() => {
+        expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull();
+        expect(eeOverlay.style.display).toBe('none');
+        expect(screen.getByText('remote-desktop-minimized:false')).toBeTruthy();
+      });
       fireEvent.click(screen.getByText('remote-desktop-close'));
       await waitFor(() => {
         expect(eeOverlay.style.display).toBe('flex');
         expect(screen.getByTestId('floating-panel-controlled-nodes')).toBeTruthy();
       });
 
-      // 2c) Desktop Wall
+      // 2c) Desktop Wall: open -> minimize -> AI Desk restores -> dock sits above real mobile FloatingPanel & < Guest -> restore Wall hides AI Desk again -> close
       fireEvent.click(screen.getByText('controlled-nodes-wall'));
       const eeWall = await screen.findByTestId('remote-desktop-wall');
       await waitFor(() => {
         expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull();
         expect(eeOverlay.style.display).toBe('none');
         expect(Number((eeWall as HTMLElement).style.zIndex)).toBeGreaterThan(9999);
+      });
+      fireEvent.click(screen.getByText('remote-desktop-wall-minimize'));
+      const restoredCnForWall = await screen.findByTestId('floating-panel-controlled-nodes');
+      const wallDock = await screen.findByTestId('remote-desktop-wall-restore-dock');
+      await waitFor(() => {
+        expect(eeOverlay.style.display).toBe('flex');
+        expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(false);
+        expect(Number(wallDock.style.zIndex)).toBeGreaterThan(
+          resolveMobileFloatingPanelZIndex(Number(restoredCnForWall.style.zIndex)),
+        );
+        expect(Number(wallDock.style.zIndex)).toBeLessThan(20000);
+      });
+      fireEvent.click(wallDock);
+      await waitFor(() => {
+        expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull();
+        expect(eeOverlay.style.display).toBe('none');
+        expect(screen.getByText('remote-desktop-wall-minimized:false')).toBeTruthy();
       });
       fireEvent.click(screen.getByText('remote-desktop-wall-close'));
       await waitFor(() => {
@@ -20918,13 +20973,25 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     fireEvent.click(screen.getByText('controlled-nodes-terminal'));
     await waitFor(() => expect(Number((term as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
 
-    // Remote Desktop & Desktop Wall & Connect by ID also open strictly above AI Desk.
+    // Remote Desktop & Desktop Wall & Connect by ID also open strictly above AI Desk,
+    // and minimized docks sit above Enterprise desktop AI Desk and restore windows back on top.
     fireEvent.click(screen.getByText('controlled-nodes-panel'));
     const rd = await screen.findByTestId('remote-desktop-workspace');
+    await waitFor(() => expect(Number((rd as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
+    fireEvent.click(screen.getByText('remote-desktop-minimize'));
+    const desktopRdDock = await screen.findByTestId('remote-desktop-restore-dock');
+    expect(Number(desktopRdDock.style.zIndex)).toBeGreaterThan(aiDeskZ());
+    fireEvent.click(desktopRdDock);
     await waitFor(() => expect(Number((rd as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
 
     fireEvent.click(screen.getByText('controlled-nodes-wall'));
     const wall = await screen.findByTestId('remote-desktop-wall');
+    await waitFor(() => expect(Number((wall as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
+    fireEvent.click(screen.getByText('remote-desktop-wall-minimize'));
+    fireEvent.click(focusAiDesk);
+    const desktopWallDock = await screen.findByTestId('remote-desktop-wall-restore-dock');
+    expect(Number(desktopWallDock.style.zIndex)).toBeGreaterThan(aiDeskZ());
+    fireEvent.click(desktopWallDock);
     await waitFor(() => expect(Number((wall as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
 
     fireEvent.click(screen.getByText('controlled-nodes-connect-by-id'));

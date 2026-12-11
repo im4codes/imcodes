@@ -1166,6 +1166,7 @@ export interface MachineTerminalPanelProps {
   onRestore?: () => void;
   onSelectMachine?: (machine: MachineListItem) => void;
   zIndex?: number;
+  dockZIndex?: number;
   onFocus?: () => void;
   wsFactory?: (machine: MachineListItem) => WsClient;
 }
@@ -1183,6 +1184,7 @@ export function MachineTerminalPanel({
   onRestore,
   onSelectMachine,
   zIndex = 5110,
+  dockZIndex,
   onFocus,
   wsFactory,
 }: MachineTerminalPanelProps) {
@@ -1360,6 +1362,7 @@ export function MachineTerminalPanel({
       {minimized && (
         <RemoteDesktopMinimizedDock
           originRef={minimizeOriginRef}
+          zIndex={dockZIndex}
           onRestore={() => {
             onRestore?.();
             onFocus?.();
