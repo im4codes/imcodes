@@ -18,8 +18,8 @@ import {
   encryptBindOnlyApiKey,
   resolveApiKeyBindEncryptionSecret,
 } from '../src/security/api-key-bind-secret.js';
-import { notifyDeviceBind } from '../src/services/device-bind-notification.js';
-import { buildApnsPayload, dispatchPush, pushRoutes, sendJpush } from '../src/routes/push.js';
+import { buildApnsPayload, dispatchPush, resetFcmAuthCacheForTesting, sendFcm, sendJpush } from '../src/routes/push.js';
+import { notifyDeviceBind, scheduleDeviceBindNotification } from '../src/services/device-bind-notification.js';
 import { globalTaskHub } from '../src/services/global-task-hub.js';
 import {
   PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
@@ -304,6 +304,7 @@ function makeTestDb() {
             label: k.label,
             created_at: k.created_at,
             revoked_at: k.revoked_at,
+            grace_expires_at: k.grace_expires_at,
             scope: k.scope,
             has_encrypted_key: k.encrypted_key !== null,
           })) as T[];
@@ -671,6 +672,69 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
     expect(revokedCredRes.status).toBe(403);
   });
 
+  it('excludes bind_only keys whose grace_expires_at has elapsed from canCopyBindCommand while keeping active-grace keys copyable', async () => {
+    const { db, users, apiKeys } = makeTestDb();
+    const env = makeEnv(db);
+    const app = buildApp(env);
+
+    users.set('u-1', {
+      id: 'u-1',
+      username: 'alice',
+      display_name: 'Alice',
+      status: 'active',
+      role: 'owner',
+      password_must_change: false,
+      sessions_valid_after: 0,
+      push_notification_types: null,
+      push_enabled_server_ids: null,
+      badge_count: 0,
+      created_at: Date.now(),
+    });
+    const jwt1 = authJwtForUser('u-1', env);
+
+    const expiredRes = await app.request('/api/auth/user/me/keys', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'grace-expired-bind', scope: 'bind_only' }),
+    });
+    const activeGraceRes = await app.request('/api/auth/user/me/keys', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt1}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ label: 'grace-active-bind', scope: 'bind_only' }),
+    });
+    const expiredJson = await expiredRes.json() as { id: string; apiKey: string };
+    const activeGraceJson = await activeGraceRes.json() as { id: string; apiKey: string };
+
+    // Both keys stay unrevoked (revoked_at === null) with encrypted_key present, differing only in grace_expires_at
+    apiKeys.get(expiredJson.id)!.grace_expires_at = Date.now() - 5_000;
+    apiKeys.get(activeGraceJson.id)!.grace_expires_at = Date.now() + 60_000;
+
+    const listRes = await app.request('/api/auth/user/me/keys', {
+      headers: { Authorization: `Bearer ${jwt1}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listData = await listRes.json() as {
+      keys: Array<{ id: string; label: string | null; revokedAt: number | null; graceExpiresAt: number | null; canCopyBindCommand: boolean }>;
+    };
+    const listedExpired = listData.keys.find((k) => k.id === expiredJson.id)!;
+    const listedActive = listData.keys.find((k) => k.id === activeGraceJson.id)!;
+    expect(listedExpired).toBeDefined();
+    expect(listedExpired.revokedAt).toBeNull();
+    expect(listedExpired.canCopyBindCommand).toBe(false);
+    expect(listedActive.revokedAt).toBeNull();
+    expect(listedActive.canCopyBindCommand).toBe(true);
+
+    const expiredCredRes = await app.request(`/api/auth/user/me/keys/${expiredJson.id}/bind-credential`, {
+      headers: { Authorization: `Bearer ${jwt1}` },
+    });
+    expect(expiredCredRes.status).toBe(403);
+    const activeCredRes = await app.request(`/api/auth/user/me/keys/${activeGraceJson.id}/bind-credential`, {
+      headers: { Authorization: `Bearer ${jwt1}` },
+    });
+    expect(activeCredRes.status).toBe(200);
+    expect((await activeCredRes.json() as { apiKey: string }).apiKey).toBe(activeGraceJson.apiKey);
+  });
+
   it('allows full imcodes bind + controlled node setup loop for bind_only keys and denies all other APIs with 403', async () => {
     const { db, users } = makeTestDb();
     const env = makeEnv(db);
@@ -838,8 +902,10 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
     });
     expect(bindRes.status).toBe(201);
     const { serverId } = await bindRes.json() as { serverId: string };
-    expect(desktopSpy).toHaveBeenCalledTimes(1);
-    expect(streamSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(desktopSpy).toHaveBeenCalledTimes(1);
+      expect(streamSpy).toHaveBeenCalledTimes(1);
+    });
     expect(desktopSpy.mock.calls[0]?.[1]).toMatchObject({
       userId: 'u-1',
       serverId,
@@ -855,7 +921,7 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
       body: JSON.stringify({ serverId, serverName: 'my-mac-mini-v2' }),
     });
     expect(rebindRes.status).toBe(200);
-    expect(desktopSpy).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(desktopSpy).toHaveBeenCalledTimes(2));
     expect(desktopSpy.mock.calls[1]?.[1].body).toContain('my-mac-mini-v2');
 
     // 3. POST /api/bind/confirm -> notifies again
@@ -872,7 +938,7 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
       body: JSON.stringify({ code: 'ABCD1234' }),
     });
     expect(confirmRes.status).toBe(200);
-    expect(desktopSpy).toHaveBeenCalledTimes(3);
+    await vi.waitFor(() => expect(desktopSpy).toHaveBeenCalledTimes(3));
     expect(desktopSpy.mock.calls[2]?.[1].body).toContain('confirm-linux-node');
 
     // 4. Push error never breaks bind response (logs warn and returns 201)
@@ -884,6 +950,32 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
       body: JSON.stringify({ serverName: 'resilient-box' }),
     });
     expect(resilientRes.status).toBe(201);
+
+    // 5. Deferred/slow push channel NEVER blocks committed bind/rebind/confirm responses
+    let resolveDeferredPush!: () => void;
+    let pushSettled = false;
+    const deferredPush = new Promise<void>((resolve) => {
+      resolveDeferredPush = () => {
+        pushSettled = true;
+        resolve();
+      };
+    });
+    desktopSpy.mockImplementationOnce(() => deferredPush);
+    const slowBindRes = await app.request('/api/bind/direct', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bindKey}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ serverName: 'slow-push-box' }),
+    });
+    // Bind HTTP response already returned 201 while push promise is still unresolved!
+    expect(slowBindRes.status).toBe(201);
+    expect(pushSettled).toBe(false);
+    const slowJson = await slowBindRes.json() as { serverId: string; token: string };
+    expect(slowJson.serverId).toBeTruthy();
+    expect(slowJson.token).toBeTruthy();
+    await vi.waitFor(() => expect(desktopSpy).toHaveBeenCalledTimes(5));
+    expect(pushSettled).toBe(false);
+    resolveDeferredPush();
+    await vi.waitFor(() => expect(pushSettled).toBe(true));
   });
 
   it('dispatchPush bypasses all user notification/server mutes for mandatory device_bind, sets time-sensitive & max priority, and rejects disabling via /preferences', async () => {
@@ -998,7 +1090,7 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
     expect(JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body)).notification.android.priority).toBe(2);
   });
 
-  it('notifyDeviceBind returns false and logs warn when dispatchPush rejects', async () => {
+  it('notifyDeviceBind returns false on rejection or hanging timeout, and FCM fetch passes AbortSignal timeouts', async () => {
     const { db } = makeTestDb();
     const env = makeEnv(db);
     const dispatchPush = vi.fn(async () => {
@@ -1011,9 +1103,53 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
       source: 'controlled_node',
     }, { dispatchPush })).resolves.toBe(false);
     expect(dispatchPush).toHaveBeenCalledTimes(1);
+
+    // Hanging dispatch times out cleanly without hanging caller
+    await expect(notifyDeviceBind(db, env, {
+      userId: 'u-1',
+      serverId: 'srv-1',
+      deviceName: 'node-hang',
+      source: 'controlled_node',
+    }, {
+      dispatchPush: () => new Promise<void>(() => {}),
+      timeoutMs: 20,
+    })).resolves.toBe(false);
+    expect(() => scheduleDeviceBindNotification(db, env, {
+      userId: 'u-1',
+      serverId: 'srv-1',
+      deviceName: 'node-bg',
+      source: 'daemon_bind',
+    }, {
+      dispatchPush: () => new Promise<void>(() => {}),
+      timeoutMs: 20,
+    })).not.toThrow();
+
+    // FCM OAuth + send fetch requests attach AbortSignal deadlines
+    const { exportPKCS8, generateKeyPair } = await import('jose');
+    const pair = await generateKeyPair('RS256', { extractable: true });
+    const privateKeyPem = await exportPKCS8(pair.privateKey);
+    const sa = JSON.stringify({
+      project_id: 'demo-proj',
+      client_email: 'push@demo-proj.iam.gserviceaccount.com',
+      private_key: privateKeyPem,
+    });
+    resetFcmAuthCacheForTesting();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(JSON.stringify({ access_token: 'tok', expires_in: 3600 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({}), { status: 200 }));
+    await sendFcm('fcm-dev-1', {
+      userId: 'u-1',
+      type: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
+      mandatory: true,
+      title: 'Alert',
+      body: 'Bound',
+    }, sa);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect((fetchSpy.mock.calls[0]?.[1] as RequestInit).signal).toBeInstanceOf(AbortSignal);
+    expect((fetchSpy.mock.calls[1]?.[1] as RequestInit).signal).toBeInstanceOf(AbortSignal);
   });
 
-  it('sends mandatory notification on new controlled node registration (enroll/v2/redeem & enroll/v2/direct) and skips idempotent replays', async () => {
+  it('sends mandatory notification on new controlled node registration (enroll/v2/redeem & enroll/v2/direct) without blocking on deferred push and skips idempotent replays', async () => {
     const { db, users, enrollments } = makeTestDb();
     const env = makeEnv(db);
     const app = buildApp(env);
@@ -1074,8 +1210,10 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
       }),
     });
     expect(redeemRes.status).toBe(200);
-    expect(desktopSpy).toHaveBeenCalledTimes(1);
-    expect(streamSpy).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(desktopSpy).toHaveBeenCalledTimes(1);
+      expect(streamSpy).toHaveBeenCalledTimes(1);
+    });
     expect(desktopSpy.mock.calls[0]?.[1]).toMatchObject({
       userId: 'u-1',
       notificationType: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
@@ -1100,7 +1238,11 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
     expect(redeemReplay.status).toBe(200);
     expect(desktopSpy).toHaveBeenCalledTimes(1);
 
-    // 2. POST /api/enroll/v2/direct creates a new controlled node -> sends notification; idempotent replay skips
+    // 2. POST /api/enroll/v2/direct creates a new controlled node -> sends notification even if push is deferred; idempotent replay skips
+    let resolveDirectPush!: () => void;
+    desktopSpy.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      resolveDirectPush = resolve;
+    }));
     const directTokenHash = sha256Hex('node-secret-direct-1');
     const directRes = await app.request('/api/enroll/v2/direct', {
       method: 'POST',
@@ -1115,7 +1257,8 @@ describe('144 migration, bind_only API key isolation, credential retrieval, and 
       }),
     });
     expect(directRes.status).toBe(201);
-    expect(desktopSpy).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(desktopSpy).toHaveBeenCalledTimes(2));
+    resolveDirectPush();
     expect(desktopSpy.mock.calls[1]?.[1].body).toContain('edge-win-01');
 
     const directReplay = await app.request('/api/enroll/v2/direct', {

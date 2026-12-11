@@ -228,4 +228,48 @@ describe('ApiKeyManager', () => {
       expect(screen.getByText('curl -fsSL https://im.codes/install.sh | bash && imcodes bind https://app.im.codes/bind/deck_secret_456')).toBeTruthy();
     });
   });
+
+  it('hides install+bind copy for grace-expired keys while keeping active-grace keys copyable and preserving history rows', () => {
+    const now = Date.now();
+    const keys = [
+      {
+        id: 'k-grace-active',
+        label: 'grace-active',
+        createdAt: now - 10_000,
+        revokedAt: null,
+        graceExpiresAt: now + 60_000,
+        scope: 'bind_only' as const,
+        canCopyBindCommand: true,
+      },
+      {
+        id: 'k-grace-expired-flag-false',
+        label: 'grace-expired-server-false',
+        createdAt: now - 20_000,
+        revokedAt: null,
+        graceExpiresAt: now - 1_000,
+        scope: 'bind_only' as const,
+        canCopyBindCommand: false,
+      },
+      {
+        id: 'k-grace-expired-defense-in-depth',
+        label: 'grace-expired-stale-flag',
+        createdAt: now - 30_000,
+        revokedAt: null,
+        graceExpiresAt: now - 2_000,
+        scope: 'bind_only' as const,
+        canCopyBindCommand: true,
+      },
+    ];
+
+    render(<ApiKeyManager keys={keys} onKeysChanged={vi.fn()} />);
+
+    // History rows all stay visible
+    expect(screen.getByText('grace-active')).toBeTruthy();
+    expect(screen.getByText('grace-expired-server-false')).toBeTruthy();
+    expect(screen.getByText('grace-expired-stale-flag')).toBeTruthy();
+
+    // Only the still-within-grace active key exposes the copy action
+    const copyButtons = screen.getAllByRole('button', { name: 'api_key.copy_install_bind' });
+    expect(copyButtons).toHaveLength(1);
+  });
 });

@@ -477,34 +477,46 @@ authRoutes.post('/user/me/keys', async (c) => {
   }, 201);
 });
 
+/** Determine whether an API key row is still unrevoked and within any rotation grace window. */
+function isApiKeyActiveForBind(
+  row: { revoked_at: number | null; grace_expires_at?: number | null },
+  now = Date.now(),
+): boolean {
+  return row.revoked_at === null && (row.grace_expires_at == null || Number(row.grace_expires_at) > now);
+}
+
 // GET /api/auth/user/me/keys — list all API keys for the authenticated user (no raw key)
 authRoutes.get('/user/me/keys', async (c) => {
   const authed = await resolveAccountAuth(c);
   if (!authed.ok) return authed.response;
   const userId = authed.userId;
+  const now = Date.now();
 
   const results = await c.env.DB.query<{
     id: string;
     label: string | null;
     created_at: number;
     revoked_at: number | null;
+    grace_expires_at?: number | null;
     scope?: string | null;
     has_encrypted_key?: boolean | number | null;
   }>(
-    'SELECT id, label, created_at, revoked_at, scope, (encrypted_key IS NOT NULL) AS has_encrypted_key FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC',
+    'SELECT id, label, created_at, revoked_at, grace_expires_at, scope, (encrypted_key IS NOT NULL) AS has_encrypted_key FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC',
     [userId],
   );
 
   const keys = results.map((r) => {
     const scope = normalizeApiKeyScope(r.scope);
     const hasEncryptedKey = Boolean(r.has_encrypted_key);
+    const active = isApiKeyActiveForBind(r, now);
     return {
       id: r.id,
       label: r.label,
       createdAt: r.created_at,
       revokedAt: r.revoked_at,
+      graceExpiresAt: r.grace_expires_at ?? null,
       scope,
-      canCopyBindCommand: scope === API_KEY_SCOPE_BIND_ONLY && r.revoked_at == null && hasEncryptedKey,
+      canCopyBindCommand: scope === API_KEY_SCOPE_BIND_ONLY && active && hasEncryptedKey,
     };
   });
 
@@ -530,7 +542,7 @@ authRoutes.get('/user/me/keys/:keyId/bind-credential', async (c) => {
     [keyId, userId],
   );
   if (!row) return c.json({ error: 'not_found' }, 404);
-  if (row.revoked_at !== null || (row.grace_expires_at != null && row.grace_expires_at <= Date.now())) {
+  if (!isApiKeyActiveForBind(row)) {
     return c.json({ error: 'key_revoked' }, 403);
   }
   if (normalizeApiKeyScope(row.scope) !== API_KEY_SCOPE_BIND_ONLY || !row.encrypted_key) {

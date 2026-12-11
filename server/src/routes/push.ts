@@ -2171,6 +2171,8 @@ function parseFcmServiceAccount(raw: string): FcmServiceAccount {
   return { project_id: projectId, client_email: clientEmail, private_key: privateKey, token_uri: parsedUri.toString() };
 }
 
+const DEFAULT_FCM_HTTP_TIMEOUT_MS = 10_000;
+
 async function fetchFcmAccessToken(account: FcmServiceAccount): Promise<FcmTokenCacheEntry> {
   const tokenUri = account.token_uri ?? DEFAULT_FCM_TOKEN_URI;
   const key = await importPKCS8(account.private_key, 'RS256');
@@ -2191,6 +2193,7 @@ async function fetchFcmAccessToken(account: FcmServiceAccount): Promise<FcmToken
       grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion,
     }),
+    signal: AbortSignal.timeout(DEFAULT_FCM_HTTP_TIMEOUT_MS),
   });
   const text = await response.text().catch(() => '');
   let body: { access_token?: unknown; expires_in?: unknown; error?: unknown } = {};
@@ -2274,6 +2277,7 @@ export async function sendFcm(
         method: 'POST',
         headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ message }),
+        signal: AbortSignal.timeout(DEFAULT_FCM_HTTP_TIMEOUT_MS),
       },
     );
     const text = await response.text().catch(() => '');

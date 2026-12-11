@@ -18,8 +18,15 @@ export interface ApiKeyInfo {
   label: string | null;
   createdAt: number;
   revokedAt: number | null;
+  graceExpiresAt?: number | null;
   scope?: ApiKeyScope;
   canCopyBindCommand?: boolean;
+}
+
+function isApiKeyCopyEligible(key: ApiKeyInfo, now = Date.now()): boolean {
+  if (key.revokedAt) return false;
+  if (key.graceExpiresAt != null && key.graceExpiresAt <= now) return false;
+  return Boolean(key.canCopyBindCommand);
 }
 
 interface Props {
@@ -486,7 +493,7 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
                         <td class="api-key-cell-actions">
                           {!k.revokedAt && (
                             <div class="api-key-row-actions-group">
-                              {k.canCopyBindCommand && (
+                              {isApiKeyCopyEligible(k) && (
                                 <button
                                   type="button"
                                   class="btn btn-secondary"

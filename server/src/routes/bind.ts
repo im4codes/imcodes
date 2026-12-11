@@ -3,7 +3,7 @@ import type { Env } from '../env.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
 import { createServer, getServerById, updateServerToken, withTransaction } from '../db/queries.js';
 import { logAudit } from '../security/audit.js';
-import { notifyDeviceBind } from '../services/device-bind-notification.js';
+import { scheduleDeviceBindNotification } from '../services/device-bind-notification.js';
 import { requireAuth } from '../security/authorization.js';
 import { rateLimiter } from '../security/lockout.js';
 import { activeUserExistsSql } from '../security/user-status.js';
@@ -63,7 +63,7 @@ bindRoutes.post('/confirm', async (c) => {
   if (!pending) return c.json({ error: 'invalid_code' }, 404);
 
   await logAudit({ userId: pending.user_id, action: 'bind.confirm', ip, details: { serverId } }, c.env.DB);
-  await notifyDeviceBind(c.env.DB, c.env, {
+  scheduleDeviceBindNotification(c.env.DB, c.env, {
     userId: pending.user_id,
     serverId,
     deviceName: pending.server_name,
@@ -92,7 +92,7 @@ bindRoutes.post('/direct', requireAuth({ refuseDaemonCredential: true, refuseCom
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAudit({ userId, action: 'bind.direct', ip, details: { serverId } }, c.env.DB);
-  await notifyDeviceBind(c.env.DB, c.env, {
+  scheduleDeviceBindNotification(c.env.DB, c.env, {
     userId,
     serverId,
     deviceName: serverName,
@@ -126,7 +126,7 @@ bindRoutes.post('/rebind', requireAuth({ refuseDaemonCredential: true, refuseCom
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAudit({ userId, action: 'bind.rebind', ip, details: { serverId } }, c.env.DB);
-  await notifyDeviceBind(c.env.DB, c.env, {
+  scheduleDeviceBindNotification(c.env.DB, c.env, {
     userId,
     serverId,
     deviceName: serverName,

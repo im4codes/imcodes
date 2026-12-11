@@ -31,7 +31,7 @@ import {
 } from '../services/controlled-node-artifact-distribution.js';
 import { randomHex, sha256Hex, encryptBotConfig, decryptBotConfig } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
-import { notifyDeviceBind } from '../services/device-bind-notification.js';
+import { scheduleDeviceBindNotification } from '../services/device-bind-notification.js';
 import { requireAuth } from '../security/authorization.js';
 import logger from '../util/logger.js';
 import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
@@ -3015,7 +3015,7 @@ enrollRoutes.post('/v2/redeem', async (c) => {
     },
   }, c.env.DB).catch(() => {});
   if (result.kind === 'created') {
-    await notifyDeviceBind(c.env.DB, c.env, {
+    scheduleDeviceBindNotification(c.env.DB, c.env, {
       userId: result.userId,
       serverId: result.serverId,
       deviceName: result.displayName,
@@ -3245,7 +3245,7 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
     },
   }, c.env.DB);
   if (result.kind === 'created') {
-    await notifyDeviceBind(c.env.DB, c.env, {
+    scheduleDeviceBindNotification(c.env.DB, c.env, {
       userId,
       serverId: result.serverId,
       deviceName: result.displayName,

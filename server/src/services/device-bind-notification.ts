@@ -15,8 +15,11 @@ export interface DeviceBindNotificationEvent {
   clientIp?: string | null;
 }
 
+export const DEFAULT_DEVICE_BIND_NOTIFICATION_TIMEOUT_MS = 15_000;
+
 export interface DeviceBindNotifierDeps {
   dispatchPush?: (payload: PushPayload, db: Database, env: Env) => Promise<void>;
+  timeoutMs?: number;
 }
 
 const NAME_MAX = 64;
@@ -83,7 +86,8 @@ export async function notifyDeviceBind(
 
     const dispatch = deps.dispatchPush
       ?? (await import('../routes/push.js')).dispatchPush as (payload: PushPayload, db: Database, env: Env) => Promise<void>;
-    await dispatch({
+    const timeoutMs = deps.timeoutMs ?? DEFAULT_DEVICE_BIND_NOTIFICATION_TIMEOUT_MS;
+    const payload: PushPayload = {
       userId: event.userId,
       serverId: event.serverId,
       type: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
@@ -97,7 +101,18 @@ export async function notifyDeviceBind(
         source: event.source,
         ...(keyLabel ? { keyLabel } : {}),
       },
-    }, db, env);
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        dispatch(payload, db, env),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`device bind notification timed out after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
     return true;
   } catch (error) {
     logger.warn({
@@ -108,4 +123,17 @@ export async function notifyDeviceBind(
     }, 'device bind security notification failed');
     return false;
   }
+}
+
+/**
+ * Trigger device-bind security push notification asynchronously in the background
+ * so committed bind/enroll HTTP responses return without waiting on push providers.
+ */
+export function scheduleDeviceBindNotification(
+  db: Database,
+  env: Env,
+  event: DeviceBindNotificationEvent,
+  deps: DeviceBindNotifierDeps = {},
+): void {
+  void notifyDeviceBind(db, env, event, deps);
 }
