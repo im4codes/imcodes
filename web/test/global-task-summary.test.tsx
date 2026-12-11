@@ -2357,4 +2357,385 @@ describe('GlobalTaskModeView smart summaries', () => {
 
     view2.unmount();
   });
+
+  it('strictly runs active cards -> liveOverview -> terminal cards (idle only) and prioritizes active tasks in quota', async () => {
+    const callOrder: string[] = [];
+    const pendingCardResolvers = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    let resolveOverview: ((v: { summary?: string; summarized?: boolean }) => void) | null = null;
+
+    const summarizeTaskSummary = vi.fn(({ taskId }: { taskId: string }) => {
+      callOrder.push(`card:${taskId}`);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        pendingCardResolvers.set(taskId, resolve);
+      });
+    });
+    const summarizeLiveOverview = vi.fn(() => {
+      callOrder.push('liveOverview');
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        resolveOverview = resolve;
+      });
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const makeActive = (taskId: string, updatedAt: number) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: `deck_${taskId}`,
+      brainLabel: 'Main',
+      taskId,
+      title: `Active ${taskId}`,
+      status: 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary: `Live progress ${taskId}`,
+      createdAt: 100,
+      updatedAt,
+      isTerminal: false,
+      needsAttention: false,
+    });
+    const makeTerminal = (taskId: string, status: 'done' | 'cancelled', updatedAt: number) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: `deck_${taskId}`,
+      brainLabel: 'Main',
+      taskId,
+      title: `Terminal ${taskId}`,
+      status,
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 1, audited: 1 },
+      lastAudit: {
+        verb: 'PASS' as const,
+        round: 1,
+        counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+        blocking: ['P0'],
+        blockingCount: 0,
+        findingsCount: 0,
+        summary: `Terminal summary ${taskId}`,
+      },
+      createdAt: 100,
+      updatedAt,
+      isTerminal: true,
+      needsAttention: false,
+    });
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        makeActive('tsk_act_1', 900),
+        makeActive('tsk_act_2', 800),
+        makeTerminal('tsk_done_1', 'done', 700),
+        makeTerminal('tsk_cancel_2', 'cancelled', 600),
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+
+    // Stage 1: active cards run one-by-one first; liveOverview and terminal cards have NOT started
+    await waitFor(() => expect(pendingCardResolvers.has('tsk_act_1')).toBe(true));
+    expect(pendingCardResolvers.has('tsk_act_2')).toBe(false);
+    expect(pendingCardResolvers.has('tsk_done_1')).toBe(false);
+    expect(summarizeLiveOverview).not.toHaveBeenCalled();
+
+    await act(async () => {
+      pendingCardResolvers.get('tsk_act_1')!({ summary: 'AI Active 1', summarized: true });
+    });
+    await waitFor(() => expect(pendingCardResolvers.has('tsk_act_2')).toBe(true));
+    expect(pendingCardResolvers.has('tsk_done_1')).toBe(false);
+    expect(summarizeLiveOverview).not.toHaveBeenCalled();
+
+    // Completing active cards immediately triggers Stage 2 (liveOverview), BEFORE any terminal card!
+    await act(async () => {
+      pendingCardResolvers.get('tsk_act_2')!({ summary: 'AI Active 2', summarized: true });
+    });
+    await waitFor(() => expect(resolveOverview).not.toBeNull());
+    expect(pendingCardResolvers.has('tsk_done_1')).toBe(false);
+    expect(pendingCardResolvers.has('tsk_cancel_2')).toBe(false);
+
+    // Completing Stage 2 updates banner immediately, then Stage 3 runs terminal cards when idle
+    await act(async () => {
+      resolveOverview!({ summary: 'Active Overview Ready', summarized: true });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Active Overview Ready');
+      expect(pendingCardResolvers.has('tsk_done_1')).toBe(true);
+    });
+    expect(pendingCardResolvers.has('tsk_cancel_2')).toBe(false);
+
+    await act(async () => {
+      pendingCardResolvers.get('tsk_done_1')!({ summary: 'AI Done 1', summarized: true });
+    });
+    await waitFor(() => expect(pendingCardResolvers.has('tsk_cancel_2')).toBe(true));
+
+    await act(async () => {
+      pendingCardResolvers.get('tsk_cancel_2')!({ summary: 'AI Cancel 2', summarized: true });
+    });
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-testid="task-mode-audit-strip-tsk_cancel_2"] .global-task-audit-strip-summary')?.textContent,
+      ).toBe('AI Cancel 2');
+    });
+
+    expect(callOrder).toEqual([
+      'card:tsk_act_1',
+      'card:tsk_act_2',
+      'liveOverview',
+      'card:tsk_done_1',
+      'card:tsk_cancel_2',
+    ]);
+    view.unmount();
+  });
+
+  it('summarizes terminal tasks directly when idle with zero active tasks', async () => {
+    const callOrder: string[] = [];
+    const summarizeTaskSummary = vi.fn(async ({ taskId }: { taskId: string }) => {
+      callOrder.push(taskId);
+      return { summary: `AI Idle ${taskId}`, summarized: true };
+    });
+    const summarizeLiveOverview = vi.fn(async () => ({ summary: 'Should not run', summarized: true }));
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const makeTerminal = (taskId: string, status: 'done' | 'cancelled', updatedAt: number) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: `deck_${taskId}`,
+      brainLabel: 'Main',
+      taskId,
+      title: `Terminal ${taskId}`,
+      status,
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 1, audited: 1 },
+      lastAudit: {
+        verb: 'PASS' as const,
+        round: 1,
+        counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+        blocking: ['P0'],
+        blockingCount: 0,
+        findingsCount: 0,
+        summary: `Terminal summary ${taskId}`,
+      },
+      createdAt: 100,
+      updatedAt,
+      isTerminal: true,
+      needsAttention: false,
+    });
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [
+        makeTerminal('tsk_idle_done', 'done', 900),
+        makeTerminal('tsk_idle_cancel', 'cancelled', 800),
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-testid="task-mode-audit-strip-tsk_idle_done"] .global-task-audit-strip-summary')?.textContent,
+      ).toBe('AI Idle tsk_idle_done');
+      expect(
+        document.querySelector('[data-testid="task-mode-audit-strip-tsk_idle_cancel"] .global-task-audit-strip-summary')?.textContent,
+      ).toBe('AI Idle tsk_idle_cancel');
+    });
+    expect(callOrder).toEqual(['tsk_idle_done', 'tsk_idle_cancel']);
+    expect(summarizeLiveOverview).not.toHaveBeenCalled();
+    view.unmount();
+  });
+
+  it('preempts Stage 3 terminal summaries immediately when an active task updates, processes active + liveOverview first, and resumes remaining terminal tasks without cooldown', async () => {
+    const callOrder: string[] = [];
+    const cardQueueByTask = new Map<string, Array<(v: { summary?: string; summarized?: boolean }) => void>>();
+    const overviewQueue: Array<(v: { summary?: string; summarized?: boolean }) => void> = [];
+
+    const summarizeTaskSummary = vi.fn(({ taskId, rawText }: { taskId: string; rawText: string }) => {
+      callOrder.push(`card:${taskId}:${rawText}`);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        const list = cardQueueByTask.get(taskId) ?? [];
+        list.push(resolve);
+        cardQueueByTask.set(taskId, list);
+      });
+    });
+    const summarizeLiveOverview = vi.fn(({ items }: { items: Array<{ detail?: string }> }) => {
+      callOrder.push(`overview:${items[0]?.detail ?? ''}`);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        overviewQueue.push(resolve);
+      });
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const makeActive = (liveSummary: string) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_live',
+      brainLabel: 'Main',
+      taskId: 'tsk_live',
+      title: 'Live Task',
+      status: 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary,
+      createdAt: 100,
+      updatedAt: 900,
+      isTerminal: false,
+      needsAttention: false,
+    });
+    const makeDone = (taskId: string, updatedAt: number) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: `deck_${taskId}`,
+      brainLabel: 'Main',
+      taskId,
+      title: `Done ${taskId}`,
+      status: 'done',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 1, audited: 1 },
+      lastAudit: {
+        verb: 'PASS' as const,
+        round: 1,
+        counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+        blocking: ['P0'],
+        blockingCount: 0,
+        findingsCount: 0,
+        summary: `Summary ${taskId}`,
+      },
+      createdAt: 100,
+      updatedAt,
+      isTerminal: true,
+      needsAttention: false,
+    });
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [makeActive('Step 1'), makeDone('tsk_t1', 700), makeDone('tsk_t2', 600)],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+
+    // Stage 1 -> Stage 2 initial
+    await waitFor(() => expect(cardQueueByTask.get('tsk_live')).toHaveLength(1));
+    await act(async () => {
+      cardQueueByTask.get('tsk_live')![0]!({ summary: 'AI Step 1', summarized: true });
+    });
+    await waitFor(() => expect(overviewQueue).toHaveLength(1));
+    await act(async () => {
+      overviewQueue[0]!({ summary: 'Overview Step 1', summarized: true });
+    });
+
+    // Stage 3 begins tsk_t1 (still pending in native)
+    await waitFor(() => expect(cardQueueByTask.get('tsk_t1')).toHaveLength(1));
+    expect(cardQueueByTask.has('tsk_t2')).toBe(false);
+
+    // Preemption: active task updates to Step 2 while tsk_t1 is in flight!
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [makeActive('Step 2'), makeDone('tsk_t1', 700), makeDone('tsk_t2', 600)],
+      });
+    });
+
+    // tsk_t1 settles with non-summarized while aborted -> MUST NOT start tsk_t2 and MUST NOT trigger cooldown on tsk_t1;
+    // instead updated active Step 2 runs immediately!
+    await act(async () => {
+      cardQueueByTask.get('tsk_t1')![0]!({ summarized: false });
+    });
+    await waitFor(() => expect(cardQueueByTask.get('tsk_live')).toHaveLength(2));
+    expect(cardQueueByTask.has('tsk_t2')).toBe(false);
+
+    await act(async () => {
+      cardQueueByTask.get('tsk_live')![1]!({ summary: 'AI Step 2', summarized: true });
+    });
+    await waitFor(() => expect(overviewQueue).toHaveLength(2));
+    await act(async () => {
+      overviewQueue[1]!({ summary: 'Overview Step 2', summarized: true });
+    });
+
+    // Once idle again, BOTH tsk_t1 (retried cleanly with no cooldown) and tsk_t2 complete!
+    await waitFor(() => expect(cardQueueByTask.get('tsk_t1')).toHaveLength(2));
+    await act(async () => {
+      cardQueueByTask.get('tsk_t1')![1]!({ summary: 'AI Done t1', summarized: true });
+    });
+    await waitFor(() => expect(cardQueueByTask.get('tsk_t2')).toHaveLength(1));
+    await act(async () => {
+      cardQueueByTask.get('tsk_t2')![0]!({ summary: 'AI Done t2', summarized: true });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview Step 2');
+      expect(
+        document.querySelector('[data-testid="task-mode-audit-strip-tsk_t1"] .global-task-audit-strip-summary')?.textContent,
+      ).toBe('AI Done t1');
+      expect(
+        document.querySelector('[data-testid="task-mode-audit-strip-tsk_t2"] .global-task-audit-strip-summary')?.textContent,
+      ).toBe('AI Done t2');
+    });
+
+    expect(callOrder).toEqual([
+      'card:tsk_live:Step 1',
+      'overview:Step 1',
+      'card:tsk_t1:Summary tsk_t1',
+      'card:tsk_live:Step 2',
+      'overview:Step 2',
+      'card:tsk_t1:Summary tsk_t1',
+      'card:tsk_t2:Summary tsk_t2',
+    ]);
+    view.unmount();
+  });
 });

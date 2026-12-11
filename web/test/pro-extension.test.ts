@@ -2797,4 +2797,119 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(decItem?.isAbnormal).toBeUndefined();
     expect(blkItem).toMatchObject({ state: 'waiting', stage: 'blocked', isAbnormal: true });
   });
+
+  it('schedules high priority ahead of queued low priority in serial pool, evicts low tail when full, and skips cooldown on aborted low requests', async () => {
+    vi.useFakeTimers();
+    const invokeOrder: string[] = [];
+    const pendingByTask = new Map<string, (v: { summary?: string; summarized?: boolean }) => void>();
+    const summarizeTaskSummary = vi.fn(({ taskId }: { taskId: string }) => {
+      invokeOrder.push(taskId);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        pendingByTask.set(taskId, resolve);
+      });
+    });
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: { ImcodesPro: { summarizeTaskSummary } },
+    });
+
+    // 1. Hold 1-slot serial pool with active low-priority call, queue 2 low waiters then 2 high waiters
+    const lowActive = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_low_active', title: 'L0', rawText: 'Low active' },
+      { serial: true, priority: 'low' },
+    );
+    const lowW1 = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_low_w1', title: 'L1', rawText: 'Low w1' },
+      { serial: true, priority: 'low' },
+    );
+    const lowW2 = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_low_w2', title: 'L2', rawText: 'Low w2' },
+      { serial: true, priority: 'low' },
+    );
+    const highW1 = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_high_w1', title: 'H1', rawText: 'High w1' },
+      { serial: true, priority: 'high' },
+    );
+    const highW2 = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_high_w2', title: 'H2', rawText: 'High w2' },
+      { serial: true, priority: 'high' },
+    );
+    expect(invokeOrder).toEqual(['tsk_low_active']);
+
+    pendingByTask.get('tsk_low_active')!({ summary: 'AI:L0', summarized: true });
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_high_w1')).toBe(true));
+    pendingByTask.get('tsk_high_w1')!({ summary: 'AI:H1', summarized: true });
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_high_w2')).toBe(true));
+    pendingByTask.get('tsk_high_w2')!({ summary: 'AI:H2', summarized: true });
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_low_w1')).toBe(true));
+    pendingByTask.get('tsk_low_w1')!({ summary: 'AI:L1', summarized: true });
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_low_w2')).toBe(true));
+    pendingByTask.get('tsk_low_w2')!({ summary: 'AI:L2', summarized: true });
+
+    expect(await Promise.all([lowActive, lowW1, lowW2, highW1, highW2])).toEqual([
+      { summary: 'AI:L0', summarized: true },
+      { summary: 'AI:L1', summarized: true },
+      { summary: 'AI:L2', summarized: true },
+      { summary: 'AI:H1', summarized: true },
+      { summary: 'AI:H2', summarized: true },
+    ]);
+    expect(invokeOrder).toEqual(['tsk_low_active', 'tsk_high_w1', 'tsk_high_w2', 'tsk_low_w1', 'tsk_low_w2']);
+
+    // 2. When waitQueue is full (16) with low-priority items, a high-priority item evicts the tail low waiter without cooldown
+    invokeOrder.length = 0;
+    pendingByTask.clear();
+    const capActive = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_cap_active', title: 'CA', rawText: 'Cap active' },
+      { serial: true, priority: 'low' },
+    );
+    const capWaiters = Array.from({ length: 16 }, (_, i) => summarizeTaskSummaryViaNativePro(
+      { taskId: `tsk_cap_low_${i}`, title: `CL${i}`, rawText: `Cap low ${i}` },
+      { serial: true, priority: 'low' },
+    ));
+    const highEvictor = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_high_evictor', title: 'HE', rawText: 'High evictor' },
+      { serial: true, priority: 'high' },
+    );
+    expect(await capWaiters[15]).toEqual({ summary: 'Cap low 15', summarized: false });
+
+    pendingByTask.get('tsk_cap_active')!({ summary: 'AI:CA', summarized: true });
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_high_evictor')).toBe(true));
+    pendingByTask.get('tsk_high_evictor')!({ summary: 'AI:HE', summarized: true });
+    expect(await capActive).toEqual({ summary: 'AI:CA', summarized: true });
+    expect(await highEvictor).toEqual({ summary: 'AI:HE', summarized: true });
+
+    for (let i = 0; i < 15; i += 1) {
+      await vi.waitFor(() => expect(pendingByTask.has(`tsk_cap_low_${i}`)).toBe(true));
+      pendingByTask.get(`tsk_cap_low_${i}`)!({ summary: `AI:CL${i}`, summarized: true });
+      expect(await capWaiters[i]).toEqual({ summary: `AI:CL${i}`, summarized: true });
+    }
+
+    // Evicted low waiter #15 did NOT enter cooldown and can immediately run when retried
+    const retryEvicted = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_cap_low_15', title: 'CL15', rawText: 'Cap low 15' },
+      { serial: true, priority: 'low' },
+    );
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_cap_low_15')).toBe(true));
+    pendingByTask.get('tsk_cap_low_15')!({ summary: 'AI:CL15', summarized: true });
+    expect(await retryEvicted).toEqual({ summary: 'AI:CL15', summarized: true });
+
+    // 3. Aborting an in-flight low-priority call that settles with summarized: false does NOT trigger 30s cooldown
+    const acInFlight = new AbortController();
+    const abortedInFlight = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_abort_inflight_low', title: 'AIL', rawText: 'Aborted in-flight low' },
+      { serial: true, priority: 'low', signal: acInFlight.signal },
+    );
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_abort_inflight_low')).toBe(true));
+    acInFlight.abort();
+    pendingByTask.get('tsk_abort_inflight_low')!({ summarized: false });
+    expect(await abortedInFlight).toEqual({ summary: 'Aborted in-flight low', summarized: false });
+
+    const retryAfterInFlightAbort = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_abort_inflight_low', title: 'AIL', rawText: 'Aborted in-flight low' },
+      { serial: true, priority: 'low' },
+    );
+    await vi.waitFor(() => expect(summarizeTaskSummary.mock.calls.filter(([a]) => (a as { taskId: string }).taskId === 'tsk_abort_inflight_low')).toHaveLength(2));
+    pendingByTask.get('tsk_abort_inflight_low')!({ summary: 'AI:Recovered', summarized: true });
+    expect(await retryAfterInFlightAbort).toEqual({ summary: 'AI:Recovered', summarized: true });
+  });
 });

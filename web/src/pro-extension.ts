@@ -421,11 +421,15 @@ export interface NativeProTaskSummaryResult {
   summarized: boolean;
 }
 
+export type NativeProSummaryPriority = 'high' | 'low';
+
 export interface NativeProTaskSummaryCallOptions {
   signal?: AbortSignal;
   shouldStart?: () => boolean;
   /** Share Task Mode's strict 1-in-flight serial slot pool across card and overview calls. */
   serial?: boolean;
+  /** Scheduling priority inside the wait queue ('high' jumps ahead of queued 'low' items; default 'high'). */
+  priority?: NativeProSummaryPriority;
 }
 
 export interface NativeProLiveOverviewCallOptions extends NativeProTaskSummaryCallOptions {
@@ -433,6 +437,7 @@ export interface NativeProLiveOverviewCallOptions extends NativeProTaskSummaryCa
 }
 
 interface TaskSummaryWaiter {
+  priority: NativeProSummaryPriority;
   onGranted: () => void;
   onCancel: () => void;
   isCancelled: () => boolean;
@@ -589,14 +594,27 @@ function releaseTaskSummarySlot(pool: TaskSummarySlotPool): void {
 
 type SlotAcquireOutcome = 'acquired' | 'cancelled' | 'rejected';
 
+function enqueueTaskSummaryWaiter(pool: TaskSummarySlotPool, waiter: TaskSummaryWaiter): void {
+  if (waiter.priority === 'high') {
+    const firstLowIdx = pool.waitQueue.findIndex((item) => item.priority === 'low');
+    if (firstLowIdx >= 0) {
+      pool.waitQueue.splice(firstLowIdx, 0, waiter);
+      return;
+    }
+  }
+  pool.waitQueue.push(waiter);
+}
+
 function acquireTaskSummarySlot(
   pool: TaskSummarySlotPool,
   timeoutMs: number,
   options?: {
+    priority?: NativeProSummaryPriority;
     isCancelled?: () => boolean;
     setCancelHook?: (fn: (() => void) | undefined) => void;
   },
 ): Promise<SlotAcquireOutcome> {
+  const priority: NativeProSummaryPriority = options?.priority ?? 'high';
   if (pool.disposed || options?.isCancelled?.()) {
     return Promise.resolve('cancelled');
   }
@@ -604,8 +622,26 @@ function acquireTaskSummarySlot(
     pool.activeCount += 1;
     return Promise.resolve('acquired');
   }
-  if (pool.waitQueue.length >= TASK_SUMMARY_WAIT_QUEUE_MAX || timeoutMs <= 0) {
+  if (timeoutMs <= 0) {
     return Promise.resolve('rejected');
+  }
+  if (pool.waitQueue.length >= TASK_SUMMARY_WAIT_QUEUE_MAX) {
+    if (priority !== 'high') {
+      return Promise.resolve('rejected');
+    }
+    // Evict the tail low-priority waiter so queued low-priority backlog never starves high-priority work.
+    let lastLowIdx = -1;
+    for (let i = pool.waitQueue.length - 1; i >= 0; i -= 1) {
+      if (pool.waitQueue[i]?.priority === 'low') {
+        lastLowIdx = i;
+        break;
+      }
+    }
+    if (lastLowIdx < 0) {
+      return Promise.resolve('rejected');
+    }
+    const [evicted] = pool.waitQueue.splice(lastLowIdx, 1);
+    evicted?.onCancel();
   }
   return new Promise<SlotAcquireOutcome>((resolve) => {
     let settled = false;
@@ -620,6 +656,7 @@ function acquireTaskSummarySlot(
       if (idx >= 0) pool.waitQueue.splice(idx, 1);
     };
     const waiter: TaskSummaryWaiter = {
+      priority,
       isCancelled: () => pool.disposed || Boolean(options?.isCancelled?.()),
       onGranted: () => {
         if (settled) {
@@ -646,7 +683,7 @@ function acquireTaskSummarySlot(
       cleanup();
       resolve('rejected');
     }, timeoutMs);
-    pool.waitQueue.push(waiter);
+    enqueueTaskSummaryWaiter(pool, waiter);
   });
 }
 
@@ -736,6 +773,7 @@ async function runCachedNativeProSummary(
   };
   options?.signal?.addEventListener('abort', onAbort, { once: true });
 
+  const priority: NativeProSummaryPriority = options?.priority ?? 'high';
   const slotPool: TaskSummarySlotPool = options?.serial
     ? ensureTaskModeSerialPool(scope.plugin)
     : scope;
@@ -749,6 +787,7 @@ async function runCachedNativeProSummary(
       slotOutcome = 'acquired';
     } else {
       slotOutcome = await acquireTaskSummarySlot(slotPool, deadline - Date.now(), {
+        priority,
         isCancelled: () => scope.disposed || !entry.hasActiveSubscriber(),
         setCancelHook: (fn) => {
           entry.cancelQueuedWaiter = fn;
@@ -801,7 +840,8 @@ async function runCachedNativeProSummary(
           return { summary: aiText, summarized: true };
         }
       }
-      if (!scope.disposed) {
+      const abortedLowPriority = priority === 'low' && !entry.hasActiveSubscriber();
+      if (!scope.disposed && !abortedLowPriority) {
         setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
       return { summary: fallbackText, summarized: false };

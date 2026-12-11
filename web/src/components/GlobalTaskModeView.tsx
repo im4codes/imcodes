@@ -34,6 +34,7 @@ import {
   summarizeLiveOverviewViaNativePro,
   summarizeTaskSummaryViaNativePro,
   type NativeProLiveOverviewItemInput,
+  type NativeProSummaryPriority,
   type NativeProTaskSummaryArgs,
 } from '../pro-extension.js';
 import { ProAiSummaryBadge, ProCrownGlyph, ProPrestigeButton } from './ProBadge.js';
@@ -614,6 +615,27 @@ function enrichLiveOverviewItemsWithCardSummaries(
       rawText: aiText.trim(),
     };
   });
+}
+
+function pickActiveFirstKeys(
+  orderedKeys: readonly string[],
+  activeKeySet: ReadonlySet<string>,
+  limit: number = MAX_NATIVE_PRO_ACTIVE_ITEMS,
+): Set<string> {
+  const next = new Set<string>();
+  for (const k of orderedKeys) {
+    if (activeKeySet.has(k)) {
+      next.add(k);
+      if (next.size >= limit) return next;
+    }
+  }
+  for (const k of orderedKeys) {
+    if (!activeKeySet.has(k)) {
+      next.add(k);
+      if (next.size >= limit) return next;
+    }
+  }
+  return next;
 }
 
 function collectDisplayedTaskSummaryRequests(
@@ -1452,6 +1474,8 @@ export function GlobalTaskModeView({
   const externalMeasurementIdRef = useRef(0);
   const displayedTaskKeysRef = useRef<string[]>([]);
   displayedTaskKeysRef.current = displayedTasks.map((task) => taskKey(task.serverId, task.taskId));
+  const activeTaskKeysRef = useRef<Set<string>>(new Set());
+  activeTaskKeysRef.current = new Set(activeTasks.map((task) => taskKey(task.serverId, task.taskId)));
   if (prevMeasurementSignatureRef.current !== measurementSignature) {
     prevMeasurementSignatureRef.current = measurementSignature;
     viewportGenerationRef.current += 1;
@@ -1522,9 +1546,7 @@ export function GlobalTaskModeView({
       && cardEls.some((el) => el.getBoundingClientRect().height > 0);
 
     if (!hasLayout) {
-      const fallbackKeys = new Set(
-        currentTaskKeys.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS),
-      );
+      const fallbackKeys = pickActiveFirstKeys(currentTaskKeys, activeTaskKeysRef.current);
       if (!latestVisibleCardKeysRef.current || !setsEqual(latestVisibleCardKeysRef.current, fallbackKeys)) {
         viewportGenerationRef.current += 1;
         latestVisibleCardKeysRef.current = fallbackKeys;
@@ -1564,16 +1586,12 @@ export function GlobalTaskModeView({
       intersectingByKey.set(k, verticallyVisible && horizontallyVisible);
     }
 
-    const buildCappedVisibleSet = (): Set<string> => {
-      const next = new Set<string>();
-      for (const k of orderedKeys) {
-        if (intersectingByKey.get(k)) {
-          next.add(k);
-          if (next.size >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
-        }
-      }
-      return next;
-    };
+    const buildCappedVisibleSet = (): Set<string> => (
+      pickActiveFirstKeys(
+        orderedKeys.filter((k) => intersectingByKey.get(k)),
+        activeTaskKeysRef.current,
+      )
+    );
 
     const isSelfInducedBannerIoShift = (): boolean => {
       const supp = ownBannerShiftRef.current;
@@ -1605,14 +1623,10 @@ export function GlobalTaskModeView({
         const horizontallyVisible = currentBodyRect.width <= 0 || rect.width <= 0 || (rect.right > currentBodyRect.left && rect.left < currentBodyRect.right);
         visibleMap.set(k, verticallyVisible && horizontallyVisible);
       }
-      const next = new Set<string>();
-      for (const k of orderedKeys) {
-        if (visibleMap.get(k)) {
-          next.add(k);
-          if (next.size >= MAX_NATIVE_PRO_ACTIVE_ITEMS) break;
-        }
-      }
-      return next;
+      return pickActiveFirstKeys(
+        orderedKeys.filter((k) => visibleMap.get(k)),
+        activeTaskKeysRef.current,
+      );
     };
 
     const applyOverviewVisibleKeys = (nextKeys: ReadonlySet<string>) => {
@@ -1734,21 +1748,29 @@ export function GlobalTaskModeView({
 
   const firstScreenSummaryTasks = useMemo<GlobalTaskSummaryRow[]>(() => {
     if (!summaryViewportMeasured) return [];
-    if (summaryViewportState.mode === 'fallback') {
-      return displayedTasks.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
-    }
-    return displayedTasks
-      .filter((task) => summaryViewportState.visibleKeys.has(taskKey(task.serverId, task.taskId)))
-      .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
+    const visible = summaryViewportState.mode === 'fallback'
+      ? displayedTasks
+      : displayedTasks.filter((task) => summaryViewportState.visibleKeys.has(taskKey(task.serverId, task.taskId)));
+    const visibleActive = visible.filter((task) => !task.isTerminal);
+    const visibleTerminal = visible.filter((task) => task.isTerminal);
+    return [...visibleActive, ...visibleTerminal].slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
   }, [displayedTasks, summaryViewportMeasured, summaryViewportState]);
+
+  const firstScreenActiveSummaryTasks = useMemo<GlobalTaskSummaryRow[]>(
+    () => firstScreenSummaryTasks.filter((task) => !task.isTerminal),
+    [firstScreenSummaryTasks],
+  );
+
+  const firstScreenTerminalSummaryTasks = useMemo<GlobalTaskSummaryRow[]>(
+    () => firstScreenSummaryTasks.filter((task) => task.isTerminal),
+    [firstScreenSummaryTasks],
+  );
 
   const firstScreenOverviewActiveTasks = useMemo<GlobalTaskSummaryRow[]>(() => {
     if (!overviewViewportMeasured) return [];
     const visible = overviewViewportState.mode === 'fallback'
-      ? displayedTasks.slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS)
-      : displayedTasks
-        .filter((task) => overviewViewportState.visibleKeys.has(taskKey(task.serverId, task.taskId)))
-        .slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
+      ? displayedTasks
+      : displayedTasks.filter((task) => overviewViewportState.visibleKeys.has(taskKey(task.serverId, task.taskId)));
     return visible.filter((task) => !task.isTerminal).slice(0, MAX_NATIVE_PRO_ACTIVE_ITEMS);
   }, [displayedTasks, overviewViewportMeasured, overviewViewportState]);
 
@@ -1795,9 +1817,19 @@ export function GlobalTaskModeView({
     overviewRequestGenerationRef.current += 1;
   }
 
+  const activeSummaryRequests = useMemo(
+    () => collectDisplayedTaskSummaryRequests(firstScreenActiveSummaryTasks, locale, attributedBrainEvents),
+    [attributedBrainEvents, firstScreenActiveSummaryTasks, locale],
+  );
+  const terminalSummaryRequests = useMemo(() => {
+    const raw = collectDisplayedTaskSummaryRequests(firstScreenTerminalSummaryTasks, locale, attributedBrainEvents);
+    if (activeSummaryRequests.length === 0) return raw;
+    const activeKeys = new Set(activeSummaryRequests.map((item) => item.key));
+    return raw.filter((item) => !activeKeys.has(item.key));
+  }, [activeSummaryRequests, attributedBrainEvents, firstScreenTerminalSummaryTasks, locale]);
   const summaryRequests = useMemo(
-    () => collectDisplayedTaskSummaryRequests(firstScreenSummaryTasks, locale, attributedBrainEvents),
-    [attributedBrainEvents, firstScreenSummaryTasks, locale],
+    () => [...activeSummaryRequests, ...terminalSummaryRequests],
+    [activeSummaryRequests, terminalSummaryRequests],
   );
   const desiredSummarySignature = (
     proUnlocked
@@ -1815,7 +1847,7 @@ export function GlobalTaskModeView({
   }
 
   // Single sequential Pro AI pipeline backed by a shared 1-slot serial native execution pool:
-  // visible cards 1..N strictly one-by-one, then Live Overview (cached items still resolve synchronously).
+  // Stage 1: active (!isTerminal) cards -> Stage 2: Live Overview -> Stage 3: terminal (isTerminal) cards only when idle.
   useEffect(() => {
     if (!proUnlocked) {
       activeSummaryKeysRef.current = new Set();
@@ -1861,8 +1893,11 @@ export function GlobalTaskModeView({
       setLiveOverview(null);
     }
 
-    const pendingCardRequests = cardSupported
-      ? summaryRequests.filter(({ key }) => synced[key] === undefined && !settledSummaryKeysRef.current.has(key))
+    const pendingActiveRequests = cardSupported
+      ? activeSummaryRequests.filter(({ key }) => synced[key] === undefined && !settledSummaryKeysRef.current.has(key))
+      : [];
+    const pendingTerminalRequests = cardSupported
+      ? terminalSummaryRequests.filter(({ key }) => synced[key] === undefined && !settledSummaryKeysRef.current.has(key))
       : [];
     for (const { key } of summaryRequests) {
       if (cardSupported && synced[key] !== undefined) {
@@ -1876,7 +1911,7 @@ export function GlobalTaskModeView({
       && liveOverviewItems.length > 0
       && Boolean(liveOverviewKey);
 
-    if (pendingCardRequests.length === 0 && !canRunOverview) {
+    if (pendingActiveRequests.length === 0 && !canRunOverview && pendingTerminalRequests.length === 0) {
       return;
     }
 
@@ -1886,7 +1921,8 @@ export function GlobalTaskModeView({
     const reqViewportGen = overviewViewportGenerationRef.current;
     const reqKeyGen = overviewRequestGenerationRef.current;
 
-    if (pendingCardRequests.length === 0 && canRunOverview) {
+    let overviewCachedDone = false;
+    if (pendingActiveRequests.length === 0 && canRunOverview) {
       latestLiveOverviewKeyRef.current = reqKey;
       const immediateItems = enrichLiveOverviewItemsWithCardSummaries(
         firstScreenOverviewActiveTasks,
@@ -1898,8 +1934,12 @@ export function GlobalTaskModeView({
       const cachedOverview = getCachedNativeProLiveOverview(immediateItems, locale);
       if (cachedOverview) {
         setLiveOverview((prev) => (prev?.key === reqKey && prev.summary === cachedOverview ? prev : { key: reqKey, summary: cachedOverview }));
-        return;
+        overviewCachedDone = true;
       }
+    }
+
+    if (pendingActiveRequests.length === 0 && (!canRunOverview || overviewCachedDone) && pendingTerminalRequests.length === 0) {
+      return;
     }
 
     const abortController = new AbortController();
@@ -1923,59 +1963,83 @@ export function GlobalTaskModeView({
       || latestLiveOverviewKeyRef.current !== reqKey
     );
 
+    const runCardQueue = async (
+      requests: ReadonlyArray<DisplayedTaskSummaryRequest>,
+      priority: NativeProSummaryPriority,
+    ): Promise<boolean> => {
+      for (const { key, args, sourceCardKeys } of requests) {
+        if (isCardLoopStale()) return false;
+        if (priority === 'low' && canRunOverview && isOverviewStale()) return false;
+        if (!activeSummaryKeysRef.current.has(key)) return false;
+        if (synced[key] !== undefined || settledSummaryKeysRef.current.has(key)) {
+          settledSummaryKeysRef.current.add(key);
+          continue;
+        }
+        if (!isCardRunValid(key, sourceCardKeys)) return false;
+        const res = await summarizeTaskSummaryViaNativePro(args, {
+          serial: true,
+          priority,
+          signal: abortController.signal,
+          shouldStart: () => (
+            isCardRunValid(key, sourceCardKeys)
+            && (priority === 'high' || !canRunOverview || !isOverviewStale())
+          ),
+        });
+        if (isCardLoopStale()) return false;
+        if (priority === 'low' && canRunOverview && isOverviewStale()) return false;
+        if (res.summarized && res.summary && isCardRunValid(key, sourceCardKeys)) {
+          settledSummaryKeysRef.current.add(key);
+          const nextSummaries = upsertVisibleTaskSummary(
+            proSummariesRef.current,
+            key,
+            res.summary,
+            activeSummaryKeysRef.current,
+          );
+          proSummariesRef.current = nextSummaries;
+          setProSummaries(nextSummaries);
+        }
+      }
+      return true;
+    };
+
     void (async () => {
-      if (pendingCardRequests.length > 0) {
-        for (const { key, args, sourceCardKeys } of summaryRequests) {
-          if (isCardLoopStale()) return;
-          if (!activeSummaryKeysRef.current.has(key)) return;
-          if (synced[key] !== undefined || settledSummaryKeysRef.current.has(key)) {
-            settledSummaryKeysRef.current.add(key);
-            continue;
-          }
-          if (!isCardRunValid(key, sourceCardKeys)) return;
-          const res = await summarizeTaskSummaryViaNativePro(args, {
+      if (pendingActiveRequests.length > 0) {
+        const activeDone = await runCardQueue(activeSummaryRequests, 'high');
+        if (!activeDone) return;
+      }
+
+      if (canRunOverview && !overviewCachedDone) {
+        if (isOverviewStale()) return;
+        latestLiveOverviewKeyRef.current = reqKey;
+        const overviewCallItems = enrichLiveOverviewItemsWithCardSummaries(
+          firstScreenOverviewActiveTasks,
+          liveOverviewItems,
+          locale,
+          proSummariesRef.current,
+          attributedBrainEvents,
+        );
+        const cachedOverview = getCachedNativeProLiveOverview(overviewCallItems, locale);
+        if (cachedOverview) {
+          if (isOverviewStale()) return;
+          setLiveOverview((prev) => (prev?.key === reqKey && prev.summary === cachedOverview ? prev : { key: reqKey, summary: cachedOverview }));
+        } else {
+          const res = await summarizeLiveOverviewViaNativePro(overviewCallItems, locale, {
             serial: true,
+            priority: 'high',
+            maxSummaryCharacters: LIVE_OVERVIEW_MAX_SUMMARY_CHARACTERS,
             signal: abortController.signal,
-            shouldStart: () => isCardRunValid(key, sourceCardKeys),
+            shouldStart: () => !isOverviewStale(),
           });
-          if (isCardLoopStale()) return;
-          if (res.summarized && res.summary && isCardRunValid(key, sourceCardKeys)) {
-            settledSummaryKeysRef.current.add(key);
-            const nextSummaries = upsertVisibleTaskSummary(
-              proSummariesRef.current,
-              key,
-              res.summary,
-              activeSummaryKeysRef.current,
-            );
-            proSummariesRef.current = nextSummaries;
-            setProSummaries(nextSummaries);
+          if (isOverviewStale()) return;
+          if (res.summarized && res.summary) {
+            setLiveOverview({ key: reqKey, summary: res.summary });
           }
         }
       }
 
-      if (!canRunOverview || isOverviewStale()) return;
-      latestLiveOverviewKeyRef.current = reqKey;
-      const overviewCallItems = enrichLiveOverviewItemsWithCardSummaries(
-        firstScreenOverviewActiveTasks,
-        liveOverviewItems,
-        locale,
-        proSummariesRef.current,
-        attributedBrainEvents,
-      );
-      const cachedOverview = getCachedNativeProLiveOverview(overviewCallItems, locale);
-      if (cachedOverview) {
-        if (isOverviewStale()) return;
-        setLiveOverview((prev) => (prev?.key === reqKey && prev.summary === cachedOverview ? prev : { key: reqKey, summary: cachedOverview }));
-        return;
+      if (pendingTerminalRequests.length > 0) {
+        await runCardQueue(terminalSummaryRequests, 'low');
       }
-      const res = await summarizeLiveOverviewViaNativePro(overviewCallItems, locale, {
-        serial: true,
-        maxSummaryCharacters: LIVE_OVERVIEW_MAX_SUMMARY_CHARACTERS,
-        signal: abortController.signal,
-        shouldStart: () => !isOverviewStale(),
-      });
-      if (!res.summarized || !res.summary || isOverviewStale()) return;
-      setLiveOverview({ key: reqKey, summary: res.summary });
     })();
 
     return () => {
@@ -1983,6 +2047,7 @@ export function GlobalTaskModeView({
       abortController.abort();
     };
   }, [
+    activeSummaryRequests,
     activeTasks.length,
     attributedBrainEvents,
     displayedTasks.length,
@@ -1994,6 +2059,7 @@ export function GlobalTaskModeView({
     proUnlocked,
     summaryRequests,
     summaryViewportMeasured,
+    terminalSummaryRequests,
   ]);
 
   const tasksByServer = useMemo(() => {
