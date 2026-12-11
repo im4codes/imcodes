@@ -1877,4 +1877,93 @@ describe('inline emStrong/del scan budget', () => {
     expect(container.querySelector('.katex-error')).toBeTruthy();
     expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
   });
+
+  it('prevents unclosed math or currency delimiters from crossing into subsequent codespans or fenced code blocks (including streaming)', () => {
+    // 1) Currency followed by codespan containing $: must keep codespan intact and zero math
+    const currencyAndCode = render(<ChatMarkdown text={'Price $5; literal `$x$`.'} />);
+    expect(currencyAndCode.container.querySelectorAll('.katex').length).toBe(0);
+    expect(Array.from(currencyAndCode.container.querySelectorAll('code')).map((el) => el.textContent)).toEqual(['$x$']);
+    expect(currencyAndCode.container.textContent).toBe('Price $5; literal $x$.');
+
+    // 2) Currency + codespan + valid math later on the same line
+    const mixedLine = render(<ChatMarkdown text={'Price $5 and code `$x$` plus math $y$.'} />);
+    expect(mixedLine.container.querySelectorAll('.katex').length).toBe(1);
+    expect(Array.from(mixedLine.container.querySelectorAll('code')).map((el) => el.textContent)).toEqual(['$x$']);
+    expect(mixedLine.container.textContent).toContain('Price $5 and code $x$ plus math ');
+
+    // 3) Unclosed \(, \[, $$, and $ openers followed by codespans (single and double backticks)
+    const unclosedInlineBeforeCode = [
+      'Unclosed paren \\(x and `\\(a\\)`.',
+      '',
+      'Unclosed bracket \\[x and `\\[b\\]`.',
+      '',
+      'Unclosed display $$x and `$$c$$`.',
+      '',
+      'Unclosed single $x and `` `$d$` ``.',
+    ].join('\n');
+    const inlineRes = render(<ChatMarkdown text={unclosedInlineBeforeCode} />);
+    expect(inlineRes.container.querySelectorAll('.katex').length).toBe(0);
+    const inlineCodes = Array.from(inlineRes.container.querySelectorAll('code')).map((el) => el.textContent);
+    expect(inlineCodes).toEqual(['\\(a\\)', '\\[b\\]', '$$c$$', '`$d$`']);
+
+    // 4) Unclosed block display openers ($$ and \[) followed by fenced code blocks (with & without blank line)
+    const unclosedBlockBeforeFence = [
+      '$$\\frac{1}{',
+      '',
+      '```tex',
+      '$$',
+      'x',
+      '$$',
+      '```',
+      '',
+      '\\[\\frac{1}{',
+      '```tex',
+      '\\[',
+      'y',
+      '\\]',
+      '```',
+    ].join('\n');
+    const blockRes = render(<ChatMarkdown text={unclosedBlockBeforeFence} />);
+    expect(blockRes.container.querySelectorAll('.katex').length).toBe(0);
+    const preCodes = Array.from(blockRes.container.querySelectorAll('pre code')).map((el) => el.textContent);
+    expect(preCodes).toEqual(['$$\nx\n$$', '\\[\ny\n\\]']);
+
+    // 5) streaming={true} with unclosed inline and display delimiters before code
+    const streamingPartial = [
+      'Streaming \\(x and `\\(a\\)`',
+      '',
+      '$$\\frac{1}{',
+      '```tex',
+      '$$b$$',
+      '```',
+    ].join('\n');
+    const streamRes = render(<ChatMarkdown text={streamingPartial} streaming />);
+    expect(streamRes.container.querySelectorAll('.katex').length).toBe(0);
+    expect(streamRes.container.querySelector('p code')?.textContent).toBe('\\(a\\)');
+    expect(streamRes.container.querySelector('pre code')?.textContent).toBe('$$b$$');
+  });
+
+  it('keeps valid multi-line inline math and double-backslash before closing delimiter working', () => {
+    const md = [
+      'Multi-line \\(a +',
+      'b\\) end.',
+      '',
+      'Escaped newline inside paren: \\(a\\\\\\).',
+      '',
+      'Fenced block before real math:',
+      '```tex',
+      '$$',
+      'ignored',
+      '$$',
+      '```',
+      '',
+      '$$',
+      'kept',
+      '$$',
+    ].join('\n');
+    const { container } = render(<ChatMarkdown text={md} />);
+    expect(container.querySelectorAll('.chat-math-inline .katex').length).toBe(2);
+    expect(container.querySelectorAll('.chat-math-block .katex-display').length).toBe(1);
+    expect(container.querySelector('pre code')?.textContent).toContain('ignored');
+  });
 });

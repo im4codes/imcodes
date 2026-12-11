@@ -812,16 +812,211 @@ function renderLatexToHtml(expr: string, displayMode: boolean): string {
   });
 }
 
-const MATH_BLOCK_RE = /^ {0,3}(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])[ \t]*(?:\n+|$)/;
-const MATH_BLOCK_START_RE = /^ {0,3}(?:\$\$|\\\[)/gm;
-const MATH_INLINE_DISPLAY_DOLLAR_RE = /^\$\$([\s\S]+?)\$\$/;
-const MATH_INLINE_DISPLAY_BRACKET_RE = /^\\\[([\s\S]+?)\\\]/;
-const MATH_INLINE_PAREN_RE = /^\\\(([\s\S]+?)\\\)/;
-// Pandoc-style single-$ inline math guard: non-whitespace after opening $,
-// non-whitespace before closing $, no unescaped $ or newline inside, and
-// closing $ not followed by a digit or $ (prevents "$100" / "$5 and $10" / "$5+$10").
-const MATH_INLINE_DOLLAR_RE = /^\$(?!\s)((?:\\[^\n]|[^$\n\\])+?)(?<!\s)\$(?![\d$])/;
+const MATH_BLOCK_OPEN_RE = /^ {0,3}(\$\$|\\\[)/;
+const MATH_BLOCK_START_LINE_RE = /^ {0,3}(?:\$\$|\\\[)/m;
 const MATH_INLINE_START_RE = /\\[\(\[]|\$/;
+const FENCE_OPEN_LINE_RE = /^ {0,3}(`{3,}|~{3,})/;
+const FENCE_CLOSE_LINE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+function lineBreaksMath(line: string): boolean {
+  return /^[ \t]*$/.test(line) || FENCE_OPEN_LINE_RE.test(line);
+}
+
+function nextLineSlice(src: string, lineStart: number): string {
+  const nl = src.indexOf('\n', lineStart);
+  return nl === -1 ? src.slice(lineStart) : src.slice(lineStart, nl);
+}
+
+/**
+ * Returns the end index of a matching CommonMark backtick codespan starting at
+ * `tickStart` within the current paragraph/block, or -1 if unmatched.
+ * Prevents unclosed math/currency openers from swallowing subsequent codespans.
+ */
+function hasMatchingBacktickCodespan(src: string, tickStart: number): number {
+  let len = 0;
+  while (tickStart + len < src.length && src[tickStart + len] === '`') {
+    len += 1;
+  }
+  let j = tickStart + len;
+  while (j < src.length) {
+    const ch = src[j]!;
+    if (ch === '\n') {
+      if (lineBreaksMath(nextLineSlice(src, j + 1))) return -1;
+      j += 1;
+      continue;
+    }
+    if (ch === '`') {
+      let closeLen = 0;
+      while (j + closeLen < src.length && src[j + closeLen] === '`') {
+        closeLen += 1;
+      }
+      if (closeLen === len) return j + closeLen;
+      j += closeLen;
+      continue;
+    }
+    j += 1;
+  }
+  return -1;
+}
+
+function matchMathBlock(src: string): { raw: string; expr: string } | null {
+  const openMatch = MATH_BLOCK_OPEN_RE.exec(src);
+  if (!openMatch) return null;
+  const closeDelim = openMatch[1] === '$$' ? '$$' : '\\]';
+  const contentStart = openMatch[0].length;
+  let i = contentStart;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      if (closeDelim === '\\]' && src[i + 1] === ']') {
+        const lineEnd = src.indexOf('\n', i + 2);
+        const after = lineEnd === -1 ? src.slice(i + 2) : src.slice(i + 2, lineEnd);
+        if (!/^[ \t]*$/.test(after)) return null;
+        const expr = src.slice(contentStart, i).trim();
+        if (!expr) return null;
+        let rawEnd = lineEnd === -1 ? src.length : lineEnd;
+        while (rawEnd < src.length && src[rawEnd] === '\n') rawEnd += 1;
+        return { raw: src.slice(0, rawEnd), expr };
+      }
+      if (i + 1 < src.length && src[i + 1] !== '\n') {
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      if (lineBreaksMath(nextLineSlice(src, i + 1))) return null;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      if (hasMatchingBacktickCodespan(src, i) !== -1) return null;
+      while (i < src.length && src[i] === '`') i += 1;
+      continue;
+    }
+    if (closeDelim === '$$' && src[i] === '$' && src[i + 1] === '$') {
+      const lineEnd = src.indexOf('\n', i + 2);
+      const after = lineEnd === -1 ? src.slice(i + 2) : src.slice(i + 2, lineEnd);
+      if (!/^[ \t]*$/.test(after)) return null;
+      const expr = src.slice(contentStart, i).trim();
+      if (!expr) return null;
+      let rawEnd = lineEnd === -1 ? src.length : lineEnd;
+      while (rawEnd < src.length && src[rawEnd] === '\n') rawEnd += 1;
+      return { raw: src.slice(0, rawEnd), expr };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function findMathBlockStartIndex(src: string): number {
+  if (!MATH_BLOCK_START_LINE_RE.test(src)) return -1;
+  let pos = 0;
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+  while (pos < src.length) {
+    const nl = src.indexOf('\n', pos);
+    const line = nl === -1 ? src.slice(pos) : src.slice(pos, nl);
+    if (fenceChar === null) {
+      const fMatch = FENCE_OPEN_LINE_RE.exec(line);
+      if (fMatch) {
+        const marker = fMatch[1]!;
+        if (marker[0] === '~' || !line.slice(fMatch[0].length).includes('`')) {
+          fenceChar = marker[0] as '`' | '~';
+          fenceLen = marker.length;
+          if (nl === -1) break;
+          pos = nl + 1;
+          continue;
+        }
+      }
+      if (MATH_BLOCK_OPEN_RE.test(line) && matchMathBlock(src.slice(pos))) {
+        return pos;
+      }
+    } else {
+      const cMatch = FENCE_CLOSE_LINE_RE.exec(line);
+      if (cMatch && cMatch[1]![0] === fenceChar && cMatch[1]!.length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return -1;
+}
+
+function findInlineMathClose(
+  src: string,
+  contentStart: number,
+  closer: '$$' | '\\]' | '\\)' | '$',
+  allowNewlines: boolean,
+): { raw: string; expr: string; displayMode: boolean } | null {
+  let i = contentStart;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === '\\') {
+      if ((closer === '\\)' || closer === '\\]') && src[i + 1] === closer[1]) {
+        const expr = src.slice(contentStart, i).trim();
+        if (!expr) return null;
+        return { raw: src.slice(0, i + 2), expr, displayMode: closer === '\\]' };
+      }
+      if (i + 1 < src.length && src[i + 1] !== '\n') {
+        i += 2;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '\n') {
+      if (!allowNewlines) return null;
+      if (lineBreaksMath(nextLineSlice(src, i + 1))) return null;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      if (hasMatchingBacktickCodespan(src, i) !== -1) return null;
+      while (i < src.length && src[i] === '`') i += 1;
+      continue;
+    }
+    if (closer === '$$' && ch === '$' && src[i + 1] === '$') {
+      const expr = src.slice(contentStart, i).trim();
+      if (!expr) return null;
+      return { raw: src.slice(0, i + 2), expr, displayMode: true };
+    }
+    if (closer === '$' && ch === '$') {
+      // Pandoc-style single-$ inline guard: no whitespace before closing $,
+      // closing $ not followed by digit/$, and never skip past an unescaped $.
+      const trailingSpace = /\s/.test(src[i - 1] ?? '');
+      const nextChar = src[i + 1] ?? '';
+      if (trailingSpace || (nextChar !== '' && /[\d$]/.test(nextChar))) {
+        return null;
+      }
+      const expr = src.slice(contentStart, i).trim();
+      if (!expr) return null;
+      return { raw: src.slice(0, i + 1), expr, displayMode: false };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function matchMathInline(src: string): { raw: string; expr: string; displayMode: boolean } | null {
+  if (src.startsWith('$$')) {
+    return findInlineMathClose(src, 2, '$$', true);
+  }
+  if (src.startsWith('\\[')) {
+    return findInlineMathClose(src, 2, '\\]', true);
+  }
+  if (src.startsWith('\\(')) {
+    return findInlineMathClose(src, 2, '\\)', true);
+  }
+  if (src[0] === '$') {
+    if (src.length < 3 || /\s/.test(src[1]!)) return null;
+    return findInlineMathClose(src, 1, '$', false);
+  }
+  return null;
+}
 
 const chatMarkdownLexer = new Marked({
   breaks: true,
@@ -926,26 +1121,15 @@ const chatMarkdownLexer = new Marked({
       name: 'mathBlock',
       level: 'block',
       start(src) {
-        MATH_BLOCK_START_RE.lastIndex = 0;
-        let match: RegExpExecArray | null;
-        while ((match = MATH_BLOCK_START_RE.exec(src)) !== null) {
-          const candidate = MATH_BLOCK_RE.exec(src.slice(match.index));
-          const expr = (candidate?.[1] ?? candidate?.[2] ?? '').trim();
-          if (candidate && expr.length > 0) {
-            return match.index;
-          }
-        }
-        return -1;
+        return findMathBlockStartIndex(src);
       },
       tokenizer(src) {
-        const match = MATH_BLOCK_RE.exec(src);
-        if (!match) return undefined;
-        const expr = (match[1] ?? match[2] ?? '').trim();
-        if (!expr) return undefined;
+        const matched = matchMathBlock(src);
+        if (!matched) return undefined;
         return {
           type: 'mathBlock',
-          raw: match[0],
-          text: expr,
+          raw: matched.raw,
+          text: matched.expr,
         };
       },
     },
@@ -956,58 +1140,14 @@ const chatMarkdownLexer = new Marked({
         return src.search(MATH_INLINE_START_RE);
       },
       tokenizer(src) {
-        const displayDollar = MATH_INLINE_DISPLAY_DOLLAR_RE.exec(src);
-        if (displayDollar) {
-          const expr = displayDollar[1]!.trim();
-          if (expr) {
-            return {
-              type: 'mathInline',
-              raw: displayDollar[0],
-              text: expr,
-              displayMode: true,
-            };
-          }
-          return undefined;
-        }
-        const displayBracket = MATH_INLINE_DISPLAY_BRACKET_RE.exec(src);
-        if (displayBracket) {
-          const expr = displayBracket[1]!.trim();
-          if (expr) {
-            return {
-              type: 'mathInline',
-              raw: displayBracket[0],
-              text: expr,
-              displayMode: true,
-            };
-          }
-          return undefined;
-        }
-        const parenMatch = MATH_INLINE_PAREN_RE.exec(src);
-        if (parenMatch) {
-          const expr = parenMatch[1]!.trim();
-          if (expr) {
-            return {
-              type: 'mathInline',
-              raw: parenMatch[0],
-              text: expr,
-              displayMode: false,
-            };
-          }
-          return undefined;
-        }
-        const dollarMatch = MATH_INLINE_DOLLAR_RE.exec(src);
-        if (dollarMatch) {
-          const expr = dollarMatch[1]!.trim();
-          if (expr) {
-            return {
-              type: 'mathInline',
-              raw: dollarMatch[0],
-              text: expr,
-              displayMode: false,
-            };
-          }
-        }
-        return undefined;
+        const matched = matchMathInline(src);
+        if (!matched) return undefined;
+        return {
+          type: 'mathInline',
+          raw: matched.raw,
+          text: matched.expr,
+          displayMode: matched.displayMode,
+        };
       },
     },
     {
