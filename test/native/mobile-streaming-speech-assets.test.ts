@@ -2991,11 +2991,15 @@ print("TTS_VOICE_SELECTOR:PASS")
 it.skipIf(!swiftCompiler)('executes the actual Swift TtsBackgroundLifecyclePolicy across backgrounding, active TTS, capture races, and interruptions', async () => {
   await setup();
   const plugin = await readFile(new URL('../../web/plugins/streaming-speech/ios/Sources/StreamingSpeechPlugin/StreamingSpeechPlugin.swift', import.meta.url), 'utf8');
-  const start = plugin.indexOf('enum TtsLifecycleEvent: Equatable {');
+  // Match ios-background-tts.test.ts so shared declarations like AudioSessionDeactivationOutcome remain in scope.
+  const start = plugin.indexOf('struct RawPcmEncodedChunk: Equatable {');
   const end = plugin.indexOf('/// Thread-safe foreground gate');
   expect(start).toBeGreaterThan(0);
   expect(end).toBeGreaterThan(start);
   const policySlice = plugin.slice(start, end);
+  expect(policySlice).toContain('enum AudioSessionDeactivationOutcome');
+  expect(policySlice).toContain('enum TtsLifecycleEvent');
+  expect(policySlice).toContain('enum TtsBackgroundLifecyclePolicy');
   const swiftFile = join(root, 'TtsBackgroundLifecycleTest.swift');
   const binFile = join(root, 'tts-background-lifecycle-test');
   await writeFile(swiftFile, `import Foundation
