@@ -6517,6 +6517,8 @@
     "shell_label": "Shell",
     "shell_default": "預設",
     "reconnect": "重新連線",
+    "new_session": "新增工作階段",
+    "new_session_title": "關閉目前的終端機工作階段並啟動新的工作階段",
     "paste": "貼上",
     "focus_keyboard": "鍵盤",
     "status_connecting": "連線中…",

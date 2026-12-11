@@ -6517,6 +6517,8 @@
     "shell_label": "Shell",
     "shell_default": "默认",
     "reconnect": "重新连接",
+    "new_session": "新建会话",
+    "new_session_title": "关闭当前终端会话并启动新会话",
     "paste": "粘贴",
     "focus_keyboard": "键盘",
     "status_connecting": "正在连接…",

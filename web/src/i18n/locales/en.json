@@ -6517,6 +6517,8 @@
     "shell_label": "Shell",
     "shell_default": "Default",
     "reconnect": "Reconnect",
+    "new_session": "New session",
+    "new_session_title": "Close current terminal session and start a new one",
     "paste": "Paste",
     "focus_keyboard": "Keyboard",
     "status_connecting": "Connecting…",

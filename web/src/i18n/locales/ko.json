@@ -6517,6 +6517,8 @@
     "shell_label": "Shell",
     "shell_default": "기본값",
     "reconnect": "다시 연결",
+    "new_session": "새 세션",
+    "new_session_title": "현재 터미널 세션을 닫고 새 세션을 시작",
     "paste": "붙여넣기",
     "focus_keyboard": "키보드",
     "status_connecting": "연결 중…",

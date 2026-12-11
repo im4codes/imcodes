@@ -107,7 +107,7 @@ const MACHINE_TERMINAL_WINDOW_PREFIX = 'imc_mterm_win_';
 const MACHINE_TERMINAL_CLUE_PREFIX = 'imc.machine_terminal.clue.v1';
 const MACHINE_TERMINAL_TABS_PREFIX = 'imc.machine_terminal.tabs.v1';
 const MACHINE_TERMINAL_PENDING_CLOSE_PREFIX = 'imc.machine_terminal.pending_close.v1';
-const MACHINE_TERMINAL_CLUE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MACHINE_TERMINAL_CLUE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_PENDING_TERMINAL_CLOSES = 32;
 
 export interface MachineTerminalRecoveryClue {
@@ -160,12 +160,11 @@ export function resolveMachineTerminalAccountScope(
 }
 
 function clueStorageKey(
-  recoveryKey: string,
   serverId: string,
   accountScope: string,
+  shell: MachineTerminalShell,
 ): string {
-  const winId = getOrCreateMachineTerminalWindowId();
-  return `${MACHINE_TERMINAL_CLUE_PREFIX}:${winId}:${accountScope}:${serverId}:${recoveryKey}`;
+  return `${MACHINE_TERMINAL_CLUE_PREFIX}:${encodeURIComponent(accountScope)}:${encodeURIComponent(serverId)}:${shell}`;
 }
 
 export function readMachineTerminalRecoveryClue(params: {
@@ -174,10 +173,10 @@ export function readMachineTerminalRecoveryClue(params: {
   accountScope: string;
   shell: MachineTerminalShell;
 }): MachineTerminalRecoveryClue | null {
-  if (!params.recoveryKey || typeof window === 'undefined') return null;
+  if (!params.serverId || !params.accountScope || typeof window === 'undefined') return null;
   try {
-    const raw = window.sessionStorage?.getItem(
-      clueStorageKey(params.recoveryKey, params.serverId, params.accountScope),
+    const raw = window.localStorage?.getItem(
+      clueStorageKey(params.serverId, params.accountScope, params.shell),
     );
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<MachineTerminalRecoveryClue> | null;
@@ -207,17 +206,17 @@ export function readMachineTerminalRecoveryClue(params: {
 }
 
 export function writeMachineTerminalRecoveryClue(
-  recoveryKey: string | undefined,
+  _recoveryKey: string | undefined,
   clue: Omit<MachineTerminalRecoveryClue, 'updatedAt'>,
 ): void {
-  if (!recoveryKey || typeof window === 'undefined') return;
+  if (!clue.serverId || !clue.accountScope || typeof window === 'undefined') return;
   try {
     const record: MachineTerminalRecoveryClue = {
       ...clue,
       updatedAt: Date.now(),
     };
-    window.sessionStorage?.setItem(
-      clueStorageKey(recoveryKey, clue.serverId, clue.accountScope),
+    window.localStorage?.setItem(
+      clueStorageKey(clue.serverId, clue.accountScope, clue.shell),
       JSON.stringify(record),
     );
   } catch {
@@ -229,12 +228,16 @@ export function clearMachineTerminalRecoveryClue(params: {
   recoveryKey?: string;
   serverId: string;
   accountScope: string;
+  shell?: MachineTerminalShell;
 }): void {
-  if (!params.recoveryKey || typeof window === 'undefined') return;
+  if (!params.serverId || !params.accountScope || typeof window === 'undefined') return;
   try {
-    window.sessionStorage?.removeItem(
-      clueStorageKey(params.recoveryKey, params.serverId, params.accountScope),
-    );
+    const shells = params.shell ? [params.shell] : MACHINE_TERMINAL_SHELLS;
+    for (const s of shells) {
+      window.localStorage?.removeItem(
+        clueStorageKey(params.serverId, params.accountScope, s),
+      );
+    }
   } catch {
     // ignore
   }

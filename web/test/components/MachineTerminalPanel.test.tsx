@@ -200,6 +200,8 @@ function makeMachine(serverId: string, displayName = 'Linux Build Box'): Machine
 
 describe('MachineTerminalPanel', () => {
   beforeEach(() => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
     mockIsMobile = false;
     mockPopupResult = {} as Window;
     capturedTransports.length = 0;
@@ -1142,31 +1144,190 @@ describe('MachineTerminalPanel', () => {
     const reloadViewEl = screen.getByTestId(`mock-terminal-view-machine:srv-reattach:${openCall.terminalId}`);
     expect(reloadViewEl.textContent).toContain('[REPLAY]SNAP_A|SNAP_B');
 
-    // Different account OR different window must NOT pick up usr-alpha's reload clue
+    // Closing/unmounting reattachable panel (without pagehide) MUST detach cleanly without killing PTY,
+    // keep the localStorage clue, and auto-reattach even after window.name reset or different tabId.
+    const alphaScope = resolveMachineTerminalAccountScope(reattachMachine.accountUserId, 'usr-alpha');
     cleanup();
+    expect(reloadWs.closeMachineTerminal).not.toHaveBeenCalled();
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach',
+        accountScope: alphaScope,
+        shell: 'default',
+      })?.sessionId,
+    ).toBe('trm_persist_1');
+
+    // Reopen on fresh window & different tabId with same account -> auto-attaches to trm_persist_1
     window.name = '';
-    const otherWinWs = createFakeWs();
-    const { unmount: unmountOther } = render(
+    const reopenWs = createFakeWs();
+    const { rerender: rerenderReopen, unmount: unmountReopen } = render(
       <MachineTerminalPanel
-        tabs={[{ tabId: 'tab-r1', machine: reattachMachine, shell: 'default' }]}
-        activeTabId="tab-r1"
+        tabs={[{ tabId: 'tab-reopen-new', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-reopen-new"
         authUserId="usr-alpha"
         onSelectTab={vi.fn()}
         onCloseTab={vi.fn()}
         onChangeShell={vi.fn()}
         onClosePanel={vi.fn()}
-        wsFactory={() => otherWinWs as unknown as WsClient}
+        wsFactory={() => reopenWs as unknown as WsClient}
       />,
     );
-    await waitFor(() => expect(otherWinWs.openMachineTerminal).toHaveBeenCalledTimes(1));
-    expect(otherWinWs.attachMachineTerminal).not.toHaveBeenCalled();
+    await waitFor(() => expect(reopenWs.attachMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(reopenWs.openMachineTerminal).not.toHaveBeenCalled();
+    expect(reopenWs.attachMachineTerminal.mock.calls[0][0]).toMatchObject({
+      terminalId: openCall.terminalId,
+      sessionId: 'trm_persist_1',
+    });
+    act(() => {
+      reopenWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: openCall.terminalId,
+        sessionId: 'trm_persist_1',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 31337,
+        resumable: true,
+        resumed: true,
+      });
+    });
 
-    // Explicit panel unmount (not unloading) DOES close PTY
-    unmountOther();
-    expect(otherWinWs.closeMachineTerminal).toHaveBeenCalled();
+    // Switching shell to 'zsh' detaches 'default' without closing it and preserves 'default' clue
+    rerenderReopen(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-reopen-new', machine: reattachMachine, shell: 'zsh' }]}
+        activeTabId="tab-reopen-new"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => reopenWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(reopenWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(reopenWs.closeMachineTerminal).not.toHaveBeenCalled();
+    const zshOpenTid = (reopenWs.openMachineTerminal.mock.calls[0][0] as { terminalId: string }).terminalId;
+    act(() => {
+      reopenWs.emitMachineEvent(zshOpenTid, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: zshOpenTid,
+        sessionId: 'trm_persist_zsh',
+        shell: '/bin/zsh',
+        cols: 110,
+        rows: 32,
+        pid: 31338,
+        resumable: true,
+      });
+    });
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach',
+        accountScope: alphaScope,
+        shell: 'default',
+      })?.sessionId,
+    ).toBe('trm_persist_1');
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach',
+        accountScope: alphaScope,
+        shell: 'zsh',
+      })?.sessionId,
+    ).toBe('trm_persist_zsh');
 
-    // NOT_FOUND during attach must clear reload clue and enter error state WITHOUT silently reopening a new shell
-    window.name = 'imc_mterm_win_test_nf';
+    // Switch back to 'default' -> still reattaches 'trm_persist_1' without killing 'zsh'
+    rerenderReopen(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-reopen-new', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="tab-reopen-new"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => reopenWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(reopenWs.attachMachineTerminal).toHaveBeenCalledTimes(2));
+    expect(reopenWs.closeMachineTerminal).not.toHaveBeenCalled();
+    act(() => {
+      reopenWs.emitMachineEvent(openCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: openCall.terminalId,
+        sessionId: 'trm_persist_1',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 31337,
+        resumable: true,
+        resumed: true,
+      });
+    });
+
+    // Clicking "New session" button explicitly closes current PTY ('user_reset'),
+    // clears 'default' clue (keeping 'zsh' untouched), and opens a brand new PTY.
+    fireEvent.click(screen.getByTestId('machine-terminal-reset-btn'));
+    await waitFor(() => expect(reopenWs.openMachineTerminal).toHaveBeenCalledTimes(2));
+    expect(reopenWs.closeMachineTerminal).toHaveBeenCalledWith(openCall.terminalId, 'user_reset');
+    const resetNewTid = (reopenWs.openMachineTerminal.mock.calls[1][0] as { terminalId: string }).terminalId;
+    expect(resetNewTid).not.toBe(openCall.terminalId);
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach',
+        accountScope: alphaScope,
+        shell: 'default',
+      }),
+    ).toBeNull();
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach',
+        accountScope: alphaScope,
+        shell: 'zsh',
+      })?.sessionId,
+    ).toBe('trm_persist_zsh');
+    unmountReopen();
+    cleanup();
+
+    // Different account must NOT pick up usr-alpha's reload clue; and legacy non-reattach node closes on unmount
+    const otherAcctWs = createFakeWs();
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-r1', machine: reattachMachine, shell: 'zsh' }]}
+        activeTabId="tab-r1"
+        authUserId="usr-beta"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => otherAcctWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(otherAcctWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(otherAcctWs.attachMachineTerminal).not.toHaveBeenCalled();
+    cleanup();
+    expect(otherAcctWs.closeMachineTerminal).not.toHaveBeenCalled();
+
+    const legacyMachine = makeMachine('srv-legacy', 'Legacy Box');
+    const legacyWs = createFakeWs();
+    const { unmount: unmountLegacy } = render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-legacy', machine: legacyMachine, shell: 'default' }]}
+        activeTabId="tab-legacy"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => legacyWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(legacyWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const legacyTid = (legacyWs.openMachineTerminal.mock.calls[0][0] as { terminalId: string }).terminalId;
+    unmountLegacy();
+    expect(legacyWs.closeMachineTerminal).toHaveBeenCalledWith(legacyTid, 'panel_closed');
+
+    // NOT_FOUND during initial attach clears stale clue and seamlessly opens a fresh PTY once;
+    // a second NOT_FOUND falls through to Error state without infinite retry.
     const nfScope = resolveMachineTerminalAccountScope(reattachMachine.accountUserId, 'usr-alpha');
     writeMachineTerminalRecoveryClue('tab-nf', {
       terminalId: 'mt_expired_1',
@@ -1196,18 +1357,29 @@ describe('MachineTerminalPanel', () => {
         code: MACHINE_TERMINAL_ERROR.NOT_FOUND,
       });
     });
-    await waitFor(() => {
-      expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Error');
-    });
-    expect(nfWs.openMachineTerminal).not.toHaveBeenCalled();
+    await waitFor(() => expect(nfWs.openMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(nfWs.closeMachineTerminal).not.toHaveBeenCalled();
     expect(
       readMachineTerminalRecoveryClue({
-        recoveryKey: 'tab-nf',
         serverId: 'srv-reattach',
         accountScope: nfScope,
         shell: 'default',
       }),
     ).toBeNull();
+    const freshAfterNfTid = (nfWs.openMachineTerminal.mock.calls[0][0] as { terminalId: string }).terminalId;
+    expect(freshAfterNfTid).not.toBe('mt_expired_1');
+
+    act(() => {
+      nfWs.emitMachineEvent(freshAfterNfTid, {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: freshAfterNfTid,
+        code: MACHINE_TERMINAL_ERROR.NOT_FOUND,
+      });
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Error');
+    });
+    expect(nfWs.openMachineTerminal).toHaveBeenCalledTimes(1);
   });
 
   it('handles pre-OPENED disconnect, offline Reconnect click, legacy server downgrade, snapshot completion gate, backpressure retry, and offline explicit close persistence', async () => {
@@ -1360,9 +1532,14 @@ describe('MachineTerminalPanel', () => {
     expect(viewPending.getAttribute('data-readonly')).toBe('false');
     expect(viewPending.textContent).toContain('[REPLAY]FULL_A|FULL_B');
 
-    // Explicit panel unmount while browser WS is offline -> records pending close and flushes CLOSE on next session mount!
+    // Explicit "New session" click while browser WS is offline -> records pending user_reset close and flushes CLOSE on next session mount;
+    // unmounting the reattachable panel itself keeps session alive.
     act(() => {
       ws1.disconnect();
+      ws1.connect.mockImplementation(() => {});
+    });
+    act(() => {
+      fireEvent.click(screen.getByTestId('machine-terminal-reset-btn'));
     });
     unmount1();
     const wsAfterClose = createFakeWs();
@@ -1379,7 +1556,7 @@ describe('MachineTerminalPanel', () => {
       />,
     );
     await waitFor(() => {
-      expect(wsAfterClose.closeMachineTerminal).toHaveBeenCalledWith('trm_pending_ok', 'panel_closed');
+      expect(wsAfterClose.closeMachineTerminal).toHaveBeenCalledWith('trm_pending_ok', 'user_reset');
     });
     unmountAfterClose();
     cleanup();
@@ -1465,10 +1642,15 @@ describe('MachineTerminalPanel', () => {
       });
     });
 
-    // Drop WS and explicitly unmount panel while offline; never remount MachineTerminalPanel!
+    // Drop WS while offline, click explicit New session ("user_reset"), and unmount panel; never remount MachineTerminalPanel!
+    const origConnect = ws.connect.getMockImplementation();
     act(() => {
       ws.disconnect();
+      ws.connect.mockImplementation(() => {});
       ws.emitSessionEvent({ type: 'session.event', event: 'disconnected', reason: 'network_lost' });
+    });
+    act(() => {
+      fireEvent.click(screen.getByTestId('machine-terminal-reset-btn'));
     });
     unmount();
 
@@ -1477,8 +1659,13 @@ describe('MachineTerminalPanel', () => {
       serverId: 'srv-unmount-deliver',
       accountScope,
     })).toHaveLength(1);
-    expect(ws.closeMachineTerminal).toHaveBeenCalledTimes(1); // called once on unmount while offline -> returned false
+    expect(ws.closeMachineTerminal).toHaveBeenCalledTimes(1); // called once on reset while offline -> returned false
     ws.closeMachineTerminal.mockClear();
+    if (origConnect) {
+      ws.connect.mockImplementation(origConnect);
+    } else {
+      ws.connect.mockRestore();
+    }
     ws.connect.mockClear();
     ws.disconnect.mockClear();
 
@@ -1490,7 +1677,7 @@ describe('MachineTerminalPanel', () => {
 
     await waitFor(() => {
       expect(ws.connect).toHaveBeenCalledTimes(1);
-      expect(ws.closeMachineTerminal).toHaveBeenCalledWith('trm_unmount_offline', 'panel_closed');
+      expect(ws.closeMachineTerminal).toHaveBeenCalledWith('trm_unmount_offline', 'user_reset');
     });
     expect(readPendingMachineTerminalCloses({
       serverId: 'srv-unmount-deliver',

@@ -13,15 +13,19 @@ import {
 } from '@shared/machine-terminal.js';
 import {
   canOpenMachineTerminal,
+  canReattachMachineTerminal,
   chunkMachineTerminalInput,
   clampMachineTerminalDims,
+  clearMachineTerminalRecoveryClue,
   createMachineTerminalId,
   hasMachineTerminalCapability,
   isValidMachineTerminalShell,
+  readMachineTerminalRecoveryClue,
   readPendingMachineTerminalCloses,
   recordPendingMachineTerminalClose,
   resolveMachineTerminalAccountScope,
   resolveMachineTerminalDisabledReason,
+  writeMachineTerminalRecoveryClue,
 } from '../src/controlled-node-terminal.js';
 import {
   clearPendingMachineTerminalCloseDeliverers,
@@ -513,5 +517,145 @@ describe('WsClient machine terminal transport', () => {
 
     unregisterA();
     clearPendingMachineTerminalCloseDeliverers();
+  });
+
+  it('persists recovery clues in localStorage by (accountScope, serverId, shell), survives window reloads, enforces 7-day expiry, and isolates accounts/nodes/shells', () => {
+    window.localStorage.clear();
+    window.sessionStorage.clear();
+
+    const scopeA = resolveMachineTerminalAccountScope(null, 'usr-alpha');
+    const scopeB = resolveMachineTerminalAccountScope(null, 'usr-beta');
+
+    writeMachineTerminalRecoveryClue('mterm:srv-1:tab-a', {
+      terminalId: 'mt_alpha_default',
+      sessionId: 'trm_alpha_default',
+      shell: 'default',
+      serverId: 'srv-1',
+      accountScope: scopeA,
+    });
+    writeMachineTerminalRecoveryClue('mterm:srv-1:tab-a', {
+      terminalId: 'mt_alpha_zsh',
+      sessionId: 'trm_alpha_zsh',
+      shell: 'zsh',
+      serverId: 'srv-1',
+      accountScope: scopeA,
+    });
+    writeMachineTerminalRecoveryClue(undefined, {
+      terminalId: 'mt_beta_default',
+      sessionId: 'trm_beta_default',
+      shell: 'default',
+      serverId: 'srv-1',
+      accountScope: scopeB,
+    });
+    writeMachineTerminalRecoveryClue(undefined, {
+      terminalId: 'mt_alpha_srv2',
+      sessionId: 'trm_alpha_srv2',
+      shell: 'default',
+      serverId: 'srv-2',
+      accountScope: scopeA,
+    });
+
+    // Stored in localStorage, NOT sessionStorage
+    expect(window.sessionStorage.length).toBe(0);
+    expect(window.localStorage.length).toBe(4);
+
+    // Survives different recoveryKey / window.name / omitted recoveryKey
+    window.name = 'imc_mterm_win_new_session';
+    expect(readMachineTerminalRecoveryClue({
+      recoveryKey: 'mterm:srv-1:completely-different',
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'default',
+    })?.sessionId).toBe('trm_alpha_default');
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'zsh',
+    })?.sessionId).toBe('trm_alpha_zsh');
+
+    // Account, node, and shell isolation
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeB,
+      shell: 'default',
+    })?.sessionId).toBe('trm_beta_default');
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-2',
+      accountScope: scopeA,
+      shell: 'default',
+    })?.sessionId).toBe('trm_alpha_srv2');
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeB,
+      shell: 'zsh',
+    })).toBeNull();
+
+    // Clearing a single shell keeps other shells & accounts untouched
+    clearMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'default',
+    });
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'default',
+    })).toBeNull();
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'zsh',
+    })?.sessionId).toBe('trm_alpha_zsh');
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeB,
+      shell: 'default',
+    })?.sessionId).toBe('trm_beta_default');
+
+    // Expiry > 7 days returns null; 6 days still valid
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    writeMachineTerminalRecoveryClue(undefined, {
+      terminalId: 'mt_ttl',
+      sessionId: 'trm_ttl',
+      shell: 'bash',
+      serverId: 'srv-1',
+      accountScope: scopeA,
+    });
+    nowSpy.mockReturnValue(1_700_000_000_000 + 6 * 24 * 60 * 60 * 1000);
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'bash',
+    })?.sessionId).toBe('trm_ttl');
+    nowSpy.mockReturnValue(1_700_000_000_000 + 7 * 24 * 60 * 60 * 1000 + 1);
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'bash',
+    })).toBeNull();
+    nowSpy.mockRestore();
+
+    expect(canReattachMachineTerminal({
+      online: true,
+      execEnabled: true,
+      accessRole: 'admin' as unknown as 'owner',
+      capabilities: [MACHINE_TERMINAL_CAPABILITY],
+    })).toBe(false);
+
+    // Clear all shells when shell omitted
+    clearMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+    });
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'zsh',
+    })).toBeNull();
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeB,
+      shell: 'default',
+    })?.sessionId).toBe('trm_beta_default');
   });
 });

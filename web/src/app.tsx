@@ -5989,7 +5989,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           activeTabId: existing.tabId,
         };
       }
-      const tabId = `mterm:${machine.serverId}:${Date.now()}`;
+      const tabId = `mterm:${machine.serverId}`;
       return {
         tabs: [...prev.tabs, { tabId, machine, shell: 'default' }],
         activeTabId: tabId,

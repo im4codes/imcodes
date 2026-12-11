@@ -6517,6 +6517,8 @@
     "shell_label": "Shell",
     "shell_default": "По умолчанию",
     "reconnect": "Переподключить",
+    "new_session": "Новая сессия",
+    "new_session_title": "Закрыть текущую сессию терминала и начать новую",
     "paste": "Вставить",
     "focus_keyboard": "Клавиатура",
     "status_connecting": "Подключение…",
