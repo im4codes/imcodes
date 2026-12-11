@@ -8,7 +8,7 @@
 > One workbench — every model, every machine, under your command.<br>
 > — IM.codes
 
-IM.codes unifies your AI agents, computers, and team documents in one real-time workbench. **Self-hosted, source-available ([BSL 1.1](#license)), and built with zero vendor lock-in** — your memory, code, docs, and tools stay in your own infrastructure, and you can mix or swap any AI model or provider freely ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), GitHub Copilot, Cursor, OpenCode, and more).
+IM.codes unifies your AI agents, computers, and team documents in one real-time workbench. **Self-hosted, source-available ([BSL 1.1](#license)), and built with zero vendor lock-in** — your memory, code, docs, and tools stay in your own infrastructure, and you can mix or swap any AI model or provider freely ([Claude Code](https://github.com/anthropics/claude-code), [Codex](https://github.com/openai/codex), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, CodeBuddy, and more).
 
 > **Disclaimer:** This is an actively developed personal source-available project. There are no warranties, no SLA, and no guarantees of stability, security, or backward compatibility. Use at your own risk.
 
@@ -111,7 +111,11 @@ Work together in real time on dedicated team dev computers, Controlled Nodes, li
 
 <a href="https://apps.apple.com/us/app/im-codes/id6761014424"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" /></a>
 
-Supports iPhone, iPad, and Apple Watch. Also available as a [web app](https://app.im.codes).
+- **iOS, iPadOS & Apple Watch:** [App Store](https://apps.apple.com/us/app/im-codes/id6761014424) (session list, unread counts, and quick replies from the wrist)
+- **Web App:** [app.im.codes](https://app.im.codes)
+- **Android (latest · R2 CDN):** [APK (Google Play)](https://im.codes/api/downloads/latest/android-with-fcm) · [APK (No Google)](https://im.codes/api/downloads/latest/android-without-fcm)
+- **Desktop Installers (latest · R2 CDN):** [macOS Apple Silicon (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac) · [macOS Intel (`.pkg`)](https://im.codes/api/downloads/latest/desktop-mac-intel) · [Windows (`.exe`)](https://im.codes/api/downloads/latest/desktop-win) · [Linux (`.deb`)](https://im.codes/api/downloads/latest/desktop-linux-deb) · [Linux (`.sh`)](https://im.codes/api/downloads/latest/desktop-linux-sh)
+- **Older Releases:** [GitHub Releases](https://github.com/im4codes/imcodes/releases)
 
 ## Why
 
@@ -152,14 +156,14 @@ IM.codes continuously turns completed agent work into reusable memory and feeds 
 
 ## Managed MCP Tools
 
-IM.codes exposes a daemon-managed stdio MCP server to supported SDK-backed providers. Agents get one runtime-scoped tool surface for memory, agent-to-agent messaging, and scheduled follow-ups, without raw auth tokens or ad hoc shell commands.
+IM.codes exposes a daemon-managed stdio MCP server to supported SDK-backed providers. Agents get one runtime-scoped tool surface for memory, Task Pairs & Execution Pool orchestration, Controlled Nodes & Computer Use (OCU), Cloud Docs, agent-to-agent messaging, scheduled follow-ups, capabilities, private aliases, pins, voice hotwords, and P2P port forwarding — without raw auth tokens or ad hoc shell commands.
 
-- **Memory recall and provenance.** `search_memory` searches the caller-bound memory namespace for prior work, project history, decisions, preferences, bugs, commits, deployments, and previously discussed context. `list_memory_summaries` retrieves recent compact summaries without a query. Results include compact refs plus `projectionId` values; `get_memory_sources` expands a relevant hit into provenance snippets when the model needs exact prior instructions, bug details, commit/deployment context, or source evidence.
-- **Memory writes.** `save_observation` stores useful facts, decisions, or implementation notes as user-private memory candidates; `save_preference` stores stable user preferences through the explicit preference path.
-- **Agent messaging.** `send_list_targets` lists sibling sessions in the current project, and `send_message` sends scoped messages, optional file path references, reply requests, or broadcasts through the same guarded `imcodes send` pipeline.
-- **Cron scheduling.** `cron_create`, `cron_list`, `cron_update`, and `cron_delete` manage future structured sends for reminders, recurring checks, delegated reviews, or scheduled Team follow-ups, with target/session/project fields and optional expiration/timezone data.
-- **Runtime-bound identity and safety.** Tool calls are bound to the current IM.codes session, project, user, and server at runtime. Agents cannot forge namespace, user, server, token, or routing fields; memory, Send, and Cron all remain behind their underlying feature gates plus MCP kill switches.
-- **Operational visibility.** The Shared Context UI reports MCP readiness per managed provider, tool-family gate state, degraded reasons, update time, and recent daemon-redacted tool calls so you can tell whether the model really has Memory, Send, and Cron available.
+- **Memory recall, provenance & writes.** `search_memory` and `list_memory_summaries` search or browse the caller-bound memory namespace, and `get_memory_sources` expands relevant hits into provenance snippets; `save_observation` and `save_preference` persist facts, decisions, and explicit user preferences.
+- **Task Pairs & Execution Pool.** `pair_create`, `pair_dispatch`, `pair_verdict`, `pair_close`, `pair_task_update`, and `execution_pool_get` / `execution_pool_set` coordinate dependent Executor × Auditor pairs across providers.
+- **Controlled Nodes & AI Computer Use.** `list_machines`, `exec_remote`, `send_file_to_machine`, `fetch_file_from_machine`, `computer_use_docs`, and `computer_use_call` operate enrolled behind-NAT machines and desktop/browser automation safely.
+- **Cloud Docs & collaborative workflows.** `cloud_docs` lets agents list, read, create, convert, edit, and share ONLYOFFICE / DocBuilder documents alongside private aliases (`resolve_alias`, `save_alias`), capability management (`capability_*`), message pins, voice hotwords, and P2P / port forwarding (`p2p_*`, `port_forward_*`).
+- **Agent messaging & Cron scheduling.** `send_list_targets` and `send_im_message` (`send_message`) coordinate sibling sessions through the guarded `imcodes send` pipeline, while `cron_create`, `cron_list`, `cron_update`, and `cron_delete` (plus `cron_*_self`) manage scheduled follow-ups with target, expiration, and timezone support.
+- **Runtime-bound identity, safety & visibility.** Tool calls are bound to the current IM.codes session, project, user, and server at runtime so agents cannot forge routing or namespace fields. The Shared Context UI reports MCP readiness per managed provider, tool-family gate state, degraded reasons, and redacted recent tool calls.
 
 ## Supervised Execution & Auto Audit
 
@@ -184,11 +188,11 @@ Save owner-scoped reusable text snippets and insert them from the composer by ty
 
 Enroll one or many computers, type `^` to choose a target (or insert `^^(name)` directly), and let authorized agents carry out work on the selected machine. Agents can run scoped commands, transfer individual files, and use typed Computer Use tools—making it practical to operate a fleet of computers directly from the same conversation. Execution remains owner-gated and revocable, every node receives independent credentials, and controlled nodes stay separate from normal server/session lists. Download links expire, but a downloaded installer can be kept and reused to enroll multiple machines.
 
-### Windows Remote Desktop
+### Built-in 4K Remote Desktop
 
-Capable Windows controlled nodes provide remote desktop to authorized Owners and Participants directly in the browser. Use Control or View mode, switch displays and resolution, and invite multiple authorized viewers or controllers when collaboration is needed. On mobile, touch navigation and a virtual mouse make full desktop control practical from a phone or tablet.
+Supported **Windows, macOS, and Linux** controlled nodes and servers provide live 4K remote desktop to authorized Owners and Participants directly in the browser and on mobile — including a 4-tile Multi-Host Desktop Wall for monitoring and controlling up to four machines simultaneously. Use Control or View mode, switch displays and resolution/quality, and collaborate with multiple authorized viewers or controllers when needed; on mobile, touch navigation and a virtual mouse make full desktop control practical from a phone or tablet.
 
-Remote desktop automatically uses the best available connection and falls back when a direct route is unavailable. Access remains permission-controlled and revocable. Remote desktop is currently available on supported Windows nodes; macOS and Linux controlled nodes can still use their other node capabilities, with remote desktop support planned.
+Remote desktop automatically chooses the best available connection and falls back when a direct route is unavailable. Access remains permission-controlled and revocable at any time, and the human owner stays in ultimate control.
 
 ### Computer Use & Browser Automation
 
@@ -234,13 +238,13 @@ Built-in modes include `audit` (structured audit → review → plan pipeline), 
 
 ### Streaming Transport Agents
 
-Native streaming output support for transport-backed agents like [Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript), [Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript), [OpenClaw](https://openclaw.com), and [Qwen](https://github.com/QwenLM/qwen-agent). These agents connect via network protocols or local SDKs instead of terminal scraping, delivering structured event streams with real-time delta updates, tool call tracking, and session restore.
+Native streaming output support for 15+ CLI and SDK/transport-backed agent integrations — including [Claude Code SDK](https://github.com/anthropics/claude-agent-sdk-typescript), [Codex SDK](https://github.com/openai/codex/tree/main/sdk/typescript), Antigravity CLI (`agy-sdk`), [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes ACP, Pi, Muse Code, and CodeBuddy. Transport agents connect via network protocols, ACP, or local SDKs instead of terminal scraping, delivering structured event streams with real-time delta updates, tool call tracking, and session restore.
 
 > **Note on OpenClaw:** `imcodes connect openclaw` has only been tested on macOS so far.
 
 ### Managed MCP Tool Surface
 
-Supported SDK providers can receive the ten-tool IM.codes-managed MCP surface automatically: memory search/source lookup, observation and preference capture, scoped Send, and Cron scheduling. MCP status is reported per provider in the UI, with ready/degraded states so you can tell whether Memory, Send, and Cron tools are actually available to that model.
+Supported SDK and ACP providers automatically receive the runtime-scoped IM.codes-managed MCP surface covering Memory (search, summaries, provenance sources, observations, and preferences), Task Pairs & Execution Pool, Controlled Nodes & AI Computer Use (OCU), Cloud Docs (`cloud_docs`), Agent Messaging (`send_im_message` / `send_list_targets`), Cron Scheduling (`cron_*`), Capabilities, Private Aliases, Message Pins, Voice Hotwords, and P2P Port Forwarding. MCP status is reported per provider in the UI, with ready/degraded states so you can tell which tool families are available to each model.
 
 ### Agent-to-Agent Communication
 
@@ -336,11 +340,11 @@ Server (self-hosted)
         ↓ WebSocket
 Daemon (your machine)
         ↓ tmux / transport / managed MCP
-AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw)
+AI Agents (Claude Code / Codex / Antigravity CLI / OpenClaw / Qwen / Cursor / Copilot / OpenCode & more)
         ↔ imcodes send (agent-to-agent)
 ```
 
-The daemon runs on your dev machine and manages process-backed agent sessions through tmux or transport-backed sessions through network protocols / local SDKs (for example Claude Code SDK, Codex SDK, OpenClaw gateway, and Qwen). It also owns the managed MCP server that exposes runtime-scoped memory, Send, and Cron tools to supported SDK providers. Agents can communicate with each other via `imcodes send`. The server relays connections between your devices and the daemon. Everything stays on your infrastructure.
+The daemon runs on your dev machines and Controlled Nodes behind NAT, managing process-backed agent sessions through tmux/ConPTY or transport-backed sessions through network protocols, ACP, and local SDKs (including Claude Code SDK, Codex SDK, Antigravity CLI, OpenClaw gateway, Qwen, Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, and CodeBuddy). It also owns the managed MCP server that exposes runtime-scoped Memory, Task Pairs, Controlled Nodes/OCU, Cloud Docs, Send, Cron, Capabilities, Aliases, Pins, Voice Hotwords, and P2P tools to supported providers. Agents can communicate with each other via `imcodes send`. The server relays connections, Cloud Docs, and 4K Remote Desktop streams between your devices and the daemon. Everything stays on your infrastructure.
 
 ## Install
 
@@ -482,7 +486,7 @@ Check the daemon watchdog log for errors:
 - **Windows (experimental)**: Native support via ConPTY (built-in on Windows 10+). Just `irm https://im.codes/install.ps1 | iex` (fallback: `npm install -g imcodes`) — no extra software needed. WSL also works.
 - Node.js >= 22
 - Terminal multiplexer: [tmux](https://github.com/tmux/tmux) (Linux/macOS). Windows uses ConPTY (auto-detected, built-in).
-- At least one AI coding agent: [Claude Code](https://github.com/anthropics/claude-code) (CLI or SDK), [Codex](https://github.com/openai/codex) (CLI or SDK), Antigravity CLI, [OpenClaw](https://openclaw.com), or [Qwen](https://github.com/QwenLM/qwen-agent)
+- At least one AI coding agent: [Claude Code](https://github.com/anthropics/claude-code) (CLI or SDK), [Codex](https://github.com/openai/codex) (CLI or SDK), Antigravity CLI, [OpenClaw](https://openclaw.com), [Qwen](https://github.com/QwenLM/qwen-agent), Qoder, GitHub Copilot, Cursor, OpenCode, Grok, Kimi, DeepSeek, Hermes, Pi, Muse Code, or CodeBuddy
 
 ## About
 
