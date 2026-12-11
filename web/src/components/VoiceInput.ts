@@ -431,6 +431,10 @@ interface NativeSession {
   accountKey: string | null;
   scopeEpoch: number;
   startedHotwordsKey?: string;
+  captureToken?: string;
+  supportsNativeCaptureSignal?: boolean;
+  latencyReleasedReported?: boolean;
+  listeningStateHandle?: PluginListenerHandle | null;
   abortPendingStart?: (() => void) | null;
   handles: PluginListenerHandle[];
 }
@@ -532,6 +536,7 @@ interface PrimedWebOutcome {
 let _listening = false;
 let _generation = 0;
 let _ownerSeq = 0;
+let _localNativeCaptureSeq = 0;
 let _intentSeq = 0;
 let _latestStartIntent = 0;
 let _freshStartEpoch = 0;
@@ -541,10 +546,16 @@ let _pendingStop: Promise<void> | null = null;
 let _pendingStopIsPlatformFallback = false;
 let _pendingStopMaxWaitMs = NATIVE_STOP_DRAIN_MS + 1_000;
 
+export type VoiceFirstFrameSource = 'native_tap_signal' | 'remote_pcm_frame' | 'audio_level_fallback';
+
 export interface VoiceStartupLatencyEntry {
   seq: number;
   kind: 'first' | 'after_release';
   backend: string;
+  /** First valid frame source; `native_tap_signal` / `remote_pcm_frame` reflect tap arrival over the JS bridge. */
+  firstFrameSource?: VoiceFirstFrameSource;
+  /** True when `firstFrameAtMs` includes native-to-JS bridge dispatch latency (JS monotonic `performance.now()`). */
+  includesBridgeDispatch?: boolean;
   pressAtMs: number;
   firstFrameAtMs: number;
   startupMs: number;
@@ -561,7 +572,12 @@ interface VoiceLatencyAttempt {
   promptExclusionApplied: boolean;
   pendingPromptCount: number;
   awaitingRemotePromptSettlement: boolean;
-  pendingFirstFrame: { backend: string; atMs: number } | null;
+  pendingFirstFrame: {
+    backend: string;
+    atMs: number;
+    firstFrameSource?: VoiceFirstFrameSource;
+    includesBridgeDispatch?: boolean;
+  } | null;
   recorded: boolean;
   released: boolean;
   releaseGapMs: number | null;
@@ -695,6 +711,8 @@ function finalizeVoiceLatencyAttempt(
   attempt: VoiceLatencyAttempt,
   backend: string,
   firstFrameAtMs: number,
+  firstFrameSource?: VoiceFirstFrameSource,
+  includesBridgeDispatch?: boolean,
 ): void {
   if (attempt.recorded || attempt.released) return;
   attempt.recorded = true;
@@ -704,6 +722,8 @@ function finalizeVoiceLatencyAttempt(
     seq: ++_voiceLatencySeq,
     kind: attempt.kind,
     backend,
+    ...(firstFrameSource ? { firstFrameSource } : {}),
+    ...(includesBridgeDispatch !== undefined ? { includesBridgeDispatch } : {}),
     pressAtMs: Math.round(attempt.pressAtMs * 100) / 100,
     firstFrameAtMs: Math.round(firstFrameAtMs * 100) / 100,
     startupMs,
@@ -717,7 +737,7 @@ function finalizeVoiceLatencyAttempt(
   }
   publishVoiceStartupLatencySnapshot();
   console.info(
-    `[voice:latency] #${entry.seq} (${entry.kind}${entry.releaseGapMs !== null ? `, gap=${entry.releaseGapMs}ms` : ''}) backend=${entry.backend} startupMs=${entry.startupMs}ms excludedPromptMs=${entry.excludedPromptMs}ms`,
+    `[voice:latency] #${entry.seq} (${entry.kind}${entry.releaseGapMs !== null ? `, gap=${entry.releaseGapMs}ms` : ''}) backend=${entry.backend} source=${entry.firstFrameSource ?? 'unknown'} startupMs=${entry.startupMs}ms excludedPromptMs=${entry.excludedPromptMs}ms${entry.includesBridgeDispatch ? ' (includesBridgeDispatch)' : ''}`,
   );
 }
 
@@ -752,7 +772,13 @@ function settleVoicePermissionPromptCheck(
     && attempt.pendingPromptCount === 0
     && attempt.pendingFirstFrame !== null
   ) {
-    finalizeVoiceLatencyAttempt(attempt, attempt.pendingFirstFrame.backend, attempt.pendingFirstFrame.atMs);
+    finalizeVoiceLatencyAttempt(
+      attempt,
+      attempt.pendingFirstFrame.backend,
+      attempt.pendingFirstFrame.atMs,
+      attempt.pendingFirstFrame.firstFrameSource,
+      attempt.pendingFirstFrame.includesBridgeDispatch,
+    );
   }
 }
 
@@ -776,14 +802,25 @@ function settleRemoteVoicePermissionPrompt(
     && attempt.pendingPromptCount === 0
     && attempt.pendingFirstFrame !== null
   ) {
-    finalizeVoiceLatencyAttempt(attempt, attempt.pendingFirstFrame.backend, attempt.pendingFirstFrame.atMs);
+    finalizeVoiceLatencyAttempt(
+      attempt,
+      attempt.pendingFirstFrame.backend,
+      attempt.pendingFirstFrame.atMs,
+      attempt.pendingFirstFrame.firstFrameSource,
+      attempt.pendingFirstFrame.includesBridgeDispatch,
+    );
   }
 }
 
 function noteVoiceFirstValidAudioFrame(
   attemptToken: symbol | undefined,
   backend: string,
-  info?: { extraPromptMs?: number; permissionPromptPending?: boolean },
+  info?: {
+    extraPromptMs?: number;
+    permissionPromptPending?: boolean;
+    firstFrameSource?: VoiceFirstFrameSource;
+    includesBridgeDispatch?: boolean;
+  },
 ): void {
   if (!attemptToken) return;
   const attempt = _voiceLatencyAttempts.get(attemptToken);
@@ -802,11 +839,16 @@ function noteVoiceFirstValidAudioFrame(
   }
   if (attempt.pendingPromptCount > 0 || attempt.awaitingRemotePromptSettlement) {
     if (!attempt.pendingFirstFrame) {
-      attempt.pendingFirstFrame = { backend, atMs };
+      attempt.pendingFirstFrame = {
+        backend,
+        atMs,
+        ...(info?.firstFrameSource ? { firstFrameSource: info.firstFrameSource } : {}),
+        ...(info?.includesBridgeDispatch !== undefined ? { includesBridgeDispatch: info.includesBridgeDispatch } : {}),
+      };
     }
     return;
   }
-  finalizeVoiceLatencyAttempt(attempt, backend, atMs);
+  finalizeVoiceLatencyAttempt(attempt, backend, atMs, info?.firstFrameSource, info?.includesBridgeDispatch);
 }
 
 function markVoiceCaptureReleasedForToken(
@@ -824,7 +866,23 @@ function markVoiceCaptureReleasedForToken(
   if (_currentGestureLatencyToken === attemptToken) {
     _currentGestureLatencyToken = null;
   }
-  _lastVoiceCaptureReleasedAtMs = nowMs;
+  _lastVoiceCaptureReleasedAtMs = _lastVoiceCaptureReleasedAtMs === null
+    ? nowMs
+    : Math.max(_lastVoiceCaptureReleasedAtMs, nowMs);
+}
+
+function retireVoiceLatencyAttemptWithoutReleaseStamp(attemptToken: symbol | undefined): void {
+  if (!attemptToken) return;
+  const attempt = _voiceLatencyAttempts.get(attemptToken);
+  if (!attempt || attempt.released) return;
+  attempt.released = true;
+  _voiceLatencyAttempts.delete(attemptToken);
+  if (_primedLatencyAttemptToken === attemptToken) {
+    _primedLatencyAttemptToken = null;
+  }
+  if (_currentGestureLatencyToken === attemptToken) {
+    _currentGestureLatencyToken = null;
+  }
 }
 
 export function getVoiceStartupLatencyHistory(): VoiceStartupLatencyEntry[] {
@@ -1932,11 +1990,28 @@ async function removeHandle(handle: PluginListenerHandle | null): Promise<void> 
   } catch { /* best effort listener cleanup */ }
 }
 
-async function cleanupSessionListeners(session: NativeSession | null): Promise<void> {
-  if (!session || session.handles.length === 0) return;
-  const handles = session.handles.splice(0);
+async function cleanupSessionListeners(
+  session: NativeSession | null,
+  options?: { keepListeningStateForRelease?: boolean },
+): Promise<void> {
+  if (!session) return;
+  const keepListeningState = options?.keepListeningStateForRelease === true && Boolean(session.listeningStateHandle);
+  const retainedListeningHandle = keepListeningState ? session.listeningStateHandle ?? null : null;
+  const handlesToRemove: PluginListenerHandle[] = [];
+  const existing = session.handles.splice(0);
+  for (const h of existing) {
+    if (retainedListeningHandle && h === retainedListeningHandle) {
+      session.handles.push(h);
+    } else {
+      handlesToRemove.push(h);
+    }
+  }
+  if (!keepListeningState) {
+    session.listeningStateHandle = null;
+  }
+  if (handlesToRemove.length === 0) return;
   await withTimeout(
-    Promise.allSettled(handles.map((handle) => removeHandle(handle))),
+    Promise.allSettled(handlesToRemove.map((handle) => removeHandle(handle))),
     NATIVE_PREWARM_CALL_TIMEOUT_MS,
     'Speech listener cleanup timed out',
   ).catch(() => {});
@@ -2039,16 +2114,67 @@ async function attachSessionListeners(
     ['audioLevel', (data: any) => {
       if (!isSessionLive() || session.primed || generation !== _generation) return;
       const level = data.level ?? 0;
-      if (Number.isFinite(level) && level > 0) {
+      if (Number.isFinite(level) && level > 0 && !session.supportsNativeCaptureSignal) {
         const backend = session.isPcApp
           ? 'local_pc_model'
           : (recognition === getPlatformFallbackSpeechRecognition() ? 'local_system' : 'local_builtin');
-        noteVoiceFirstValidAudioFrame(session.owner.latencyAttemptToken, backend);
+        noteVoiceFirstValidAudioFrame(session.owner.latencyAttemptToken, backend, {
+          firstFrameSource: 'audio_level_fallback',
+          includesBridgeDispatch: false,
+        });
       }
       recordOwnerAudioLevel(session.owner, level);
       _onLevel?.(level);
     }],
-    ['listeningState', (data: { status?: string; variant?: string; reason?: string }) => {
+    ['listeningState', (data: {
+      status?: string;
+      variant?: string;
+      reason?: string;
+      captureToken?: string;
+      epoch?: number;
+      hadPermissionPrompt?: boolean;
+      excludedPromptMs?: number;
+    }) => {
+      if (data.status === 'firstFrame') {
+        if (
+          !aborted
+          && !session.aborted
+          && !session.retired
+          && !session.owner.retired
+          && (!data.captureToken || !session.captureToken || data.captureToken === session.captureToken)
+        ) {
+          session.supportsNativeCaptureSignal = true;
+          const extraPromptMs =
+            data.hadPermissionPrompt && typeof data.excludedPromptMs === 'number' && Number.isFinite(data.excludedPromptMs)
+              ? data.excludedPromptMs
+              : 0;
+          noteVoiceFirstValidAudioFrame(session.owner.latencyAttemptToken, 'local_builtin', {
+            ...(extraPromptMs > 0 ? { extraPromptMs } : {}),
+            firstFrameSource: 'native_tap_signal',
+            includesBridgeDispatch: true,
+          });
+        }
+        return;
+      }
+      if (data.status === 'audioReleased') {
+        if (
+          !aborted
+          && !session.latencyReleasedReported
+          && (!data.captureToken || !session.captureToken || data.captureToken === session.captureToken)
+        ) {
+          session.supportsNativeCaptureSignal = true;
+          session.latencyReleasedReported = true;
+          markVoiceCaptureReleasedForToken(session.owner.latencyAttemptToken);
+          if (session.aborted && session.listeningStateHandle) {
+            const handle = session.listeningStateHandle;
+            session.listeningStateHandle = null;
+            const idx = session.handles.indexOf(handle);
+            if (idx >= 0) session.handles.splice(idx, 1);
+            void removeHandle(handle);
+          }
+        }
+        return;
+      }
       if (!isSessionLive() || generation !== _generation) return;
       if (data.status === 'loading') {
         const variant = typeof data.variant === 'string' ? data.variant : undefined;
@@ -2215,6 +2341,9 @@ async function attachSessionListeners(
           return false;
         }
         session.handles.push(handle);
+        if (eventName === 'listeningState') {
+          session.listeningStateHandle = handle;
+        }
         return true;
       }),
     );
@@ -3046,9 +3175,24 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
       const ownerHotwords = canPassHotwords
         ? (session.owner.hotwords?.asrTerms ?? session.owner.hotwords?.terms)
         : undefined;
+      const supportsNativeCaptureSignal =
+        !session.isPcApp
+        && isIosNativePlatform()
+        && isStreamingSpeechAvailable()
+        && target !== getPlatformFallbackSpeechRecognition();
+      if (supportsNativeCaptureSignal) {
+        session.supportsNativeCaptureSignal = true;
+        if (!session.captureToken) {
+          session.captureToken = `local_${++_localNativeCaptureSeq}_${Math.random().toString(36).slice(2, 8)}`;
+        }
+      } else {
+        session.supportsNativeCaptureSignal = false;
+        session.captureToken = undefined;
+      }
       const effectiveOpts: Record<string, unknown> = {
         ...opts,
         ...(ownerHotwords && ownerHotwords.length > 0 ? { hotwords: ownerHotwords } : {}),
+        ...(supportsNativeCaptureSignal && session.captureToken ? { captureToken: session.captureToken } : {}),
       };
       session.startInvoked = true;
       session.nativeInvoked = true;
@@ -3406,7 +3550,10 @@ async function startWebLevelMeter(generation: number): Promise<void> {
       const rms = Math.sqrt(sum / data.length);
       const level = Math.min(1, rms * 3);
       if (level > 0) {
-        noteVoiceFirstValidAudioFrame(_webSession?.generation === generation ? _webSession.owner.latencyAttemptToken : undefined, 'local_web');
+        noteVoiceFirstValidAudioFrame(_webSession?.generation === generation ? _webSession.owner.latencyAttemptToken : undefined, 'local_web', {
+          firstFrameSource: 'audio_level_fallback',
+          includesBridgeDispatch: false,
+        });
       }
       if (_webSession?.generation === generation) {
         recordOwnerAudioLevel(_webSession.owner, level);
@@ -4013,6 +4160,8 @@ export function primeVoiceGesture(options?: {
         noteVoiceFirstValidAudioFrame(attemptToken, info.backend, {
           extraPromptMs: info.permissionPromptMs ?? 0,
           permissionPromptPending: info.permissionPromptPending,
+          firstFrameSource: 'remote_pcm_frame',
+          includesBridgeDispatch: info.backend === 'remote_native_raw_pcm',
         });
       },
       onPermissionPromptSettled: (info: {
@@ -4284,9 +4433,18 @@ function beginNativeSessionAbort(
   retireOwner(owner);
   syncTtsVoiceSuppression();
 
-  // Detach listener handles immediately in parallel so a hung prior stop/start/stop
-  // cannot leave old native listeners attached across an abort timeout.
-  const detachPromise = cleanupSessionListeners(session).catch(() => {});
+  // Detach non-release listeners immediately in parallel so a hung prior stop/start/stop
+  // cannot leave old native listeners attached across an abort timeout; keep listeningState
+  // briefly on native-signal backends when awaiting abort audioReleased.
+  const keepListeningForRelease = Boolean(
+    session?.supportsNativeCaptureSignal
+    && dispatchAbortStop
+    && options?.trackPendingStop !== false,
+  );
+  const detachPromise = cleanupSessionListeners(
+    session,
+    keepListeningForRelease ? { keepListeningStateForRelease: true } : undefined,
+  ).catch(() => {});
   const stopCallPromise = dispatchAbortStop && session
     ? dispatchNativeAbortStop(session)
     : Promise.resolve();
@@ -4319,7 +4477,12 @@ function beginNativeSessionAbort(
         abortTimer = null;
       }
       if (session && _nativeSession === session) _nativeSession = null;
-      markVoiceCaptureReleasedForToken(session?.owner.latencyAttemptToken);
+      if (session?.supportsNativeCaptureSignal) {
+        await cleanupSessionListeners(session);
+        retireVoiceLatencyAttemptWithoutReleaseStamp(session?.owner.latencyAttemptToken);
+      } else {
+        markVoiceCaptureReleasedForToken(session?.owner.latencyAttemptToken);
+      }
     }
   })();
 
@@ -4734,6 +4897,8 @@ export async function startListening(
           noteVoiceFirstValidAudioFrame(attemptToken, info.backend, {
             extraPromptMs: info.permissionPromptMs ?? 0,
             permissionPromptPending: info.permissionPromptPending,
+            firstFrameSource: 'remote_pcm_frame',
+            includesBridgeDispatch: info.backend === 'remote_native_raw_pcm',
           });
         },
         onPermissionPromptSettled: (info) => {
@@ -5060,6 +5225,8 @@ export async function startListening(
             noteVoiceFirstValidAudioFrame(attemptToken, info.backend, {
               extraPromptMs: info.permissionPromptMs ?? 0,
               permissionPromptPending: info.permissionPromptPending,
+              firstFrameSource: 'remote_pcm_frame',
+              includesBridgeDispatch: info.backend === 'remote_native_raw_pcm',
             });
           },
           onPermissionPromptSettled: (info) => {
@@ -6193,7 +6360,12 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     await stopPromise;
   } finally {
     clearPendingStopIfCurrent(stopPromise);
-    markVoiceCaptureReleasedForToken(session?.owner.latencyAttemptToken ?? owner?.latencyAttemptToken);
+    const releaseToken = session?.owner.latencyAttemptToken ?? owner?.latencyAttemptToken;
+    if (session?.supportsNativeCaptureSignal) {
+      retireVoiceLatencyAttemptWithoutReleaseStamp(releaseToken);
+    } else {
+      markVoiceCaptureReleasedForToken(releaseToken);
+    }
   }
 }
 

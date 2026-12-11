@@ -1112,7 +1112,9 @@ enum AudioCaptureTeardownPolicy {
         sessionOwner: AudioSessionOwnerKind,
         activeAsrTapOwner: UInt64?,
         activeRawPcmTapOwner: UInt64?,
-        hasPendingRawPcmStart: Bool
+        hasPendingRawPcmStart: Bool,
+        capturedMetricsEpoch: UInt64 = 0,
+        sessionHardwareEpoch: UInt64 = 0
     ) -> Bool {
         if activeAsrTapOwner != nil {
             return false
@@ -1122,7 +1124,10 @@ enum AudioCaptureTeardownPolicy {
             return false
         case .rawPcm(let currentOwner):
             if capturedRawPcmOwner == 0 {
-                return false
+                return currentOwner == 0
+                    && !hasPendingRawPcmStart
+                    && activeRawPcmTapOwner == nil
+                    && (capturedMetricsEpoch == 0 || sessionHardwareEpoch <= capturedMetricsEpoch)
             }
             return currentOwner == 0 || currentOwner == capturedRawPcmOwner
         case .none:
@@ -2310,6 +2315,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
     private let audioOwnerEpochLock = NSLock()
     private var audioOwnerEpoch: UInt64 = 0
+    private var asrCaptureTokensByEpoch: [UInt64: String] = [:]
     private var sessionHardwareOwnerOnAudioQueue: AudioSessionOwnerKind = .none // audioQueue only
     private var sessionHardwareOwnerEpochOnAudioQueue: UInt64 = 0 // audioQueue only
     private var activeAsrMetricsEpochOnAudioQueue: UInt64 = 0 // audioQueue only
@@ -2335,6 +2341,56 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         audioOwnerEpochLock.lock()
         defer { audioOwnerEpochLock.unlock() }
         return audioOwnerEpoch
+    }
+
+    private func storeAsrCaptureToken(_ captureToken: String?, for epoch: UInt64) {
+        guard epoch != 0 else { return }
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        if let captureToken, !captureToken.isEmpty {
+            asrCaptureTokensByEpoch[epoch] = captureToken
+            if asrCaptureTokensByEpoch.count > 16 {
+                let staleEpochs = asrCaptureTokensByEpoch.keys.sorted().dropLast(8)
+                for oldEpoch in staleEpochs {
+                    asrCaptureTokensByEpoch.removeValue(forKey: oldEpoch)
+                }
+            }
+        } else {
+            asrCaptureTokensByEpoch.removeValue(forKey: epoch)
+        }
+    }
+
+    private func asrCaptureToken(for epoch: UInt64) -> String? {
+        guard epoch != 0 else { return nil }
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        return asrCaptureTokensByEpoch[epoch]
+    }
+
+    private func takeAsrCaptureToken(for epoch: UInt64) -> String? {
+        guard epoch != 0 else { return nil }
+        audioOwnerEpochLock.lock()
+        defer { audioOwnerEpochLock.unlock() }
+        return asrCaptureTokensByEpoch.removeValue(forKey: epoch)
+    }
+
+    private func finalizeConfirmedCaptureReleaseOnAudioQueue(epoch: UInt64, wasSessionActive: Bool, wasTts: Bool) {
+        let captureToken = epoch != 0 ? takeAsrCaptureToken(for: epoch) : nil
+        guard epoch != 0 else { return }
+        if wasSessionActive && !wasTts {
+            captureStartupMetrics.markCaptureReleased(epoch: epoch)
+            if let captureToken {
+                DispatchQueue.main.async { [weak self] in
+                    self?.notifyListeners("listeningState", data: [
+                        "status": "audioReleased",
+                        "captureToken": captureToken,
+                        "epoch": Int(epoch),
+                    ])
+                }
+            }
+        } else {
+            captureStartupMetrics.cancelAttempt(epoch: epoch)
+        }
     }
     // Call & lifecycle tracking on main thread.
     private var activeMainOwner: UInt64 = 0
@@ -2656,13 +2712,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if outcome != .uncertainNeedsConfirm {
             sessionHardwareOwnerOnAudioQueue = .none
             sessionHardwareOwnerEpochOnAudioQueue = 0
-            if ownerEpoch != 0 {
-                if wasSessionActive && !wasTts {
-                    captureStartupMetrics.markCaptureReleased(epoch: ownerEpoch)
-                } else {
-                    captureStartupMetrics.cancelAttempt(epoch: ownerEpoch)
-                }
-            }
+            finalizeConfirmedCaptureReleaseOnAudioQueue(
+                epoch: ownerEpoch,
+                wasSessionActive: wasSessionActive,
+                wasTts: wasTts
+            )
         }
     }
 
@@ -2910,13 +2964,11 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if deactivateSession && !audioSessionCoordinator.audioSessionActive && !audioSessionCoordinator.deactivationNeedsConfirm {
             sessionHardwareOwnerOnAudioQueue = .none
             sessionHardwareOwnerEpochOnAudioQueue = 0
-            if let capturedMetricEpoch, capturedMetricEpoch != 0 {
-                if wasSessionActive && !wasTts {
-                    captureStartupMetrics.markCaptureReleased(epoch: capturedMetricEpoch)
-                } else {
-                    captureStartupMetrics.cancelAttempt(epoch: capturedMetricEpoch)
-                }
-            }
+            finalizeConfirmedCaptureReleaseOnAudioQueue(
+                epoch: capturedMetricEpoch ?? 0,
+                wasSessionActive: wasSessionActive,
+                wasTts: wasTts
+            )
         }
     }
 
@@ -2980,6 +3032,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     private func startSpeech(_ call: CAPPluginCall, requireGrantedPermission: Bool) {
+        let rawToken = call.getString("captureToken")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let captureToken = (rawToken?.isEmpty == false) ? rawToken : nil
         let initialSamples: [Float]
         if let rawInitialPcm = call.getString("initialPcmBase64")?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawInitialPcm.isEmpty {
@@ -3020,6 +3074,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             )
             SharedSpeechRecognizerStore.shared.setPhoneCaptureActive(true)
             let metricsEpoch = self.advanceAudioOwnerEpoch()
+            self.storeAsrCaptureToken(captureToken, for: metricsEpoch)
             self.captureStartupMetrics.beginAttempt(epoch: metricsEpoch)
             let expectedCall = call
             self.startingCall = call
@@ -3087,6 +3142,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 guard let self = self else { return }
                 guard self.coordinator.isCurrent(owner) else {
                     self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                    _ = self.takeAsrCaptureToken(for: metricsEpoch)
                     if !self.tapInstalled
                         && self.audioSessionActive
                         && (self.sessionHardwareOwnerOnAudioQueue == .none || self.sessionHardwareOwnerOnAudioQueue == .asr(owner)) {
@@ -3103,6 +3159,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 let session = AVAudioSession.sharedInstance()
                 guard session.recordPermission == .granted else {
                     self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                    _ = self.takeAsrCaptureToken(for: metricsEpoch)
                     self.coordinator.cancelStartSetup(owner: owner)
                     if !self.tapInstalled
                         && self.audioSessionActive
@@ -3160,6 +3217,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     self.coordinator.cancelStartSetup(owner: owner)
                     if shouldStopAudio {
                         self.stopCaptureAudioOnAudioQueue(deactivateSession: true, forceTeardown: true, allowWarmHold: false, metricsEpoch: metricsEpoch)
+                    } else {
+                        _ = self.takeAsrCaptureToken(for: metricsEpoch)
                     }
                     DispatchQueue.main.async {
                         if self.startingCall === expectedCall {
@@ -3517,6 +3576,20 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                         }
                         guard let owner = owner else {
                             self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
+                            let hasNewerStart = startController.hasPendingStart || self.currentAudioOwnerEpochSnapshot() > metricsEpoch
+                            if self.sessionHardwareOwnerOnAudioQueue == .rawPcm(0),
+                               self.sessionHardwareOwnerEpochOnAudioQueue == metricsEpoch,
+                               !hasNewerStart,
+                               self.activeAsrTapOwner == nil,
+                               self.activeRawPcmTapOwner == nil,
+                               !self.ttsOwnsAudioSessionOnAudioQueue {
+                                self.stopCaptureAudioOnAudioQueue(
+                                    deactivateSession: true,
+                                    forceTeardown: true,
+                                    allowWarmHold: false,
+                                    metricsEpoch: metricsEpoch
+                                )
+                            }
                             return
                         }
                         startedOwner = owner
@@ -3705,7 +3778,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 sessionOwner: self.sessionHardwareOwnerOnAudioQueue,
                 activeAsrTapOwner: self.activeAsrTapOwner,
                 activeRawPcmTapOwner: self.activeRawPcmTapOwner,
-                hasPendingRawPcmStart: hasPendingNewStart
+                hasPendingRawPcmStart: hasPendingNewStart,
+                capturedMetricsEpoch: capturedEpoch,
+                sessionHardwareEpoch: self.sessionHardwareOwnerEpochOnAudioQueue
             ) {
                 self.stopCaptureAudioOnAudioQueue(
                     deactivateSession: deactivateSession,
@@ -3951,6 +4026,17 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     format: "[StreamingSpeech] startup_latency seq=%d kind=%@ backend=%@ startupMs=%.1f promptMs=%.1f%@",
                     metric.seq, metric.kind.rawValue, metric.backend, metric.startupMs, metric.excludedPromptMs, gapText
                 ))
+                if let captureToken = asrCaptureToken(for: metricsEpoch) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.notifyListeners("listeningState", data: [
+                            "status": "firstFrame",
+                            "captureToken": captureToken,
+                            "epoch": Int(metricsEpoch),
+                            "hadPermissionPrompt": metric.hadPermissionPrompt,
+                            "excludedPromptMs": metric.excludedPromptMs,
+                        ])
+                    }
+                }
             }
             return .samples(samples)
         }

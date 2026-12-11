@@ -696,6 +696,69 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
         )
     }
 
+    func testProvisionalRawPcmActivationInvalidatedDuringStartReleasesSessionWithoutTouchingNewerOwnerOrTts() {
+        let controller = RawPcmStartController<NSObject>()
+        let stream = RawPcmCaptureStream(dispatchMain: { $0() })
+        let token1 = controller.beginStart(NSObject()).token
+        let epoch1: UInt64 = 1
+
+        // Stop arrives on main after provisional activate(.rawPcm(0), epoch1) but before beginNextSession.
+        _ = controller.invalidateAndTakePending()
+        let admittedOwner = stream.beginNextSession(captureToken: "tok-1") {
+            controller.isExpected(token: token1)
+        }
+        XCTAssertNil(admittedOwner)
+
+        // Same-epoch provisional .rawPcm(0) with no pending start/tap MUST deactivate instead of stranding the mic.
+        XCTAssertTrue(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .rawPcm(0),
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: controller.hasPendingStart,
+                capturedMetricsEpoch: epoch1,
+                sessionHardwareEpoch: epoch1
+            )
+        )
+
+        // Real active owner (.rawPcm(5)), TTS (.tts), pending newer start, or newer epoch MUST remain protected.
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .rawPcm(5),
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 5,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: epoch1,
+                sessionHardwareEpoch: 2
+            )
+        )
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .rawPcm(0),
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false,
+                capturedMetricsEpoch: epoch1,
+                sessionHardwareEpoch: 2
+            )
+        )
+        _ = controller.beginStart(NSObject())
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .rawPcm(0),
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: controller.hasPendingStart,
+                capturedMetricsEpoch: epoch1,
+                sessionHardwareEpoch: epoch1
+            )
+        )
+    }
+
     func testVoiceCaptureStartupMetricsIsolatesEpochsAgainstStaleReleaseAndCancel() {
         let metrics = VoiceCaptureStartupMetrics()
         metrics.beginAttempt(epoch: 1, now: 10.0)

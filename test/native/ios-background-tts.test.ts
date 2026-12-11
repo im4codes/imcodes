@@ -257,6 +257,30 @@ require(
     ),
     "idle raw PCM stop must not tear down active TTS"
 )
+require(
+    AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+        capturedRawPcmOwner: 0,
+        sessionOwner: .rawPcm(0),
+        activeAsrTapOwner: nil,
+        activeRawPcmTapOwner: nil,
+        hasPendingRawPcmStart: false,
+        capturedMetricsEpoch: 1,
+        sessionHardwareEpoch: 1
+    ),
+    "provisional raw PCM(0) rollback in the same epoch must deactivate session"
+)
+require(
+    !AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+        capturedRawPcmOwner: 0,
+        sessionOwner: .rawPcm(0),
+        activeAsrTapOwner: nil,
+        activeRawPcmTapOwner: nil,
+        hasPendingRawPcmStart: false,
+        capturedMetricsEpoch: 1,
+        sessionHardwareEpoch: 2
+    ),
+    "stale epoch 1 raw PCM(0) stop must not tear down epoch 2 provisional start"
+)
 
 print("IOS_BACKGROUND_TTS_SWIFT:PASS")
 `,

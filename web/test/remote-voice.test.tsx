@@ -3482,34 +3482,29 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       resolveGum(delayedStream);
       await waitFor(() => expect(leakedTrackStop).toHaveBeenCalledTimes(1));
 
-      // C: Quick tap (finishRemoteVoiceCapturePrime -> stopOnReady) while native UNIMPLEMENTED falls back to Web getUserMedia
-      // preserves captured pre-roll PCM and flushes voice.session.audio when adopted by startRemoteVoiceSession.
+      // C: Quick tap (finishRemoteVoiceCapturePrime -> stopOnReady) closes capture irreversibly:
+      // even if native UNIMPLEMENTED rejects late after release, it MUST NOT call getUserMedia to start a new mic after release,
+      // while preserving any already-captured pre-roll PCM if adopted by startRemoteVoiceSession.
       resetRemoteVoiceClientForTesting();
       let resolveNativeQuickTap!: () => void;
       const startQuickTap = vi.fn(() => new Promise<void>((_, rej) => {
         resolveNativeQuickTap = () => rej(Object.assign(new Error('is not implemented'), { code: 'UNIMPLEMENTED' }));
       }));
       Object.assign(streamingBridge, { startRawPcmCapture: startQuickTap, stopRawPcmCapture });
-      // Inject known non-zero audio right when the Web fallback AudioContext graph connects on quick tap.
       const prevAudioContextCtor = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext!;
-      vi.stubGlobal('AudioContext', class QuickTapAudioContext extends prevAudioContextCtor {
-        override createGain = (() => ({
-          gain: { value: 1 },
-          connect: () => {
-            fake.emitSamples(new Float32Array(2048).fill(0.5));
-            return {} as AudioNode;
-          },
-          disconnect: vi.fn(),
-        })) as typeof prevAudioContextCtor.prototype.createGain;
-      });
+      vi.stubGlobal('AudioContext', class QuickTapAudioContext extends prevAudioContextCtor {});
 
       expect(primeRemoteVoiceCapture({ allowPrompt: true })).toBe(true);
       await waitFor(() => expect(startQuickTap).toHaveBeenCalledTimes(1));
+      // Emit pre-roll sample from native chunk before quick tap release
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array(1600).fill(16000)),
+        level: 0.5,
+      });
       const finishP = finishRemoteVoiceCapturePrime();
       resolveNativeQuickTap();
       await finishP;
-      expect(fake.getUserMedia).toHaveBeenCalledTimes(2);
-      expect(fake.stopTrack).toHaveBeenCalled();
+      expect(fake.getUserMedia).toHaveBeenCalledTimes(1); // NEVER re-acquires Web mic after release-to-send!
 
       FakeWebSocket.instances.length = 0;
       apiMocks.fetchRemoteVoiceWsTicket.mockResolvedValueOnce({ ticket: 'tkt-quick-tap' });
@@ -4679,8 +4674,9 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
     let fakeAudio = setupFakeWebAudio();
 
     try {
-      // Case 1A (counterexample): Normal non-timeout native rejection ("Raw PCM capture could not start") AFTER stopOnReady
-      // MUST fall back to available WebAudio, capture pre-roll, and stop tracks cleanly instead of discarding recording.
+      // Case 1A (counterexample): Once release-to-send (stopOnReady) closes capture, even a late non-timeout
+      // native rejection ("Raw PCM capture could not start") MUST NOT call getUserMedia to start a new mic after release,
+      // while preserving already-buffered pre-roll PCM.
       let rejectGenericStart!: () => void;
       const startGenericFail = vi.fn(() => new Promise<void>((_, rej) => {
         rejectGenericStart = () => rej(new Error('Raw PCM capture could not start'));
@@ -4688,29 +4684,22 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       const stopNoop = vi.fn(async () => {});
       Object.assign(streamingBridge, { startRawPcmCapture: startGenericFail, stopRawPcmCapture: stopNoop });
 
-      const prevAudioContextCtor = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext!;
-      vi.stubGlobal('AudioContext', class FallbackPreRollAudioContext extends prevAudioContextCtor {
-        override createGain = (() => ({
-          gain: { value: 1 },
-          connect: () => {
-            fakeAudio.emitSamples(new Float32Array(2048).fill(0.25));
-            return {} as AudioNode;
-          },
-          disconnect: vi.fn(),
-        })) as typeof prevAudioContextCtor.prototype.createGain;
-      });
-
       const onGenericPrimeError = vi.fn();
-      expect(primeRemoteVoiceCapture({ allowPrompt: true, onError: onGenericPrimeError })).toBe(true);
+      const genericTok = Symbol('generic-preroll');
+      expect(primeRemoteVoiceCapture({ ownerToken: genericTok, allowPrompt: true, onError: onGenericPrimeError })).toBe(true);
       await vi.advanceTimersByTimeAsync(1);
       expect(startGenericFail).toHaveBeenCalledTimes(1);
-      const finishGenericP = finishRemoteVoiceCapturePrime();
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([44, -44])),
+        level: 0.2,
+      });
+      const finishGenericP = finishRemoteVoiceCapturePrime(genericTok);
       rejectGenericStart();
       await finishGenericP;
 
-      expect(fakeAudio.getUserMedia).toHaveBeenCalledTimes(1);
-      expect(fakeAudio.stopTrack).toHaveBeenCalledTimes(1);
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
       expect(onGenericPrimeError).not.toHaveBeenCalled();
+      expect(Array.from(await drainRemoteVoiceCapturePrimePcm(genericTok))).toEqual([44, -44]);
 
       // Case 1B (counterexample): Hung native startRawPcmCapture() WITH WebAudio available (canWebAudio === true)
       // times out at REMOTE_VOICE_NATIVE_CAPTURE_START_TIMEOUT_MS after stopOnReady, cleans up native, completes finish,
@@ -9786,6 +9775,159 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       if (prevStartWithoutPrompt === undefined) delete (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
       else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
       vi.useRealTimers();
+    }
+  });
+
+  it('counterexample (Round 2 P0 #1): release-to-send permanently closes capture against late non-timeout native rejections and stops in-flight getUserMedia without building AudioContext', async () => {
+    const getUserMediaMock = vi.fn<() => Promise<MediaStream>>();
+    const trackStopMock = vi.fn();
+    const audioCtxSpy = vi.fn();
+    const origNav = (globalThis as { navigator?: unknown }).navigator;
+    const origAC = (globalThis as { AudioContext?: unknown }).AudioContext;
+    const origCap = (globalThis as { Capacitor?: unknown }).Capacitor;
+    const prevStartRaw = streamingBridge.startRawPcmCapture;
+    const prevStopRaw = streamingBridge.stopRawPcmCapture;
+    const prevStartWithoutPrompt = streamingBridge.startRawPcmCaptureWithoutPrompt;
+
+    try {
+      (globalThis as { Capacitor?: unknown }).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+        PluginHeaders: [
+          {
+            name: 'StreamingSpeech',
+            methods: [
+              { name: 'available' },
+              { name: 'checkPermissions' },
+              { name: 'requestPermissions' },
+              { name: 'startRawPcmCapture' },
+              { name: 'startRawPcmCaptureWithoutPrompt' },
+              { name: 'stopRawPcmCapture' },
+            ],
+          },
+        ],
+      };
+      (globalThis as { navigator?: unknown }).navigator = {
+        mediaDevices: { getUserMedia: getUserMediaMock },
+        permissions: { query: vi.fn(async () => ({ state: 'granted' })) },
+        onLine: true,
+      };
+      (globalThis as { AudioContext?: unknown }).AudioContext = function MockAC(this: unknown) {
+        audioCtxSpy();
+        throw new Error('AudioContext should not be built after release-to-send');
+      } as unknown as typeof AudioContext;
+
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-raw',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-raw',
+          displayName: 'M3 Raw',
+          model: 'qwen3',
+          modelLabel: 'Qwen3',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+        }],
+      });
+      markNativeRawPcmPermissionKnownGranted(true);
+      markWebMicPermissionKnownGranted(true);
+
+      // Case 1: Native start is pending, finishRemoteVoiceCapturePrime stops hardware, and native rejects BEFORE stop resolves.
+      // Must NOT fall back to getUserMedia/AudioContext AND must keep buffered PCM tail!
+      let rejectBeforeStop!: (err: Error) => void;
+      let tok1: string | undefined;
+      let resolveStop1!: () => void;
+      const start1Fn = vi.fn((opts?: { captureToken?: string }) => {
+        tok1 = opts?.captureToken;
+        return new Promise((_res, rej) => { rejectBeforeStop = rej; });
+      });
+      streamingBridge.startRawPcmCapture = start1Fn;
+      streamingBridge.startRawPcmCaptureWithoutPrompt = start1Fn;
+      streamingBridge.stopRawPcmCapture = vi.fn(() => new Promise<void>((res) => { resolveStop1 = res; }));
+
+      const owner1 = Symbol('prime-1');
+      const onErr1 = vi.fn();
+      expect(primeRemoteVoiceCapture({ ownerToken: owner1, allowPrompt: true, onError: onErr1 })).toBe(true);
+      await waitFor(() => expect(start1Fn).toHaveBeenCalledTimes(1));
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([321, -321, 654])),
+        level: 0.4,
+        captureToken: tok1,
+      });
+
+      const finish1P = finishRemoteVoiceCapturePrime(owner1);
+      await waitFor(() => expect(streamingBridge.stopRawPcmCapture).toHaveBeenCalledTimes(1));
+      rejectBeforeStop(new Error('Raw PCM capture stopped before ready'));
+      await Promise.resolve();
+      resolveStop1();
+      await finish1P;
+
+      expect(getUserMediaMock).not.toHaveBeenCalled();
+      expect(audioCtxSpy).not.toHaveBeenCalled();
+      expect(onErr1).not.toHaveBeenCalled();
+      const drained1 = await drainRemoteVoiceCapturePrimePcm(owner1);
+      expect(Array.from(drained1)).toEqual([321, -321, 654]);
+
+      // Case 2: finishRemoteVoiceCapturePrime settles FIRST, then late non-timeout native rejection arrives AFTER finish resolves!
+      let rejectAfterStop!: (err: Error) => void;
+      let tok2: string | undefined;
+      const start2Fn = vi.fn((opts?: { captureToken?: string }) => {
+        tok2 = opts?.captureToken;
+        return new Promise((_res, rej) => { rejectAfterStop = rej; });
+      });
+      streamingBridge.startRawPcmCapture = start2Fn;
+      streamingBridge.startRawPcmCaptureWithoutPrompt = start2Fn;
+      const stop2Fn = vi.fn(async () => {});
+      streamingBridge.stopRawPcmCapture = stop2Fn;
+
+      const owner2 = Symbol('prime-2');
+      const onErr2 = vi.fn();
+      expect(primeRemoteVoiceCapture({ ownerToken: owner2, allowPrompt: true, onError: onErr2 })).toBe(true);
+      await waitFor(() => expect(start2Fn).toHaveBeenCalledTimes(1));
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([111, 222])),
+        level: 0.3,
+        captureToken: tok2,
+      });
+
+      await finishRemoteVoiceCapturePrime(owner2);
+      expect(stop2Fn).toHaveBeenCalledTimes(1);
+      rejectAfterStop(new Error('Raw PCM capture stopped before ready'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(getUserMediaMock).not.toHaveBeenCalled();
+      expect(audioCtxSpy).not.toHaveBeenCalled();
+      expect(onErr2).not.toHaveBeenCalled();
+      const drained2 = await drainRemoteVoiceCapturePrimePcm(owner2);
+      expect(Array.from(drained2)).toEqual([111, 222]);
+
+      // Case 3: In-flight web getUserMedia resolves AFTER finishRemoteVoiceCapturePrime -> immediately stops stream tracks without building AudioContext.
+      let resolveGum!: (stream: MediaStream) => void;
+      getUserMediaMock.mockReturnValueOnce(new Promise<MediaStream>((res) => { resolveGum = res; }));
+      const owner3 = Symbol('prime-3');
+      expect(primeRemoteVoiceCapture({ ownerToken: owner3, allowPrompt: true, captureMode: 'web_only' })).toBe(true);
+      const finish3P = finishRemoteVoiceCapturePrime(owner3);
+      resolveGum({ getTracks: () => [{ stop: trackStopMock }] } as unknown as MediaStream);
+      await finish3P;
+      expect(trackStopMock).toHaveBeenCalledTimes(1);
+      expect(audioCtxSpy).not.toHaveBeenCalled();
+    } finally {
+      cancelRemoteVoiceCapturePrime();
+      clearPendingRemoteNativeMicRelease();
+      resetRemoteVoiceClientForTesting();
+      (globalThis as { Capacitor?: unknown }).Capacitor = origCap;
+      (globalThis as { navigator?: unknown }).navigator = origNav;
+      (globalThis as { AudioContext?: unknown }).AudioContext = origAC;
+      if (prevStartRaw === undefined) delete (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+      else (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture = prevStartRaw;
+      if (prevStopRaw === undefined) delete (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+      else (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture = prevStopRaw;
+      if (prevStartWithoutPrompt === undefined) delete (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
     }
   });
 });

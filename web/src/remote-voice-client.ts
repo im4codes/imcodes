@@ -1708,13 +1708,17 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
 
   const startWebPrime = (): Promise<MediaStream | null> => {
     const startWithAcquiredMic = (): Promise<MediaStream | null> => {
-      if (prime.cancelled) {
+      if (prime.cancelled || prime.stopOnReady) {
         return Promise.resolve(null);
       }
       prime.webAttempted = true;
       const mayPromptWeb = _observedWebPermissionStatus?.state === 'prompt' && typeof performance !== 'undefined';
       const webPromptStart = mayPromptWeb ? performance.now() : 0;
-      return acquireRemoteMicStream(nav!.mediaDevices, _preferredBuiltInMicDeviceId, () => !prime.cancelled)
+      return acquireRemoteMicStream(
+        nav!.mediaDevices,
+        _preferredBuiltInMicDeviceId,
+        () => !prime.cancelled && !prime.stopOnReady,
+      )
         .then((acquired) => {
           if (mayPromptWeb && typeof performance !== 'undefined') {
             primePromptMs += Math.max(0, performance.now() - webPromptStart);
@@ -1728,18 +1732,17 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
             stopMediaStreamTracks(acquired);
             return null;
           }
-          const audioGraph = buildRemoteAudioGraph(AC!, acquired, prime.sink);
           if (prime.stopOnReady) {
-            teardownRemoteAudioGraph(audioGraph, true, enqueuePrimeSamples);
-            prime.graph = null;
+            stopMediaStreamTracks(acquired);
             prime.sink.active = false;
             prime.captureEnded = true;
             prime.captureReady = true;
             if (prime.adopted) {
               prime.onAdoptedReady?.(prime);
             }
-            return acquired;
+            return null;
           }
+          const audioGraph = buildRemoteAudioGraph(AC!, acquired, prime.sink);
           prime.graph = audioGraph;
           prime.captureReady = true;
           if (prime.adopted) {
@@ -1756,6 +1759,15 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
           const permissionDenied = isMicPermissionDeniedError(err);
           if (permissionDenied) {
             markWebMicPermissionKnownGranted(false);
+          }
+          if (prime.stopOnReady) {
+            prime.sink.active = false;
+            prime.captureEnded = true;
+            prime.captureReady = true;
+            if (prime.adopted) {
+              prime.onAdoptedReady?.(prime);
+            }
+            return null;
           }
           const reason = formatMicCaptureErrorReason(err);
           prime.failedReason = reason;
@@ -1776,6 +1788,12 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
 
     if (!allowPrompt) {
       const failClosed = () => {
+        if (prime.stopOnReady) {
+          prime.sink.active = false;
+          prime.captureEnded = true;
+          prime.captureReady = true;
+          return null;
+        }
         markWebMicPermissionKnownGranted(false);
         prime.cancelled = true;
         if (_primedCapture === prime && !prime.adopted) {
@@ -1783,6 +1801,9 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
         }
         return null;
       };
+      if (prime.cancelled || prime.stopOnReady) {
+        return Promise.resolve(failClosed());
+      }
       if (_observedWebPermissionStatus) {
         if (_observedWebPermissionStatus.state !== 'granted') {
           return Promise.resolve(failClosed());
@@ -1796,6 +1817,9 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
       try {
         return Promise.resolve(query.call(nav.permissions, { name: 'microphone' as PermissionName }))
           .then((liveStatus) => {
+            if (prime.cancelled || prime.stopOnReady) {
+              return failClosed();
+            }
             if (liveStatus) {
               syncObservedWebPermissionStatus(liveStatus);
               if (liveStatus.state === 'granted') {
@@ -1876,11 +1900,9 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
             return null;
           }
           if (prime.stopOnReady) {
-            if (prime.native === null && nativeState.stopped && prime.pcmQueue.length === 0) {
-              prime.sink.active = false;
-              prime.captureEnded = true;
-              prime.captureReady = true;
-            }
+            prime.sink.active = false;
+            prime.captureEnded = true;
+            prime.captureReady = true;
             if (prime.adopted) {
               prime.onAdoptedReady?.(prime);
             }
@@ -1896,7 +1918,7 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
             }
             return null;
           }
-          if (canWebAudio && (allowPrompt || isWebMicPermissionKnownGranted())) {
+          if (canWebAudio && !prime.stopOnReady && (allowPrompt || isWebMicPermissionKnownGranted())) {
             return startWebPrime();
           }
           const reason = 'native_raw_pcm_start_failed';
@@ -1953,13 +1975,42 @@ export function primeRemoteVoiceCapture(options?: PrimeRemoteVoiceCaptureOptions
           prime.native = null;
         }
         const permissionDenied = isMicPermissionDeniedError(err);
-        const timedOut = isNativeRawPcmTimeoutError(err);
         if (isCapacitorUnimplementedError(err)) {
           markNativeRawPcmCaptureUnsupported();
         }
         if (permissionDenied) {
           markNativeRawPcmPermissionKnownGranted(false);
-        } else if (!prime.cancelled && !(timedOut && prime.stopOnReady) && canWebAudio && (allowPrompt || isWebMicPermissionKnownGranted())) {
+        }
+        if (prime.stopOnReady) {
+          // Release-to-send is an irreversible capture-closed state: never acquire fallback mic
+          // on a late start failure, and keep buffered PCM. Only suppress error surfacing when
+          // stop itself invalidated startup or pre-roll PCM was already captured.
+          prime.sink.active = false;
+          prime.captureEnded = true;
+          prime.captureReady = true;
+          const reason = formatMicCaptureErrorReason(err);
+          const causedByStopOrHasPcm =
+            prime.pcmQueue.length > 0
+            || (nativeState.stopDispatched && /stopped before ready/i.test(reason));
+          if (!causedByStopOrHasPcm) {
+            prime.failedReason = reason;
+            prime.failedPermission = permissionDenied;
+            if (_primedCapture === prime && !prime.adopted) {
+              _primedCapture = null;
+            }
+            if (!prime.cancelled) {
+              if (prime.adopted) {
+                prime.onAdoptedError?.(reason);
+              } else {
+                prime.onError?.(reason, permissionDenied);
+              }
+            }
+          } else if (prime.adopted) {
+            prime.onAdoptedReady?.(prime);
+          }
+          return null;
+        }
+        if (!prime.cancelled && !permissionDenied && canWebAudio && (allowPrompt || isWebMicPermissionKnownGranted())) {
           return startWebPrime();
         }
         const reason = formatMicCaptureErrorReason(err);
@@ -2004,13 +2055,7 @@ export async function finishRemoteVoiceCapturePrime(expectedOwnerToken?: symbol)
       const nativeState = prime.native;
       prime.native = null;
       await teardownNativeCapture(nativeState, true);
-      for (let i = 0; i < 6 && !prime.webAttempted; i += 1) {
-        if (!nativeState.startSettled && i >= 2) break;
-        await Promise.resolve();
-      }
-      if (prime.webAttempted) {
-        await prime.micPromise.catch(() => null);
-      } else {
+      if (!prime.webAttempted) {
         prime.sink.active = false;
         prime.captureEnded = true;
         prime.captureReady = true;
@@ -2749,7 +2794,7 @@ export async function startRemoteVoiceSession(
     };
 
     const startWebFallbackCapture = (): Promise<MediaStream | null> => {
-      if (!canWebAudio || !nav?.mediaDevices?.getUserMedia) {
+      if (cancelled || terminated || setupFailed || stoppedByCaller || !canWebAudio || !nav?.mediaDevices?.getUserMedia) {
         return Promise.resolve(null);
       }
       const directSink: AudioFrameSink = {

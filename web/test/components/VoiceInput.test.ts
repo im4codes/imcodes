@@ -5014,26 +5014,32 @@ describe('Web Mobile final drain', () => {
       await expect(start1P).resolves.toBe(true);
       expect(streamingApi.start).toHaveBeenCalledTimes(1);
 
-      // Neither start() resolve, listeningState:'started', partialResults, nor audioLevel:0 counts as first valid frame.
+      // Neither start() resolve, listeningState:'started', partialResults, nor audioLevel (>0 or 0) counts as first valid frame on iOS StreamingSpeech.
       listeners.listeningState?.({ status: 'started' });
       listeners.partialResults?.({ matches: ['hello'], isFinal: false });
       listeners.audioLevel?.({ level: 0 });
+      listeners.audioLevel?.({ level: 0.45 });
       expect(VoiceInput.getVoiceStartupLatencyHistory()).toEqual([]);
 
-      // First non-zero audioLevel at +45ms after prompt -> records 'first' with prompt excluded (~45ms).
+      // First native tap signal (firstFrame) at +45ms after prompt -> records 'first' with prompt excluded (~45ms).
+      const tok1 = (streamingApi.start.mock.calls[0]?.[0] as { captureToken?: string } | undefined)?.captureToken;
+      expect(typeof tok1).toBe('string');
       await vi.advanceTimersByTimeAsync(45);
-      listeners.audioLevel?.({ level: 0.22 });
-      listeners.audioLevel?.({ level: 0.45 });
+      listeners.listeningState?.({ status: 'firstFrame', captureToken: tok1, epoch: 1 });
+      listeners.audioLevel?.({ level: 0.65 });
       const firstHistory = VoiceInput.getVoiceStartupLatencyHistory();
       expect(firstHistory).toHaveLength(1);
       expect(firstHistory[0]!.kind).toBe('first');
       expect(firstHistory[0]!.backend).toBe('local_builtin');
+      expect(firstHistory[0]!.firstFrameSource).toBe('native_tap_signal');
+      expect(firstHistory[0]!.includesBridgeDispatch).toBe(true);
       expect(firstHistory[0]!.hadPermissionPrompt).toBe(true);
       expect(firstHistory[0]!.excludedPromptMs).toBeGreaterThanOrEqual(1990);
       expect(firstHistory[0]!.startupMs).toBeGreaterThanOrEqual(40);
       expect(firstHistory[0]!.startupMs).toBeLessThan(150);
       expect(firstHistory[0]!.releaseGapMs).toBeNull();
 
+      listeners.listeningState?.({ status: 'audioReleased', captureToken: tok1, epoch: 1 });
       await VoiceInput.stopListening();
       expect(streamingApi.stop).toHaveBeenCalledTimes(1);
 
@@ -5048,8 +5054,10 @@ describe('Web Mobile final drain', () => {
       const start2P = VoiceInput.startListening(vi.fn());
       await vi.advanceTimersByTimeAsync(1);
       expect(streamingApi.start).toHaveBeenCalledTimes(2);
+      const tok2 = (streamingApi.start.mock.calls[1]?.[0] as { captureToken?: string } | undefined)?.captureToken;
       const stop2P = VoiceInput.stopListening({ abort: false });
       await vi.advanceTimersByTimeAsync(1);
+      listeners.listeningState?.({ status: 'audioReleased', captureToken: tok2, epoch: 2 });
       start2Gate.resolve();
       await stop2P;
       await start2P;
@@ -5060,8 +5068,9 @@ describe('Web Mobile final drain', () => {
       streamingApi.start.mockResolvedValueOnce({});
       VoiceInput.markVoicePressTimestamp();
       await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      const tok3 = (streamingApi.start.mock.calls[2]?.[0] as { captureToken?: string } | undefined)?.captureToken;
       await vi.advanceTimersByTimeAsync(35);
-      listeners.audioLevel?.({ level: 0.3 });
+      listeners.listeningState?.({ status: 'firstFrame', captureToken: tok3, epoch: 3 });
       const secondHistory = VoiceInput.getVoiceStartupLatencyHistory();
       expect(secondHistory).toHaveLength(2);
       expect(secondHistory[1]!.kind).toBe('after_release');
@@ -5078,7 +5087,7 @@ describe('Web Mobile final drain', () => {
     }
   });
 
-  it('counterexample (Round 1 P0 #3): avoids false prompt exclusion when already granted, preserves pressAtMs across prime keepIfPrimed, and prevents stale drain from clearing a newer press', async () => {
+  it('counterexample (Round 2 P0 #2): uses native firstFrame prior to audioLevel/prime promotion and hardware audioReleased prior to slow decoder flush without old-owner interference', async () => {
     const origCap = (globalThis as any).Capacitor;
     try {
       vi.useFakeTimers();
@@ -5094,50 +5103,83 @@ describe('Web Mobile final drain', () => {
       streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
       streamingApi.requestPermissions.mockResolvedValue({ speechRecognition: 'granted', prompted: false });
       streamingApi.start.mockResolvedValue({});
+      streamingApi.startWithoutPrompt.mockResolvedValue({});
       streamingApi.stop.mockResolvedValue(undefined);
 
-      // 1. Cold first press when OS already granted permission: checkPermissions/requestPermissions resolves with prompted=false -> hadPermissionPrompt=false!
+      // 1. Cold first press when OS already granted permission: prompted=false -> hadPermissionPrompt=false,
+      // and audioLevel does NOT trigger a record; only real native firstFrame records!
       VoiceInput.markVoicePressTimestamp();
       await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
-      await vi.advanceTimersByTimeAsync(25);
-      listeners.audioLevel?.({ level: 0.3 });
+      const tok1 = (streamingApi.start.mock.calls[0]?.[0] as { captureToken?: string } | undefined)?.captureToken;
+      await vi.advanceTimersByTimeAsync(20);
+      listeners.audioLevel?.({ level: 0.35 });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(10);
+      listeners.listeningState?.({ status: 'firstFrame', captureToken: tok1, epoch: 1 });
       const coldHistory = VoiceInput.getVoiceStartupLatencyHistory();
       expect(coldHistory).toHaveLength(1);
       expect(coldHistory[0]!.hadPermissionPrompt).toBe(false);
       expect(coldHistory[0]!.excludedPromptMs).toBe(0);
+      expect(coldHistory[0]!.firstFrameSource).toBe('native_tap_signal');
+      listeners.listeningState?.({ status: 'audioReleased', captureToken: tok1, epoch: 1 });
       await VoiceInput.stopListening();
 
-      // 2. Composer hold prime at t0 -> markVoicePressTimestamp({ keepIfPrimed: true }) at t0+140 -> startListening keeps t0!
+      // 2. Primed hold at t0: native firstFrame arrives AT t0+18ms BEFORE prime->adopt AND BEFORE audioLevel ->
+      // records once at t0+18ms; subsequent adopt at t0+140ms + audioLevel + partialResults never double-record!
       await vi.advanceTimersByTimeAsync(100);
       await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
       VoiceInput.markVoicePressTimestamp();
       expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
-      await vi.advanceTimersByTimeAsync(140);
+      await vi.advanceTimersByTimeAsync(18);
+      const tok2 =
+        (streamingApi.startWithoutPrompt.mock.calls[0]?.[0] as { captureToken?: string } | undefined)?.captureToken
+        ?? (streamingApi.start.mock.calls[1]?.[0] as { captureToken?: string } | undefined)?.captureToken;
+      listeners.listeningState?.({ status: 'firstFrame', captureToken: tok2, epoch: 2 });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toHaveLength(2);
+      expect(VoiceInput.getVoiceStartupLatencyHistory()[1]!.startupMs).toBeLessThan(35);
+
+      await vi.advanceTimersByTimeAsync(122);
       VoiceInput.markVoicePressTimestamp({ keepIfPrimed: true });
       await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
-      await vi.advanceTimersByTimeAsync(20);
       listeners.audioLevel?.({ level: 0.4 });
-      const primeHistory = VoiceInput.getVoiceStartupLatencyHistory();
-      expect(primeHistory).toHaveLength(2);
-      expect(primeHistory[1]!.startupMs).toBeGreaterThanOrEqual(155);
+      listeners.partialResults?.({ matches: ['你好'], isFinal: false });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toHaveLength(2);
 
-      // 3. Slow stop on Session 2 finishes AFTER Session 3 already pressed -> Session 3 must still record cleanly!
-      const slowStop2 = deferred<void>();
-      streamingApi.stop.mockImplementationOnce(() => slowStop2.promise);
+      // 3. Hardware audioReleased fires at t+10ms WHILE slow ASR decoder flush is STILL pending inside stop().
+      // New press #3 begins BEFORE old decoder finishes -> #3 sees exact releaseGapMs from real audioReleased (~200ms);
+      // late decoder resolve at t+900ms CANNOT overwrite #3 or reset global release timestamp!
+      const slowDecoderStop2 = deferred<void>();
+      streamingApi.stop.mockImplementationOnce(() => slowDecoderStop2.promise);
       const stop2P = VoiceInput.stopListening({ abort: false });
-      await vi.advanceTimersByTimeAsync(5);
+      await vi.advanceTimersByTimeAsync(10);
+      // Stale tok1 release ignored; real tok2 hardware release fires while decoder still pending!
+      listeners.listeningState?.({ status: 'audioReleased', captureToken: tok1, epoch: 1 });
+      listeners.listeningState?.({ status: 'audioReleased', captureToken: tok2, epoch: 2 });
 
+      await vi.advanceTimersByTimeAsync(200);
       VoiceInput.markVoicePressTimestamp();
       const start3P = VoiceInput.startListening(vi.fn());
       await vi.advanceTimersByTimeAsync(1);
-      slowStop2.resolve();
-      await stop2P;
       await expect(start3P).resolves.toBe(true);
-      await vi.advanceTimersByTimeAsync(30);
-      listeners.audioLevel?.({ level: 0.5 });
+      const tok3 =
+        (streamingApi.startWithoutPrompt.mock.calls[1]?.[0] as { captureToken?: string } | undefined)?.captureToken
+        ?? (streamingApi.start.mock.calls[streamingApi.start.mock.calls.length - 1]?.[0] as { captureToken?: string } | undefined)?.captureToken;
+      expect(tok3).toBeTruthy();
+
+      // Late decoder flush of session 2 finally settles right now, BEFORE #3 firstFrame!
+      await vi.advanceTimersByTimeAsync(15);
+      slowDecoderStop2.resolve();
+      await stop2P;
+      await vi.advanceTimersByTimeAsync(20);
+      listeners.listeningState?.({ status: 'firstFrame', captureToken: tok3, epoch: 3 });
+
       const finalHistory = VoiceInput.getVoiceStartupLatencyHistory();
       expect(finalHistory).toHaveLength(3);
+      expect(finalHistory[2]!.kind).toBe('after_release');
       expect(finalHistory[2]!.backend).toBe('local_builtin');
+      expect(finalHistory[2]!.firstFrameSource).toBe('native_tap_signal');
+      expect(finalHistory[2]!.releaseGapMs).toBeGreaterThanOrEqual(195);
+      expect(finalHistory[2]!.releaseGapMs).toBeLessThan(220);
     } finally {
       vi.useRealTimers();
       VoiceInput.clearVoiceStartupLatencyHistory();

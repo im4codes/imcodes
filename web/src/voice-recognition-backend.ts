@@ -118,6 +118,7 @@ export type NativeSpeechRecognition = Omit<
     addPunctuation?: boolean;
     initialPcmBase64?: string;
     hotwords?: string[];
+    captureToken?: string;
   }) => Promise<{ matches?: string[] } | void>;
   startWithoutPrompt?: NativeSpeechRecognition['start'];
   transcribePcm?: (options: { pcmBase64: string; language?: string; hotwords?: string[] }) => Promise<{ text?: string }>;
