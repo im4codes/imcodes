@@ -20,6 +20,7 @@ import {
 } from '../desktop-window-maximize.js';
 import { RESIZE_DIRS, RESIZE_EDGE_PX, resizeHandleClass, resizeHandleHoverEvents, type ResizeDir } from './window-resize.js';
 import { startFloatingWindowDrag, startFloatingWindowResize } from './window-drag.js';
+import { resolveMobileFloatingPanelZIndex } from '../window-stack.js';
 
 interface Props {
   id: string;
@@ -55,11 +56,6 @@ interface Props {
 
 const MIN_W = 360;
 const MIN_H = 280;
-// Mobile global layer order:
-// sub-session windows (6000) < server switcher (6500) < modal panels (7000+)
-// < system dialogs (9999+). Desktop stacking remains controlled by callers.
-const MOBILE_FLOATING_PANEL_Z_MIN = 7000;
-const MOBILE_FLOATING_PANEL_Z_OFFSET = 2000;
 
 function currentViewportBounds(
   minW = MIN_W,
@@ -353,10 +349,7 @@ export function FloatingPanel({
 
   // Mobile: fullscreen with title bar
   if (isMobile) {
-    const mobileZIndex = Math.max(
-      MOBILE_FLOATING_PANEL_Z_MIN,
-      zIndex + MOBILE_FLOATING_PANEL_Z_OFFSET,
-    );
+    const mobileZIndex = resolveMobileFloatingPanelZIndex(zIndex);
     const isCloudDocsShell = id === 'cloud-docs' || Boolean(className?.includes('cloud-docs-floating-panel'));
     return (
       <div

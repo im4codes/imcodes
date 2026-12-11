@@ -32,6 +32,7 @@ import {
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { isNative } from '../native.js';
 import { WsClient } from '../ws-client.js';
+import { resolveMobileFloatingPanelZIndex } from '../window-stack.js';
 import { ControlledNodeMachineMenu } from './ControlledNodeMachineMenu.js';
 import { FloatingPanel } from './FloatingPanel.js';
 import {
@@ -1318,7 +1319,7 @@ export function MachineTerminalPanel({
     return (
       <div
         class="machine-terminal-mobile-overlay"
-        style={{ zIndex: Math.max(zIndex, 6530) }}
+        style={{ zIndex: resolveMobileFloatingPanelZIndex(Math.max(zIndex, 6530)) }}
         data-testid="machine-terminal-mobile-overlay"
       >
         {body}

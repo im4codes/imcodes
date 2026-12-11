@@ -10112,9 +10112,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ),
     [discussions, nonDeveloperMode, selectedShareCoverageRole, selectedShareTarget],
   );
+  const enterpriseOverlayActive = Boolean(showEnterpriseConsole && canAccessEnterpriseConsole);
+  const getRemoteOverlayWindowZIndex = useCallback((id: string, fallback: number): number => {
+    const z = getDesktopWindowZIndex(id, fallback);
+    // Keep Enterprise-opened AI Desk, terminal, and Remote Desktop surfaces strictly
+    // above the zIndex=9999 Enterprise Console overlay while preserving relative stack order.
+    return enterpriseOverlayActive ? z + 5000 : z;
+  }, [enterpriseOverlayActive, getDesktopWindowZIndex]);
+
   const mobileRemoteSurfaceActive = isMobile
     && ((remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
-      || (remoteDesktopWallOpen && !remoteDesktopWallMinimized));
+      || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
+      || machineTerminalState.tabs.length > 0);
 
   // Open sub-session windows are restored from localStorage, so a reload
   // re-mounts all of them in one render pass — which is why reloading to escape
@@ -15166,7 +15175,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || previewFileRequest !== null
     || renameRequest !== null
     || (remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
-    || (remoteDesktopWallOpen && !remoteDesktopWallMinimized);
+    || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
+    || (machineTerminalState.tabs.length > 0 && (isMobile || !machineTerminalMinimized));
 
   const [uiScalePromptPending, setUiScalePromptPending] = useState<boolean>(() => shouldShowUiScaleOnboardingPrompt());
 
@@ -15221,7 +15231,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     || showSharedContextDiagnostics
     || showDiscussionsPage
     || (remoteDesktopWorkspace.open && !remoteDesktopWorkspaceMinimized)
-    || (remoteDesktopWallOpen && !remoteDesktopWallMinimized);
+    || (remoteDesktopWallOpen && !remoteDesktopWallMinimized)
+    || (machineTerminalState.tabs.length > 0 && (isMobile || !machineTerminalMinimized));
 
   askQuestionUiStateRef.current = {
     chatObscured: askQuestionChatObscured,
@@ -19214,18 +19225,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           />
         </FloatingPanel>
       )}
-      {showControlledNodes && (!mobileRemoteSurfaceActive || (showEnterpriseConsole && canAccessEnterpriseConsole)) && (
+      {showControlledNodes && !mobileRemoteSurfaceActive && (
         <FloatingPanel
           id="controlled-nodes"
           title={trans('controlled_nodes.title')}
           onClose={closeControlledNodes}
           defaultW={860}
           defaultH={680}
-          zIndex={
-            showEnterpriseConsole && canAccessEnterpriseConsole
-              ? Math.max(getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100), 10050)
-              : getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100)
-          }
+          zIndex={getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.controlledNodes, 5100)}
           onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.controlledNodes)}
           className="controlled-nodes-floating-panel"
         >
@@ -19310,7 +19317,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               setMachineTerminalMinimized(false);
               removeDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal);
             }}
-            zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.machineTerminal, isMobile ? 6530 : 5110)}
+            zIndex={getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.machineTerminal, isMobile ? 6530 : 5110)}
             onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.machineTerminal)}
           />
         </Suspense>
@@ -19326,7 +19333,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           onRemoteDesktopClick={handleOpenRemoteDesktopRef}
           ws={wsRef.current}
           minimized={remoteDesktopWorkspaceMinimized}
-          zIndex={getDesktopWindowZIndex(
+          zIndex={getRemoteOverlayWindowZIndex(
             REMOTE_DESKTOP_WORKSPACE_WINDOW_ID,
             isMobile ? 7000 : 5110,
           )}
@@ -19367,7 +19374,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           manager={remoteDesktopConnectionManager}
           retainedHostKeys={new Set(remoteDesktopWorkspace.orderedHostKeys)}
           minimized={remoteDesktopWallMinimized}
-          zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.remoteDesktopWall, isMobile ? 7000 : 5105)}
+          zIndex={getRemoteOverlayWindowZIndex(DESKTOP_WINDOW_IDS.remoteDesktopWall, isMobile ? 7000 : 5105)}
           onFocus={() => bringDesktopWindowToFront(DESKTOP_WINDOW_IDS.remoteDesktopWall)}
           onMinimize={() => setRemoteDesktopWallMinimized(true)}
           onRestore={() => setRemoteDesktopWallMinimized(false)}
@@ -19451,7 +19458,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         <div
           data-testid="enterprise-console-overlay"
           style={{
-            position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', flexDirection: 'column',
+            position: 'fixed', inset: 0, zIndex: 9999, display: mobileRemoteSurfaceActive ? 'none' : 'flex', flexDirection: 'column',
             width: 'var(--imcodes-ui-vw, 100%)', height: 'var(--vvh, var(--imcodes-ui-dvh))', maxHeight: 'var(--vvh, var(--imcodes-ui-dvh))', minHeight: 0, boxSizing: 'border-box',
             background: '#080b10', paddingTop: 'var(--sat, 0px)', overflow: 'hidden',
           }}

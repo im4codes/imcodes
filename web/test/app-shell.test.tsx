@@ -20762,6 +20762,177 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
+  it('hides AI Desk and EnterpriseConsole on mobile when launching terminal, RD, or wall from AI Desk, keeps Connect by ID on top, and restores cleanly on close', async () => {
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-1');
+      localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+      enterpriseMockState.enabled = true;
+      enterpriseMockState.canAccessPanel = vi.fn(() => true);
+      enterpriseMockState.EnterpriseConsole = (({ onBack, onOpenControlledNodes }: any) => (
+        <div data-testid="enterprise-console-root">
+          <button
+            data-testid="ee-open-machines"
+            onClick={() => onOpenControlledNodes?.({ initialTab: 'machines' })}
+          >
+            open-machines
+          </button>
+          <button data-testid="ee-close" onClick={onBack}>close-ee</button>
+        </div>
+      )) as any;
+
+      const { App } = await importApp();
+      const view = render(<App />);
+      const layout = () => view.container.querySelector('.layout') as HTMLElement;
+      await waitFor(() => expect(wsInstances.length).toBe(1));
+
+      // 1) Normal mobile AI Desk -> open terminal hides AI Desk & sets mobileRemoteSurfaceActive, closing restores AI Desk.
+      fireEvent.click(document.querySelector('.mobile-server-btn')!);
+      fireEvent.click(await screen.findByText('controlled_nodes.title'));
+      expect(await screen.findByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+
+      fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+      const term = await screen.findByTestId('machine-terminal-panel');
+      await waitFor(() => {
+        expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(true);
+        expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull();
+        expect(Number((term as HTMLElement).style.zIndex)).toBeGreaterThan(7010);
+      });
+      fireEvent.click(screen.getByText('machine-terminal-close'));
+      await waitFor(() => {
+        expect(screen.queryByTestId('machine-terminal-panel')).toBeNull();
+        expect(layout().classList.contains('layout-mobile-remote-surface-active')).toBe(false);
+        expect(screen.getByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+      });
+      fireEvent.click(Array.from(screen.getByTestId('floating-panel-controlled-nodes').querySelectorAll('button')).find((b) => b.textContent === 'floating-close')!);
+      await waitFor(() => expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull());
+
+      // 2) Enterprise Console context on mobile: opening terminal, RD, or Wall from AI Desk MUST hide AI Desk and sit above 9999.
+      fireEvent.click(await screen.findByTestId('mobile-enterprise-console-btn'));
+      const eeOverlay = await screen.findByTestId('enterprise-console-overlay');
+      fireEvent.click(await screen.findByTestId('ee-open-machines'));
+      const cnPanel = await screen.findByTestId('floating-panel-controlled-nodes');
+      expect(Number(cnPanel.style.zIndex)).toBeGreaterThan(9999);
+
+      // 2a) Terminal
+      fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+      const eeTerm = await screen.findByTestId('machine-terminal-panel');
+      await waitFor(() => {
+        expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull();
+        expect(eeOverlay.style.display).toBe('none');
+        expect(Number((eeTerm as HTMLElement).style.zIndex)).toBeGreaterThan(9999);
+      });
+      fireEvent.click(screen.getByText('machine-terminal-close'));
+      await waitFor(() => {
+        expect(eeOverlay.style.display).toBe('flex');
+        expect(screen.getByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+      });
+
+      // 2b) Remote Desktop
+      fireEvent.click(screen.getByText('controlled-nodes-panel'));
+      const eeRd = await screen.findByTestId('remote-desktop-workspace');
+      await waitFor(() => {
+        expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull();
+        expect(eeOverlay.style.display).toBe('none');
+        expect(Number((eeRd as HTMLElement).style.zIndex)).toBeGreaterThan(9999);
+      });
+      fireEvent.click(screen.getByText('remote-desktop-close'));
+      await waitFor(() => {
+        expect(eeOverlay.style.display).toBe('flex');
+        expect(screen.getByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+      });
+
+      // 2c) Desktop Wall
+      fireEvent.click(screen.getByText('controlled-nodes-wall'));
+      const eeWall = await screen.findByTestId('remote-desktop-wall');
+      await waitFor(() => {
+        expect(screen.queryByTestId('floating-panel-controlled-nodes')).toBeNull();
+        expect(eeOverlay.style.display).toBe('none');
+        expect(Number((eeWall as HTMLElement).style.zIndex)).toBeGreaterThan(9999);
+      });
+      fireEvent.click(screen.getByText('remote-desktop-wall-close'));
+      await waitFor(() => {
+        expect(eeOverlay.style.display).toBe('flex');
+        expect(screen.getByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+      });
+
+      // 2d) Connect by ID floats above elevated AI Desk and closes back to AI Desk.
+      const cnBeforeGuestZ = Number(screen.getByTestId('floating-panel-controlled-nodes').style.zIndex);
+      fireEvent.click(screen.getByText('controlled-nodes-connect-by-id'));
+      const guestOverlay = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+      expect(guestOverlay).toBeTruthy();
+      expect(Number(guestOverlay.style.zIndex)).toBeGreaterThan(cnBeforeGuestZ);
+      fireEvent.click(guestOverlay.querySelector('.remote-desktop-guest-exit') as HTMLButtonElement);
+      await waitFor(() => {
+        expect(view.container.querySelector('.remote-desktop-guest-overlay')).toBeNull();
+        expect(screen.getByTestId('floating-panel-controlled-nodes')).toBeTruthy();
+      });
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+    }
+  }, 20_000);
+
+  it('elevates desktop terminal, RD, wall, and Connect by ID strictly above Enterprise-elevated AI Desk while preserving focus switching', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    enterpriseMockState.enabled = true;
+    enterpriseMockState.canAccessPanel = vi.fn(() => true);
+    enterpriseMockState.EnterpriseConsole = (({ onBack, onOpenControlledNodes }: any) => (
+      <div data-testid="enterprise-console-root">
+        <button
+          data-testid="ee-open-machines"
+          onClick={() => onOpenControlledNodes?.({ initialTab: 'machines' })}
+        >
+          open-machines
+        </button>
+        <button data-testid="ee-close" onClick={onBack}>close-ee</button>
+      </div>
+    )) as any;
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    await waitFor(() => expect(wsInstances.length).toBe(1));
+
+    fireEvent.click(await screen.findByTestId('desktop-enterprise-console-btn'));
+    const eeOverlay = await screen.findByTestId('enterprise-console-overlay');
+    const eeZ = Number(eeOverlay.style.zIndex);
+    fireEvent.click(await screen.findByTestId('ee-open-machines'));
+    const aiDesk = await screen.findByTestId('floating-panel-controlled-nodes');
+    const aiDeskZ = () => Number((aiDesk as HTMLElement).style.zIndex);
+    expect(aiDeskZ()).toBeGreaterThan(eeZ);
+
+    // Terminal opens above AI Desk & Enterprise Console.
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    const term = await screen.findByTestId('machine-terminal-panel');
+    await waitFor(() => expect(Number((term as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
+
+    // User can focus AI Desk in front of Terminal, then re-open Terminal back in front.
+    const focusAiDesk = Array.from(aiDesk.querySelectorAll('button')).find((b) => b.textContent === 'floating-focus')!;
+    fireEvent.click(focusAiDesk);
+    await waitFor(() => expect(aiDeskZ()).toBeGreaterThan(Number((term as HTMLElement).style.zIndex)));
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    await waitFor(() => expect(Number((term as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
+
+    // Remote Desktop & Desktop Wall & Connect by ID also open strictly above AI Desk.
+    fireEvent.click(screen.getByText('controlled-nodes-panel'));
+    const rd = await screen.findByTestId('remote-desktop-workspace');
+    await waitFor(() => expect(Number((rd as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
+
+    fireEvent.click(screen.getByText('controlled-nodes-wall'));
+    const wall = await screen.findByTestId('remote-desktop-wall');
+    await waitFor(() => expect(Number((wall as HTMLElement).style.zIndex)).toBeGreaterThan(aiDeskZ()));
+
+    fireEvent.click(screen.getByText('controlled-nodes-connect-by-id'));
+    const guestOverlay = view.container.querySelector('.remote-desktop-guest-overlay') as HTMLElement;
+    expect(guestOverlay).toBeTruthy();
+    expect(Number(guestOverlay.style.zIndex)).toBeGreaterThan(Number((wall as HTMLElement).style.zIndex));
+  }, 20_000);
+
   it('shows localized error toast for CODEX_UNSUPPORTED_PRESET_PROTOCOL session.error and keeps incognito session out of watch projection', async () => {
     const { CODEX_UNSUPPORTED_PRESET_PROTOCOL_ERROR_CODE } = await import('@shared/cc-presets.js');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));

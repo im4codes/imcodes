@@ -34,6 +34,16 @@
 export const DESKTOP_WINDOW_STACK_BASE_Z = 7000;
 export const DESKTOP_WINDOW_STACK_STRIDE = 10;
 
+// Mobile global layer order:
+// sub-session windows (6000) < server switcher (6500) < modal panels (7000+)
+// < system dialogs / guest overlay (20000+). Desktop stacking remains controlled by callers.
+export const MOBILE_FLOATING_PANEL_Z_MIN = 7000;
+export const MOBILE_FLOATING_PANEL_Z_OFFSET = 2000;
+
+export function resolveMobileFloatingPanelZIndex(zIndex: number): number {
+  return Math.max(MOBILE_FLOATING_PANEL_Z_MIN, zIndex + MOBILE_FLOATING_PANEL_Z_OFFSET);
+}
+
 /**
  * Stable identity helpers — these strings are also persisted as
  * `FloatingPanel` geometry keys (`localStorage["rcc_float_${id}"]`), so
