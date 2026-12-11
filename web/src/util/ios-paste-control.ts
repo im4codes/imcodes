@@ -76,6 +76,7 @@ let sharedListenerPromise: Promise<boolean> | null = null;
 let sharedListenerReady = false;
 let confirmedOwnerId: string | null = null;
 let pendingOwnerId: string | null = null;
+let nativeMountedOwnerId: string | null = null;
 let lastConfirmedKey: string | null = null;
 let globalSyncSeq = 0;
 
@@ -190,6 +191,7 @@ export function resetIosPasteControlStateForTests(): void {
   sharedListenerReady = false;
   confirmedOwnerId = null;
   pendingOwnerId = null;
+  nativeMountedOwnerId = null;
   lastConfirmedKey = null;
   globalSyncSeq += 1;
   pasteConsumers.clear();
@@ -427,7 +429,7 @@ export function registerIosPasteConsumer(
     readyPromise,
     unregister: () => {
       pasteConsumers.delete(ownerId);
-      if (confirmedOwnerId === ownerId || pendingOwnerId === ownerId) {
+      if (confirmedOwnerId === ownerId || pendingOwnerId === ownerId || nativeMountedOwnerId === ownerId) {
         void hideIosPasteOverlay(ownerId);
       }
       if (pasteConsumers.size === 0) {
@@ -448,7 +450,8 @@ export function canSyncIosPasteOverlay(ownerId: string, intent: NativePasteSyncI
   if (!trimmed) return false;
   if (intent === 'claim') return true;
   return (confirmedOwnerId === null || confirmedOwnerId === trimmed)
-    && (pendingOwnerId === null || pendingOwnerId === trimmed);
+    && (pendingOwnerId === null || pendingOwnerId === trimmed)
+    && (nativeMountedOwnerId === null || nativeMountedOwnerId === trimmed);
 }
 
 /**
@@ -470,7 +473,8 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
   if (
     intent === 'refresh'
     && ((confirmedOwnerId !== null && confirmedOwnerId !== ownerId)
-      || (pendingOwnerId !== null && pendingOwnerId !== ownerId))
+      || (pendingOwnerId !== null && pendingOwnerId !== ownerId)
+      || (nativeMountedOwnerId !== null && nativeMountedOwnerId !== ownerId))
   ) {
     return false;
   }
@@ -498,6 +502,7 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
   if (!plugin) {
     confirmedOwnerId = null;
     pendingOwnerId = null;
+    nativeMountedOwnerId = null;
     lastConfirmedKey = null;
     broadcastConfirmedOwner(null);
     return false;
@@ -506,14 +511,16 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
   if (
     intent === 'refresh'
     && ((confirmedOwnerId !== null && confirmedOwnerId !== ownerId)
-      || (pendingOwnerId !== null && pendingOwnerId !== ownerId))
+      || (pendingOwnerId !== null && pendingOwnerId !== ownerId)
+      || (nativeMountedOwnerId !== null && nativeMountedOwnerId !== ownerId))
   ) {
     return false;
   }
 
   const reqSeq = ++globalSyncSeq;
   pendingOwnerId = ownerId;
-  // Clear prior confirmation immediately when transferring ownership away from a previous owner.
+  // Clear prior confirmation immediately when transferring ownership away from a previous owner,
+  // while preserving `nativeMountedOwnerId` until the new owner actually succeeds in native UIKit.
   if (confirmedOwnerId !== null && confirmedOwnerId !== ownerId) {
     confirmedOwnerId = null;
     lastConfirmedKey = null;
@@ -529,6 +536,9 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
     const confirmed = Boolean(res && res.ok !== false && res.visible === true);
     if (!confirmed || (pasteConsumers.size > 0 && !pasteConsumers.has(ownerId))) {
       confirmedOwnerId = null;
+      if (nativeMountedOwnerId === ownerId) {
+        nativeMountedOwnerId = null;
+      }
       lastConfirmedKey = null;
       broadcastConfirmedOwner(null);
       if (confirmed && pasteConsumers.size > 0 && !pasteConsumers.has(ownerId)) {
@@ -537,6 +547,7 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
       return false;
     }
     confirmedOwnerId = ownerId;
+    nativeMountedOwnerId = ownerId;
     lastConfirmedKey = key;
     broadcastConfirmedOwner(ownerId);
     return true;
@@ -553,24 +564,47 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
 
 /**
  * Hide the native UIPasteControl overlay. When `ownerId` is provided, hiding only applies
- * if that composer currently owns or has an in-flight sync for the overlay.
+ * if that composer currently owns, has an in-flight sync for, or still holds the mounted native overlay.
  */
 export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
+  let releasedOwnerId: string | undefined;
   if (ownerId !== undefined) {
-    const ownsOrPending = confirmedOwnerId === ownerId || pendingOwnerId === ownerId;
-    if (!ownsOrPending) {
+    const ownsConfirmed = confirmedOwnerId === ownerId;
+    const ownsPending = pendingOwnerId === ownerId;
+    const ownsMounted = nativeMountedOwnerId === ownerId;
+    if (!ownsConfirmed && !ownsPending && !ownsMounted) {
       return;
     }
-  } else if (confirmedOwnerId === null && pendingOwnerId === null && lastConfirmedKey === null) {
-    return;
+    releasedOwnerId = ownerId;
+    if (ownsPending || (pendingOwnerId === null && (ownsConfirmed || ownsMounted))) {
+      globalSyncSeq += 1;
+    }
+    if (ownsPending) pendingOwnerId = null;
+    if (ownsMounted) nativeMountedOwnerId = null;
+    if (ownsConfirmed) {
+      confirmedOwnerId = null;
+      lastConfirmedKey = null;
+      broadcastConfirmedOwner(null, { releasedOwnerId });
+    } else if (ownsMounted && confirmedOwnerId === null && pendingOwnerId === null) {
+      broadcastConfirmedOwner(null, { releasedOwnerId });
+    }
+  } else {
+    if (
+      confirmedOwnerId === null
+      && pendingOwnerId === null
+      && nativeMountedOwnerId === null
+      && lastConfirmedKey === null
+    ) {
+      return;
+    }
+    releasedOwnerId = confirmedOwnerId ?? nativeMountedOwnerId ?? pendingOwnerId ?? undefined;
+    globalSyncSeq += 1;
+    confirmedOwnerId = null;
+    pendingOwnerId = null;
+    nativeMountedOwnerId = null;
+    lastConfirmedKey = null;
+    broadcastConfirmedOwner(null, releasedOwnerId ? { releasedOwnerId } : undefined);
   }
-
-  const releasedOwnerId = ownerId ?? confirmedOwnerId ?? pendingOwnerId ?? undefined;
-  globalSyncSeq += 1;
-  confirmedOwnerId = null;
-  pendingOwnerId = null;
-  lastConfirmedKey = null;
-  broadcastConfirmedOwner(null, releasedOwnerId ? { releasedOwnerId } : undefined);
 
   const plugin = await getNativePasteControlPlugin();
   if (!plugin) return;

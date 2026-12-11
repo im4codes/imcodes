@@ -290,6 +290,120 @@ describe('ios-paste-control utility', () => {
     regB.unregister();
   });
 
+  it('preserves native A revocability when B takeover fails, keeps B isolated from A cleanup, and isolates stale receipts', async () => {
+    setCapacitorEnv({ native: true, platform: 'ios' });
+
+    // Stateful native UIKit mock matching AuthSessionPlugin.swift syncOverlay / hideOverlayOnMain
+    let nativeVisibleOwner: string | null = null;
+    pluginMocks.syncOverlay.mockImplementation(async (opts) => {
+      const ownerId = String(opts.ownerId);
+      const valid = opts.visible === true && !opts.disabled && Number(opts.width) > 1 && Number(opts.height) > 1;
+      if (!valid) {
+        if (nativeVisibleOwner === ownerId) nativeVisibleOwner = null;
+        return { ok: true, visible: false };
+      }
+      nativeVisibleOwner = ownerId;
+      return { ok: true, visible: true };
+    });
+    pluginMocks.hideOverlay.mockImplementation(async (opts) => {
+      const scopedOwner = opts?.ownerId;
+      if (!scopedOwner || nativeVisibleOwner === scopedOwner) {
+        nativeVisibleOwner = null;
+      }
+      return { ok: true };
+    });
+
+    const eventsA: Array<{ owner: string | null; released?: string }> = [];
+    const eventsB: Array<{ owner: string | null; released?: string }> = [];
+    const regA = registerIosPasteConsumer('owner-a', {
+      onPaste: () => {},
+      onOwnerChange: (owner, meta) => eventsA.push({ owner, released: meta?.releasedOwnerId }),
+    });
+    const regB = registerIosPasteConsumer('owner-b', {
+      onPaste: () => {},
+      onOwnerChange: (owner, meta) => eventsB.push({ owner, released: meta?.releasedOwnerId }),
+    });
+    const regC = registerIosPasteConsumer('owner-c', {
+      onPaste: () => {},
+      onOwnerChange: () => {},
+    });
+    expect(await regA.readyPromise).toBe(true);
+    expect(await regB.readyPromise).toBe(true);
+    expect(await regC.readyPromise).toBe(true);
+
+    // 1. A confirms on native; B claim fails with visible:false -> native A stays visible and revocable
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-a', ...BASE_SYNC, intent: 'claim' })).toBe(true);
+    expect(nativeVisibleOwner).toBe('owner-a');
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, width: 0, intent: 'claim' })).toBe(false);
+    expect(nativeVisibleOwner).toBe('owner-a');
+    expect(canSyncIosPasteOverlay('owner-b', 'refresh')).toBe(false);
+
+    // Occluding/hiding A after failed B takeover MUST dispatch hideOverlay(owner-a) and clear nativeVisibleOwner
+    pluginMocks.hideOverlay.mockClear();
+    await hideIosPasteOverlay('owner-a');
+    expect(pluginMocks.hideOverlay).toHaveBeenCalledTimes(1);
+    expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'owner-a' });
+    expect(nativeVisibleOwner).toBeNull();
+    expect(eventsB.at(-1)?.released).toBe('owner-a');
+
+    // 2. A confirms; B rejects IPC -> unmounting/unregistering A still revokes native A
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-a', ...BASE_SYNC, intent: 'claim' })).toBe(true);
+    expect(nativeVisibleOwner).toBe('owner-a');
+    pluginMocks.syncOverlay.mockRejectedValueOnce(new Error('transient_ipc_error'));
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, x: 100, intent: 'claim' })).toBe(false);
+    expect(nativeVisibleOwner).toBe('owner-a');
+    pluginMocks.hideOverlay.mockClear();
+    regA.unregister();
+    await vi.waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'owner-a' }));
+    expect(nativeVisibleOwner).toBeNull();
+
+    // 3. Re-register A: A confirms -> B claims in-flight -> A hides mid-flight (hides A without cancelling B) -> B succeeds
+    const regA2 = registerIosPasteConsumer('owner-a', { onPaste: () => {}, onOwnerChange: () => {} });
+    expect(await regA2.readyPromise).toBe(true);
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-a', ...BASE_SYNC, intent: 'claim' })).toBe(true);
+    expect(nativeVisibleOwner).toBe('owner-a');
+
+    let resolveTakeoverB!: (res: { ok: boolean; visible: boolean }) => void;
+    pluginMocks.syncOverlay.mockImplementationOnce(() => new Promise((r) => { resolveTakeoverB = r; }));
+    const takeoverPromiseB = syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, x: 120, intent: 'claim' });
+    await vi.waitFor(() => expect(resolveTakeoverB).toBeTypeOf('function'));
+
+    pluginMocks.hideOverlay.mockClear();
+    await hideIosPasteOverlay('owner-a');
+    expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'owner-a' });
+    expect(nativeVisibleOwner).toBeNull();
+
+    nativeVisibleOwner = 'owner-b';
+    resolveTakeoverB({ ok: true, visible: true });
+    expect(await takeoverPromiseB).toBe(true);
+    expect(nativeVisibleOwner).toBe('owner-b');
+
+    // 4. After B succeeds, hiding/unregistering old A emits ZERO hideOverlay calls and leaves B visible
+    pluginMocks.hideOverlay.mockClear();
+    await hideIosPasteOverlay('owner-a');
+    regA2.unregister();
+    expect(pluginMocks.hideOverlay).not.toHaveBeenCalled();
+    expect(nativeVisibleOwner).toBe('owner-b');
+
+    // 5. Stale claim receipt for B arriving after C took over neither corrupts C nor calls hideOverlay
+    let resolveStaleB!: (res: { ok: boolean; visible: boolean }) => void;
+    pluginMocks.syncOverlay.mockImplementationOnce(() => new Promise((r) => { resolveStaleB = r; }));
+    const staleBP = syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, x: 140, intent: 'claim' });
+    await vi.waitFor(() => expect(resolveStaleB).toBeTypeOf('function'));
+
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-c', ...BASE_SYNC, x: 200, intent: 'claim' })).toBe(true);
+    expect(nativeVisibleOwner).toBe('owner-c');
+
+    pluginMocks.hideOverlay.mockClear();
+    resolveStaleB({ ok: true, visible: true });
+    expect(await staleBP).toBe(false);
+    expect(pluginMocks.hideOverlay).not.toHaveBeenCalled();
+    expect(nativeVisibleOwner).toBe('owner-c');
+
+    regB.unregister();
+    regC.unregister();
+  });
+
   it('subscribes and dispatches nativePaste events and cleans up listener on unsubscribe', async () => {
     setCapacitorEnv({ native: true, platform: 'ios' });
     const received: unknown[] = [];
