@@ -3316,6 +3316,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const storedKey = url ? await getAuthKey(url) : null;
         if (storedKey && isCurrentAuthGeneration()) {
           configureApiKey(storedKey);
+          const cachedAuth = authRef.current;
+          const cachedUserId = cachedAuth && cachedAuth.baseUrl === url && cachedAuth.userId
+            ? cachedAuth.userId
+            : null;
           const verifyStartupMe = async () => {
             const meTimeoutController = typeof AbortController !== 'undefined' ? new AbortController() : null;
             let meTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3327,9 +3331,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   reject(timeoutErr);
                 }, NATIVE_STARTUP_ME_TIMEOUT_MS);
               });
-              const meRequest = meTimeoutController
-                ? apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', { signal: meTimeoutController.signal })
-                : apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+              const meRequest = apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', {
+                bearerToken: storedKey,
+                skipAuthExpired: true,
+                ...(cachedUserId ? { expectedUserId: cachedUserId } : {}),
+                ...(meTimeoutController ? { signal: meTimeoutController.signal } : {}),
+              });
               const user = await Promise.race([meRequest, meTimeoutPromise]);
               if (!isCurrentAuthGeneration()) return;
               const authState: AuthState = { userId: user.id, baseUrl: url! };
@@ -3345,16 +3352,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               console.warn('[native] /me failed:', err);
               if (err instanceof ApiError && err.status === 401) {
                 if (!isCurrentAuthGeneration()) return;
-                await clearStoredAuthForServer(url);
-                if (!isCurrentAuthGeneration()) return;
-                clearApiKey();
-                if (authRef.current?.baseUrl === url) {
-                  safeLocalStorageRemoveItem('rcc_auth');
-                  configureExpectedUserId(null);
-                  setFileRelayUser(null);
-                  setServerR2RelayEnabled(false);
-                  setAuth(null);
-                }
+                await clearAuthState('native_startup_me_401', { credentialServerUrl: url });
               } else {
                 if (!isCurrentAuthGeneration()) return;
                 const cachedAuthNow = authRef.current;
@@ -3374,10 +3372,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             }
           };
 
-          const cachedAuth = authRef.current;
-          if (cachedAuth && cachedAuth.baseUrl === url && cachedAuth.userId) {
-            configureExpectedUserId(cachedAuth.userId);
-            setFileRelayUser(cachedAuth.userId);
+          if (cachedUserId) {
+            configureExpectedUserId(cachedUserId);
+            setFileRelayUser(cachedUserId);
             markNativeReady();
             void verifyStartupMe();
           } else {
@@ -3631,9 +3628,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Registered once so any apiFetch 401 after refresh failure lands here.
   useEffect(() => {
     onAuthExpired((reason?: string) => {
-      void clearAuthState(reason ?? 'expired', { credentialServerUrl: auth?.baseUrl });
+      void clearAuthState(reason ?? 'expired', {
+        credentialServerUrl: authRef.current?.baseUrl ?? nativeServerUrlRef.current,
+      });
     });
-  }, [auth?.baseUrl, clearAuthState]);
+  }, [clearAuthState]);
 
 
   // Verify session via /api/auth/user/me on mount (cookie-based auth)
@@ -3776,11 +3775,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (verifyInFlight || now - lastVerifyAt < WEB_AUTH_VERIFY_MIN_INTERVAL_MS) return;
       verifyInFlight = true;
       lastVerifyAt = now;
+      const expectedGen = authMutationGenerationRef.current;
+      const expectedUserId = auth.userId;
+      const expectedBaseUrl = auth.baseUrl;
       try {
-        await fetchMe();
+        await fetchMe({ expectedUserId, skipAuthExpired: true });
       } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          await clearAuthState(reason, { credentialServerUrl: auth.baseUrl });
+        if (
+          err instanceof ApiError
+          && err.status === 401
+          && appMountedRef.current
+          && authMutationGenerationRef.current === expectedGen
+          && authRef.current?.userId === expectedUserId
+          && authRef.current?.baseUrl === expectedBaseUrl
+        ) {
+          await clearAuthState(reason, { credentialServerUrl: expectedBaseUrl });
         }
       } finally {
         verifyInFlight = false;
@@ -4070,6 +4079,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!auth || !authRef.current || authRef.current.userId !== auth.userId) {
       return;
     }
+    if (isNative() && !nativeReady) {
+      return;
+    }
     const requestUserId = auth.userId;
     const requestEndpoint = getApiBaseUrl();
     const requestStartedAt = Date.now();
@@ -4114,7 +4126,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setPresenceTick((t) => (t + 1) % 1_000_000);
       }
     }
-  }, [auth, applyServerInventory]);
+  }, [auth, nativeReady, applyServerInventory]);
 
   useEffect(() => {
     lastServerRefreshAtRef.current = 0;
@@ -4130,9 +4142,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (!auth || !selectedServerId || !serversLoaded) return;
     const selectedServer = servers.find((server) => server.id === selectedServerId);
     if (!selectedServer || isServerOnline(selectedServer)) return;
-    void fetchMe().catch(async (err) => {
-      if (err instanceof ApiError && err.status === 401) {
-        await clearAuthState('server_offline_verify_401', { credentialServerUrl: auth.baseUrl });
+    const expectedGen = authMutationGenerationRef.current;
+    const expectedUserId = auth.userId;
+    const expectedBaseUrl = auth.baseUrl;
+    void fetchMe({ expectedUserId, skipAuthExpired: true }).catch(async (err) => {
+      if (
+        err instanceof ApiError
+        && err.status === 401
+        && appMountedRef.current
+        && authMutationGenerationRef.current === expectedGen
+        && authRef.current?.userId === expectedUserId
+        && authRef.current?.baseUrl === expectedBaseUrl
+      ) {
+        await clearAuthState('server_offline_verify_401', { credentialServerUrl: expectedBaseUrl });
       }
     });
   }, [auth, clearAuthState, selectedServerId, servers, serversLoaded]);
@@ -6219,7 +6241,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const expectedGen = authMutationGenerationRef.current;
     const expectedUserId = auth.userId;
     const expectedBaseUrl = auth.baseUrl;
-    fetchMe().then((me) => {
+    fetchMe({ expectedUserId, skipAuthExpired: true }).then((me) => {
       if (
         cancelled
         || !appMountedRef.current
@@ -6256,11 +6278,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       } else {
         void refreshSavedAccounts();
       }
-    }).catch(() => {});
+    }).catch((err) => {
+      if (
+        err instanceof ApiError
+        && err.status === 401
+        && !cancelled
+        && appMountedRef.current
+        && authMutationGenerationRef.current === expectedGen
+        && authRef.current?.userId === expectedUserId
+        && authRef.current?.baseUrl === expectedBaseUrl
+      ) {
+        void clearAuthState('me_profile_401', { credentialServerUrl: expectedBaseUrl });
+      }
+    });
     return () => {
       cancelled = true;
     };
-  }, [auth, nativeReady, refreshSavedAccounts]);
+  }, [auth, clearAuthState, nativeReady, refreshSavedAccounts]);
 
   const EnterpriseConsoleComponent = enterprisePlugin.enabled ? enterprisePlugin.EnterpriseConsole : undefined;
   const canAccessEnterpriseConsole = Boolean(

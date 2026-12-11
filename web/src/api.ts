@@ -3533,8 +3533,8 @@ export interface MeResponse {
   r2RelayEnabled?: boolean;
 }
 
-export async function fetchMe(): Promise<MeResponse> {
-  return apiFetch<MeResponse>('/api/auth/user/me');
+export async function fetchMe(opts?: ApiRequestInit): Promise<MeResponse> {
+  return apiFetch<MeResponse>('/api/auth/user/me', opts);
 }
 
 export async function updateDisplayName(displayName: string): Promise<MeResponse> {

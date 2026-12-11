@@ -25734,6 +25734,12 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await act(async () => {
         await vi.advanceTimersByTimeAsync(80);
       });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
       expect(document.getElementById('splash')).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -25749,8 +25755,11 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     getServerUrlMock.mockResolvedValue('https://native.example.com');
     getAuthKeyMock.mockResolvedValue('expired-key');
     const { ApiError } = await import('../src/api.js');
-    apiFetchMock.mockImplementation(async (path: string) => {
+    apiFetchMock.mockImplementation(async (path: string, init?: { skipAuthExpired?: boolean; bearerToken?: string }) => {
       if (path === '/api/auth/user/me') {
+        expect(init?.skipAuthExpired).toBe(true);
+        expect(init?.bearerToken).toBe('expired-key');
+        if (!init?.skipAuthExpired) authExpiredState.handler?.('expired');
         throw new ApiError(401, 'unauthorized');
       }
       return {};
@@ -25840,6 +25849,12 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await act(async () => {
         await vi.advanceTimersByTimeAsync(80);
       });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
       expect(document.getElementById('splash')).toBeNull();
       expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
       expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
@@ -25899,6 +25914,12 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       await act(async () => {
         await vi.advanceTimersByTimeAsync(80);
       });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
       expect(document.getElementById('splash')).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -25920,11 +25941,16 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       serverUrl === 'https://new-server.example' ? 'new-server-key' : 'old-server-key'
     ));
     let rejectOldMe!: (err: unknown) => void;
-    apiFetchMock.mockImplementation(async (path: string) => {
+    apiFetchMock.mockImplementation(async (path: string, init?: { skipAuthExpired?: boolean; bearerToken?: string }) => {
       if (path === '/api/auth/user/me') {
-        const activeKey = configureApiKeyMock.mock.calls.at(-1)?.[0];
+        const activeKey = init?.bearerToken ?? configureApiKeyMock.mock.calls.at(-1)?.[0];
         if (activeKey === 'new-server-key') return { id: 'new-user', r2RelayEnabled: true };
-        return new Promise((_resolve, reject) => { rejectOldMe = reject; });
+        return new Promise((_resolve, reject) => {
+          rejectOldMe = (err: unknown) => {
+            if (!init?.skipAuthExpired) authExpiredState.handler?.('expired');
+            reject(err);
+          };
+        });
       }
       if (path === '/api/server') return serverList();
       if (path === '/api/server/srv-1/sessions') return sessionList();
@@ -25969,6 +25995,49 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
         configurable: true,
         value: originalUserAgent,
       });
+    }
+  }, 15000);
+
+  it('refreshes delayed background startup /me 200 after immediate cached entry without bouncing to login', async () => {
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('valid-cached-key');
+    let resolveMe!: (val: { id: string; r2RelayEnabled: boolean }) => void;
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        return new Promise((resolve) => { resolveMe = resolve; });
+      }
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      expect(await screen.findByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(resolveMe).toBeTypeOf('function');
+
+      await act(async () => {
+        resolveMe({ id: 'user-1', r2RelayEnabled: true });
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
+      expect(clearApiKeyMock).not.toHaveBeenCalled();
+      expect(clearAuthKeyMock).not.toHaveBeenCalled();
+      expect(JSON.parse(localStorage.getItem('rcc_auth') ?? '{}')).toEqual({
+        userId: 'user-1',
+        baseUrl: 'https://native.example.com',
+      });
+    } finally {
+      view.unmount();
+      nativeState.value = false;
     }
   }, 15000);
 

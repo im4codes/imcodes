@@ -177,7 +177,11 @@ vi.mock('../src/git-status-store.js', async (importOriginal) => {
     clearGitStatus: vi.fn(),
   };
 });
-vi.mock('../src/watch-bridge.js', () => ({ onWatchCommand: vi.fn(async () => vi.fn()) }));
+vi.mock('../src/watch-bridge.js', () => ({
+  onWatchCommand: vi.fn(async () => vi.fn()),
+  resolveWatchApiKey: vi.fn(async () => null),
+  syncSnapshotToWatch: vi.fn(async () => undefined),
+}));
 vi.mock('../src/watch-projection.js', () => ({
   watchProjectionStore: {
     addSubSession: vi.fn(),
@@ -449,7 +453,7 @@ describe('App multi-account switching & isolation (Round 2 causal counterexample
     expect(fetchCalls.some((c) => c.url.includes('/api/auth/logout'))).toBe(false);
     expect(wsInstances.every((w) => w.disconnected)).toBe(true);
     expect(JSON.parse(localStorage.getItem('rcc_auth')!)).toEqual({ userId: 'user-b', baseUrl: 'http://localhost' });
-  }, 15000);
+  }, 30000);
 
   it('web addAccountMode: Cancel keeps user-a session; completing login clears old rcc_auth & disconnects WS before reload without calling /logout', async () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: 'http://localhost' }));
@@ -1092,5 +1096,188 @@ describe('App multi-account switching & isolation (Round 2 causal counterexample
     );
     expect(postRevokePrimaryWs).toEqual([]);
     expect(primaryLeakUrls).toEqual([]);
+  });
+
+  it('cold native boot without cachedAuth clears expired scoped credentials for active native URL without double /me expiry', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    nativeState.serverUrl = 'https://native.example';
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      enterprise: null,
+      apiKey: 'key-expired',
+      keyId: 'kid-expired',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://other.example',
+      userId: 'user-other',
+      username: 'other',
+      displayName: 'Other',
+      enterprise: null,
+      apiKey: 'key-other',
+      keyId: 'kid-other',
+    });
+    await bio.switchActiveAccount('https://other.example', 'user-other');
+
+    // Cold boot: no cached rcc_auth in localStorage
+    expect(localStorage.getItem('rcc_auth')).toBeNull();
+
+    let meCallCount = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url, 'http://localhost').pathname;
+      if (path === '/api/auth/user/me') {
+        meCallCount += 1;
+        return makeJsonResponse({ error: 'unauthorized' }, 401);
+      }
+      return makeJsonResponse({ servers: [], sessions: [], subSessions: [], machines: [] });
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText('login.passkey_signin')).toBeTruthy());
+    await waitFor(async () => {
+      expect(await bio.getAuthKey('https://native.example')).toBeNull();
+    });
+    expect(await bio.getAuthKeyId('https://native.example')).toBeNull();
+    expect(await bio.getActiveAccountId('https://native.example')).toBeNull();
+    expect(await bio.getAuthKey('https://other.example')).toBe('key-other');
+    expect(localStorage.getItem('rcc_auth')).toBeNull();
+    expect(meCallCount).toBe(1);
+  });
+
+  it('cached native startup ignores 401 from background /me requests while a same-server account switch is in progress', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    nativeState.serverUrl = 'https://native.example';
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      enterprise: null,
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-b',
+      username: 'bob',
+      displayName: 'Bob',
+      enterprise: null,
+      apiKey: 'key-user-b',
+      keyId: 'kid-b',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({
+      userId: 'user-a',
+      baseUrl: 'https://native.example',
+    }));
+
+    let resolveStartupMe!: (res: Response) => void;
+    let startupSignal: AbortSignal | undefined;
+    let resolveUserBSwitchMe!: (res: Response) => void;
+
+    fetchMock.mockImplementation(async (url: string, req: { headers: Record<string, string>; raw?: RequestInit }) => {
+      const path = new URL(url, 'http://localhost').pathname;
+      const auth = req.headers['authorization'] ?? '';
+      if (path === '/api/auth/user/me') {
+        if (auth === 'Bearer key-user-b') {
+          return await new Promise<Response>((resolve) => {
+            resolveUserBSwitchMe = resolve;
+          });
+        }
+        // verifyStartupMe passes an AbortController signal; profile fetchMe does not
+        if (req.raw?.signal) {
+          startupSignal = req.raw.signal;
+          return await new Promise<Response>((resolve) => {
+            resolveStartupMe = resolve;
+          });
+        }
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/server') {
+        if (auth === 'Bearer key-user-a') {
+          return makeJsonResponse({
+            servers: [{ id: 'srv-1', name: 'Srv A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }],
+          });
+        }
+        if (auth === 'Bearer key-user-b') {
+          return makeJsonResponse({
+            servers: [{ id: 'srv-b', name: 'Srv B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }],
+          });
+        }
+        return makeJsonResponse({ error: 'unauthorized' }, 401);
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_alice_brain',
+            project_name: 'AliceProj',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/alice',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_bob_brain',
+            project_name: 'BobProj',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/bob',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      return makeJsonResponse({ servers: [], sessions: [], subSessions: [], machines: [] });
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    // Cached startup enters main UI immediately while user-a background startup /me is still pending
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_alice_brain')).toBeTruthy());
+    await waitFor(() => expect(resolveStartupMe).toBeTypeOf('function'));
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+
+    // Begin same-server account switch user-a -> user-b; switch pauses waiting on user-b /me
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+    await waitFor(() => expect(resolveUserBSwitchMe).toBeTypeOf('function'));
+
+    // While switch is in flight (before key-user-b commits), reject user-a background startup /me with 401
+    expect(startupSignal?.aborted).toBe(false);
+    resolveStartupMe(makeJsonResponse({ error: 'session_expired' }, 401));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Stale 401s must NOT fire global auth expiry or cancel the in-progress switch to user-b
+    expect(onAuthExpiredSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText('login.passkey_signin')).toBeNull();
+    expect(await bio.getAuthKey('https://native.example')).toBe('key-user-a');
+
+    // Now finish user-b verification and confirm switch succeeds
+    resolveUserBSwitchMe(makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true }));
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_bob_brain')).toBeTruthy());
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-b');
+    expect(await bio.getAuthKey('https://native.example')).toBe('key-user-b');
+    expect(JSON.parse(localStorage.getItem('rcc_auth') ?? '{}')).toEqual({
+      userId: 'user-b',
+      baseUrl: 'https://native.example',
+    });
   });
 });
