@@ -16,12 +16,15 @@ import {
   hasNativeProPlugin,
   isNativeProLiveOverviewSupported,
   isNativeProTaskSummarySupported,
+  isNativeProUnlocked,
   MAX_NATIVE_PRO_ACTIVE_ITEMS,
   noteNativeProLiveActivityPreferenceConfirmed,
   openNativeProPaywall,
   openNativeProSettings,
   openNativeProTrialGuide,
   polishTranscriptViaNativePro,
+  prewarmNativeProTaskSummary,
+  PRO_ENTITLEMENT_CHANGED_EVENT,
   readSyncedCustomServersFromNativePro,
   resetNativeProLiveActivitySyncForTesting,
   resetNativeProTaskSummaryCacheForTesting,
@@ -31,6 +34,7 @@ import {
   setNativeProLiveActivityPreferences,
   subscribeNativeProEvents,
   subscribeNativeProLiveActivityToken,
+  subscribeNativeProTaskSummaryCache,
   summarizeLiveOverviewViaNativePro,
   summarizeTaskSummaryViaNativePro,
   syncNativeProPreferredLocale,
@@ -2983,5 +2987,73 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(pendingByTask.has('tsk_abort_persist_high')).toBe(false);
     pendingByTask.get('tsk_persist_high')!({ summary: 'AI:Persist high settled', summarized: true });
     expect(await persistHigh).toEqual({ summary: 'AI:Persist high settled', summarized: true });
+  });
+
+  it('notifies subscribers on cache writes and prewarms silently with low priority and dedupe', async () => {
+    const summarizeTaskSummary = vi.fn(async (args: { taskId: string; rawText: string }) => ({
+      summary: `AI:${args.taskId}:${args.rawText}`,
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+
+    const events: number[] = [];
+    const unsubscribe = subscribeNativeProTaskSummaryCache(() => {
+      events.push(Date.now());
+    });
+
+    const args = {
+      taskId: 'tsk_prewarm_1',
+      title: 'Fix auth retry',
+      rawText: 'Round 1 REWORK at HEAD 0123456789abcdef0123456789abcdef01234567. Missing session check.',
+      status: 'rework',
+      round: 1,
+      locale: 'en-US',
+    };
+    prewarmNativeProTaskSummary(args);
+    prewarmNativeProTaskSummary(args);
+
+    await vi.waitFor(() => expect(events.length).toBe(1));
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(1);
+    expect(getCachedNativeProTaskSummary(args)).toBe(`AI:tsk_prewarm_1:${args.rawText}`);
+
+    unsubscribe();
+    prewarmNativeProTaskSummary({ ...args, round: 2, rawText: 'Round 2 PASS' });
+    await vi.waitFor(() => expect(summarizeTaskSummary).toHaveBeenCalledTimes(2));
+    expect(events.length).toBe(1);
+  });
+
+  it('tracks cached Pro unlock fail-closed and invalidates on entitlement change event', async () => {
+    const getProStatus = vi.fn(async () => ({ unlocked: false, verified: false }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus,
+          summarizeTaskSummary: vi.fn(),
+        },
+      },
+    });
+
+    expect(await isNativeProUnlocked()).toBe(false);
+    expect(await isNativeProUnlocked()).toBe(false);
+    expect(getProStatus).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+      detail: { unlocked: true, active: true },
+    }));
+    expect(await isNativeProUnlocked()).toBe(true);
+
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+      detail: { unlocked: false, active: false },
+    }));
+    expect(await isNativeProUnlocked()).toBe(false);
   });
 });

@@ -23,6 +23,15 @@ import {
   type TaskPairStatus,
 } from '@shared/task-pair.js';
 import { normalizeTaskPairAuditDetails, parseTaskPairAuditDetails } from '@shared/task-pair-notification.js';
+import { ProAiSummaryBadge } from './ProBadge.js';
+import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
+import { isNativeProTaskSummarySupported } from '../pro-extension.js';
+import {
+  buildTaskProEventChipArgs,
+  resolveTaskProSummaryLocale,
+  scheduleTaskEventChipPrewarm,
+  useTaskProSummaryText,
+} from '../task-pro-summary.js';
 
 type SessionModelEntry = { name: string; label?: string | null; activeModel?: string | null; requestedModel?: string | null; effort?: string | null };
 
@@ -158,6 +167,7 @@ export function TaskPairEventChip({
   const hoverPreviewIdRef = useRef<string | null>(null);
   if (hoverPreviewIdRef.current === null) hoverPreviewIdRef.current = `task-pair-hover-preview-${++hoverPreviewSequence}`;
   const hoverPreviewId = hoverPreviewIdRef.current;
+  const proUnlocked = useNativeProUnlocked();
   const event = payload as Partial<TaskPairEventPayload>;
   const taskId = typeof event.taskId === 'string' ? event.taskId : '—';
   const isAggregate = event.aggregate === true || isTaskPairAggregateId(taskId);
@@ -285,6 +295,33 @@ export function TaskPairEventChip({
     ? safeDetailText(auditDetails?.reason)
     : rawPreviewNotice;
   const overviewNoticeText = rawOverviewNotice.slice(0, 320);
+  const proLocale = resolveTaskProSummaryLocale(i18n?.language, i18n?.resolvedLanguage);
+  const chipSummaryArgs = proUnlocked && !isAggregate
+    ? buildTaskProEventChipArgs({
+        taskId,
+        title,
+        status: typeof event.toStatus === 'string' ? event.toStatus : undefined,
+        verb: normalizedVerb,
+        round: typeof event.round === 'number' ? event.round : undefined,
+        locale: proLocale,
+        auditDetails,
+        overviewNoticeText,
+        rawPreviewNotice,
+      })
+    : null;
+  const aiChipSummary = useTaskProSummaryText(chipSummaryArgs, proUnlocked);
+  const chipPrewarmKey = chipSummaryArgs
+    ? `${chipSummaryArgs.taskId}\0${chipSummaryArgs.status ?? ''}\0${chipSummaryArgs.round ?? ''}\0${chipSummaryArgs.locale ?? ''}\0${chipSummaryArgs.rawText}`
+    : '';
+  useEffect(() => {
+    if (!proUnlocked || !chipSummaryArgs || !isNativeProTaskSummarySupported()) return;
+    scheduleTaskEventChipPrewarm(chipSummaryArgs, {
+      isRework: event.toStatus === 'rework' || normalizedVerb === 'REWORK',
+      isAttention: normalizedVerb === 'BLOCKED' || normalizedVerb === 'NEEDS_INPUT' || event.toStatus === 'awaiting_brain_decision',
+      isNonTerminal: !isStatus(event.toStatus) || (event.toStatus !== 'done' && event.toStatus !== 'cancelled'),
+      timestamp,
+    });
+  }, [proUnlocked, chipPrewarmKey]);
   // One colour per status (styles.css `.task-pair-chip--<status>`).
   const statusClass = isStatus(event.toStatus) ? ` task-pair-chip--${event.toStatus}` : '';
   const clearHoverTimers = () => {
@@ -445,6 +482,12 @@ export function TaskPairEventChip({
     if (!hasAuditDetails && !noBlockingFindings && !isVerdictEvent) return null;
     return <section class="task-pair-card-audit-details" aria-label={t('taskPair.card_audit_details')}>
       <h4>{t('taskPair.card_audit_details')}</h4>
+      {proUnlocked && aiChipSummary && (
+        <p class="task-pair-card-detail-line" data-testid={`task-pair-chip-expanded-ai-${taskId}`}>
+          <ProAiSummaryBadge size={10} testId={`task-pair-chip-expanded-ai-badge-${taskId}`} />
+          {aiChipSummary}
+        </p>
+      )}
       {findings.length > 0 ? findings.map((finding, index) => <article class="task-pair-card-finding" key={`${index}-${finding.severity ?? ''}`}>
         <div class="task-pair-card-finding-head">
           <strong>{t('taskPair.card_finding', { index: index + 1 })}</strong>
@@ -569,9 +612,24 @@ export function TaskPairEventChip({
           {roleLabel(event.executor, event.executorLabel, event.executorModel, event.executorThinking, 'executor', !expanded)}
           {roleLabel(event.auditor, event.auditorLabel, event.auditorModel, event.auditorThinking, 'auditor', !expanded)}
         </div>}
-        {!expanded && overviewNoticeText && <p class="task-pair-card-overview-note" title={overviewNoticeText}>{overviewNoticeText}{rawOverviewNotice.length > 320 ? '…' : ''}</p>}
+        {!expanded && (proUnlocked && aiChipSummary ? (
+          <p class="task-pair-card-overview-note" title={overviewNoticeText || aiChipSummary} data-testid={`task-pair-chip-overview-ai-${taskId}`}>
+            <ProAiSummaryBadge size={10} testId={`task-pair-chip-ai-badge-${taskId}`} />
+            {aiChipSummary}
+          </p>
+        ) : overviewNoticeText ? (
+          <p class="task-pair-card-overview-note" title={overviewNoticeText}>{overviewNoticeText}{rawOverviewNotice.length > 320 ? '…' : ''}</p>
+        ) : null)}
         {!expanded && isCancelledEvent && <p class="task-pair-card-overview-note" title={cancelReason}>{t('taskPair.card_cancel_reason', { value: cancelReason })}</p>}
       </div>}
+      {isMobile && !expanded && proUnlocked && aiChipSummary && (
+        <div class="task-pair-card-overview">
+          <p class="task-pair-card-overview-note" title={overviewNoticeText || aiChipSummary} data-testid={`task-pair-chip-overview-ai-${taskId}`}>
+            <ProAiSummaryBadge size={10} testId={`task-pair-chip-ai-badge-${taskId}`} />
+            {aiChipSummary}
+          </p>
+        </div>
+      )}
       {expanded && <>
         <div class="task-pair-card-body">
           {verb && <span class="task-pair-chip-text">

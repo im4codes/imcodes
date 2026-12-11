@@ -38,6 +38,7 @@ import type { AliasEntry } from '@shared/alias-types.js';
 import type { MachineRef } from '@shared/machine-reference.js';
 import { buildAliasSendExtra } from './util/alias-send.js';
 import { buildMachineSendExtra } from './util/machine-send.js';
+import { triggerGlobalTaskRowsPrewarmIfUnlocked } from './task-pro-summary.js';
 
 export const GLOBAL_TASK_MUTED_SERVERS_STORAGE_KEY = 'imcodes.global-task-mode.muted-servers';
 export const GLOBAL_TASK_MUTED_PROJECTS_STORAGE_KEY = 'imcodes.global-task-mode.muted-projects';
@@ -2001,6 +2002,7 @@ export class GlobalTaskModeStore {
         ? sortGlobalTaskCards([...remaining, task])
         : sortGlobalTaskCards(remaining);
       this.setState({ tasks: nextTasks, lastSyncedAt: Date.now() });
+      triggerGlobalTaskRowsPrewarmIfUnlocked([task], { maxItems: 2 });
       return;
     }
 
@@ -2208,6 +2210,7 @@ export class GlobalTaskModeStore {
     }
     this.brainTextOrder = nextBrainTextOrder;
     this.lastAcceptedAclSignature = buildSnapshotAclSignature(snapshot, mutedSet);
+    const prevByKey = new Map(this.state.tasks.map((t) => [taskKey(t.serverId, t.taskId), t]));
     this.setState({
       loading: false,
       snapshotSeq: this.state.snapshotSeq + 1,
@@ -2218,6 +2221,17 @@ export class GlobalTaskModeStore {
       latestBrainTexts: nextLatestBrainTexts,
       lastSyncedAt: snapshot.ts ?? Date.now(),
     });
+    const changed = tasks.filter((t) => {
+      const prev = prevByKey.get(taskKey(t.serverId, t.taskId));
+      if (!prev) return !t.isTerminal;
+      return prev.status !== t.status
+        || prev.round !== t.round
+        || prev.liveSummary !== t.liveSummary
+        || prev.lastAudit?.summary !== t.lastAudit?.summary
+        || prev.lastAudit?.round !== t.lastAudit?.round
+        || prev.lastAudit?.verb !== t.lastAudit?.verb;
+    });
+    triggerGlobalTaskRowsPrewarmIfUnlocked(changed.length > 0 ? changed : tasks, { isSnapshot: true });
   }
 
   private rememberBrainEventId(eventId: string): void {

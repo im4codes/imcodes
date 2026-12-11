@@ -88,8 +88,8 @@ export function TaskAuditVerdictStrip({
           <span class="global-task-audit-strip-cta">{ctaLabel} ›</span>
         )}
       </div>
-      {audit.summary && (
-        <div class="global-task-audit-strip-summary" title={audit.summary}>
+      {shownSummary && (
+        <div class="global-task-audit-strip-summary" title={audit.summary || shownSummary}>
           {showAiBadge && (
             <ProAiSummaryBadge size={10} testId={`${testIdPrefix}-audit-ai-badge-${taskId}`} />
           )}

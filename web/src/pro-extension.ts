@@ -242,22 +242,65 @@ function emitWindowCustomEvent(eventName: string, detail?: unknown): void {
   }
 }
 
-export async function getNativeProStatus(): Promise<NativeProStatus> {
+let cachedProUnlockedState: { plugin: NativeProPluginContract | null; unlocked: boolean | null } = {
+  plugin: null,
+  unlocked: null,
+};
+let entitlementCacheListenerAttached = false;
+
+function ensureEntitlementCacheListener(): void {
+  if (entitlementCacheListenerAttached || typeof window === 'undefined') return;
+  entitlementCacheListenerAttached = true;
+  window.addEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, (event: Event) => {
+    const detail = (event as CustomEvent<{ unlocked?: boolean; active?: boolean } | null | undefined>).detail;
+    const plugin = getNativeProPlugin();
+    if (!plugin) {
+      cachedProUnlockedState = { plugin: null, unlocked: false };
+      return;
+    }
+    if (detail && (typeof detail.unlocked === 'boolean' || typeof detail.active === 'boolean')) {
+      cachedProUnlockedState = { plugin, unlocked: resolveProUnlockedFromPayload(detail) };
+    } else {
+      cachedProUnlockedState = { plugin, unlocked: null };
+    }
+  });
+}
+
+export async function isNativeProUnlocked(): Promise<boolean> {
+  ensureEntitlementCacheListener();
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.getProStatus !== 'function') {
+    cachedProUnlockedState = { plugin: null, unlocked: false };
+    return false;
+  }
+  if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked !== null) {
+    return cachedProUnlockedState.unlocked;
+  }
+  const status = await getNativeProStatus();
+  return status.unlocked;
+}
+
+export async function getNativeProStatus(): Promise<NativeProStatus> {
+  ensureEntitlementCacheListener();
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.getProStatus !== 'function') {
+    cachedProUnlockedState = { plugin: null, unlocked: false };
     return { unlocked: false, isTrialEligible: false, verified: false };
   }
   try {
     const res = await plugin.getProStatus();
     if (!res || typeof res !== 'object') {
+      cachedProUnlockedState = { plugin, unlocked: false };
       return { unlocked: false, isTrialEligible: false, verified: false };
     }
     // Fail closed when neither unlocked nor active is an explicit boolean (e.g. `{ verified: true }`).
     const hasExplicitBool = typeof res.unlocked === 'boolean' || typeof res.active === 'boolean';
     if (!hasExplicitBool) {
+      cachedProUnlockedState = { plugin, unlocked: false };
       return { unlocked: false, isTrialEligible: false, verified: false };
     }
     const unlocked = resolveProUnlockedFromPayload(res);
+    cachedProUnlockedState = { plugin, unlocked };
     const verified = res.verified === true;
     const isTrialEligible = res.isTrialEligible === true;
     const trialPeriodLabel = typeof res.trialPeriodLabel === 'string' && res.trialPeriodLabel.trim()
@@ -497,6 +540,22 @@ function createTaskSummaryScope(plugin: NativeProPluginContract | null = null): 
 let taskSummaryScope: TaskSummaryScope = createTaskSummaryScope(null);
 let liveOverviewScope: TaskSummaryScope = createTaskSummaryScope(null);
 let taskModeSerialPool: TaskSummarySlotPool = createSlotPool(null, 1);
+const taskSummaryCacheListeners = new Set<() => void>();
+const taskSummaryResetHooks = new Set<() => void>();
+
+export function registerNativeProTaskSummaryResetHook(fn: () => void): void {
+  taskSummaryResetHooks.add(fn);
+}
+
+function notifyTaskSummaryCacheListeners(): void {
+  for (const listener of [...taskSummaryCacheListeners]) {
+    try {
+      listener();
+    } catch {
+      // Isolate listener errors.
+    }
+  }
+}
 
 function fnv1aHex(text: string): string {
   let h1 = 0x811c9dc5;
@@ -552,6 +611,15 @@ function clearTaskSummaryState(): void {
   taskSummaryScope = disposeSummaryScope(taskSummaryScope);
   liveOverviewScope = disposeSummaryScope(liveOverviewScope);
   taskModeSerialPool = disposeSlotPool(taskModeSerialPool, 1);
+  taskSummaryCacheListeners.clear();
+  cachedProUnlockedState = { plugin: null, unlocked: null };
+  for (const hook of taskSummaryResetHooks) {
+    try {
+      hook();
+    } catch {
+      // Isolate test reset hooks.
+    }
+  }
 }
 
 export function resetNativeProTaskSummaryCacheForTesting(): void {
@@ -847,6 +915,7 @@ async function runCachedNativeProSummary(
         if (!scope.disposed && aiText) {
           scope.cooldown.delete(key);
           setBoundedMapEntry(scope.cache, key, aiText, TASK_SUMMARY_CACHE_MAX);
+          if (scope === taskSummaryScope) notifyTaskSummaryCacheListeners();
           return { summary: aiText, summarized: true };
         }
       }
@@ -899,6 +968,24 @@ export async function summarizeTaskSummaryViaNativePro(
     ...(typeof args.round === 'number' ? { round: args.round } : {}),
     ...(args.locale ? { locale: args.locale } : {}),
   }), options);
+}
+
+export function subscribeNativeProTaskSummaryCache(listener: () => void): () => void {
+  taskSummaryCacheListeners.add(listener);
+  return () => {
+    taskSummaryCacheListeners.delete(listener);
+  };
+}
+
+export function prewarmNativeProTaskSummary(args: NativeProTaskSummaryArgs): void {
+  const cleaned = cleanGlobalTaskCardSummary(args.rawText);
+  if (!cleaned) return;
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') return;
+  const scope = ensureTaskSummaryPluginScope(plugin);
+  const key = buildTaskSummaryFingerprint(args);
+  if (scope.cache.has(key) || scope.inFlight.has(key) || scope.nativeInFlight.has(key)) return;
+  void summarizeTaskSummaryViaNativePro(args, { serial: true, priority: 'low' }).catch(() => {});
 }
 
 export function buildLiveOverviewFingerprint(

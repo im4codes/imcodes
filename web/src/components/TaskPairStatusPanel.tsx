@@ -16,6 +16,16 @@ import { watchProjectionStore } from '../watch-projection.js';
 import { TaskPairBrief } from './TaskPairBrief.js';
 import { TaskAuditVerdictStrip } from './TaskAuditVerdictStrip.js';
 import { GlobalTaskBriefModal } from './GlobalTaskBriefModal.js';
+import { ProAiSummaryBadge } from './ProBadge.js';
+import { useNativeProUnlocked } from '../hooks/useNativeProUnlocked.js';
+import { getCachedNativeProTaskSummary, isNativeProTaskSummarySupported } from '../pro-extension.js';
+import {
+  buildTaskProAuditArgs,
+  buildTaskProLiveArgs,
+  prewarmGlobalTaskRows,
+  resolveTaskProSummaryLocale,
+  useTaskProSummaryCacheRevision,
+} from '../task-pro-summary.js';
 import {
   isNoAuditorSentinel,
   normalizeGlobalChecklist,
@@ -210,7 +220,10 @@ export function TaskPairStatusPanel({
   pendingCollapseOverlay?: PendingTaskPanelCollapseTarget | boolean | null;
   onPendingCollapseConsumed?: (nonce?: number) => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const proUnlocked = useNativeProUnlocked();
+  useTaskProSummaryCacheRevision(proUnlocked);
+  const proLocale = resolveTaskProSummaryLocale(i18n?.language, i18n?.resolvedLanguage);
   const [isMobile, setIsMobile] = useState(isMobileLayout);
   const [isExpandedMobile, setIsExpandedMobile] = useState(isExpandedMobileViewport);
   // A phone sub-session or split-executor visit shows its panel CLOSED every time it is opened and keeps the user's own choice in this component's memory only
@@ -552,6 +565,64 @@ export function TaskPairStatusPanel({
       hasActiveDurationRow: nextHasActiveDurationRow,
     };
   }, [events, snapshotRows, snapshotTitles, scopeSessionId, optimisticClosedRows]);
+  const prevProSigRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!proUnlocked || !isNativeProTaskSummarySupported()) return;
+    const nextSig = new Map<string, string>();
+    const changed: Array<{
+      taskId: string;
+      title: string;
+      lastAudit?: ReturnType<typeof normalizeGlobalTaskAuditSummary>;
+      liveSummary?: string;
+      status: string;
+      flags: string[];
+      round: number;
+      updatedAt: number;
+      isTerminal: boolean;
+    }> = [];
+    const fallbackActive: typeof changed = [];
+    for (const row of allRows) {
+      const p = row.payload;
+      const id = String(p.taskId ?? '');
+      if (!id) continue;
+      const status = String(p.toStatus ?? '');
+      const auditSummary = normalizeGlobalTaskAuditSummary(p.lastAudit);
+      const rawLive = typeof p.liveSummary === 'string' && p.liveSummary.trim()
+        ? p.liveSummary
+        : (typeof p.blockedNote === 'string' && p.blockedNote.trim()
+          ? p.blockedNote
+          : (typeof p.reason === 'string' && p.reason.trim() ? p.reason : undefined));
+      const flags = Array.isArray(p.flags) ? p.flags.filter((f): f is string => typeof f === 'string') : [];
+      const round = Number(p.round ?? 0);
+      const isTerminal = TASK_PAIR_TERMINAL_STATUSES.includes(status as TaskPairStatus);
+      const sig = `${status}|${round}|${auditSummary?.verb ?? ''}|${auditSummary?.round ?? ''}|${auditSummary?.summary ?? ''}|${rawLive ?? ''}|${flags.join(',')}`;
+      nextSig.set(id, sig);
+      const title = taskPairDisplayTitle(p.title, id, p.brief) ?? '';
+      const entry = {
+        taskId: id,
+        title,
+        lastAudit: auditSummary,
+        liveSummary: rawLive,
+        status,
+        flags,
+        round,
+        updatedAt: Number.isFinite(row.updatedAt) ? row.updatedAt : 0,
+        isTerminal,
+      };
+      const prev = prevProSigRef.current.get(id);
+      if (prev !== undefined && prev !== sig) {
+        changed.push(entry);
+      } else if (!isTerminal || status === 'rework') {
+        fallbackActive.push(entry);
+      }
+    }
+    const isInitial = prevProSigRef.current.size === 0;
+    prevProSigRef.current = nextSig;
+    const targets = changed.length > 0 ? changed : fallbackActive;
+    if (targets.length > 0) {
+      prewarmGlobalTaskRows(targets, proLocale, { isSnapshot: isInitial });
+    }
+  }, [proUnlocked, proLocale, allRows]);
   // What is shown: the user's own choice if there is one, else the default (a phone sub-session: closed); too little room on a phone
   // inline sub-window shows the strip without touching the choice. On narrow mobile main chat (no scopeSessionId), expanding uses fullscreen
   // overlay so inline cramped measurement / --task-pair-panel-max-h must not collapse or clip it; on expanded mobile (>= 720px), main chat docks right in .chat-main.
@@ -960,23 +1031,57 @@ export function TaskPairStatusPanel({
           <TaskPairBrief key={JSON.stringify([serverId, scopeSessionId, String(payload.taskId)])} brief={typeof payload.brief === 'string' ? payload.brief : undefined} briefRevision={typeof payload.briefRevision === 'string' ? payload.briefRevision : undefined} checklist={payload.checklist as { total: number; implemented: number; audited: number } | undefined} taskId={String(payload.taskId)} defaultOpen={String(payload.taskId) === String(scopedDefaultTaskId)} />
           {(() => {
             const auditSummary = normalizeGlobalTaskAuditSummary(payload.lastAudit);
-            if (!auditSummary) return null;
+            const rawFlags = Array.isArray(payload.flags) ? payload.flags.filter((f): f is string => typeof f === 'string') : [];
+            const rawLive = typeof payload.liveSummary === 'string' && payload.liveSummary.trim()
+              ? payload.liveSummary
+              : (typeof payload.blockedNote === 'string' && payload.blockedNote.trim()
+                ? payload.blockedNote
+                : (typeof payload.reason === 'string' && payload.reason.trim() ? payload.reason : undefined));
+            const auditArgs = proUnlocked && auditSummary
+              ? buildTaskProAuditArgs({ taskId: taskIdStr, title, lastAudit: auditSummary, status: taskStatus, round: auditRound, locale: proLocale })
+              : null;
+            const aiAuditSummary = auditArgs ? getCachedNativeProTaskSummary(auditArgs) : null;
+            const liveArgs = proUnlocked
+              ? buildTaskProLiveArgs({
+                  taskId: taskIdStr,
+                  title,
+                  liveSummary: rawLive,
+                  lastAudit: auditSummary,
+                  status: taskStatus,
+                  flags: rawFlags,
+                  round: auditRound,
+                  locale: proLocale,
+                })
+              : null;
+            const aiLiveSummary = liveArgs ? getCachedNativeProTaskSummary(liveArgs) : null;
             return (
-              <TaskAuditVerdictStrip
-                audit={auditSummary}
-                taskId={taskIdStr}
-                testIdPrefix="task-pair-panel"
-                interactive={Boolean(serverId)}
-                onOpenDetails={serverId ? () => {
-                  const ctx = buildAuditModalContext(row);
-                  if (!ctx) return;
-                  setAuditModalTarget({
-                    serverId,
-                    taskId: taskIdStr,
-                    fallback: ctx,
-                  });
-                } : undefined}
-              />
+              <>
+                {auditSummary && (
+                  <TaskAuditVerdictStrip
+                    audit={auditSummary}
+                    taskId={taskIdStr}
+                    testIdPrefix="task-pair-panel"
+                    displaySummary={aiAuditSummary ?? undefined}
+                    isAiSummary={Boolean(aiAuditSummary)}
+                    interactive={Boolean(serverId)}
+                    onOpenDetails={serverId ? () => {
+                      const ctx = buildAuditModalContext(row);
+                      if (!ctx) return;
+                      setAuditModalTarget({
+                        serverId,
+                        taskId: taskIdStr,
+                        fallback: ctx,
+                      });
+                    } : undefined}
+                  />
+                )}
+                {proUnlocked && aiLiveSummary && (
+                  <div class="global-task-live-summary" title={rawLive ?? aiLiveSummary}>
+                    <ProAiSummaryBadge size={10} testId={`task-pair-panel-live-ai-badge-${taskIdStr}`} />
+                    {aiLiveSummary}
+                  </div>
+                )}
+              </>
             );
           })()}
           {duration !== undefined && <small class="task-pair-status-row-meta"><span class="task-pair-status-row-meta-icon" aria-hidden="true">⏱</span>{Number.isFinite(row.startedAt) && <>{t('taskPair.panel_started', { time: new Date(row.startedAt).toLocaleTimeString() })} · </>}{queued ? t('taskPair.panel_queued', { duration }) : t('taskPair.panel_elapsed', { duration })}</small>}
