@@ -8,7 +8,9 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
-const BASE_REF = '47860ab08cd66969a1fffa81cb6e5026f1cbf039';
+// Compact desktop actions deliberately changed the running-meta row's font, gap
+// and wrapping; compare against the approved bottom-aligned desktop layout.
+const BASE_REF = 'be22bac9fa10f5bccdd4c96c16a98030dea14931';
 
 function tryReadGitFile(repoRoot: string, ref: string, relPath: string): string | null {
   try {
@@ -42,7 +44,8 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
 
     const baseViewSrc = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/GlobalTaskModeView.tsx');
     const baseCss = tryReadGitFile(repoRoot, BASE_REF, 'web/src/styles.css');
-    if (!baseViewSrc || !baseCss) {
+    const baseBriefCss = tryReadGitFile(repoRoot, BASE_REF, 'web/src/components/global-task-mode-brief.css');
+    if (!baseViewSrc || !baseCss || !baseBriefCss) {
       return;
     }
 
@@ -249,7 +252,9 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
 
         const taskId = tasks[0]!.taskId;
         if (expand) {
-          await page.click(`[data-testid="task-mode-card-${taskId}"]`);
+          // Click the non-interactive title, not the card center (which can hit
+          // the progress inspector or compact action buttons at some widths).
+          await page.click(`[data-testid="task-mode-card-${taskId}"] .global-task-card-title`);
         }
 
         return await page.evaluate((id) => {
@@ -264,6 +269,7 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
           const detailJump = card.querySelector(`[data-testid="task-mode-jump-${id}"]`) as HTMLElement | null;
           const collapseBtn = card.querySelector(`[data-testid="task-mode-collapse-${id}"]`) as HTMLElement | null;
           return {
+            expanded: card.classList.contains('is-expanded'),
             cardRect: card.getBoundingClientRect().toJSON(),
             cardWidth: card.getBoundingClientRect().width,
             cardHeight: card.getBoundingClientRect().height,
@@ -295,12 +301,14 @@ describe('GlobalTaskModeView card real Chromium zero-extra-height parity', () =>
 
       for (const s of scenarios) {
         for (const expand of [false, true]) {
-          const baseM = await measure(baseBundle, baseCss, s.viewport, s.cardWidthPx, s.tasks, expand);
+          const baseM = await measure(baseBundle, `${baseBriefCss}\n${baseCss}`, s.viewport, s.cardWidthPx, s.tasks, expand);
+          expect(baseM.expanded, `${s.name} base expanded state`).toBe(expand);
           if (s.name === 'desktop-1094-2col-523') {
             expect(baseM.cardWidth).toBeGreaterThanOrEqual(520);
           }
           for (const headCss of headCssVariants) {
             const headM = await measure(headBundle, headCss, s.viewport, s.cardWidthPx, s.tasks, expand);
+            expect(headM.expanded, `${s.name} head expanded state`).toBe(expand);
             expect(headM.progressHeight, `${s.name} expand=${expand} progressHeight`).toBe(baseM.progressHeight);
             expect(headM.metaHeight, `${s.name} expand=${expand} metaHeight`).toBe(baseM.metaHeight);
             if (expand && s.cardWidthPx < 400) {

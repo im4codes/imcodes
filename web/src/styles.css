@@ -36452,7 +36452,9 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
   display: none;
 }
 
-.layout .subcard-toolbar {
+/* Keep the mobile footer toolbar's compact padding/gaps, including its inline
+   clock/status slot. The desktop glass spacing otherwise adds a second row gap. */
+.layout .subcard-bar:not(.subcard-bar-mobile) .subcard-toolbar {
   padding: 4px 12px 2px;
   gap: 6px;
 }

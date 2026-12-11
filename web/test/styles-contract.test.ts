@@ -1918,6 +1918,11 @@ describe('styles.css regression contracts', () => {
     expect(inlineFooterRule).toMatch(/justify-content:\s*center/);
     expect(inlineFooterRule).not.toMatch(/position:\s*absolute/);
 
+    // Desktop glass styling must not re-introduce padding or the wide gap
+    // over either of the compact mobile toolbar variants.
+    expect(cssWithoutComments).toMatch(/\.layout\s+\.subcard-bar:not\(\.subcard-bar-mobile\)\s+\.subcard-toolbar\s*\{[^}]*padding:\s*4px 12px 2px/);
+    expect(cssWithoutComments).not.toMatch(/\.layout\s+\.subcard-toolbar\s*\{[^}]*padding:/);
+
     const inlineToolbarBtnRule = cssWithoutComments.match(/\.subcard-bar-mobile-inline-footer\s+\.subcard-toolbar-btn\s*\{[^}]*\}/)?.[0];
     expect(inlineToolbarBtnRule).toBeTruthy();
     expect(inlineToolbarBtnRule).toMatch(/flex-shrink:\s*0/);

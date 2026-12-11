@@ -157,8 +157,12 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
       await page.route('https://imcodes.layout-test/**', (route) =>
         route.fulfill({ contentType: 'text/html', body: currentHtml }),
       );
+      // The App always mounts SubSessionBar beneath .layout; the approved
+      // compact glass card and border-straddling badge rules are scoped there.
+      // Apply the same ancestor to both snapshots so the historical budget
+      // measures the actual product layout, not unscoped fallback styles.
       const loadSnapshot = async (kind: 'base' | 'head', sabPx: number, css: string, bundle: string) => {
-        currentHtml = `<!doctype html><html style="--sab:${sabPx}px;"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${replaceEnvSab(css, sabPx)}</style></head><body style="margin:0;background:#080d16;"><div id="root" style="position:fixed;left:0;right:0;bottom:0;display:flex;flex-direction:column;"></div></body></html>`;
+        currentHtml = `<!doctype html><html style="--sab:${sabPx}px;"><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${replaceEnvSab(css, sabPx)}</style></head><body style="margin:0;background:#080d16;"><div class="layout"><div id="root" style="position:fixed;left:0;right:0;bottom:0;display:flex;flex-direction:column;"></div></div></body></html>`;
         await page.goto(`https://imcodes.layout-test/${kind}/${sabPx}`);
         await page.evaluate(() => { window.localStorage.clear(); });
         await page.addScriptTag({ content: bundle });
@@ -230,6 +234,9 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
             );
             return {
               barHeight: br.height,
+              toolbarPaddingTop: tbStyle.paddingTop,
+              toolbarPaddingBottom: tbStyle.paddingBottom,
+              toolbarGap: tbStyle.gap,
               rowBottom: rr?.bottom ?? null,
               subBarBottom: sbr?.bottom ?? null,
               seqMaxBottom,
@@ -271,6 +278,9 @@ describe('SubSessionBar mobile footer status real Chromium layout & base/head he
           expect(geom.clockRight!).toBeLessThan(geom.badgeLeft);
           expect(Math.abs(geom.badgeMidY - geom.verMidY)).toBeLessThanOrEqual(2);
           expect(geom.badgeRight).toBeLessThan(geom.verLeft);
+          expect(geom.toolbarPaddingTop, `${item.name} sab=${sab} compact toolbar top`).toBe('0px');
+          expect(geom.toolbarPaddingBottom, `${item.name} sab=${sab} compact toolbar bottom`).toBe('0px');
+          expect(geom.toolbarGap, `${item.name} sab=${sab} compact toolbar gap`).toBe(item.inline ? '2px' : '6px');
           expect(geom.barHeight, `${item.name} sab=${sab} height`).toBeLessThanOrEqual(baseHeight + 0.01);
           const expectedCenterX = item.inline ? geom.slotCenterX : geom.barCenterX;
           expect(Math.abs(geom.groupCenterX - expectedCenterX), `${item.name} sab=${sab} centered`).toBeLessThanOrEqual(2);
