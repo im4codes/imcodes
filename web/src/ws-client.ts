@@ -472,11 +472,11 @@ const POST_CONNECT_INITIAL_PING_DELAY_MS = 1_500;
 // ~16s of true silence — still well within the user's tolerance for noticing
 // a dead tab.
 const PONG_TIMEOUT_MS = 8_000;
-const RESUME_PROBE_TIMEOUT_MS = 8_000;
+const RESUME_PROBE_TIMEOUT_MS = 2_000;
 const PONG_MISSES_BEFORE_RECONNECT = 2;
 const WS_TICKET_TIMEOUT_MS = 30_000;
 const WS_OPEN_TIMEOUT_MS = 15_000;
-const RESUME_FORCE_STALE_PONG_MS = 30_000;
+const RESUME_FORCE_STALE_PONG_MS = 10_000;
 const P2P_WORKFLOW_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_OUTBOUND_WS_MESSAGE_MAX_BYTES = 60_000;
 /** If we received a pong within this window, treat the socket as already

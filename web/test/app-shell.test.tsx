@@ -25691,9 +25691,8 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
-  it('keeps HTML splash until nativeReady resolves and exits immediately when >= 120ms elapsed', async () => {
+  it('keeps HTML splash until nativeReady resolves on cold boot without cachedAuth and exits immediately when >= 120ms elapsed', async () => {
     nativeState.value = true;
-    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
     getServerUrlMock.mockResolvedValue('https://native.example.com');
     getAuthKeyMock.mockResolvedValue('native-key-1');
     let resolveMe!: (val: { id: string }) => void;
@@ -25801,7 +25800,7 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     }
   }, 15000);
 
-  it('bounds hanging startup /me to 1500ms, continues to stored auth state, and dismisses splash', async () => {
+  it('dismisses splash immediately with matching cachedAuth while verifying /me in background (and aborts hanging /me at 1500ms)', async () => {
     nativeState.value = true;
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
     localStorage.setItem('rcc_server', 'srv-1');
@@ -25824,6 +25823,63 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
     document.body.appendChild(splash);
 
     vi.useFakeTimers();
+    const { SplashScreen } = await import('@capacitor/splash-screen');
+    vi.mocked(SplashScreen.hide).mockClear();
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      // Splash dismisses immediately (<= 150ms) WITHOUT waiting for /api/auth/user/me
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      expect(SplashScreen.hide).toHaveBeenCalledWith({ fadeOutDuration: 0 });
+      expect(splash.classList.contains('splash-exit')).toBe(true);
+      expect(capturedSignal?.aborted).toBe(false);
+      expect(configureApiKeyMock).toHaveBeenCalledWith('slow-net-key');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
+      });
+      expect(document.getElementById('splash')).toBeNull();
+      expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
+      expect(capturedSignal?.aborted).toBe(false);
+
+      // Background /me still aborts cleanly at 1500ms while preserving cached auth
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1400);
+      });
+      expect(capturedSignal?.aborted).toBe(true);
+      expect(clearApiKeyMock).not.toHaveBeenCalled();
+      expect(clearAuthKeyMock).not.toHaveBeenCalled();
+      expect(localStorage.getItem('rcc_auth')).toBe(JSON.stringify({ userId: 'user-1', baseUrl: 'https://native.example.com' }));
+      expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      view.unmount();
+      splash.remove();
+      nativeState.value = false;
+    }
+  }, 15000);
+
+  it('bounds hanging cold-boot startup /me without cachedAuth to 1500ms before dismissing splash', async () => {
+    nativeState.value = true;
+    getServerUrlMock.mockResolvedValue('https://native.example.com');
+    getAuthKeyMock.mockResolvedValue('cold-slow-key');
+    let capturedSignal: AbortSignal | undefined;
+    apiFetchMock.mockImplementation(async (path: string, init?: { signal?: AbortSignal }) => {
+      if (path === '/api/auth/user/me') {
+        capturedSignal = init?.signal;
+        return new Promise(() => {});
+      }
+      return {};
+    });
+
+    const splash = document.createElement('div');
+    splash.id = 'splash';
+    document.body.appendChild(splash);
+
+    vi.useFakeTimers();
     const { App } = await importApp();
     const view = render(<App />);
     try {
@@ -25838,19 +25894,81 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       });
       expect(capturedSignal?.aborted).toBe(true);
       expect(splash.classList.contains('splash-exit')).toBe(true);
-      expect(configureApiKeyMock).toHaveBeenCalledWith('slow-net-key');
-      expect(clearApiKeyMock).not.toHaveBeenCalled();
+      expect(clearApiKeyMock).toHaveBeenCalled();
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(80);
       });
       expect(document.getElementById('splash')).toBeNull();
-      expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
     } finally {
       vi.useRealTimers();
       view.unmount();
       splash.remove();
       nativeState.value = false;
+    }
+  }, 15000);
+
+  it('ignores stale background startup /me 401 when auth generation advanced during server/account switch', async () => {
+    const originalUserAgent = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'old-user', baseUrl: 'https://old-server.example' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+    getServerUrlMock.mockResolvedValue('https://old-server.example');
+    getAuthKeyMock.mockImplementation(async (serverUrl?: string) => (
+      serverUrl === 'https://new-server.example' ? 'new-server-key' : 'old-server-key'
+    ));
+    let rejectOldMe!: (err: unknown) => void;
+    apiFetchMock.mockImplementation(async (path: string) => {
+      if (path === '/api/auth/user/me') {
+        const activeKey = configureApiKeyMock.mock.calls.at(-1)?.[0];
+        if (activeKey === 'new-server-key') return { id: 'new-user', r2RelayEnabled: true };
+        return new Promise((_resolve, reject) => { rejectOldMe = reject; });
+      }
+      if (path === '/api/server') return serverList();
+      if (path === '/api/server/srv-1/sessions') return sessionList();
+      return {};
+    });
+
+    const { ApiError } = await import('../src/api.js');
+    const { App } = await importApp();
+    const view = render(<App />);
+    try {
+      await waitFor(() => expect(document.querySelector('.mobile-server-btn')).toBeTruthy());
+      fireEvent.click(document.querySelector('.mobile-server-btn')!);
+      fireEvent.click(await screen.findByText('⇄ Switch Cloud Server'));
+      const setup = await screen.findByRole('button', { name: 'server-setup-page' });
+      fireEvent.click(setup);
+
+      await waitFor(() => {
+        expect(JSON.parse(localStorage.getItem('rcc_auth') ?? '{}')).toEqual({
+          userId: 'new-user',
+          baseUrl: 'https://new-server.example',
+        });
+      });
+
+      // Now reject the old server's in-flight background /me with 401: must be ignored
+      await act(async () => {
+        rejectOldMe(new ApiError(401, 'old_token_expired'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(clearAuthKeyMock).not.toHaveBeenCalledWith('https://old-server.example');
+      expect(clearAuthKeyMock).not.toHaveBeenCalledWith('https://new-server.example');
+      expect(JSON.parse(localStorage.getItem('rcc_auth') ?? '{}')).toEqual({
+        userId: 'new-user',
+        baseUrl: 'https://new-server.example',
+      });
+      expect(screen.queryByRole('button', { name: 'login-page' })).toBeNull();
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+      Object.defineProperty(navigator, 'userAgent', {
+        configurable: true,
+        value: originalUserAgent,
+      });
     }
   }, 15000);
 

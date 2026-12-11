@@ -3294,6 +3294,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         window.dispatchEvent(new CustomEvent<OtaUpdateReadyDetail | null>(OTA_UPDATE_READY_EVENT, { detail: ready }));
       }
     }).catch(() => {});
+    let nativeReadyMarked = false;
+    const markNativeReady = () => {
+      if (nativeReadyMarked) return;
+      nativeReadyMarked = true;
+      nativeServerUrlLoadedRef.current = true;
+      setNativeReady(true);
+      // Hide native splash screen immediately without extra native fade-out delay
+      import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide({ fadeOutDuration: 0 })).catch(() => {});
+    };
     (async () => {
       try {
         const url = await getServerUrl();
@@ -3307,65 +3316,78 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const storedKey = url ? await getAuthKey(url) : null;
         if (storedKey && isCurrentAuthGeneration()) {
           configureApiKey(storedKey);
-          const meTimeoutController = typeof AbortController !== 'undefined' ? new AbortController() : null;
-          let meTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
-          try {
-            const meTimeoutPromise = new Promise<never>((_, reject) => {
-              meTimeoutTimer = setTimeout(() => {
-                const timeoutErr = new ApiError(504, 'startup_me_timeout');
-                meTimeoutController?.abort(timeoutErr);
-                reject(timeoutErr);
-              }, NATIVE_STARTUP_ME_TIMEOUT_MS);
-            });
-            const meRequest = meTimeoutController
-              ? apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', { signal: meTimeoutController.signal })
-              : apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
-            const user = await Promise.race([meRequest, meTimeoutPromise]);
-            if (!isCurrentAuthGeneration()) return;
-            const authState: AuthState = { userId: user.id, baseUrl: url! };
-            authMutationGenerationRef.current += 1;
-            configureExpectedUserId(user.id);
-            setFileRelayUser(user.id);
-            setServerR2RelayEnabled(user.r2RelayEnabled === true);
-            localStorage.setItem('rcc_auth', JSON.stringify(authState));
-            setAuth(authState);
-          } catch (err) {
-            console.warn('[native] /me failed:', err);
-            if (err instanceof ApiError && err.status === 401) {
-              await clearStoredAuthForServer(url);
+          const verifyStartupMe = async () => {
+            const meTimeoutController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            let meTimeoutTimer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              const meTimeoutPromise = new Promise<never>((_, reject) => {
+                meTimeoutTimer = setTimeout(() => {
+                  const timeoutErr = new ApiError(504, 'startup_me_timeout');
+                  meTimeoutController?.abort(timeoutErr);
+                  reject(timeoutErr);
+                }, NATIVE_STARTUP_ME_TIMEOUT_MS);
+              });
+              const meRequest = meTimeoutController
+                ? apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me', { signal: meTimeoutController.signal })
+                : apiFetch<{ id: string; r2RelayEnabled?: boolean }>('/api/auth/user/me');
+              const user = await Promise.race([meRequest, meTimeoutPromise]);
               if (!isCurrentAuthGeneration()) return;
-              clearApiKey();
-              if (authRef.current?.baseUrl === url) {
-                safeLocalStorageRemoveItem('rcc_auth');
-                configureExpectedUserId(null);
-                setFileRelayUser(null);
-                setServerR2RelayEnabled(false);
-                setAuth(null);
+              const authState: AuthState = { userId: user.id, baseUrl: url! };
+              if (!authRef.current || authRef.current.userId !== user.id || authRef.current.baseUrl !== url) {
+                authMutationGenerationRef.current += 1;
               }
-            } else {
-              if (!isCurrentAuthGeneration()) return;
-              const cachedAuth = authRef.current;
-              if (cachedAuth && cachedAuth.baseUrl === url && cachedAuth.userId) {
-                // Offline or 1.5s startup timeout: keep storedKey configured and
-                // continue to the previously stored auth state instead of blocking splash.
-                configureApiKey(storedKey);
-                configureExpectedUserId(cachedAuth.userId);
-                setFileRelayUser(cachedAuth.userId);
-              } else {
+              configureExpectedUserId(user.id);
+              setFileRelayUser(user.id);
+              setServerR2RelayEnabled(user.r2RelayEnabled === true);
+              localStorage.setItem('rcc_auth', JSON.stringify(authState));
+              setAuth((prev) => (prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl ? prev : authState));
+            } catch (err) {
+              console.warn('[native] /me failed:', err);
+              if (err instanceof ApiError && err.status === 401) {
+                if (!isCurrentAuthGeneration()) return;
+                await clearStoredAuthForServer(url);
+                if (!isCurrentAuthGeneration()) return;
                 clearApiKey();
+                if (authRef.current?.baseUrl === url) {
+                  safeLocalStorageRemoveItem('rcc_auth');
+                  configureExpectedUserId(null);
+                  setFileRelayUser(null);
+                  setServerR2RelayEnabled(false);
+                  setAuth(null);
+                }
+              } else {
+                if (!isCurrentAuthGeneration()) return;
+                const cachedAuthNow = authRef.current;
+                if (cachedAuthNow && cachedAuthNow.baseUrl === url && cachedAuthNow.userId) {
+                  // Offline or 1.5s startup timeout: keep storedKey configured and
+                  // continue to the previously stored auth state instead of blocking splash.
+                  configureApiKey(storedKey);
+                  configureExpectedUserId(cachedAuthNow.userId);
+                  setFileRelayUser(cachedAuthNow.userId);
+                } else {
+                  clearApiKey();
+                }
               }
+            } finally {
+              if (meTimeoutTimer !== undefined) clearTimeout(meTimeoutTimer);
+              markNativeReady();
             }
-          } finally {
-            if (meTimeoutTimer !== undefined) clearTimeout(meTimeoutTimer);
+          };
+
+          const cachedAuth = authRef.current;
+          if (cachedAuth && cachedAuth.baseUrl === url && cachedAuth.userId) {
+            configureExpectedUserId(cachedAuth.userId);
+            setFileRelayUser(cachedAuth.userId);
+            markNativeReady();
+            void verifyStartupMe();
+          } else {
+            await verifyStartupMe();
           }
         }
       } catch (e) {
         console.error('[native] init error:', e);
       } finally {
-        nativeServerUrlLoadedRef.current = true;
-        setNativeReady(true);
-        // Hide native splash screen immediately without extra native fade-out delay
-        import('@capacitor/splash-screen').then(({ SplashScreen }) => SplashScreen.hide({ fadeOutDuration: 0 })).catch(() => {});
+        markNativeReady();
       }
     })();
   // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -6192,6 +6214,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       return;
     }
+    if (isNative() && !nativeReady) return;
     let cancelled = false;
     const expectedGen = authMutationGenerationRef.current;
     const expectedUserId = auth.userId;

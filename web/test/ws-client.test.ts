@@ -743,13 +743,13 @@ describe('WsClient', () => {
     firstWs.send.mockClear();
 
     client.probeConnection();
-    // First watchdog window (8s): no pong yet — still on the same socket.
-    await vi.advanceTimersByTimeAsync(8_000);
+    // First watchdog window (2s): no pong yet — still on the same socket.
+    await vi.advanceTimersByTimeAsync(2_000);
     expect(firstWs.readyState).toBe(MockWebSocket.OPEN);
     expect(lastWs).toBe(firstWs);
 
     // Second watchdog window also misses → force reconnect.
-    await vi.advanceTimersByTimeAsync(8_000);
+    await vi.advanceTimersByTimeAsync(2_000);
     for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(0);
 
     expect(firstWs.readyState).toBe(MockWebSocket.CLOSED);
@@ -757,6 +757,54 @@ describe('WsClient', () => {
 
     client.disconnect();
     vi.useRealTimers();
+  });
+
+  it('resumeConnection(true) forces reconnect after >10s stale pong and keeps healthy sockets alive when probe pong arrives within 2s', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Pong age <= 10s probes and stays connected when pong answers within 2s
+      const client = new WsClient('http://localhost:8787', 'srv-1');
+      client.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      lastWs!.emit('open');
+      const socket = lastWs!;
+      socket.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+
+      await vi.advanceTimersByTimeAsync(9_000);
+      client.resumeConnection(true);
+      expect(socket.readyState).toBe(MockWebSocket.OPEN);
+      expect(lastWs).toBe(socket);
+
+      await vi.advanceTimersByTimeAsync(1_500);
+      socket.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(socket.readyState).toBe(MockWebSocket.OPEN);
+      expect(lastWs).toBe(socket);
+
+      // 2. Pong age > 10s forces immediate reconnect on resumeConnection(true)
+      await vi.advanceTimersByTimeAsync(10_500);
+      client.resumeConnection(true);
+      expect(socket.readyState).toBe(MockWebSocket.CLOSED);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastWs).not.toBe(socket);
+      client.disconnect();
+
+      // 3. probeConnection immediately tears down when pong age > 20s (2 * RESUME_FORCE_STALE_PONG_MS)
+      const client2 = new WsClient('http://localhost:8787', 'srv-1');
+      client2.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      lastWs!.emit('open');
+      const socket2 = lastWs!;
+      socket2.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+      await vi.advanceTimersByTimeAsync(20_500);
+      client2.probeConnection();
+      expect(socket2.readyState).toBe(MockWebSocket.CLOSED);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(lastWs).not.toBe(socket2);
+      client2.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('probeConnection short-circuits when a recent pong already proved liveness', async () => {
@@ -3395,7 +3443,9 @@ describe('WsClient', () => {
           } else {
             clientResume.notifyBackgrounded();
           }
-          await vi.advanceTimersByTimeAsync(25_000);
+          // Stay within 2 * RESUME_FORCE_STALE_PONG_MS (20s) while still crossing
+          // multiple RESUME_PROBE_TIMEOUT_MS (2s) and HEARTBEAT_MS (10s) windows.
+          await vi.advanceTimersByTimeAsync(12_000);
           setDocumentVisibility('visible');
           if (mode === 'native_backgrounded_visible_dom') {
             clientResume.notifyForegrounded();
