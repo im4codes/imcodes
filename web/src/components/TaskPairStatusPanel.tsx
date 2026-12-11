@@ -610,10 +610,9 @@ export function TaskPairStatusPanel({
         isTerminal,
       };
       const prev = prevProSigRef.current.get(id);
-      if (prev !== undefined && prev !== sig) {
-        changed.push(entry);
-      } else if (!isTerminal || status === 'rework') {
-        fallbackActive.push(entry);
+      if (prev !== sig && (prev !== undefined || !isTerminal || status === 'rework')) {
+        if (prev !== undefined) changed.push(entry);
+        else fallbackActive.push(entry);
       }
     }
     const isInitial = prevProSigRef.current.size === 0;

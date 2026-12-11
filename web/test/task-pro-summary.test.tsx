@@ -9,7 +9,10 @@ import {
   getCachedNativeProTaskSummary,
   PRO_ENTITLEMENT_CHANGED_EVENT,
   resetNativeProTaskSummaryCacheForTesting,
+  summarizeTaskSummaryViaNativePro,
+  TASK_SUMMARY_CACHE_MAX,
 } from '../src/pro-extension.js';
+import { prewarmGlobalTaskRows } from '../src/task-pro-summary.js';
 import { TaskAuditVerdictStrip } from '../src/components/TaskAuditVerdictStrip.js';
 import { TaskPairStatusPanel } from '../src/components/TaskPairStatusPanel.js';
 import { TaskPairEventChip } from '../src/components/TaskPairEventChip.js';
@@ -52,6 +55,7 @@ describe('Task Pro summary prewarm & workspace/chat card rendering', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     localStorage.clear();
     sessionStorage.clear();
     clearGlobalTaskModeSessionState();
@@ -486,5 +490,254 @@ describe('Task Pro summary prewarm & workspace/chat card rendering', () => {
     });
     await new Promise((r) => setTimeout(r, 30));
     expect(summarizeTaskSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it('TaskPairStatusPanel prewarms updated liveSummary progress after prior lastAudit without blocked/needs_input flags', async () => {
+    const summarizeTaskSummary = vi.fn(async (args: { taskId: string; rawText: string }) => ({
+      summary: `AI:${args.rawText}`,
+      summarized: true,
+    }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+
+    (window as Window & { __imcodesTaskPairSnapshot?: unknown }).__imcodesTaskPairSnapshot = {
+      serverId: 'srv-1',
+      tasks: [
+        {
+          taskId: 'tsk_progress_after_audit',
+          title: 'Fix parser',
+          status: 'working',
+          updatedAt: 2000,
+          pair: {
+            status: 'working',
+            flags: [],
+            round: 2,
+            blocking: ['P0'],
+            executor: 'deck_sub_exec',
+            auditor: 'deck_sub_aud',
+            startedAt: 1000,
+            updatedAt: 2000,
+            lastAudit: {
+              verb: 'REWORK',
+              round: 1,
+              counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+              blocking: ['P0'],
+              blockingCount: 1,
+              findingsCount: 1,
+              summary: 'Round 1 REWORK: missing null guard',
+            },
+            liveSummary: 'Step 1: patching parser null guard',
+          },
+        },
+      ],
+    };
+
+    render(<TaskPairStatusPanel events={[]} serverId="srv-1" visible />);
+
+    await waitFor(() => {
+      expect(getCachedNativeProTaskSummary({
+        taskId: 'tsk_progress_after_audit',
+        title: 'Fix parser',
+        rawText: 'Step 1: patching parser null guard',
+        status: 'working',
+        round: 2,
+        locale: 'en-US',
+      })).toBe('AI:Step 1: patching parser null guard');
+    });
+
+    act(() => {
+      window.dispatchEvent(new CustomEvent('supervision:task-pairs', {
+        detail: {
+          serverId: 'srv-1',
+          tasks: [
+            {
+              taskId: 'tsk_progress_after_audit',
+              title: 'Fix parser',
+              status: 'working',
+              updatedAt: 3000,
+              pair: {
+                status: 'working',
+                flags: [],
+                round: 2,
+                blocking: ['P0'],
+                executor: 'deck_sub_exec',
+                auditor: 'deck_sub_aud',
+                startedAt: 1000,
+                updatedAt: 3000,
+                lastAudit: {
+                  verb: 'REWORK',
+                  round: 1,
+                  counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+                  blocking: ['P0'],
+                  blockingCount: 1,
+                  findingsCount: 1,
+                  summary: 'Round 1 REWORK: missing null guard',
+                },
+                liveSummary: 'Step 2: all parser tests green',
+              },
+            },
+          ],
+        },
+      }));
+    });
+
+    await waitFor(() => {
+      expect(getCachedNativeProTaskSummary({
+        taskId: 'tsk_progress_after_audit',
+        title: 'Fix parser',
+        rawText: 'Step 2: all parser tests green',
+        status: 'working',
+        round: 2,
+        locale: 'en-US',
+      })).toBe('AI:Step 2: all parser tests green');
+    });
+  });
+
+  it('drops queued UPSERT prewarm when lock event beats a slow stale getProStatus() response', async () => {
+    let resolveStatus: ((val: { unlocked: boolean; verified: boolean }) => void) | null = null;
+    const summarizeTaskSummary = vi.fn(async () => ({ summary: 'AI:never', summarized: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(
+            () => new Promise<{ unlocked: boolean; verified: boolean }>((resolve) => {
+              resolveStatus = resolve;
+            }),
+          ),
+          summarizeTaskSummary,
+        },
+      },
+    });
+
+    const handleFrame = (globalTaskModeStore as unknown as {
+      handleServerFrame: (frame: Record<string, unknown>) => void;
+    }).handleServerFrame.bind(globalTaskModeStore);
+
+    handleFrame({
+      type: GLOBAL_TASK_MODE_MSG.UPSERT,
+      task: {
+        serverId: 'srv-1',
+        serverName: 'M3',
+        serverOnline: true,
+        projectName: 'imcodes',
+        brainSession: 'deck_cd_brain',
+        brainLabel: 'Main',
+        taskId: 'tsk_upsert_race',
+        title: 'Race Task',
+        status: 'rework',
+        flags: [],
+        round: 1,
+        checklist: { total: 1, implemented: 1, audited: 0 },
+        lastAudit: {
+          verb: 'REWORK',
+          round: 1,
+          counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+          blocking: ['P0'],
+          blockingCount: 1,
+          findingsCount: 1,
+          summary: 'Should not run after lock event',
+        },
+        createdAt: 1000,
+        updatedAt: 2000,
+        isTerminal: false,
+        needsAttention: false,
+      },
+    });
+
+    await waitFor(() => expect(resolveStatus).not.toBeNull());
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+      detail: { unlocked: false, active: false },
+    }));
+    resolveStatus!({ unlocked: true, verified: true });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+  });
+
+  it('retries failed prewarm after cooldown expires and recovers evicted cache entries', async () => {
+    vi.useFakeTimers();
+    let failFirst = true;
+    const summarizeTaskSummary = vi.fn(async (args: { taskId: string; rawText: string }) => {
+      if (args.taskId === 'tsk_recover' && failFirst) {
+        failFirst = false;
+        return { summarized: false };
+      }
+      return { summary: `AI:${args.taskId}:${args.rawText}`, summarized: true };
+    });
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+
+    const row = {
+      taskId: 'tsk_recover',
+      title: 'Recover',
+      status: 'rework',
+      round: 1,
+      updatedAt: 2000,
+      isTerminal: false,
+      lastAudit: {
+        verb: 'REWORK' as const,
+        round: 1,
+        counts: { p0: 1, p1: 0, p2: 0, p3: 0, p4: 0 },
+        blocking: ['P0'],
+        blockingCount: 1,
+        findingsCount: 1,
+        summary: 'Initial transient rework summary',
+      },
+    };
+    const expectedArgs = {
+      taskId: 'tsk_recover',
+      title: 'Recover',
+      rawText: 'Initial transient rework summary',
+      status: 'rework',
+      round: 1,
+      locale: 'en-US',
+    };
+
+    prewarmGlobalTaskRows([row], 'en-US');
+    await vi.waitFor(() => expect(summarizeTaskSummary).toHaveBeenCalledTimes(1));
+    expect(getCachedNativeProTaskSummary(expectedArgs)).toBeNull();
+
+    // Within 30s cooldown: skipped cleanly.
+    await vi.advanceTimersByTimeAsync(10_000);
+    prewarmGlobalTaskRows([row], 'en-US');
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(1);
+
+    // After 30s cooldown: retries same fingerprint and populates shared cache.
+    await vi.advanceTimersByTimeAsync(21_000);
+    prewarmGlobalTaskRows([row], 'en-US');
+    await vi.waitFor(() => expect(getCachedNativeProTaskSummary(expectedArgs)).toBe('AI:tsk_recover:Initial transient rework summary'));
+    expect(summarizeTaskSummary).toHaveBeenCalledTimes(2);
+
+    // Evict tsk_recover from LRU cache by filling > TASK_SUMMARY_CACHE_MAX distinct entries.
+    for (let idx = 0; idx < TASK_SUMMARY_CACHE_MAX + 5; idx += 1) {
+      await summarizeTaskSummaryViaNativePro({
+        taskId: `tsk_fill_${idx}`,
+        title: `Fill ${idx}`,
+        rawText: `Filler summary ${idx}`,
+        status: 'working',
+        round: 1,
+        locale: 'en-US',
+      });
+    }
+    expect(getCachedNativeProTaskSummary(expectedArgs)).toBeNull();
+
+    // Re-prewarming tsk_recover repopulates cache instead of staying blocked.
+    prewarmGlobalTaskRows([row], 'en-US');
+    await vi.waitFor(() => expect(getCachedNativeProTaskSummary(expectedArgs)).toBe('AI:tsk_recover:Initial transient rework summary'));
   });
 });

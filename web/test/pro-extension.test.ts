@@ -3056,4 +3056,122 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     }));
     expect(await isNativeProUnlocked()).toBe(false);
   });
+
+  it('discards stale getProStatus() unlocked=true response when lock event arrived while pending', async () => {
+    let resolvePendingStatus: ((val: { unlocked: boolean; verified: boolean }) => void) | null = null;
+    const summarizeTaskSummary = vi.fn(async () => ({ summary: 'AI:should-not-run', summarized: true }));
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(
+            () => new Promise<{ unlocked: boolean; verified: boolean }>((resolve) => {
+              resolvePendingStatus = resolve;
+            }),
+          ),
+          summarizeTaskSummary,
+        },
+      },
+    });
+
+    const pendingUnlockCheck = isNativeProUnlocked();
+    expect(resolvePendingStatus).not.toBeNull();
+    window.dispatchEvent(new CustomEvent(PRO_ENTITLEMENT_CHANGED_EVENT, {
+      detail: { unlocked: false, active: false },
+    }));
+    resolvePendingStatus!({ unlocked: true, verified: true });
+
+    expect(await pendingUnlockCheck).toBe(false);
+    expect(await isNativeProUnlocked()).toBe(false);
+    prewarmNativeProTaskSummary({
+      taskId: 'tsk_stale_race',
+      title: 'Stale Race',
+      rawText: 'Should be rejected after lock event',
+      status: 'rework',
+      round: 1,
+      locale: 'en-US',
+    });
+    await Promise.resolve();
+    expect(summarizeTaskSummary).not.toHaveBeenCalled();
+  });
+
+  it('prewarms with high priority ahead of queued low-priority calls and retries after cooldown expires', async () => {
+    vi.useFakeTimers();
+    const callOrder: string[] = [];
+    const resolvers = new Map<string, (res: { summary?: string; summarized?: boolean }) => void>();
+    let failPrewarmOnce = true;
+
+    const summarizeTaskSummary = vi.fn((args: { taskId: string; rawText: string }) => {
+      callOrder.push(args.taskId);
+      if (args.taskId === 'tsk_pw_retry' && failPrewarmOnce) {
+        failPrewarmOnce = false;
+        return Promise.resolve({ summarized: false });
+      }
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        resolvers.set(args.taskId, resolve);
+      });
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true })),
+          summarizeTaskSummary,
+        },
+      },
+    });
+
+    // Active low + queued low -> high-priority prewarm jumps ahead of queued low.
+    const activeLow = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_active_low', title: 'Active', rawText: 'Active low job' },
+      { serial: true, priority: 'low' },
+    );
+    const queuedLow = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_queued_low', title: 'Queued', rawText: 'Queued low job' },
+      { serial: true, priority: 'low' },
+    );
+    const prewarmHighArgs = {
+      taskId: 'tsk_pw_high',
+      title: 'Rework',
+      rawText: 'Rework high priority summary',
+      status: 'rework',
+      round: 1,
+      locale: 'en-US',
+    };
+    prewarmNativeProTaskSummary(prewarmHighArgs);
+
+    await vi.waitFor(() => expect(callOrder).toEqual(['tsk_active_low']));
+    resolvers.get('tsk_active_low')!({ summary: 'AI:low1', summarized: true });
+    expect(await activeLow).toEqual({ summary: 'AI:low1', summarized: true });
+
+    await vi.waitFor(() => expect(callOrder).toEqual(['tsk_active_low', 'tsk_pw_high']));
+    resolvers.get('tsk_pw_high')!({ summary: 'AI:high-prewarm', summarized: true });
+    await vi.waitFor(() => expect(getCachedNativeProTaskSummary(prewarmHighArgs)).toBe('AI:high-prewarm'));
+
+    await vi.waitFor(() => expect(callOrder).toEqual(['tsk_active_low', 'tsk_pw_high', 'tsk_queued_low']));
+    resolvers.get('tsk_queued_low')!({ summary: 'AI:low2', summarized: true });
+    expect(await queuedLow).toEqual({ summary: 'AI:low2', summarized: true });
+
+    // Failed prewarm enters cooldown cleanly without permanent blacklist and succeeds after 30s.
+    const retryArgs = {
+      taskId: 'tsk_pw_retry',
+      title: 'Retry',
+      rawText: 'Transient failure text',
+      status: 'rework',
+      round: 1,
+      locale: 'en-US',
+    };
+    prewarmNativeProTaskSummary(retryArgs);
+    await vi.waitFor(() => expect(callOrder.filter((id) => id === 'tsk_pw_retry')).toHaveLength(1));
+    await vi.advanceTimersByTimeAsync(10_000);
+    prewarmNativeProTaskSummary(retryArgs);
+    expect(callOrder.filter((id) => id === 'tsk_pw_retry')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(21_000);
+    prewarmNativeProTaskSummary(retryArgs);
+    await vi.waitFor(() => expect(callOrder.filter((id) => id === 'tsk_pw_retry')).toHaveLength(2));
+    resolvers.get('tsk_pw_retry')!({ summary: 'AI:recovered-after-cooldown', summarized: true });
+    await vi.waitFor(() => expect(getCachedNativeProTaskSummary(retryArgs)).toBe('AI:recovered-after-cooldown'));
+  });
 });

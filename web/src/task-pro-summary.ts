@@ -6,17 +6,18 @@ import {
   getCachedNativeProTaskSummary,
   isNativeProTaskSummarySupported,
   isNativeProUnlocked,
+  isNativeProUnlockedCached,
   prewarmNativeProTaskSummary,
   registerNativeProTaskSummaryResetHook,
   subscribeNativeProTaskSummaryCache,
   type NativeProTaskSummaryArgs,
 } from './pro-extension.js';
 
-const MAX_PREWARM_SEEN_KEYS = 512;
+const MAX_SUPPRESSED_REPLAY_KEYS = 512;
 const MAX_SNAPSHOT_PREWARM_BURST = 3;
 const MAX_CHIP_PREWARM_PER_BATCH = 2;
 
-const seenPrewarmFingerprints = new Set<string>();
+const suppressedReplayChipKeys = new Set<string>();
 
 interface ChipPrewarmCandidate {
   key: string;
@@ -29,26 +30,18 @@ let pendingChipCandidates: ChipPrewarmCandidate[] = [];
 let chipFlushScheduled = false;
 
 registerNativeProTaskSummaryResetHook(() => {
-  seenPrewarmFingerprints.clear();
+  suppressedReplayChipKeys.clear();
   pendingChipCandidates = [];
   chipFlushScheduled = false;
 });
 
-function rememberPrewarmFingerprint(key: string): boolean {
-  if (seenPrewarmFingerprints.has(key)) return false;
-  if (seenPrewarmFingerprints.size >= MAX_PREWARM_SEEN_KEYS) {
-    const oldest = seenPrewarmFingerprints.values().next().value;
-    if (oldest !== undefined) seenPrewarmFingerprints.delete(oldest);
+function rememberSuppressedReplayKey(key: string): void {
+  if (suppressedReplayChipKeys.has(key)) return;
+  if (suppressedReplayChipKeys.size >= MAX_SUPPRESSED_REPLAY_KEYS) {
+    const oldest = suppressedReplayChipKeys.values().next().value;
+    if (oldest !== undefined) suppressedReplayChipKeys.delete(oldest);
   }
-  seenPrewarmFingerprints.add(key);
-  return true;
-}
-
-function prewarmOnceByFingerprint(args: NativeProTaskSummaryArgs | null): void {
-  if (!args) return;
-  const key = buildTaskSummaryFingerprint(args);
-  if (!rememberPrewarmFingerprint(key)) return;
-  prewarmNativeProTaskSummary(args);
+  suppressedReplayChipKeys.add(key);
 }
 
 export function resolveTaskProSummaryLocale(language?: string, resolvedLanguage?: string): string {
@@ -210,6 +203,28 @@ function taskPriorityScore(status?: string, flags?: readonly string[]): number {
   return 1;
 }
 
+export function buildTaskProLivePrewarmArgs(input: {
+  taskId: string;
+  title: string;
+  liveSummary?: string | null;
+  lastAudit?: GlobalTaskAuditSummary | null;
+  status?: string;
+  round?: number;
+  locale?: string;
+}): NativeProTaskSummaryArgs | null {
+  const raw = typeof input.liveSummary === 'string' ? input.liveSummary.trim() : '';
+  if (!raw) return null;
+  if (input.lastAudit?.summary && raw === input.lastAudit.summary.trim()) return null;
+  return {
+    taskId: input.taskId,
+    title: input.title,
+    rawText: input.liveSummary!,
+    ...(input.status ? { status: input.status } : {}),
+    ...(typeof input.round === 'number' ? { round: input.round } : {}),
+    ...(input.locale ? { locale: input.locale } : {}),
+  };
+}
+
 export function collectTaskPrewarmArgs(input: {
   taskId: string;
   title: string;
@@ -223,7 +238,7 @@ export function collectTaskPrewarmArgs(input: {
   const out: NativeProTaskSummaryArgs[] = [];
   const auditArgs = buildTaskProAuditArgs(input);
   if (auditArgs) out.push(auditArgs);
-  const liveArgs = buildTaskProLiveArgs(input);
+  const liveArgs = buildTaskProLivePrewarmArgs(input);
   if (liveArgs) out.push(liveArgs);
   return out;
 }
@@ -243,7 +258,7 @@ export function prewarmGlobalTaskRows(
   locale: string,
   options?: { isSnapshot?: boolean; maxItems?: number },
 ): void {
-  if (!isNativeProTaskSummarySupported()) return;
+  if (!isNativeProTaskSummarySupported() || isNativeProUnlockedCached() === false) return;
   const maxItems = options?.maxItems ?? MAX_SNAPSHOT_PREWARM_BURST;
   const prioritized = rows
     .filter((row) => !(options?.isSnapshot && row.isTerminal))
@@ -254,18 +269,17 @@ export function prewarmGlobalTaskRows(
     }))
     .sort((a, b) => (b.score - a.score) || (b.updatedAt - a.updatedAt));
 
+  const batchSeen = new Set<string>();
   let triggered = 0;
   for (const { row } of prioritized) {
     const candidates = collectTaskPrewarmArgs({ ...row, locale });
     for (const args of candidates) {
       if (getCachedNativeProTaskSummary(args) !== null) continue;
       const key = buildTaskSummaryFingerprint(args);
-      if (seenPrewarmFingerprints.has(key)) continue;
-      if (triggered >= maxItems) {
-        if (options?.isSnapshot && row.isTerminal) rememberPrewarmFingerprint(key);
-        continue;
-      }
-      prewarmOnceByFingerprint(args);
+      if (batchSeen.has(key)) continue;
+      batchSeen.add(key);
+      if (triggered >= maxItems) continue;
+      prewarmNativeProTaskSummary(args);
       triggered += 1;
     }
   }
@@ -275,10 +289,10 @@ export function triggerGlobalTaskRowsPrewarmIfUnlocked(
   rows: ReadonlyArray<Pick<GlobalTaskSummaryRow, 'taskId' | 'title' | 'lastAudit' | 'liveSummary' | 'status' | 'flags' | 'round' | 'updatedAt' | 'isTerminal'>>,
   options?: { isSnapshot?: boolean; maxItems?: number },
 ): void {
-  if (rows.length === 0 || !isNativeProTaskSummarySupported()) return;
+  if (rows.length === 0 || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() === false) return;
   const locale = resolveTaskProSummaryLocale();
   void isNativeProUnlocked().then((unlocked) => {
-    if (!unlocked) return;
+    if (!unlocked || isNativeProUnlockedCached() !== true) return;
     prewarmGlobalTaskRows(rows, locale, options);
   }).catch(() => {});
 }
@@ -287,10 +301,10 @@ export function scheduleTaskEventChipPrewarm(
   args: NativeProTaskSummaryArgs | null,
   meta: { isRework: boolean; isAttention: boolean; isNonTerminal: boolean; timestamp?: number },
 ): void {
-  if (!args || !isNativeProTaskSummarySupported()) return;
+  if (!args || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() === false) return;
   if (getCachedNativeProTaskSummary(args) !== null) return;
   const key = buildTaskSummaryFingerprint(args);
-  if (seenPrewarmFingerprints.has(key)) return;
+  if (suppressedReplayChipKeys.has(key)) return;
   const score = meta.isRework ? 4 : meta.isAttention ? 3 : meta.isNonTerminal ? 2 : 1;
   if (!pendingChipCandidates.some((item) => item.key === key)) {
     pendingChipCandidates.push({
@@ -305,16 +319,16 @@ export function scheduleTaskEventChipPrewarm(
   queueMicrotask(() => {
     chipFlushScheduled = false;
     const batch = pendingChipCandidates.splice(0, pendingChipCandidates.length);
-    if (batch.length === 0 || !isNativeProTaskSummarySupported()) return;
+    if (batch.length === 0 || !isNativeProTaskSummarySupported() || isNativeProUnlockedCached() !== true) return;
     batch.sort((a, b) => (b.score - a.score) || (b.timestamp - a.timestamp));
     const isBulkReplay = batch.length > MAX_CHIP_PREWARM_PER_BATCH;
     const limit = isBulkReplay ? MAX_CHIP_PREWARM_PER_BATCH : batch.length;
     for (let i = 0; i < batch.length; i += 1) {
       const item = batch[i]!;
       if (i < limit) {
-        prewarmOnceByFingerprint(item.args);
+        prewarmNativeProTaskSummary(item.args);
       } else if (isBulkReplay && item.score <= 2) {
-        rememberPrewarmFingerprint(item.key);
+        rememberSuppressedReplayKey(item.key);
       }
     }
   });

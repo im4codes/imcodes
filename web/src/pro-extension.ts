@@ -246,12 +246,14 @@ let cachedProUnlockedState: { plugin: NativeProPluginContract | null; unlocked: 
   plugin: null,
   unlocked: null,
 };
+let entitlementStateGeneration = 0;
 let entitlementCacheListenerAttached = false;
 
 function ensureEntitlementCacheListener(): void {
   if (entitlementCacheListenerAttached || typeof window === 'undefined') return;
   entitlementCacheListenerAttached = true;
   window.addEventListener(PRO_ENTITLEMENT_CHANGED_EVENT, (event: Event) => {
+    entitlementStateGeneration += 1;
     const detail = (event as CustomEvent<{ unlocked?: boolean; active?: boolean } | null | undefined>).detail;
     const plugin = getNativeProPlugin();
     if (!plugin) {
@@ -266,6 +268,13 @@ function ensureEntitlementCacheListener(): void {
   });
 }
 
+export function isNativeProUnlockedCached(): boolean | null {
+  ensureEntitlementCacheListener();
+  const plugin = getNativeProPlugin();
+  if (!plugin || typeof plugin.getProStatus !== 'function') return false;
+  return cachedProUnlockedState.plugin === plugin ? cachedProUnlockedState.unlocked : null;
+}
+
 export async function isNativeProUnlocked(): Promise<boolean> {
   ensureEntitlementCacheListener();
   const plugin = getNativeProPlugin();
@@ -273,11 +282,16 @@ export async function isNativeProUnlocked(): Promise<boolean> {
     cachedProUnlockedState = { plugin: null, unlocked: false };
     return false;
   }
+  const reqGen = entitlementStateGeneration;
   if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked !== null) {
     return cachedProUnlockedState.unlocked;
   }
   const status = await getNativeProStatus();
-  return status.unlocked;
+  if (getNativeProPlugin() !== plugin) return false;
+  if (entitlementStateGeneration !== reqGen) {
+    return cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === true;
+  }
+  return cachedProUnlockedState.plugin === plugin ? cachedProUnlockedState.unlocked === true : status.unlocked;
 }
 
 export async function getNativeProStatus(): Promise<NativeProStatus> {
@@ -287,20 +301,26 @@ export async function getNativeProStatus(): Promise<NativeProStatus> {
     cachedProUnlockedState = { plugin: null, unlocked: false };
     return { unlocked: false, isTrialEligible: false, verified: false };
   }
+  const requestPlugin = plugin;
+  const requestGen = entitlementStateGeneration;
   try {
     const res = await plugin.getProStatus();
+    if (getNativeProPlugin() !== requestPlugin || entitlementStateGeneration !== requestGen) {
+      const stillUnlocked = cachedProUnlockedState.plugin === requestPlugin && cachedProUnlockedState.unlocked === true;
+      return { unlocked: stillUnlocked, isTrialEligible: false, verified: false };
+    }
     if (!res || typeof res !== 'object') {
-      cachedProUnlockedState = { plugin, unlocked: false };
+      cachedProUnlockedState = { plugin: requestPlugin, unlocked: false };
       return { unlocked: false, isTrialEligible: false, verified: false };
     }
     // Fail closed when neither unlocked nor active is an explicit boolean (e.g. `{ verified: true }`).
     const hasExplicitBool = typeof res.unlocked === 'boolean' || typeof res.active === 'boolean';
     if (!hasExplicitBool) {
-      cachedProUnlockedState = { plugin, unlocked: false };
+      cachedProUnlockedState = { plugin: requestPlugin, unlocked: false };
       return { unlocked: false, isTrialEligible: false, verified: false };
     }
     const unlocked = resolveProUnlockedFromPayload(res);
-    cachedProUnlockedState = { plugin, unlocked };
+    cachedProUnlockedState = { plugin: requestPlugin, unlocked };
     const verified = res.verified === true;
     const isTrialEligible = res.isTrialEligible === true;
     const trialPeriodLabel = typeof res.trialPeriodLabel === 'string' && res.trialPeriodLabel.trim()
@@ -612,6 +632,7 @@ function clearTaskSummaryState(): void {
   liveOverviewScope = disposeSummaryScope(liveOverviewScope);
   taskModeSerialPool = disposeSlotPool(taskModeSerialPool, 1);
   taskSummaryCacheListeners.clear();
+  entitlementStateGeneration += 1;
   cachedProUnlockedState = { plugin: null, unlocked: null };
   for (const hook of taskSummaryResetHooks) {
     try {
@@ -982,10 +1003,16 @@ export function prewarmNativeProTaskSummary(args: NativeProTaskSummaryArgs): voi
   if (!cleaned) return;
   const plugin = getNativeProPlugin();
   if (!plugin || typeof plugin.summarizeTaskSummary !== 'function') return;
+  if (cachedProUnlockedState.plugin === plugin && cachedProUnlockedState.unlocked === false) return;
   const scope = ensureTaskSummaryPluginScope(plugin);
   const key = buildTaskSummaryFingerprint(args);
   if (scope.cache.has(key) || scope.inFlight.has(key) || scope.nativeInFlight.has(key)) return;
-  void summarizeTaskSummaryViaNativePro(args, { serial: true, priority: 'low' }).catch(() => {});
+  const cooldownUntil = scope.cooldown.get(key);
+  if (cooldownUntil !== undefined) {
+    if (Date.now() < cooldownUntil) return;
+    scope.cooldown.delete(key);
+  }
+  void summarizeTaskSummaryViaNativePro(args, { serial: true, priority: 'high' }).catch(() => {});
 }
 
 export function buildLiveOverviewFingerprint(
