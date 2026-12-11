@@ -8,6 +8,7 @@ import { SharedStateIndicator } from './SharedStateIndicator.js';
 
 const COMPACT_FONT_SIZE = '11px';
 let measurementContext: CanvasRenderingContext2D | null | undefined;
+const fittedLabelCache = new Map<string, { text: string; compact: boolean }>();
 
 function shortenName(name: string, fits: (candidate: string) => boolean): string {
   const characters = Array.from(name);
@@ -55,14 +56,22 @@ export function MobileServerMenuItem({
     const label = labelRef.current;
     const button = label?.parentElement;
     if (!label || !button) return;
+    let rafId = 0;
     const fit = () => {
       const width = label.getBoundingClientRect().width;
       if (width <= 0) return;
+      const { fontStyle, fontWeight, fontFamily, fontSize } = getComputedStyle(button);
+      const cacheKey = `${name}\0${fontStyle}\0${fontWeight}\0${fontSize}\0${fontFamily}\0${Math.round(width * 2)}`;
+      const cached = fittedLabelCache.get(cacheKey);
+      if (cached) {
+        setFitted((previous) => previous.name === name && previous.text === cached.text && previous.compact === cached.compact
+          ? previous : { name, text: cached.text, compact: cached.compact });
+        return;
+      }
       if (measurementContext === undefined) measurementContext = document.createElement('canvas').getContext('2d');
       const context = measurementContext;
       if (!context) return;
 
-      const { fontStyle, fontWeight, fontFamily, fontSize } = getComputedStyle(button);
       const text = name.replace(/[\t\n\f\r ]+/g, ' ').replace(/^ | $/g, '');
       const fits = (candidate: string) => context.measureText(candidate).width <= width;
       context.font = `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily}`;
@@ -72,13 +81,32 @@ export function MobileServerMenuItem({
         context.font = `${fontStyle} ${fontWeight} ${COMPACT_FONT_SIZE} ${fontFamily}`;
         if (!fits(text)) display = shortenName(text, fits);
       }
+      if (fittedLabelCache.size >= 512) {
+        const oldestKey = fittedLabelCache.keys().next().value;
+        if (oldestKey !== undefined) fittedLabelCache.delete(oldestKey);
+      }
+      fittedLabelCache.set(cacheKey, { text: display, compact });
       setFitted((previous) => previous.name === name && previous.text === display && previous.compact === compact
         ? previous : { name, text: display, compact });
     };
-    fit();
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(fit);
+    const scheduleFit = () => {
+      if (typeof requestAnimationFrame === 'undefined') {
+        fit();
+        return;
+      }
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        fit();
+      });
+    };
+    scheduleFit();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleFit);
     observer?.observe(label);
-    return () => observer?.disconnect();
+    return () => {
+      if (rafId && typeof cancelAnimationFrame !== 'undefined') cancelAnimationFrame(rafId);
+      observer?.disconnect();
+    };
   }, [name]);
 
   const presenceLabel = presence === 'online'
@@ -99,7 +127,7 @@ export function MobileServerMenuItem({
       aria-label={accessibleName}
       aria-current={active ? 'true' : undefined}
       title={accessibleName}
-      onPointerDown={onPrewarm}
+      onPointerDown={(e) => { if (e.pointerType !== 'touch') onPrewarm?.(); }}
       onMouseEnter={onPrewarm}
       onFocus={onPrewarm}
       onClick={onClick}

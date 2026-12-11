@@ -646,9 +646,6 @@ import {
   requestActiveTimelineRefreshAfterUserAction,
   prewarmTimelineCacheFromDb,
   flushPendingTimelineSnapshotWrites,
-  hasSynchronousTimelineSeed,
-  shouldPrehydrateBeforeServerSwitch,
-  ensureTimelineSeededBeforeSwitch,
 } from './hooks/useTimeline.js';
 import {
   getMobileKeyboardState,
@@ -1908,9 +1905,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const autoEntryRunRef = useRef(0);
   const [showMobileServerMenu, setShowMobileServerMenu] = useState(false);
   const [mobileServerMenuTab, setMobileServerMenuTab] = useState<MobileServerMenuTab>('servers');
-  useEffect(() => {
-    if (!showMobileServerMenu) setMobileServerMenuTab('servers');
-  }, [showMobileServerMenu]);
   const [showMobileFileBrowser, setShowMobileFileBrowser] = useState(false);
   const [showCloudDocs, setShowCloudDocs] = useState(false);
   const [showTaskMode, setShowTaskMode] = useState(() =>
@@ -2139,6 +2133,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [openingSharedEntryId, setOpeningSharedEntryId] = useState<string | null>(null);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [mobileFoldedOpen, setMobileFoldedOpen] = useState(false);
+  const closeMobileServerMenu = useCallback(() => {
+    setShowMobileServerMenu(false);
+    setMobileServerMenuTab('servers');
+    setMobileFoldedOpen(false);
+  }, []);
+  const toggleMobileServerMenu = useCallback(() => {
+    setShowMobileServerMenu((o) => !o);
+    setMobileServerMenuTab('servers');
+    setMobileFoldedOpen(false);
+  }, []);
   const [mobileHideServerBar, setMobileHideServerBar] = useState(loadMobileHideServerBar);
   const [mobileHideTabBar, setMobileHideTabBar] = useState(() => localStorage.getItem('mobile_hide_tab_bar') === '1');
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => loadSidebarCollapsed());
@@ -5310,7 +5314,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     })));
   }, [auth, orderedServers, pinnedServerIds]);
 
-  const prewarmServerTimeline = useCallback((serverId: string | null | undefined) => {
+  const prewarmServerTimeline = useCallback((
+    serverId: string | null | undefined,
+    preferredSessionName?: string | null,
+  ) => {
     if (!serverId) return;
     const targets: { serverId: string; sessionId: string }[] = [];
     const seen = new Set<string>();
@@ -5319,6 +5326,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       seen.add(sessionName);
       targets.push({ serverId, sessionId: sessionName });
     };
+    addTarget(preferredSessionName);
     addTarget(readServerSession(serverId));
     for (const cached of readCachedServerSessions(serverId)) {
       if (isNavigableMainSession(cached)) addTarget(cached.name);
@@ -8711,7 +8719,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setSharedReturnServer(returnServer);
         setShowSharedReturnGuide(true);
       }
-      setShowMobileServerMenu(false);
+      closeMobileServerMenu();
       setMobileSidebarOpen(false);
 
       const nextRoute = {
@@ -9795,10 +9803,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const isMobile = isMobileDevice();
   isMobileRef.current = isMobile;
-  // Reset before paint so switching mobile navigation surfaces never flashes an open fold.
-  useLayoutEffect(() => {
-    setMobileFoldedOpen(false);
-  }, [isMobile, showMobileServerMenu, mobileServerMenuTab, mobileSidebarOpen, mobileHideServerBar, selectedServerId]);
+  const prevIsMobileRef = useRef(isMobile);
+  if (prevIsMobileRef.current !== isMobile) {
+    prevIsMobileRef.current = isMobile;
+    if (mobileFoldedOpen) setMobileFoldedOpen(false);
+  }
   const [isExpandedMobile, setIsExpandedMobile] = useState(() => isExpandedMobileViewport());
   useEffect(() => {
     const syncExpanded = () => {
@@ -9826,6 +9835,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       closeSupervisionTaskConsole();
     }
     setMobileSidebarOpen(next);
+    setMobileFoldedOpen(false);
   }, [mobileSidebarOpen, isExpandedMobile, showSupervisionTaskConsole, closeSupervisionTaskConsole]);
 
   const prevShowSupervisionTaskConsoleRef = useRef(showSupervisionTaskConsole);
@@ -12035,7 +12045,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // with chat long-press and scroll). Open via ≡ button, close via backdrop tap or ✕ button.
   const sidebarOverlayRef = useRef<HTMLDivElement>(null);
   const sidebarPanelRef = useRef<HTMLDivElement>(null);
-  const closeSidebar = useCallback(() => setMobileSidebarOpen(false), []);
+  const closeSidebar = useCallback(() => {
+    setMobileSidebarOpen(false);
+    setMobileFoldedOpen(false);
+  }, []);
 
   const resetVolatileSessionState = useCallback(() => {
     authMutationGenerationRef.current += 1;
@@ -12468,7 +12481,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // Stored credentials remain isolated under that server URL, so selecting it
   // again can restore the session after a fresh /me authority check.
   const handleChangeServer = useCallback(async () => {
-    setShowMobileServerMenu(false);
+    closeMobileServerMenu();
     sharedOpenAbortRef.current?.abort();
     sharedOpenAbortRef.current = null;
     sharedOpenGenerationRef.current += 1;
@@ -12609,145 +12622,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const ownedSwitchIntentGenRef = useRef(0);
   const ownedSwitchInFlightRef = useRef<{ key: string; gen: number } | null>(null);
 
-  const getAuthorizedSwitchServerAccess = useCallback((serverId: string): {
-    authorized: boolean;
-    ownerUserId: string | null;
-  } => {
-    if (ownedServerIdsRef.current.has(serverId)) {
-      return { authorized: true, ownerUserId: authRef.current?.userId ?? null };
-    }
-    if (companionServerIdsRef.current.has(serverId)) {
-      const companion = companionServersRef.current.find((s) => s.id === serverId)
-        ?? serversRef.current.find((s) => s.id === serverId);
-      const ownerUserId = companion?.accountUserId ?? null;
-      return { authorized: Boolean(ownerUserId), ownerUserId };
-    }
-    return { authorized: false, ownerUserId: null };
-  }, []);
-
-  const resolveSwitchTargetSession = useCallback((
-    serverId: string,
-    explicitTarget?: string | null,
-  ): string | null => {
-    const cachedOwnedMain = readCachedServerSessions(serverId);
-    const cachedOwnedNames = new Set(cachedOwnedMain.map((s) => s.name));
-    const restoredIncogMain = incognitoMainSessionsByServerRef.current.get(serverId) ?? [];
-    const navigableNames = [
-      ...cachedOwnedMain,
-      ...restoredIncogMain.filter((s) => !cachedOwnedNames.has(s.name)),
-    ]
-      .filter(isNavigableMainSession)
-      .map((s) => s.name);
-    if (explicitTarget && (navigableNames.length === 0 || navigableNames.includes(explicitTarget))) {
-      return explicitTarget;
-    }
-    if (pendingDashboardTabCandidateRef.current?.serverId === serverId) {
-      return null;
-    }
-    if (navigableNames.length === 0) {
-      const remembered = readServerSession(serverId);
-      if (remembered && !isIncognitoMainSessionName(serverId, remembered)) {
-        return remembered;
-      }
-      return null;
-    }
-    const incogPreferred = incognitoActiveSessionByServerRef.current.get(serverId);
-    if (incogPreferred && navigableNames.includes(incogPreferred)) {
-      return null;
-    }
-    const remembered = readServerSession(serverId);
-    return resolveServerSessionSnapshot(
-      serverId,
-      explicitTarget ?? remembered,
-      navigableNames.map((sessionName) => ({ serverId, sessionName })),
-      remembered,
-    ) ?? navigableNames[0]!;
-  }, [isIncognitoMainSessionName]);
-
-  const hasCachedSwitchTargetDirectory = useCallback((
-    serverId: string,
-    targetSession: string | null,
-  ): boolean => {
-    if (!targetSession) return true;
-    const cachedOwned = readCachedServerSessions(serverId);
-    const incogOwned = incognitoMainSessionsByServerRef.current.get(serverId) ?? [];
-    return [...cachedOwned, ...incogOwned].some(
-      (s) => s.name === targetSession && isNavigableMainSession(s),
-    );
-  }, []);
-
-  const needsSwitchReadinessPreparation = useCallback((
-    serverId: string,
-    targetSession: string | null,
-  ): boolean => {
-    if (!targetSession) return false;
-    if (shouldPrehydrateBeforeServerSwitch(serverId, targetSession)) return true;
-    return !hasCachedSwitchTargetDirectory(serverId, targetSession)
-      && hasSynchronousTimelineSeed(serverId, targetSession);
-  }, [hasCachedSwitchTargetDirectory]);
-
-  const prepareOwnedServerSwitchReadiness = useCallback(async (params: {
-    serverId: string;
-    targetSession: string | null;
-    accountUserId?: string;
-    isStillValid: () => boolean;
-  }): Promise<{ cancelled: boolean; prefetchedSessions?: SessionInfo[] }> => {
-    const { serverId, targetSession, accountUserId, isStillValid } = params;
-    if (!targetSession) return { cancelled: false };
-
-    const hasSyncSeed = hasSynchronousTimelineSeed(serverId, targetSession);
-    const needsIdbSeed = !hasSyncSeed && shouldPrehydrateBeforeServerSwitch(serverId, targetSession);
-    const hasDirRow = hasCachedSwitchTargetDirectory(serverId, targetSession);
-
-    const dirCtrl = !hasDirRow ? new AbortController() : null;
-    const dirTimer = dirCtrl ? setTimeout(() => dirCtrl.abort(), 5_000) : null;
-    const dirPromise: Promise<SessionInfo[]> | null = dirCtrl
-      ? apiFetch<{ sessions?: RestServerSessionRow[] }>(
-          `/api/server/${serverId}/sessions`,
-          { signal: dirCtrl.signal, ...(accountUserId ? { accountUserId } : {}) },
-        )
-          .then((data) => (Array.isArray(data?.sessions) ? mapRestServerSessions(data.sessions) : []))
-          .catch(() => [])
-          .finally(() => {
-            if (dirTimer) clearTimeout(dirTimer);
-          })
-      : null;
-
-    const hasSeed = hasSyncSeed
-      ? true
-      : needsIdbSeed
-        ? await ensureTimelineSeededBeforeSwitch(serverId, targetSession)
-        : false;
-
-    if (!isStillValid()) {
-      dirCtrl?.abort();
-      if (dirTimer) clearTimeout(dirTimer);
-      return { cancelled: true };
-    }
-
-    if (!hasSeed || !dirPromise) {
-      dirCtrl?.abort();
-      if (dirTimer) clearTimeout(dirTimer);
-      return { cancelled: false };
-    }
-
-    const prefetchedSessions = await dirPromise;
-    if (!isStillValid()) {
-      return { cancelled: true };
-    }
-    if (prefetchedSessions.length > 0) {
-      writeCachedServerSessions(serverId, prefetchedSessions);
-    }
-    return { cancelled: false, prefetchedSessions };
-  }, [hasCachedSwitchTargetDirectory]);
-
   const commitOwnedServerSwitch = useCallback((
     serverId: string,
     serverName?: string | null,
     options?: { targetSessionName?: string; prefetchedSessions?: SessionInfo[] },
   ) => {
     flushPendingTimelineSnapshotWrites();
-    prewarmServerTimeline(serverId);
+    prewarmServerTimeline(serverId, options?.targetSessionName);
+    setMobileFoldedOpen(false);
     setManualDashboard(false);
     dashboardReturnWorkspaceRef.current = null;
     setSelectedShareTarget(null);
@@ -12840,53 +12722,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serverName?: string | null,
     options?: { targetSessionName?: string },
   ) => {
-    const targetSession = resolveSwitchTargetSession(serverId, options?.targetSessionName);
-    const intentKey = `${serverId}:${targetSession ?? ''}`;
-    if (!needsSwitchReadinessPreparation(serverId, targetSession)) {
-      ownedSwitchIntentGenRef.current += 1;
-      ownedSwitchInFlightRef.current = null;
-      commitOwnedServerSwitch(serverId, serverName, options);
-      return;
-    }
-    // Keep the current server's pane & scope untouched while awaiting bounded
-    // IDB seed and destination directory readiness, coalescing duplicate clicks.
-    if (ownedSwitchInFlightRef.current?.key === intentKey) {
-      return;
-    }
-    const intentGen = ++ownedSwitchIntentGenRef.current;
-    const startAuthGen = authMutationGenerationRef.current;
-    const startUserId = authRef.current?.userId ?? null;
-    const startAccess = getAuthorizedSwitchServerAccess(serverId);
-    const isPrimaryOwned = ownedServerIdsRef.current.has(serverId);
-    const isStillValid = () => {
-      if (intentGen !== ownedSwitchIntentGenRef.current) return false;
-      if (authMutationGenerationRef.current !== startAuthGen) return false;
-      if (!startUserId || authRef.current?.userId !== startUserId) return false;
-      const currentAccess = getAuthorizedSwitchServerAccess(serverId);
-      return currentAccess.authorized && currentAccess.ownerUserId === startAccess.ownerUserId;
-    };
-    ownedSwitchInFlightRef.current = { key: intentKey, gen: intentGen };
-    void (async () => {
-      let readiness: { cancelled: boolean; prefetchedSessions?: SessionInfo[] } = { cancelled: true };
-      try {
-        readiness = await prepareOwnedServerSwitchReadiness({
-          serverId,
-          targetSession,
-          accountUserId: !isPrimaryOwned && startAccess.ownerUserId ? startAccess.ownerUserId : undefined,
-          isStillValid,
-        });
-      } finally {
-        if (ownedSwitchInFlightRef.current?.gen === intentGen) {
-          ownedSwitchInFlightRef.current = null;
-        }
-      }
-      if (readiness.cancelled || !isStillValid()) return;
-      commitOwnedServerSwitch(serverId, serverName, {
-        ...options,
-        prefetchedSessions: readiness.prefetchedSessions,
-      });
-    })();
-  }, [commitOwnedServerSwitch, getAuthorizedSwitchServerAccess, needsSwitchReadinessPreparation, prepareOwnedServerSwitchReadiness, resolveSwitchTargetSession]);
+    ownedSwitchIntentGenRef.current += 1;
+    ownedSwitchInFlightRef.current = null;
+    commitOwnedServerSwitch(serverId, serverName, options);
+  }, [commitOwnedServerSwitch]);
   switchToOwnedServerInAppRef.current = switchToOwnedServerInApp;
 
   const handleSelectServer = useCallback(async (
@@ -12915,7 +12754,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setOpeningSharedEntryId(null);
     autoEntryRunRef.current++;
     setMobileSidebarOpen(false);
-    setShowMobileServerMenu(false);
+    closeMobileServerMenu();
     setServerCtxMenu(null);
 
     const alreadyOnOwnedServer =
@@ -13145,7 +12984,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
           if (switchingServers) {
             flushPendingTimelineSnapshotWrites();
-            prewarmServerTimeline(ownedServer.id);
+            prewarmServerTimeline(ownedServer.id, route.sessionName);
+            setMobileFoldedOpen(false);
           } else if (selectedShareTarget !== null) {
             resetServerScopedOverlaysAndTargets(ownedServer.id);
           }
@@ -13190,39 +13030,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           if (externalRouteInFlightKeyRef.current === routeKey) externalRouteInFlightKeyRef.current = null;
         };
 
-        const targetSession = switchingServers
-          ? resolveSwitchTargetSession(ownedServer.id, route.sessionName)
-          : null;
-        if (!switchingServers || !needsSwitchReadinessPreparation(ownedServer.id, targetSession)) {
-          ownedSwitchIntentGenRef.current += 1;
-          ownedSwitchInFlightRef.current = null;
-          commitExternalOwnedRoute();
-          return;
-        }
-        const intentGen = ++ownedSwitchIntentGenRef.current;
-        const startAuthGen = authMutationGenerationRef.current;
-        const startUserId = authRef.current?.userId ?? null;
-        const isStillValid = () => (
-          generation === externalRouteGenerationRef.current
-          && intentGen === ownedSwitchIntentGenRef.current
-          && authMutationGenerationRef.current === startAuthGen
-          && Boolean(startUserId)
-          && authRef.current?.userId === startUserId
-          && ownedServerIdsRef.current.has(ownedServer.id)
-        );
+        ownedSwitchIntentGenRef.current += 1;
         ownedSwitchInFlightRef.current = null;
-        void prepareOwnedServerSwitchReadiness({
-          serverId: ownedServer.id,
-          targetSession,
-          isStillValid,
-        })
-          .finally(() => {
-            if (externalRouteInFlightKeyRef.current === routeKey) externalRouteInFlightKeyRef.current = null;
-          })
-          .then((readiness) => {
-            if (readiness.cancelled || !isStillValid()) return;
-            commitExternalOwnedRoute(readiness.prefetchedSessions);
-          });
+        commitExternalOwnedRoute();
         return;
       }
 
@@ -13347,7 +13157,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setShowSharedContextManagement(false);
     setShowSharedContextDiagnostics(false);
     setShowCloudDocs(false);
-    setShowMobileServerMenu(false);
+    closeMobileServerMenu();
     setShowNewUserGuidePrompt(false);
     setGuidePromptSnoozed(true);
     setShowNewUserGuide(false);
@@ -14574,8 +14384,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setSelectedShareCoverageRole(null);
     setSelectedSharedEntryId(null);
     setActiveSession(null, { remember: false, keepSubWindows: true });
-    setShowMobileServerMenu(false);
-  }, [isIncognitoMainSessionName, resetServerScopedOverlaysAndTargets, setActiveSession]);
+    closeMobileServerMenu();
+  }, [closeMobileServerMenu, isIncognitoMainSessionName, resetServerScopedOverlaysAndTargets, setActiveSession]);
 
   const canStopProjectForCurrentShare = !selectedShareTarget || (
     selectedShareTarget.kind === 'server'
@@ -17272,10 +17082,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       pushEnabled={effectivePushEnabledServerIdSet.has(s.id)}
       sharedOut={managedSharedServerStateById.get(s.id)}
       onPrewarm={!s.isSharedIn ? () => prewarmServerTimeline(s.id) : undefined}
-      onClick={() => { handleUnifiedServerSelect(s); setShowMobileServerMenu(false); }}
+      onClick={() => { handleUnifiedServerSelect(s); closeMobileServerMenu(); }}
       onContextMenu={(e) => {
         e.preventDefault();
-        setShowMobileServerMenu(false);
+        closeMobileServerMenu();
         openUnifiedServerContextMenu(s, e.clientX, e.clientY);
       }}
     />
@@ -17796,13 +17606,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   class={`mobile-server-btn${showSharedReturnGuide && sharedReturnServer && selectedShareTarget ? ' mobile-server-btn-return-hint' : ''}`}
                   aria-expanded={showMobileServerMenu}
                   aria-haspopup="menu"
-                  onClick={() => {
-                    setShowMobileServerMenu((o) => {
-                      const next = !o;
-                      if (next) setMobileServerMenuTab('servers');
-                      return next;
-                    });
-                  }}
+                  onClick={toggleMobileServerMenu}
                   title={resolvedSelectedServerName ?? 'Server'}
                 >
                   <span class="mobile-server-btn-icon" aria-hidden="true">☁</span>
@@ -17824,28 +17628,31 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                   <MobileServerMenu footer={<><LanguageSwitcher /><VoiceLanguageSwitcher /><R2RelayToggle /></>}>
                     <MobileServerMenuToolbar
                       onHome={() => {
-                        setShowMobileServerMenu(false);
+                        closeMobileServerMenu();
                         handleBackToDashboard();
                       }}
                       onChangeServer={() => {
-                        setShowMobileServerMenu(false);
+                        closeMobileServerMenu();
                         handleChangeServer();
                       }}
                       onOpenControlledNodes={() => {
-                        setShowMobileServerMenu(false);
+                        closeMobileServerMenu();
                         openControlledNodes();
                       }}
                       activeTab={mobileServerMenuTab}
-                      onTabChange={setMobileServerMenuTab}
+                      onTabChange={(tab) => {
+                        setMobileServerMenuTab(tab);
+                        setMobileFoldedOpen(false);
+                      }}
                     />
                     {mobileServerMenuTab === 'remote' ? (
                       <MobileRemoteDesktopMenuList
                         onSelect={(machine) => {
-                          setShowMobileServerMenu(false);
+                          closeMobileServerMenu();
                           openRemoteDesktop(machine);
                         }}
                         onOpenTerminal={(machine) => {
-                          setShowMobileServerMenu(false);
+                          closeMobileServerMenu();
                           openMachineTerminal(machine);
                         }}
                       />
@@ -17868,7 +17675,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                             openingEntryId={openingSharedEntryId}
                             onOpen={(entry) => {
                               void handleOpenSharedEntry(entry);
-                              setShowMobileServerMenu(false);
+                              closeMobileServerMenu();
                             }}
                             onRefresh={() => void refreshSharedEntries()}
                             onTogglePrivateDeviceBlock={handleToggleSharedPrivateDeviceBlock}
@@ -17981,7 +17788,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 )}
               </div>
             </div>
-            {showMobileServerMenu && <div class="mobile-server-backdrop" onClick={() => setShowMobileServerMenu(false)} />}
+            {showMobileServerMenu && <div class="mobile-server-backdrop" onClick={closeMobileServerMenu} />}
 
             <SessionTabs
               sessions={visibleMainSessions}
@@ -18690,7 +18497,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 {(unifiedServers.length > 0 || sharedEntriesLoading || sharedEntriesError !== null || restrictedSharedEntries.length > 0) && (
                   <button
                     class={`mobile-sidebar-hdr-btn${mobileHideServerBar ? '' : ' active'}`}
-                    onClick={() => setMobileHideServerBar((p) => { const v = !p; saveMobileHideServerBar(v); return v; })}
+                    onClick={() => {
+                      setMobileHideServerBar((p) => { const v = !p; saveMobileHideServerBar(v); return v; });
+                      setMobileFoldedOpen(false);
+                    }}
                     title="Server bar"
                     aria-pressed={!mobileHideServerBar}
                   >≡</button>

@@ -6434,12 +6434,12 @@ html.pro-unlocked .login-brand-logo {
     font-size: 8.5px;
   }
 }
-.mobile-server-backdrop { position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); z-index: 6499; }
+.mobile-server-backdrop { position: fixed; inset: 0; width: var(--imcodes-ui-vw, 100%); height: var(--vvh, var(--imcodes-ui-dvh)); z-index: 6499; touch-action: manipulation; }
 .mobile-server-menu { position: absolute; top: calc(100% + 8px); left: 0; display: flex; flex-direction: column; width: min(300px, calc(var(--imcodes-ui-vw, 100vw) - 18px)); height: auto; box-sizing: border-box; max-height: calc(var(--vvh, var(--imcodes-ui-dvh)) - var(--sat, 0px) - 68px - env(safe-area-inset-bottom, 0px)); padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); background: linear-gradient(180deg, #1a1e25, #12161c); border: 1px solid rgba(255,255,255,0.16); border-radius: 12px; min-width: min(240px, calc(var(--imcodes-ui-vw, 100vw) - 18px)); box-shadow: 0 14px 34px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.06); z-index: 50; overflow-x: hidden; overflow-y: hidden; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.24) transparent; }
 .mobile-server-menu-body::-webkit-scrollbar { width: 5px; }
 .mobile-server-menu-body::-webkit-scrollbar-track { background: transparent; }
 .mobile-server-menu-body::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.24); border-radius: 999px; }
-.mobile-server-menu-item { display: flex; align-items: center; gap: 7px; grid-column: 1 / -1; width: 100%; min-width: 0; padding: 10px 14px; background: none; border: none; color: #cbd5e1; font-size: 13px; font-family: inherit; text-align: left; cursor: pointer; }
+.mobile-server-menu-item { display: flex; align-items: center; gap: 7px; grid-column: 1 / -1; width: 100%; min-width: 0; padding: 10px 14px; background: none; border: none; color: #cbd5e1; font-size: 13px; font-family: inherit; text-align: left; cursor: pointer; touch-action: manipulation; }
 .mobile-server-menu-folded {
   display: grid;
   grid-column: 1 / -1;
@@ -6480,7 +6480,7 @@ html.pro-unlocked .login-brand-logo {
 .mobile-server-menu-desk-row { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-width: 0; padding: 4px 8px; box-sizing: border-box; border-bottom: 1px solid rgba(255,255,255,0.10); background: rgba(255, 255, 255, 0.03); }
 .mobile-server-menu-controlled-nodes { flex: 0 0 auto; width: auto; grid-column: auto; padding: 6px 8px; gap: 5px; border-radius: 7px; border-top: none; border-bottom: none; color: #e2e8f0; font-size: 12px; font-weight: 500; white-space: nowrap; }
 .mobile-server-menu-tabs { margin-left: auto; flex: 0 0 auto; display: inline-grid; grid-template-columns: repeat(2, 34px); gap: 3px; padding: 2px; border-radius: 8px; background: rgba(10, 13, 18, 0.85); border: 1px solid rgba(255, 255, 255, 0.14); }
-.mobile-server-menu-tab { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: #94a3b8; cursor: pointer; transition: background 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s; }
+.mobile-server-menu-tab { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 28px; padding: 0; border: 1px solid transparent; border-radius: 6px; background: transparent; color: #94a3b8; cursor: pointer; touch-action: manipulation; transition: background 0.15s, color 0.15s, border-color 0.15s, box-shadow 0.15s; }
 .mobile-server-menu-tab svg { display: block; flex: 0 0 auto; }
 .mobile-server-menu-tab:hover { color: #f1f5f9; background: rgba(255, 255, 255, 0.10); }
 .mobile-server-menu-tab:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.55); outline-offset: 1px; }
@@ -6489,7 +6489,7 @@ html.pro-unlocked .login-brand-logo {
 .mobile-server-menu-remote-panel { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 8px; padding: 8px; min-width: 0; background: transparent; }
 .mobile-server-menu-remote-groups { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
 .mobile-server-menu-remote-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; min-width: 0; }
-.mobile-server-menu-remote-btn { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; box-sizing: border-box; padding: 8px 7px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.16); background: linear-gradient(155deg, rgba(44, 49, 58, 0.72), rgba(20, 24, 30, 0.92)); color: #f1f5f9; font-size: 12px; font-weight: 500; font-family: inherit; text-align: left; cursor: pointer; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08); transition: border-color 0.15s, background 0.15s, box-shadow 0.15s, color 0.15s; }
+.mobile-server-menu-remote-btn { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; box-sizing: border-box; padding: 8px 7px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.16); background: linear-gradient(155deg, rgba(44, 49, 58, 0.72), rgba(20, 24, 30, 0.92)); color: #f1f5f9; font-size: 12px; font-weight: 500; font-family: inherit; text-align: left; cursor: pointer; touch-action: manipulation; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08); transition: border-color 0.15s, background 0.15s, box-shadow 0.15s, color 0.15s; }
 .mobile-server-menu-remote-btn:hover:not(.is-disabled), .mobile-server-menu-remote-btn:active:not(.is-disabled) { border-color: rgba(255, 255, 255, 0.36); background: linear-gradient(155deg, rgba(64, 70, 82, 0.85), rgba(32, 37, 45, 0.96)); color: #ffffff; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14); }
 .mobile-server-menu-remote-btn:focus-visible { outline: 2px solid rgba(255, 255, 255, 0.55); outline-offset: 1px; }
 .mobile-server-menu-remote-btn.is-disabled { opacity: 0.5; cursor: not-allowed; border-color: rgba(255, 255, 255, 0.08); background: rgba(18, 22, 28, 0.5); color: #94a3b8; box-shadow: none; }
@@ -29494,6 +29494,20 @@ html[data-native-platform="ios"] .layout .mobile-server-menu,
 
 html[data-native-platform="ios"] .layout .mobile-server-menu-language,
 :is(html.native-ios-mac, html.native-mac-desktop) .layout .mobile-server-menu-language {
+  background: linear-gradient(180deg, rgba(22, 27, 36, 0.97), rgba(12, 16, 23, 0.99));
+}
+
+html[data-native-platform="android"] .layout .mobile-server-menu,
+html[data-native-platform="android"] .layout .mobile-server-menu-language {
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+
+html[data-native-platform="android"] .layout .mobile-server-menu {
+  background: linear-gradient(168deg, rgba(24, 30, 40, 0.96), rgba(12, 16, 23, 0.985));
+}
+
+html[data-native-platform="android"] .layout .mobile-server-menu-language {
   background: linear-gradient(180deg, rgba(22, 27, 36, 0.97), rgba(12, 16, 23, 0.99));
 }
 

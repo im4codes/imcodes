@@ -726,7 +726,7 @@ describe('Server switch & timeline cache preservation', () => {
     expect(incogView.getByTestId('incog-probe').getAttribute('data-ids')).toBe('');
   });
 
-  it('waits atomically on slow destination IDB during fast direct click and externalRoute hash switches, never blanking B or letting a stale click win', async () => {
+  it('commits direct click and externalRoute hash switches immediately without waiting on slow destination IDB, hydrates concurrently, and ignores stale switches', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-a');
@@ -787,16 +787,16 @@ describe('Server switch & timeline cache preservation', () => {
     }, { timeout: 2000 });
 
     // 1. Fast direct click on Server Beta while Server B's IDB read is still pending:
-    // outgoing Server Alpha remains mounted in place (never mislabeled under B, and B never blanks).
+    // UI commits to Server Beta immediately instead of stalling on IDB.
     timelineRenderLog.length = 0;
     const serverBetaBtn = view.container.querySelector('button.server-icon-server[aria-label="Server Beta"]') as HTMLButtonElement;
     fireEvent.click(serverBetaBtn);
     await flushPromises();
-    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
-    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')).toBeNull();
-    expect(timelineRenderLog.some((r) => r.serverId === 'srv-b')).toBe(false);
+    expect(localStorage.getItem('rcc_server')).toBe('srv-b');
+    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')).toBeNull();
+    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')).not.toBeNull();
 
-    // Resolve delayed IDB read for Server B -> B mounts with history already intact on frame 1.
+    // Resolve delayed IDB read for Server B -> B hydrates concurrently with b-hist-1.
     deferB = false;
     await act(async () => {
       resolveBIdb([makeChatEvent('deck_cd_brain', 'b-hist-1', 1, 'Server B history')]);
@@ -804,9 +804,6 @@ describe('Server switch & timeline cache preservation', () => {
     await waitFor(() => {
       expect(view.queryByTestId('pane-srv-b-deck_cd_brain')?.getAttribute('data-events')).toBe('b-hist-1');
     }, { timeout: 2000 });
-    const bRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-b' && r.sessionId === 'deck_cd_brain');
-    expect(bRenders.length).toBeGreaterThan(0);
-    expect(bRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
 
     // 2. Fast externalRoute hash switch to Server Gamma while C's IDB is delayed:
     timelineRenderLog.length = 0;
@@ -815,8 +812,9 @@ describe('Server switch & timeline cache preservation', () => {
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     });
     await flushPromises();
-    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')?.getAttribute('data-events')).toBe('b-hist-1');
-    expect(view.queryByTestId('pane-srv-c-deck_cd_brain')).toBeNull();
+    expect(localStorage.getItem('rcc_server')).toBe('srv-c');
+    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')).toBeNull();
+    expect(view.queryByTestId('pane-srv-c-deck_cd_brain')).not.toBeNull();
 
     deferC = false;
     await act(async () => {
@@ -825,9 +823,6 @@ describe('Server switch & timeline cache preservation', () => {
     await waitFor(() => {
       expect(view.queryByTestId('pane-srv-c-deck_cd_brain')?.getAttribute('data-events')).toBe('c-hist-1');
     }, { timeout: 2000 });
-    const cRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-c' && r.sessionId === 'deck_cd_brain');
-    expect(cRenders.length).toBeGreaterThan(0);
-    expect(cRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
 
     // 3. Stale switch cancellation: evict B, trigger slow B switch, supersede with A before B resolves.
     __resetTimelineCacheForTests();
@@ -848,6 +843,7 @@ describe('Server switch & timeline cache preservation', () => {
       resolveBIdb([makeChatEvent('deck_cd_brain', 'b-hist-1', 1, 'Server B history')]);
     });
     await flushPromises();
+    expect(localStorage.getItem('rcc_server')).toBe('srv-a');
     expect(view.queryByTestId('pane-srv-a-deck_cd_brain')).not.toBeNull();
     expect(view.queryByTestId('pane-srv-b-deck_cd_brain')).toBeNull();
 
@@ -898,7 +894,7 @@ describe('Server switch & timeline cache preservation', () => {
     expect(otherView.getByTestId('other-scoped').getAttribute('data-ids')).toBe('');
   });
 
-  it('waits past the 1200ms soft deadline for healthy slow IDB, ignores signal-only RAM as seed, and hydrates uncached remembered tabs', async () => {
+  it('switches immediately while slow IDB hydrates in background, ignores signal-only RAM as seed, and hydrates uncached remembered tabs', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-a');
@@ -968,15 +964,16 @@ describe('Server switch & timeline cache preservation', () => {
       expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
     }, { timeout: 2000 });
 
-    // Click Server Beta even though srv-b has signal-only RAM and IDB takes >1,200ms!
+    // Click Server Beta even though srv-b has signal-only RAM and IDB is still pending:
+    // switch commits immediately without stalling on slow IDB.
     timelineRenderLog.length = 0;
     fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server Beta"]') as HTMLButtonElement);
-    await new Promise((r) => setTimeout(r, 1260));
-    // Past the 1200ms soft deadline, Server Alpha must STILL be mounted — no blank Server Beta cut-off!
-    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
-    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')).toBeNull();
+    await flushPromises();
+    expect(localStorage.getItem('rcc_server')).toBe('srv-b');
+    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')).toBeNull();
+    expect(view.queryByTestId('pane-srv-b-deck_cd_brain')).not.toBeNull();
 
-    // Now IDB resolves at ~1300ms -> Server Beta mounts directly with b-slow-1 (zero blank frame)!
+    // Now IDB resolves -> Server Beta hydrates cleanly with b-slow-1!
     expect(getRecentSpy).toHaveBeenCalledWith('srv-b:deck_cd_brain', expect.anything());
     deferB = false;
     await act(async () => {
@@ -985,22 +982,18 @@ describe('Server switch & timeline cache preservation', () => {
     await waitFor(() => {
       expect(__getTimelineCacheForTests('srv-b:deck_cd_brain')?.map((e) => e.eventId)).toContain('b-slow-1');
     }, { timeout: 2000 });
-    expect(localStorage.getItem('rcc_server')).toBe('srv-b');
     await waitFor(() => {
       expect(view.queryByTestId('pane-srv-b-deck_cd_brain')?.getAttribute('data-events')).toContain('b-slow-1');
     }, { timeout: 2000 });
-    const bRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-b' && r.sessionId === 'deck_cd_brain');
-    expect(bRenders.some((r) => !r.eventIds.includes('b-slow-1') || r.loading)).toBe(false);
 
     // Switch to srv-uncached (no cached session directory yet, only remembered tab):
-    // IDB pre-warm runs for remembered tab so when REST delivers sessions, frame 1 already shows u-hist-1!
+    // commits immediately and concurrently hydrates IDB + REST directory.
     timelineRenderLog.length = 0;
     fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server Uncached"]') as HTMLButtonElement);
+    expect(localStorage.getItem('rcc_server')).toBe('srv-uncached');
     await waitFor(() => {
       expect(view.queryByTestId('pane-srv-uncached-deck_cd_brain')?.getAttribute('data-events')).toBe('u-hist-1');
     }, { timeout: 2000 });
-    const uRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-uncached' && r.sessionId === 'deck_cd_brain');
-    expect(uRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
   }, 15_000);
 
   it('commits companion account server switches after IDB hydration and aborts in-flight async switch when auth expires/mutates', async () => {
@@ -1071,16 +1064,15 @@ describe('Server switch & timeline cache preservation', () => {
       return btn!;
     }, { timeout: 2000 });
 
-    // 1. Companion server with IDB-only timeline switches cleanly after IDB resolves!
+    // 1. Companion server switches immediately and hydrates IDB concurrently!
     timelineRenderLog.length = 0;
     fireEvent.click(compBtn);
+    expect(localStorage.getItem('rcc_server')).toBe('srv-comp');
     await waitFor(() => {
       expect(view.queryByTestId('pane-srv-comp-deck_cd_brain')?.getAttribute('data-events')).toBe('comp-hist-1');
     }, { timeout: 2000 });
-    const compRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-comp' && r.sessionId === 'deck_cd_brain');
-    expect(compRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
 
-    // 2. Trigger slow IDB switch to srv-late, then fire auth expiry during the wait -> must NEVER commit srv-late!
+    // 2. Switch to srv-late while IDB is pending, then fire auth expiry -> tears down srv-late cleanly and ignores late IDB!
     fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server Late"]') as HTMLButtonElement);
     await flushPromises();
     await act(async () => {
@@ -1093,7 +1085,7 @@ describe('Server switch & timeline cache preservation', () => {
     expect(view.queryByTestId('pane-srv-late-deck_cd_brain')).toBeNull();
   }, 15_000);
 
-  it('keeps source pane mounted across uncached destination directory + delayed REST after IDB finishes (both click and externalRoute) with zero pane-missing frame', async () => {
+  it('commits immediately on uncached destination directory without blocking on slow REST (click and externalRoute), prewarms IDB, and hydrates once REST arrives', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-a');
@@ -1148,24 +1140,15 @@ describe('Server switch & timeline cache preservation', () => {
       expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
     }, { timeout: 2000 });
 
-    let sawBothPanesMissingFrame = false;
-    const observer = new MutationObserver(() => {
-      if (view.container.querySelectorAll('[data-testid^="pane-"]').length === 0) {
-        sawBothPanesMissingFrame = true;
-      }
-    });
-    observer.observe(view.container, { childList: true, subtree: true });
-
-    // 1. Direct click into uncached directory server: IDB finishes immediately, REST is delayed.
+    // 1. Direct click into uncached directory server while REST is delayed:
+    // server switch commits immediately without blocking on REST, while IDB prewarms concurrently.
     timelineRenderLog.length = 0;
     fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Uncached Click"]') as HTMLButtonElement);
-    // Give IDB microtasks plenty of turns to finish while REST stays pending.
-    await new Promise((r) => setTimeout(r, 30));
-    expect(__getTimelineCacheForTests('srv-uncached-click:deck_cd_brain')?.map((e) => e.eventId)).toEqual(['uc-hist-1']);
-    // Source pane MUST stay mounted until directory resolves — never unmounted to empty!
-    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
-    expect(view.queryByTestId('pane-srv-uncached-click-deck_cd_brain')).toBeNull();
-    expect(sawBothPanesMissingFrame).toBe(false);
+    expect(localStorage.getItem('rcc_server')).toBe('srv-uncached-click');
+    expect(view.queryByTestId('pane-srv-a-deck_cd_brain')).toBeNull();
+    await waitFor(() => {
+      expect(__getTimelineCacheForTests('srv-uncached-click:deck_cd_brain')?.map((e) => e.eventId)).toEqual(['uc-hist-1']);
+    }, { timeout: 1000 });
 
     await act(async () => {
       resolveClickRest({
@@ -1175,7 +1158,6 @@ describe('Server switch & timeline cache preservation', () => {
     await waitFor(() => {
       expect(view.queryByTestId('pane-srv-uncached-click-deck_cd_brain')?.getAttribute('data-events')).toBe('uc-hist-1');
     }, { timeout: 2000 });
-    expect(sawBothPanesMissingFrame).toBe(false);
     const clickRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-uncached-click' && r.sessionId === 'deck_cd_brain');
     expect(clickRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
 
@@ -1185,11 +1167,11 @@ describe('Server switch & timeline cache preservation', () => {
       window.location.hash = '#/srv-uncached-ext/deck_cd_brain';
       window.dispatchEvent(new HashChangeEvent('hashchange'));
     });
-    await new Promise((r) => setTimeout(r, 30));
-    expect(__getTimelineCacheForTests('srv-uncached-ext:deck_cd_brain')?.map((e) => e.eventId)).toEqual(['ue-hist-1']);
-    expect(view.queryByTestId('pane-srv-uncached-click-deck_cd_brain')?.getAttribute('data-events')).toBe('uc-hist-1');
-    expect(view.queryByTestId('pane-srv-uncached-ext-deck_cd_brain')).toBeNull();
-    expect(sawBothPanesMissingFrame).toBe(false);
+    expect(localStorage.getItem('rcc_server')).toBe('srv-uncached-ext');
+    expect(view.queryByTestId('pane-srv-uncached-click-deck_cd_brain')).toBeNull();
+    await waitFor(() => {
+      expect(__getTimelineCacheForTests('srv-uncached-ext:deck_cd_brain')?.map((e) => e.eventId)).toEqual(['ue-hist-1']);
+    }, { timeout: 1000 });
 
     await act(async () => {
       resolveExtRest({
@@ -1199,10 +1181,97 @@ describe('Server switch & timeline cache preservation', () => {
     await waitFor(() => {
       expect(view.queryByTestId('pane-srv-uncached-ext-deck_cd_brain')?.getAttribute('data-events')).toBe('ue-hist-1');
     }, { timeout: 2000 });
-    observer.disconnect();
-    expect(sawBothPanesMissingFrame).toBe(false);
     const extRenders = timelineRenderLog.filter((r) => r.serverId === 'srv-uncached-ext' && r.sessionId === 'deck_cd_brain');
     expect(extRenders.some((r) => r.eventIds.length === 0 || r.loading)).toBe(false);
+  }, 15_000);
+
+  it('switches immediately from MobileServerMenu even when /api/server/:id/sessions REST hangs and converges cleanly on rapid A->B->A taps', async () => {
+    const originalUA = navigator.userAgent;
+    Object.defineProperty(navigator, 'userAgent', { configurable: true, value: 'iPhone' });
+    try {
+      history.replaceState(null, '', '/#/srv-a/deck_cd_brain');
+      localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+      localStorage.setItem('rcc_server', 'srv-a');
+      writeServerSession('srv-a', 'deck_cd_brain');
+      writeCachedServerSessions('srv-a', [{ name: 'deck_cd_brain', project: 'srv-a', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any]);
+      writeServerSession('srv-b', 'deck_b_brain');
+      // Deliberately leave srv-b cached session directory empty so switch previously blocked 5s on REST!
+
+      let resolveBRest!: (v: any) => void;
+      const bRestPending = new Promise((resolve) => { resolveBRest = resolve; });
+
+      vi.spyOn(TimelineDB.prototype, 'open').mockResolvedValue();
+      vi.spyOn(TimelineDB.prototype, 'memoryOnly', 'get').mockReturnValue(false);
+      vi.spyOn(TimelineDB.prototype, 'getRecentEvents').mockImplementation(async (key: string) => {
+        if (key === 'srv-a:deck_cd_brain') return [makeChatEvent('deck_cd_brain', 'a-hist-1', 1, 'Alpha msg')];
+        if (key === 'srv-b:deck_b_brain') return [makeChatEvent('deck_b_brain', 'b-hist-1', 1, 'Beta msg')];
+        return [];
+      });
+      vi.spyOn(TimelineDB.prototype, 'getLastSeqAndEpoch').mockResolvedValue({ epoch: 1, seq: 1 });
+
+      apiFetchMock.mockImplementation(async (path: string) => {
+        if (path === '/api/auth/user/me') return { id: 'user-1' };
+        if (path.startsWith('/api/watch/sessions')) return { sessions: [] };
+        if (path === '/api/server') {
+          return {
+            servers: [
+              { id: 'srv-a', name: 'Mobile Alpha', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+              { id: 'srv-b', name: 'Mobile Beta', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+            ],
+          };
+        }
+        if (path === '/api/server/srv-a/sessions') {
+          return {
+            sessions: [{ name: 'deck_cd_brain', project_name: 'Alpha', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' }],
+          };
+        }
+        if (path === '/api/server/srv-b/sessions') return bRestPending;
+        return {};
+      });
+
+      const { App } = await import('../src/app.js');
+      const view = render(<App />);
+
+      await waitFor(() => {
+        expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
+      }, { timeout: 2000 });
+
+      // Open MobileServerMenu and tap Mobile Beta while /api/server/srv-b/sessions is still pending
+      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+      const menuBeta = await waitFor(() => {
+        const el = view.container.querySelector('.mobile-server-menu [data-server-id="srv-b"]') as HTMLButtonElement | null;
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      fireEvent.click(menuBeta);
+
+      // Menu closes and target server commits synchronously without waiting for hanging REST!
+      expect(view.container.querySelector('.mobile-server-menu')).toBeNull();
+      expect(localStorage.getItem('rcc_server')).toBe('srv-b');
+      expect(view.queryByTestId('pane-srv-a-deck_cd_brain')).toBeNull();
+
+      // Rapidly switch back to Mobile Alpha before srv-b REST settles
+      fireEvent.click(view.container.querySelector('.mobile-server-btn')!);
+      const menuAlpha = view.container.querySelector('.mobile-server-menu [data-server-id="srv-a"]') as HTMLButtonElement;
+      fireEvent.click(menuAlpha);
+      expect(localStorage.getItem('rcc_server')).toBe('srv-a');
+      await waitFor(() => {
+        expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
+      }, { timeout: 2000 });
+
+      // Late srv-b REST response must NOT overwrite srv-a
+      await act(async () => {
+        resolveBRest({
+          sessions: [{ name: 'deck_b_brain', project_name: 'Beta', role: 'brain', state: 'idle', agent_type: 'codex-sdk', runtime_type: 'transport' }],
+        });
+      });
+      await flushPromises();
+      expect(localStorage.getItem('rcc_server')).toBe('srv-a');
+      expect(view.queryByTestId('pane-srv-a-deck_cd_brain')?.getAttribute('data-events')).toBe('a-hist-1');
+      expect(view.queryByTestId('pane-srv-b-deck_b_brain')).toBeNull();
+    } finally {
+      Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUA });
+    }
   }, 15_000);
 
   it('reclaims timeline quota and restores user-selected tabs across multi-server switches when Android localStorage is saturated', async () => {
