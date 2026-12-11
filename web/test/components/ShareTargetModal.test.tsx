@@ -176,16 +176,31 @@ vi.mock('../../src/ws-client.js', () => ({
     connected = true;
     connectionAttemptInFlight = false;
     private messageHandlers = new Set<(msg: Record<string, unknown>) => void>();
+    private sessionHandlers = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
+    private dispatchMock(msg: Record<string, unknown>): void {
+      for (const handler of [...this.messageHandlers]) handler(msg);
+      const evt = msg.event as { sessionId?: unknown } | undefined;
+      const sessionName = (typeof msg.session === 'string' && msg.session)
+        || (typeof msg.sessionName === 'string' && msg.sessionName)
+        || (evt && typeof evt.sessionId === 'string' && evt.sessionId)
+        || undefined;
+      const targeted = sessionName ? this.sessionHandlers.get(sessionName) : undefined;
+      const wildcard = this.sessionHandlers.get('*');
+      const handlers = sessionName
+        ? [...(targeted ?? []), ...(wildcard ?? [])]
+        : [...(wildcard ?? [])];
+      for (const handler of handlers) handler(msg);
+    }
     connect = vi.fn(() => {
       this.connected = true;
       queueMicrotask(() => {
         if (!this.connected) return;
-        for (const handler of [...this.messageHandlers]) {
-          handler({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
-        }
+        this.dispatchMock({ type: 'session.event', event: 'connected', session: '', state: 'connected' });
       });
     });
     disconnect = vi.fn(() => { this.connected = false; });
+    closeMachineTerminal = vi.fn((_terminalId: string, _reason?: string) => this.connected);
+    consumeFlushedMachineTerminalCloseIds = vi.fn(() => []);
     requestSessionList = vi.fn();
     setClaudeWeeklyQuotaOptIn = vi.fn();
     subscribeTerminal = vi.fn();
@@ -211,6 +226,19 @@ vi.mock('../../src/ws-client.js', () => ({
       this.messageHandlers.add(handler);
       return () => {
         this.messageHandlers.delete(handler);
+      };
+    };
+    onSessionMessage = (sessionName: string, handler: (msg: Record<string, unknown>) => void) => {
+      let set = this.sessionHandlers.get(sessionName);
+      if (!set) {
+        set = new Set();
+        this.sessionHandlers.set(sessionName, set);
+      }
+      set.add(handler);
+      return () => {
+        const current = this.sessionHandlers.get(sessionName);
+        current?.delete(handler);
+        if (current && current.size === 0) this.sessionHandlers.delete(sessionName);
       };
     };
     onLatency = () => {};

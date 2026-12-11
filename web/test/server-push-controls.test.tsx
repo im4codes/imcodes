@@ -202,26 +202,55 @@ vi.mock('../src/biometric-auth.js', () => ({
 vi.mock('../src/ws-client.js', () => ({
   WsClient: vi.fn(() => {
     const messageListeners = new Set<(msg: Record<string, unknown>) => void>();
+    const sessionListeners = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
+    const dispatch = (msg: Record<string, unknown>) => {
+      for (const listener of [...messageListeners]) listener(msg);
+      const evt = msg.event as { sessionId?: unknown } | undefined;
+      const sessionName = (typeof msg.session === 'string' && msg.session)
+        || (typeof msg.sessionName === 'string' && msg.sessionName)
+        || (evt && typeof evt.sessionId === 'string' && evt.sessionId)
+        || undefined;
+      const targeted = sessionName ? sessionListeners.get(sessionName) : undefined;
+      const wildcard = sessionListeners.get('*');
+      const handlers = sessionName
+        ? [...(targeted ?? []), ...(wildcard ?? [])]
+        : [...(wildcard ?? [])];
+      for (const listener of handlers) listener(msg);
+    };
     return {
       connected: true,
       connectionAttemptInFlight: false,
       connect: vi.fn(() => {
         queueMicrotask(() => {
-          for (const listener of messageListeners) {
-            listener({ type: 'session.event', event: 'connected' });
-            listener({ type: 'session_list', sessions: [] });
-          }
+          dispatch({ type: 'session.event', event: 'connected' });
+          dispatch({ type: 'session_list', sessions: [] });
         });
       }),
       disconnect: vi.fn(() => {
         messageListeners.clear();
+        sessionListeners.clear();
       }),
+      closeMachineTerminal: vi.fn(() => true),
+      consumeFlushedMachineTerminalCloseIds: vi.fn(() => []),
       reconnectNow: vi.fn(),
       resumeConnection: vi.fn(),
       onMessage: vi.fn((cb: (msg: Record<string, unknown>) => void) => {
         messageListeners.add(cb);
         return () => {
           messageListeners.delete(cb);
+        };
+      }),
+      onSessionMessage: vi.fn((sessionName: string, cb: (msg: Record<string, unknown>) => void) => {
+        let set = sessionListeners.get(sessionName);
+        if (!set) {
+          set = new Set();
+          sessionListeners.set(sessionName, set);
+        }
+        set.add(cb);
+        return () => {
+          const current = sessionListeners.get(sessionName);
+          current?.delete(cb);
+          if (current && current.size === 0) sessionListeners.delete(sessionName);
         };
       }),
     onStateChange: vi.fn(() => () => {}),

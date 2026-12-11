@@ -81,9 +81,25 @@ vi.mock('../src/ws-client.js', () => ({
   WsClient: class MockWsClient {
     connected = false;
     connectionAttemptInFlight = false;
+    sessionHandlers = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
     connect = vi.fn();
     disconnect = vi.fn();
+    closeMachineTerminal = vi.fn(() => false);
+    consumeFlushedMachineTerminalCloseIds = vi.fn(() => []);
     onMessage = vi.fn(() => () => {});
+    onSessionMessage = vi.fn((sessionName: string, fn: (msg: Record<string, unknown>) => void) => {
+      let set = this.sessionHandlers.get(sessionName);
+      if (!set) {
+        set = new Set();
+        this.sessionHandlers.set(sessionName, set);
+      }
+      set.add(fn);
+      return () => {
+        const current = this.sessionHandlers.get(sessionName);
+        current?.delete(fn);
+        if (current && current.size === 0) this.sessionHandlers.delete(sessionName);
+      };
+    });
     onLatency = vi.fn(() => () => {});
     requestSessionList = vi.fn();
     getDaemonCapabilitySnapshot = vi.fn(() => null);

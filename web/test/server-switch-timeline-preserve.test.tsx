@@ -155,9 +155,12 @@ vi.mock('../src/ws-client.js', () => ({
     connected = false;
     connectionAttemptInFlight = false;
     messageHandlers: Array<(message: any) => void> = [];
+    sessionHandlers = new Map<string, Set<(message: any) => void>>();
     latencyHandler: ((ms: number) => void) | null = null;
     connect = vi.fn(() => { this.connected = true; });
     disconnect = vi.fn(() => { this.connected = false; });
+    closeMachineTerminal = vi.fn((_terminalId: string, _reason?: string) => this.connected);
+    consumeFlushedMachineTerminalCloseIds = vi.fn(() => []);
     requestSessionList = vi.fn();
     setClaudeWeeklyQuotaOptIn = vi.fn();
     subscribeTerminal = vi.fn();
@@ -192,10 +195,30 @@ vi.mock('../src/ws-client.js', () => ({
       this.messageHandlers.push(handler);
       return () => { this.messageHandlers = this.messageHandlers.filter((h) => h !== handler); };
     }
+    onSessionMessage(sessionName: string, handler: (message: any) => void): () => void {
+      let set = this.sessionHandlers.get(sessionName);
+      if (!set) {
+        set = new Set();
+        this.sessionHandlers.set(sessionName, set);
+      }
+      set.add(handler);
+      return () => {
+        const current = this.sessionHandlers.get(sessionName);
+        current?.delete(handler);
+        if (current && current.size === 0) this.sessionHandlers.delete(sessionName);
+      };
+    }
     onLatency(handler: ((ms: number) => void) | null): void { this.latencyHandler = handler; }
     onPongLiveness(): void {}
     emit(message: any): void {
       for (const h of [...this.messageHandlers]) h(message);
+      const sessionName = message?.session || message?.sessionName || message?.event?.sessionId || undefined;
+      const targeted = sessionName ? this.sessionHandlers.get(sessionName) : undefined;
+      const wildcard = this.sessionHandlers.get('*');
+      const handlers = sessionName
+        ? [...(targeted ?? []), ...(wildcard ?? [])]
+        : [...(wildcard ?? [])];
+      for (const h of handlers) h(message);
     }
   },
 }));

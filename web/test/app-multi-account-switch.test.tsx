@@ -123,14 +123,30 @@ vi.mock('../src/ws-client.js', () => ({
     connected = true;
     connectionAttemptInFlight = false;
     messageHandlers: Array<(msg: Record<string, unknown>) => void> = [];
+    sessionHandlers = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
     connect = vi.fn(() => { this.disconnected = false; this.connected = true; });
     disconnect = vi.fn(() => { this.disconnected = true; this.connected = false; });
+    closeMachineTerminal = vi.fn((_terminalId: string, _reason?: string) => this.connected);
+    consumeFlushedMachineTerminalCloseIds = vi.fn(() => []);
     getExplicitAccountUserId = () => this.accountUserId;
     onMessage = vi.fn((fn: (msg: Record<string, unknown>) => void) => {
       this.messageHandlers.push(fn);
       return () => {
         const idx = this.messageHandlers.indexOf(fn);
         if (idx >= 0) this.messageHandlers.splice(idx, 1);
+      };
+    });
+    onSessionMessage = vi.fn((sessionName: string, fn: (msg: Record<string, unknown>) => void) => {
+      let set = this.sessionHandlers.get(sessionName);
+      if (!set) {
+        set = new Set();
+        this.sessionHandlers.set(sessionName, set);
+      }
+      set.add(fn);
+      return () => {
+        const current = this.sessionHandlers.get(sessionName);
+        current?.delete(fn);
+        if (current && current.size === 0) this.sessionHandlers.delete(sessionName);
       };
     });
     onLatency = vi.fn(() => () => {});
@@ -146,6 +162,17 @@ vi.mock('../src/ws-client.js', () => ({
     send = vi.fn();
     emitMessage = (msg: Record<string, unknown>) => {
       for (const fn of [...this.messageHandlers]) fn(msg);
+      const evt = msg.event as { sessionId?: unknown } | undefined;
+      const sessionName = (typeof msg.session === 'string' && msg.session)
+        || (typeof msg.sessionName === 'string' && msg.sessionName)
+        || (evt && typeof evt.sessionId === 'string' && evt.sessionId)
+        || undefined;
+      const targeted = sessionName ? this.sessionHandlers.get(sessionName) : undefined;
+      const wildcard = this.sessionHandlers.get('*');
+      const handlers = sessionName
+        ? [...(targeted ?? []), ...(wildcard ?? [])]
+        : [...(wildcard ?? [])];
+      for (const fn of handlers) fn(msg);
     };
     constructor(_baseUrl?: string, serverId?: string, options?: { accountUserId?: string | null }) {
       this.serverId = serverId;

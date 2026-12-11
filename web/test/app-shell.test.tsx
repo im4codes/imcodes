@@ -23,6 +23,11 @@ import {
   TEAM_DISCUSSION_LAYOUT_STORAGE_KEY,
 } from '../src/team-discussion-layout-preference.js';
 import { serverSessionStorageKey } from '../src/server-tab-state.js';
+import {
+  readPendingMachineTerminalCloses,
+  recordPendingMachineTerminalClose,
+  resolveMachineTerminalAccountScope,
+} from '../src/controlled-node-terminal.js';
 import { readCachedServerSessions, writeCachedServerSessions } from '../src/session-list-cache.js';
 import { collectHistoryAskQuestionSnapshot, findTrailingAskQuestion } from '../src/find-pending-question.js';
 import { __resetExternalDeepLinkStateForTests } from '../src/native-deep-link.js';
@@ -340,10 +345,13 @@ vi.mock('../src/ws-client.js', () => ({
     connectionAttemptInFlight = false;
     options?: { shareTarget?: unknown };
     messageHandlers: Array<(message: any) => void> = [];
+    sessionHandlers = new Map<string, Set<(message: any) => void>>();
     latencyHandler: ((ms: number) => void) | null = null;
     pongLivenessHandler: (() => void) | null = null;
     connect = vi.fn(() => { this.connected = true; });
     disconnect = vi.fn(() => { this.connected = false; });
+    closeMachineTerminal = vi.fn((_terminalId: string, _reason?: string) => this.connected);
+    consumeFlushedMachineTerminalCloseIds = vi.fn(() => []);
     requestSessionList = vi.fn();
     setClaudeWeeklyQuotaOptIn = vi.fn();
     subscribeTerminal = vi.fn();
@@ -397,6 +405,22 @@ vi.mock('../src/ws-client.js', () => ({
       };
     }
 
+    onSessionMessage = vi.fn((sessionName: string, handler: (message: any) => void): (() => void) => {
+      let set = this.sessionHandlers.get(sessionName);
+      if (!set) {
+        set = new Set();
+        this.sessionHandlers.set(sessionName, set);
+      }
+      set.add(handler);
+      return () => {
+        const current = this.sessionHandlers.get(sessionName);
+        current?.delete(handler);
+        if (current && current.size === 0) {
+          this.sessionHandlers.delete(sessionName);
+        }
+      };
+    });
+
     onLatency(handler: ((ms: number) => void) | null): void {
       this.latencyHandler = handler;
     }
@@ -407,6 +431,13 @@ vi.mock('../src/ws-client.js', () => ({
 
     emit(message: any): void {
       for (const handler of [...this.messageHandlers]) handler(message);
+      const sessionName = message?.session || message?.sessionName || message?.event?.sessionId || undefined;
+      const targeted = sessionName ? this.sessionHandlers.get(sessionName) : undefined;
+      const wildcard = this.sessionHandlers.get('*');
+      const handlers = sessionName
+        ? [...(targeted ?? []), ...(wildcard ?? [])]
+        : [...(wildcard ?? [])];
+      for (const handler of handlers) handler(message);
     }
 
     emitLatency(ms: number): void {
@@ -26303,6 +26334,52 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       }));
     } finally {
       view.unmount();
+    }
+  }, 15000);
+
+  it('registers onSessionMessage once on init, unsubscribes cleanly on unmount/switch, and flushes pending machine closes once across reconnect without duplicate delivery', async () => {
+    const scope = resolveMachineTerminalAccountScope(null, 'user-1');
+    recordPendingMachineTerminalClose({
+      terminalId: 'trm_app_shell_offline',
+      reason: 'panel_closed',
+      serverId: 'srv-1',
+      accountScope: scope,
+      accountUserId: null,
+    });
+    const { App } = await importApp();
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const view = render(<App />);
+    let ws: (typeof wsInstances)[number] | undefined;
+    try {
+      ws = await getActiveWsClient();
+      expect(ws.onSessionMessage).toHaveBeenCalledTimes(1);
+      expect(ws.onSessionMessage.mock.calls[0]?.[0]).toBe('*');
+      expect(ws.sessionHandlers.get('*')?.size).toBe(1);
+      expect(ws.closeMachineTerminal).not.toHaveBeenCalled();
+
+      // Simulate socket open + reconnect: pending close flushes once, second reconnect does not duplicate
+      await act(async () => {
+        ws!.connect();
+        ws!.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected', reason: 'socket_open' });
+      });
+      expect(ws.closeMachineTerminal).toHaveBeenCalledTimes(1);
+      expect(ws.closeMachineTerminal).toHaveBeenCalledWith('trm_app_shell_offline', 'panel_closed');
+      expect(readPendingMachineTerminalCloses({ serverId: 'srv-1', accountScope: scope })).toEqual([]);
+
+      await act(async () => {
+        ws!.emit({ type: 'session.event', event: 'connected', session: '', state: 'connected', reason: 'socket_open' });
+      });
+      expect(ws.closeMachineTerminal).toHaveBeenCalledTimes(1);
+      expect(ws.onSessionMessage).toHaveBeenCalledTimes(1);
+    } finally {
+      view.unmount();
+      window.sessionStorage.clear();
+      if (ws) {
+        expect(ws.sessionHandlers.size).toBe(0);
+      }
     }
   }, 15000);
 });
