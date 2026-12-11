@@ -3111,8 +3111,11 @@ export function RemoteDesktopPanel({
         && authoritativeEvent.metaKey
         && !authoritativeEvent.ctrlKey
         && !authoritativeEvent.shiftKey;
+      const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+      const hasClipboardRead = typeof pcAppReadText === 'function' || typeof navigator.clipboard?.readText === 'function';
+      const useAppleNativePaste = isAppleNativePaste && typeof pcAppReadText !== 'function';
       if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
-        && (!navigator.clipboard?.readText || isAppleNativePaste)) {
+        && (!hasClipboardRead || useAppleNativePaste)) {
         // No clipboard read here: leave the key alone so the browser raises its
         // own native paste event instead, which carries the text without going
         // through navigator.clipboard.readText(). Two cases need this, for
@@ -3333,7 +3336,14 @@ export function RemoteDesktopPanel({
     invalidatePendingClipboardWrites();
     setClipboardStatus('pasting');
     try {
-      const text = await navigator.clipboard?.readText?.();
+      const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+      const text = typeof pcAppReadText === 'function'
+        ? await pcAppReadText()
+        : await navigator.clipboard?.readText?.();
+      if (text === null) {
+        setClipboardStatus('failed');
+        return;
+      }
       if (!text) {
         setClipboardStatus('empty');
         return;

@@ -208,7 +208,8 @@ export interface PcAppShellDeps {
   preloadPath?: string;
   ipcMain?: PcAppIpcMainLike;
   autoUpdater?: PcAppAutoUpdaterController | null;
-  writeClipboardText?: (text: string) => void;
+  writeClipboardText?: (text: string) => Promise<void> | void;
+  readClipboardText?: () => Promise<string> | string;
   voiceDeps?: Partial<
     Pick<
       PcAppVoiceControllerDeps,
@@ -788,6 +789,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   const clipboardController = createPcAppClipboardController({
     isTrustedSender: isTrustedMainWindowTopFrameSender,
     writeText: deps.writeClipboardText,
+    readText: deps.readClipboardText,
   });
   const authController = createPcAppAuthController({
     isTrustedSender: (event, expectedOrigin) => {

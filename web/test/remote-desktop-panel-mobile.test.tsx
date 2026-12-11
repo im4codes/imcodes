@@ -6775,6 +6775,103 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       }
     });
 
+    it('uses pcAppBridge.clipboard.readText for Paste button and paste shortcuts without calling navigator.clipboard.readText', async () => {
+      const STORAGE_KEY = 'imcodes.web.remote-desktop.clipboard_sync.v1';
+      localStorage.removeItem(STORAGE_KEY);
+      pasteText.mockClear();
+
+      const pcRead = vi.fn<() => Promise<string | null>>(async () => 'pc-app-bridge-paste');
+      const pcWrite = vi.fn(async () => true);
+      (globalThis as { __IMCODES_PC_APP__?: unknown }).__IMCODES_PC_APP__ = {
+        platform: 'darwin',
+        isElectron: true,
+        clipboard: { readText: pcRead, writeText: pcWrite },
+      };
+
+      const browserRead = vi.fn(async () => {
+        throw new Error('Document is not focused.');
+      });
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { readText: browserRead, writeText: vi.fn(async () => {}) },
+      });
+
+      const originalPlatform = navigator.platform;
+      Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+      const rendered = await renderPanel({ capabilities: [...LINUX_TARGET_CAPABILITIES] });
+      try {
+        // 1. Toolbar Paste button uses pcAppBridge.clipboard.readText()
+        await act(async () => {
+          (rendered.getByRole('button', { name: 'remote_desktop.paste_local_clipboard' }) as HTMLButtonElement).click();
+          await Promise.resolve();
+        });
+        expect(pcRead).toHaveBeenCalledTimes(1);
+        expect(browserRead).not.toHaveBeenCalled();
+        expect(pasteText).toHaveBeenCalledWith('pc-app-bridge-paste');
+        expect(await rendered.findByText('remote_desktop.clipboard_pasted')).toBeTruthy();
+
+        // 2. Cmd+V on macOS PC App routes through pcAppBridge.clipboard.readText() instead of failing or waiting for DOM paste
+        pcRead.mockResolvedValueOnce('pc-app-cmd-v');
+        const cmdV = new KeyboardEvent('keydown', {
+          bubbles: true,
+          cancelable: true,
+          code: 'KeyV',
+          key: 'v',
+          metaKey: true,
+          modifierStates: { Meta: true },
+        });
+        await act(async () => {
+          rendered.stage.dispatchEvent(cmdV);
+          await Promise.resolve();
+        });
+        expect(cmdV.defaultPrevented).toBe(true);
+        expect(pcRead).toHaveBeenCalledTimes(2);
+        expect(browserRead).not.toHaveBeenCalled();
+        expect(pasteText).toHaveBeenCalledWith('pc-app-cmd-v');
+
+        // 3. Ctrl+V shortcut also uses pcAppBridge.clipboard.readText()
+        pcRead.mockResolvedValueOnce('pc-app-ctrl-v');
+        const ctrlV = new KeyboardEvent('keydown', {
+          bubbles: true,
+          cancelable: true,
+          code: 'KeyV',
+          key: 'v',
+          ctrlKey: true,
+          modifierStates: { Control: true },
+        });
+        await act(async () => {
+          rendered.stage.dispatchEvent(ctrlV);
+          await Promise.resolve();
+        });
+        expect(pcRead).toHaveBeenCalledTimes(3);
+        expect(pasteText).toHaveBeenCalledWith('pc-app-ctrl-v');
+
+        // 4. Empty string ('') reports clipboard_empty without calling pasteText; null reports clipboard_failed
+        const pasteCountBefore = pasteText.mock.calls.length;
+        pcRead.mockResolvedValueOnce('');
+        await act(async () => {
+          (rendered.getByRole('button', { name: 'remote_desktop.paste_local_clipboard' }) as HTMLButtonElement).click();
+          await Promise.resolve();
+        });
+        expect(await rendered.findByText('remote_desktop.clipboard_empty')).toBeTruthy();
+        expect(pasteText).toHaveBeenCalledTimes(pasteCountBefore);
+
+        pcRead.mockResolvedValueOnce(null);
+        await act(async () => {
+          (rendered.getByRole('button', { name: 'remote_desktop.paste_local_clipboard' }) as HTMLButtonElement).click();
+          await Promise.resolve();
+        });
+        expect(await rendered.findByText('remote_desktop.clipboard_failed')).toBeTruthy();
+        expect(pasteText).toHaveBeenCalledTimes(pasteCountBefore);
+        expect(browserRead).not.toHaveBeenCalled();
+      } finally {
+        rendered.unmount();
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+        Reflect.deleteProperty(globalThis as object, '__IMCODES_PC_APP__');
+        localStorage.removeItem(STORAGE_KEY);
+      }
+    });
+
     it('isolates generation-fenced pending writes (late A reject after B or OFF) and excludes Paste button pointerdown', async () => {
       const STORAGE_KEY = 'imcodes.web.remote-desktop.clipboard_sync.v1';
       localStorage.removeItem(STORAGE_KEY);

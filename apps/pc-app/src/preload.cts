@@ -43,6 +43,7 @@ const UPDATER_CHANNELS = {
 
 const CLIPBOARD_CHANNELS = {
   writeText: 'imcodes:pc-clipboard:write-text',
+  readText: 'imcodes:pc-clipboard:read-text',
 } as const;
 
 const AUTH_CHANNELS = {
@@ -181,6 +182,7 @@ if (isHttpContext) {
       }
       return ipcRenderer.invoke(CLIPBOARD_CHANNELS.writeText, text);
     },
+    readText: () => ipcRenderer.invoke(CLIPBOARD_CHANNELS.readText),
   });
 
   const authBridge = Object.freeze({

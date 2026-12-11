@@ -2,14 +2,16 @@ import type { PcAppIpcInvokeEventLike, PcAppIpcMainLike } from './voice-ipc.js';
 
 export const PC_APP_CLIPBOARD_CHANNELS = Object.freeze({
   writeText: 'imcodes:pc-clipboard:write-text',
+  readText: 'imcodes:pc-clipboard:read-text',
 } as const);
 
-/** Bounded plain-text clipboard write cap (covers 12KB remote updates, 64KB paste payloads, and normal UI copies). */
+/** Bounded plain-text clipboard cap (covers 12KB remote updates, 64KB paste payloads, and normal UI copies/pastes). */
 export const PC_APP_CLIPBOARD_MAX_TEXT_BYTES = 256 * 1024;
 
 export interface PcAppClipboardControllerDeps {
   isTrustedSender: (event: PcAppIpcInvokeEventLike) => boolean;
-  writeText?: (text: string) => void;
+  writeText?: (text: string) => Promise<void> | void;
+  readText?: () => Promise<string> | string;
   maxTextBytes?: number;
 }
 
@@ -19,8 +21,9 @@ export interface PcAppClipboardController {
 }
 
 /**
- * Expose a write-only native clipboard IPC bridge strictly scoped to the active
- * trusted main-window origin. Reading remains gated by standard Chromium/OS boundaries.
+ * Expose native clipboard read/write IPC bridges strictly scoped to the active
+ * trusted top-level main-window origin and bounded by `maxTextBytes`.
+ * `readText` returns `""` for an empty clipboard and `null` when untrusted, unavailable, throwing, or over the byte cap.
  */
 export function createPcAppClipboardController(
   deps: PcAppClipboardControllerDeps,
@@ -42,15 +45,40 @@ export function createPcAppClipboardController(
       return false;
     }
     try {
-      deps.writeText(text);
+      await deps.writeText(text);
       return true;
     } catch {
       return false;
     }
   };
 
+  const handleReadText = async (event: PcAppIpcInvokeEventLike): Promise<string | null> => {
+    if (!deps.isTrustedSender(event)) {
+      return null;
+    }
+    if (typeof deps.readText !== 'function') {
+      return null;
+    }
+    try {
+      const text = await deps.readText();
+      if (typeof text !== 'string') {
+        return null;
+      }
+      if (text.length === 0) {
+        return '';
+      }
+      if (text.length > maxTextBytes || Buffer.byteLength(text, 'utf8') > maxTextBytes) {
+        return null;
+      }
+      return text;
+    } catch {
+      return null;
+    }
+  };
+
   const unregisterIpc = (ipcMain: PcAppIpcMainLike): void => {
     ipcMain.removeHandler?.(PC_APP_CLIPBOARD_CHANNELS.writeText);
+    ipcMain.removeHandler?.(PC_APP_CLIPBOARD_CHANNELS.readText);
     if (registeredIpc === ipcMain) {
       registeredIpc = null;
     }
@@ -61,7 +89,9 @@ export function createPcAppClipboardController(
       unregisterIpc(registeredIpc);
     }
     ipcMain.removeHandler?.(PC_APP_CLIPBOARD_CHANNELS.writeText);
+    ipcMain.removeHandler?.(PC_APP_CLIPBOARD_CHANNELS.readText);
     ipcMain.handle(PC_APP_CLIPBOARD_CHANNELS.writeText, handleWriteText);
+    ipcMain.handle(PC_APP_CLIPBOARD_CHANNELS.readText, handleReadText);
     registeredIpc = ipcMain;
   };
 

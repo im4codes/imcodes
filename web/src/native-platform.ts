@@ -141,6 +141,7 @@ export interface PcAppUpdaterBridge {
 
 export interface PcAppClipboardBridge {
   writeText?: (text: string) => Promise<boolean>;
+  readText?: () => Promise<string | null>;
 }
 
 export interface PcAppPasskeyAuthResult {

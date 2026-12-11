@@ -70,6 +70,82 @@ describe('PC App trusted clipboard IPC', () => {
 
     controller.unregisterIpc(ipcMain);
     expect(handlers.has(PC_APP_CLIPBOARD_CHANNELS.writeText)).toBe(false);
+    expect(handlers.has(PC_APP_CLIPBOARD_CHANNELS.readText)).toBe(false);
+  });
+
+  it('reads plain-text clipboard from trusted senders while bounding byte size, preserving empty string, and failing closed on untrusted/throwing/missing readers', async () => {
+    const { ipcMain, handlers } = createMockIpcMain();
+    let trusted = true;
+    let clipValue: unknown = 'hello from desktop';
+    let shouldThrow = false;
+    const readTextSpy = vi.fn(() => {
+      if (shouldThrow) throw new Error('clipboard locked');
+      return clipValue as string;
+    });
+    const controller = createPcAppClipboardController({
+      isTrustedSender: () => trusted,
+      readText: readTextSpy,
+    });
+
+    controller.registerIpc(ipcMain);
+    const handler = handlers.get(PC_APP_CLIPBOARD_CHANNELS.readText);
+    expect(handler).toBeTypeOf('function');
+
+    const trustedEvent: PcAppIpcInvokeEventLike = { sender: { id: 1 } };
+    expect(await handler!(trustedEvent)).toBe('hello from desktop');
+
+    // Empty clipboard returns '' so caller distinguishes empty from unavailable/denied (null).
+    clipValue = '';
+    expect(await handler!(trustedEvent)).toBe('');
+
+    // Exact byte limit succeeds; > maxTextBytes (ASCII and multi-byte UTF-8) fails closed with null.
+    const exactLimitAscii = 'a'.repeat(PC_APP_CLIPBOARD_MAX_TEXT_BYTES);
+    clipValue = exactLimitAscii;
+    expect(await handler!(trustedEvent)).toBe(exactLimitAscii);
+    clipValue = `${exactLimitAscii}b`;
+    expect(await handler!(trustedEvent)).toBeNull();
+    clipValue = '中'.repeat(Math.floor(PC_APP_CLIPBOARD_MAX_TEXT_BYTES / 3) + 1);
+    expect(await handler!(trustedEvent)).toBeNull();
+
+    // Non-string or throwing reader returns null safely.
+    clipValue = 123;
+    expect(await handler!(trustedEvent)).toBeNull();
+    clipValue = 'ok';
+    shouldThrow = true;
+    expect(await handler!(trustedEvent)).toBeNull();
+    shouldThrow = false;
+
+    // Untrusted sender must NEVER invoke deps.readText and returns null.
+    readTextSpy.mockClear();
+    trusted = false;
+    expect(await handler!(trustedEvent)).toBeNull();
+    expect(readTextSpy).not.toHaveBeenCalled();
+
+    // Async Promise<string> reader (Electron 45 clipboard.readText()) works identically, and rejections return null.
+    const asyncIpc = createMockIpcMain();
+    let rejectAsync = false;
+    const asyncController = createPcAppClipboardController({
+      isTrustedSender: () => true,
+      readText: async () => {
+        if (rejectAsync) throw new Error('async clipboard locked');
+        return 'async electron clipboard';
+      },
+    });
+    asyncController.registerIpc(asyncIpc.ipcMain);
+    const asyncHandler = asyncIpc.handlers.get(PC_APP_CLIPBOARD_CHANNELS.readText)!;
+    expect(await asyncHandler(trustedEvent)).toBe('async electron clipboard');
+    rejectAsync = true;
+    expect(await asyncHandler(trustedEvent)).toBeNull();
+
+    // Missing readText dep returns null cleanly.
+    const noReaderIpc = createMockIpcMain();
+    const noReaderController = createPcAppClipboardController({ isTrustedSender: () => true });
+    noReaderController.registerIpc(noReaderIpc.ipcMain);
+    const noReaderHandler = noReaderIpc.handlers.get(PC_APP_CLIPBOARD_CHANNELS.readText)!;
+    expect(await noReaderHandler(trustedEvent)).toBeNull();
+
+    controller.unregisterIpc(ipcMain);
+    expect(handlers.has(PC_APP_CLIPBOARD_CHANNELS.readText)).toBe(false);
   });
 
   it('enforces top-level mainFrame identity inside createPcAppShell (rejects same-origin iframe, missing/detached frame, and cross-origin senders)', async () => {
@@ -113,12 +189,15 @@ describe('PC App trusted clipboard IPC', () => {
       session,
     });
 
+    let currentClipboardText = 'initial desktop clipboard';
+    const readClipboardSpy = vi.fn(() => currentClipboardText);
     const shell = createPcAppShell({
       platform: 'darwin',
       appName: 'IM.codes',
       userDataDir,
       ipcMain,
       writeClipboardText: (text) => written.push(text),
+      readClipboardText: readClipboardSpy,
       createMainWindow: () => ({
         isDestroyed: () => false,
         on: vi.fn(),
@@ -141,7 +220,9 @@ describe('PC App trusted clipboard IPC', () => {
 
     try {
       const handler = handlers.get(PC_APP_CLIPBOARD_CHANNELS.writeText)!;
+      const readHandler = handlers.get(PC_APP_CLIPBOARD_CHANNELS.readText)!;
       expect(handler).toBeTypeOf('function');
+      expect(readHandler).toBeTypeOf('function');
 
       await shell.ensureWindow();
 
@@ -149,6 +230,8 @@ describe('PC App trusted clipboard IPC', () => {
       expect(
         await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'too early'),
       ).toBe(false);
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: topFrame })).toBeNull();
+      expect(readClipboardSpy).not.toHaveBeenCalled();
 
       await shell.addAndSelectServer('https://app.example.com', 'Primary');
 
@@ -156,10 +239,13 @@ describe('PC App trusted clipboard IPC', () => {
       expect(
         await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'trusted copy'),
       ).toBe(true);
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: topFrame })).toBe('initial desktop clipboard');
 
       // Missing or null senderFrame is rejected (never falls back to webContents URL).
       expect(await handler({ sender: fakeWebContents }, 'missing frame')).toBe(false);
       expect(await handler({ sender: fakeWebContents, senderFrame: null }, 'null frame')).toBe(false);
+      expect(await readHandler({ sender: fakeWebContents })).toBeNull();
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: null })).toBeNull();
 
       // Same-origin subframe (child iframe pointing at https://app.example.com) MUST be rejected.
       const sameOriginChildFrame: PcAppIpcFrameLike = {
@@ -172,6 +258,7 @@ describe('PC App trusted clipboard IPC', () => {
       expect(
         await handler({ sender: fakeWebContents, senderFrame: sameOriginChildFrame }, 'same-origin iframe'),
       ).toBe(false);
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: sameOriginChildFrame })).toBeNull();
 
       // Even a frame spoofing parent:null without matching webContents.mainFrame is rejected.
       const detachedStaleFrame: PcAppIpcFrameLike = {
@@ -184,13 +271,16 @@ describe('PC App trusted clipboard IPC', () => {
       expect(
         await handler({ sender: fakeWebContents, senderFrame: detachedStaleFrame }, 'stale main frame'),
       ).toBe(false);
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: detachedStaleFrame })).toBeNull();
 
       // Detached / destroyed topFrame is rejected.
       topFrame.detached = true;
       expect(await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'detached frame')).toBe(false);
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: topFrame })).toBeNull();
       topFrame.detached = false;
       frameDestroyed = true;
       expect(await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'destroyed frame')).toBe(false);
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: topFrame })).toBeNull();
       frameDestroyed = false;
 
       // Cross-origin senderFrame URL or foreign webContents is rejected.
@@ -201,8 +291,12 @@ describe('PC App trusted clipboard IPC', () => {
         ),
       ).toBe(false);
       expect(
+        await readHandler({ sender: fakeWebContents, senderFrame: { url: 'https://evil.example.com/embed', parent: topFrame, top: topFrame } }),
+      ).toBeNull();
+      expect(
         await handler({ sender: { id: 99 }, senderFrame: topFrame }, 'rogue window'),
       ).toBe(false);
+      expect(await readHandler({ sender: { id: 99 }, senderFrame: topFrame })).toBeNull();
 
       // Oversized payload over trusted topFrame is still rejected.
       expect(
@@ -211,25 +305,31 @@ describe('PC App trusted clipboard IPC', () => {
           'x'.repeat(PC_APP_CLIPBOARD_MAX_TEXT_BYTES + 1),
         ),
       ).toBe(false);
+      currentClipboardText = 'x'.repeat(PC_APP_CLIPBOARD_MAX_TEXT_BYTES + 1);
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: topFrame })).toBeNull();
 
       // If main webContents drifted off active origin, reject.
+      currentClipboardText = 'should not leak';
       mainUrl = 'https://evil.example.com/phish';
       expect(
         await handler({ sender: fakeWebContents, senderFrame: topFrame }, 'drifted url'),
       ).toBe(false);
+      expect(await readHandler({ sender: fakeWebContents, senderFrame: topFrame })).toBeNull();
 
       expect(written).toEqual(['trusted copy']);
     } finally {
       await shell.dispose();
     }
     expect(handlers.has(PC_APP_CLIPBOARD_CHANNELS.writeText)).toBe(false);
+    expect(handlers.has(PC_APP_CLIPBOARD_CHANNELS.readText)).toBe(false);
   });
 
-  it('exposes write-only clipboard bridge in preload.cts without adding any readText capability', () => {
+  it('exposes trusted clipboard writeText and readText bridges in preload.cts', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const preloadSrc = readFileSync(resolve(testDir, '../src/preload.cts'), 'utf8');
     expect(preloadSrc).toContain(PC_APP_CLIPBOARD_CHANNELS.writeText);
+    expect(preloadSrc).toContain(PC_APP_CLIPBOARD_CHANNELS.readText);
     expect(preloadSrc).toContain('clipboard: clipboardBridge');
-    expect(preloadSrc).not.toContain('readText');
+    expect(preloadSrc).toContain('readText: () => ipcRenderer.invoke(CLIPBOARD_CHANNELS.readText)');
   });
 });
