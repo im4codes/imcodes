@@ -63,6 +63,7 @@ import {
 import {
   isParticipantSensitivePath,
   isParticipantSensitiveRealPath,
+  isParticipantUploadDestinationSensitive,
   isSharedParticipantActor,
   isSharedRestrictedReadActor,
 } from './participant-privacy-guard.js';
@@ -1328,14 +1329,15 @@ export async function handleFileUpload(cmd: Record<string, unknown>, serverLink:
   let uploadClaim: symbol | null = null;
 
   try {
-    if (isSharedParticipantActor(cmd.sharedActor) && msg.destinationDirectory) {
-      const targetName = sanitizedName || originalName;
-      if (
-        await isParticipantSensitiveRealPath(msg.destinationDirectory)
-        || (targetName && isParticipantSensitivePath(path.join(msg.destinationDirectory, targetName)))
-      ) {
-        throw new Error(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
-      }
+    if (
+      isSharedParticipantActor(cmd.sharedActor)
+      && await isParticipantUploadDestinationSensitive({
+        destinationDirectory: msg.destinationDirectory,
+        originalName,
+        sanitizedName,
+      })
+    ) {
+      throw new Error(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
     }
     await initFileTransfer();
 
@@ -1390,14 +1392,15 @@ export async function handleFileUploadFetch(cmd: Record<string, unknown>, server
   let uploadClaim: symbol | null = null;
 
   try {
-    if (isSharedParticipantActor(cmd.sharedActor) && msg.destinationDirectory) {
-      const targetName = sanitizedName || originalName;
-      if (
-        await isParticipantSensitiveRealPath(msg.destinationDirectory)
-        || (targetName && isParticipantSensitivePath(path.join(msg.destinationDirectory, targetName)))
-      ) {
-        throw new Error(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
-      }
+    if (
+      isSharedParticipantActor(cmd.sharedActor)
+      && await isParticipantUploadDestinationSensitive({
+        destinationDirectory: msg.destinationDirectory,
+        originalName,
+        sanitizedName,
+      })
+    ) {
+      throw new Error(FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN);
     }
     await initFileTransfer();
     await cleanupExpiredUploads();

@@ -8,8 +8,10 @@ import {
   evaluateParticipantToolAccess,
   findSensitivePathInToolRequest,
   getParticipantToolTurnEpoch,
+  getUploadTargetFilenameCandidates,
   isParticipantSensitivePath,
   isParticipantSensitiveRealPath,
+  isParticipantUploadDestinationSensitive,
   isSharedParticipantActor,
   recordPreEvaluatedParticipantToolDecision,
 } from '../../src/daemon/participant-privacy-guard.js';
@@ -497,6 +499,78 @@ describe('participant-privacy-guard', () => {
         ...opts,
         projectedDestinationRoot: path.join(projectDir, '.config'),
       })).toBe(false);
+    });
+  });
+
+  describe('participant upload destination helpers', () => {
+    let rootDir: string;
+    let fakeHome: string;
+    let projectDir: string;
+
+    beforeEach(async () => {
+      rootDir = await mkdtemp(path.join(tmpdir(), 'imcodes-upload-guard-'));
+      fakeHome = path.join(rootDir, 'home');
+      projectDir = path.join(rootDir, 'project');
+      await mkdir(path.join(fakeHome, '.aws'), { recursive: true });
+      await mkdir(projectDir, { recursive: true });
+      await symlink(path.join(fakeHome, '.aws'), path.join(projectDir, 'leak-aws-dir'));
+    });
+
+    afterEach(async () => {
+      await rm(rootDir, { recursive: true, force: true });
+    });
+
+    it('collects distinct non-empty originalName and sanitizedName candidates and detects dotfile/symlink sensitivity', async () => {
+      expect(getUploadTargetFilenameCandidates({ originalName: '.npmrc', sanitizedName: '_npmrc' })).toEqual(['.npmrc', '_npmrc']);
+      expect(getUploadTargetFilenameCandidates({ originalName: 'note.txt', sanitizedName: 'note.txt' })).toEqual(['note.txt']);
+      expect(getUploadTargetFilenameCandidates({ originalName: '', sanitizedName: '_netrc' })).toEqual(['_netrc']);
+      expect(getUploadTargetFilenameCandidates({})).toEqual([]);
+
+      const opts = { homeDir: fakeHome, cwd: projectDir };
+      expect(await isParticipantUploadDestinationSensitive({
+        destinationDirectory: projectDir,
+        originalName: '.npmrc',
+        sanitizedName: '_npmrc',
+        ...opts,
+      })).toBe(true);
+      expect(await isParticipantUploadDestinationSensitive({
+        destinationDirectory: 'leak-aws-dir',
+        originalName: 'safe.txt',
+        sanitizedName: 'safe.txt',
+        ...opts,
+      })).toBe(true);
+      expect(await isParticipantUploadDestinationSensitive({
+        destinationDirectory: projectDir,
+        originalName: 'report.txt',
+        sanitizedName: 'report.txt',
+        ...opts,
+      })).toBe(false);
+      expect(await isParticipantUploadDestinationSensitive({
+        destinationDirectory: '',
+        originalName: '.npmrc',
+        sanitizedName: '_npmrc',
+        ...opts,
+      })).toBe(false);
+    });
+
+    it('rejects ordinary physical parent directories containing the relocated upload storage root in assertParticipantSubtreeSafe', async () => {
+      const physicalWrapper = path.join(projectDir, 'physical-wrapper');
+      const physicalUploads = path.join(physicalWrapper, 'nested', 'storage-box');
+      await mkdir(physicalUploads, { recursive: true });
+      await writeFile(path.join(physicalUploads, 'ordinary.txt'), 'upload');
+      await mkdir(path.join(fakeHome, '.imcodes'), { recursive: true });
+      await symlink(physicalUploads, path.join(fakeHome, '.imcodes', 'uploads'));
+
+      const opts = { homeDir: fakeHome, cwd: projectDir };
+      expect(await assertParticipantSubtreeSafe('physical-wrapper', opts)).toBe(false);
+      expect(await assertParticipantSubtreeSafe(physicalWrapper, opts)).toBe(false);
+      expect(await assertParticipantSubtreeSafe(path.join(physicalWrapper, 'nested'), opts)).toBe(false);
+
+      // Clean sibling directory inside projectDir still passes
+      const cleanSibling = path.join(projectDir, 'clean-sibling');
+      await mkdir(cleanSibling, { recursive: true });
+      await writeFile(path.join(cleanSibling, 'ok.txt'), 'ok');
+      expect(await assertParticipantSubtreeSafe(cleanSibling, opts)).toBe(true);
     });
   });
 });

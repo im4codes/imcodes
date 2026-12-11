@@ -2,6 +2,7 @@ import * as fsp from 'node:fs/promises';
 import { homedir as osHomedir } from 'node:os';
 import * as path from 'node:path';
 import type { ApprovalRequest, ToolExecutionGuardDecision } from '../agent/transport-provider.js';
+import { resolveImcodesHome } from '../util/windows-daemon-lock.js';
 
 export interface SensitivePathCheckOptions {
   homeDir?: string;
@@ -186,9 +187,38 @@ export function isParticipantSensitivePath(pathOrText: string, options: Sensitiv
   return false;
 }
 
+export async function resolveCanonicalUploadStorageRoot(
+  options: SensitivePathCheckOptions = {},
+): Promise<string | null> {
+  const lexicalRoot = options.homeDir
+    ? path.join(options.homeDir, '.imcodes', 'uploads')
+    : path.join(resolveImcodesHome(), 'uploads');
+  try {
+    return path.resolve(await fsp.realpath(lexicalRoot));
+  } catch {
+    return null;
+  }
+}
+
+export function isSameOrInsideNormalizedRoot(normalizedRoot: string, candidatePath: string): boolean {
+  const normalizedTarget = path.resolve(candidatePath);
+  const rel = path.relative(normalizedRoot, normalizedTarget);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function isInsideCanonicalUploadStorageRoot(
+  candidatePath: string,
+  options: SensitivePathCheckOptions = {},
+): Promise<boolean> {
+  const canonicalUploadRoot = await resolveCanonicalUploadStorageRoot(options);
+  if (!canonicalUploadRoot) return false;
+  return isSameOrInsideNormalizedRoot(canonicalUploadRoot, candidatePath);
+}
+
 /**
  * Resolve symlinks and ancestor directories where needed, returning true if either the
- * lexical path, symlink target, or canonical real path matches `isParticipantSensitivePath`.
+ * lexical path, symlink target, or canonical real path matches `isParticipantSensitivePath`
+ * or resolves inside the canonical daemon upload storage root.
  */
 export async function isParticipantSensitiveRealPath(
   rawPath: string,
@@ -210,7 +240,9 @@ export async function isParticipantSensitiveRealPath(
 
   try {
     const real = await fsp.realpath(resolved);
-    if (isParticipantSensitivePath(real, options)) return true;
+    if (isParticipantSensitivePath(real, options) || await isInsideCanonicalUploadStorageRoot(real, options)) {
+      return true;
+    }
   } catch {
     // Check dangling symlink target if `resolved` itself is a broken symlink.
     try {
@@ -220,7 +252,9 @@ export async function isParticipantSensitiveRealPath(
         const absLink = path.isAbsolute(linkTarget)
           ? linkTarget
           : path.resolve(path.dirname(resolved), linkTarget);
-        if (isParticipantSensitivePath(absLink, options)) return true;
+        if (isParticipantSensitivePath(absLink, options) || await isInsideCanonicalUploadStorageRoot(absLink, options)) {
+          return true;
+        }
       }
     } catch { /* ignore */ }
 
@@ -232,7 +266,11 @@ export async function isParticipantSensitiveRealPath(
         const realParent = await fsp.realpath(current);
         const rel = path.relative(current, resolved);
         const combined = rel ? path.join(realParent, rel) : realParent;
-        if (isParticipantSensitivePath(realParent, options) || isParticipantSensitivePath(combined, options)) {
+        if (
+          isParticipantSensitivePath(realParent, options)
+          || isParticipantSensitivePath(combined, options)
+          || await isInsideCanonicalUploadStorageRoot(combined, options)
+        ) {
           return true;
         }
         break;
@@ -244,6 +282,56 @@ export async function isParticipantSensitiveRealPath(
     }
   }
 
+  return false;
+}
+
+/** Return distinct non-empty upload target filename candidates (`originalName`, `sanitizedName`). */
+export function getUploadTargetFilenameCandidates(input: {
+  originalName?: unknown;
+  sanitizedName?: unknown;
+}): string[] {
+  const candidates: string[] = [];
+  if (typeof input.originalName === 'string' && input.originalName.length > 0) {
+    candidates.push(input.originalName);
+  }
+  if (
+    typeof input.sanitizedName === 'string'
+    && input.sanitizedName.length > 0
+    && input.sanitizedName !== input.originalName
+  ) {
+    candidates.push(input.sanitizedName);
+  }
+  return candidates;
+}
+
+/**
+ * Validate that a participant upload targeting `destinationDirectory` does not touch a sensitive
+ * directory or resolve to a sensitive filename under either `originalName` or `sanitizedName`.
+ */
+export async function isParticipantUploadDestinationSensitive(input: {
+  destinationDirectory?: unknown;
+  originalName?: unknown;
+  sanitizedName?: unknown;
+  cwd?: string;
+  homeDir?: string;
+}): Promise<boolean> {
+  const destDir = typeof input.destinationDirectory === 'string' ? input.destinationDirectory : '';
+  if (!destDir) return false;
+  const checkOpts: SensitivePathCheckOptions = {
+    cwd: input.cwd ?? process.cwd(),
+    ...(input.homeDir ? { homeDir: input.homeDir } : {}),
+  };
+  if (await isParticipantSensitiveRealPath(destDir, checkOpts)) {
+    return true;
+  }
+  for (const candidate of getUploadTargetFilenameCandidates(input)) {
+    if (
+      isParticipantSensitivePath(candidate, checkOpts)
+      || await isParticipantSensitiveRealPath(path.join(destDir, candidate), checkOpts)
+    ) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -740,7 +828,7 @@ export async function assertParticipantSubtreeSafe(
   options: SensitivePathCheckOptions & { maxEntries?: number; projectedDestinationRoot?: string } = {},
 ): Promise<boolean> {
   if (await isParticipantSensitiveRealPath(rootPath, options)) return false;
-  if (options.projectedDestinationRoot && isParticipantSensitivePath(options.projectedDestinationRoot, options)) {
+  if (options.projectedDestinationRoot && await isParticipantSensitiveRealPath(options.projectedDestinationRoot, options)) {
     return false;
   }
 
@@ -758,12 +846,29 @@ export async function assertParticipantSubtreeSafe(
     return true;
   }
 
+  let rootReal: string;
+  try {
+    rootReal = path.resolve(await fsp.realpath(rootPath));
+  } catch {
+    return false;
+  }
+  const canonicalUploadRoot = await resolveCanonicalUploadStorageRoot(options);
+  if (canonicalUploadRoot && (
+    isSameOrInsideNormalizedRoot(canonicalUploadRoot, rootReal)
+    || isSameOrInsideNormalizedRoot(rootReal, canonicalUploadRoot)
+  )) {
+    return false;
+  }
+
   const maxEntries = options.maxEntries ?? MAX_SUBTREE_SCAN_ENTRIES;
-  const queue: string[] = [rootPath];
+  const queue: string[] = [rootReal];
   let visited = 0;
 
   while (queue.length > 0) {
     const currentDir = queue.shift()!;
+    if (canonicalUploadRoot && isSameOrInsideNormalizedRoot(canonicalUploadRoot, currentDir)) {
+      return false;
+    }
     let entries: Array<import('node:fs').Dirent>;
     try {
       entries = await fsp.readdir(currentDir, { withFileTypes: true });
@@ -775,10 +880,12 @@ export async function assertParticipantSubtreeSafe(
       if (visited > maxEntries) return false;
       const childPath = path.join(currentDir, entry.name);
       if (isParticipantSensitivePath(childPath, options)) return false;
+      if (canonicalUploadRoot && isSameOrInsideNormalizedRoot(canonicalUploadRoot, childPath)) return false;
       if (options.projectedDestinationRoot) {
-        const rel = path.relative(rootPath, childPath);
+        const rel = path.relative(rootReal, childPath);
         const projectedDestChild = rel ? path.join(options.projectedDestinationRoot, rel) : options.projectedDestinationRoot;
         if (isParticipantSensitivePath(projectedDestChild, options)) return false;
+        if (canonicalUploadRoot && isSameOrInsideNormalizedRoot(canonicalUploadRoot, projectedDestChild)) return false;
       }
       if (entry.isSymbolicLink()) {
         if (await isParticipantSensitiveRealPath(childPath, options)) return false;
