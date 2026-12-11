@@ -1,4 +1,5 @@
 import { putTaskPairFixture } from '../../helpers/task-pair-fixture.js';
+import { createTaskPairGitTemplate, type TaskPairGitTemplate } from '../../helpers/task-pair-git-fixture.js';
 /**
  * Executor change (tsk_cd_reassigned_executor_workspace): the pair's worktree
  * used to stay under the PREVIOUS executor's session directory, and a rebuild
@@ -13,7 +14,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionRecord } from '../../../src/store/session-store.js';
 import { removeSession, upsertSession } from '../../../src/store/session-store.js';
 import { TaskPairStore, getTaskPairStore, setTaskPairStoreForTests } from '../../../src/daemon/task-pairs/store.js';
@@ -91,6 +92,16 @@ async function reassignExecutor(taskId: string) {
 
 describe('pair workspace follows an executor change', () => {
   const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+  let gitTemplate: TaskPairGitTemplate | undefined;
+
+  beforeAll(() => {
+    gitTemplate = createTaskPairGitTemplate('imcodes-pair-reassign-tpl-');
+  });
+
+  afterAll(() => {
+    gitTemplate?.cleanup();
+    gitTemplate = undefined;
+  });
 
   beforeEach(() => {
     process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
@@ -99,20 +110,8 @@ describe('pair workspace follows an executor change', () => {
     sent = [];
     setTaskPairDeliveryDepsForTests({ send: async (target, text, id) => { sent.push({ target, text, id }); } });
     base = realpathSync(mkdtempSync(join(tmpdir(), 'imcodes-pair-reassign-')));
-    project = join(base, 'project');
     worktreesRoot = join(base, 'worktrees');
-    const origin = join(base, 'origin.git');
-    execFileSync('git', ['init', '-q', '--bare', origin]);
-    execFileSync('git', ['init', '-q', project]);
-    git(project, 'config', 'user.email', 'test@example.invalid');
-    git(project, 'config', 'user.name', 'Test');
-    writeFileSync(join(project, 'README.md'), 'hello\n');
-    git(project, 'add', '-A');
-    git(project, 'commit', '-qm', 'base');
-    git(project, 'remote', 'add', 'origin', origin);
-    git(project, 'push', '-q', 'origin', 'HEAD:refs/heads/main');
-    git(project, 'push', '-q', 'origin', 'HEAD:refs/heads/dev');
-    git(project, 'fetch', '-q', 'origin');
+    ({ project } = gitTemplate!.materialize(base));
     deps = { env: { ...process.env, IMCODES_WORKTREES_ROOT: worktreesRoot, IMCODES_WORKS_ROOT: join(base, 'works') }, isBusy: () => false, hasProcessInside: async () => false };
     setTaskPairWorkspaceDepsForTests(deps);
     for (const record of [session(BRAIN, 'brain'), session(OLD, 'w1'), session(NEW, 'w2'), session(AUD, 'w3')]) upsertSession(record);
@@ -374,6 +373,7 @@ describe('pair workspace follows an executor change', () => {
     expect(pair('R11').workspace!.previousPaths).toBeUndefined();
     expect(workspaceEvents('R11')).toHaveLength(before);
     expect(sent).toHaveLength(0);
+    expect(git(project, 'remote', 'get-url', 'origin')).toBe(join(base, 'origin.git'));
   });
 });
 
