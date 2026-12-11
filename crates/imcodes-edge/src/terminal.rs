@@ -6728,8 +6728,72 @@ mod tests {
         if cfg!(windows) { (16 * 1024, 32 * 1024) } else { (512, 1024) }
     }
 
-    #[tokio::test]
-    async fn resumable_pty_survives_detach_double_disconnect_and_recovers_delta_tui_and_tombstone() {
+    async fn recv_resumable_snapshot(
+        ctrl_rx: &mut mpsc::UnboundedReceiver<Value>,
+        pty_rx: &mut mpsc::UnboundedReceiver<MeteredTerminalFrame>,
+        terminal_id: &str,
+        snapshot_seq: u64,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut index = 0;
+        let mut total = None;
+        // Keep the existing five-second receive deadline for the entire snapshot.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = recv_metered_until(ctrl_rx, pty_rx, |m| {
+                    m["terminalId"] == terminal_id
+                        && (m["type"] == "machine.terminal.snapshot"
+                            || m["type"] == "machine.terminal.error")
+                }).await;
+                assert_eq!(frame["type"], "machine.terminal.snapshot", "snapshot failed: {frame}");
+                assert_eq!(frame["seq"], snapshot_seq);
+                assert_eq!(frame["chunkIndex"], index);
+                let frame_total = frame["totalChunks"].as_u64().unwrap();
+                assert!(frame_total > 0 && frame_total <= MAX_SNAPSHOT_CHUNKS as u64);
+                assert_eq!(*total.get_or_insert(frame_total), frame_total);
+                bytes.extend(BASE64.decode(frame["data"].as_str().unwrap()).unwrap());
+                index += 1;
+                if index == frame_total {
+                    break;
+                }
+            }
+        }).await.expect("expected complete terminal snapshot");
+        bytes
+    }
+
+    // A resumable PTY intentionally outlives its transport. If a test assertion
+    // fails, explicitly close the session before dropping the test runtime.
+    // Otherwise the persistent reader/waiter can mask the original panic by
+    // preventing tokio from shutting down its blocking pool.
+    fn run_resumable_case(
+        mgr: &MachineTerminalManager,
+        case: impl std::future::Future<Output = ()>,
+    ) {
+        use futures_util::FutureExt;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (result, remaining) = runtime.block_on(async {
+            let result = std::panic::AssertUnwindSafe(case).catch_unwind().await;
+            let remaining = mgr.close_all("test_done").await;
+            (result, remaining)
+        });
+        if result.is_err() || remaining != 0 {
+            // Failure remains a failure; bound shutdown if a native PTY worker
+            // is itself stuck so CI can report the original assertion.
+            runtime.shutdown_timeout(Duration::from_secs(2));
+        } else {
+            drop(runtime);
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+        assert_eq!(remaining, 0, "test must release all PTY tasks");
+    }
+
+    #[test]
+    fn resumable_pty_survives_detach_double_disconnect_and_recovers_delta_tui_and_tombstone() {
         let mgr = MachineTerminalManager::with_replay_limits(
             64 * 1024,
             128 * 1024,
@@ -6737,6 +6801,10 @@ mod tests {
             16 * 1024,
             32 * 1024,
         );
+        run_resumable_case(&mgr, resumable_pty_survives_detach_double_disconnect_and_recovers_delta_tui_and_tombstone_case(&mgr));
+    }
+
+    async fn resumable_pty_survives_detach_double_disconnect_and_recovers_delta_tui_and_tombstone_case(mgr: &MachineTerminalManager) {
         let (ctrl1_tx, mut ctrl1_rx) = mpsc::unbounded_channel();
         let (pty1_tx, mut pty1_rx) = mpsc::unbounded_channel();
         let ws_buf1 = Arc::new(AtomicUsize::new(0));
@@ -6832,10 +6900,11 @@ mod tests {
 
         // Disconnect #1
         mgr.detach_transport("ws_disconnected").await;
+        drop(pty1_rx);
         assert_eq!(mgr.active_count().await, 1);
 
         // Wait for background child output while detached
-        wait_detached_output(&mgr, "res-1", "DETACH1_BG_OK", false).await;
+        wait_detached_output(mgr, "res-1", "DETACH1_BG_OK", false).await;
 
         // Pre-auth connect must NOT emit any frames before on_ws_authenticated
         let (ctrl2_tx, mut ctrl2_rx) = mpsc::unbounded_channel();
@@ -6936,7 +7005,7 @@ mod tests {
         .await;
 
         // Wait until TUI finished drawing while detached
-        wait_detached_output(&mgr, "res-1", "TUI_SURVIVED_REATTACH", true).await;
+        wait_detached_output(mgr, "res-1", "TUI_SURVIVED_REATTACH", true).await;
         assert!(
             mgr.total_replay_bytes() <= 32 * 1024,
             "replay bytes must remain strictly bounded ({})",
@@ -6963,11 +7032,7 @@ mod tests {
         assert_eq!(att2["replayMode"], "snapshot");
         let snap_seq = att2["snapshotSeq"].as_u64().unwrap();
 
-        let snap = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
-            m["type"] == "machine.terminal.snapshot"
-        })
-        .await;
-        let snap_bytes = BASE64.decode(snap["data"].as_str().unwrap()).unwrap();
+        let snap_bytes = recv_resumable_snapshot(&mut ctrl2_rx, &mut pty2_rx, "res-1", snap_seq).await;
         let snap_str = String::from_utf8_lossy(&snap_bytes);
         assert!(snap_str.contains("\x1b[?1049h"), "snapshot must preserve alt-screen mode");
         assert!(snap_str.contains("TUI_SURVIVED_REATTACH"), "snapshot must recover TUI text");
@@ -7077,8 +7142,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_cwd);
     }
 
-    #[tokio::test]
-    async fn resumable_pty_replay_backpressure_detaches_without_killing_pty() {
+    #[test]
+    fn resumable_pty_replay_backpressure_detaches_without_killing_pty() {
         let (session_limit, total_limit) = resumable_pressure_limits();
         let mgr = MachineTerminalManager::with_replay_limits(
             session_limit,
@@ -7087,6 +7152,10 @@ mod tests {
             16 * 1024,
             32 * 1024,
         );
+        run_resumable_case(&mgr, resumable_pty_replay_backpressure_detaches_without_killing_pty_case(&mgr, total_limit));
+    }
+
+    async fn resumable_pty_replay_backpressure_detaches_without_killing_pty_case(mgr: &MachineTerminalManager, total_limit: usize) {
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (pty_tx, mut pty_rx) = mpsc::unbounded_channel();
         let ws_buf = Arc::new(AtomicUsize::new(0));
@@ -7114,6 +7183,7 @@ mod tests {
         let pid = opened["pid"].as_u64().unwrap();
 
         mgr.detach_transport("browser_detached").await;
+        drop(pty_rx);
         mgr.dispatch(
             "machine.terminal.input",
             json!({
@@ -7125,7 +7195,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        wait_detached_output(&mgr, "res-bp", "BP_LINE_A_0123456789", false).await;
+        wait_detached_output(mgr, "res-bp", "BP_LINE_A_0123456789", false).await;
 
         // Re-auth with congested ws_buffered_bytes so metered replay hits Backpressure
         let (ctrl2_tx, mut ctrl2_rx) = mpsc::unbounded_channel();
@@ -7180,11 +7250,9 @@ mod tests {
         .await;
         let ok_open = recv_resumable_opened(&mut ctrl2_rx, &mut pty2_rx, "res-bp", "att-bp-ok").await;
         assert_eq!(ok_open["replayMode"], "snapshot");
-        let snap = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
-            m["type"] == "machine.terminal.snapshot"
-        })
-        .await;
-        let snap_text = String::from_utf8_lossy(&BASE64.decode(snap["data"].as_str().unwrap()).unwrap()).into_owned();
+        let snap_seq = ok_open["snapshotSeq"].as_u64().unwrap();
+        let snap_bytes = recv_resumable_snapshot(&mut ctrl2_rx, &mut pty2_rx, "res-bp", snap_seq).await;
+        let snap_text = String::from_utf8_lossy(&snap_bytes);
         assert!(snap_text.contains("BP_LINE_A_0123456789"));
 
         // Verify shell PID still alive & interactive
@@ -7214,11 +7282,10 @@ mod tests {
         .await
         .expect("interactive input after replay backpressure recovery");
 
-        mgr.close_all("test_done").await;
     }
 
-    #[tokio::test]
-    async fn resumable_pty_superseding_attach_ignores_stale_replay_worker_cleanup() {
+    #[test]
+    fn resumable_pty_superseding_attach_ignores_stale_replay_worker_cleanup() {
         // Use a long backpressure timeout so epoch 1's replay worker blocks inside reserve_or_wait
         // until woken/cancelled by epoch 2 attach, then let epoch 1 unwind AFTER epoch 2 is live.
         let (session_limit, total_limit) = resumable_pressure_limits();
@@ -7229,6 +7296,10 @@ mod tests {
             16 * 1024,
             32 * 1024,
         );
+        run_resumable_case(&mgr, resumable_pty_superseding_attach_ignores_stale_replay_worker_cleanup_case(&mgr, total_limit));
+    }
+
+    async fn resumable_pty_superseding_attach_ignores_stale_replay_worker_cleanup_case(mgr: &MachineTerminalManager, total_limit: usize) {
         let (ctrl1_tx, mut ctrl1_rx) = mpsc::unbounded_channel();
         let (pty1_tx, mut pty1_rx) = mpsc::unbounded_channel();
         let ws_buf1 = Arc::new(AtomicUsize::new(0));
@@ -7267,7 +7338,7 @@ mod tests {
             auth1_rx.clone(),
         )
         .await;
-        wait_detached_output(&mgr, "res-sup", "SUP_PRE_OUTPUT_0123456789", false).await;
+        wait_detached_output(mgr, "res-sup", "SUP_PRE_OUTPUT_0123456789", false).await;
 
         // Grab handle directly so we can inspect attached_flag and next_seq deterministically
         let handle = match mgr.sessions.lock().await.get("res-sup").cloned() {
@@ -7370,6 +7441,5 @@ mod tests {
         .await
         .expect("live PTY output continued cleanly after epoch 1 supersession");
 
-        mgr.close_all("test_done").await;
     }
 }
