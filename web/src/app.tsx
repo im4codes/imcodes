@@ -3350,9 +3350,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               setAuth((prev) => (prev && prev.userId === authState.userId && prev.baseUrl === authState.baseUrl ? prev : authState));
             } catch (err) {
               console.warn('[native] /me failed:', err);
-              if (err instanceof ApiError && err.status === 401) {
+              const isIdentityInvalidated = err instanceof ApiError && (
+                err.status === 401
+                || (err.status === 409 && (
+                  err.code === AUTH_IDENTITY_ERRORS.CHANGED
+                  || err.code === 'expected_user_id_mismatch'
+                  || err.body.includes(AUTH_IDENTITY_ERRORS.CHANGED)
+                  || err.body.includes('expected_user_id_mismatch')
+                ))
+                || (err.status === 403 && (
+                  err.body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED)
+                  || err.body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING)
+                ))
+              );
+              if (isIdentityInvalidated) {
                 if (!isCurrentAuthGeneration()) return;
-                await clearAuthState('native_startup_me_401', { credentialServerUrl: url });
+                await clearAuthState(
+                  err.status === 409 ? AUTH_IDENTITY_ERRORS.CHANGED : 'native_startup_me_401',
+                  { credentialServerUrl: url },
+                );
               } else {
                 if (!isCurrentAuthGeneration()) return;
                 const cachedAuthNow = authRef.current;
@@ -3778,17 +3794,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const expectedGen = authMutationGenerationRef.current;
       const expectedUserId = auth.userId;
       const expectedBaseUrl = auth.baseUrl;
+      const isCurrentContext = () => (
+        appMountedRef.current
+        && authMutationGenerationRef.current === expectedGen
+        && authRef.current?.userId === expectedUserId
+        && authRef.current?.baseUrl === expectedBaseUrl
+      );
       try {
-        await fetchMe({ expectedUserId, skipAuthExpired: true });
+        await fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext });
       } catch (err) {
-        if (
-          err instanceof ApiError
-          && err.status === 401
-          && appMountedRef.current
-          && authMutationGenerationRef.current === expectedGen
-          && authRef.current?.userId === expectedUserId
-          && authRef.current?.baseUrl === expectedBaseUrl
-        ) {
+        if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
           await clearAuthState(reason, { credentialServerUrl: expectedBaseUrl });
         }
       } finally {
@@ -4145,15 +4160,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const expectedGen = authMutationGenerationRef.current;
     const expectedUserId = auth.userId;
     const expectedBaseUrl = auth.baseUrl;
-    void fetchMe({ expectedUserId, skipAuthExpired: true }).catch(async (err) => {
-      if (
-        err instanceof ApiError
-        && err.status === 401
-        && appMountedRef.current
-        && authMutationGenerationRef.current === expectedGen
-        && authRef.current?.userId === expectedUserId
-        && authRef.current?.baseUrl === expectedBaseUrl
-      ) {
+    const isCurrentContext = () => (
+      appMountedRef.current
+      && authMutationGenerationRef.current === expectedGen
+      && authRef.current?.userId === expectedUserId
+      && authRef.current?.baseUrl === expectedBaseUrl
+    );
+    void fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext }).catch(async (err) => {
+      if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
         await clearAuthState('server_offline_verify_401', { credentialServerUrl: expectedBaseUrl });
       }
     });
@@ -6241,15 +6255,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const expectedGen = authMutationGenerationRef.current;
     const expectedUserId = auth.userId;
     const expectedBaseUrl = auth.baseUrl;
-    fetchMe({ expectedUserId, skipAuthExpired: true }).then((me) => {
-      if (
-        cancelled
-        || !appMountedRef.current
-        || authMutationGenerationRef.current !== expectedGen
-        || authRef.current?.userId !== expectedUserId
-        || authRef.current?.baseUrl !== expectedBaseUrl
-        || me.id !== expectedUserId
-      ) {
+    const isCurrentContext = () => (
+      !cancelled
+      && appMountedRef.current
+      && authMutationGenerationRef.current === expectedGen
+      && authRef.current?.userId === expectedUserId
+      && authRef.current?.baseUrl === expectedBaseUrl
+    );
+    fetchMe({ expectedUserId, shouldNotifyAuthExpired: isCurrentContext }).then((me) => {
+      if (!isCurrentContext() || me.id !== expectedUserId) {
         return;
       }
       setIsAdmin(me.is_admin);
@@ -6279,15 +6293,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         void refreshSavedAccounts();
       }
     }).catch((err) => {
-      if (
-        err instanceof ApiError
-        && err.status === 401
-        && !cancelled
-        && appMountedRef.current
-        && authMutationGenerationRef.current === expectedGen
-        && authRef.current?.userId === expectedUserId
-        && authRef.current?.baseUrl === expectedBaseUrl
-      ) {
+      if (err instanceof ApiError && err.status === 401 && isCurrentContext()) {
         void clearAuthState('me_profile_401', { credentialServerUrl: expectedBaseUrl });
       }
     });

@@ -1251,14 +1251,22 @@ type ApiRequestInit = RequestInit & {
   bearerToken?: string;
   expectedUserId?: string | null;
   skipAuthExpired?: boolean;
+  shouldNotifyAuthExpired?: () => boolean;
   accountUserId?: string | null;
 };
+
+function maybeNotifyAuthExpired(opts: ApiRequestInit, reason: string): void {
+  if (opts.skipAuthExpired) return;
+  if (opts.shouldNotifyAuthExpired && !opts.shouldNotifyAuthExpired()) return;
+  _onAuthExpired?.(reason);
+}
 
 async function rawFetch(path: string, opts: ApiRequestInit = {}, baseUrl = _baseUrl, cookieEpoch?: number): Promise<Response> {
   const {
     bearerToken,
     expectedUserId: explicitExpectedUserId,
     skipAuthExpired: _skipAuthExpired,
+    shouldNotifyAuthExpired: _shouldNotifyAuthExpired,
     accountUserId: _accountUserId,
     ...fetchOpts
   } = opts;
@@ -1540,6 +1548,7 @@ async function throw409ApiError(
   startAuthEpoch: number,
   explicitExpectedUserId?: string | null,
   cookieEpoch?: number,
+  opts: ApiRequestInit = {},
 ): Promise<never> {
   const body = await readResponseTextWithSignal(res, signal);
   throwIfAborted(signal);
@@ -1548,7 +1557,7 @@ async function throw409ApiError(
     throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
   }
   if (isAuthIdentityChangedBody(body)) {
-    _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
+    maybeNotifyAuthExpired(opts, AUTH_IDENTITY_ERRORS.CHANGED);
   }
   throw new ApiError(res.status, body);
 }
@@ -1960,7 +1969,7 @@ async function apiFetchInner<T = unknown>(
   assertCookieEpoch(cookieEpoch);
 
   if (res.status === 409) {
-    return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
+    return await throw409ApiError(res, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts);
   }
 
   if (res.status === 401) {
@@ -2014,7 +2023,7 @@ async function apiFetchInner<T = unknown>(
         throwIfAborted(opts.signal);
         assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts);
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
@@ -2033,7 +2042,7 @@ async function apiFetchInner<T = unknown>(
       }
       throwIfAborted(opts.signal);
       assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
-      _onAuthExpired?.(`401 on ${path} — bearer account verification failed`);
+      maybeNotifyAuthExpired(opts, `401 on ${path} — bearer account verification failed`);
       throw new ApiError(401, 'session_expired');
     }
 
@@ -2065,7 +2074,7 @@ async function apiFetchInner<T = unknown>(
         throwIfAborted(opts.signal);
         assertCookieEpoch(cookieEpoch);
         if (retryRes.status === 409) {
-          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
+          return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts);
         }
         if (!retryRes.ok) {
           const body = await readResponseTextWithSignal(retryRes, opts.signal);
@@ -2127,7 +2136,7 @@ async function apiFetchInner<T = unknown>(
             throw new ApiError(409, AUTH_IDENTITY_ERRORS.CHANGED);
           }
           if (body.includes(AUTH_IDENTITY_ERRORS.CHANGED)) {
-            _onAuthExpired?.(AUTH_IDENTITY_ERRORS.CHANGED);
+            maybeNotifyAuthExpired(opts, AUTH_IDENTITY_ERRORS.CHANGED);
           }
           throw new ApiError(retryRes.status, body);
         }
@@ -2149,7 +2158,7 @@ async function apiFetchInner<T = unknown>(
       throwIfAborted(opts.signal);
       assertSameRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, cookieEpoch);
       console.warn(`[auth] LOGOUT: refresh failed twice + /me failed for ${path}, triggering onAuthExpired`);
-      _onAuthExpired?.(`401 on ${path} — refresh failed twice`);
+      maybeNotifyAuthExpired(opts, `401 on ${path} — refresh failed twice`);
       throw new ApiError(401, 'session_expired');
     }
 
@@ -2179,7 +2188,7 @@ async function apiFetchInner<T = unknown>(
             throwIfAborted(opts.signal);
             assertCookieEpoch(cookieEpoch);
             if (retryRes.status === 409) {
-              return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch);
+              return await throw409ApiError(retryRes, opts.signal, startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId, cookieEpoch, opts);
             }
             if (!retryRes.ok) {
               const retryBody = await readResponseTextWithSignal(retryRes, opts.signal);
@@ -2214,7 +2223,7 @@ async function apiFetchInner<T = unknown>(
         && !isStaleRequestBinding(startBaseUrl, startExpectedUserId, startAuthEpoch, opts.expectedUserId)
         && (body.includes(AUTH_ERROR_CODES.ACCOUNT_DISABLED) || body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING))
       ) {
-        _onAuthExpired?.(body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING) ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
+        maybeNotifyAuthExpired(opts, body.includes(AUTH_ERROR_CODES.ACCOUNT_PENDING) ? AUTH_ERROR_CODES.ACCOUNT_PENDING : AUTH_ERROR_CODES.ACCOUNT_DISABLED);
       }
       throw new ApiError(403, body);
     }

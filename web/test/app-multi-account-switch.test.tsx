@@ -1280,4 +1280,251 @@ describe('App multi-account switching & isolation (Round 2 causal counterexample
       baseUrl: 'https://native.example',
     });
   });
+
+  it('cached native startup ignores 409 identity-changed from background /me while a same-server account switch is in progress', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    nativeState.serverUrl = 'https://native.example';
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      enterprise: null,
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+    });
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-b',
+      username: 'bob',
+      displayName: 'Bob',
+      enterprise: null,
+      apiKey: 'key-user-b',
+      keyId: 'kid-b',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({
+      userId: 'user-a',
+      baseUrl: 'https://native.example',
+    }));
+
+    let resolveStartupMe!: (res: Response) => void;
+    let startupSignal: AbortSignal | undefined;
+    let resolveUserBSwitchMe!: (res: Response) => void;
+
+    fetchMock.mockImplementation(async (url: string, req: { headers: Record<string, string>; raw?: RequestInit }) => {
+      const path = new URL(url, 'http://localhost').pathname;
+      const auth = req.headers['authorization'] ?? '';
+      if (path === '/api/auth/user/me') {
+        if (auth === 'Bearer key-user-b') {
+          return await new Promise<Response>((resolve) => {
+            resolveUserBSwitchMe = resolve;
+          });
+        }
+        if (req.raw?.signal) {
+          startupSignal = req.raw.signal;
+          return await new Promise<Response>((resolve) => {
+            resolveStartupMe = resolve;
+          });
+        }
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/server') {
+        if (auth === 'Bearer key-user-a') {
+          return makeJsonResponse({
+            servers: [{ id: 'srv-1', name: 'Srv A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }],
+          });
+        }
+        if (auth === 'Bearer key-user-b') {
+          return makeJsonResponse({
+            servers: [{ id: 'srv-b', name: 'Srv B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }],
+          });
+        }
+        return makeJsonResponse({ error: 'unauthorized' }, 401);
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_alice_brain',
+            project_name: 'AliceProj',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/alice',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_bob_brain',
+            project_name: 'BobProj',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/bob',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      return makeJsonResponse({ servers: [], sessions: [], subSessions: [], machines: [] });
+    });
+
+    const { AUTH_IDENTITY_ERRORS } = await import('../../shared/auth-identity.js');
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_alice_brain')).toBeTruthy());
+    await waitFor(() => expect(resolveStartupMe).toBeTypeOf('function'));
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+
+    fireEvent.click(screen.getAllByTestId('account-switcher-trigger')[0]!);
+    await waitFor(() => expect(screen.getAllByTestId('switch-account-user-b').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getAllByTestId('switch-account-user-b')[0]!);
+    await waitFor(() => expect(resolveUserBSwitchMe).toBeTypeOf('function'));
+
+    // Reject stale startup /me with authoritative 409 identity_changed while user-b switch is still in progress
+    expect(startupSignal?.aborted).toBe(false);
+    resolveStartupMe(makeJsonResponse({ error: AUTH_IDENTITY_ERRORS.CHANGED, code: AUTH_IDENTITY_ERRORS.CHANGED }, 409));
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(onAuthExpiredSpy).not.toHaveBeenCalled();
+    expect(screen.queryByText('login.passkey_signin')).toBeNull();
+    expect(await bio.getAuthKey('https://native.example')).toBe('key-user-a');
+
+    resolveUserBSwitchMe(makeJsonResponse({ id: 'user-b', username: 'bob', display_name: 'Bob', is_admin: false, has_password: true }));
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_bob_brain')).toBeTruthy());
+    expect(await bio.getActiveAccountId('https://native.example')).toBe('user-b');
+    expect(await bio.getAuthKey('https://native.example')).toBe('key-user-b');
+  });
+
+  it('cached native startup clears scoped credentials on current-generation 409 identity-changed instead of treating it as offline', async () => {
+    nativeState.isNative = true;
+    nativeState.platform = 'ios';
+    nativeState.serverUrl = 'https://native.example';
+
+    const bio = await import('../src/biometric-auth.js');
+    await bio.storeAccountCredentials({
+      serverUrl: 'https://native.example',
+      userId: 'user-a',
+      username: 'alice',
+      displayName: 'Alice',
+      enterprise: null,
+      apiKey: 'key-user-a',
+      keyId: 'kid-a',
+    });
+    await bio.switchActiveAccount('https://native.example', 'user-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({
+      userId: 'user-a',
+      baseUrl: 'https://native.example',
+    }));
+
+    const { AUTH_IDENTITY_ERRORS } = await import('../../shared/auth-identity.js');
+    fetchMock.mockImplementation(async (url: string, req: { raw?: RequestInit }) => {
+      const path = new URL(url, 'http://localhost').pathname;
+      if (path === '/api/auth/user/me') {
+        if (req.raw?.signal) {
+          return makeJsonResponse({ error: AUTH_IDENTITY_ERRORS.CHANGED, code: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+        }
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      return makeJsonResponse({ servers: [], sessions: [], subSessions: [], machines: [] });
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByText('login.passkey_signin')).toBeTruthy());
+    await waitFor(async () => {
+      expect(await bio.getAuthKey('https://native.example')).toBeNull();
+    });
+    expect(await bio.getAuthKeyId('https://native.example')).toBeNull();
+    expect(await bio.getActiveAccountId('https://native.example')).toBeNull();
+    expect(localStorage.getItem('rcc_auth')).toBeNull();
+  });
+
+  it('web profile fetchMe and visibility /me verify preserve login when transient 401 recovers via cookie refresh', async () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-a', baseUrl: 'http://localhost' }));
+
+    let meCall = 0;
+    let refreshCount = 0;
+    let visibilityStage = false;
+    let visibilityMeCalls = 0;
+
+    fetchMock.mockImplementation(async (url: string, req: { method: string }) => {
+      const path = new URL(url, 'http://localhost').pathname;
+      if (path === '/api/auth/refresh' && req.method === 'POST') {
+        refreshCount += 1;
+        return makeJsonResponse({ ok: true }, 200);
+      }
+      if (path === '/api/auth/user/me') {
+        meCall += 1;
+        if (visibilityStage) {
+          visibilityMeCalls += 1;
+          if (visibilityMeCalls === 1) {
+            return makeJsonResponse({ error: 'token_expired' }, 401);
+          }
+          return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+        }
+        // Fail the second /me (profile fetchMe) with a recoverable 401 that succeeds after refresh
+        if (meCall === 2) {
+          return makeJsonResponse({ error: 'token_expired' }, 401);
+        }
+        return makeJsonResponse({ id: 'user-a', username: 'alice', display_name: 'Alice', is_admin: false, has_password: true });
+      }
+      if (path === '/api/auth/accounts') {
+        return makeJsonResponse({
+          accounts: [{ userId: 'user-a', username: 'alice', displayName: 'Alice', enterprise: null, isActive: true }],
+        });
+      }
+      if (path === '/api/server') {
+        return makeJsonResponse({
+          servers: [{ id: 'srv-1', name: 'Server One', status: 'online', lastHeartbeatAt: Date.now(), createdAt: Date.now() }],
+        });
+      }
+      if (path === '/api/server/srv-1/sessions') {
+        return makeJsonResponse({
+          sessions: [{
+            name: 'deck_alpha_brain',
+            project_name: 'Alpha',
+            role: 'brain',
+            agent_type: 'claude-code-sdk',
+            state: 'idle',
+            project_dir: '/work/alpha',
+            runtime_type: 'transport',
+          }],
+        });
+      }
+      return makeJsonResponse({});
+    });
+
+    const { App } = await import('../src/app.js');
+    render(<App />);
+
+    await waitFor(() => expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy());
+    await waitFor(() => expect(screen.getAllByText('Alice').length).toBeGreaterThan(0));
+    expect(refreshCount).toBeGreaterThanOrEqual(1);
+    expect(onAuthExpiredSpy).not.toHaveBeenCalled();
+
+    // Trigger visibility return: verifyAuthStillValid hits 401 -> refresh -> 200 and keeps session alive
+    const refreshesBeforeVisibility = refreshCount;
+    visibilityStage = true;
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    await waitFor(() => expect(refreshCount).toBeGreaterThan(refreshesBeforeVisibility));
+    await waitFor(() => expect(visibilityMeCalls).toBeGreaterThanOrEqual(2));
+    expect(onAuthExpiredSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('session-pane-deck_alpha_brain')).toBeTruthy();
+    expect(JSON.parse(localStorage.getItem('rcc_auth') ?? '{}')).toEqual({
+      userId: 'user-a',
+      baseUrl: 'http://localhost',
+    });
+  });
 });
