@@ -205,34 +205,68 @@ jobs:
           if command -v tmux >/dev/null 2>&1; then
             exit 0
           fi
+          ATTEMPT_TIMEOUT_MS="${BREW_INSTALL_TIMEOUT_MS:-150000}"
           for attempt in 1 2 3; do
-            echo "Install tmux attempt ${attempt}/3 (150s timeout)..."
+            echo "Install tmux attempt ${attempt}/3 (${ATTEMPT_TIMEOUT_MS}ms timeout)..."
             if node -e '
               const { spawn } = require("node:child_process");
+              const timeoutMs = Number(process.env.BREW_INSTALL_TIMEOUT_MS || 150000);
+              const graceMs = Number(process.env.BREW_INSTALL_GRACE_MS || 5000);
               const child = spawn("brew", ["install", "tmux"], { stdio: "inherit", detached: true });
+              const pgid = child.pid;
               let timedOut = false;
+              let leaderExited = false;
+              let settled = false;
+              let graceTimer = null;
+              let pollTimer = null;
+              const groupAlive = () => {
+                if (!pgid) return false;
+                try { process.kill(-pgid, 0); return true; } catch (e) { return e && e.code === "EPERM"; }
+              };
+              const finishTimeout = () => {
+                if (settled) return;
+                settled = true;
+                if (graceTimer) clearTimeout(graceTimer);
+                if (pollTimer) clearInterval(pollTimer);
+                console.error("brew install tmux timed out after " + timeoutMs + "ms");
+                process.exit(124);
+              };
               const killer = setTimeout(() => {
                 timedOut = true;
-                try { process.kill(-child.pid, "SIGTERM"); } catch {}
-                setTimeout(() => { try { process.kill(-child.pid, "SIGKILL"); } catch {} }, 5000).unref();
-              }, 150000);
+                if (pgid) { try { process.kill(-pgid, "SIGTERM"); } catch {} }
+                pollTimer = setInterval(() => {
+                  if (leaderExited && !groupAlive()) finishTimeout();
+                }, 50);
+                graceTimer = setTimeout(() => {
+                  if (pgid) { try { process.kill(-pgid, "SIGKILL"); } catch {} }
+                  const deadline = Date.now() + 500;
+                  const waitDead = () => {
+                    if ((leaderExited && !groupAlive()) || Date.now() >= deadline) finishTimeout();
+                    else setTimeout(waitDead, 25);
+                  };
+                  waitDead();
+                }, graceMs);
+              }, timeoutMs);
               child.on("error", (err) => {
                 clearTimeout(killer);
+                if (graceTimer) clearTimeout(graceTimer);
+                if (pollTimer) clearInterval(pollTimer);
                 console.error(err);
                 process.exit(1);
               });
               child.on("exit", (code, sig) => {
-                clearTimeout(killer);
+                leaderExited = true;
                 if (timedOut) {
-                  console.error("brew install tmux timed out after 150s");
-                  process.exit(124);
+                  if (!groupAlive()) finishTimeout();
+                  return;
                 }
+                clearTimeout(killer);
                 process.exit(code ?? (sig ? 1 : 0));
               });
             '; then
               exit 0
             fi
-            [ "$attempt" -lt 3 ] && sleep $((attempt * 5))
+            [ "$attempt" -lt 3 ] && sleep "${BREW_RETRY_SLEEP_SECONDS:-$((attempt * 5))}"
           done
           exit 1
       - name: Prime tmux server

@@ -1,5 +1,5 @@
 import { execFile as execFileCb, execFileSync } from 'node:child_process';
-import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, globSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -300,7 +300,9 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(tmuxInstallStep.env?.HOMEBREW_NO_ENV_HINTS).toBe('1');
     const tmuxInstallRun = tmuxInstallStep.run ?? '';
     expect(tmuxInstallRun).toContain('command -v tmux >/dev/null 2>&1');
-    expect(tmuxInstallRun).toContain('process.kill(-child.pid');
+    expect(tmuxInstallRun).toContain('process.kill(-pgid, "SIGTERM")');
+    expect(tmuxInstallRun).toContain('process.kill(-pgid, "SIGKILL")');
+    expect(tmuxInstallRun).not.toMatch(/SIGKILL[\s\S]*\.unref\(\)/);
 
     // Sibling mobile-speech workflow triggers on speech paths for both push and pull_request.
     const mobileSpeech = parse(readFileSync('.github/workflows/mobile-speech.yml', 'utf8')) as {
@@ -637,6 +639,87 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
       expect(devAndroid.android_input_hash).toBe(androidShaHash);
     } finally {
       await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('kills stubborn descendants in the brew process group before retrying or failing, and exits 0 cleanly on success', async () => {
+    const tmuxStep = ci().jobs['macos-unit-tests']!.steps.find((s) => s.name === 'Install tmux')!;
+    const script = tmuxStep.run!;
+    const dir = mkdtempSync(join(tmpdir(), 'imcodes-brew-retry-'));
+    try {
+      const fakeBin = join(dir, 'bin');
+      mkdirSync(fakeBin, { recursive: true });
+      const sleepBin = ['/bin/sleep', '/usr/bin/sleep'].find((p) => {
+        try { execFileSync(p, ['0']); return true; } catch { return false; }
+      });
+      if (sleepBin) symlinkSync(sleepBin, join(fakeBin, 'sleep'));
+
+      const nodeDir = dirname(process.execPath);
+      const childPidFile = join(dir, 'descendant.pid');
+      const markerFile = join(dir, 'attempt-1.seen');
+
+      // Attempt 1 stalls and spawns a SIGTERM-ignoring descendant; leader exits on SIGTERM while
+      // descendant stays alive until SIGKILL. Attempt 2 exits 0 cleanly.
+      writeFileSync(join(fakeBin, 'brew'), [
+        '#!/bin/bash',
+        'if [ ! -e "$FAKE_MARKER" ]; then',
+        '  : > "$FAKE_MARKER"',
+        '  "$NODE_BIN" -e "process.on(\\"SIGTERM\\", () => {}); require(\\"fs\\").writeFileSync(process.env.FAKE_CHILD_PID, String(process.pid)); setInterval(() => {}, 1000);" &',
+        '  child_pid=$!',
+        '  trap "exit 0" TERM',
+        '  wait "$child_pid"',
+        '  exit 0',
+        'fi',
+        'exit 0',
+      ].join('\n'), { mode: 0o755 });
+
+      const env = {
+        HOME: dir,
+        PATH: `${fakeBin}:${nodeDir}`,
+        NODE_BIN: process.execPath,
+        FAKE_CHILD_PID: childPidFile,
+        FAKE_MARKER: markerFile,
+        BREW_INSTALL_TIMEOUT_MS: '300',
+        BREW_INSTALL_GRACE_MS: '150',
+        BREW_RETRY_SLEEP_SECONDS: '0',
+      };
+
+      const res = await execFile('/bin/bash', ['-e', '-c', script], { env, timeout: 10_000 });
+      expect(res.stdout).toContain('Install tmux attempt 1/3');
+      expect(res.stdout).toContain('Install tmux attempt 2/3');
+      expect(res.stderr).toContain('brew install tmux timed out after 300ms');
+
+      const childPid = Number(readFileSync(childPidFile, 'utf8').trim());
+      expect(childPid).toBeGreaterThan(0);
+      const stillAlive = (() => {
+        try { process.kill(childPid, 0); return true; } catch { return false; }
+      })();
+      expect(stillAlive).toBe(false);
+
+      // Exhausting all 3 stalled attempts returns bounded failure without leaking descendants.
+      const childPidFileFail = join(dir, 'descendant-fail.pid');
+      writeFileSync(join(fakeBin, 'brew'), [
+        '#!/bin/bash',
+        '"$NODE_BIN" -e "process.on(\\"SIGTERM\\", () => {}); require(\\"fs\\").writeFileSync(process.env.FAKE_CHILD_PID_FAIL, String(process.pid)); setInterval(() => {}, 1000);" &',
+        'child_pid=$!',
+        'trap "exit 0" TERM',
+        'wait "$child_pid"',
+      ].join('\n'), { mode: 0o755 });
+
+      const err = await execFile('/bin/bash', ['-e', '-c', script], {
+        env: { ...env, FAKE_CHILD_PID_FAIL: childPidFileFail },
+        timeout: 10_000,
+      }).catch((e: unknown) => e as { code?: number; stderr?: string });
+      expect(err.code).toBe(1);
+      expect(err.stderr).toContain('brew install tmux timed out after 300ms');
+      const leakedPid = Number(readFileSync(childPidFileFail, 'utf8').trim());
+      expect(leakedPid).toBeGreaterThan(0);
+      const failDescendantAlive = (() => {
+        try { process.kill(leakedPid, 0); return true; } catch { return false; }
+      })();
+      expect(failDescendantAlive).toBe(false);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
