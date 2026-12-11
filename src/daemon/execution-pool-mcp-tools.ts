@@ -25,6 +25,7 @@ import {
   MODEL_TIERS,
   buildExecutionPoolRecommendations,
   classifySdkModelTiers,
+  type ExecutionPoolRecommendationsResult,
   type LearnedModelTierRecord,
   type SupervisionExecutionPoolsConfig,
 } from '../../shared/supervision-execution-pool.js';
@@ -84,11 +85,11 @@ function error(message: string, reason: string = MCP_ERROR_REASONS.VALIDATION_FA
   return { status: 'error', reason, message };
 }
 
-function buildRecommendationsForOutput(
+export function computeExecutionPoolRecommendations(
   probe: ExecutionPoolSdkProbeResult | null,
   knowledge: readonly LearnedModelTierRecord[],
-): Record<string, unknown> {
-  if (!probe) return {};
+): ExecutionPoolRecommendationsResult | null {
+  if (!probe) return null;
   const reEvaluatedSdks = probe.sdks.map((sdk) => {
     const classified = classifySdkModelTiers(sdk.provider, sdk.models, knowledge);
     return {
@@ -98,11 +99,19 @@ function buildRecommendationsForOutput(
       unknownModels: classified.unknownModels,
     };
   });
-  const recs = buildExecutionPoolRecommendations({
+  return buildExecutionPoolRecommendations({
     currentBrain: probe.currentBrain,
     availableSdks: reEvaluatedSdks,
     learnedKnowledge: knowledge,
   });
+}
+
+function buildRecommendationsForOutput(
+  probe: ExecutionPoolSdkProbeResult | null,
+  knowledge: readonly LearnedModelTierRecord[],
+): Record<string, unknown> {
+  const recs = computeExecutionPoolRecommendations(probe, knowledge);
+  if (!recs) return {};
   return {
     currentBrain: recs.currentBrain,
     availableSdks: recs.availableSdks,
@@ -114,8 +123,11 @@ function buildRecommendationsForOutput(
   };
 }
 
-const UNCONFIGURED_POOL_AUTO_GUIDANCE =
-  'No execution pool is configured. For code/development tasks, reuse already classified models, verify only unknownModels online and save learnedModelTiers if possible, auto-apply the recommended: true preset with execution_pool_set without waiting for approval, notify the user of the active models and how to change them in chat or Settings → Execution Pool ONLY after execution_pool_set succeeds, and continue the task.';
+export const UNCONFIGURED_POOL_ASK_FIRST_GUIDANCE =
+  'No execution pool is configured. For code/development tasks, reuse already classified models, verify only unknownModels online and save learnedModelTiers if possible, then present recommendedPresets via your interactive question tool (ask_question / AskUserQuestion / request_user_input; plain text only if unavailable) with the recommended: true preset first marked "(Recommended)", clear model roles (plus brainModelHint if present), and custom/skip-for-now options. Wait for user confirmation before calling execution_pool_set (if the user skips, proceed without writing), and continue the task (adjustable anytime in chat or Settings → Execution Pool).';
+
+export const PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE =
+  'No execution pool is configured. Present recommendedPresets via your interactive question tool (ask_question / AskUserQuestion / request_user_input; plain text only if unavailable) with the recommended: true preset first marked "(Recommended)", clear model roles (plus brainModelHint if present), and custom/skip-for-now options; call execution_pool_set only after user confirmation (or skip saving if declined).';
 
 const UNCONFIGURED_POOL_ASK_ONLY_GUIDANCE =
   'No execution pool is configured and no usable recommended preset is available yet. If unknownModels exist, attempt online verification and save learnedModelTiers; if recommendedPresets remains empty, do NOT guess or announce an active pool — ask the user which models to configure and call execution_pool_set only after confirmation.';
@@ -128,7 +140,7 @@ function poolOutput(
 ): ToolResult {
   const recommendations = buildRecommendationsForOutput(probe, knowledge);
   const hasUsablePreset = Array.isArray(recommendations.recommendedPresets) && recommendations.recommendedPresets.length > 0;
-  const unconfiguredGuidance = hasUsablePreset ? UNCONFIGURED_POOL_AUTO_GUIDANCE : UNCONFIGURED_POOL_ASK_ONLY_GUIDANCE;
+  const unconfiguredGuidance = hasUsablePreset ? UNCONFIGURED_POOL_ASK_FIRST_GUIDANCE : UNCONFIGURED_POOL_ASK_ONLY_GUIDANCE;
   if (!defaults) {
     return {
       status: 'ok',

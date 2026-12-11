@@ -36,7 +36,11 @@ import { CROSS_PROJECT_FORCE_DESCRIPTION, CROSS_PROJECT_FORCE_FIELD } from '../.
 import { emitTaskPairDaemonEvent, taskPairService } from './task-pairs/service.js';
 import { isPairsEngineProject, isTaskPairsAvailable, projectBrainSession, projectOfSession, resolveTaskPairMaxConcurrency, taskPairSupervisionStatus } from './task-pairs/engine.js';
 import { taskPairAutomation } from './task-pairs/scheduler.js';
-import { describeExecutionSelection } from './task-pairs/pool.js';
+import { brainHasConfiguredPools, describeExecutionSelection } from './task-pairs/pool.js';
+import { computeExecutionPoolRecommendations, PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE } from './execution-pool-mcp-tools.js';
+import { loadModelTierKnowledge } from './model-tier-knowledge.js';
+import { probeExecutionPoolSdks } from './sdk-execution-pool-probe.js';
+import type { ExecutionPoolRecommendationPreset, LearnedModelTierRecord } from '../../shared/supervision-execution-pool.js';
 import { discardCreatedPairSessions, ensurePairSessions, type PairSessionCreateSpec } from './task-pairs/session-creation.js';
 import { defaultHasBoundRuntime, pairSessionNotLiveReason } from './supervision-auto-provision.js';
 import { runExclusive } from '../util/keyed-mutex.js';
@@ -566,6 +570,16 @@ export interface MemoryMcpToolDeps {
    * so this is the explicit belt-and-suspenders gate the spec requires.
    */
   nodeRole?: NodeRole;
+  /** Test seam for `pair_create` unconfigured execution-pool fallback recommendation. */
+  recommendExecutionPool?: (input: {
+    brain: string;
+    project: string;
+  }) => Promise<{ recommendedPresets: ExecutionPoolRecommendationPreset[]; brainModelHint?: string; guidance?: string } | null | undefined>
+    | { recommendedPresets: ExecutionPoolRecommendationPreset[]; brainModelHint?: string; guidance?: string }
+    | null
+    | undefined;
+  /** Test seam overriding the bounded timeout (ms) for `pair_create` fallback recommendation. */
+  recommendExecutionPoolTimeoutMs?: number;
 }
 
 /** One machine in the `list_machines` result (agent-facing, canonical-nodeId keyed). */
@@ -2008,9 +2022,50 @@ interface TrustedEnterpriseDelegationCreateContext {
   dispatchId: string;
 }
 
+const PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_TIMEOUT_MS = 2_000;
+
+export interface PairCreateExecutionPoolRecommendation {
+  configured: false;
+  recommendedPresets: ExecutionPoolRecommendationPreset[];
+  brainModelHint?: string;
+  guidance: string;
+}
+
+function withBoundedRecommendationTimeout<T>(work: () => Promise<T>, timeoutMs: number): Promise<T | null> {
+  if (!(timeoutMs > 0)) {
+    return Promise.resolve().then(work).catch(() => null);
+  }
+  return new Promise<T | null>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    }, timeoutMs);
+    timer.unref?.();
+    Promise.resolve()
+      .then(work)
+      .then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(null);
+        },
+      );
+  });
+}
+
 function createPairSupportHelpers(
   caller: McpRuntimeCaller,
   sendSessions: () => Promise<SessionRecord[]>,
+  deps: MemoryMcpToolDeps = {},
 ) {
   const pairCallerContext = async (): Promise<
     { status: 'ok'; project: string; sessions: SessionRecord[] } | { status: 'error'; result: ToolResult }
@@ -2342,13 +2397,74 @@ function createPairSupportHelpers(
       }
       const latest = store.getPair(context.project, taskId) ?? stored;
       const executionSelection = describeExecutionSelection(brainName, latest.state, { executorNamed: !!executorArg || !!executorModel, auditorNamed: !!auditorArg || !!auditorModel }, {}, ensured.created);
+      const executionPoolRecommendation = await resolvePairCreateExecutionPoolRecommendation({
+        brainName,
+        project: context.project,
+        trustedDelegation,
+        isUnauditedPairCreate,
+        workspaceRequest,
+        executorExplicit: Boolean(executorArg || executorModel || args.createExecutor !== undefined),
+        auditorExplicit: Boolean(auditorArg || auditorModel || args.createAuditor !== undefined),
+        getSessionRecord: (name) => getSession(name) ?? byName.get(name),
+        sessions: context.sessions,
+      });
       return {
         status: 'ok', taskId, idempotentReplay: false, created: transition.effect === 'created', state: latest.state.status,
         workspace: { requested: latest.state.workspaceKind ?? 'auto', note: taskPairWorkspaceCreateNote(latest.state.workspaceKind ?? 'auto') },
-        ...supervisionFields(context.project), executionSelection, deliveries,
+        ...supervisionFields(context.project), executionSelection,
+        ...(executionPoolRecommendation ? { executionPoolRecommendation } : {}),
+        deliveries,
       };
     });
   };
+
+  async function resolvePairCreateExecutionPoolRecommendation(input: {
+    brainName: string;
+    project: string;
+    trustedDelegation?: TrustedEnterpriseDelegationCreateContext;
+    isUnauditedPairCreate: boolean;
+    workspaceRequest: TaskPairWorkspaceRequest;
+    executorExplicit: boolean;
+    auditorExplicit: boolean;
+    getSessionRecord: (name: string) => SessionRecord | undefined;
+    sessions: SessionRecord[];
+  }): Promise<PairCreateExecutionPoolRecommendation | undefined> {
+    if (input.trustedDelegation) return undefined;
+    if (input.isUnauditedPairCreate || input.workspaceRequest === 'none') return undefined;
+    if (input.executorExplicit && input.auditorExplicit) return undefined;
+    if (brainHasConfiguredPools(input.brainName, { getSession: input.getSessionRecord })) return undefined;
+
+    const timeoutMs = deps.recommendExecutionPoolTimeoutMs ?? PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_TIMEOUT_MS;
+    const recommendation = await withBoundedRecommendationTimeout(async () => {
+      if (deps.recommendExecutionPool) {
+        return await deps.recommendExecutionPool({ brain: input.brainName, project: input.project });
+      }
+      const [probe, knowledge] = await Promise.all([
+        probeExecutionPoolSdks({
+          callerSessionName: input.brainName,
+          deps: {
+            listSessions: () => input.sessions,
+            getSession: input.getSessionRecord,
+          },
+        }),
+        Promise.resolve(loadModelTierKnowledge()),
+      ]);
+      return computeExecutionPoolRecommendations(probe, knowledge as readonly LearnedModelTierRecord[]);
+    }, timeoutMs);
+
+    if (!recommendation || !Array.isArray(recommendation.recommendedPresets) || recommendation.recommendedPresets.length === 0) {
+      return undefined;
+    }
+    const customGuidance = 'guidance' in recommendation && typeof recommendation.guidance === 'string' && recommendation.guidance.trim()
+      ? recommendation.guidance
+      : undefined;
+    return {
+      configured: false,
+      recommendedPresets: recommendation.recommendedPresets,
+      ...(recommendation.brainModelHint ? { brainModelHint: recommendation.brainModelHint } : {}),
+      guidance: customGuidance ?? PAIR_CREATE_EXECUTION_POOL_RECOMMENDATION_GUIDANCE,
+    };
+  }
 
   return {
     pairCallerContext,
@@ -2389,7 +2505,7 @@ export async function createTrustedEnterpriseDelegationPair(
     return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'dispatchId is required');
   }
   const sendSessions = createSendSessionsLoader(caller, deps);
-  const { executePairCreate } = createPairSupportHelpers(caller, sendSessions);
+  const { executePairCreate } = createPairSupportHelpers(caller, sendSessions, deps);
   return executePairCreate(
     {
       title: input.title,
@@ -2430,7 +2546,7 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
     openPairReuseError,
     deliverStructuredPairBriefs,
     executePairCreate,
-  } = createPairSupportHelpers(caller, sendSessions);
+  } = createPairSupportHelpers(caller, sendSessions, deps);
   const sendDepsWithSessions = (sessions: SessionRecord[], extra: Partial<SendToolDeps> = {}): SendToolDeps => ({
     hasLiveRuntime: defaultHasBoundRuntime,
     ...deps.sendDeps,

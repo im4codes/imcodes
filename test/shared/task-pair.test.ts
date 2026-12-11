@@ -1038,7 +1038,7 @@ describe('pair contract consistency regressions', () => {
     expect(mcpRejected.pair?.capCounts.policy_rejection).toBeUndefined();
   });
 
-  it('includes unconfigured execution pool auto-config, known reuse, unknown research, and empty-preset ask-user boundary in Brain contract', () => {
+  it('includes unconfigured execution pool interactive confirmation, known reuse, unknown research, pair_create fallback, and empty-preset ask-user boundary in Brain contract', () => {
     const contract = buildTaskPairMarkerContract();
     expect(contract).toContain(TASK_PAIR_UNCONFIGURED_POOL_RECOMMENDATION_RULE);
     expect(contract).toContain('execution_pool_get');
@@ -1047,8 +1047,15 @@ describe('pair contract consistency regressions', () => {
     expect(contract).toContain('unknownModels');
     expect(contract).toContain('search_web');
     expect(contract).toContain('recommended: true');
+    expect(contract).toContain('"(Recommended)"');
+    expect(contract).toContain('ask_question');
+    expect(contract).toContain('AskUserQuestion');
+    expect(contract).toContain('request_user_input');
+    expect(contract).toContain('executionPoolRecommendation');
     expect(contract).toContain('recommendedPresets is empty');
     expect(contract).toContain('Settings → Execution Pool');
+    expect(contract).not.toContain('without blocking to ask first');
+    expect(contract).not.toContain('without waiting for approval');
   });
 
   it('publishes the auditor scope boundary rule cleanly in TASK_PAIR_CONTRACT_ID without overriding security or pool constraints', () => {

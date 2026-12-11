@@ -1871,4 +1871,220 @@ describe('pair MCP projections', () => {
     }
   });
 
+  it('attaches executionPoolRecommendation on unconfigured auto-pick coding pair_create and omits it on configured/unaudited/workspace=none/explicit overrides or probe failure/timeout', async () => {
+    const previousEngine = process.env.IMCODES_SUPERVISION_ENGINE;
+    process.env.IMCODES_SUPERVISION_ENGINE = 'pairs';
+    setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+    setTaskPairDeliveryDepsForTests({ send: async () => undefined });
+    const execRec = { ...session(EXEC, 'w1'), parentSession: BRAIN, agentType: 'claude-code-sdk', activeModel: 'sonnet' };
+    const audRec = { ...session(AUD, 'w2'), parentSession: BRAIN, agentType: 'claude-code-sdk', activeModel: 'sonnet' };
+    const execCfg = {
+      capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:sonnet',
+      agentType: 'claude-code-sdk',
+      runtimeType: 'transport' as const,
+      providerFamily: 'anthropic',
+      model: 'sonnet',
+      role: 'both' as const,
+    };
+    const configuredSnapshot = normalizeSessionSupervisionSnapshot({
+      mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: { configs: [execCfg], controls: { leaseMs: 1_800_000, maxSpawned: 2, changeBudget: 200, maxConcurrency: 4, auditHeadroomPerProviderFamily: 1 } },
+        economyTaskPool: { configs: [], controls: { leaseMs: 900_000, maxSpawned: 2, changeBudget: 40, maxConcurrency: 4, auditHeadroomPerProviderFamily: 1 } },
+      },
+    });
+    const presetFixture = [
+      {
+        id: 'balanced_cross_vendor',
+        recommended: true,
+        label: 'Cross-Vendor Balanced (claude-code-sdk sonnet + codex-sdk gpt-5.4)',
+        description: 'Recommend balanced cross-vendor executor and auditor.',
+        primaryEntries: [
+          { provider: 'claude-code-sdk', model: 'sonnet', role: 'executor' as const, enabled: true },
+          { provider: 'codex-sdk', model: 'gpt-5.4', role: 'auditor' as const, enabled: true },
+        ],
+        economyEntries: [
+          { provider: 'claude-code-sdk', model: 'haiku', role: 'both' as const, enabled: true },
+        ],
+        autoPairingEnabled: true,
+        auditByDefault: true,
+      },
+    ];
+
+    try {
+      // 1. Unconfigured coding auto-pick pair_create attaches executionPoolRecommendation with presets + guidance + brainModelHint
+      const unconfiguredBrain: SessionRecord = {
+        ...session(BRAIN, 'brain'),
+        agentType: 'claude-code-sdk',
+        activeModel: 'haiku',
+      };
+      upsertSession(unconfiguredBrain);
+      upsertSession(execRec);
+      upsertSession(audRec);
+      let recommendCalls = 0;
+      const handlersUnconfigured = createMemoryMcpToolHandlers(caller, {
+        sendDeps: { listSessions: () => [unconfiguredBrain, execRec, audRec] },
+        recommendExecutionPool: () => {
+          recommendCalls += 1;
+          return {
+            recommendedPresets: presetFixture,
+            brainModelHint: 'Brain currently runs economy model haiku; consider switching Brain to a stronger model.',
+          };
+        },
+      });
+      const autoPickRes = await handlersUnconfigured[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Unconfigured auto pick',
+        brief: '## Goal\nFix bug\n## Acceptance\n- [ ][ ] 1. Verify\n',
+        idempotencyKey: 'rec-unconfigured-1',
+      });
+      expect(recommendCalls).toBe(1);
+      expect(autoPickRes).toMatchObject({
+        status: 'ok',
+        created: true,
+        executionPoolRecommendation: {
+          configured: false,
+          recommendedPresets: presetFixture,
+          brainModelHint: expect.stringContaining('haiku'),
+          guidance: expect.stringContaining('ask_question'),
+        },
+      });
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('(Recommended)');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('execution_pool_set');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).not.toContain('without waiting for approval');
+
+      // 2. Boundary: auditor="none" does NOT invoke or attach recommendation
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const noAuditRes = await handlersUnconfigured[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Unaudited task',
+        brief: '## Goal\nReport only\n',
+        auditor: 'none',
+        idempotencyKey: 'rec-no-audit-1',
+      });
+      expect(noAuditRes).toMatchObject({ status: 'ok', created: true });
+      expect(noAuditRes).not.toHaveProperty('executionPoolRecommendation');
+      expect(recommendCalls).toBe(1);
+
+      // 3. Boundary: workspace="none" does NOT invoke or attach recommendation
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const noWorkspaceRes = await handlersUnconfigured[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Remote research',
+        brief: '## Goal\nMeasure remote\n## Acceptance\n- [ ][ ] 1. Measure\n',
+        workspace: 'none',
+        idempotencyKey: 'rec-no-ws-1',
+      });
+      expect(noWorkspaceRes).toMatchObject({ status: 'ok', created: true });
+      expect(noWorkspaceRes).not.toHaveProperty('executionPoolRecommendation');
+      expect(recommendCalls).toBe(1);
+
+      // 4. Boundary: explicit executor/auditor or explicit executorModel/auditorModel overrides do NOT invoke or attach recommendation
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const explicitRes = await handlersUnconfigured[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Explicit participants',
+        brief: '## Goal\nExplicit pair\n## Acceptance\n- [ ][ ] 1. Done\n',
+        executor: EXEC,
+        auditor: AUD,
+        idempotencyKey: 'rec-explicit-1',
+      });
+      expect(explicitRes).toMatchObject({ status: 'ok', created: true });
+      expect(explicitRes).not.toHaveProperty('executionPoolRecommendation');
+      expect(recommendCalls).toBe(1);
+
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const explicitModelRes = await handlersUnconfigured[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Explicit models',
+        brief: '## Goal\nExplicit model pair\n## Acceptance\n- [ ][ ] 1. Done\n',
+        executorModel: 'sonnet',
+        auditorModel: 'sonnet',
+        idempotencyKey: 'rec-explicit-model-1',
+      });
+      expect(explicitModelRes).toMatchObject({ status: 'ok', created: true });
+      expect(explicitModelRes).not.toHaveProperty('executionPoolRecommendation');
+      expect(recommendCalls).toBe(1);
+
+      // 5. Boundary: probe error, timeout, or empty presets silently degrade and NEVER block pair_create
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const throwingHandlers = createMemoryMcpToolHandlers(caller, {
+        sendDeps: { listSessions: () => [unconfiguredBrain, execRec, audRec] },
+        recommendExecutionPool: () => { throw new Error('probe boom'); },
+      });
+      const throwRes = await throwingHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Probe throws',
+        brief: '## Goal\nResilient create\n## Acceptance\n- [ ][ ] 1. Pass\n',
+        idempotencyKey: 'rec-throw-1',
+      });
+      expect(throwRes).toMatchObject({ status: 'ok', created: true });
+      expect(throwRes).not.toHaveProperty('executionPoolRecommendation');
+
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const timeoutHandlers = createMemoryMcpToolHandlers(caller, {
+        sendDeps: { listSessions: () => [unconfiguredBrain, execRec, audRec] },
+        recommendExecutionPoolTimeoutMs: 15,
+        recommendExecutionPool: () => new Promise(() => {}),
+      });
+      const timeoutRes = await timeoutHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Probe times out',
+        brief: '## Goal\nBounded create\n## Acceptance\n- [ ][ ] 1. Pass\n',
+        idempotencyKey: 'rec-timeout-1',
+      });
+      expect(timeoutRes).toMatchObject({ status: 'ok', created: true });
+      expect(timeoutRes).not.toHaveProperty('executionPoolRecommendation');
+
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const emptyHandlers = createMemoryMcpToolHandlers(caller, {
+        sendDeps: { listSessions: () => [unconfiguredBrain, execRec, audRec] },
+        recommendExecutionPool: () => ({ recommendedPresets: [] }),
+      });
+      const emptyRes = await emptyHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Empty presets',
+        brief: '## Goal\nNo presets\n## Acceptance\n- [ ][ ] 1. Pass\n',
+        idempotencyKey: 'rec-empty-1',
+      });
+      expect(emptyRes).toMatchObject({ status: 'ok', created: true });
+      expect(emptyRes).not.toHaveProperty('executionPoolRecommendation');
+
+      // 6. Default production probe path (without test seam) never throws or blocks pair_create
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const defaultHandlers = createMemoryMcpToolHandlers(caller, {
+        sendDeps: { listSessions: () => [unconfiguredBrain, execRec, audRec] },
+      });
+      const defaultRes = await defaultHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Default probe path',
+        brief: '## Goal\nDefault create\n## Acceptance\n- [ ][ ] 1. Pass\n',
+        idempotencyKey: 'rec-default-1',
+      });
+      expect(defaultRes).toMatchObject({ status: 'ok', created: true });
+
+      // 7. Boundary: configured execution pool NEVER invokes or attaches recommendation
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const configuredBrain: SessionRecord = {
+        ...unconfiguredBrain,
+        transportConfig: { supervision: configuredSnapshot },
+      };
+      upsertSession(configuredBrain);
+      const configuredHandlers = createMemoryMcpToolHandlers(caller, {
+        sendDeps: { listSessions: () => [configuredBrain, execRec, audRec] },
+        recommendExecutionPool: () => {
+          recommendCalls += 1;
+          return { recommendedPresets: presetFixture };
+        },
+      });
+      const configuredRes = await configuredHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Configured pool task',
+        brief: '## Goal\nUse configured pool\n## Acceptance\n- [ ][ ] 1. Done\n',
+        idempotencyKey: 'rec-configured-1',
+      });
+      expect(configuredRes).toMatchObject({ status: 'ok', created: true });
+      expect(configuredRes).not.toHaveProperty('executionPoolRecommendation');
+      expect(recommendCalls).toBe(1);
+    } finally {
+      await taskPairService.waitForIdle();
+      setTaskPairDeliveryDepsForTests(undefined);
+      setTaskPairStoreForTests(undefined);
+      removeSession(BRAIN); removeSession(EXEC); removeSession(AUD);
+      if (previousEngine === undefined) delete process.env.IMCODES_SUPERVISION_ENGINE;
+      else process.env.IMCODES_SUPERVISION_ENGINE = previousEngine;
+    }
+  });
+
 });

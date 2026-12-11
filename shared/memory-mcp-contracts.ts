@@ -1037,6 +1037,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       taskId: stringSchema('Created task id.'),
       state: stringSchema('Pair state.'),
       executionSelection: { type: 'object' },
+      executionPoolRecommendation: { type: 'object' },
       deliveries: { type: 'array', items: { type: 'object' } },
     }),
   },

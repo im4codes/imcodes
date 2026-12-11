@@ -239,7 +239,7 @@ describe('execution pool MCP tools', () => {
       unknownModels: [],
     });
 
-    // 3. New handler instance reloads persisted knowledge from disk and surfaces newly learned models in presets
+    // 3. New handler instance reloads persisted knowledge from disk and surfaces newly learned models in presets with interactive ask-first guidance
     const reloadedGet = await makeHandlers().execution_pool_get();
     expect(reloadedGet).toMatchObject({
       status: 'ok',
@@ -259,6 +259,11 @@ describe('execution pool MCP tools', () => {
         }),
       ]),
     });
+    expect(String(reloadedGet.askUser)).toContain('ask_question');
+    expect(String(reloadedGet.askUser)).toContain('(Recommended)');
+    expect(String(reloadedGet.askUser)).toContain('Wait for user confirmation before calling execution_pool_set');
+    expect(String(reloadedGet.askUser)).not.toContain('without waiting for approval');
+    expect(String(reloadedGet.askUser)).not.toContain('without blocking to ask first');
 
     // 4. Atomic batch write of primaryEntries + economyEntries accepts completely new/unknown model IDs
     const batchResult = await makeHandlers().execution_pool_set({
