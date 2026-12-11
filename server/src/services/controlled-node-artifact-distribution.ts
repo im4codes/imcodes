@@ -396,6 +396,16 @@ async function fetchCachedR2Json<T>(
       controller.abort();
     }, R2_MANIFEST_FETCH_TIMEOUT_MS);
     const miss = (reason: string, httpStatus?: number): R2JsonFetchResult<T> => {
+      if (
+        httpStatus !== 404
+        && reason !== 'invalid_manifest'
+        && reason !== 'invalid_size'
+        && cached?.result.status === 'ok'
+      ) {
+        logger.warn({ namespace, channel, reason, httpStatus }, 'R2 release manifest refresh failed; serving stale cached manifest');
+        setCachedR2Json(cacheKey, cached.result, R2_MANIFEST_CACHE_ERROR_TTL_MS);
+        return cached.result as R2JsonFetchResult<T>;
+      }
       logger.warn({ namespace, channel, reason, httpStatus }, 'R2 release manifest unavailable');
       const result: R2JsonFetchResult<T> = { status: httpStatus === 404 ? 'not_found' : 'error', data: null };
       setCachedR2Json(cacheKey, result, R2_MANIFEST_CACHE_ERROR_TTL_MS);
@@ -420,7 +430,13 @@ async function fetchCachedR2Json<T>(
       const rawText = await response.text();
       const actualBytes = Buffer.byteLength(rawText, 'utf8');
       if (actualBytes <= 0 || actualBytes > MAX_MANIFEST_BYTES) return miss('invalid_size');
-      const parsed = parse(JSON.parse(rawText) as unknown);
+      let json: unknown;
+      try {
+        json = JSON.parse(rawText) as unknown;
+      } catch {
+        return miss('invalid_manifest');
+      }
+      const parsed = parse(json);
       if (!parsed) return miss('invalid_manifest');
       const hit: R2JsonFetchResult<T> = { status: 'ok', data: parsed };
       setCachedR2Json(cacheKey, hit, R2_MANIFEST_CACHE_HIT_TTL_MS);

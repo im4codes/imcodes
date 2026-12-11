@@ -10,6 +10,7 @@ import {
   type ClientDownloadResolveResponse,
 } from '../../../shared/client-downloads.js';
 import {
+  ANDROID_RELEASE_MANIFEST_FILENAME,
   extractArtifactDistributionEnv,
   fetchAndroidReleaseManifest,
   loadReleaseArtifactsManifest,
@@ -131,13 +132,33 @@ export function createDownloadsRoutes(
     const manifest = dir ? await loadReleaseArtifactsManifest(dir) : null;
     const serverChannel: ArtifactReleaseChannel = resolveArtifactChannel(manifest?.version);
     const channel: ArtifactReleaseChannel = channelQuery.channel ?? serverChannel;
+    c.header('X-IMCodes-Release-Channel', channel);
 
     const resolved = await fetchAndroidReleaseManifest(env, channel, channelQuery.channel);
     if (resolved.status === 'not_found') {
       return c.json({ error: 'not_found' }, 404);
     }
     if (resolved.status !== 'ok') {
-      return c.json({ error: 'manifest_unavailable' }, 503);
+      const rawFallback = resolveR2ObjectUrl(
+        env,
+        `${channel}/android/${ANDROID_RELEASE_MANIFEST_FILENAME}`,
+      );
+      let fallbackManifestUrl: string | undefined;
+      if (rawFallback) {
+        try {
+          const parsed = new URL(rawFallback);
+          if (parsed.protocol === 'https:' && !parsed.username && !parsed.password) {
+            fallbackManifestUrl = parsed.toString();
+          }
+        } catch {
+          // Omit malformed fallback URLs.
+        }
+      }
+      return c.json({
+        error: 'manifest_unavailable',
+        channel,
+        ...(fallbackManifestUrl ? { fallbackManifestUrl } : {}),
+      }, 503);
     }
     return c.json(resolved.manifest, 200);
   });

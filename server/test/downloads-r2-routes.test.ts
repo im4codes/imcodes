@@ -893,6 +893,7 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     const devRes = await app.request('/api/downloads/android/manifest');
     expect(devRes.status).toBe(200);
     expect(devRes.headers.get('cache-control')).toBe('private, no-store');
+    expect(devRes.headers.get('x-imcodes-release-channel')).toBe('dev');
     expect(await devRes.json()).toEqual({
       schemaVersion: 1,
       version: '1.2',
@@ -951,17 +952,70 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     const badRes = await app.request('/api/downloads/android/manifest?channel=nightly');
     expect(badRes.status).toBe(400);
 
-    // R2 disabled -> safe 503
+    // R2 disabled -> safe 503 with channel, without fallbackManifestUrl
     const disabledApp = makeApp({ USE_R2_ARTIFACT: 'false' });
     const disabledRes = await disabledApp.request('/api/downloads/android/manifest');
     expect(disabledRes.status).toBe(503);
-    expect(await disabledRes.json()).toEqual({ error: 'manifest_unavailable' });
+    expect(await disabledRes.json()).toEqual({ error: 'manifest_unavailable', channel: 'dev' });
 
-    // Malformed upstream manifest -> safe 503 without leaking details
+    // Malformed upstream manifest -> safe 503 including channel + fallbackManifestUrl without leaking details
     setR2ManifestFetchForTests(async () => new Response('{invalid', { status: 200 }));
     const malformedRes = await app.request('/api/downloads/android/manifest?channel=master');
     expect(malformedRes.status).toBe(503);
-    expect(await malformedRes.json()).toEqual({ error: 'manifest_unavailable' });
+    expect(await malformedRes.json()).toEqual({
+      error: 'manifest_unavailable',
+      channel: 'master',
+      fallbackManifestUrl: 'https://cdn.imcodes.example/releases/master/android/latest.json',
+    });
+
+    // Upstream timeout with default dl.im.codes base URL -> 503 with channel + https://dl.im.codes fallbackManifestUrl
+    const defaultR2App = new Hono<{ Bindings: Env }>();
+    defaultR2App.use('*', async (c, next) => {
+      (c as unknown as { env: Record<string, unknown> }).env = {};
+      await next();
+    });
+    defaultR2App.route('/api/downloads', createDownloadsRoutes(() => dir));
+    setR2ManifestFetchForTests(async () => {
+      throw new Error('connect ETIMEDOUT');
+    });
+    const timeoutRes = await defaultR2App.request('/api/downloads/android/manifest');
+    expect(timeoutRes.status).toBe(503);
+    expect(await timeoutRes.json()).toEqual({
+      error: 'manifest_unavailable',
+      channel: 'dev',
+      fallbackManifestUrl: 'https://dl.im.codes/dev/android/latest.json',
+    });
+
+    // Stale-while-error: expired cached ok manifest serves stale on network/timeout error, but 404 still returns 404
+    vi.useFakeTimers();
+    let mode: 'ok' | 'timeout' | 'not_found' = 'ok';
+    setR2ManifestFetchForTests(async () => {
+      if (mode === 'timeout') throw new Error('ETIMEDOUT');
+      if (mode === 'not_found') return new Response('missing', { status: 404 });
+      return new Response(JSON.stringify({
+        schemaVersion: 1,
+        tag: 'android-dev-stale',
+        version: '1.3',
+        versionCode: 6,
+        updatedAt: '2026-12-03T10:00:00.000Z',
+        files: {
+          withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: withFcmHash, sizeBytes: 123456 },
+          withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: withoutFcmHash, sizeBytes: 234567 },
+        },
+      }), { status: 200 });
+    });
+    expect((await defaultR2App.request('/api/downloads/android/manifest?channel=dev')).status).toBe(200);
+    await vi.advanceTimersByTimeAsync(61_000);
+    mode = 'timeout';
+    const staleRes = await defaultR2App.request('/api/downloads/android/manifest?channel=dev');
+    expect(staleRes.status).toBe(200);
+    expect((await staleRes.json()).version).toBe('1.3');
+    await vi.advanceTimersByTimeAsync(16_000);
+    mode = 'not_found';
+    const staleClearedOn404 = await defaultR2App.request('/api/downloads/android/manifest?channel=dev');
+    expect(staleClearedOn404.status).toBe(404);
+    expect(await staleClearedOn404.json()).toEqual({ error: 'not_found' });
+    vi.useRealTimers();
 
     // Missing upstream manifest (404) -> 404
     setR2ManifestFetchForTests(async () => new Response('not found', { status: 404 }));

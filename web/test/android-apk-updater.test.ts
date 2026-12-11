@@ -16,6 +16,7 @@ import {
   type AndroidApkDownloadProgress,
   type AndroidApkUpdaterPlugin,
 } from '../src/android-apk-updater.js';
+import { getServerUrl } from '../src/native.js';
 
 const WITH_FCM_SHA = 'a'.repeat(64);
 const WITHOUT_FCM_SHA = 'b'.repeat(64);
@@ -476,5 +477,322 @@ describe('android-apk-updater', () => {
     const errorState = await startAndroidApkDownload();
     expect(errorState.state).toBe('error');
     expect(errorState.error).toBe('sha256_mismatch');
+  });
+
+  it('falls back to safe HTTPS fallbackManifestUrl on HTTP 503, parses R2 latest.json files, and completes download with SHA-256 verification', async () => {
+    setAndroidBridge(true);
+    const downloadApk = vi.fn(async (opts: { url: string; expectedSha256: string; expectedSizeBytes: number; version?: string }) => ({
+      filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.3.apk',
+      sha256: opts.expectedSha256,
+      sizeBytes: opts.expectedSizeBytes,
+    }));
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+      }),
+      downloadApk,
+      cancelDownload: vi.fn(async () => ({ cancelled: false })),
+      installDownloadedApk: async () => ({ status: 'installer_launched' }),
+      addListener: async () => ({ remove: async () => {} }),
+    });
+
+    const requestedUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      requestedUrls.push(url);
+      if (url === 'https://srv.imcodes.example/api/downloads/android/manifest') {
+        return new Response(JSON.stringify({
+          error: 'manifest_unavailable',
+          channel: 'dev',
+          fallbackManifestUrl: 'https://dl.im.codes/dev/android/latest.json',
+        }), { status: 503, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === 'https://dl.im.codes/dev/android/latest.json') {
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-dev-v1.3',
+          version: '1.3',
+          versionCode: 5,
+          updatedAt: '2026-12-11T00:00:00Z',
+          files: {
+            withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: WITH_FCM_SHA, sizeBytes: 12_345 },
+            withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: WITHOUT_FCM_SHA, sizeBytes: 11_111 },
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === 'https://srv.imcodes.example/api/downloads/latest/android-with-fcm?channel=dev&resolve=json') {
+        return new Response(JSON.stringify({
+          ok: true,
+          mode: 'redirect',
+          url: 'https://dl.im.codes/dev/android/imcodes-with-fcm-latest.apk',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }));
+
+    const checked = await checkForAndroidApkUpdates();
+    expect(checked.state).toBe('available');
+    expect(checked.availableVersion).toBe('1.3');
+    expect(checked.availableVersionCode).toBe(5);
+    expect(requestedUrls).toEqual([
+      'https://srv.imcodes.example/api/downloads/android/manifest',
+      'https://dl.im.codes/dev/android/latest.json',
+    ]);
+
+    const done = await startAndroidApkDownload();
+    expect(done.state).toBe('downloaded');
+    expect(downloadApk).toHaveBeenCalledWith({
+      url: 'https://dl.im.codes/dev/android/imcodes-with-fcm-latest.apk',
+      expectedSha256: WITH_FCM_SHA,
+      expectedSizeBytes: 12_345,
+      version: '1.3',
+    });
+  });
+
+  it('rejects unsafe fallbackManifestUrl values, malformed R2 fallback payloads, 404 fallbacks, and both-failed fallback checks cleanly', async () => {
+    setAndroidBridge(true);
+    setAndroidApkUpdaterPluginForTests({
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: '1.1',
+        flavor: 'withoutFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+      }),
+      downloadApk: vi.fn(),
+      cancelDownload: vi.fn(async () => ({ cancelled: false })),
+      installDownloadedApk: async () => ({ status: 'installer_launched' }),
+      addListener: async () => ({ remove: async () => {} }),
+    });
+
+    // 1. Unsafe fallback URLs (http, untrusted host, credentialed URL) MUST NOT be fetched
+    for (const unsafeUrl of [
+      'http://dl.im.codes/dev/android/latest.json',
+      'https://evil.example/dev/android/latest.json',
+      'https://user:pass@dl.im.codes/dev/android/latest.json',
+    ]) {
+      const fetchSpy = vi.fn(async () => new Response(JSON.stringify({
+        error: 'manifest_unavailable',
+        channel: 'dev',
+        fallbackManifestUrl: unsafeUrl,
+      }), { status: 503, headers: { 'content-type': 'application/json' } }));
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const res = await checkForAndroidApkUpdates({ force: true });
+      expect(res.state).toBe('error');
+      expect(res.error).toBe('HTTP 503');
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // 2. 404 never triggers fallback even if a body contains fallbackManifestUrl
+    const notFoundFetch = vi.fn(async () => new Response(JSON.stringify({
+      error: 'not_found',
+      fallbackManifestUrl: 'https://dl.im.codes/dev/android/latest.json',
+    }), { status: 404, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', notFoundFetch);
+    const res404 = await checkForAndroidApkUpdates({ force: true });
+    expect(res404.state).toBe('error');
+    expect(res404.error).toBe('HTTP 404');
+    expect(notFoundFetch).toHaveBeenCalledTimes(1);
+
+    // 3. Invalid R2 fallback payload (invalid sha256 or non-positive sizeBytes) -> rejects cleanly as error
+    for (const badFiles of [
+      { withFcm: { sha256: 'not-hex', sizeBytes: 100 }, withoutFcm: { sha256: WITHOUT_FCM_SHA, sizeBytes: 100 } },
+      { withFcm: { sha256: WITH_FCM_SHA, sizeBytes: 100 }, withoutFcm: { sha256: WITHOUT_FCM_SHA, sizeBytes: 0 } },
+    ]) {
+      vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url.endsWith('/manifest')) {
+          return new Response(JSON.stringify({
+            error: 'manifest_unavailable',
+            channel: 'master',
+            fallbackManifestUrl: 'https://dl.im.codes/master/android/latest.json',
+          }), { status: 503 });
+        }
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-v1.3',
+          version: '1.3',
+          versionCode: 5,
+          updatedAt: '2026-12-11T00:00:00Z',
+          files: badFiles,
+        }), { status: 200 });
+      }));
+      const badRes = await checkForAndroidApkUpdates({ force: true });
+      expect(badRes.state).toBe('error');
+      expect(badRes.error).toBe('HTTP 503');
+    }
+
+    // 4. Both server 503 and fallback network error -> surfaces clean error state
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      if (url.endsWith('/manifest')) {
+        return new Response(JSON.stringify({
+          error: 'manifest_unavailable',
+          channel: 'master',
+          fallbackManifestUrl: 'https://acct123.r2.cloudflarestorage.com/artifacts/master/android/latest.json',
+        }), { status: 503 });
+      }
+      throw new Error('network_down');
+    }));
+    const failedBoth = await checkForAndroidApkUpdates({ force: true });
+    expect(failedBoth.state).toBe('error');
+    expect(failedBoth.error).toBe('HTTP 503');
+  });
+
+  it('prefers direct dl.im.codes/<channel>/android/latest.json first once channel is known/cached/inferred and falls back to server on direct error', async () => {
+    setAndroidBridge(true);
+    let currentVersionName = '1.1';
+    const downloadApk = vi.fn(async (opts: { url: string; expectedSha256: string; expectedSizeBytes: number; version?: string }) => ({
+      filePath: '/data/user/0/com.im.codes/cache/apk-updates/imcodes-1.4.apk',
+      sha256: opts.expectedSha256,
+      sizeBytes: opts.expectedSizeBytes,
+    }));
+    const plugin: AndroidApkUpdaterPlugin = {
+      getAppInfo: async () => ({
+        versionCode: 2,
+        versionName: currentVersionName,
+        flavor: 'withFcm',
+        packageName: 'com.im.codes',
+        canRequestPackageInstalls: true,
+      }),
+      downloadApk,
+      cancelDownload: vi.fn(async () => ({ cancelled: false })),
+      installDownloadedApk: async () => ({ status: 'installer_launched' }),
+      addListener: async () => ({ remove: async () => {} }),
+    };
+    setAndroidApkUpdaterPluginForTests(plugin);
+
+    // 1. First cold check receives 503 with { channel: 'dev', fallbackManifestUrl } -> caches channel & falls back directly
+    const phase1Urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      phase1Urls.push(url);
+      if (url === 'https://srv.imcodes.example/api/downloads/android/manifest') {
+        return new Response(JSON.stringify({
+          error: 'manifest_unavailable',
+          channel: 'dev',
+          fallbackManifestUrl: 'https://dl.im.codes/dev/android/latest.json',
+        }), { status: 503, headers: { 'content-type': 'application/json' } });
+      }
+      if (url === 'https://dl.im.codes/dev/android/latest.json') {
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-dev-v1.4',
+          version: '1.4',
+          versionCode: 6,
+          updatedAt: '2026-12-11T01:00:00Z',
+          files: {
+            withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: WITH_FCM_SHA, sizeBytes: 15_000 },
+            withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: WITHOUT_FCM_SHA, sizeBytes: 14_000 },
+          },
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }));
+
+    expect((await checkForAndroidApkUpdates()).state).toBe('available');
+    expect(phase1Urls).toEqual([
+      'https://srv.imcodes.example/api/downloads/android/manifest',
+      'https://dl.im.codes/dev/android/latest.json',
+    ]);
+
+    // 2. Subsequent check on same server goes DIRECTLY to dl.im.codes/dev/android/latest.json FIRST without touching server /manifest
+    const phase2Urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      phase2Urls.push(url);
+      if (url === 'https://dl.im.codes/dev/android/latest.json') {
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-dev-v1.4',
+          version: '1.4',
+          versionCode: 6,
+          updatedAt: '2026-12-11T01:00:00Z',
+          files: {
+            withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: WITH_FCM_SHA, sizeBytes: 15_000 },
+            withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: WITHOUT_FCM_SHA, sizeBytes: 14_000 },
+          },
+        }), { status: 200 });
+      }
+      throw new Error(`Server manifest should not have been called: ${url}`);
+    }));
+
+    const cachedDirect = await checkForAndroidApkUpdates({ force: true });
+    expect(cachedDirect.state).toBe('available');
+    expect(cachedDirect.availableVersion).toBe('1.4');
+    expect(phase2Urls).toEqual(['https://dl.im.codes/dev/android/latest.json']);
+
+    // 3. Cached channel is isolated per server origin: srv-b has no cached channel so it still queries srv-b/manifest
+    vi.mocked(getServerUrl).mockResolvedValueOnce('https://srv-b.imcodes.example');
+    const srvBUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      srvBUrls.push(url);
+      if (url === 'https://srv-b.imcodes.example/api/downloads/android/manifest') {
+        return new Response(JSON.stringify(makeManifestPayload({ version: '1.5', versionCode: 7 })), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-imcodes-release-channel': 'master' },
+        });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }));
+    const srvBRes = await checkForAndroidApkUpdates({ force: true });
+    expect(srvBRes.state).toBe('available');
+    expect(srvBRes.availableVersion).toBe('1.5');
+    expect(srvBUrls).toEqual(['https://srv-b.imcodes.example/api/downloads/android/manifest']);
+
+    // 4. Cold check with inferred `-dev` versionName tries dl.im.codes/dev FIRST; if direct fails, falls back to server /manifest
+    resetAndroidApkUpdaterForTests();
+    setAndroidApkUpdaterPluginForTests(plugin);
+    currentVersionName = '1.2.0-dev.4';
+    const fallbackFromDirectUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      fallbackFromDirectUrls.push(url);
+      if (url === 'https://dl.im.codes/dev/android/latest.json') {
+        throw new Error('direct_cdn_blocked');
+      }
+      if (url === 'https://srv.imcodes.example/api/downloads/android/manifest') {
+        return new Response(JSON.stringify(makeManifestPayload({ version: '1.6', versionCode: 8 })), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }));
+    const fallbackRes = await checkForAndroidApkUpdates({ force: true });
+    expect(fallbackRes.state).toBe('available');
+    expect(fallbackRes.availableVersion).toBe('1.6');
+    expect(fallbackFromDirectUrls).toEqual([
+      'https://dl.im.codes/dev/android/latest.json',
+      'https://srv.imcodes.example/api/downloads/android/manifest',
+    ]);
+
+    // 5. Explicit channel option connects directly to dl.im.codes/<channel>/android/latest.json first
+    const explicitUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString();
+      explicitUrls.push(url);
+      if (url === 'https://dl.im.codes/master/android/latest.json') {
+        return new Response(JSON.stringify({
+          schemaVersion: 1,
+          tag: 'android-v1.7',
+          version: '1.7',
+          versionCode: 9,
+          updatedAt: '2026-12-11T02:00:00Z',
+          files: {
+            withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: WITH_FCM_SHA, sizeBytes: 16_000 },
+            withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: WITHOUT_FCM_SHA, sizeBytes: 15_000 },
+          },
+        }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    }));
+    const explicitRes = await checkForAndroidApkUpdates({ force: true, channel: 'master' });
+    expect(explicitRes.state).toBe('available');
+    expect(explicitRes.availableVersion).toBe('1.7');
+    expect(explicitUrls).toEqual(['https://dl.im.codes/master/android/latest.json']);
   });
 });

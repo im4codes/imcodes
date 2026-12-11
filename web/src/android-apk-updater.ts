@@ -17,6 +17,11 @@ import {
 } from './client-downloads.js';
 import { getServerUrl } from './native.js';
 
+export type AndroidReleaseChannel = 'master' | 'dev';
+
+const DIRECT_MANIFEST_BASE_URL = 'https://dl.im.codes';
+const ANDROID_RELEASE_CHANNEL_KEY_PREFIX = 'imcodes:android-release-channel:';
+
 export type AndroidApkUpdateState =
   | 'idle'
   | 'checking'
@@ -223,6 +228,22 @@ export function resetAndroidApkUpdaterForTests(): void {
   pendingRelease = null;
   status = { ...INITIAL_STATUS };
   listeners.clear();
+  try {
+    if (typeof localStorage !== 'undefined') {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < localStorage.length; i += 1) {
+        const key = localStorage.key(i);
+        if (key && key.startsWith(ANDROID_RELEASE_CHANNEL_KEY_PREFIX)) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        localStorage.removeItem(key);
+      }
+    }
+  } catch {
+    // Ignore storage access errors in non-DOM tests.
+  }
 }
 
 function isAndroidFlavor(value: unknown): value is AndroidFlavor {
@@ -331,11 +352,138 @@ function extractErrorMessage(err: unknown): string {
   return 'unknown';
 }
 
-async function fetchManifestFromServer(baseOrigin: string): Promise<AndroidReleaseManifestResponse> {
+function parseR2VariantMeta(value: unknown): { sha256: string; sizeBytes: number } | null {
+  if (!value || typeof value !== 'object') return null;
+  const obj = value as Record<string, unknown>;
+  if (typeof obj.sha256 !== 'string' || !SHA256_RE.test(obj.sha256)) return null;
+  if (typeof obj.sizeBytes !== 'number' || !Number.isSafeInteger(obj.sizeBytes) || obj.sizeBytes <= 0) return null;
+  return {
+    sha256: obj.sha256.toLowerCase(),
+    sizeBytes: obj.sizeBytes,
+  };
+}
+
+function parseR2AndroidManifestPayload(
+  raw: unknown,
+  channel?: 'master' | 'dev',
+): AndroidReleaseManifestResponse | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.schemaVersion !== 1) return null;
+  if (typeof obj.version !== 'string' || !obj.version.trim() || obj.version.length > 128) return null;
+  if (typeof obj.tag !== 'string' || !obj.tag.trim() || obj.tag.length > 128) return null;
+  if (typeof obj.updatedAt !== 'string' || !obj.updatedAt.trim() || obj.updatedAt.length > 128) return null;
+  let versionCode: number | undefined;
+  if (obj.versionCode !== undefined) {
+    if (typeof obj.versionCode !== 'number' || !Number.isSafeInteger(obj.versionCode) || obj.versionCode <= 0) {
+      return null;
+    }
+    versionCode = obj.versionCode;
+  }
+  if (!obj.files || typeof obj.files !== 'object') return null;
+  const files = obj.files as Record<string, unknown>;
+  const withFcm = parseR2VariantMeta(files.withFcm);
+  const withoutFcm = parseR2VariantMeta(files.withoutFcm);
+  if (!withFcm || !withoutFcm) return null;
+  const suffix = channel ? `?channel=${channel}` : '';
+  return {
+    schemaVersion: 1,
+    version: obj.version.trim(),
+    ...(versionCode !== undefined ? { versionCode } : {}),
+    tag: obj.tag.trim(),
+    updatedAt: obj.updatedAt.trim(),
+    variants: {
+      withFcm: {
+        sha256: withFcm.sha256,
+        sizeBytes: withFcm.sizeBytes,
+        downloadPath: `${EXPECTED_FLAVOR_DOWNLOAD_PATH.withFcm}${suffix}`,
+      },
+      withoutFcm: {
+        sha256: withoutFcm.sha256,
+        sizeBytes: withoutFcm.sizeBytes,
+        downloadPath: `${EXPECTED_FLAVOR_DOWNLOAD_PATH.withoutFcm}${suffix}`,
+      },
+    },
+  };
+}
+
+function isSafeFallbackManifestUrl(rawUrl: string, baseOrigin: string): boolean {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host) return false;
+    if (host === 'dl.im.codes' || host.endsWith('.r2.cloudflarestorage.com') || host.endsWith('.r2.dev')) {
+      return true;
+    }
+    try {
+      const serverHost = new URL(baseOrigin).hostname.toLowerCase();
+      return Boolean(serverHost) && host === serverHost;
+    } catch {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
+function normalizeReleaseChannel(value: unknown): AndroidReleaseChannel | undefined {
+  return value === 'master' || value === 'dev' ? value : undefined;
+}
+
+function readCachedReleaseChannel(baseOrigin: string): AndroidReleaseChannel | undefined {
+  try {
+    if (typeof localStorage === 'undefined') return undefined;
+    return normalizeReleaseChannel(
+      localStorage.getItem(`${ANDROID_RELEASE_CHANNEL_KEY_PREFIX}${encodeURIComponent(baseOrigin)}`),
+    );
+  } catch {
+    return undefined;
+  }
+}
+
+function saveCachedReleaseChannel(baseOrigin: string, channel: AndroidReleaseChannel): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(`${ANDROID_RELEASE_CHANNEL_KEY_PREFIX}${encodeURIComponent(baseOrigin)}`, channel);
+  } catch {
+    // Ignore quota/storage errors.
+  }
+}
+
+function inferDevChannelFromVersionOrTag(value: unknown): AndroidReleaseChannel | undefined {
+  if (typeof value !== 'string') return undefined;
+  return /(?:^|-)dev(?:[.-]|$)/i.test(value.trim()) ? 'dev' : undefined;
+}
+
+function detectChannelFromServerManifest(
+  res: Response,
+  manifest: AndroidReleaseManifestResponse,
+): AndroidReleaseChannel | undefined {
+  const headerChannel = typeof res.headers?.get === 'function'
+    ? normalizeReleaseChannel(res.headers.get('x-imcodes-release-channel')?.trim())
+    : undefined;
+  if (headerChannel) return headerChannel;
+  try {
+    const parsedPath = new URL(manifest.variants.withFcm.downloadPath, 'https://localhost');
+    const queryChannel = normalizeReleaseChannel(parsedPath.searchParams.get('channel'));
+    if (queryChannel) return queryChannel;
+  } catch {
+    // ignore malformed path
+  }
+  return inferDevChannelFromVersionOrTag(manifest.tag) ?? inferDevChannelFromVersionOrTag(manifest.version);
+}
+
+async function fetchDirectFallbackManifest(
+  fallbackUrl: string,
+  channel: AndroidReleaseChannel | undefined,
+): Promise<AndroidReleaseManifestResponse> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), MANIFEST_FETCH_TIMEOUT_MS) : null;
   try {
-    const res = await fetch(`${baseOrigin}${ANDROID_RELEASE_MANIFEST_PATH}`, {
+    const res = await fetch(fallbackUrl, {
       method: 'GET',
       signal: controller?.signal,
       headers: { accept: 'application/json' },
@@ -343,7 +491,8 @@ async function fetchManifestFromServer(baseOrigin: string): Promise<AndroidRelea
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
-    const payload = parseAndroidManifestPayload(await res.json());
+    const rawJson: unknown = await res.json();
+    const payload = parseAndroidManifestPayload(rawJson) ?? parseR2AndroidManifestPayload(rawJson, channel);
     if (!payload) {
       throw new Error('invalid_android_manifest');
     }
@@ -351,6 +500,96 @@ async function fetchManifestFromServer(baseOrigin: string): Promise<AndroidRelea
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
+}
+
+async function fetchManifestFromServer(
+  baseOrigin: string,
+  options?: { channel?: AndroidReleaseChannel; inferredChannel?: AndroidReleaseChannel },
+): Promise<AndroidReleaseManifestResponse> {
+  const knownChannel = options?.channel ?? readCachedReleaseChannel(baseOrigin) ?? options?.inferredChannel;
+  let triedDirectUrl = '';
+  if (knownChannel) {
+    const directUrl = `${DIRECT_MANIFEST_BASE_URL}/${knownChannel}/android/latest.json`;
+    if (isSafeFallbackManifestUrl(directUrl, baseOrigin)) {
+      triedDirectUrl = directUrl;
+      try {
+        return await fetchDirectFallbackManifest(directUrl, knownChannel);
+      } catch {
+        // Direct CDN manifest unavailable or failed; fall back to the configured server endpoint.
+      }
+    }
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), MANIFEST_FETCH_TIMEOUT_MS) : null;
+  let fallbackUrl = '';
+  let fallbackChannel: AndroidReleaseChannel | undefined;
+  let serverStatus = 0;
+  try {
+    const manifestEndpoint = new URL(`${baseOrigin}${ANDROID_RELEASE_MANIFEST_PATH}`);
+    if (options?.channel) {
+      manifestEndpoint.searchParams.set('channel', options.channel);
+    }
+    const res = await fetch(manifestEndpoint.toString(), {
+      method: 'GET',
+      signal: controller?.signal,
+      headers: { accept: 'application/json' },
+    });
+    serverStatus = res.status;
+    if (!res.ok) {
+      if (res.status >= 500 && res.status < 600) {
+        const headerChannel = typeof res.headers?.get === 'function'
+          ? normalizeReleaseChannel(res.headers.get('x-imcodes-release-channel')?.trim())
+          : undefined;
+        fallbackChannel = headerChannel;
+        try {
+          const parsedBody: unknown = await res.json();
+          if (parsedBody && typeof parsedBody === 'object') {
+            const obj = parsedBody as Record<string, unknown>;
+            if (typeof obj.fallbackManifestUrl === 'string') {
+              fallbackUrl = obj.fallbackManifestUrl.trim();
+            }
+            const bodyChannel = normalizeReleaseChannel(obj.channel);
+            if (bodyChannel) {
+              fallbackChannel = bodyChannel;
+            }
+          }
+        } catch {
+          // Ignore non-JSON error payloads.
+        }
+        if (fallbackChannel && (!fallbackUrl || isSafeFallbackManifestUrl(fallbackUrl, baseOrigin))) {
+          saveCachedReleaseChannel(baseOrigin, fallbackChannel);
+        }
+      }
+    } else {
+      const payload = parseAndroidManifestPayload(await res.json());
+      if (!payload) {
+        throw new Error('invalid_android_manifest');
+      }
+      const detectedChannel = detectChannelFromServerManifest(res, payload);
+      if (detectedChannel) {
+        saveCachedReleaseChannel(baseOrigin, detectedChannel);
+      }
+      return payload;
+    }
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+
+  if (
+    serverStatus >= 500
+    && serverStatus < 600
+    && fallbackUrl
+    && fallbackUrl !== triedDirectUrl
+    && isSafeFallbackManifestUrl(fallbackUrl, baseOrigin)
+  ) {
+    try {
+      return await fetchDirectFallbackManifest(fallbackUrl, fallbackChannel ?? knownChannel);
+    } catch {
+      // Fall through and surface the server 5xx error cleanly.
+    }
+  }
+  throw new Error(`HTTP ${serverStatus}`);
 }
 
 async function resolveApkDownloadUrl(
@@ -414,8 +653,11 @@ async function resolveApkDownloadUrl(
  * Checks whether a newer APK exists on the configured server and updates status
  * to `available` (or `up_to_date`), WITHOUT automatically downloading the APK.
  */
-export async function checkForAndroidApkUpdates(options?: { force?: boolean }): Promise<AndroidApkUpdateStatus> {
+export async function checkForAndroidApkUpdates(
+  options?: { force?: boolean; channel?: AndroidReleaseChannel },
+): Promise<AndroidApkUpdateStatus> {
   const force = options?.force === true;
+  const explicitChannel = normalizeReleaseChannel(options?.channel);
   if (!isUpdaterPluginSupported()) {
     setStatus({ ...INITIAL_STATUS, state: 'unavailable' });
     return status;
@@ -482,7 +724,10 @@ export async function checkForAndroidApkUpdates(options?: { force?: boolean }): 
     try {
       const configuredServerUrl = await getServerUrl();
       baseOrigin = normalizeHttpOrigin(configuredServerUrl) ?? resolveDownloadOrigin();
-      manifest = await fetchManifestFromServer(baseOrigin);
+      manifest = await fetchManifestFromServer(baseOrigin, {
+        channel: explicitChannel,
+        inferredChannel: inferDevChannelFromVersionOrTag(appInfo.versionName),
+      });
     } catch (err) {
       if (runGen === generation) {
         lastCheckedAt = Date.now();
