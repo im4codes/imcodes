@@ -5821,4 +5821,69 @@ describe('FileBrowser — ONLYOFFICE ↔ native plain-text editor switching', ()
       api.configureExpectedUserId(null);
     }
   });
+
+  it('cleans up fetchHandleFromRead ws.onMessage listener on 10s timeout and fails fast offline', async () => {
+    vi.useFakeTimers();
+    try {
+      const { ws } = makeWsFactory();
+      const listenerSet = new Set<(m: ServerMessage) => void>();
+      const origOnMessage = ws.onMessage.bind(ws);
+      ws.onMessage = vi.fn((cb: (m: ServerMessage) => void) => {
+        listenerSet.add(cb);
+        const origOff = origOnMessage(cb);
+        return () => {
+          listenerSet.delete(cb);
+          origOff();
+        };
+      }) as typeof ws.onMessage;
+
+      directFileTransferMocks.downloadPreviewWithDirectFallback.mockRejectedValue(new Error('stale handle'));
+      directFileTransferMocks.isDirectFileTransferStaleHandleError.mockReturnValue(true);
+
+      const view = render(
+        <FileBrowser
+          ws={ws}
+          mode="file-single"
+          layout="panel"
+          initialPath="/home/user"
+          serverId="srv-1"
+          sessionName="deck_project_brain"
+          initialPreview={{ status: 'ok', path: '/home/user/report.pdf', content: 'preview', downloadId: 'stale-handle' }}
+          onConfirm={vi.fn()}
+        />,
+      );
+
+      const listenersAfterMount = listenerSet.size;
+      fireEvent.click(view.getByRole('button', { name: 'upload.download_file' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      // Stale-handle refresh invoked fetchHandleFromRead, registering one extra ws.onMessage listener
+      expect(ws.fsReadFile).toHaveBeenCalledTimes(1);
+      expect(listenerSet.size).toBe(listenersAfterMount + 1);
+
+      // Advance past the 10_000ms fetchHandleFromRead timeout -> off() MUST remove the listener
+      await act(async () => {
+        vi.advanceTimersByTime(10_001);
+        await Promise.resolve();
+      });
+      expect(listenerSet.size).toBe(listenersAfterMount);
+
+      // Offline ws.connected === false fails fast in fetchHandleFromRead without calling fsReadFile or registering a listener
+      (ws.fsReadFile as ReturnType<typeof vi.fn>).mockClear();
+      (ws as { connected: boolean }).connected = false;
+      fireEvent.click(view.getByRole('button', { name: 'upload.download_expired' }));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(ws.fsReadFile).not.toHaveBeenCalled();
+      expect(listenerSet.size).toBe(listenersAfterMount);
+    } finally {
+      directFileTransferMocks.downloadPreviewWithDirectFallback.mockResolvedValue(undefined);
+      directFileTransferMocks.isDirectFileTransferStaleHandleError.mockReturnValue(false);
+      vi.useRealTimers();
+    }
+  });
 });

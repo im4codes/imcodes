@@ -1263,6 +1263,10 @@ function mergeMemoryProjectOption(
 
 export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandidates = [], activeProjectDir }: Props) {
   const { t } = useTranslation();
+  const mountedRef = useRef(true);
+  const pendingWsRequestCleanupsRef = useRef(
+    new Set<(reason: 'response' | 'timeout' | 'offline' | 'send_error' | 'cancelled' | 'unmounted') => void>(),
+  );
   const personalMemoryRequestIdRef = useRef<string | null>(null);
   const memoryViewGenerationRef = useRef(0);
   const processingConfigGenerationRef = useRef(0);
@@ -2482,10 +2486,81 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
   }, [resolveMemoryProject, selectedMemoryProject]);
 
   useEffect(() => () => {
+    mountedRef.current = false;
+    for (const cleanup of [...pendingWsRequestCleanupsRef.current]) cleanup('unmounted');
+    pendingWsRequestCleanupsRef.current.clear();
     clearTimeoutRef(personalMemoryStatusTimerRef);
     clearTimeoutRef(memoryFeaturesStatusTimerRef);
     clearTimeoutRef(mcpStatusTimerRef);
   }, []);
+
+  useEffect(() => () => {
+    for (const cleanup of [...pendingWsRequestCleanupsRef.current]) cleanup('cancelled');
+    pendingWsRequestCleanupsRef.current.clear();
+  }, [ws]);
+
+  const sendOneShotMemoryWsRequest = useCallback(<TResponse extends { type: string; requestId?: string }>(
+    options: {
+      payload: Record<string, unknown>;
+      responseType: TResponse['type'];
+      requestId: string;
+      onResponse: (msg: TResponse) => void;
+      onTimeout?: () => void;
+      onOffline?: () => void;
+      onSettled?: (reason: 'response' | 'timeout' | 'offline' | 'send_error' | 'cancelled' | 'unmounted') => void;
+      timeoutMs?: number;
+    },
+  ) => {
+    if (!ws || ws.connected === false || typeof ws.send !== 'function') {
+      options.onOffline?.();
+      options.onSettled?.('offline');
+      return;
+    }
+    let settled = false;
+    let unsub: (() => void) | undefined;
+    let timer: TimeoutHandle | null = null;
+    const cleanup = (reason: 'response' | 'timeout' | 'offline' | 'send_error' | 'cancelled' | 'unmounted') => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      pendingWsRequestCleanupsRef.current.delete(cleanup);
+      unsub?.();
+      unsub = undefined;
+      options.onSettled?.(reason);
+    };
+    pendingWsRequestCleanupsRef.current.add(cleanup);
+    if (typeof ws.onMessage === 'function') {
+      unsub = ws.onMessage((msg) => {
+        if (settled) return;
+        if (msg.type === 'session.event' && (msg as { event?: unknown }).event === 'disconnected') {
+          cleanup('offline');
+          if (mountedRef.current) options.onOffline?.();
+          return;
+        }
+        const candidate = msg as unknown as TResponse;
+        if (candidate.type !== options.responseType || candidate.requestId !== options.requestId) return;
+        cleanup('response');
+        if (mountedRef.current) options.onResponse(candidate);
+      });
+    }
+    timer = setTimeout(() => {
+      if (settled) return;
+      cleanup('timeout');
+      if (mountedRef.current) options.onTimeout?.();
+    }, options.timeoutMs ?? 8000);
+    try {
+      ws.send(options.payload as never);
+    } catch (err) {
+      cleanup('send_error');
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : String(err));
+        options.onOffline?.();
+      }
+    }
+  }, [ws]);
 
   useEffect(() => {
     if (activeTab !== 'memory') return;
@@ -2504,26 +2579,42 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
   }, [activeTab, loadMemoryAdminViews, loadMcpStatus]);
 
   const handleMemoryArchive = useCallback((id: string, recordProjectId?: string) => {
-    if (!ws) return;
     const requestId = crypto.randomUUID();
-    ws.send({ type: MEMORY_WS.ARCHIVE, requestId, id, canonicalRepoId: recordProjectId || selectedCanonicalRepoId });
-    const unsub = ws.onMessage((msg) => {
-      if (msg.type !== MEMORY_WS.ARCHIVE_RESPONSE || msg.requestId !== requestId) return;
-      unsub();
-      if (msg.success) void loadMemoryViews();
+    sendOneShotMemoryWsRequest<{ type: typeof MEMORY_WS.ARCHIVE_RESPONSE; requestId?: string; success?: boolean; error?: string }>({
+      payload: { type: MEMORY_WS.ARCHIVE, requestId, id, canonicalRepoId: recordProjectId || selectedCanonicalRepoId },
+      responseType: MEMORY_WS.ARCHIVE_RESPONSE,
+      requestId,
+      onResponse: (msg) => {
+        if (msg.success) void loadMemoryViews();
+        else if (msg.error) setError(msg.error);
+      },
+      onTimeout: () => {
+        setError(t('sharedContext.management.memoryToolDisabledNoDaemon'));
+      },
+      onOffline: () => {
+        setError(t('sharedContext.management.memoryToolDisabledNoDaemon'));
+      },
     });
-  }, [ws, loadMemoryViews, selectedCanonicalRepoId]);
+  }, [loadMemoryViews, selectedCanonicalRepoId, sendOneShotMemoryWsRequest, t]);
 
   const handleMemoryRestore = useCallback((id: string, recordProjectId?: string) => {
-    if (!ws) return;
     const requestId = crypto.randomUUID();
-    ws.send({ type: MEMORY_WS.RESTORE, requestId, id, canonicalRepoId: recordProjectId || selectedCanonicalRepoId });
-    const unsub = ws.onMessage((msg) => {
-      if (msg.type !== MEMORY_WS.RESTORE_RESPONSE || msg.requestId !== requestId) return;
-      unsub();
-      if (msg.success) void loadMemoryViews();
+    sendOneShotMemoryWsRequest<{ type: typeof MEMORY_WS.RESTORE_RESPONSE; requestId?: string; success?: boolean; error?: string }>({
+      payload: { type: MEMORY_WS.RESTORE, requestId, id, canonicalRepoId: recordProjectId || selectedCanonicalRepoId },
+      responseType: MEMORY_WS.RESTORE_RESPONSE,
+      requestId,
+      onResponse: (msg) => {
+        if (msg.success) void loadMemoryViews();
+        else if (msg.error) setError(msg.error);
+      },
+      onTimeout: () => {
+        setError(t('sharedContext.management.memoryToolDisabledNoDaemon'));
+      },
+      onOffline: () => {
+        setError(t('sharedContext.management.memoryToolDisabledNoDaemon'));
+      },
     });
-  }, [ws, loadMemoryViews, selectedCanonicalRepoId]);
+  }, [loadMemoryViews, selectedCanonicalRepoId, sendOneShotMemoryWsRequest, t]);
 
   const handleManualMemoryCreate = useCallback(() => {
     const text = manualMemoryText.trim();
@@ -2602,17 +2693,31 @@ export function SharedContextManagementPanel({ serverId, ws, memoryProjectCandid
   }, []);
 
   const handleLocalMemoryDelete = useCallback((id: string, recordProjectId?: string) => {
-    if (!ws || !confirmMemoryDelete(id)) return;
+    if (!ws || ws.connected === false) {
+      setError(t('sharedContext.management.memoryToolDisabledNoDaemon'));
+      return;
+    }
+    if (!confirmMemoryDelete(id)) return;
     const requestId = crypto.randomUUID();
-    ws.send({ type: MEMORY_WS.DELETE, requestId, id, canonicalRepoId: recordProjectId || selectedCanonicalRepoId || browseCanonicalRepoId });
-    const unsub = ws.onMessage((msg) => {
-      if (msg.type !== MEMORY_WS.DELETE_RESPONSE || msg.requestId !== requestId) return;
-      unsub();
-      finishMemoryDelete(id);
-      if (msg.success) void loadMemoryViews();
-      else setError(msg.error || t('sharedContext.management.memoryDeleteFailed'));
+    sendOneShotMemoryWsRequest<{ type: typeof MEMORY_WS.DELETE_RESPONSE; requestId?: string; success?: boolean; error?: string }>({
+      payload: { type: MEMORY_WS.DELETE, requestId, id, canonicalRepoId: recordProjectId || selectedCanonicalRepoId || browseCanonicalRepoId },
+      responseType: MEMORY_WS.DELETE_RESPONSE,
+      requestId,
+      onResponse: (msg) => {
+        if (msg.success) void loadMemoryViews();
+        else setError(msg.error || t('sharedContext.management.memoryDeleteFailed'));
+      },
+      onTimeout: () => {
+        setError(t('sharedContext.management.memoryDeleteFailed'));
+      },
+      onOffline: () => {
+        setError(t('sharedContext.management.memoryToolDisabledNoDaemon'));
+      },
+      onSettled: () => {
+        if (mountedRef.current) finishMemoryDelete(id);
+      },
     });
-  }, [browseCanonicalRepoId, confirmMemoryDelete, finishMemoryDelete, loadMemoryViews, selectedCanonicalRepoId, t, ws]);
+  }, [browseCanonicalRepoId, confirmMemoryDelete, finishMemoryDelete, loadMemoryViews, selectedCanonicalRepoId, sendOneShotMemoryWsRequest, t, ws]);
 
   const handleCloudMemoryDelete = useCallback(async (id: string) => {
     if (!confirmMemoryDelete(id)) return;

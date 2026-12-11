@@ -3548,6 +3548,7 @@
     "conflictTitle": "ファイルが外部で変更されました",
     "conflictKeepMine": "自分の変更を維持",
     "conflictUseDisk": "ディスク版を使用",
+    "conflictDiskUnavailable": "ディスク版を読み込めません — 変更を維持するかキャンセルして再読み込みしてください",
     "conflictCancel": "キャンセル",
     "saveSuccess": "保存しました",
     "saveError": "保存に失敗しました",

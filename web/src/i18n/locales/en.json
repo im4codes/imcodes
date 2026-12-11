@@ -3548,6 +3548,7 @@
     "conflictTitle": "File modified externally",
     "conflictKeepMine": "Keep my changes",
     "conflictUseDisk": "Use disk version",
+    "conflictDiskUnavailable": "Disk version is unavailable — keep my changes or cancel and reload",
     "conflictCancel": "Cancel",
     "saveSuccess": "Saved",
     "saveError": "Save failed",

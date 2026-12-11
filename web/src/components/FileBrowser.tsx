@@ -797,7 +797,7 @@ export function FileBrowser({
   const [showHidden, setShowHidden] = useState(DEFAULT_SHOW_HIDDEN_FILES);
   const [preview, setPreview] = useState<FileBrowserPreviewState>(() => initialPreview ?? { status: 'idle' });
   const previewRef = useRef<FileBrowserPreviewState>(preview);
-  useEffect(() => { previewRef.current = preview; }, [preview]);
+  previewRef.current = preview;
   const [showDiff, setShowDiff] = useState(() => {
     if (initialPreview?.status === 'ok' && initialPreview.diffHtml && autoPreviewPreferDiff) return true;
     return false;
@@ -827,8 +827,30 @@ export function FileBrowser({
   const [editDirty, setEditDirty] = useState(false);
   const [editContent, setEditContent] = useState('');
   const editDirtyRef = useRef(false);
-  // Keep ref in sync with state
+  const editContentRef = useRef(editContent);
+  editContentRef.current = editContent;
+  // Keep refs in sync immediately so fast in-flight edits and saves do not observe stale values
   useEffect(() => { editDirtyRef.current = editDirty; }, [editDirty]);
+  const handleEditorDirtyChange = useCallback((dirty: boolean) => {
+    editDirtyRef.current = dirty;
+    setEditDirty(dirty);
+  }, []);
+  const handleEditorContentChange = useCallback((next: string) => {
+    editContentRef.current = next;
+    setEditContent(next);
+  }, []);
+  const applyEditorSave = useCallback((newMtime: number | undefined, savedContent: string, targetPath: string) => {
+    const activePreview = previewRef.current;
+    if (activePreview.status === 'ok' && activePreview.path === targetPath) {
+      if (typeof newMtime === 'number' && newMtime > 0) setOriginalMtime(newMtime);
+      const dirtyNow = editContentRef.current !== savedContent;
+      editDirtyRef.current = dirtyNow;
+      setEditDirty(dirtyNow);
+    }
+    setPreview((prev) => prev.status === 'ok' && prev.path === targetPath
+      ? { ...prev, content: savedContent, diff: undefined, diffHtml: undefined }
+      : prev);
+  }, []);
   const [originalMtime, setOriginalMtime] = useState<number | undefined>(undefined);
   // Message handlers registered by FileEditor
   const editorMsgHandlers = useRef(new Set<(msg: ServerMessage) => void>());
@@ -961,10 +983,13 @@ export function FileBrowser({
     void prewarmOnlyOfficeComponents();
   }, [externalShareToken, mode, serverId, activeSharedDocServerId]);
 
+  const pendingHandleReadCleanupsRef = useRef(new Set<() => void>());
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      for (const cancel of [...pendingHandleReadCleanupsRef.current]) cancel();
+      pendingHandleReadCleanupsRef.current.clear();
       pendingRef.current.clear();
       pendingReadRef.current.clear();
       pendingGitStatusRef.current.clear();
@@ -2618,12 +2643,52 @@ export function FileBrowser({
         releasePickingLock();
       }
       const fetchHandleFromRead = () => new Promise<string>((resolve, reject) => {
-        const requestId = scopedSessionName ? ws.fsReadFile(selectedPath, scopedSessionName) : ws.fsReadFile(selectedPath);
-        const timer = setTimeout(() => reject(new Error('timeout')), 10_000);
-        const off = ws.onMessage((m) => {
+        if (ws.connected === false) {
+          reject(new Error('offline'));
+          return;
+        }
+        let requestId: string;
+        try {
+          requestId = scopedSessionName ? ws.fsReadFile(selectedPath, scopedSessionName) : ws.fsReadFile(selectedPath);
+        } catch (err) {
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
+        let settled = false;
+        let off: (() => void) | undefined;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const onUnmount = () => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          off?.();
+          off = undefined;
+          reject(new Error('unmounted'));
+        };
+        const cleanup = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          pendingHandleReadCleanupsRef.current.delete(onUnmount);
+          off?.();
+          off = undefined;
+        };
+        pendingHandleReadCleanupsRef.current.add(onUnmount);
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error('timeout'));
+        }, 10_000);
+        off = ws.onMessage((m) => {
+          if (settled) return;
           if (m.type !== 'fs.read_response' || !('requestId' in m) || m.requestId !== requestId) return;
-          off();
-          clearTimeout(timer);
+          settled = true;
+          cleanup();
           if ('downloadId' in m && typeof m.downloadId === 'string') resolve(m.downloadId);
           else reject(new Error('no_handle'));
         });
@@ -3053,11 +3118,21 @@ export function FileBrowser({
         navSearchTimerRef.current = null;
       }
       navSearchRequestIdRef.current = null;
+      setNavSearchState((prev) => (prev.status === 'loading' ? { status: 'idle', results: prev.results } : prev));
       return;
     }
     if (navSearchComposingRef.current) return;
     const timer = setTimeout(() => {
       if (navSearchComposingRef.current || !mountedRef.current) return;
+      if (ws.connected === false || typeof ws.send !== 'function') {
+        if (navSearchTimerRef.current !== null) {
+          clearTimeout(navSearchTimerRef.current);
+          navSearchTimerRef.current = null;
+        }
+        navSearchRequestIdRef.current = null;
+        setNavSearchState((prev) => (prev.status === 'loading' ? { status: 'idle', results: prev.results } : prev));
+        return;
+      }
       const basePath = currentLabelRef.current;
       const requestId = `fbs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       navSearchRequestIdRef.current = requestId;
@@ -3601,19 +3676,15 @@ export function FileBrowser({
               onClose={() => {
                 if (editDirty && !window.confirm(t('fileBrowser.unsavedChanges'))) return;
                 setIsEditing(false);
+                editDirtyRef.current = false;
                 setEditDirty(false);
                 try { localStorage.setItem(PREF_KEY, '0'); } catch {}
               }}
-              onSaved={(newMtime) => {
-                setOriginalMtime(newMtime);
-                setEditDirty(false);
-                setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
-                  ? { ...prev, content: editContent, diff: undefined, diffHtml: undefined }
-                  : prev);
-              }}
+              onSaved={(newMtime) => applyEditorSave(newMtime, editContentRef.current, preview.path)}
+              onSaveAck={(ack) => applyEditorSave(ack.mtime, ack.content, ack.path)}
               onMessage={onEditorMessage}
-              onDirtyChange={setEditDirty}
-              onContentChange={setEditContent}
+              onDirtyChange={handleEditorDirtyChange}
+              onContentChange={handleEditorContentChange}
               sessionName={scopedSessionName}
             />
           </Suspense>
@@ -3816,17 +3887,23 @@ export function FileBrowser({
               currentContent={editContent}
               mtime={originalMtime}
               onMessage={onEditorMessage}
-              onDirtyChange={setEditDirty}
-              onContentChange={setEditContent}
+              onDirtyChange={handleEditorDirtyChange}
+              onContentChange={handleEditorContentChange}
               sessionName={scopedSessionName}
-              onSaved={(newMtime) => {
+              onSaved={(newMtime) => applyEditorSave(newMtime, editContentRef.current, preview.path)}
+              onSaveAck={(ack) => applyEditorSave(ack.mtime, ack.content, ack.path)}
+              onMtimeUpdate={(newMtime, diskContent) => {
                 setOriginalMtime(newMtime);
-                setEditDirty(false);
-                setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
-                  ? { ...prev, content: editContent, diff: undefined, diffHtml: undefined }
-                  : prev);
+                if (diskContent !== undefined) {
+                  editContentRef.current = diskContent;
+                  setEditContent(diskContent);
+                  editDirtyRef.current = false;
+                  setEditDirty(false);
+                  setPreview((prev) => prev.status === 'ok' && prev.path === preview.path
+                    ? { ...prev, content: diskContent, diff: undefined, diffHtml: undefined }
+                    : prev);
+                }
               }}
-              onMtimeUpdate={setOriginalMtime}
             />
           </Suspense>
         )}

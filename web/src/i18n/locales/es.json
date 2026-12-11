@@ -3548,6 +3548,7 @@
     "conflictTitle": "El archivo fue modificado externamente",
     "conflictKeepMine": "Mantener mis cambios",
     "conflictUseDisk": "Usar versión del disco",
+    "conflictDiskUnavailable": "La versión del disco no está disponible — mantén tus cambios o cancela y recarga",
     "conflictCancel": "Cancelar",
     "saveSuccess": "Guardado",
     "saveError": "Error al guardar",

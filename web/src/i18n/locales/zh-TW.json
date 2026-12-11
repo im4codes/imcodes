@@ -3548,6 +3548,7 @@
     "conflictTitle": "檔案已被外部修改",
     "conflictKeepMine": "保留我的變更",
     "conflictUseDisk": "使用磁碟版本",
+    "conflictDiskUnavailable": "磁碟版本無法讀取 — 請保留我的變更或取消後重新載入",
     "conflictCancel": "取消",
     "saveSuccess": "已儲存",
     "saveError": "儲存失敗",

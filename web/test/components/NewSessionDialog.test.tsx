@@ -2855,4 +2855,55 @@ describe('NewSessionDialog', () => {
       expect((screen.getByRole('button', { name: 'start' }) as HTMLButtonElement).disabled).toBe(false);
     });
   });
+
+  it('waits for wsConnected before probing shells, agents, and openclaw sessions and preserves sessions on transient reconnect', async () => {
+    const ws = Object.assign(makeWs(), { connected: false });
+    const { rerender } = render(
+      <NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />,
+    );
+
+    expect(ws.subSessionDetectShells).not.toHaveBeenCalled();
+    expect(ws.detectAgents).not.toHaveBeenCalled();
+
+    // Switch to openclaw bind mode while still offline -> should not emit openclaw.list_sessions
+    selectAgent('openclaw');
+    const modeSelect = screen.getByDisplayValue('newSession') as HTMLSelectElement;
+    modeSelect.value = 'bind';
+    fireEvent(modeSelect, new Event('change', { bubbles: true }));
+    expect(await screen.findByText('noSessions')).toBeDefined();
+    expect(ws.send.mock.calls.some((c: any[]) => c[0]?.type === 'openclaw.list_sessions')).toBe(false);
+
+    // Connect WS -> re-runs shell detection, agent availability detection, and openclaw.list_sessions
+    ws.connected = true;
+    rerender(
+      <NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />,
+    );
+
+    await waitFor(() => {
+      expect(ws.subSessionDetectShells).toHaveBeenCalledTimes(1);
+      expect(ws.detectAgents).toHaveBeenCalledWith(false);
+      expect(ws.send.mock.calls.filter((c: any[]) => c[0]?.type === 'openclaw.list_sessions')).toHaveLength(1);
+    });
+
+    // Populate openclaw sessions, then briefly disconnect and reconnect -> populated options stay intact
+    act(() => ws.emit({
+      type: 'openclaw.sessions_response',
+      sessions: [{ id: 'oc-live-1', label: 'OC Live 1' }],
+    }));
+    expect(await screen.findByRole('option', { name: 'OC Live 1' })).toBeDefined();
+
+    ws.connected = false;
+    rerender(
+      <NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />,
+    );
+    expect(screen.getByRole('option', { name: 'OC Live 1' })).toBeDefined();
+
+    ws.connected = true;
+    rerender(
+      <NewSessionDialog ws={ws as any} onClose={vi.fn()} onSessionStarted={vi.fn()} isProviderConnected={() => false} />,
+    );
+    expect(screen.getByRole('option', { name: 'OC Live 1' })).toBeDefined();
+    expect(ws.subSessionDetectShells).toHaveBeenCalledTimes(2);
+    expect(ws.send.mock.calls.filter((c: any[]) => c[0]?.type === 'openclaw.list_sessions')).toHaveLength(2);
+  });
 });
