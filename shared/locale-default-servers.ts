@@ -22,6 +22,10 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const ZH_TRADITIONAL_REGIONS = new Set(['tw', 'hk', 'mo']);
 const ZH_SIMPLIFIED_REGIONS = new Set(['cn']);
 
+export function isLoopbackServerHostname(hostname: string): boolean {
+  return LOOPBACK_HOSTS.has(hostname.trim().toLowerCase());
+}
+
 export function normalizeDefaultServerOrigin(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -33,9 +37,8 @@ export function normalizeDefaultServerOrigin(raw: unknown): string | null {
     return null;
   }
   if (parsed.username || parsed.password || !parsed.hostname) return null;
-  const hostname = parsed.hostname.toLowerCase();
   const allowed = parsed.protocol === 'https:'
-    || (parsed.protocol === 'http:' && LOOPBACK_HOSTS.has(hostname));
+    || (parsed.protocol === 'http:' && isLoopbackServerHostname(parsed.hostname));
   if (!allowed) return null;
   const origin = parsed.origin;
   if (origin === PRIMARY_DEFAULT_SERVER_ORIGIN) return null;

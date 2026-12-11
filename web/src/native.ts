@@ -4,7 +4,7 @@
  * Native mode: reads/writes @capacitor/preferences, defaults to app.im.codes.
  */
 
-import { resolveLocaleDefaultServers, type LocaleDefaultServerRule } from '@shared/locale-default-servers.js';
+import { isLoopbackServerHostname, resolveLocaleDefaultServers, type LocaleDefaultServerRule } from '@shared/locale-default-servers.js';
 import { detectUiLanguage } from './i18n/detect-language.js';
 
 export const DEFAULT_SERVER_URL = 'https://app.im.codes';
@@ -169,11 +169,11 @@ export async function clearServerUrl(): Promise<void> {
   await Preferences.remove({ key: PREFS_SERVER_URL_KEY });
 }
 
-/** Client-side URL validation: must be HTTPS (except localhost for dev). */
+/** Client-side URL validation: must be HTTPS (except loopback HTTP for dev). */
 export function isValidServerUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
-    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') return true;
+    if (parsed.protocol === 'http:' && isLoopbackServerHostname(parsed.hostname)) return true;
     return parsed.protocol === 'https:';
   } catch {
     return false;

@@ -178,4 +178,57 @@ describe('native server URL list', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('aligns runtime recognition and exemption with all loopback HTTP rules accepted by parseLocaleDefaultServers including IPv6 [::1]', async () => {
+    const { parseLocaleDefaultServers } = await import('../../shared/locale-default-servers.js');
+    const parsedRules = parseLocaleDefaultServers(JSON.stringify([
+      { url: 'http://[::1]:8765/app', locales: ['zh'], label: 'IPv6 Loopback' },
+      { url: 'http://127.0.0.1:8766', locales: ['zh'] },
+      { url: 'http://localhost:8767/', locales: ['zh'] },
+    ]));
+    expect(parsedRules.map((r) => r.url)).toEqual([
+      'http://[::1]:8765',
+      'http://127.0.0.1:8766',
+      'http://localhost:8767',
+    ]);
+
+    vi.stubGlobal('__LOCALE_DEFAULT_SERVERS__', parsedRules);
+    try {
+      const {
+        DEFAULT_SERVER_URL,
+        getAllCompiledDefaultServerUrls,
+        getServerList,
+        isBuiltInDefaultServerUrl,
+        isDefaultServerUrl,
+        isValidServerUrl,
+        normalizeServerUrl,
+      } = await import('../src/native.js');
+
+      expect(isValidServerUrl('http://[::1]:8765/')).toBe(true);
+      expect(isValidServerUrl('http://example.test:8765/')).toBe(false);
+      expect(normalizeServerUrl('HTTP://[::1]:8765/')).toBe('http://[::1]:8765');
+
+      expect(getAllCompiledDefaultServerUrls()).toEqual([
+        DEFAULT_SERVER_URL,
+        'http://[::1]:8765',
+        'http://127.0.0.1:8766',
+        'http://localhost:8767',
+      ]);
+      expect(isBuiltInDefaultServerUrl('http://[::1]:8765/')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('http://127.0.0.1:8766/')).toBe(true);
+      expect(isBuiltInDefaultServerUrl('http://localhost:8767/')).toBe(true);
+      expect(isDefaultServerUrl('http://[::1]:8765/', 'zh-CN')).toBe(true);
+      expect(isDefaultServerUrl('http://[::1]:8765/', 'en')).toBe(false);
+
+      await expect(getServerList('zh-CN')).resolves.toEqual([
+        DEFAULT_SERVER_URL,
+        'http://[::1]:8765',
+        'http://127.0.0.1:8766',
+        'http://localhost:8767',
+      ]);
+      await expect(getServerList('en')).resolves.toEqual([DEFAULT_SERVER_URL]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

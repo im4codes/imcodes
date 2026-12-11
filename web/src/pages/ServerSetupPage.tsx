@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
+import { isLoopbackServerHostname } from '@shared/locale-default-servers.js';
 import { useTranslation } from 'react-i18next';
 import {
   isNative,
@@ -236,7 +237,7 @@ export function ServerSetupPage({ onConnect }: Props) {
     // Warn if using HTTP on a non-localhost host
     try {
       const parsed = new URL(trimmed);
-      setHttpWarning(parsed.protocol === 'http:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1');
+      setHttpWarning(parsed.protocol === 'http:' && !isLoopbackServerHostname(parsed.hostname));
     } catch {
       setHttpWarning(false);
     }

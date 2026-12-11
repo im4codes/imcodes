@@ -493,4 +493,64 @@ describe('ServerSetupPage locale-default servers', () => {
     expect(openPaywall).not.toHaveBeenCalled();
     await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://custom-two.example.test'] }));
   });
+
+  it('exempts IPv6 loopback HTTP compiled locale default servers ([::1]) from custom count, paywall, and pro sync', async () => {
+    const { parseLocaleDefaultServers } = await import('../../../shared/locale-default-servers.js');
+    const parsedRules = parseLocaleDefaultServers(JSON.stringify([
+      { url: 'http://[::1]:8765', locales: ['zh'], label: 'IPv6 Dev Relay' },
+    ]));
+    vi.stubGlobal('__LOCALE_DEFAULT_SERVERS__', parsedRules);
+
+    const canAddCustomServer = vi.fn(async ({ count }: { count: number }) => ({
+      allowed: count < 1,
+      reason: count >= 1 ? 'server_limit' : undefined,
+    }));
+    const openPaywall = vi.fn(async () => ({ unlocked: false }));
+    const syncCustomServers = vi.fn(async () => undefined);
+    stubNativeCapacitor({
+      ImcodesPro: {
+        canAddCustomServer,
+        openPaywall,
+        syncCustomServers,
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true })));
+
+    const onConnect = vi.fn();
+    const { rerender } = render(<ServerSetupPage onConnect={onConnect} />);
+
+    // In zh-CN, IPv6 loopback built-in shows dynamically and does not count against custom quota.
+    await waitFor(() => expect(screen.getByText('http://[::1]:8765')).toBeTruthy());
+    fireEvent.click(screen.getByText('http://[::1]:8765'));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('http://[::1]:8765'));
+    expect(canAddCustomServer).not.toHaveBeenCalled();
+
+    // Switch to en with visited http://[::1]:8765 in persisted list: adding 1st custom server sees count === 0,
+    // and manually entering http://[::1]:8765/ skips quota/paywall and syncs only custom servers.
+    i18nState.language = 'en';
+    rerender(<ServerSetupPage onConnect={onConnect} />);
+    await waitFor(() => expect(screen.getByText('http://[::1]:8765')).toBeTruthy());
+
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
+      target: { value: 'https://real-custom.example.test' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledWith('https://real-custom.example.test'));
+    expect(canAddCustomServer).toHaveBeenCalledWith({ count: 0 });
+    expect(openPaywall).not.toHaveBeenCalled();
+    await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://real-custom.example.test'] }));
+
+    canAddCustomServer.mockClear();
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.addServer' }));
+    fireEvent.input(screen.getByPlaceholderText('serverSetup.placeholder'), {
+      target: { value: 'http://[::1]:8765/' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'serverSetup.connect' }));
+    await waitFor(() => expect(onConnect).toHaveBeenCalledTimes(3));
+    expect(canAddCustomServer).not.toHaveBeenCalled();
+    expect(openPaywall).not.toHaveBeenCalled();
+    expect(screen.queryByText('serverSetup.httpWarning')).toBeNull();
+    await waitFor(() => expect(syncCustomServers).toHaveBeenLastCalledWith({ urls: ['https://real-custom.example.test'] }));
+  });
 });
