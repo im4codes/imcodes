@@ -2704,6 +2704,275 @@ pub async fn install_or_refresh_platform_worker_cancellable_for_target_with(
     .await
 }
 
+fn windows_sidecar_stage_dir(sidecar_root: &Path) -> PathBuf {
+    sidecar_root.join(format!(".staging-win32-x64-{}", Uuid::new_v4()))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_and_promote_windows_worker(
+    state_dir: &Path,
+    current_version: Option<&str>,
+    target_version: &str,
+    exe_sha256: &str,
+    exe_bytes: Vec<u8>,
+    manifest_bytes: Vec<u8>,
+    manifest_file: &str,
+    vd_bytes: Vec<u8>,
+    cancel_ctx: &WorkerInstallCancelContext,
+    is_cancelled: &(dyn Fn() -> bool + Send + Sync),
+    win_verifier: Option<std::sync::Arc<dyn WindowsAuthenticodeVerifier>>,
+) -> WorkerInstallOutcome {
+    let sidecar_root = state_dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+    let dest_dir = sidecar_root.join("win32-x64");
+    if has_symlink_component_from(state_dir, &dest_dir) {
+        return WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_version.map(str::to_string),
+            target_version: Some(target_version.to_string()),
+            artifact_sha256: Some(exe_sha256.to_string()),
+            reason: "windows_worker_symlink_refused".to_string(),
+            install_error_code: Some(
+                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+            ),
+        };
+    }
+    if let Err(e) = fs::create_dir_all(&sidecar_root) {
+        return WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_version.map(str::to_string),
+            target_version: Some(target_version.to_string()),
+            artifact_sha256: Some(exe_sha256.to_string()),
+            reason: format!("win_mkdir:{e}"),
+            install_error_code: Some(
+                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+            ),
+        };
+    }
+    let stage_dir = windows_sidecar_stage_dir(&sidecar_root);
+    if has_symlink_component_from(state_dir, &stage_dir) {
+        return WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_version.map(str::to_string),
+            target_version: Some(target_version.to_string()),
+            artifact_sha256: Some(exe_sha256.to_string()),
+            reason: "windows_worker_symlink_refused".to_string(),
+            install_error_code: Some(
+                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+            ),
+        };
+    }
+    let stage_dir_for_blocking = stage_dir.clone();
+    let manifest_file_owned = manifest_file.to_string();
+    let cancel_for_blocking = cancel_ctx.clone();
+    let win_stage_res = tokio::task::spawn_blocking(
+        move || -> Result<StagingDirGuard, (String, &'static str)> {
+            if cancel_for_blocking.is_cancelled() {
+                return Err((
+                    "windows_install_cancelled_or_timed_out".to_string(),
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                ));
+            }
+            if let Err(e) = fs::create_dir_all(stage_dir_for_blocking.join("virtual-display")) {
+                return Err((
+                    format!("win_stage_mkdir:{e}"),
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                ));
+            }
+            let stage_guard = StagingDirGuard::new(stage_dir_for_blocking.clone());
+            let stage_exe = stage_dir_for_blocking.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
+            let stage_manifest = stage_dir_for_blocking.join(&manifest_file_owned);
+            let stage_zip =
+                stage_dir_for_blocking.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME);
+            if let Err(e) = atomic_write_bytes(&stage_exe, &exe_bytes, true)
+                .and_then(|_| atomic_write_bytes(&stage_manifest, &manifest_bytes, false))
+                .and_then(|_| atomic_write_bytes(&stage_zip, &vd_bytes, false))
+            {
+                return Err((
+                    format!("win_stage_write:{e}"),
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                ));
+            }
+            if cancel_for_blocking.is_cancelled() {
+                return Err((
+                    "windows_install_cancelled_or_timed_out".to_string(),
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                ));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let zip_s = stage_zip.to_string_lossy().replace('\'', "''");
+                let vd_s = stage_dir_for_blocking
+                    .join("virtual-display")
+                    .to_string_lossy()
+                    .replace('\'', "''");
+                let ps = format!(
+                    "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_s}', '{vd_s}')"
+                );
+                let unzip_res = run_bounded_command_with_timeout_cancellable(
+                    std::ffi::OsStr::new("powershell.exe"),
+                    &[
+                        std::ffi::OsStr::new("-NoProfile"),
+                        std::ffi::OsStr::new("-NonInteractive"),
+                        std::ffi::OsStr::new("-Command"),
+                        std::ffi::OsStr::new(&ps),
+                    ],
+                    None,
+                    WINDOWS_VD_UNZIP_TIMEOUT,
+                    WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES,
+                    Some(&cancel_for_blocking),
+                );
+                match unzip_res {
+                    Ok(out) if out.status.success() => {}
+                    Err(BoundedCommandError::Timeout | BoundedCommandError::Cancelled) => {
+                        return Err((
+                            "windows_vd_unzip_timeout".to_string(),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ));
+                    }
+                    Err(BoundedCommandError::OutputExceeded) => {
+                        return Err((
+                            "windows_vd_unzip_output_exceeded".to_string(),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ));
+                    }
+                    _ => {
+                        return Err((
+                            "windows_vd_unzip_failed".to_string(),
+                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                        ));
+                    }
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = &stage_zip;
+            if cancel_for_blocking.is_cancelled() {
+                return Err((
+                    "windows_install_cancelled_or_timed_out".to_string(),
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                ));
+            }
+            let default_verifier;
+            let verifier: &dyn WindowsAuthenticodeVerifier = match win_verifier.as_deref() {
+                Some(v) => v,
+                None => {
+                    default_verifier = BoundedWindowsAuthenticodeVerifier {
+                        cancel: cancel_for_blocking.clone(),
+                    };
+                    &default_verifier
+                }
+            };
+            validate_windows_worker_dir(&stage_dir_for_blocking, verifier).map_err(|e| {
+                (
+                    e,
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                )
+            })?;
+            if cancel_for_blocking.is_cancelled() {
+                return Err((
+                    "windows_install_cancelled_or_timed_out".to_string(),
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+                ));
+            }
+            Ok(stage_guard)
+        },
+    )
+    .await
+    .map_err(|e| {
+        (
+            format!("windows_stage_task:{e}"),
+            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+        )
+    })
+    .and_then(|r| r);
+    let mut stage_guard = match win_stage_res {
+        Ok(guard) => guard,
+        Err((reason, code)) => {
+            return WorkerInstallOutcome {
+                updated: false,
+                installed_version: current_version.map(str::to_string),
+                target_version: Some(target_version.to_string()),
+                artifact_sha256: Some(exe_sha256.to_string()),
+                reason,
+                install_error_code: Some(code),
+            };
+        }
+    };
+    if has_symlink_component_from(state_dir, &dest_dir)
+        || has_symlink_component_from(state_dir, &stage_dir)
+    {
+        return WorkerInstallOutcome {
+            updated: false,
+            installed_version: current_version.map(str::to_string),
+            target_version: Some(target_version.to_string()),
+            artifact_sha256: Some(exe_sha256.to_string()),
+            reason: "windows_worker_symlink_refused".to_string(),
+            install_error_code: Some(
+                crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
+            ),
+        };
+    }
+    if is_cancelled() || cancel_ctx.is_cancelled() {
+        return session_revoked_outcome(
+            current_version,
+            Some(target_version.to_string()),
+            Some(exe_sha256.to_string()),
+        );
+    }
+    let backup_dir = sidecar_root.join(format!("win32-x64.bak-{}", Uuid::new_v4()));
+    if let Some(parent) = dest_dir.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if dest_dir.exists() {
+        if let Err(e) = fs::rename(&dest_dir, &backup_dir) {
+            return WorkerInstallOutcome {
+                updated: false,
+                installed_version: current_version.map(str::to_string),
+                target_version: Some(target_version.to_string()),
+                artifact_sha256: Some(exe_sha256.to_string()),
+                reason: format!("win_backup:{e}"),
+                install_error_code: Some(
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                ),
+            };
+        }
+    }
+    match fs::rename(&stage_dir, &dest_dir) {
+        Ok(_) => {
+            stage_guard.disarm();
+            let _ = fs::remove_dir_all(&backup_dir);
+            #[cfg(target_os = "windows")]
+            {
+                let promoted_exe = dest_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
+                super::windows_session::ensure_windows_rd_firewall_allowed(&promoted_exe).await;
+            }
+            WorkerInstallOutcome {
+                updated: true,
+                installed_version: Some(target_version.to_string()),
+                target_version: Some(target_version.to_string()),
+                artifact_sha256: Some(exe_sha256.to_string()),
+                reason: "updated".to_string(),
+                install_error_code: None,
+            }
+        }
+        Err(e) => {
+            if backup_dir.exists() {
+                let _ = fs::rename(&backup_dir, &dest_dir);
+            }
+            let _ = fs::remove_dir_all(&stage_dir);
+            WorkerInstallOutcome {
+                updated: false,
+                installed_version: current_version.map(str::to_string),
+                target_version: Some(target_version.to_string()),
+                artifact_sha256: Some(exe_sha256.to_string()),
+                reason: format!("win_swap:{e}"),
+                install_error_code: Some(
+                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
+                ),
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn install_or_refresh_platform_worker_core(
     state_dir: &Path,
@@ -3332,195 +3601,20 @@ async fn install_or_refresh_platform_worker_core(
                     ),
                 };
             }
-            let stage_dir = std::env::temp_dir().join(format!("imcodes-win-rd-{}", Uuid::new_v4()));
-            let stage_dir_for_blocking = stage_dir.clone();
-            let exe_bytes = exe_dl.bytes;
-            let manifest_bytes = m_dl.bytes;
-            let manifest_file_owned = manifest_file.clone();
-            let vd_bytes = vd_dl.bytes;
-            let cancel_for_blocking = cancel_ctx.clone();
-            let win_stage_res = tokio::task::spawn_blocking(
-                move || -> Result<StagingDirGuard, (String, &'static str)> {
-                    if cancel_for_blocking.is_cancelled() {
-                        return Err((
-                            "windows_install_cancelled_or_timed_out".to_string(),
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                        ));
-                    }
-                    if let Err(e) = fs::create_dir_all(stage_dir_for_blocking.join("virtual-display")) {
-                        return Err((
-                            format!("win_stage_mkdir:{e}"),
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
-                        ));
-                    }
-                    let stage_guard = StagingDirGuard::new(stage_dir_for_blocking.clone());
-                    let stage_exe = stage_dir_for_blocking.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
-                    let stage_manifest = stage_dir_for_blocking.join(&manifest_file_owned);
-                    let stage_zip =
-                        stage_dir_for_blocking.join(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME);
-                    if let Err(e) = atomic_write_bytes(&stage_exe, &exe_bytes, true)
-                        .and_then(|_| atomic_write_bytes(&stage_manifest, &manifest_bytes, false))
-                        .and_then(|_| atomic_write_bytes(&stage_zip, &vd_bytes, false))
-                    {
-                        return Err((
-                            format!("win_stage_write:{e}"),
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
-                        ));
-                    }
-                    if cancel_for_blocking.is_cancelled() {
-                        return Err((
-                            "windows_install_cancelled_or_timed_out".to_string(),
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                        ));
-                    }
-                    #[cfg(target_os = "windows")]
-                    {
-                        let zip_s = stage_zip.to_string_lossy().replace('\'', "''");
-                        let vd_s = stage_dir_for_blocking
-                            .join("virtual-display")
-                            .to_string_lossy()
-                            .replace('\'', "''");
-                        let ps = format!(
-                            "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory('{zip_s}', '{vd_s}')"
-                        );
-                        let unzip_res = run_bounded_command_with_timeout_cancellable(
-                            std::ffi::OsStr::new("powershell.exe"),
-                            &[
-                                std::ffi::OsStr::new("-NoProfile"),
-                                std::ffi::OsStr::new("-NonInteractive"),
-                                std::ffi::OsStr::new("-Command"),
-                                std::ffi::OsStr::new(&ps),
-                            ],
-                            None,
-                            WINDOWS_VD_UNZIP_TIMEOUT,
-                            WINDOWS_VD_UNZIP_MAX_OUTPUT_BYTES,
-                            Some(&cancel_for_blocking),
-                        );
-                        match unzip_res {
-                            Ok(out) if out.status.success() => {}
-                            Err(BoundedCommandError::Timeout | BoundedCommandError::Cancelled) => {
-                                return Err((
-                                    "windows_vd_unzip_timeout".to_string(),
-                                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                                ));
-                            }
-                            Err(BoundedCommandError::OutputExceeded) => {
-                                return Err((
-                                    "windows_vd_unzip_output_exceeded".to_string(),
-                                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                                ));
-                            }
-                            _ => {
-                                return Err((
-                                    "windows_vd_unzip_failed".to_string(),
-                                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                                ));
-                            }
-                        }
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    let _ = &stage_zip;
-                    if cancel_for_blocking.is_cancelled() {
-                        return Err((
-                            "windows_install_cancelled_or_timed_out".to_string(),
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                        ));
-                    }
-                    let win_verifier = BoundedWindowsAuthenticodeVerifier {
-                        cancel: cancel_for_blocking.clone(),
-                    };
-                    validate_windows_worker_dir(&stage_dir_for_blocking, &win_verifier)
-                    .map_err(|e| {
-                        (
-                            e,
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                        )
-                    })?;
-                    if cancel_for_blocking.is_cancelled() {
-                        return Err((
-                            "windows_install_cancelled_or_timed_out".to_string(),
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                        ));
-                    }
-                    Ok(stage_guard)
-                },
+            stage_and_promote_windows_worker(
+                state_dir,
+                current_version,
+                &manifest.worker_version,
+                &exe_dl.sha256,
+                exe_dl.bytes,
+                m_dl.bytes,
+                &manifest_file,
+                vd_dl.bytes,
+                &cancel_ctx,
+                is_cancelled,
+                None,
             )
             .await
-            .map_err(|e| {
-                (
-                    format!("windows_stage_task:{e}"),
-                    crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED,
-                )
-            })
-            .and_then(|r| r);
-            let mut stage_guard = match win_stage_res {
-                Ok(guard) => guard,
-                Err((reason, code)) => {
-                    return WorkerInstallOutcome {
-                        updated: false,
-                        installed_version: current_version.map(str::to_string),
-                        target_version: Some(manifest.worker_version),
-                        artifact_sha256: Some(exe_dl.sha256),
-                        reason,
-                        install_error_code: Some(code),
-                    };
-                }
-            };
-            let dest_dir = state_dir
-                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
-                .join("win32-x64");
-            if is_cancelled() || cancel_ctx.is_cancelled() {
-                return session_revoked_outcome(
-                    current_version,
-                    Some(manifest.worker_version),
-                    Some(exe_dl.sha256),
-                );
-            }
-            let backup_dir = state_dir
-                .join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR)
-                .join(format!("win32-x64.bak-{}", now_epoch_ms()));
-            if let Some(parent) = dest_dir.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if dest_dir.exists() {
-                let _ = fs::rename(&dest_dir, &backup_dir);
-            }
-            match fs::rename(&stage_dir, &dest_dir) {
-                Ok(_) => {
-                    stage_guard.disarm();
-                    let _ = fs::remove_dir_all(&backup_dir);
-                    #[cfg(target_os = "windows")]
-                    {
-                        let promoted_exe = dest_dir.join(REMOTE_DESKTOP_WIN_WORKER_FILENAME);
-                        super::windows_session::ensure_windows_rd_firewall_allowed(&promoted_exe)
-                            .await;
-                    }
-                    WorkerInstallOutcome {
-                        updated: true,
-                        installed_version: Some(manifest.worker_version.clone()),
-                        target_version: Some(manifest.worker_version),
-                        artifact_sha256: Some(exe_dl.sha256),
-                        reason: "updated".to_string(),
-                        install_error_code: None,
-                    }
-                }
-                Err(e) => {
-                    if backup_dir.exists() {
-                        let _ = fs::rename(&backup_dir, &dest_dir);
-                    }
-                    let _ = fs::remove_dir_all(&stage_dir);
-                    WorkerInstallOutcome {
-                        updated: false,
-                        installed_version: current_version.map(str::to_string),
-                        target_version: Some(manifest.worker_version),
-                        artifact_sha256: Some(exe_dl.sha256),
-                        reason: format!("win_swap:{e}"),
-                        install_error_code: Some(
-                            crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
-                        ),
-                    }
-                }
-            }
         }
         _ => WorkerInstallOutcome {
             updated: false,
@@ -5780,5 +5874,116 @@ mod tests {
         .unwrap();
         assert_eq!(unconf_eperm, TerminateDisposition::Unconfirmed);
         assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn windows_sidecar_stage_dir_lives_under_state_dir_and_cleans_up_on_error() {
+        let dir = std::env::temp_dir().join(format!("imcodes_win_stage_{}", Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let sidecar_root = state_dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+
+        // 1. Stage dir lives directly inside state_dir/sidecar (same volume as dest_dir = sidecar_root/win32-x64).
+        let stage_a = windows_sidecar_stage_dir(&sidecar_root);
+        let stage_b = windows_sidecar_stage_dir(&sidecar_root);
+        assert_ne!(stage_a, stage_b);
+        assert_eq!(stage_a.parent(), Some(sidecar_root.as_path()));
+        assert!(stage_a.starts_with(&state_dir));
+        let stage_name = stage_a.file_name().unwrap().to_str().unwrap();
+        assert!(stage_name.starts_with(".staging-win32-x64-"));
+
+        // 2. Existing dest_dir is preserved and stage_dir inside sidecar_root is cleaned up when verification fails.
+        let dest_dir = sidecar_root.join("win32-x64");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("sentinel.txt"), b"keep-existing").unwrap();
+
+        let exe_bytes = b"MZ-fake-worker".to_vec();
+        let exe_sha = sha256_hex(&exe_bytes);
+        let vd_bytes = b"PK-fake-zip".to_vec();
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "manifestVersion": 2,
+            "workerVersion": "0.2.0",
+            "protocolVersion": 2,
+            "ipcVersion": 1,
+            "os": "win32",
+            "arch": "x64",
+            "fileName": REMOTE_DESKTOP_WIN_WORKER_FILENAME,
+            "size": exe_bytes.len(),
+            "sha256": exe_sha,
+            "authenticodeSignerSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "libwebrtcRevision": LIBWEBRTC_REVISION,
+            "virtualDisplay": {
+                "archiveFileName": REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+                "packageManifestFileName": REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME,
+                "size": vd_bytes.len(),
+                "sha256": sha256_hex(&vd_bytes),
+            }
+        }))
+        .unwrap();
+        let manifest_file = format!(
+            "{REMOTE_DESKTOP_WIN_WORKER_FILENAME}{REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"
+        );
+        let cancel_ctx = WorkerInstallCancelContext::new(
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            None,
+        );
+
+        let outcome = stage_and_promote_windows_worker(
+            &state_dir,
+            Some("0.1.0"),
+            "0.2.0",
+            &exe_sha,
+            exe_bytes.clone(),
+            manifest_bytes.clone(),
+            &manifest_file,
+            vd_bytes.clone(),
+            &cancel_ctx,
+            &|| false,
+            Some(std::sync::Arc::new(MockWinVerifier { allow: false })),
+        )
+        .await;
+        assert!(!outcome.updated);
+        assert_eq!(outcome.installed_version.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            fs::read(dest_dir.join("sentinel.txt")).unwrap(),
+            b"keep-existing",
+            "failed staging must leave existing win32-x64 intact"
+        );
+        let leftover_staging: Vec<_> = fs::read_dir(&sidecar_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".staging-"))
+            .collect();
+        assert!(
+            leftover_staging.is_empty(),
+            "stage_dir inside sidecar_root must be removed on failure: {leftover_staging:?}"
+        );
+
+        // 3. Symlinked dest_dir inside state_dir/sidecar is refused before staging/rename.
+        #[cfg(unix)]
+        {
+            fs::remove_dir_all(&dest_dir).unwrap();
+            let outside = dir.join("outside_target");
+            fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &dest_dir).unwrap();
+            let sym_outcome = stage_and_promote_windows_worker(
+                &state_dir,
+                None,
+                "0.2.0",
+                &exe_sha,
+                exe_bytes,
+                manifest_bytes,
+                &manifest_file,
+                vd_bytes,
+                &cancel_ctx,
+                &|| false,
+                Some(std::sync::Arc::new(MockWinVerifier { allow: true })),
+            )
+            .await;
+            assert!(!sym_outcome.updated);
+            assert_eq!(sym_outcome.reason, "windows_worker_symlink_refused");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
