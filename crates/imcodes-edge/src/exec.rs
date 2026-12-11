@@ -337,6 +337,9 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
             }
             #[cfg(windows)]
             {
+                if command.trim().is_empty() {
+                    return Err("invalid_command".to_string());
+                }
                 let mut c = Command::new("cmd.exe");
                 c.args(["/d", "/v:on", "/c"]);
                 c.raw_arg(WINDOWS_CMD_BOOTSTRAP_RAW_ARG);
@@ -1826,6 +1829,12 @@ mod tests {
             build_shell_command("cmd", "echo bad\0cmd", None).unwrap_err(),
             "invalid_command"
         );
+        for empty_cmd in ["", "   \t\r\n "] {
+            assert_eq!(
+                build_shell_command("cmd", empty_cmd, None).unwrap_err(),
+                "invalid_command"
+            );
+        }
 
         let ps = build_shell_command("powershell", "exit 0", None).expect("ps command");
         let std_ps = ps.as_std();
@@ -2199,11 +2208,15 @@ mod tests {
         assert!(!env_stdout.contains("%SYSTEMDRIVE%"), "stdout={env_stdout:?}");
         assert!(env_stdout.contains("caret-ok"), "stdout={env_stdout:?}");
 
-        // 3. Empty and whitespace-only commands exit cleanly without hanging or panicking
-        for (cid, empty_cmd) in [("corr-win-empty", ""), ("corr-win-ws", "   ")] {
+        // 3. Empty and whitespace-only commands return clean invalid_command error without hanging or panicking
+        for (cid, empty_cmd) in [("corr-win-empty", ""), ("corr-win-ws", "   \t\r\n ")] {
             let empty_res = run_cmd(&worker, &auth_rx, cid, empty_cmd, 15_000).await;
-            assert_eq!(empty_res["ok"], true, "empty_res={empty_res:?}");
-            assert_eq!(empty_res["exitCode"], 0);
+            assert_eq!(empty_res["ok"], false, "empty_res={empty_res:?}");
+            assert!(empty_res["exitCode"].is_null(), "empty_res={empty_res:?}");
+            assert_eq!(
+                empty_res["error"], "invalid_command",
+                "empty_res={empty_res:?}"
+            );
         }
 
         // 4. Command with NUL byte returns clean invalid_command error without panic
@@ -2211,18 +2224,411 @@ mod tests {
         assert_eq!(nul_res["ok"], false, "nul_res={nul_res:?}");
         assert_eq!(nul_res["error"], "invalid_command");
 
-        // 5. Timeout cleanly kills nested outer+inner cmd.exe + child tree
-        let to_res = run_cmd(
-            &worker,
-            &auth_rx,
-            "corr-win-nested-timeout",
-            "ping -n 15 127.0.0.1 >nul",
-            1_000,
-        )
-        .await;
-        assert_eq!(to_res["ok"], false, "to_res={to_res:?}");
-        assert_eq!(to_res["timedOut"], true);
-        assert_eq!(to_res["error"], "timeout");
+        // 5. Timeout, cancel, and auth revocation cleanly kill outer cmd -> inner cmd -> grandchild tree
+        let temp_dir = TempDirGuard::new("imcodes-win-tree");
+        let exe = std::env::current_exe().expect("current_exe");
+        let exe_str = exe.to_str().expect("utf8 current_exe");
+        assert!(!exe_str.contains('"'), "unexpected quote in exe path: {exe_str}");
+
+        for mode in [
+            WinTreeTerminationMode::Timeout,
+            WinTreeTerminationMode::Cancel,
+            WinTreeTerminationMode::AuthRevocation,
+        ] {
+            verify_windows_nested_tree_termination(&temp_dir.path, exe_str, mode).await;
+        }
+    }
+
+    const WINDOWS_NESTED_TREE_PIDS_ENV: &str = "IMCODES_TEST_NESTED_TREE_PIDS";
+
+    #[test]
+    fn nested_process_tree_helper() {
+        let Ok(_path) = std::env::var(WINDOWS_NESTED_TREE_PIDS_ENV) else {
+            return;
+        };
+        #[cfg(windows)]
+        {
+            let grandchild_pid = std::process::id();
+            let (inner_pid, inner_exe, outer_pid, outer_exe) =
+                win_tree::ancestor_two_pids(grandchild_pid)
+                    .expect("expected outer cmd -> inner cmd -> helper process tree");
+            let tmp_path = format!("{_path}.tmp");
+            let payload = format!("{outer_pid} {inner_pid} {grandchild_pid} {outer_exe} {inner_exe}\n");
+            std::fs::write(&tmp_path, payload).expect("write nested tree pids tmp");
+            std::fs::rename(&tmp_path, &_path).expect("rename nested tree pids file");
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone, Copy, Debug)]
+    enum WinTreeTerminationMode {
+        Timeout,
+        Cancel,
+        AuthRevocation,
+    }
+
+    #[cfg(windows)]
+    struct TempDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let unique = format!(
+                "{prefix}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[cfg(windows)]
+    async fn verify_windows_nested_tree_termination(
+        temp_dir: &Path,
+        exe_str: &str,
+        mode: WinTreeTerminationMode,
+    ) {
+        let corr_id = match mode {
+            WinTreeTerminationMode::Timeout => "corr-win-tree-timeout",
+            WinTreeTerminationMode::Cancel => "corr-win-tree-cancel",
+            WinTreeTerminationMode::AuthRevocation => "corr-win-tree-auth",
+        };
+        let pid_file = temp_dir.join(format!("{corr_id}.pids"));
+        let pid_file_str = pid_file.to_str().expect("utf8 pid file");
+        assert!(
+            !pid_file_str.contains('"'),
+            "unexpected quote in pid file path: {pid_file_str}"
+        );
+
+        let command = format!(
+            "set \"{WINDOWS_NESTED_TREE_PIDS_ENV}={pid_file_str}\" && \"{exe_str}\" --exact exec::tests::nested_process_tree_helper --nocapture"
+        );
+        let timeout_ms = match mode {
+            WinTreeTerminationMode::Timeout => 3_000,
+            WinTreeTerminationMode::Cancel | WinTreeTerminationMode::AuthRevocation => 30_000,
+        };
+
+        let worker = MachineExecWorker::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (auth_tx, auth_rx) = watch::channel(true);
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": corr_id,
+                    "shell": "cmd",
+                    "command": command,
+                    "timeoutMs": timeout_ms
+                }),
+                tx,
+                auth_rx,
+            )
+            .await;
+
+        let wait_limit = match mode {
+            WinTreeTerminationMode::Timeout => Duration::from_millis(2_500),
+            WinTreeTerminationMode::Cancel | WinTreeTerminationMode::AuthRevocation => {
+                Duration::from_secs(10)
+            }
+        };
+        let (outer_pid, inner_pid, grandchild_pid) =
+            win_tree::wait_for_nested_pids(&pid_file, wait_limit).await;
+
+        let outer_guard = win_tree::ProcessGuard::open(outer_pid, "outer cmd.exe");
+        let inner_guard = win_tree::ProcessGuard::open(inner_pid, "inner cmd.exe");
+        let grandchild_guard = win_tree::ProcessGuard::open(grandchild_pid, "grandchild helper");
+
+        assert!(
+            outer_guard.is_active(),
+            "{mode:?}: outer cmd.exe ({outer_pid}) should still be active before termination"
+        );
+        assert!(
+            inner_guard.is_active(),
+            "{mode:?}: inner cmd.exe ({inner_pid}) should still be active before termination"
+        );
+        assert!(
+            grandchild_guard.is_active(),
+            "{mode:?}: grandchild ({grandchild_pid}) should still be active before termination"
+        );
+
+        match mode {
+            WinTreeTerminationMode::Timeout => {
+                let msg = tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(msg) = rx.recv().await {
+                        if msg["type"] == "machine.exec_result" && msg["correlationId"] == corr_id
+                        {
+                            return msg;
+                        }
+                    }
+                    panic!("missing timeout exec_result for {corr_id}");
+                })
+                .await
+                .expect("timeout exec_result must arrive promptly");
+                assert_eq!(msg["ok"], false, "msg={msg:?}");
+                assert!(msg["exitCode"].is_null(), "msg={msg:?}");
+                assert_eq!(msg["timedOut"], true, "msg={msg:?}");
+                assert_eq!(msg["error"], "timeout", "msg={msg:?}");
+            }
+            WinTreeTerminationMode::Cancel => {
+                worker.cancel_all().await;
+                let msg = tokio::time::timeout(Duration::from_secs(10), async {
+                    while let Some(msg) = rx.recv().await {
+                        if msg["type"] == "machine.exec_result" && msg["correlationId"] == corr_id
+                        {
+                            return msg;
+                        }
+                    }
+                    panic!("missing cancel exec_result for {corr_id}");
+                })
+                .await
+                .expect("cancel exec_result must arrive promptly");
+                assert_eq!(msg["ok"], false, "msg={msg:?}");
+                assert!(msg["exitCode"].is_null(), "msg={msg:?}");
+                assert_eq!(msg["timedOut"], false, "msg={msg:?}");
+                assert_eq!(msg["error"], "cancelled", "msg={msg:?}");
+            }
+            WinTreeTerminationMode::AuthRevocation => {
+                let _ = auth_tx.send(false);
+                worker.wait_until_idle_for_test().await;
+                while let Ok(msg) = rx.try_recv() {
+                    assert_ne!(
+                        msg["type"], "machine.exec_result",
+                        "auth revocation must suppress exec_result: {msg:?}"
+                    );
+                }
+            }
+        }
+
         worker.wait_until_idle_for_test().await;
+        outer_guard.assert_exited(Duration::from_secs(5));
+        inner_guard.assert_exited(Duration::from_secs(5));
+        grandchild_guard.assert_exited(Duration::from_secs(5));
+    }
+
+    #[cfg(windows)]
+    mod win_tree {
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+        use std::path::Path;
+        use std::time::{Duration, Instant};
+
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const STILL_ACTIVE: u32 = 259;
+        const WAIT_OBJECT_0: u32 = 0;
+        const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+        const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+        #[repr(C)]
+        struct ProcessEntry32W {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_process_id: u32,
+            th32_default_heap_id: usize,
+            th32_module_id: u32,
+            cnt_threads: u32,
+            th32_parent_process_id: u32,
+            pc_pri_class_base: i32,
+            dw_flags: u32,
+            sz_exe_file: [u16; 260],
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(desired_access: u32, inherit_handles: i32, process_id: u32) -> *mut c_void;
+            fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
+            fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
+            fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+            fn CloseHandle(object: *mut c_void) -> i32;
+            fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> *mut c_void;
+            fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+            fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
+        }
+
+        struct HandleGuard(*mut c_void);
+
+        impl Drop for HandleGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+        }
+
+        pub(super) struct ProcessGuard {
+            handle: *mut c_void,
+            pid: u32,
+            label: &'static str,
+        }
+
+        impl ProcessGuard {
+            pub(super) fn open(pid: u32, label: &'static str) -> Self {
+                assert!(pid > 0, "invalid pid {pid} for {label}");
+                let handle = unsafe {
+                    OpenProcess(
+                        SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                        0,
+                        pid,
+                    )
+                };
+                assert!(
+                    !handle.is_null(),
+                    "OpenProcess failed for {label} pid={pid}: {:?}",
+                    std::io::Error::last_os_error()
+                );
+                Self { handle, pid, label }
+            }
+
+            pub(super) fn is_active(&self) -> bool {
+                let mut code = 0u32;
+                let ok = unsafe { GetExitCodeProcess(self.handle, &mut code) };
+                assert!(
+                    ok != 0,
+                    "GetExitCodeProcess failed for {} pid={}: {:?}",
+                    self.label,
+                    self.pid,
+                    std::io::Error::last_os_error()
+                );
+                code == STILL_ACTIVE
+            }
+
+            pub(super) fn assert_exited(&self, timeout: Duration) {
+                let wait_ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+                let wait_res = unsafe { WaitForSingleObject(self.handle, wait_ms) };
+                assert_eq!(
+                    wait_res, WAIT_OBJECT_0,
+                    "{} pid={} did not exit within {:?} (wait_res={wait_res})",
+                    self.label, self.pid, timeout
+                );
+                let mut code = 0u32;
+                let ok = unsafe { GetExitCodeProcess(self.handle, &mut code) };
+                assert!(
+                    ok != 0,
+                    "GetExitCodeProcess failed for {} pid={}: {:?}",
+                    self.label,
+                    self.pid,
+                    std::io::Error::last_os_error()
+                );
+                assert_ne!(
+                    code, STILL_ACTIVE,
+                    "{} pid={} still active after WaitForSingleObject",
+                    self.label, self.pid
+                );
+            }
+        }
+
+        impl Drop for ProcessGuard {
+            fn drop(&mut self) {
+                if !self.handle.is_null() {
+                    let mut code = 0u32;
+                    let ok = unsafe { GetExitCodeProcess(self.handle, &mut code) };
+                    if ok != 0 && code == STILL_ACTIVE {
+                        unsafe {
+                            TerminateProcess(self.handle, 1);
+                        }
+                    }
+                    unsafe {
+                        CloseHandle(self.handle);
+                    }
+                    self.handle = std::ptr::null_mut();
+                }
+            }
+        }
+
+        pub(super) fn ancestor_two_pids(pid: u32) -> Option<(u32, String, u32, String)> {
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let _snap_guard = HandleGuard(snap);
+            let mut entry = ProcessEntry32W {
+                dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+                cnt_usage: 0,
+                th32_process_id: 0,
+                th32_default_heap_id: 0,
+                th32_module_id: 0,
+                cnt_threads: 0,
+                th32_parent_process_id: 0,
+                pc_pri_class_base: 0,
+                dw_flags: 0,
+                sz_exe_file: [0; 260],
+            };
+            let mut map: HashMap<u32, (u32, String)> = HashMap::new();
+            let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+            while ok != 0 {
+                let len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let exe = String::from_utf16_lossy(&entry.sz_exe_file[..len]).to_ascii_lowercase();
+                map.insert(entry.th32_process_id, (entry.th32_parent_process_id, exe));
+                ok = unsafe { Process32NextW(snap, &mut entry) };
+            }
+            let (inner_pid, _) = map.get(&pid).cloned()?;
+            let (outer_pid, inner_exe) = map.get(&inner_pid).cloned()?;
+            let (_, outer_exe) = map.get(&outer_pid).cloned()?;
+            if inner_pid == 0 || outer_pid == 0 {
+                return None;
+            }
+            Some((inner_pid, inner_exe, outer_pid, outer_exe))
+        }
+
+        pub(super) async fn wait_for_nested_pids(
+            pid_file: &Path,
+            timeout: Duration,
+        ) -> (u32, u32, u32) {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if let Ok(content) = std::fs::read_to_string(pid_file) {
+                    let parts: Vec<&str> = content.split_whitespace().collect();
+                    if parts.len() == 5 {
+                        if let (Ok(outer), Ok(inner), Ok(grandchild)) = (
+                            parts[0].parse::<u32>(),
+                            parts[1].parse::<u32>(),
+                            parts[2].parse::<u32>(),
+                        ) {
+                            let outer_exe = parts[3];
+                            let inner_exe = parts[4];
+                            assert_eq!(
+                                outer_exe, "cmd.exe",
+                                "unexpected outer process exe: {outer_exe} ({content:?})"
+                            );
+                            assert_eq!(
+                                inner_exe, "cmd.exe",
+                                "unexpected inner process exe: {inner_exe} ({content:?})"
+                            );
+                            assert!(outer > 0 && inner > 0 && grandchild > 0);
+                            assert_ne!(outer, inner);
+                            assert_ne!(inner, grandchild);
+                            return (outer, inner, grandchild);
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!(
+                "timed out waiting for nested process tree pid file {:?}",
+                pid_file
+            );
+        }
     }
 }
