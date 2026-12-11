@@ -12,8 +12,11 @@ vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    // Windows candidates are synthetic; don't accidentally use the CI
+    // runner's real npm-cli.js at a conventional installation path.
     existsSync: (path: Parameters<typeof actual.existsSync>[0]) =>
-      (typeof path === 'string' && fakeWindowsCliPaths.has(path)) || actual.existsSync(path),
+      typeof path === 'string' && path.endsWith('\\npm-cli.js')
+        ? fakeWindowsCliPaths.has(path) : actual.existsSync(path),
   };
 });
 
@@ -121,7 +124,8 @@ describe('postinstall sharp repair contracts', () => {
   ])('uses Windows shell PATH lookup for %s and logs non-fatal repair failures', async (configured, command, directory) => {
     mkdirSync(join(pkgRoot, 'dist'), { recursive: true });
     if (configured) vi.stubEnv('IMCODES_NPM_BIN', configured);
-    vi.stubEnv('PATH', 'C:\\Windows\\System32');
+    vi.stubEnv('PATH', undefined);
+    vi.stubEnv('Path', 'C:\\Windows\\System32');
     vi.stubEnv('NPM_CONFIG_PREFIX', 'C:\\unrelated prefix');
     spawnSyncMock.mockReturnValueOnce(importFailure).mockReturnValueOnce({ status: 7, signal: null, stderr: '' });
     vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
