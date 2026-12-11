@@ -5188,4 +5188,119 @@ describe('Web Mobile final drain', () => {
       (globalThis as any).Capacitor = origCap;
     }
   });
+
+  it('counterexample (Round 3 P0): ignores stale or empty captureToken events during pending captureToken window and mints fresh token on retry', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-11T10:15:00.000Z'));
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      };
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+
+      const listeningHandlers = new Set<(d: any) => void>();
+      streamingApi.addListener.mockImplementation(async (eventName: string, handler: (data: any) => void) => {
+        if (eventName === 'listeningState') {
+          listeningHandlers.add(handler);
+          return {
+            remove: vi.fn(async () => {
+              listeningHandlers.delete(handler);
+            }),
+          };
+        }
+        listeners[eventName] = handler;
+        return { remove: vi.fn(async () => undefined) };
+      });
+      const emitListening = (data: any) => {
+        for (const handler of [...listeningHandlers]) handler(data);
+      };
+
+      streamingApi.available.mockResolvedValue({ available: true });
+      streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingApi.start.mockResolvedValue({});
+      streamingApi.startWithoutPrompt.mockResolvedValue({});
+      streamingApi.stop.mockResolvedValue(undefined);
+
+      // 1. Session A starts and records its own firstFrame, then completes stop() cleanly
+      // while native bridge delivery of stale/late tokA events arrives during Session B's pre-token window.
+      VoiceInput.markVoicePressTimestamp();
+      const startAP = VoiceInput.startListening(vi.fn());
+      await expect(startAP).resolves.toBe(true);
+      const tokA = (streamingApi.start.mock.calls[0]?.[0] as { captureToken?: string } | undefined)?.captureToken;
+      expect(typeof tokA).toBe('string');
+      expect((tokA ?? '').length).toBeGreaterThan(0);
+
+      await vi.advanceTimersByTimeAsync(25);
+      emitListening({ status: 'firstFrame', captureToken: tokA, epoch: 1 });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toHaveLength(1);
+
+      await VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(20);
+
+      // 2. Session B starts while requestPermissions is gated (addListener registered, sessionB.captureToken still undefined!).
+      const permGateB = deferred<{ speechRecognition: string }>();
+      streamingApi.requestPermissions.mockImplementationOnce(() => permGateB.promise);
+      // Force one 'already running' retry on B to prove retry mints a distinct captureToken too.
+      streamingApi.start
+        .mockRejectedValueOnce(new Error('already running'))
+        .mockResolvedValueOnce({});
+
+      VoiceInput.markVoicePressTimestamp();
+      const startBP = VoiceInput.startListening(vi.fn());
+      const countListeningRegistrations = () =>
+        streamingApi.addListener.mock.calls.filter((c) => c[0] === 'listeningState').length;
+      for (let i = 0; i < 20 && countListeningRegistrations() < 2; i += 1) {
+        await vi.advanceTimersByTimeAsync(5);
+      }
+      expect(countListeningRegistrations()).toBe(2);
+      expect(listeningHandlers.size).toBe(1);
+
+      // Late tokA & empty-token events arrive in B's pre-token window:
+      // B MUST NOT treat them as its own firstFrame or audioReleased!
+      emitListening({ status: 'firstFrame', captureToken: tokA, epoch: 1 });
+      emitListening({ status: 'audioReleased', captureToken: tokA, epoch: 1 });
+      emitListening({ status: 'firstFrame', captureToken: '', epoch: 1 });
+      emitListening({ status: 'audioReleased', captureToken: '', epoch: 1 });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toHaveLength(1);
+
+      // Unblock B's permission gate, advancing timers across the 'already running' retry backoff.
+      await vi.advanceTimersByTimeAsync(40);
+      permGateB.resolve({ speechRecognition: 'granted' });
+      for (let i = 0; i < 40 && streamingApi.start.mock.calls.length < 3; i += 1) {
+        await vi.advanceTimersByTimeAsync(50);
+      }
+      await expect(startBP).resolves.toBe(true);
+
+      const bAttempt1Tok = (streamingApi.start.mock.calls[1]?.[0] as { captureToken?: string } | undefined)?.captureToken;
+      const bAttempt2Tok = (streamingApi.start.mock.calls[2]?.[0] as { captureToken?: string } | undefined)?.captureToken;
+      expect(bAttempt1Tok).toBeTruthy();
+      expect(bAttempt2Tok).toBeTruthy();
+      expect(bAttempt2Tok).not.toBe(bAttempt1Tok);
+      expect(bAttempt2Tok).not.toBe(tokA);
+
+      // Events carrying stale retry #1 token or empty token are still ignored.
+      emitListening({ status: 'firstFrame', captureToken: bAttempt1Tok, epoch: 2 });
+      emitListening({ status: 'audioReleased', captureToken: '', epoch: 2 });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toHaveLength(1);
+
+      // Matching current token records B cleanly, and does not double-record on duplicate firstFrame or audioReleased.
+      await vi.advanceTimersByTimeAsync(35);
+      emitListening({ status: 'firstFrame', captureToken: bAttempt2Tok, epoch: 2 });
+      emitListening({ status: 'audioReleased', captureToken: bAttempt2Tok, epoch: 2 });
+      const history = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(history).toHaveLength(2);
+      expect(history[1]!.backend).toBe('local_builtin');
+      expect(history[1]!.firstFrameSource).toBe('native_tap_signal');
+    } finally {
+      vi.useRealTimers();
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      vi.restoreAllMocks();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
 });

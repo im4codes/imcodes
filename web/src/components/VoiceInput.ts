@@ -2135,13 +2135,19 @@ async function attachSessionListeners(
       hadPermissionPrompt?: boolean;
       excludedPromptMs?: number;
     }) => {
+      const matchesCaptureToken =
+        typeof data.captureToken === 'string'
+        && data.captureToken.length > 0
+        && typeof session.captureToken === 'string'
+        && session.captureToken.length > 0
+        && data.captureToken === session.captureToken;
       if (data.status === 'firstFrame') {
         if (
           !aborted
           && !session.aborted
           && !session.retired
           && !session.owner.retired
-          && (!data.captureToken || !session.captureToken || data.captureToken === session.captureToken)
+          && matchesCaptureToken
         ) {
           session.supportsNativeCaptureSignal = true;
           const extraPromptMs =
@@ -2160,7 +2166,7 @@ async function attachSessionListeners(
         if (
           !aborted
           && !session.latencyReleasedReported
-          && (!data.captureToken || !session.captureToken || data.captureToken === session.captureToken)
+          && matchesCaptureToken
         ) {
           session.supportsNativeCaptureSignal = true;
           session.latencyReleasedReported = true;
@@ -3182,9 +3188,7 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         && target !== getPlatformFallbackSpeechRecognition();
       if (supportsNativeCaptureSignal) {
         session.supportsNativeCaptureSignal = true;
-        if (!session.captureToken) {
-          session.captureToken = `local_${++_localNativeCaptureSeq}_${Math.random().toString(36).slice(2, 8)}`;
-        }
+        session.captureToken = `local_${++_localNativeCaptureSeq}_${Math.random().toString(36).slice(2, 8)}`;
       } else {
         session.supportsNativeCaptureSignal = false;
         session.captureToken = undefined;

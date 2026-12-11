@@ -55,6 +55,10 @@ describe('iOS background & lock-screen TTS contract', () => {
     expect(policySlice).toContain('TtsBackgroundLifecyclePolicy');
     expect(policySlice).toContain('VoiceCaptureTeardownPolicy');
     expect(policySlice).toContain('VoiceCaptureStartupMetrics');
+    expect(policySlice).toContain('shouldFinalizeCaptureReleaseOnDeactivation(');
+    expect(source).toContain('deactivateAudioSessionOnAudioQueue(preserveCaptureAttemptMetrics: Bool = false)');
+    expect(source).toContain('deactivateAudioSessionOnAudioQueue(preserveCaptureAttemptMetrics: preserveActiveTapOwnership)');
+    expect(source).toContain('pendingCycleDeactivationReleasedHardwareOnAudioQueue');
     expect(policySlice).not.toMatch(/\b(import\s+UIKit|import\s+AVFoundation|import\s+Capacitor|CAPPlugin)\b/);
     const policyCodeOnly = policySlice
       .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -280,6 +284,27 @@ require(
         sessionHardwareEpoch: 2
     ),
     "stale epoch 1 raw PCM(0) stop must not tear down epoch 2 provisional start"
+)
+require(
+    !AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
+        preserveCaptureAttemptMetrics: true,
+        deactivationOutcome: .deactivated
+    ),
+    "zero-PCM cycle deactivation preserving tap ownership must NOT finalize capture release"
+)
+require(
+    !AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
+        preserveCaptureAttemptMetrics: false,
+        deactivationOutcome: .uncertainNeedsConfirm
+    ),
+    "uncertain audio session deactivation must NOT finalize capture release early"
+)
+require(
+    AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
+        preserveCaptureAttemptMetrics: false,
+        deactivationOutcome: .deactivated
+    ),
+    "confirmed non-rebuild deactivation must finalize capture release"
 )
 
 print("IOS_BACKGROUND_TTS_SWIFT:PASS")

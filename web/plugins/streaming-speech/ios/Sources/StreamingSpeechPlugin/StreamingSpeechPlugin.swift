@@ -1140,6 +1140,13 @@ enum AudioCaptureTeardownPolicy {
             return activeRawPcmTapOwner == nil || activeRawPcmTapOwner == capturedRawPcmOwner
         }
     }
+
+    static func shouldFinalizeCaptureReleaseOnDeactivation(
+        preserveCaptureAttemptMetrics: Bool,
+        deactivationOutcome: AudioSessionDeactivationOutcome
+    ) -> Bool {
+        !preserveCaptureAttemptMetrics && deactivationOutcome != .uncertainNeedsConfirm
+    }
 }
 
 /// Low-overhead single-monotonic-clock (`ProcessInfo.processInfo.systemUptime`) startup latency tracker
@@ -2318,6 +2325,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     private var asrCaptureTokensByEpoch: [UInt64: String] = [:]
     private var sessionHardwareOwnerOnAudioQueue: AudioSessionOwnerKind = .none // audioQueue only
     private var sessionHardwareOwnerEpochOnAudioQueue: UInt64 = 0 // audioQueue only
+    private var pendingCycleDeactivationReleasedHardwareOnAudioQueue = false // audioQueue only
     private var activeAsrMetricsEpochOnAudioQueue: UInt64 = 0 // audioQueue only
     private var activeRawPcmMetricsEpochOnAudioQueue: UInt64 = 0 // audioQueue only
     private var ttsOwnsAudioSessionOnAudioQueue: Bool {
@@ -2375,6 +2383,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
     }
 
     private func finalizeConfirmedCaptureReleaseOnAudioQueue(epoch: UInt64, wasSessionActive: Bool, wasTts: Bool) {
+        pendingCycleDeactivationReleasedHardwareOnAudioQueue = false
         let captureToken = epoch != 0 ? takeAsrCaptureToken(for: epoch) : nil
         guard epoch != 0 else { return }
         if wasSessionActive && !wasTts {
@@ -2704,12 +2713,18 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         audioSessionCoordinator.markActivated()
     }
 
-    private func deactivateAudioSessionOnAudioQueue() {
+    private func deactivateAudioSessionOnAudioQueue(preserveCaptureAttemptMetrics: Bool = false) {
         let wasTts = sessionHardwareOwnerOnAudioQueue == .tts
         let ownerEpoch = sessionHardwareOwnerEpochOnAudioQueue
-        let wasSessionActive = audioSessionCoordinator.audioSessionActive || audioSessionCoordinator.deactivationNeedsConfirm
+        let wasSessionActive =
+            audioSessionCoordinator.audioSessionActive
+            || audioSessionCoordinator.deactivationNeedsConfirm
+            || pendingCycleDeactivationReleasedHardwareOnAudioQueue
         let outcome = audioSessionCoordinator.deactivateAudioSession()
-        if outcome != .uncertainNeedsConfirm {
+        if AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
+            preserveCaptureAttemptMetrics: preserveCaptureAttemptMetrics,
+            deactivationOutcome: outcome
+        ) {
             sessionHardwareOwnerOnAudioQueue = .none
             sessionHardwareOwnerEpochOnAudioQueue = 0
             finalizeConfirmedCaptureReleaseOnAudioQueue(
@@ -2717,6 +2732,8 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 wasSessionActive: wasSessionActive,
                 wasTts: wasTts
             )
+        } else if preserveCaptureAttemptMetrics && outcome != .uncertainNeedsConfirm && wasSessionActive {
+            pendingCycleDeactivationReleasedHardwareOnAudioQueue = true
         }
     }
 
@@ -2757,7 +2774,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         if cycleSessionFirst {
             invalidateEngineOnAudioQueue()
-            deactivateAudioSessionOnAudioQueue()
+            deactivateAudioSessionOnAudioQueue(preserveCaptureAttemptMetrics: preserveActiveTapOwnership)
         } else {
             invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: sessionWasActive)
         }
@@ -2788,8 +2805,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         if cycleSessionFirst || !audioSessionActive {
             try session.setActive(true)
             audioSessionActive = true
+            pendingCycleDeactivationReleasedHardwareOnAudioQueue = false
             preferBuiltInMicIfAvailable(session: session)
         }
+        pendingCycleDeactivationReleasedHardwareOnAudioQueue = false
         markAudioSessionActivatedOnAudioQueue()
         if session.isInputGainSettable, session.inputGain != 1.0 {
             try? session.setInputGain(1.0)
@@ -2940,7 +2959,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         rawPcmZeroWatchdog.clear()
         let wasTts = sessionHardwareOwnerOnAudioQueue == .tts
         let capturedMetricEpoch = sessionHardwareOwnerEpochOnAudioQueue != 0 ? sessionHardwareOwnerEpochOnAudioQueue : metricsEpoch
-        let wasSessionActive = audioSessionCoordinator.audioSessionActive || audioSessionCoordinator.deactivationNeedsConfirm
+        let wasSessionActive =
+            audioSessionCoordinator.audioSessionActive
+            || audioSessionCoordinator.deactivationNeedsConfirm
+            || pendingCycleDeactivationReleasedHardwareOnAudioQueue
         if deactivateSession {
             sessionHardwareOwnerOnAudioQueue = .none
         }

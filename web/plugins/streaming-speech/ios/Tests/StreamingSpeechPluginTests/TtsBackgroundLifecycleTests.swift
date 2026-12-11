@@ -778,4 +778,91 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
         XCTAssertEqual(rec?.excludedPromptMs ?? -1, 0.0, accuracy: 0.01)
         XCTAssertEqual(rec?.startupMs ?? -1, 50.0, accuracy: 0.01)
     }
+
+    func testZeroPcmRebuildCyclePreservesCaptureMetricsAndTokenUntilRealStop() {
+        let queue = DispatchQueue(label: "test.zero-pcm-rebuild-metrics")
+        var sessionActive = true
+        let sessionCoordinator = AudioSessionDeactivationCoordinator(
+            queue: queue,
+            warmHoldTimeout: 12.0,
+            isBusyErrorCode: 560_030_580,
+            deactivateSystemSession: {
+                sessionActive = false
+            },
+            onInvalidateEngine: {},
+            hasInstalledTap: { false }
+        )
+        let metrics = VoiceCaptureStartupMetrics()
+        let watchdog = ZeroPcmTapWatchdog(zeroSampleThreshold: 1, minimumZeroCallbacks: 1, maxRebuilds: 3)
+        let epoch: UInt64 = 7
+        var metricsTokenAlive = true
+        var audioReleasedEvents = 0
+
+        queue.sync {
+            metrics.beginAttempt(epoch: epoch, now: 100.0)
+            sessionCoordinator.markActivated()
+
+            // First non-zero tap has NOT arrived yet; zero-PCM buffers trigger attempt 1 (no cycle) and attempt 2 (cycleSessionFirst = true).
+            for attempt in 1...2 {
+                let outcome = ZeroPcmRebuildCoordinator.executeRebuild(
+                    owner: 1,
+                    attempt: attempt,
+                    watchdog: watchdog,
+                    isStillActive: { true },
+                    prepareEngineAndSession: { cycleSessionFirst in
+                        if cycleSessionFirst {
+                            let deactivationOutcome = sessionCoordinator.deactivateAudioSession()
+                            // Internal zero-PCM cycle MUST preserve capture metrics & captureToken.
+                            if AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
+                                preserveCaptureAttemptMetrics: true,
+                                deactivationOutcome: deactivationOutcome
+                            ) {
+                                metricsTokenAlive = false
+                                metrics.markCaptureReleased(epoch: epoch, now: 100.05)
+                                audioReleasedEvents += 1
+                            }
+                        }
+                        sessionActive = true
+                        sessionCoordinator.markActivated()
+                    },
+                    reinstallTap: {},
+                    scheduleRetry: { _ in XCTFail("Unexpected retry") },
+                    abortStaleCapture: { XCTFail("Unexpected abort") },
+                    failActiveCapture: { detail in XCTFail("Unexpected fail: \(detail)") }
+                )
+                XCTAssertEqual(outcome, .rebuilt)
+            }
+
+            XCTAssertTrue(sessionActive)
+            XCTAssertTrue(sessionCoordinator.audioSessionActive)
+            XCTAssertTrue(metricsTokenAlive)
+            XCTAssertEqual(audioReleasedEvents, 0)
+
+            // Post-rebuild first non-zero tap frame MUST still emit .first for epoch 7.
+            let rec = metrics.noteTapSamples([0.08, -0.05], backend: "asr", epoch: epoch, now: 100.12)
+            XCTAssertEqual(rec?.seq, 1)
+            XCTAssertEqual(rec?.kind, .first)
+            XCTAssertEqual(rec?.startupMs ?? -1, 120.0, accuracy: 0.01)
+
+            // Only real stop/deactivation (preserveCaptureAttemptMetrics = false) finalizes capture release once.
+            let stopOutcome = sessionCoordinator.deactivateAudioSession()
+            XCTAssertFalse(
+                AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
+                    preserveCaptureAttemptMetrics: false,
+                    deactivationOutcome: .uncertainNeedsConfirm
+                )
+            )
+            XCTAssertTrue(
+                AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
+                    preserveCaptureAttemptMetrics: false,
+                    deactivationOutcome: stopOutcome
+                )
+            )
+            metricsTokenAlive = false
+            metrics.markCaptureReleased(epoch: epoch, now: 101.0)
+            audioReleasedEvents += 1
+            XCTAssertFalse(metricsTokenAlive)
+            XCTAssertEqual(audioReleasedEvents, 1)
+        }
+    }
 }
