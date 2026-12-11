@@ -448,7 +448,10 @@ export class RustPtyHost {
   }
 
   async openSession(sessionName: string, spec: PtyLaunchSpec = {}): Promise<PtySessionMeta> {
-    if (this.sessions.has(sessionName) || this.closingBySession.has(sessionName)) {
+    if (this.closingBySession.has(sessionName)) {
+      throw new Error(`RustPtyHost previous PTY for ${sessionName} is still closing`);
+    }
+    if (this.sessions.has(sessionName)) {
       await this.closeSession(sessionName, 'reopen');
     }
     if (this.closingBySession.has(sessionName)) {

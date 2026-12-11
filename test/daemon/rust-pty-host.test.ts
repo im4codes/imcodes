@@ -436,7 +436,7 @@ rl.on('line', (line) => {
     await expect(host.closeSession('deck_race', 'slow_close_test')).rejects.toThrow(/close timed out/);
     expect(host.hasSession('deck_race')).toBe(true);
     expect(host.isAlive('deck_race')).toBe(false);
-    await expect(host.openSession('deck_race', { shell: '/bin/sh' })).rejects.toThrow(/close timed out|still closing/);
+    await expect(host.openSession('deck_race', { shell: '/bin/sh' })).rejects.toThrow(/still closing/);
 
     // Wait for delayed exit (150ms timer in trickyBin)
     await vi.waitFor(() => {
