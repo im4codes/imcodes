@@ -800,18 +800,18 @@ export function SessionSettingsDialog({
     && !supervisorDefaultsPref.loading
     && supervisorDefaultsPref.error != null;
 
-  const authoritativeSupervisorDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
-    if (!supervisorDefaultsLoadedOk) return null;
-    return normalizeSupervisorDefaultConfig(supervisorDefaultsPref.value);
-  }, [supervisorDefaultsLoadedOk, supervisorDefaultsPref.value]);
-
   const [editedExecutionPools, setEditedExecutionPools] = useState<{
     scopeKey: string;
     pools: SupervisionExecutionPoolsConfig;
   } | null>(null);
+  const [editedDeviceOverride, setEditedDeviceOverride] = useState<{
+    scopeKey: string;
+    enabled: boolean;
+  } | null>(null);
 
   useEffect(() => {
     setEditedExecutionPools((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
+    setEditedDeviceOverride((current) => (current?.scopeKey === defaultsScopeKey ? current : null));
     setError('');
   }, [defaultsScopeKey]);
 
@@ -819,8 +819,29 @@ export function SessionSettingsDialog({
     ? editedExecutionPools.pools
     : null;
 
+  const serverDeviceOverrideEnabled = supervisorDefaultsLoadedOk && supervisorDefaultsPref.deviceOverrideEnabled;
+  const activeDeviceOverrideEnabled = editedDeviceOverride?.scopeKey === defaultsScopeKey
+    ? editedDeviceOverride.enabled
+    : serverDeviceOverrideEnabled;
+  const canEditAccountDefaults = !supervisorDefaultsLoadedOk || supervisorDefaultsPref.canEditAccountDefaults;
+  const accountDefaultsReadOnly = !activeDeviceOverrideEnabled && !canEditAccountDefaults;
+
+  const authoritativeScopeDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
+    if (!supervisorDefaultsLoadedOk) return null;
+    const scopedConfig = activeDeviceOverrideEnabled
+      ? (supervisorDefaultsPref.deviceDefaults ?? supervisorDefaultsPref.value)
+      : supervisorDefaultsPref.accountDefaults;
+    return normalizeSupervisorDefaultConfig(scopedConfig);
+  }, [
+    activeDeviceOverrideEnabled,
+    supervisorDefaultsLoadedOk,
+    supervisorDefaultsPref.accountDefaults,
+    supervisorDefaultsPref.deviceDefaults,
+    supervisorDefaultsPref.value,
+  ]);
+
   const updateExecutionPoolsFromUser = (executionPools: SupervisionExecutionPoolsConfig): void => {
-    if (!canControlAutomaticSupervision) return;
+    if (!canControlAutomaticSupervision || accountDefaultsReadOnly) return;
     setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: executionPools });
   };
 
@@ -854,7 +875,7 @@ export function SessionSettingsDialog({
   }), [executionPoolParentSession, executionPoolSessions, sessionName]);
   const brainExecutionModel = resolvePeerAuditNormalizedModelId({ activeModel, requestedModel });
   const rawExecutionPools = activeEditedExecutionPools
-    ?? authoritativeSupervisorDefaults?.executionPools
+    ?? authoritativeScopeDefaults?.executionPools
     ?? normalizeSupervisionExecutionPools(undefined);
   const supervisorDefaultsExecutionPools = useMemo(() => withBrainPrimaryPoolDefault({
     pools: rawExecutionPools,
@@ -864,13 +885,25 @@ export function SessionSettingsDialog({
     brainModel: brainExecutionModel,
   }), [brainExecutionModel, parentSession, rawExecutionPools, type]);
 
+  const handleToggleDeviceOverride = (nextEnabled: boolean): void => {
+    if (!canControlAutomaticSupervision || !supervisorDefaultsLoadedOk || saving) return;
+    setEditedDeviceOverride({ scopeKey: defaultsScopeKey, enabled: nextEnabled });
+    if (nextEnabled) {
+      const nextPools = supervisorDefaultsPref.deviceDefaults?.executionPools
+        ?? supervisorDefaultsExecutionPools;
+      setEditedExecutionPools({ scopeKey: defaultsScopeKey, pools: nextPools });
+    } else {
+      setEditedExecutionPools(null);
+    }
+  };
+
   const draftSupervisorDefaults = useMemo<SupervisionRuntimeDraft | null>(() => {
-    if (!authoritativeSupervisorDefaults) return null;
+    if (!authoritativeScopeDefaults) return null;
     return {
-      ...authoritativeSupervisorDefaults,
+      ...authoritativeScopeDefaults,
       executionPools: supervisorDefaultsExecutionPools,
     };
-  }, [authoritativeSupervisorDefaults, supervisorDefaultsExecutionPools]);
+  }, [authoritativeScopeDefaults, supervisorDefaultsExecutionPools]);
 
   const nextTransportConfig = useMemo(() => {
     if (!canControlAutomaticSupervision) return transportConfig ?? null;
@@ -886,7 +919,7 @@ export function SessionSettingsDialog({
     } = supervision;
     // Never replace persisted session pools with an unhydrated fallback while
     // account defaults are still pending or failed and the user hasn't edited pools.
-    const resolvedSessionExecutionPools = (activeEditedExecutionPools !== null || authoritativeSupervisorDefaults !== null)
+    const resolvedSessionExecutionPools = (activeEditedExecutionPools !== null || authoritativeScopeDefaults !== null)
       ? supervisorDefaultsExecutionPools
       : preservedSupervision.executionPools;
     return buildTransportConfigWithSupervision(transportConfig, {
@@ -902,7 +935,7 @@ export function SessionSettingsDialog({
     });
   }, [
     activeEditedExecutionPools,
-    authoritativeSupervisorDefaults,
+    authoritativeScopeDefaults,
     canControlAutomaticSupervision,
     isMainSession,
     supervision,
@@ -930,16 +963,31 @@ export function SessionSettingsDialog({
     type,
   ]);
 
+  const deviceOverrideChanged = supervisorDefaultsLoadedOk
+    && activeDeviceOverrideEnabled !== serverDeviceOverrideEnabled;
+  const disablingOverrideWithoutAccountEdit = deviceOverrideChanged
+    && !activeDeviceOverrideEnabled
+    && activeEditedExecutionPools === null;
+
   const hasGlobalDefaultsChanges = useMemo(() => {
-    if (!authoritativeSupervisorDefaults || !draftSupervisorDefaults) return false;
-    return JSON.stringify(draftSupervisorDefaults) !== JSON.stringify(authoritativeSupervisorDefaults);
-  }, [authoritativeSupervisorDefaults, draftSupervisorDefaults]);
+    if (!supervisorDefaultsLoadedOk) return false;
+    if (deviceOverrideChanged) return true;
+    if (accountDefaultsReadOnly) return false;
+    if (!authoritativeScopeDefaults || !draftSupervisorDefaults) return false;
+    return JSON.stringify(draftSupervisorDefaults) !== JSON.stringify(authoritativeScopeDefaults);
+  }, [
+    accountDefaultsReadOnly,
+    authoritativeScopeDefaults,
+    deviceOverrideChanged,
+    draftSupervisorDefaults,
+    supervisorDefaultsLoadedOk,
+  ]);
 
   const globalDefaultsSaveBlocked = isSupportedTransport
     && canControlAutomaticSupervision
     && !nonDeveloperMode
     && effectiveSurface !== 'session'
-    && activeEditedExecutionPools !== null
+    && (activeEditedExecutionPools !== null || editedDeviceOverride?.scopeKey === defaultsScopeKey)
     && !supervisorDefaultsLoadedOk;
 
   const hasChanges = hasSessionChanges
@@ -979,10 +1027,20 @@ export function SessionSettingsDialog({
     setError('');
     try {
       if (!nonDeveloperMode && canControlAutomaticSupervision && effectiveSurface !== 'session' && hasGlobalDefaultsChanges) {
-        if (!draftSupervisorDefaults) {
-          throw new Error(t('session.supervision.defaultsLoadFailed'));
+        if (disablingOverrideWithoutAccountEdit) {
+          await supervisorDefaultsPref.saveState(null, {
+            deviceOverrideEnabled: false,
+            ...(canEditAccountDefaults ? { scope: 'account' } : {}),
+          });
+        } else {
+          if (!draftSupervisorDefaults) {
+            throw new Error(t('session.supervision.defaultsLoadFailed'));
+          }
+          await supervisorDefaultsPref.save(draftSupervisorDefaults, {
+            deviceOverrideEnabled: activeDeviceOverrideEnabled,
+            scope: activeDeviceOverrideEnabled ? 'device' : 'account',
+          });
         }
-        await supervisorDefaultsPref.save(draftSupervisorDefaults);
       }
 
       const providerChanged = surface !== 'supervision' && agentType !== type;
@@ -1049,9 +1107,15 @@ export function SessionSettingsDialog({
 
   const globalDefaultsValid = useMemo(() => {
     if (!isSupportedTransport) return true;
+    if (accountDefaultsReadOnly || disablingOverrideWithoutAccountEdit) return true;
     return supervisorDefaultsExecutionPools.state === 'configured'
       && supervisorDefaultsExecutionPools.primaryDevelopmentPool.configs.length > 0;
-  }, [isSupportedTransport, supervisorDefaultsExecutionPools]);
+  }, [
+    accountDefaultsReadOnly,
+    disablingOverrideWithoutAccountEdit,
+    isSupportedTransport,
+    supervisorDefaultsExecutionPools,
+  ]);
 
   const supervisionPanel = isSupportedTransport ? (
     <div class="session-settings-supervision-panel">
@@ -1060,9 +1124,36 @@ export function SessionSettingsDialog({
           {t('session.supervision.globalDefaultsTitle')}
         </div>
 
+        {canControlAutomaticSupervision && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 10 }}>
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12, color: '#cbd5e1', cursor: (saving || !supervisorDefaultsLoadedOk) ? 'default' : 'pointer' }}>
+              <input
+                type="checkbox"
+                data-testid="device-override-toggle"
+                checked={activeDeviceOverrideEnabled}
+                disabled={saving || !supervisorDefaultsLoadedOk}
+                onChange={(e) => {
+                  const nextEnabled = (e.target as HTMLInputElement).checked;
+                  handleToggleDeviceOverride(nextEnabled);
+                }}
+              />
+              <span>
+                <span>{t('session.supervision.deviceOverrideToggle')}</span>
+                <div class="session-settings-field-help" style={{ marginTop: 2 }}>
+                  {activeDeviceOverrideEnabled
+                    ? t('session.supervision.deviceOverrideHelpActive')
+                    : (canEditAccountDefaults
+                      ? t('session.supervision.deviceOverrideHelpInactive')
+                      : t('session.supervision.deviceOverrideHelpParticipant'))}
+                </div>
+              </span>
+            </label>
+          </div>
+        )}
+
         <SupervisionExecutionPoolsEditor
           t={t}
-          saving={saving || !canControlAutomaticSupervision}
+          saving={saving || !canControlAutomaticSupervision || accountDefaultsReadOnly}
           pools={supervisorDefaultsExecutionPools}
           candidates={executionPoolCandidates}
           onAddPoolSession={onAddPoolSession}

@@ -110,6 +110,7 @@ import {
   type SessionSupervisionSnapshot,
   type SupervisionMode,
   type SupervisorDefaultConfig,
+  type SupervisorDefaultsEffectiveScope,
 } from '@shared/supervision-config.js';
 import { normalizeSupervisionExecutionConfig } from '@shared/supervision-execution-pool.js';
 import type { ShareGrantSummary, ShareRole, ShareTarget } from './tab-sharing-ui.js';
@@ -3031,11 +3032,72 @@ export async function patchSessionSupervision(
   return response.transportConfig ?? null;
 }
 
+export interface SessionSupervisorDefaultsState {
+  defaults: SupervisorDefaultConfig | null;
+  accountDefaults: SupervisorDefaultConfig | null;
+  deviceDefaults: SupervisorDefaultConfig | null;
+  deviceOverrideEnabled: boolean;
+  effectiveScope: SupervisorDefaultsEffectiveScope;
+  canEditAccountDefaults: boolean;
+}
+
+export interface SaveSessionSupervisorDefaultsOptions {
+  deviceOverrideEnabled?: boolean;
+  scope?: 'device' | 'account';
+}
+
+function parseSessionSupervisorDefaultsState(
+  response: {
+    defaults?: unknown;
+    accountDefaults?: unknown;
+    deviceDefaults?: unknown;
+    deviceOverrideEnabled?: unknown;
+    effectiveScope?: unknown;
+    canEditAccountDefaults?: unknown;
+  },
+  fallbackDefaults?: SupervisorDefaultConfig | null,
+): SessionSupervisorDefaultsState {
+  const defaults = parseSupervisorDefaultConfig(response.defaults) ?? fallbackDefaults ?? null;
+  const accountDefaults = parseSupervisorDefaultConfig(response.accountDefaults);
+  const deviceDefaults = parseSupervisorDefaultConfig(response.deviceDefaults);
+  const deviceOverrideEnabled = response.deviceOverrideEnabled === true;
+  const effectiveScope: SupervisorDefaultsEffectiveScope =
+    response.effectiveScope === 'device' || response.effectiveScope === 'account' || response.effectiveScope === 'none'
+      ? response.effectiveScope
+      : (deviceOverrideEnabled ? 'device' : (defaults ? 'account' : 'none'));
+  const canEditAccountDefaults = response.canEditAccountDefaults !== false;
+  return {
+    defaults,
+    accountDefaults,
+    deviceDefaults,
+    deviceOverrideEnabled,
+    effectiveScope,
+    canEditAccountDefaults,
+  };
+}
+
 /**
  * Load the supervision defaults owned by the machine behind a covered
  * session. This differs from fetchSupervisorDefaults(): a share participant's
  * own preference record is not the source consumed by the owner's daemon.
  */
+export async function fetchSessionSupervisorDefaultsState(
+  serverId: string,
+  sessionName: string,
+): Promise<SessionSupervisorDefaultsState> {
+  const response = await apiFetch<{
+    defaults?: unknown;
+    accountDefaults?: unknown;
+    deviceDefaults?: unknown;
+    deviceOverrideEnabled?: unknown;
+    effectiveScope?: unknown;
+    canEditAccountDefaults?: unknown;
+  }>(
+    `/api/server/${encodeURIComponent(serverId)}/sessions/${encodeURIComponent(sessionName)}/supervision/defaults`,
+  );
+  return parseSessionSupervisorDefaultsState(response);
+}
+
 export async function fetchSessionSupervisorDefaults(
   serverId: string,
   sessionName: string,
@@ -3119,17 +3181,52 @@ export async function fetchSessionSupervisorExecutionPoolCatalog(
     .filter((session): session is SessionSupervisorExecutionPoolCatalogSession => session !== null);
 }
 
+export async function saveSessionSupervisorDefaultsState(
+  serverId: string,
+  sessionName: string,
+  config: Partial<SupervisorDefaultConfig> | null | undefined,
+  options?: SaveSessionSupervisorDefaultsOptions,
+): Promise<SessionSupervisorDefaultsState> {
+  const omitDefaultsOnDisable = options?.deviceOverrideEnabled === false && (config === null || config === undefined);
+  const normalized = omitDefaultsOnDisable ? null : normalizeSupervisorDefaultConfig(config);
+  const response = await apiFetch<{
+    ok: boolean;
+    defaults?: unknown;
+    accountDefaults?: unknown;
+    deviceDefaults?: unknown;
+    deviceOverrideEnabled?: unknown;
+    effectiveScope?: unknown;
+    canEditAccountDefaults?: unknown;
+  }>(
+    `/api/server/${encodeURIComponent(serverId)}/sessions/${encodeURIComponent(sessionName)}/supervision/defaults`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({
+        ...(normalized ? { defaults: normalized } : {}),
+        ...(options?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: options.deviceOverrideEnabled } : {}),
+        ...(options?.scope !== undefined ? { scope: options.scope } : {}),
+      }),
+    },
+  );
+  return parseSessionSupervisorDefaultsState(response, normalized);
+}
+
 export async function saveSessionSupervisorDefaults(
   serverId: string,
   sessionName: string,
   config: Partial<SupervisorDefaultConfig> | null | undefined,
+  options?: SaveSessionSupervisorDefaultsOptions,
 ): Promise<SupervisorDefaultConfig> {
   const defaults = normalizeSupervisorDefaultConfig(config);
   const response = await apiFetch<{ ok: boolean; defaults: unknown }>(
     `/api/server/${encodeURIComponent(serverId)}/sessions/${encodeURIComponent(sessionName)}/supervision/defaults`,
     {
       method: 'PUT',
-      body: JSON.stringify({ defaults }),
+      body: JSON.stringify({
+        defaults,
+        ...(options?.deviceOverrideEnabled !== undefined ? { deviceOverrideEnabled: options.deviceOverrideEnabled } : {}),
+        ...(options?.scope !== undefined ? { scope: options.scope } : {}),
+      }),
     },
   );
   return parseSupervisorDefaultConfig(response.defaults) ?? defaults;

@@ -1466,7 +1466,7 @@ describe('session-mgmt persistence routes', () => {
     expect(persisted.transport_config?.supervision).not.toHaveProperty('auditTargetSessionName');
   });
 
-  it('reads and writes the machine owner supervision defaults for a covered participant', async () => {
+  it('reads owner supervision defaults and routes covered participant writes to per-server override while forbidding account edits', async () => {
     mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
       actor: {
         kind: 'share',
@@ -1477,25 +1477,53 @@ describe('session-mgmt persistence routes', () => {
         },
       },
     });
-    mockGetUserPref.mockResolvedValue(JSON.stringify({
+    const accountDefaultsJson = JSON.stringify({
       backend: 'claude-code-sdk',
       model: 'MiniMax-M2.7',
       preset: 'MiniMax Owner',
       timeoutMs: 50_000,
       promptVersion: 'supervision_decision_v1',
-    }));
+    });
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => (
+      key === 'supervision.user_default' ? accountDefaultsJson : null
+    ));
     const app = await buildApp();
 
     const read = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults');
     expect(read.status).toBe(200);
-    await expect(read.json()).resolves.toEqual({
+    await expect(read.json()).resolves.toMatchObject({
       defaults: expect.objectContaining({
         backend: 'claude-code-sdk',
         model: 'MiniMax-M2.7',
         preset: 'MiniMax Owner',
       }),
+      accountDefaults: expect.objectContaining({
+        backend: 'claude-code-sdk',
+        model: 'MiniMax-M2.7',
+        preset: 'MiniMax Owner',
+      }),
+      deviceDefaults: null,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      canEditAccountDefaults: false,
     });
     expect(mockGetUserPref).toHaveBeenCalledWith(mockDb, 'owner-user', 'supervision.user_default');
+    expect(mockGetUserPref).toHaveBeenCalledWith(mockDb, 'owner-user', 'supervision.server_override:srv-1');
+
+    // Participant attempting to overwrite account-level defaults is rejected before any DB write.
+    const accountDeny = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scope: 'account',
+        defaults: {
+          backend: 'claude-code-sdk',
+          model: 'sonnet',
+        },
+      }),
+    });
+    expect(accountDeny.status).toBe(403);
+    expect(mockSetUserPref).not.toHaveBeenCalled();
 
     const write = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
       method: 'PUT',
@@ -1521,25 +1549,93 @@ describe('session-mgmt persistence routes', () => {
       }),
     });
     expect(write.status).toBe(200);
+    await expect(write.json()).resolves.toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: false,
+    });
     expect(mockSetUserPref).toHaveBeenCalledWith(
+      mockDb,
+      'owner-user',
+      'supervision.server_override:srv-1',
+      expect.any(String),
+    );
+    expect(mockSetUserPref).not.toHaveBeenCalledWith(
       mockDb,
       'owner-user',
       'supervision.user_default',
       expect.any(String),
     );
     const stored = JSON.parse(String(mockSetUserPref.mock.calls[0]?.[3]));
-    expect(stored).toEqual(expect.objectContaining({
-      backend: 'claude-code-sdk',
-      model: 'MiniMax-M2.7',
-      preset: 'MiniMax Owner',
-    }));
-    expect(stored.executionPools.primaryDevelopmentPool.configs[0].role).toBe('executor');
+    expect(stored).toMatchObject({
+      enabled: true,
+      defaults: {
+        backend: 'claude-code-sdk',
+        model: 'MiniMax-M2.7',
+        preset: 'MiniMax Owner',
+      },
+    });
+    expect(stored.defaults.executionPools.primaryDevelopmentPool.configs[0].role).toBe('executor');
     // The daemon's own poll would notice this within five seconds regardless,
     // but manual task dispatch right after a fresh save must not race that
     // window -- the save pushes an immediate refresh over the existing WS link.
     expect(sendToDaemonMock).toHaveBeenCalledWith(JSON.stringify({
       type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
     }));
+  });
+
+  it('allows owner to enable, update, and disable per-server override without mutating account defaults', async () => {
+    mockResolveHttpShareAccessForCoveredSession.mockResolvedValue({
+      actor: { kind: 'owner', effectiveActorRole: 'owner' },
+    });
+    const prefs = new Map<string, string>();
+    prefs.set('supervision.user_default', JSON.stringify({
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+      timeoutMs: 30_000,
+    }));
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+    mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+      prefs.set(key, value);
+    });
+    const app = await buildApp();
+
+    // Enable per-server override
+    const enableRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        deviceOverrideEnabled: true,
+        scope: 'device',
+        defaults: { backend: 'codex-sdk', model: 'gpt-6-luna', timeoutMs: 45_000 },
+      }),
+    });
+    expect(enableRes.status).toBe(200);
+    await expect(enableRes.json()).resolves.toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+      canEditAccountDefaults: true,
+      defaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
+      accountDefaults: expect.objectContaining({ backend: 'claude-code-sdk', model: 'sonnet' }),
+    });
+    expect(JSON.parse(prefs.get('supervision.user_default')!)).toMatchObject({ model: 'sonnet' });
+
+    // Disable per-server override cleanly without overwriting account defaults
+    const disableRes = await app.request('/api/server/srv-1/sessions/deck_proj_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceOverrideEnabled: false, scope: 'account' }),
+    });
+    expect(disableRes.status).toBe(200);
+    await expect(disableRes.json()).resolves.toMatchObject({
+      ok: true,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+      defaults: expect.objectContaining({ backend: 'claude-code-sdk', model: 'sonnet' }),
+      deviceDefaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
+    });
   });
 
   it('denies single-session participants PROJECT/USER identity while allowing whole-server participants PROJECT identity and denying USER identity', async () => {

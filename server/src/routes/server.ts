@@ -113,7 +113,15 @@ import { computeProjectionContentHash } from '../memory/citation.js';
 import { sanitizePostgresJson, PostgresJsonSafetyError } from '../../../shared/postgres-json-safe.js';
 import { sanitizeNonPersonalContentObject, sanitizeSharedText } from '../../../shared/shared-memory-sanitization.js';
 import logger from '../util/logger.js';
-import { SUPERVISION_USER_DEFAULT_PREF_KEY, parseSupervisorDefaultConfig, normalizeSupervisorDefaultConfig } from '../../../shared/supervision-config.js';
+import {
+  SUPERVISION_USER_DEFAULT_PREF_KEY,
+  normalizeSupervisorDefaultConfig,
+  parseSupervisorDefaultConfig,
+  parseSupervisorDefaultsJson,
+  parseSupervisorServerOverrideJson,
+  resolveEffectiveSupervisorDefaults,
+  supervisorServerOverridePrefKey,
+} from '../../../shared/supervision-config.js';
 import {
   REPO_CALLBACK_PREF_KEYS,
   normalizeRepoCallbackGlobalPrefs,
@@ -1610,15 +1618,12 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
   const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: true });
   if (denied) return denied;
   const serverRow = authed.auth;
-  const raw = await getUserPref(c.env.DB, serverRow.userId, SUPERVISION_USER_DEFAULT_PREF_KEY);
-  let parsed: Record<string, unknown> | null = null;
-  if (raw) {
-    try {
-      const value = JSON.parse(raw);
-      if (value && typeof value === 'object' && !Array.isArray(value)) parsed = value as Record<string, unknown>;
-    } catch { /* malformed pref → treat as empty */ }
-  }
-  return c.json({ defaults: parsed });
+  const rawAccount = await getUserPref(c.env.DB, serverRow.userId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+  const rawOverride = await getUserPref(c.env.DB, serverRow.userId, supervisorServerOverridePrefKey(serverId));
+  const accountDefaults = parseSupervisorDefaultsJson(rawAccount);
+  const serverOverride = parseSupervisorServerOverrideJson(rawOverride);
+  const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
+  return c.json({ defaults: resolution.defaults });
 });
 
 serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
@@ -1631,7 +1636,20 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   const parsed = parseSupervisorDefaultConfig(body?.defaults);
   if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
   const defaults = normalizeSupervisorDefaultConfig(parsed);
-  await setUserPref(c.env.DB, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
+  const overrideKey = supervisorServerOverridePrefKey(serverId);
+  const existingOverride = parseSupervisorServerOverrideJson(
+    await getUserPref(c.env.DB, authed.auth.userId, overrideKey),
+  );
+  if (existingOverride?.enabled) {
+    await setUserPref(
+      c.env.DB,
+      authed.auth.userId,
+      overrideKey,
+      JSON.stringify({ enabled: true, defaults }),
+    );
+  } else {
+    await setUserPref(c.env.DB, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
+  }
   try {
     WsBridge.get(serverId).sendToDaemon(JSON.stringify({ type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED }));
   } catch (err) {

@@ -6,7 +6,11 @@ import { resolve } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { createExecutionPoolMcpToolHandlers } from '../../src/daemon/execution-pool-mcp-tools.js';
 import type { McpRuntimeCaller } from '../../src/daemon/memory-mcp-caller.js';
-import { normalizeSupervisorDefaultConfig, SUPERVISION_USER_DEFAULT_PREF_KEY } from '../../shared/supervision-config.js';
+import {
+  normalizeSupervisorDefaultConfig,
+  SUPERVISION_USER_DEFAULT_PREF_KEY,
+  supervisorServerOverridePrefKey,
+} from '../../shared/supervision-config.js';
 import { buildSupervisionExecutionCapabilityId, SUPERVISION_EXECUTION_POOL_ROLES } from '../../shared/supervision-execution-pool.js';
 import { listTaskPairCandidates, roleEligibleProvisionConfig } from '../../src/daemon/task-pairs/pool.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
@@ -104,8 +108,8 @@ describe('owner preference HTTP → SQLite mirror → MCP → automatic pool sel
         expect(boundary.set.mock.calls.length).toBe(writes);
         provePicking(role);
         const other = await app.request(endpoint.replace(serverId, 'other-server'));
-        expect(await other.json()).toEqual({ defaults: null });
-        // Existing scope is machine-owner ACCOUNT-wide, not project-local.
+        expect(await other.json()).toMatchObject({ defaults: null });
+        // Existing scope is server/account-resolved, not project-local.
         const sameOwner = await app.request(endpoint.replace(brain, 'deck_e2e_otherproject_brain'));
         expect(await sameOwner.json()).toMatchObject({ defaults: { executionPools: defaults(role).executionPools } });
         await expect(mcp.execution_pool_set({ entries: [{ model: config.model, provider: config.agentType, role }] })).resolves.toMatchObject({ status: 'ok', entries: [{ role }] });
@@ -113,6 +117,63 @@ describe('owner preference HTTP → SQLite mirror → MCP → automatic pool sel
       }
       boundary.failSave = true;
       await expect(mcp.execution_pool_set({ entries: [{ model: config.model, provider: config.agentType, role: 'executor' }] })).resolves.toMatchObject({ status: 'error' });
+    } finally { sql.close(); }
+  });
+
+  it('isolates per-server override from same-owner account defaults across HTTP, daemon cache, and MCP', async () => {
+    const { app, sql, mcp } = await stack();
+    try {
+      const accountConfig = defaults('both');
+      const overrideConfig = defaults('executor');
+      await boundary.set({}, 'pool-owner', SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(accountConfig));
+
+      const enableOverride = await app.request(endpoint, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ defaults: overrideConfig, deviceOverrideEnabled: true, scope: 'device' }),
+      });
+      expect(enableOverride.status).toBe(200);
+      await expect(enableOverride.json()).resolves.toMatchObject({
+        deviceOverrideEnabled: true,
+        effectiveScope: 'device',
+        defaults: { executionPools: overrideConfig.executionPools },
+        accountDefaults: { executionPools: accountConfig.executionPools },
+      });
+
+      // Same-owner second server stays untouched on account-level defaults.
+      const secondServerRes = await app.request(endpoint.replace(serverId, 'second-owner-server'));
+      expect(secondServerRes.status).toBe(200);
+      await expect(secondServerRes.json()).resolves.toMatchObject({
+        deviceOverrideEnabled: false,
+        effectiveScope: 'account',
+        defaults: { executionPools: accountConfig.executionPools },
+      });
+
+      // Daemon cache and MCP read/write the override for pool-role-server without polluting account defaults.
+      await refreshSupervisorDefaultsCache();
+      await expect(mcp.execution_pool_get()).resolves.toMatchObject({ entries: [{ role: 'executor' }] });
+      await expect(mcp.execution_pool_set({
+        entries: [{ model: config.model, provider: config.agentType, role: 'auditor' }],
+      })).resolves.toMatchObject({ status: 'ok', entries: [{ role: 'auditor' }] });
+      expect(JSON.parse((await boundary.get({}, 'pool-owner', SUPERVISION_USER_DEFAULT_PREF_KEY)) as string))
+        .toMatchObject({ executionPools: accountConfig.executionPools });
+      expect(JSON.parse((await boundary.get({}, 'pool-owner', supervisorServerOverridePrefKey(serverId))) as string))
+        .toMatchObject({ enabled: true, defaults: { executionPools: defaults('auditor').executionPools } });
+
+      // Disabling the override reverts pool-role-server back to account defaults.
+      const disableOverride = await app.request(endpoint, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceOverrideEnabled: false }),
+      });
+      expect(disableOverride.status).toBe(200);
+      await expect(disableOverride.json()).resolves.toMatchObject({
+        deviceOverrideEnabled: false,
+        effectiveScope: 'account',
+        defaults: { executionPools: accountConfig.executionPools },
+      });
+      await refreshSupervisorDefaultsCache();
+      await expect(mcp.execution_pool_get()).resolves.toMatchObject({ entries: [{ role: 'both' }] });
     } finally { sql.close(); }
   });
 
@@ -242,6 +303,10 @@ describe('owner preference HTTP → SQLite mirror → MCP → automatic pool sel
       const url = `${process.env.IMC_POOL_ROLE_BROWSER_URL}/src/fixtures/execution-pool/index.html`;
       for (const role of SUPERVISION_EXECUTION_POOL_ROLES) {
         await page.goto(url);
+        const overrideToggle = page.getByTestId('device-override-toggle');
+        if (!(await overrideToggle.isChecked())) {
+          await overrideToggle.check();
+        }
         const select = page.getByTestId(`supervision-execution-pool-role-${capabilityId}`);
         await select.selectOption(role);
         await page.getByRole('button', { name: 'Save', exact: true }).click();

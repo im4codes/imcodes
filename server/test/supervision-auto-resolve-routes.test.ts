@@ -692,4 +692,57 @@ describe('POST supervision/auto-resolve routes', () => {
     expect(delayedOnRelay.configVersion).toBe(1000);
     expect(delayedOnRelay.configVersion).toBeLessThan(offRelay.configVersion);
   });
+
+  it('reuses enabled device override in auto-resolve and writes share-participant auto-resolve to server override', async () => {
+    const overrideDefaults = makeConfiguredDefaults();
+    overrideDefaults.model = 'opus';
+    mockGetUserPref
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(JSON.stringify({ enabled: true, defaults: overrideDefaults }));
+    const app = buildApp();
+
+    const reuseRes = await app.request('/api/server/srv-1/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+    });
+    expect(reuseRes.status).toBe(200);
+    await expect(reuseRes.json()).resolves.toMatchObject({
+      ok: true,
+      autoConfigured: false,
+      defaults: expect.objectContaining({ model: 'opus' }),
+    });
+    expect(sendMachineConfigRequestMock).not.toHaveBeenCalled();
+
+    // When a whole-server share participant triggers auto-resolve on an unconfigured server,
+    // persist to the per-server override rather than mutating the owner's account-level defaults.
+    mockResolveHttpShareAccess.mockResolvedValueOnce({
+      actor: { kind: 'share', effectiveActorRole: 'participant' },
+    });
+    mockGetUserPref.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    sendMachineConfigRequestMock.mockResolvedValueOnce({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-share-1',
+      ok: true,
+      defaults: makeConfiguredDefaults(),
+    });
+    const shareRes = await app.request('/api/server/srv-1/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+    });
+    expect(shareRes.status).toBe(200);
+    expect(mockSetUserPref).toHaveBeenCalledWith(
+      mockDb,
+      'owner-user',
+      'supervision.server_override:srv-1',
+      expect.any(String),
+    );
+    expect(mockSetUserPref).not.toHaveBeenCalledWith(
+      mockDb,
+      'owner-user',
+      SUPERVISION_USER_DEFAULT_PREF_KEY,
+      expect.any(String),
+    );
+  });
 });

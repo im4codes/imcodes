@@ -280,6 +280,11 @@ export const SUPERVISION_TRANSPORT_CONFIG_KEY = 'supervision' as const;
 /** The only supervision field safe to project through a shared-tab boundary. */
 export const SUPERVISION_MODE_PROJECTION_KEY = 'supervisionMode' as const;
 export const SUPERVISION_USER_DEFAULT_PREF_KEY = 'supervision.user_default' as const;
+export const SUPERVISION_SERVER_OVERRIDE_PREF_PREFIX = 'supervision.server_override:' as const;
+
+export function supervisorServerOverridePrefKey(serverId: string): string {
+  return `${SUPERVISION_SERVER_OVERRIDE_PREF_PREFIX}${serverId.trim()}`;
+}
 
 export const SUPERVISION_SUPPORTED_BACKENDS = [
   'claude-code-sdk',
@@ -1437,6 +1442,93 @@ export function normalizeSupervisorDefaultConfig(
 export function parseSupervisorDefaultConfig(value: unknown): SupervisorDefaultConfig | null {
   if (!isPlainObject(value)) return null;
   return normalizeSupervisorDefaultConfig(value);
+}
+
+export type SupervisorDefaultsEffectiveScope = 'account' | 'device' | 'none';
+
+export interface SupervisorServerOverrideConfig {
+  enabled: boolean;
+  defaults: SupervisorDefaultConfig | null;
+}
+
+export interface EffectiveSupervisorDefaultsResolution {
+  defaults: SupervisorDefaultConfig | null;
+  accountDefaults: SupervisorDefaultConfig | null;
+  deviceDefaults: SupervisorDefaultConfig | null;
+  deviceOverrideEnabled: boolean;
+  effectiveScope: SupervisorDefaultsEffectiveScope;
+}
+
+export function parseSupervisorServerOverrideConfig(
+  value: unknown,
+): SupervisorServerOverrideConfig | null {
+  if (!isPlainObject(value)) return null;
+  if (typeof value.enabled !== 'boolean') return null;
+  let defaults: SupervisorDefaultConfig | null = null;
+  if (value.defaults !== undefined && value.defaults !== null) {
+    const parsedDefaults = parseSupervisorDefaultConfig(value.defaults);
+    if (!parsedDefaults) return null;
+    defaults = parsedDefaults;
+  }
+  return {
+    enabled: value.enabled,
+    defaults,
+  };
+}
+
+export function parseSupervisorDefaultsJson(
+  raw: string | null | undefined,
+): SupervisorDefaultConfig | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    return parseSupervisorDefaultConfig(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function parseSupervisorServerOverrideJson(
+  raw: string | null | undefined,
+): SupervisorServerOverrideConfig | null {
+  if (!raw || typeof raw !== 'string') return null;
+  try {
+    return parseSupervisorServerOverrideConfig(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+export function resolveEffectiveSupervisorDefaults(
+  accountDefaults: SupervisorDefaultConfig | null,
+  serverOverride: SupervisorServerOverrideConfig | null,
+): EffectiveSupervisorDefaultsResolution {
+  const deviceDefaults = serverOverride?.defaults ?? null;
+  const deviceOverrideEnabled = serverOverride?.enabled === true;
+  if (deviceOverrideEnabled) {
+    return {
+      defaults: deviceDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: true,
+      effectiveScope: 'device',
+    };
+  }
+  if (accountDefaults) {
+    return {
+      defaults: accountDefaults,
+      accountDefaults,
+      deviceDefaults,
+      deviceOverrideEnabled: false,
+      effectiveScope: 'account',
+    };
+  }
+  return {
+    defaults: null,
+    accountDefaults: null,
+    deviceDefaults,
+    deviceOverrideEnabled: false,
+    effectiveScope: 'none',
+  };
 }
 
 export function getSessionSupervisionSnapshotIssues(

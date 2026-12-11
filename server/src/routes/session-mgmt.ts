@@ -101,9 +101,13 @@ import {
   isSupportedSupervisionTargetSessionType,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
+  parseSupervisorDefaultsJson,
+  parseSupervisorServerOverrideJson,
   parseSessionSupervisionSnapshot,
+  resolveEffectiveSupervisorDefaults,
   SUPERVISION_MODE,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
+  supervisorServerOverridePrefKey,
   type SessionSupervisionSnapshot,
   evaluateAutomaticSupervisionEnablement,
 } from '../../../shared/supervision-config.js';
@@ -651,13 +655,20 @@ async function buildOwnerExecutionPoolCatalog(
 sessionMgmtRoutes.get('/:id/sessions/:name/supervision/defaults', async (c) => {
   const resolved = await resolveSupervisorDefaultsOwner(c);
   if (!resolved.ok) return resolved.response;
-  const raw = await getUserPref(c.env.DB, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
-  if (!raw) return c.json({ defaults: null });
-  try {
-    return c.json({ defaults: parseSupervisorDefaultConfig(JSON.parse(raw)) });
-  } catch {
-    return c.json({ defaults: null });
-  }
+  const serverId = c.req.param('id')!;
+  const rawAccount = await getUserPref(c.env.DB, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+  const rawOverride = await getUserPref(
+    c.env.DB,
+    resolved.ownerUserId,
+    supervisorServerOverridePrefKey(serverId),
+  );
+  const accountDefaults = parseSupervisorDefaultsJson(rawAccount);
+  const serverOverride = parseSupervisorServerOverrideJson(rawOverride);
+  const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
+  return c.json({
+    ...resolution,
+    canEditAccountDefaults: resolved.access.actor.kind !== 'share',
+  });
 });
 
 sessionMgmtRoutes.get('/:id/sessions/:name/supervision/execution-pool-catalog', async (c) => {
@@ -669,26 +680,95 @@ sessionMgmtRoutes.get('/:id/sessions/:name/supervision/execution-pool-catalog', 
 sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
   const resolved = await resolveSupervisorDefaultsOwner(c);
   if (!resolved.ok) return resolved.response;
-  let body: { defaults?: unknown };
+  const serverId = c.req.param('id')!;
+  let body: { defaults?: unknown; deviceOverrideEnabled?: unknown; scope?: unknown };
   try {
     body = await c.req.json() as typeof body;
   } catch {
     return c.json({ error: 'invalid_json' }, 400);
   }
-  const parsed = parseSupervisorDefaultConfig(body.defaults);
-  if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
-  const defaults = normalizeSupervisorDefaultConfig(parsed);
-  await setUserPref(
-    c.env.DB,
-    resolved.ownerUserId,
-    SUPERVISION_USER_DEFAULT_PREF_KEY,
-    JSON.stringify(defaults),
-  );
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return c.json({ error: 'invalid_json' }, 400);
+  }
+  if (body.deviceOverrideEnabled !== undefined && typeof body.deviceOverrideEnabled !== 'boolean') {
+    return c.json({ error: 'invalid_supervision_defaults' }, 400);
+  }
+  const scope = body.scope;
+  if (scope !== undefined && scope !== 'account' && scope !== 'device') {
+    return c.json({ error: 'invalid_supervision_defaults' }, 400);
+  }
+  if ((scope === 'device' && body.deviceOverrideEnabled === false)
+    || (scope === 'account' && body.deviceOverrideEnabled === true)) {
+    return c.json({ error: 'invalid_supervision_defaults' }, 400);
+  }
+
+  const isShareParticipant = resolved.access.actor.kind === 'share';
+  const hasExplicitDefaults = body.defaults !== undefined && body.defaults !== null;
+  if (isShareParticipant && (scope === 'account' || (body.deviceOverrideEnabled === false && hasExplicitDefaults))) {
+    return c.json({ error: 'forbidden', reason: 'shared_participant_account_defaults_forbidden' }, 403);
+  }
+
+  const overrideKey = supervisorServerOverridePrefKey(serverId);
+  const rawAccount = await getUserPref(c.env.DB, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+  const rawOverride = await getUserPref(c.env.DB, resolved.ownerUserId, overrideKey);
+  let accountDefaults = parseSupervisorDefaultsJson(rawAccount);
+  let serverOverride = parseSupervisorServerOverrideJson(rawOverride);
+
+  const shouldEnableOverride = body.deviceOverrideEnabled === true
+    || scope === 'device'
+    || (body.deviceOverrideEnabled === undefined && scope === undefined && (isShareParticipant || serverOverride?.enabled === true));
+
+  if (shouldEnableOverride) {
+    const parsed = parseSupervisorDefaultConfig(body.defaults);
+    if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
+    const defaults = normalizeSupervisorDefaultConfig(parsed);
+    serverOverride = { enabled: true, defaults };
+    await setUserPref(
+      c.env.DB,
+      resolved.ownerUserId,
+      overrideKey,
+      JSON.stringify(serverOverride),
+    );
+  } else if (body.deviceOverrideEnabled === false) {
+    if (hasExplicitDefaults) {
+      const parsed = parseSupervisorDefaultConfig(body.defaults);
+      if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
+      accountDefaults = normalizeSupervisorDefaultConfig(parsed);
+      await setUserPref(
+        c.env.DB,
+        resolved.ownerUserId,
+        SUPERVISION_USER_DEFAULT_PREF_KEY,
+        JSON.stringify(accountDefaults),
+      );
+    }
+    if (rawOverride != null) {
+      serverOverride = {
+        enabled: false,
+        defaults: serverOverride?.defaults ?? null,
+      };
+      await setUserPref(
+        c.env.DB,
+        resolved.ownerUserId,
+        overrideKey,
+        JSON.stringify(serverOverride),
+      );
+    }
+  } else {
+    const parsed = parseSupervisorDefaultConfig(body.defaults);
+    if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
+    accountDefaults = normalizeSupervisorDefaultConfig(parsed);
+    await setUserPref(
+      c.env.DB,
+      resolved.ownerUserId,
+      SUPERVISION_USER_DEFAULT_PREF_KEY,
+      JSON.stringify(accountDefaults),
+    );
+  }
+
   // PostgreSQL is the single source of truth; the daemon otherwise only
   // notices this within its own five-second poll. A Brain that dispatches
   // manual task{objective,acceptance} work right after a fresh pool save
   // must not race that window, so push the connected daemon a refresh now.
-  const serverId = c.req.param('id')!;
   try {
     WsBridge.get(serverId).sendToDaemon(JSON.stringify({
       type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
@@ -697,7 +777,12 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     // Best-effort: the daemon's own five-second poll remains the fallback.
     logger.debug({ serverId, err }, 'supervisor defaults changed push failed');
   }
-  return c.json({ ok: true, defaults });
+  const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
+  return c.json({
+    ok: true,
+    ...resolution,
+    canEditAccountDefaults: !isShareParticipant,
+  });
 });
 
 async function resolveAndPersistOwnerSupervisionDefaults(
@@ -708,6 +793,7 @@ async function resolveAndPersistOwnerSupervisionDefaults(
     sessionName?: string;
     agentType?: string;
     requestedModel?: string;
+    preferServerOverride?: boolean;
   },
 ) {
   if (WsBridge.get(params.serverId).isTaskPairEngineEnvDisabled?.() === true) {
@@ -718,15 +804,13 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       message: 'Automatic task pairs are disabled by deployment configuration.',
     };
   }
-  const existingRaw = await getUserPref(c.env.DB, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
-  let existingDefaults: ReturnType<typeof parseSupervisorDefaultConfig> = null;
-  if (existingRaw) {
-    try {
-      existingDefaults = parseSupervisorDefaultConfig(JSON.parse(existingRaw));
-    } catch {
-      existingDefaults = null;
-    }
-  }
+  const overrideKey = supervisorServerOverridePrefKey(params.serverId);
+  const existingAccountRaw = await getUserPref(c.env.DB, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+  const existingOverrideRaw = await getUserPref(c.env.DB, params.ownerUserId, overrideKey);
+  const existingAccountDefaults = parseSupervisorDefaultsJson(existingAccountRaw);
+  const existingOverride = parseSupervisorServerOverrideJson(existingOverrideRaw);
+  const existingResolution = resolveEffectiveSupervisorDefaults(existingAccountDefaults, existingOverride);
+  const existingDefaults = existingResolution.defaults;
   if (existingDefaults) {
     const existingGate = evaluateAutomaticSupervisionEnablement({
       mode: SUPERVISION_MODE.SUPERVISED_AUDIT,
@@ -789,12 +873,21 @@ async function resolveAndPersistOwnerSupervisionDefaults(
     mode: parsedResolved.mode,
     pairEngine: parsedResolved.pairEngine,
   });
-  await setUserPref(
-    c.env.DB,
-    params.ownerUserId,
-    SUPERVISION_USER_DEFAULT_PREF_KEY,
-    JSON.stringify(mergedDefaults),
-  );
+  if (existingOverride?.enabled || params.preferServerOverride) {
+    await setUserPref(
+      c.env.DB,
+      params.ownerUserId,
+      overrideKey,
+      JSON.stringify({ enabled: true, defaults: mergedDefaults }),
+    );
+  } else {
+    await setUserPref(
+      c.env.DB,
+      params.ownerUserId,
+      SUPERVISION_USER_DEFAULT_PREF_KEY,
+      JSON.stringify(mergedDefaults),
+    );
+  }
   try {
     WsBridge.get(params.serverId).sendToDaemon(JSON.stringify({
       type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
@@ -832,6 +925,7 @@ sessionMgmtRoutes.post('/:id/supervision/auto-resolve', async (c) => {
     ownerUserId: server.user_id,
     agentType: typeof body.agentType === 'string' ? body.agentType.trim() : undefined,
     requestedModel: typeof body.requestedModel === 'string' ? body.requestedModel.trim() : undefined,
+    preferServerOverride: access.actor.kind === 'share',
   });
   if (!resolved.ok) {
     return c.json({ ok: false, error: resolved.error, message: resolved.message }, resolved.status);
@@ -874,6 +968,7 @@ sessionMgmtRoutes.post('/:id/sessions/:name/supervision/auto-resolve', async (c)
     sessionName: target.sessionName,
     agentType: row.agent_type,
     requestedModel: row.active_model ?? row.requested_model ?? undefined,
+    preferServerOverride: resolvedOwner.access.actor.kind === 'share',
   });
   if (!defaultsOutcome.ok) {
     return c.json({ ok: false, error: defaultsOutcome.error, message: defaultsOutcome.message }, defaultsOutcome.status);
