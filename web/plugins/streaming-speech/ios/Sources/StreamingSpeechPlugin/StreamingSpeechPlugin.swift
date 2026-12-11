@@ -1161,6 +1161,7 @@ final class AudioConfigurationRecoveryTracker {
     private let lock = NSLock()
     private var owner: AudioSessionOwnerKind = .none
     private var attempts: Int = 0
+    private var awaitingHealthyPcm: Bool = false
     private let maxAttemptsPerOwner: Int
 
     init(maxAttemptsPerOwner: Int = 3) {
@@ -1177,21 +1178,126 @@ final class AudioConfigurationRecoveryTracker {
             if owner != currentOwner {
                 owner = currentOwner
                 attempts = 1
+                awaitingHealthyPcm = true
                 return true
             }
             guard attempts < maxAttemptsPerOwner else {
                 return false
             }
             attempts += 1
+            awaitingHealthyPcm = true
             return true
         }
     }
 
-    func reset() {
+    /// Ends the current recovery cycle once non-zero PCM audio flows again for the same owner,
+    /// allowing future independent route/format transitions in long healthy captures while still
+    /// bounding repeated failures or zero-PCM loops.
+    func noteHealthyPcm(for currentOwner: AudioSessionOwnerKind, hasNonZeroSample: () -> Bool) {
+        lock.lock()
+        let needsCheck = (owner == currentOwner && awaitingHealthyPcm)
+        lock.unlock()
+        guard needsCheck, hasNonZeroSample() else {
+            return
+        }
         lock.lock()
         defer { lock.unlock() }
+        if owner == currentOwner && awaitingHealthyPcm {
+            attempts = 0
+            awaitingHealthyPcm = false
+        }
+    }
+
+    func reset(owner targetOwner: AudioSessionOwnerKind? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let targetOwner, owner != targetOwner {
+            return
+        }
         owner = .none
         attempts = 0
+        awaitingHealthyPcm = false
+    }
+}
+
+enum AudioConfigurationRecoveryOutcome: Equatable {
+    case noActiveOwner
+    case recoveredFast
+    case recoveredAfterSessionCycle
+    case abortedStaleOwner
+    case exhausted
+    case failed(errorCode: Int)
+}
+
+enum AudioConfigurationRecoveryExecutor {
+    static func execute(
+        owner: AudioSessionOwnerKind,
+        tracker: AudioConfigurationRecoveryTracker,
+        isTargetStillCurrent: () -> Bool,
+        recoverFast: () throws -> Void,
+        recoverCycled: () throws -> Void,
+        onFastError: (_ errorCode: Int) -> Void = { _ in },
+        onFail: (_ errorCode: Int?) -> Void
+    ) -> AudioConfigurationRecoveryOutcome {
+        guard owner != .none, owner != .tts, isTargetStillCurrent() else {
+            return .noActiveOwner
+        }
+        guard tracker.recordAttemptAndShouldRecover(for: owner) else {
+            onFail(nil)
+            return .exhausted
+        }
+        do {
+            try recoverFast()
+            guard isTargetStillCurrent() else { return .abortedStaleOwner }
+            return .recoveredFast
+        } catch {
+            let fastCode = (error as NSError).code
+            onFastError(fastCode)
+            guard isTargetStillCurrent() else { return .abortedStaleOwner }
+            do {
+                try recoverCycled()
+                guard isTargetStillCurrent() else { return .abortedStaleOwner }
+                return .recoveredAfterSessionCycle
+            } catch {
+                let failCode = (error as NSError).code
+                onFail(failCode)
+                return .failed(errorCode: failCode)
+            }
+        }
+    }
+}
+
+enum SpeechLogErrorCategory: String, Equatable {
+    case none
+    case permissionDenied = "permission_denied"
+    case cancelledDuringStartup = "cancelled_during_startup"
+    case audioConfigRecoveryExhausted = "audio_config_recovery_exhausted"
+    case audioRebuildFailed = "audio_rebuild_failed"
+    case startFailed = "start_failed"
+    case modelError = "model_error"
+    case recognitionError = "recognition_error"
+
+    static func classify(_ message: String) -> SpeechLogErrorCategory {
+        let lower = message.lowercased()
+        if lower.contains("permission") || lower.contains("denied") {
+            return .permissionDenied
+        }
+        if lower.contains("cancelled during startup") {
+            return .cancelledDuringStartup
+        }
+        if lower.contains("recovery exhausted") {
+            return .audioConfigRecoveryExhausted
+        }
+        if lower.contains("rebuild") || lower.contains("zero-pcm") {
+            return .audioRebuildFailed
+        }
+        if lower.contains("model") {
+            return .modelError
+        }
+        if lower.contains("start") {
+            return .startFailed
+        }
+        return .recognitionError
     }
 }
 
@@ -2339,7 +2445,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         case .final(let text):
             self.notifyListeners("partialResults", data: ["matches": [text], "isFinal": true])
         case .error(let message):
-            self.logSpeechEvent("coordinator_event status=error message=\(message)")
+            self.logSpeechEvent("coordinator_event status=error category=\(SpeechLogErrorCategory.classify(message).rawValue)")
             self.notifyListeners("recognitionError", data: ["message": message])
         }
     }
@@ -2388,7 +2494,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             },
             logMessage: { message in
                 CAPLog.print(message)
-                StreamingSpeechPlugin.speechLogger.notice("\(message, privacy: .public)")
             }
         )
         _audioSessionCoordinator = created
@@ -3327,7 +3432,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                     self.logSpeechEvent("start_speech_live owner=\(owner) epoch=\(metricsEpoch) route=\(self.describeAudioRoute(session))")
                     self.coordinator.markStarted(owner: owner)
                 } catch {
-                    self.logSpeechEvent("start_speech_failed owner=\(owner) err=\(error.localizedDescription)")
+                    self.logSpeechEvent("start_speech_failed owner=\(owner) errCode=\((error as NSError).code)")
                     self.captureStartupMetrics.cancelAttempt(epoch: metricsEpoch)
                     let shouldStopAudio = self.coordinator.isCurrent(owner)
                         || self.activeAsrTapOwner == owner
@@ -3618,9 +3723,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         let rawToken = call.getString("captureToken")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let captureToken = (rawToken?.isEmpty == false) ? rawToken : nil
         DispatchQueue.main.async {
-            self.logSpeechEvent("start_speech_call requireGrantedPermission=\(requireGrantedPermission)")
+            self.logSpeechEvent("start_raw_pcm_call allowPrompt=\(allowPrompt)")
             guard UIApplication.shared.applicationState != .background else {
-                self.logSpeechEvent("start_speech_rejected reason=background")
+                self.logSpeechEvent("start_raw_pcm_rejected reason=background")
                 call.reject("Speech requires a foreground app"); return
             }
             if !allowPrompt && AVAudioSession.sharedInstance().recordPermission != .granted {
@@ -3958,7 +4063,7 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         dispatchPrecondition(condition: .onQueue(audioQueue))
         let message = detail.isEmpty ? "Microphone audio rebuild failed" : detail
         let kindLabel = kind == .rawPcm ? "rawPcm" : "asr"
-        logSpeechEvent("capture_fail kind=\(kindLabel) owner=\(owner) detail=\(message)")
+        logSpeechEvent("capture_fail kind=\(kindLabel) owner=\(owner) category=\(SpeechLogErrorCategory.classify(message).rawValue)")
         switch kind {
         case .rawPcm:
             let captureToken = rawPcmStream.captureToken(for: owner)
@@ -4021,15 +4126,6 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         let kindLabel = target.kind == .rawPcm ? "rawPcm" : "asr"
         let session = AVAudioSession.sharedInstance()
-        guard audioConfigRecoveryTracker.recordAttemptAndShouldRecover(for: target.ownerKind) else {
-            logSpeechEvent("capture_recover_exhausted source=\(source) kind=\(kindLabel) owner=\(target.owner) route=\(describeAudioRoute(session))")
-            failActiveCaptureOnAudioQueue(
-                kind: target.kind,
-                owner: target.owner,
-                detail: "Microphone audio configuration recovery exhausted"
-            )
-            return false
-        }
         logSpeechEvent("capture_recover_start source=\(source) kind=\(kindLabel) owner=\(target.owner) route=\(describeAudioRoute(session))")
 
         let isTargetStillCurrent: () -> Bool = {
@@ -4051,40 +4147,62 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             }
         }
 
-        do {
-            invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: audioSessionActive)
-            try configureAudioSessionCategoryIfNeeded(session: session)
-            if !audioSessionActive {
-                try session.setActive(true)
-                audioSessionActive = true
+        var lastRecoveryErrorDetail = ""
+        let outcome = AudioConfigurationRecoveryExecutor.execute(
+            owner: target.ownerKind,
+            tracker: audioConfigRecoveryTracker,
+            isTargetStillCurrent: isTargetStillCurrent,
+            recoverFast: {
+                self.invalidateEngineOnAudioQueue(preserveSessionCategoryConfigured: self.audioSessionActive)
+                try self.configureAudioSessionCategoryIfNeeded(session: session)
+                if !self.audioSessionActive {
+                    try session.setActive(true)
+                    self.audioSessionActive = true
+                }
+                self.preferBuiltInMicIfAvailable(session: session)
+                guard isTargetStillCurrent() else { return }
+                try reinstallTargetTap()
+            },
+            recoverCycled: {
+                do {
+                    try self.activateAudioSessionForCaptureOnAudioQueue(
+                        cycleSessionFirst: true,
+                        preserveActiveTapOwnership: true,
+                        ownerKind: target.ownerKind
+                    )
+                    guard isTargetStillCurrent() else { return }
+                    try reinstallTargetTap()
+                } catch {
+                    lastRecoveryErrorDetail = error.localizedDescription
+                    throw error
+                }
+            },
+            onFastError: { errCode in
+                self.logSpeechEvent("capture_recover_retry source=\(source) kind=\(kindLabel) owner=\(target.owner) errCode=\(errCode)")
+            },
+            onFail: { errCode in
+                if let errCode {
+                    self.logSpeechEvent("capture_recover_failed source=\(source) kind=\(kindLabel) owner=\(target.owner) errCode=\(errCode)")
+                    let uiMessage = lastRecoveryErrorDetail.isEmpty ? "Microphone audio recovery failed" : lastRecoveryErrorDetail
+                    self.failActiveCaptureOnAudioQueue(kind: target.kind, owner: target.owner, detail: uiMessage)
+                } else {
+                    self.logSpeechEvent("capture_recover_exhausted source=\(source) kind=\(kindLabel) owner=\(target.owner) route=\(self.describeAudioRoute(session))")
+                    self.failActiveCaptureOnAudioQueue(
+                        kind: target.kind,
+                        owner: target.owner,
+                        detail: "Microphone audio configuration recovery exhausted"
+                    )
+                }
             }
-            preferBuiltInMicIfAvailable(session: session)
-            guard isTargetStillCurrent() else { return false }
-            try reinstallTargetTap()
+        )
+        switch outcome {
+        case .recoveredFast:
             logSpeechEvent("capture_recover_ok source=\(source) kind=\(kindLabel) owner=\(target.owner) cycled=false route=\(describeAudioRoute(session))")
             return true
-        } catch {
-            logSpeechEvent("capture_recover_retry source=\(source) kind=\(kindLabel) owner=\(target.owner) err=\(error.localizedDescription)")
-        }
-
-        guard isTargetStillCurrent() else { return false }
-        do {
-            try activateAudioSessionForCaptureOnAudioQueue(
-                cycleSessionFirst: true,
-                preserveActiveTapOwnership: true,
-                ownerKind: target.ownerKind
-            )
-            guard isTargetStillCurrent() else { return false }
-            try reinstallTargetTap()
+        case .recoveredAfterSessionCycle:
             logSpeechEvent("capture_recover_ok source=\(source) kind=\(kindLabel) owner=\(target.owner) cycled=true route=\(describeAudioRoute(session))")
             return true
-        } catch {
-            logSpeechEvent("capture_recover_failed source=\(source) kind=\(kindLabel) owner=\(target.owner) err=\(error.localizedDescription)")
-            failActiveCaptureOnAudioQueue(
-                kind: target.kind,
-                owner: target.owner,
-                detail: error.localizedDescription.isEmpty ? "Microphone audio recovery failed" : error.localizedDescription
-            )
+        case .noActiveOwner, .abortedStaleOwner, .exhausted, .failed:
             return false
         }
     }
@@ -4158,10 +4276,10 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
             break
         case .scheduledRetry(let nextAttempt, let detail):
             CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild attempt \(attempt) failed (\(detail)); scheduling attempt \(nextAttempt)")
-            logSpeechEvent("zero_pcm_rebuild_retry kind=\(kindLabel) owner=\(owner) attempt=\(attempt) next=\(nextAttempt) err=\(detail)")
+            logSpeechEvent("zero_pcm_rebuild_retry kind=\(kindLabel) owner=\(owner) attempt=\(attempt) next=\(nextAttempt) category=\(SpeechLogErrorCategory.classify(detail).rawValue)")
         case .exhaustedFailed(let detail):
             CAPLog.print("[StreamingSpeech] Zero-PCM AVAudioEngine rebuild exhausted after attempt \(attempt): \(detail)")
-            logSpeechEvent("zero_pcm_rebuild_exhausted kind=\(kindLabel) owner=\(owner) attempt=\(attempt) err=\(detail)")
+            logSpeechEvent("zero_pcm_rebuild_exhausted kind=\(kindLabel) owner=\(owner) attempt=\(attempt) category=\(SpeechLogErrorCategory.classify(detail).rawValue)")
         }
     }
 
@@ -4192,6 +4310,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
         }
         let samples = convertBufferTo16kHzMono(buffer, converter: converter, mono: mono)
         if let samples {
+            audioConfigRecoveryTracker.noteHealthyPcm(for: .rawPcm(owner)) {
+                !samples.isEmpty && samples.contains { $0 != 0 }
+            }
             if case .triggerRebuild(let attempt) = rawPcmZeroWatchdog.observe(samples: samples, owner: owner) {
                 scheduleZeroPcmRebuildOnAudioQueue(kind: .rawPcm, owner: owner, attempt: attempt)
             } else if let metric = captureStartupMetrics.noteTapSamples(samples, backend: "raw_pcm", epoch: metricsEpoch) {
@@ -4243,6 +4364,9 @@ public class StreamingSpeechPlugin: CAPPlugin, CAPBridgedPlugin, AVSpeechSynthes
                 return .failure("Offline audio conversion failed: \(detail)")
             }
             let samples = Array(UnsafeBufferPointer(start: channel, count: Int(converted.frameLength)))
+            audioConfigRecoveryTracker.noteHealthyPcm(for: .asr(owner)) {
+                !samples.isEmpty && samples.contains { $0 != 0 }
+            }
             if case .triggerRebuild(let attempt) = asrZeroWatchdog.observe(samples: samples, owner: owner) {
                 scheduleZeroPcmRebuildOnAudioQueue(kind: .asr, owner: owner, attempt: attempt)
             } else if let metric = captureStartupMetrics.noteTapSamples(samples, backend: "asr", epoch: metricsEpoch) {

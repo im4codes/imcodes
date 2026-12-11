@@ -49,12 +49,22 @@ describe('iOS background & lock-screen TTS contract', () => {
     expect(source).toContain('AudioConfigurationChangePolicy');
     expect(source).toContain('AudioConfigurationRecoveryTracker');
     expect(source).toContain('recoverActiveCaptureOnAudioQueue(');
-    // Privacy safety: route logger inspects portType only (never portName) and coordinator partial/final never log text.
+    // Privacy safety: route logger inspects portType only (never portName), coordinator partial/final never log text,
+    // and no os.Logger / logSpeechEvent call may interpolate free-form error text (localizedDescription, message, detail).
     expect(source).not.toContain('portName');
     const partialLogMatch = source.match(/case \.partial[\s\S]*?case \.final[\s\S]*?case \.error/);
     expect(partialLogMatch?.[0]).toBeTruthy();
     expect(partialLogMatch?.[0]).not.toContain('logSpeechEvent');
     expect(partialLogMatch?.[0]).not.toContain('speechLogger');
+    const speechLogLines = source
+      .split('\n')
+      .filter((line) => line.includes('logSpeechEvent(') || line.includes('speechLogger.'))
+      .filter((line) => !line.includes('private func logSpeechEvent(') && !line.includes('Self.speechLogger.notice('));
+    expect(speechLogLines.length).toBeGreaterThan(10);
+    for (const line of speechLogLines) {
+      expect(line).not.toContain('localizedDescription');
+      expect(line).not.toMatch(/\bmessage=\\\(|\bdetail=\\\(|\berr=\\\(/);
+    }
 
     const policyStart = source.indexOf('struct RawPcmEncodedChunk: Equatable {');
     const policyEnd = source.indexOf('/// Thread-safe foreground gate');
@@ -322,11 +332,59 @@ require(
     "idle engine configuration change during TTS playback must preserve TTS audio session"
 )
 let recoveryTracker = AudioConfigurationRecoveryTracker(maxAttemptsPerOwner: 3)
-require(recoveryTracker.recordAttemptAndShouldRecover(for: .asr(5)), "attempt 1 recovers")
-require(recoveryTracker.recordAttemptAndShouldRecover(for: .asr(5)), "attempt 2 recovers")
-require(recoveryTracker.recordAttemptAndShouldRecover(for: .asr(5)), "attempt 3 recovers")
-require(!recoveryTracker.recordAttemptAndShouldRecover(for: .asr(5)), "attempt 4 exceeds budget")
-require(recoveryTracker.recordAttemptAndShouldRecover(for: .rawPcm(6)), "new owner resets budget")
+// Healthy PCM after each recovery resets the budget so >3 independent transitions succeed.
+for _ in 1...5 {
+    let outcome = AudioConfigurationRecoveryExecutor.execute(
+        owner: .asr(5),
+        tracker: recoveryTracker,
+        isTargetStillCurrent: { true },
+        recoverFast: {},
+        recoverCycled: {},
+        onFail: { _ in require(false, "healthy route recovery must not fail") }
+    )
+    require(outcome == .recoveredFast, "expected fast recovery on healthy cycle")
+    recoveryTracker.noteHealthyPcm(for: .asr(5)) { true }
+}
+// Stale owner during prime -> start handoff aborts cleanly without failure.
+require(
+    AudioConfigurationRecoveryExecutor.execute(
+        owner: .asr(5),
+        tracker: recoveryTracker,
+        isTargetStillCurrent: { false },
+        recoverFast: {},
+        recoverCycled: {},
+        onFail: { _ in require(false, "stale owner must not fail") }
+    ) == .noActiveOwner,
+    "stale owner must abort cleanly"
+)
+// Consecutive recoveries without healthy PCM still hit the 3-attempt bound on the 4th attempt.
+for _ in 1...3 {
+    let outcome = AudioConfigurationRecoveryExecutor.execute(
+        owner: .rawPcm(6),
+        tracker: recoveryTracker,
+        isTargetStillCurrent: { true },
+        recoverFast: {},
+        recoverCycled: {},
+        onFail: { _ in require(false, "should not fail within 3-attempt budget") }
+    )
+    require(outcome == .recoveredFast, "within budget attempt should recover")
+    recoveryTracker.noteHealthyPcm(for: .rawPcm(6)) { false }
+}
+var failFired = false
+require(
+    AudioConfigurationRecoveryExecutor.execute(
+        owner: .rawPcm(6),
+        tracker: recoveryTracker,
+        isTargetStillCurrent: { true },
+        recoverFast: {},
+        recoverCycled: {},
+        onFail: { _ in failFired = true }
+    ) == .exhausted,
+    "4th zero-PCM attempt must exhaust"
+)
+require(failFired, "exhausted attempt must call onFail")
+require(SpeechLogErrorCategory.classify("Microphone permission denied") == .permissionDenied, "classify permission denied")
+require(SpeechLogErrorCategory.classify("arbitrary dynamic text") == .recognitionError, "classify dynamic text safely")
 require(
     !AudioCaptureTeardownPolicy.shouldFinalizeCaptureReleaseOnDeactivation(
         preserveCaptureAttemptMetrics: false,

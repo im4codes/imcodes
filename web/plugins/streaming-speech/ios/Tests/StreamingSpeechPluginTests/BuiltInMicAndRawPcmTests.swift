@@ -981,4 +981,88 @@ final class BuiltInMicAndRawPcmTests: XCTestCase {
         tracker.reset()
         XCTAssertTrue(tracker.recordAttemptAndShouldRecover(for: .asr(1)))
     }
+
+    func testAudioConfigurationRecoveryExecutorResetsBudgetOnHealthyPcmAndIsolatesStaleOwner() {
+        let tracker = AudioConfigurationRecoveryTracker(maxAttemptsPerOwner: 3)
+        let owner: AudioSessionOwnerKind = .asr(42)
+
+        // 1. Six independent route/format transitions in the same healthy session where non-zero PCM resumes after each:
+        // budget resets on valid PCM and NEVER exhausts!
+        for cycle in 1...6 {
+            let action = AudioConfigurationChangePolicy.decide(
+                notifiedEngineMatchesActive: true,
+                hasActiveCapture: true,
+                isBackgrounded: false,
+                sessionHardwareOwner: owner
+            )
+            XCTAssertEqual(action, .recoverActiveCapture)
+
+            var failed = false
+            let outcome = AudioConfigurationRecoveryExecutor.execute(
+                owner: owner,
+                tracker: tracker,
+                isTargetStillCurrent: { true },
+                recoverFast: {
+                    if cycle % 2 == 0 {
+                        throw NSError(domain: "StreamingSpeechTest", code: -50)
+                    }
+                },
+                recoverCycled: {},
+                onFail: { _ in failed = true }
+            )
+            XCTAssertFalse(failed)
+            XCTAssertEqual(outcome, cycle % 2 == 0 ? .recoveredAfterSessionCycle : .recoveredFast)
+
+            // Silent zero samples must NOT reset budget; healthy non-zero PCM DOES reset budget.
+            tracker.noteHealthyPcm(for: owner) { [0, 0, 0].contains { $0 != 0 } }
+            tracker.noteHealthyPcm(for: owner) { [0, 0.025, -0.01].contains { $0 != 0 } }
+        }
+
+        // 2. Stale/superseded owner during prime -> start handoff must abort without failing or poisoning new owner.
+        var staleFailCount = 0
+        let staleOutcome = AudioConfigurationRecoveryExecutor.execute(
+            owner: .asr(42),
+            tracker: tracker,
+            isTargetStillCurrent: { false },
+            recoverFast: {},
+            recoverCycled: {},
+            onFail: { _ in staleFailCount += 1 }
+        )
+        XCTAssertEqual(staleOutcome, .noActiveOwner)
+        XCTAssertEqual(staleFailCount, 0)
+
+        // 3. Repeated configuration changes with all-zero PCM (or no PCM between notifications) still exhaust cleanly at 3.
+        let newOwner: AudioSessionOwnerKind = .rawPcm(43)
+        for _ in 1...3 {
+            let outcome = AudioConfigurationRecoveryExecutor.execute(
+                owner: newOwner,
+                tracker: tracker,
+                isTargetStillCurrent: { true },
+                recoverFast: {},
+                recoverCycled: {},
+                onFail: { _ in XCTFail("Should not fail before budget exhausted") }
+            )
+            XCTAssertEqual(outcome, .recoveredFast)
+            tracker.noteHealthyPcm(for: newOwner) { [0, 0, 0].contains { $0 != 0 } }
+        }
+        var exhaustedFailCount = 0
+        let fourth = AudioConfigurationRecoveryExecutor.execute(
+            owner: newOwner,
+            tracker: tracker,
+            isTargetStillCurrent: { true },
+            recoverFast: {},
+            recoverCycled: {},
+            onFail: { _ in exhaustedFailCount += 1 }
+        )
+        XCTAssertEqual(fourth, .exhausted)
+        XCTAssertEqual(exhaustedFailCount, 1)
+    }
+
+    func testSpeechLogErrorCategoryClassifiesWithoutExposingDynamicText() {
+        XCTAssertEqual(SpeechLogErrorCategory.classify("Microphone permission denied"), .permissionDenied)
+        XCTAssertEqual(SpeechLogErrorCategory.classify("Offline speech cancelled during startup"), .cancelledDuringStartup)
+        XCTAssertEqual(SpeechLogErrorCategory.classify("Microphone audio configuration recovery exhausted"), .audioConfigRecoveryExhausted)
+        XCTAssertEqual(SpeechLogErrorCategory.classify("Offline speech model missing"), .modelError)
+        XCTAssertEqual(SpeechLogErrorCategory.classify("arbitrary user detail xyz"), .recognitionError)
+    }
 }
