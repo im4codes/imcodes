@@ -302,21 +302,112 @@ describe('client-downloads helpers', () => {
     expect(openSpy).not.toHaveBeenCalled();
     expect(clickedAnchors).toEqual([{ href: 'https://cn-host.example/api/downloads/latest/desktop-mac', download: '' }]);
 
-    // 10. Server 503/timeout on ?resolve=json rescues desktop download directly from dl.im.codes
+    // 10. Server 503/timeout on ?resolve=json rescues desktop download directly from dl.im.codes using verified channel:
+    // separated dev vs master fixtures ensure dev server fallback never downloads master and unknown channel never guesses master.
+    const masterCdnManifest = {
+      schemaVersion: 1,
+      version: '2026.12.7200',
+      artifacts: {
+        'desktop-installer-pkg:mac:arm64': { assetFilename: 'imcodes-desktop-2026.12.7200-darwin-arm64.pkg', sha256: '1'.repeat(64) },
+        'desktop-installer-pkg:mac:x64': { assetFilename: 'imcodes-desktop-2026.12.7200-darwin-x64.pkg', sha256: '2'.repeat(64) },
+        'desktop-installer-exe:win:x64': { assetFilename: 'imcodes-desktop-2026.12.7200-win32-x64.exe', sha256: '3'.repeat(64) },
+        'desktop-installer-deb:linux:x64': { assetFilename: 'imcodes-desktop-2026.12.7200-linux-amd64.deb', sha256: '4'.repeat(64) },
+        'desktop-installer-sh:linux:x64': { assetFilename: 'imcodes-desktop-2026.12.7200-linux-x64.sh', sha256: '5'.repeat(64) },
+      },
+    };
+
+    // 10a. Unparameterized dev server URL on 503/timeout resolves channel via /health -> fetches dev manifest (NEVER master)
     openSpy.mockClear();
     clickedAnchors.length = 0;
     vi.stubGlobal('fetch', vi.fn(async (input: string) => {
       if (input === 'https://cn-host.example/api/downloads/latest/desktop-win?resolve=json') {
         return new Response(JSON.stringify({ error: 'unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } });
       }
-      if (input === 'https://dl.im.codes/master/release-artifacts-manifest.json') {
+      if (input === 'https://cn-host.example/health') {
+        return new Response(JSON.stringify({ ok: true, ts: Date.now(), appVersion: '2026.12.7200-dev.1' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (input === 'https://dl.im.codes/dev/release-artifacts-manifest.json') {
         return new Response(JSON.stringify(cdnManifest), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       throw new Error(`unexpected_fetch:${input}`);
     }));
     await openPcAppDownloadUrl('https://cn-host.example/api/downloads/latest/desktop-win');
     expect(openSpy).toHaveBeenCalledWith(
-      `https://dl.im.codes/master/imcodes-desktop-2026.12.7200-dev.1-win32-x64.exe?v=${'c'.repeat(16)}`,
+      `https://dl.im.codes/dev/imcodes-desktop-2026.12.7200-dev.1-win32-x64.exe?v=${'c'.repeat(16)}`,
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(clickedAnchors).toHaveLength(0);
+
+    // 10b. Unparameterized master server URL on 503/timeout resolves channel via /health -> fetches master manifest
+    openSpy.mockClear();
+    clickedAnchors.length = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      if (input === 'https://cn-host.example/api/downloads/latest/desktop-win?resolve=json') {
+        throw new Error('timeout');
+      }
+      if (input === 'https://cn-host.example/health') {
+        return new Response(JSON.stringify({ ok: true, ts: Date.now(), appVersion: '2026.12.7200' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (input === 'https://dl.im.codes/master/release-artifacts-manifest.json') {
+        return new Response(JSON.stringify(masterCdnManifest), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`unexpected_fetch:${input}`);
+    }));
+    await openPcAppDownloadUrl('https://cn-host.example/api/downloads/latest/desktop-win');
+    expect(openSpy).toHaveBeenCalledWith(
+      `https://dl.im.codes/master/imcodes-desktop-2026.12.7200-win32-x64.exe?v=${'3'.repeat(16)}`,
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(clickedAnchors).toHaveLength(0);
+
+    // 10c. Unknown server channel (no ?channel= and /health has no appVersion) must NOT silently assume master -> falls back safely to <a download>
+    openSpy.mockClear();
+    clickedAnchors.length = 0;
+    const requestedUrls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      requestedUrls.push(input);
+      if (input === 'https://cn-host.example/api/downloads/latest/desktop-mac?resolve=json') {
+        return new Response(JSON.stringify({ error: 'unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } });
+      }
+      if (input === 'https://cn-host.example/health') {
+        return new Response(JSON.stringify({ ok: true, ts: Date.now() }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`unexpected_fetch:${input}`);
+    }));
+    await openPcAppDownloadUrl('https://cn-host.example/api/downloads/latest/desktop-mac');
+    expect(requestedUrls).toEqual([
+      'https://cn-host.example/api/downloads/latest/desktop-mac?resolve=json',
+      'https://cn-host.example/health',
+    ]);
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(clickedAnchors).toEqual([{ href: 'https://cn-host.example/api/downloads/latest/desktop-mac', download: '' }]);
+
+    // 10d. Explicit ?channel=dev preserves dev channel even without /health
+    openSpy.mockClear();
+    clickedAnchors.length = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      if (input === 'https://cn-host.example/api/downloads/latest/desktop-mac?channel=dev&resolve=json') {
+        return new Response(JSON.stringify({ error: 'unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } });
+      }
+      if (input === 'https://dl.im.codes/dev/release-artifacts-manifest.json') {
+        return new Response(JSON.stringify(cdnManifest), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`unexpected_fetch:${input}`);
+    }));
+    await openPcAppDownloadUrl('https://cn-host.example/api/downloads/latest/desktop-mac?channel=dev');
+    expect(openSpy).toHaveBeenCalledWith(
+      `https://dl.im.codes/dev/imcodes-desktop-2026.12.7200-dev.1-darwin-arm64.pkg?v=${'a'.repeat(16)}`,
       '_blank',
       'noopener,noreferrer',
     );

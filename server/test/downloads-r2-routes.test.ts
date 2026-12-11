@@ -1100,7 +1100,7 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     const app = makeAppWithEnv();
     const firstPending = app.request('/api/downloads/latest/desktop-mac?resolve=json');
     await fetchStarted;
-    // Route-level R2 probe aborts at 1,000ms rather than stalling 10,000ms.
+    // Desktop route wait budget resolves at 1,000ms without waiting 10,000ms or cancelling the shared 10s R2 fetch.
     await vi.advanceTimersByTimeAsync(1_000);
     const firstRes = await firstPending;
     expect(firstRes.status).toBe(200);
@@ -1113,6 +1113,9 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
       channel: 'dev',
     });
     expect(stalledR2Fetch).toHaveBeenCalledTimes(1);
+
+    // Advance remaining 9,000ms so the underlying 10s fetch aborts and writes the shared 15s negative cache.
+    await vi.advanceTimersByTimeAsync(9_000);
 
     // Remaining 4 desktop targets hit cached error (0ms) and return their manifest keys cleanly.
     const expectedTargets: Array<[string, string]> = [
@@ -1141,6 +1144,91 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     expect(browserRes.headers.get('location')).toBe(
       `https://dl.im.codes/dev/imcodes-desktop-${devVersion}-darwin-arm64.pkg?v=${manifest.artifacts['desktop-installer-pkg:mac:arm64'].sha256.slice(0, 16)}`,
     );
+
+    // Concurrent causality test: desktop caller arrives first (1s wait), enroll arrives concurrently,
+    // and slow R2 responds at 2,000ms. Desktop still gets manifest at 1s WITHOUT aborting or poisoning cache,
+    // enroll resolves to verified R2 at 2s, and subsequent desktop/enroll calls hit the shared ok cache.
+    invalidateR2ReleaseManifestCache();
+    let resolveSlowFetch!: (res: Response) => void;
+    let slowStarted!: () => void;
+    const slowFetchStarted = new Promise<void>((resolve) => { slowStarted = resolve; });
+    const slowR2Fetch = vi.fn<typeof fetch>(async (_url, init) => {
+      slowStarted();
+      return await new Promise<Response>((resolve, reject) => {
+        resolveSlowFetch = resolve;
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    setR2ManifestFetchForTests(slowR2Fetch);
+
+    const rdEntry = manifest.artifacts['remote-desktop-worker:linux:x64'];
+    const desktopFirst = app.request('/api/downloads/latest/desktop-mac?resolve=json');
+    await slowFetchStarted;
+    const enrollConcurrent = resolveControlledNodeExternalArtifact(dir, {}, rdEntry);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    const desktopTimedOutRes = await desktopFirst;
+    expect(desktopTimedOutRes.status).toBe(200);
+    expect(await desktopTimedOutRes.json()).toEqual({
+      ok: true,
+      mode: 'manifest',
+      url: null,
+      manifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      artifactKey: 'desktop-installer-pkg:mac:arm64',
+      channel: 'dev',
+    });
+    expect(slowR2Fetch).toHaveBeenCalledTimes(1);
+    expect(slowR2Fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+
+    // Slow CDN completes at 2,000ms -> enroll succeeds with verified R2!
+    await vi.advanceTimersByTimeAsync(1_000);
+    resolveSlowFetch(new Response(JSON.stringify(manifest), { status: 200 }));
+    expect(await enrollConcurrent).toEqual({
+      tier: 'r2',
+      url: `https://dl.im.codes/dev/${rdEntry.assetFilename}?v=${rdEntry.sha256.slice(0, 16)}`,
+      entry: rdEntry,
+    });
+
+    // Subsequent desktop & enroll calls reuse the shared 60s ok cache (still only 1 fetch).
+    const desktopCachedRes = await app.request('/api/downloads/latest/desktop-mac?resolve=json');
+    expect(desktopCachedRes.status).toBe(200);
+    expect(await desktopCachedRes.json()).toEqual({
+      ok: true,
+      mode: 'redirect',
+      url: `https://dl.im.codes/dev/imcodes-desktop-${devVersion}-darwin-arm64.pkg?v=${manifest.artifacts['desktop-installer-pkg:mac:arm64'].sha256.slice(0, 16)}`,
+    });
+    expect(await resolveControlledNodeExternalArtifact(dir, {}, rdEntry)).toEqual({
+      tier: 'r2',
+      url: `https://dl.im.codes/dev/${rdEntry.assetFilename}?v=${rdEntry.sha256.slice(0, 16)}`,
+      entry: rdEntry,
+    });
+    expect(slowR2Fetch).toHaveBeenCalledTimes(1);
+
+    // Long-first, short-second concurrency: enroll arrives first on hung R2, desktop arrives at 200ms
+    // and still returns manifest at 1,200ms without waiting 10s, while enroll waits full 10s.
+    invalidateR2ReleaseManifestCache();
+    let hungStarted!: () => void;
+    const hungFetchStarted = new Promise<void>((resolve) => { hungStarted = resolve; });
+    const hungFetch = vi.fn<typeof fetch>(async (_url, init) => {
+      hungStarted();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    });
+    setR2ManifestFetchForTests(hungFetch);
+    const enrollFirst = resolveControlledNodeExternalArtifact(dir, {}, rdEntry);
+    await hungFetchStarted;
+    await vi.advanceTimersByTimeAsync(200);
+    const desktopSecond = app.request('/api/downloads/latest/desktop-win?resolve=json');
+    await vi.advanceTimersByTimeAsync(1_000);
+    const desktopSecondRes = await desktopSecond;
+    expect(desktopSecondRes.status).toBe(200);
+    expect((await desktopSecondRes.json()).mode).toBe('manifest');
+    expect(hungFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(8_800);
+    expect(hungFetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    expect(await enrollFirst).toBeNull();
+    expect(hungFetch).toHaveBeenCalledTimes(1);
 
     // Private presigned R2 mode must never emit a SigV4 presigned manifest URL as mode: 'manifest'.
     const presignApp = makeAppWithEnv({

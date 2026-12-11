@@ -7,8 +7,10 @@ import {
   CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE,
   DEFAULT_CLIENT_DOWNLOAD_CDN_BASE_URL,
   resolveDesktopManifestArtifactKey,
+  type ClientDownloadChannel,
   type ClientDownloadResolveResponse,
 } from '@shared/client-downloads.js';
+import { SERVER_HEALTH_PATH, type ServerHealthResponse } from '@shared/daemon-upgrade.js';
 import { getApiBaseUrl } from './api.js';
 import { DEFAULT_SERVER_URL, isNative } from './native.js';
 import { isPcAppDesktop } from './native-platform.js';
@@ -287,6 +289,45 @@ async function resolveDirectFromCdnManifest(
   }
 }
 
+async function resolveFallbackChannel(
+  fallbackUrl: URL,
+  sourceOrigin: string,
+): Promise<ClientDownloadChannel | null> {
+  const explicit = fallbackUrl.searchParams.get('channel');
+  if (explicit === 'dev' || explicit === 'master') return explicit;
+  if (explicit !== null) return null;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => {
+        controller.abort();
+      }, PC_APP_DOWNLOAD_RESOLVE_TIMEOUT_MS)
+    : null;
+  try {
+    const res = await fetch(`${sourceOrigin}${SERVER_HEALTH_PATH}`, {
+      signal: controller?.signal,
+      credentials: 'same-origin',
+      headers: { accept: 'application/json' },
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    const contentType = typeof res.headers?.get === 'function' ? (res.headers.get('content-type') ?? '') : '';
+    if (contentType && !contentType.toLowerCase().includes('json')) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    const health = (await res.json()) as Partial<ServerHealthResponse> | null;
+    const appVersion = typeof health?.appVersion === 'string' ? health.appVersion.trim() : '';
+    if (!appVersion) return null;
+    return appVersion.includes('-dev.') ? 'dev' : 'master';
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 export async function openPcAppDownloadUrl(url: string): Promise<void> {
   if (!isDownloadApiUrl(url)) return;
   const base = resolveBrowserBaseUrl() ?? 'http://localhost';
@@ -306,7 +347,8 @@ export async function openPcAppDownloadUrl(url: string): Promise<void> {
 
   const tryDirectFallbackCdn = async (): Promise<boolean> => {
     if (!desktopArtifactKey) return false;
-    const channel = fallbackUrl.searchParams.get('channel') === 'dev' ? 'dev' : 'master';
+    const channel = await resolveFallbackChannel(fallbackUrl, sourceOrigin);
+    if (!channel) return false;
     const cdnManifestUrl = `${DEFAULT_CLIENT_DOWNLOAD_CDN_BASE_URL}/${channel}/${CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME}`;
     const cdnUrl = await resolveDirectFromCdnManifest(cdnManifestUrl, desktopArtifactKey);
     if (!cdnUrl) return false;

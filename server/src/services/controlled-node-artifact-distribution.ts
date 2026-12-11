@@ -381,7 +381,7 @@ async function fetchCachedR2Json<T>(
   channel: ArtifactReleaseChannel,
   relativeKey: string,
   parse: (value: unknown) => T | null,
-  timeoutMs: number = R2_MANIFEST_FETCH_TIMEOUT_MS,
+  waitTimeoutMs?: number,
 ): Promise<R2JsonFetchResult<T> | null> {
   const manifestUrl = resolveR2ObjectUrl(env, relativeKey);
   if (!manifestUrl) return null;
@@ -393,17 +393,78 @@ async function fetchCachedR2Json<T>(
     return cached.result as R2JsonFetchResult<T>;
   }
 
-  const inFlight = r2JsonInFlight.get(cacheKey);
-  if (inFlight) {
-    if (timeoutMs >= R2_MANIFEST_FETCH_TIMEOUT_MS) {
-      return inFlight as Promise<R2JsonFetchResult<T>>;
-    }
+  let promise = r2JsonInFlight.get(cacheKey) as Promise<R2JsonFetchResult<T>> | undefined;
+  if (!promise) {
+    const fetchImpl = r2ManifestFetchImpl ?? globalThis.fetch;
+    promise = (async (): Promise<R2JsonFetchResult<T>> => {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => {
+        controller.abort();
+      }, R2_MANIFEST_FETCH_TIMEOUT_MS);
+      const miss = (reason: string, httpStatus?: number): R2JsonFetchResult<T> => {
+        if (
+          httpStatus !== 404
+          && reason !== 'invalid_manifest'
+          && reason !== 'invalid_size'
+          && cached?.result.status === 'ok'
+        ) {
+          logger.warn({ namespace, channel, reason, httpStatus }, 'R2 release manifest refresh failed; serving stale cached manifest');
+          setCachedR2Json(cacheKey, cached.result, R2_MANIFEST_CACHE_ERROR_TTL_MS);
+          return cached.result as R2JsonFetchResult<T>;
+        }
+        logger.warn({ namespace, channel, reason, httpStatus }, 'R2 release manifest unavailable');
+        const result: R2JsonFetchResult<T> = { status: httpStatus === 404 ? 'not_found' : 'error', data: null };
+        setCachedR2Json(cacheKey, result, R2_MANIFEST_CACHE_ERROR_TTL_MS);
+        return result;
+      };
+      try {
+        const response = await fetchImpl(manifestUrl, {
+          method: 'GET',
+          signal: controller.signal,
+          headers: { accept: 'application/json' },
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          return miss('http', response.status);
+        }
+        const contentLengthHeader = response.headers.get('content-length');
+        const declaredSize = contentLengthHeader && /^\d+$/.test(contentLengthHeader) ? Number(contentLengthHeader) : null;
+        if (declaredSize !== null && (!Number.isSafeInteger(declaredSize) || declaredSize <= 0 || declaredSize > MAX_MANIFEST_BYTES)) {
+          await response.body?.cancel().catch(() => {});
+          return miss('invalid_size');
+        }
+        const rawText = await response.text();
+        const actualBytes = Buffer.byteLength(rawText, 'utf8');
+        if (actualBytes <= 0 || actualBytes > MAX_MANIFEST_BYTES) return miss('invalid_size');
+        let json: unknown;
+        try {
+          json = JSON.parse(rawText) as unknown;
+        } catch {
+          return miss('invalid_manifest');
+        }
+        const parsed = parse(json);
+        if (!parsed) return miss('invalid_manifest');
+        const hit: R2JsonFetchResult<T> = { status: 'ok', data: parsed };
+        setCachedR2Json(cacheKey, hit, R2_MANIFEST_CACHE_HIT_TTL_MS);
+        return hit;
+      } catch {
+        return miss(controller.signal.aborted ? 'timeout' : 'fetch_or_parse_failed');
+      } finally {
+        clearTimeout(timeoutId);
+        r2JsonInFlight.delete(cacheKey);
+      }
+    })();
+
+    r2JsonInFlight.set(cacheKey, promise);
+  }
+
+  if (waitTimeoutMs !== undefined && waitTimeoutMs < R2_MANIFEST_FETCH_TIMEOUT_MS) {
     let raceTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       return await Promise.race([
-        inFlight as Promise<R2JsonFetchResult<T>>,
+        promise,
         new Promise<R2JsonFetchResult<T>>((resolve) => {
-          raceTimer = setTimeout(() => resolve({ status: 'error', data: null }), timeoutMs);
+          raceTimer = setTimeout(() => resolve({ status: 'error', data: null }), waitTimeoutMs);
         }),
       ]);
     } finally {
@@ -411,68 +472,7 @@ async function fetchCachedR2Json<T>(
     }
   }
 
-  const fetchImpl = r2ManifestFetchImpl ?? globalThis.fetch;
-  const promise = (async (): Promise<R2JsonFetchResult<T>> => {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, timeoutMs);
-    const miss = (reason: string, httpStatus?: number): R2JsonFetchResult<T> => {
-      if (
-        httpStatus !== 404
-        && reason !== 'invalid_manifest'
-        && reason !== 'invalid_size'
-        && cached?.result.status === 'ok'
-      ) {
-        logger.warn({ namespace, channel, reason, httpStatus }, 'R2 release manifest refresh failed; serving stale cached manifest');
-        setCachedR2Json(cacheKey, cached.result, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-        return cached.result as R2JsonFetchResult<T>;
-      }
-      logger.warn({ namespace, channel, reason, httpStatus }, 'R2 release manifest unavailable');
-      const result: R2JsonFetchResult<T> = { status: httpStatus === 404 ? 'not_found' : 'error', data: null };
-      setCachedR2Json(cacheKey, result, R2_MANIFEST_CACHE_ERROR_TTL_MS);
-      return result;
-    };
-    try {
-      const response = await fetchImpl(manifestUrl, {
-        method: 'GET',
-        signal: controller.signal,
-        headers: { accept: 'application/json' },
-      });
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        return miss('http', response.status);
-      }
-      const contentLengthHeader = response.headers.get('content-length');
-      const declaredSize = contentLengthHeader && /^\d+$/.test(contentLengthHeader) ? Number(contentLengthHeader) : null;
-      if (declaredSize !== null && (!Number.isSafeInteger(declaredSize) || declaredSize <= 0 || declaredSize > MAX_MANIFEST_BYTES)) {
-        await response.body?.cancel().catch(() => {});
-        return miss('invalid_size');
-      }
-      const rawText = await response.text();
-      const actualBytes = Buffer.byteLength(rawText, 'utf8');
-      if (actualBytes <= 0 || actualBytes > MAX_MANIFEST_BYTES) return miss('invalid_size');
-      let json: unknown;
-      try {
-        json = JSON.parse(rawText) as unknown;
-      } catch {
-        return miss('invalid_manifest');
-      }
-      const parsed = parse(json);
-      if (!parsed) return miss('invalid_manifest');
-      const hit: R2JsonFetchResult<T> = { status: 'ok', data: parsed };
-      setCachedR2Json(cacheKey, hit, R2_MANIFEST_CACHE_HIT_TTL_MS);
-      return hit;
-    } catch {
-      return miss(controller.signal.aborted ? 'timeout' : 'fetch_or_parse_failed');
-    } finally {
-      clearTimeout(timeoutId);
-      r2JsonInFlight.delete(cacheKey);
-    }
-  })();
-
-  r2JsonInFlight.set(cacheKey, promise);
-  return promise;
+  return await promise;
 }
 
 async function fetchLiveR2VersionResult(

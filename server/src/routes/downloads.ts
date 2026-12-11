@@ -198,8 +198,10 @@ export function createDownloadsRoutes(
     const env = extractArtifactDistributionEnv((c.env ?? {}) as Partial<EnvConfig>);
     const dir = artifactDirectory()?.trim();
     const manifest = dir ? await loadReleaseArtifactsManifest(dir) : null;
-    const serverChannel: ArtifactReleaseChannel = resolveArtifactChannel(manifest?.version);
+    const knownVersion = manifest?.version ?? process.env.APP_VERSION?.trim();
+    const serverChannel: ArtifactReleaseChannel = resolveArtifactChannel(knownVersion);
     const channel: ArtifactReleaseChannel = channelQuery.channel ?? serverChannel;
+    const channelKnown = Boolean(channelQuery.channel || knownVersion);
 
     if (spec.kind === 'android') {
       const r2Url = resolveR2ObjectUrl(env, `${channel}/${spec.r2Key}`);
@@ -212,7 +214,7 @@ export function createDownloadsRoutes(
     }
 
     const respondDirectManifest = () => {
-      if (!resolveJson) return null;
+      if (!resolveJson || !channelKnown) return null;
       const artifactKey = resolveDesktopManifestArtifactKey(targetName);
       const manifestUrl = resolvePublicR2ObjectUrl(env, `${channel}/${CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME}`);
       if (!artifactKey || !manifestUrl) return null;
