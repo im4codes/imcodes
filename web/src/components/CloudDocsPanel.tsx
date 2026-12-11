@@ -3580,7 +3580,7 @@ export function CloudDocsPanel({
                   <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.share', 'Share')}</span>
                 </button>
               )}
-              {canDownloadInPreview && (
+              {canDownloadCloudDoc && (
                 <button
                   type="button"
                   class="cloud-docs-btn"
