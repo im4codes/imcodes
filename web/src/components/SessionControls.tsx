@@ -2897,9 +2897,18 @@ type UploadMenuScope = UploadScope & {
   androidMediaTransport?: FileRelayMode | null;
 };
 
+type AndroidPickerInputKind = 'camera' | 'gallery' | 'android_files' | 'relay_files';
+
+type PendingAndroidPickerRequest = {
+  generation: number;
+  inputKind: AndroidPickerInputKind;
+  scope: UploadScope;
+  mode: FileRelayMode;
+};
+
 type PendingUploadChoice = {
   files: File[];
-  source: 'paste' | 'drop' | 'camera' | 'gallery';
+  source: 'paste' | 'drop';
   scope: UploadScope;
 };
 
@@ -4957,7 +4966,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
   const isAndroidRef = useRef(false);
-  const pendingAndroidMediaTransportRef = useRef<{ scope: UploadScope; mode: FileRelayMode } | null>(null);
+  const androidPickerGenerationRef = useRef(0);
+  const pendingAndroidPickerRequestsRef = useRef<Partial<Record<AndroidPickerInputKind, PendingAndroidPickerRequest>>>({});
   const uploadMenuRef = useRef<HTMLDivElement>(null);
   const [uploadMenuScope, setUploadMenuScope] = useState<UploadMenuScope | null>(null);
   const uploadMenuScopeRef = useRef<UploadMenuScope | null>(null);
@@ -4989,8 +4999,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         uploadMenuScopeRef.current = null;
         setUploadMenuScope(null);
       }
-      if (!nextR2Enabled && pendingAndroidMediaTransportRef.current?.mode === FILE_RELAY_MODE.R2) {
-        pendingAndroidMediaTransportRef.current = null;
+      for (const [kind, req] of Object.entries(pendingAndroidPickerRequestsRef.current) as Array<
+        [AndroidPickerInputKind, PendingAndroidPickerRequest | undefined]
+      >) {
+        if (!req) continue;
+        if (req.scope.userId !== nextUserId || (!nextR2Enabled && req.mode === FILE_RELAY_MODE.R2)) {
+          delete pendingAndroidPickerRequestsRef.current[kind];
+        }
       }
       bumpRelayPrefsVersion((v) => v + 1);
     })
@@ -12897,7 +12912,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     await uploadAttachmentFiles(Array.from(files), options);
   }, [closeQuickSuggestions, uploadAttachmentFiles]);
 
-  const requestOrUploadFiles = useCallback((files: FileList | File[] | null, source: 'paste' | 'drop' | 'camera' | 'gallery') => {
+  const requestOrUploadFiles = useCallback((files: FileList | File[] | null, source: 'paste' | 'drop') => {
     if (!files || files.length === 0 || inputDisabled) return;
     // Snapshot FileList synchronously before clipboard/DataTransfer clears after event dispatch.
     const snapshot = Array.from(files);
@@ -13599,7 +13614,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useLayoutEffect(() => {
     closeUploadMenu();
     clearPendingUploadChoice();
-    pendingAndroidMediaTransportRef.current = null;
+    pendingAndroidPickerRequestsRef.current = {};
   }, [serverId, activeSession?.name, currentRelayUserId, closeUploadMenu, clearPendingUploadChoice]);
   useEffect(() => {
     if (!uploadMenuScope) return;
@@ -13615,8 +13630,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     if (!r2RelayAvailable || inputDisabled || !serverId) {
       clearPendingUploadChoice();
-      if (pendingAndroidMediaTransportRef.current?.mode === FILE_RELAY_MODE.R2 || inputDisabled || !serverId) {
-        pendingAndroidMediaTransportRef.current = null;
+      if (inputDisabled || !serverId) {
+        pendingAndroidPickerRequestsRef.current = {};
+      } else if (!r2RelayAvailable) {
+        for (const [kind, req] of Object.entries(pendingAndroidPickerRequestsRef.current) as Array<
+          [AndroidPickerInputKind, PendingAndroidPickerRequest | undefined]
+        >) {
+          if (req?.mode === FILE_RELAY_MODE.R2) {
+            delete pendingAndroidPickerRequestsRef.current[kind];
+          }
+        }
       }
     }
   }, [r2RelayAvailable, inputDisabled, serverId, clearPendingUploadChoice]);
@@ -13662,75 +13685,89 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       document.removeEventListener('keydown', handleKeyDownEscape, true);
     };
   }, [uploadMenuOpen, closeUploadMenu]);
+  const launchAndroidPicker = (
+    inputKind: AndroidPickerInputKind,
+    transport: FileRelayMode,
+    inputEl: HTMLInputElement | null,
+  ) => {
+    closeUploadMenu();
+    if (inputDisabled || !serverId || !inputEl) return;
+    if (transport === FILE_RELAY_MODE.R2 && !isServerR2RelayEnabled()) return;
+    const generation = ++androidPickerGenerationRef.current;
+    // Only one OS picker modal belongs to the latest explicit user trigger; replace any
+    // older unfulfilled request so stale callbacks across inputs can never hijack uploads.
+    pendingAndroidPickerRequestsRef.current = {
+      [inputKind]: {
+        generation,
+        inputKind,
+        scope: {
+          userId: getFileRelayUser(),
+          serverId,
+          sessionName: activeSession?.name ?? null,
+        },
+        mode: transport,
+      },
+    };
+    inputEl.click();
+  };
   const triggerDirectFileUpload = () => {
     closeUploadMenu();
     fileInputRef.current?.click();
   };
   const triggerAndroidFileUpload = () => {
-    closeUploadMenu();
-    androidFileInputRef.current?.click();
+    launchAndroidPicker('android_files', FILE_RELAY_MODE.DIRECT, androidFileInputRef.current);
   };
   const triggerRelayFileUpload = () => {
+    if (isAndroidRef.current) {
+      launchAndroidPicker('relay_files', FILE_RELAY_MODE.R2, relayFileInputRef.current);
+      return;
+    }
     closeUploadMenu();
     relayFileInputRef.current?.click();
   };
   const triggerCameraUpload = (transport?: FileRelayMode) => {
-    closeUploadMenu();
-    pendingAndroidMediaTransportRef.current = transport && serverId
-      ? {
-          scope: {
-            userId: getFileRelayUser(),
-            serverId,
-            sessionName: activeSession?.name ?? null,
-          },
-          mode: transport,
-        }
-      : null;
-    cameraInputRef.current?.click();
+    launchAndroidPicker('camera', transport ?? FILE_RELAY_MODE.DIRECT, cameraInputRef.current);
   };
   const triggerGalleryUpload = (transport?: FileRelayMode) => {
-    closeUploadMenu();
-    pendingAndroidMediaTransportRef.current = transport && serverId
-      ? {
-          scope: {
-            userId: getFileRelayUser(),
-            serverId,
-            sessionName: activeSession?.name ?? null,
-          },
-          mode: transport,
-        }
-      : null;
-    galleryInputRef.current?.click();
+    launchAndroidPicker('gallery', transport ?? FILE_RELAY_MODE.DIRECT, galleryInputRef.current);
   };
   const handleDirectUploadInputChange = (e: Event) => {
     const input = e.target as HTMLInputElement;
     void handleFileUpload(input.files);
     input.value = '';
   };
-  const handleAndroidUploadInputChange = (e: Event, source: 'camera' | 'gallery') => {
+  const handleAndroidPickerInputChange = (inputKind: AndroidPickerInputKind, e: Event) => {
     const input = e.target as HTMLInputElement;
-    const pending = pendingAndroidMediaTransportRef.current;
-    pendingAndroidMediaTransportRef.current = null;
+    const pending = pendingAndroidPickerRequestsRef.current[inputKind];
+    delete pendingAndroidPickerRequestsRef.current[inputKind];
+    const files = input.files;
     const liveScope: UploadScope = {
       userId: getFileRelayUser(),
       serverId: serverId ?? null,
       sessionName: activeSession?.name ?? null,
     };
-    if (pending && matchesUploadScope(pending.scope, liveScope)) {
-      if (pending.mode === FILE_RELAY_MODE.R2) {
-        if (isServerR2RelayEnabled()) {
-          void handleFileUpload(input.files, { preferRelay: true });
-        }
-        input.value = '';
-        return;
-      }
-      if (pending.mode === FILE_RELAY_MODE.DIRECT) {
-        void handleFileUpload(input.files);
-        input.value = '';
-        return;
-      }
+    if (
+      !pending
+      || pending.inputKind !== inputKind
+      || inputDisabled
+      || !liveScope.serverId
+      || !matchesUploadScope(pending.scope, liveScope)
+    ) {
+      input.value = '';
+      return;
     }
-    requestOrUploadFiles(input.files, source);
+    if (pending.mode === FILE_RELAY_MODE.R2) {
+      if (isServerR2RelayEnabled()) {
+        void handleFileUpload(files, { preferRelay: true });
+      }
+      input.value = '';
+      return;
+    }
+    if (pending.mode === FILE_RELAY_MODE.DIRECT) {
+      void handleFileUpload(files);
+      input.value = '';
+      return;
+    }
     input.value = '';
   };
   const defaultUploadModeLabel = effectiveDefaultUploadTransport === FILE_RELAY_MODE.R2
@@ -16998,6 +17035,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 multiple
                 style={{ display: 'none' }}
                 onChange={(e) => {
+                  if (isAndroidRef.current) {
+                    handleAndroidPickerInputChange('relay_files', e);
+                    return;
+                  }
                   const input = e.target as HTMLInputElement;
                   void handleFileUpload(input.files, { preferRelay: true });
                   input.value = '';
@@ -17013,7 +17054,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   accept="image/*"
                   capture="environment"
                   style={{ display: 'none' }}
-                  onChange={(e) => handleAndroidUploadInputChange(e, 'camera')}
+                  onChange={(e) => handleAndroidPickerInputChange('camera', e)}
                 />
                 <input
                   ref={galleryInputRef}
@@ -17022,7 +17063,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   accept="image/*,video/*"
                   multiple
                   style={{ display: 'none' }}
-                  onChange={(e) => handleAndroidUploadInputChange(e, 'gallery')}
+                  onChange={(e) => handleAndroidPickerInputChange('gallery', e)}
                 />
                 <input
                   ref={androidFileInputRef}
@@ -17030,7 +17071,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   type="file"
                   multiple
                   style={{ display: 'none' }}
-                  onChange={handleDirectUploadInputChange}
+                  onChange={(e) => handleAndroidPickerInputChange('android_files', e)}
                 />
               </>
             )}

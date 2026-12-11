@@ -1422,7 +1422,209 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
     }
   });
 
-  it.each(['camera', 'gallery', 'paste', 'drop'] as const)(
+  it('rejects unlaunched and invalidated Android camera, gallery, and file picker callbacks across R2 toggles and scope switches without falling back to default transport', async () => {
+    const prevCapacitor = (globalThis as Record<string, unknown>).Capacitor;
+    const prevInnerWidth = window.innerWidth;
+    (globalThis as Record<string, unknown>).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+    };
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    setServerR2RelayEnabled(true);
+    saveServerDefaultUploadTransport('user-a', 'srv-1', FILE_RELAY_MODE.DIRECT);
+
+    try {
+      const ws = makeWs();
+      const { rerender } = render(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('android-sess-1')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+
+      // 1. Unlaunched direct dispatches across all Android chooser inputs drop cleanly (no dialog, no default fallback)
+      for (const testId of [
+        'composer-camera-upload-input',
+        'composer-gallery-upload-input',
+        'composer-android-file-upload-input',
+        'composer-r2-upload-input',
+      ]) {
+        const input = screen.getByTestId(testId) as HTMLInputElement;
+        Object.defineProperty(input, 'files', {
+          configurable: true,
+          value: [new File(['unlaunched'], `${testId}.jpg`, { type: 'image/jpeg' })],
+        });
+        fireEvent(input, new Event('change', { bubbles: true }));
+      }
+      expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+      expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+      // 2. Auditor counterexample: Relay -> Photo library / Take photo / Choose files while R2 turns off
+      //    (and even if R2 turns back on) must NEVER fall back to Direct or leak to subsequent upload
+      const r2ToggleCases = [
+        { item: 'composer-upload-gallery-btn', input: 'composer-gallery-upload-input', retoggleOn: false },
+        { item: 'composer-upload-camera-btn', input: 'composer-camera-upload-input', retoggleOn: true },
+        { item: 'composer-upload-files-btn', input: 'composer-r2-upload-input', retoggleOn: true },
+      ] as const;
+      for (const tc of r2ToggleCases) {
+        act(() => { setServerR2RelayEnabled(true); });
+        fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+        const input = screen.getByTestId(tc.input) as HTMLInputElement;
+        vi.spyOn(input, 'click').mockImplementation(() => {});
+        fireEvent.click(screen.getByTestId(tc.item));
+        act(() => { setServerR2RelayEnabled(false); });
+        if (tc.retoggleOn) {
+          act(() => { setServerR2RelayEnabled(true); });
+        }
+        Object.defineProperty(input, 'files', {
+          configurable: true,
+          value: [new File(['stale-r2'], `stale-${tc.item}.jpg`, { type: 'image/jpeg' })],
+        });
+        fireEvent(input, new Event('change', { bubbles: true }));
+        expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
+        expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+      }
+
+      // Subsequent legitimate selection after R2 off (Direct -> Photo library) works normally
+      act(() => { setServerR2RelayEnabled(false); });
+      fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      fireEvent.click(screen.getByTestId('composer-upload-gallery-btn'));
+      const galleryInput = screen.getByTestId('composer-gallery-upload-input') as HTMLInputElement;
+      Object.defineProperty(galleryInput, 'files', {
+        configurable: true,
+        value: [new File(['fresh-direct'], 'fresh-direct.jpg', { type: 'image/jpeg' })],
+      });
+      fireEvent(galleryInput, new Event('change', { bubbles: true }));
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0]).not.toHaveProperty('preferRelay', true);
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls[0]?.[0].file.name).toBe('fresh-direct.jpg');
+      await waitFor(() => expect((screen.getByTestId('composer-upload-direct-btn') as HTMLButtonElement).disabled).toBe(false));
+
+      // 3. Session, server, and account switches (including switching back) invalidate open Android pickers across all 3 sources
+      act(() => { setServerR2RelayEnabled(true); });
+
+      // 3a. Session switch invalidates open Direct -> Take photo
+      fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      fireEvent.click(screen.getByTestId('composer-upload-camera-btn'));
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('android-sess-2')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('android-sess-1')}
+          quickData={makeQuickData() as never}
+          serverId="srv-1"
+        />,
+      );
+      const cameraInput = screen.getByTestId('composer-camera-upload-input') as HTMLInputElement;
+      Object.defineProperty(cameraInput, 'files', {
+        configurable: true,
+        value: [new File(['stale-sess'], 'stale-sess.jpg', { type: 'image/jpeg' })],
+      });
+      fireEvent(cameraInput, new Event('change', { bubbles: true }));
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+
+      // 3b. Server switch invalidates open Direct -> Choose files
+      fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      fireEvent.click(screen.getByTestId('composer-upload-files-btn'));
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('android-sess-1')}
+          quickData={makeQuickData() as never}
+          serverId="srv-2"
+        />,
+      );
+      const androidFilesInput = screen.getByTestId('composer-android-file-upload-input') as HTMLInputElement;
+      Object.defineProperty(androidFilesInput, 'files', {
+        configurable: true,
+        value: [new File(['stale-srv'], 'stale-srv.txt', { type: 'text/plain' })],
+      });
+      fireEvent(androidFilesInput, new Event('change', { bubbles: true }));
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+
+      // 3c. Account switch invalidates open Relay -> Choose files (even if switched back)
+      fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      fireEvent.click(screen.getByTestId('composer-upload-files-btn'));
+      act(() => { setFileRelayUser('user-b'); });
+      act(() => { setFileRelayUser('user-a'); });
+      const relayFilesInput = screen.getByTestId('composer-r2-upload-input') as HTMLInputElement;
+      Object.defineProperty(relayFilesInput, 'files', {
+        configurable: true,
+        value: [new File(['stale-acct'], 'stale-acct.txt', { type: 'text/plain' })],
+      });
+      fireEvent(relayFilesInput, new Event('change', { bubbles: true }));
+      expect(relayFilesInput.value).toBe('');
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+
+      // 3d. inputDisabled invalidates an open Direct -> Photo library picker even if activeSession returns
+      fireEvent.click(screen.getByTestId('composer-upload-direct-btn'));
+      fireEvent.click(screen.getByTestId('composer-upload-gallery-btn'));
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={null}
+          quickData={makeQuickData() as never}
+          serverId="srv-2"
+        />,
+      );
+      rerender(
+        <SessionControls
+          ws={ws as never}
+          connected={true}
+          activeSession={makeSession('android-sess-1')}
+          quickData={makeQuickData() as never}
+          serverId="srv-2"
+        />,
+      );
+      Object.defineProperty(galleryInput, 'files', {
+        configurable: true,
+        value: [new File(['stale-disabled'], 'stale-disabled.jpg', { type: 'image/jpeg' })],
+      });
+      fireEvent(galleryInput, new Event('change', { bubbles: true }));
+      expect(galleryInput.value).toBe('');
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1);
+
+      // 4. Subsequent valid Relay -> Photo library upload in live scope succeeds with preferRelay: true
+      fireEvent.click(screen.getByTestId('composer-r2-upload-btn'));
+      fireEvent.click(screen.getByTestId('composer-upload-gallery-btn'));
+      Object.defineProperty(galleryInput, 'files', {
+        configurable: true,
+        value: [new File(['fresh-relay'], 'fresh-relay.jpg', { type: 'image/jpeg' })],
+      });
+      fireEvent(galleryInput, new Event('change', { bubbles: true }));
+      await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
+      expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          serverId: 'srv-2',
+          preferRelay: true,
+        }),
+      );
+      expect(directMocks.uploadFileWithDirectFallback.mock.calls[1]?.[0].file.name).toBe('fresh-relay.jpg');
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: prevInnerWidth });
+      if (prevCapacitor === undefined) {
+        delete (globalThis as Record<string, unknown>).Capacitor;
+      } else {
+        (globalThis as Record<string, unknown>).Capacitor = prevCapacitor;
+      }
+    }
+  });
+
+  it.each(['paste', 'drop'] as const)(
     'prompts for Direct vs Relay upload on Android %s selection when R2 is enabled and no default transport is saved',
     async (source) => {
       const prevCapacitor = (globalThis as Record<string, unknown>).Capacitor;
@@ -1446,21 +1648,12 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
         );
 
         const dispatchFiles = (files: File[]) => {
-          if (source === 'paste' || source === 'drop') {
-            const target = screen.getByRole('textbox');
-            if (source === 'paste') {
-              fireEvent.paste(target, { clipboardData: { files, getData: () => '' } });
-            } else {
-              fireEvent.drop(target, { dataTransfer: { files, types: ['Files'], dropEffect: 'copy' } });
-            }
-            return;
+          const target = screen.getByRole('textbox');
+          if (source === 'paste') {
+            fireEvent.paste(target, { clipboardData: { files, getData: () => '' } });
+          } else {
+            fireEvent.drop(target, { dataTransfer: { files, types: ['Files'], dropEffect: 'copy' } });
           }
-          const inputTestId = source === 'camera'
-            ? 'composer-camera-upload-input'
-            : 'composer-gallery-upload-input';
-          const input = screen.getByTestId(inputTestId) as HTMLInputElement;
-          Object.defineProperty(input, 'files', { configurable: true, value: files });
-          fireEvent(input, new Event('change', { bubbles: true }));
         };
 
         // Empty selection does not open dialog
@@ -1478,29 +1671,21 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
         expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
         expect(directMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
 
-        // 2. Selecting Relay uploads with preferRelay=true without persisting default (including multi-file gallery/paste/drop snapshot)
-        const isMulti = source !== 'camera';
-        const relayFiles = isMulti
-          ? [
-              new File(['photo-2a'], `${source}-2a.jpg`, { type: 'image/jpeg' }),
-              new File(['photo-2b'], `${source}-2b.jpg`, { type: 'image/jpeg' }),
-            ]
-          : [new File(['photo-2'], `${source}-2.jpg`, { type: 'image/jpeg' })];
+        // 2. Selecting Relay uploads with preferRelay=true without persisting default (including multi-file snapshot)
+        const relayFiles = [
+          new File(['photo-2a'], `${source}-2a.jpg`, { type: 'image/jpeg' }),
+          new File(['photo-2b'], `${source}-2b.jpg`, { type: 'image/jpeg' }),
+        ];
         dispatchFiles(relayFiles);
         relayFiles.length = 0;
         expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
-        if (isMulti) {
-          expect(screen.getByTestId('upload-choice-summary').textContent).toContain('2 files selected');
-        }
+        expect(screen.getByTestId('upload-choice-summary').textContent).toContain('2 files selected');
         fireEvent.click(screen.getByTestId('upload-choice-relay-btn'));
-        const expectedCallsAfterRelay = isMulti ? 2 : 1;
-        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay));
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(2));
         expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
           expect.objectContaining({ preferRelay: true }),
         );
-        expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0].file.name).toBe(
-          isMulti ? `${source}-2b.jpg` : `${source}-2.jpg`,
-        );
+        expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0].file.name).toBe(`${source}-2b.jpg`);
         expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
         await waitFor(() => expect((screen.getByTestId('composer-r2-upload-btn') as HTMLButtonElement).disabled).toBe(false));
 
@@ -1509,7 +1694,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
         dispatchFiles([f3]);
         expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
         fireEvent.click(screen.getByTestId('upload-choice-direct-btn'));
-        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 1));
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(3));
         expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
         expect(directMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0].file.name).toBe(`${source}-3.jpg`);
         expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBeNull();
@@ -1528,7 +1713,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
           />,
         );
         await waitFor(() => expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull());
-        expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 1);
+        expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(3);
 
         dispatchFiles([new File(['r2-off'], `${source}-r2-off.jpg`, { type: 'image/jpeg' })]);
         expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
@@ -1547,7 +1732,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
         );
         dispatchFiles([new File(['disabled'], `${source}-disabled.jpg`, { type: 'image/jpeg' })]);
         expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
-        expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 1);
+        expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(3);
 
         rerender(
           <SessionControls
@@ -1560,12 +1745,12 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
         );
 
         // 5. Remembering choice persists per-server default and skips dialog on subsequent selections
-        const rememberChoice = source === 'camera' || source === 'paste' ? 'relay' : 'direct';
+        const rememberChoice = source === 'paste' ? 'relay' : 'direct';
         dispatchFiles([new File(['remember'], `${source}-remember.jpg`, { type: 'image/jpeg' })]);
         expect(await screen.findByTestId('upload-transport-choice-dialog')).toBeDefined();
         fireEvent.click(screen.getByTestId('upload-choice-remember-checkbox'));
         fireEvent.click(screen.getByTestId(rememberChoice === 'relay' ? 'upload-choice-relay-btn' : 'upload-choice-direct-btn'));
-        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 2));
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(4));
         expect(readServerDefaultUploadTransport('user-a', 'srv-1')).toBe(
           rememberChoice === 'relay' ? FILE_RELAY_MODE.R2 : FILE_RELAY_MODE.DIRECT,
         );
@@ -1573,7 +1758,7 @@ describe('SessionControls paste & drop upload transport choice when R2 relay is 
 
         dispatchFiles([new File(['followup'], `${source}-followup.jpg`, { type: 'image/jpeg' })]);
         expect(screen.queryByTestId('upload-transport-choice-dialog')).toBeNull();
-        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(expectedCallsAfterRelay + 3));
+        await waitFor(() => expect(directMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(5));
         if (rememberChoice === 'relay') {
           expect(directMocks.uploadFileWithDirectFallback).toHaveBeenLastCalledWith(
             expect.objectContaining({ preferRelay: true }),
