@@ -388,39 +388,88 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
     Ok(cmd)
 }
 
+trait ChildReapOps {
+    fn start_kill_nonblocking(&mut self) -> std::io::Result<()>;
+    fn wait_exit(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_,
+        >,
+    >;
+}
+
+impl ChildReapOps for tokio::process::Child {
+    fn start_kill_nonblocking(&mut self) -> std::io::Result<()> {
+        self.start_kill()
+    }
+
+    fn wait_exit(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_,
+        >,
+    > {
+        Box::pin(self.wait())
+    }
+}
+
 #[cfg(test)]
-async fn wait_or_start_kill_and_reap<W1, F, W2>(
-    initial_wait: Option<(W1, Duration)>,
-    start_kill: F,
-    reap_wait: W2,
+struct PendingWaitProcess<'a> {
+    child: Option<&'a mut tokio::process::Child>,
+    start_kill_calls: usize,
+}
+
+#[cfg(test)]
+impl<'a> PendingWaitProcess<'a> {
+    fn new(child: Option<&'a mut tokio::process::Child>) -> Self {
+        Self {
+            child,
+            start_kill_calls: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl ChildReapOps for PendingWaitProcess<'_> {
+    fn start_kill_nonblocking(&mut self) -> std::io::Result<()> {
+        self.start_kill_calls += 1;
+        if let Some(child) = self.child.as_mut() {
+            child.start_kill()
+        } else {
+            Ok(())
+        }
+    }
+
+    fn wait_exit(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_,
+        >,
+    > {
+        Box::pin(std::future::pending())
+    }
+}
+
+async fn reap_child_with_budget<C: ChildReapOps + ?Sized>(
+    child: &mut C,
+    wait_budget: Option<Duration>,
     reap_budget: Duration,
-) -> bool
-where
-    W1: std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
-    F: FnOnce(),
-    W2: std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
-{
-    if let Some((wait_fut, budget)) = initial_wait {
-        if tokio::time::timeout(budget, wait_fut).await.is_ok() {
+) -> bool {
+    if let Some(budget) = wait_budget {
+        if tokio::time::timeout(budget, child.wait_exit())
+            .await
+            .is_ok()
+        {
             return true;
         }
     }
-    start_kill();
-    tokio::time::timeout(reap_budget, reap_wait).await.is_ok()
-}
-
-async fn reap_child_with_budget(
-    child: &mut tokio::process::Child,
-    wait_budget: Option<Duration>,
-    reap_budget: Duration,
-) {
-    if let Some(budget) = wait_budget {
-        if tokio::time::timeout(budget, child.wait()).await.is_ok() {
-            return;
-        }
-    }
-    let _ = child.start_kill();
-    let _ = tokio::time::timeout(reap_budget, child.wait()).await;
+    let _ = child.start_kill_nonblocking();
+    tokio::time::timeout(reap_budget, child.wait_exit())
+        .await
+        .is_ok()
 }
 
 async fn kill_process_tree(
@@ -485,37 +534,18 @@ async fn kill_process_tree(
     #[cfg(test)]
     if let Some(cfg) = test_cleanup {
         if cfg.simulate_pending_taskkill {
-            let mut tk_killed = false;
-            wait_or_start_kill_and_reap(
-                Some((
-                    std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
-                    taskkill_budget,
-                )),
-                || {
-                    tk_killed = true;
-                },
-                std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
-                reap_budget,
-            )
-            .await;
-            assert!(tk_killed);
+            let mut pending_tk = PendingWaitProcess::new(None);
+            let tk_reaped =
+                reap_child_with_budget(&mut pending_tk, Some(taskkill_budget), reap_budget).await;
+            assert!(!tk_reaped);
+            assert_eq!(pending_tk.start_kill_calls, 1);
         }
         if cfg.simulate_pending_target_wait {
-            let _ = child.start_kill();
-            let mut target_killed = false;
-            wait_or_start_kill_and_reap(
-                None::<(
-                    std::future::Pending<std::io::Result<std::process::ExitStatus>>,
-                    Duration,
-                )>,
-                || {
-                    target_killed = true;
-                },
-                std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
-                reap_budget,
-            )
-            .await;
-            assert!(target_killed);
+            let mut pending_target = PendingWaitProcess::new(Some(child));
+            let target_reaped =
+                reap_child_with_budget(&mut pending_target, None, reap_budget).await;
+            assert!(!target_reaped);
+            assert_eq!(pending_target.start_kill_calls, 1);
             return;
         }
     }
@@ -1803,25 +1833,27 @@ mod tests {
     #[tokio::test]
     async fn bounded_cleanup_converges_on_pending_taskkill_and_target_wait_across_timeout_cancel_and_revocation(
     ) {
-        // 1. Direct bounded-cleanup primitive: both initial wait and post-start_kill reap hang forever,
-        //    yet start_kill() fires and convergence finishes within budget.
-        let mut kill_called = false;
+        // 1. Direct production `reap_child_with_budget`: both initial wait and post-start_kill reap
+        //    hang forever, yet start_kill_nonblocking() fires and convergence finishes within budget.
+        let mut pending_with_initial = PendingWaitProcess::new(None);
         let started = Instant::now();
-        let reaped = wait_or_start_kill_and_reap(
-            Some((
-                std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
-                Duration::from_millis(25),
-            )),
-            || {
-                kill_called = true;
-            },
-            std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
+        let reaped_tk = reap_child_with_budget(
+            &mut pending_with_initial,
+            Some(Duration::from_millis(25)),
             Duration::from_millis(25),
         )
         .await;
-        assert!(!reaped);
-        assert!(kill_called);
+        assert!(!reaped_tk);
+        assert_eq!(pending_with_initial.start_kill_calls, 1);
         assert!(started.elapsed() < Duration::from_millis(400));
+
+        let mut pending_target_only = PendingWaitProcess::new(None);
+        let started_target = Instant::now();
+        let reaped_target =
+            reap_child_with_budget(&mut pending_target_only, None, Duration::from_millis(25)).await;
+        assert!(!reaped_target);
+        assert_eq!(pending_target_only.start_kill_calls, 1);
+        assert!(started_target.elapsed() < Duration::from_millis(400));
 
         let cleanup_cfg = TestCleanupConfig {
             taskkill_budget: Duration::from_millis(25),
