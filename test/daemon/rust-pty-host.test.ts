@@ -143,7 +143,7 @@ describe('RustPtyHost with --pty-host transport', () => {
     const host = new RustPtyHost({ binaryPath: fakeBin, maxSessions: 64, replayMaxBytes: 16 * 1024 });
     hosts.push(host);
 
-    expect(host.isAvailable()).toBe(true);
+    expect(await host.isAvailable()).toBe(true);
 
     // Launch 12 concurrent sessions (mix of shell and script), exceeding legacy remote cap of 8
     const sessionNames: string[] = [];
@@ -292,7 +292,7 @@ describe('RustPtyHost with --pty-host transport', () => {
     },
   );
 
-  it('rejects executables whose --help probe lacks --pty-host (P0 #1 capability probe)', () => {
+  it('rejects executables whose --help probe lacks --pty-host (P0 #1 capability probe)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'rust-pty-probe-'));
     tempDirs.push(dir);
     const oldBin = join(dir, 'legacy-imcodes-edge');
@@ -300,16 +300,16 @@ describe('RustPtyHost with --pty-host transport', () => {
     chmodSync(oldBin, 0o755);
 
     const legacyHost = new RustPtyHost({ binaryPath: oldBin, disableAutoResolve: true });
-    expect(legacyHost.resolveBinary()).toBeNull();
-    expect(legacyHost.isAvailable()).toBe(false);
+    expect(await legacyHost.resolveBinary()).toBeNull();
+    expect(await legacyHost.isAvailable()).toBe(false);
 
     const validBin = join(dir, 'modern-imcodes-edge');
     writeFileSync(validBin, '#!/bin/sh\necho "  imcodes-edge --pty-host [--max-sessions N]"\n', 'utf8');
     chmodSync(validBin, 0o755);
 
     const modernHost = new RustPtyHost({ binaryPath: validBin, disableAutoResolve: true });
-    expect(modernHost.resolveBinary()).toBe(validBin);
-    expect(modernHost.isAvailable()).toBe(true);
+    expect(await modernHost.resolveBinary()).toBe(validBin);
+    expect(await modernHost.isAvailable()).toBe(true);
   });
 
   it('bounds Node stdin backpressure queue and drains queued input without losing control frames (P0 #3)', async () => {
@@ -386,10 +386,10 @@ rl.on('line', (line) => {
       // Unrelated non-open pty_error must NOT clear closing generation; only the matching requestId open error or exit does
       setTimeout(() => {
         emit({ type: 'machine.terminal.error', terminalId: cmd.terminalId, code: 'pty_error', message: 'unrelated non-open error' });
-      }, 130);
+      }, 180);
       setTimeout(() => {
         emit({ type: 'machine.terminal.error', terminalId: cmd.terminalId, requestId: cmd.requestId, code: 'spawn_failed', message: 'delayed spawn failure' });
-      }, 240);
+      }, 400);
       return;
     }
     emit({ type: 'machine.terminal.opened', terminalId: cmd.terminalId, requestId: cmd.requestId, pid: 7001, shell: 'sh', cols: cmd.cols, rows: cmd.rows });
@@ -496,17 +496,19 @@ rl.on('line', (line) => {
     expect(host.isAlive('deck_other_alive')).toBe(true);
 
     // 4. Open timeout triggers close -> unrelated non-open error keeps closing armed, then matching open requestId error clears it cleanly
-    const timeoutHost = new RustPtyHost({ binaryPath: trickyBin, disableAutoResolve: true, openTimeoutMs: 70, closeWaitMs: 300 });
+    const timeoutHost = new RustPtyHost({ binaryPath: trickyBin, disableAutoResolve: true, closeWaitMs: 300 });
     hosts.push(timeoutHost);
+    // Warm up host using the full default openTimeoutMs so cold child-process spawn latency cannot race warmup on CI
     await timeoutHost.openSession('deck_timeout_warmup', { shell: '/bin/sh' });
     await timeoutHost.closeSession('deck_timeout_warmup', 'warmup');
+    (timeoutHost as unknown as { openTimeoutMs: number }).openTimeoutMs = 100;
     await expect(timeoutHost.openSession('deck_timeout_fail', { shell: '/bin/sh', env: { FAIL_AFTER_TIMEOUT: '1' } }))
       .rejects.toThrow(/open timed out/);
     expect(timeoutHost.hasSession('deck_timeout_fail')).toBe(true);
-    // At ~130ms unrelated error fired (no requestId) -> still held in closing state
-    await new Promise((r) => setTimeout(r, 95));
+    // At ~180ms unrelated error fires (no requestId) -> still held in closing state
+    await new Promise((r) => setTimeout(r, 120));
     expect(timeoutHost.hasSession('deck_timeout_fail')).toBe(true);
-    // At ~240ms matching open requestId spawn_failed arrives -> cleared cleanly so reopen succeeds!
+    // At ~400ms matching open requestId spawn_failed arrives -> cleared cleanly so reopen succeeds!
     await vi.waitFor(() => {
       expect(timeoutHost.hasSession('deck_timeout_fail')).toBe(false);
     }, { timeout: 1_500 });

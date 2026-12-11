@@ -1222,10 +1222,24 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     const desktopSecond = app.request('/api/downloads/latest/desktop-win?resolve=json');
     let secondDone = false;
     void desktopSecond.then(() => { secondDone = true; });
-    for (let i = 0; i < 20 && !secondDone; i += 1) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      await vi.advanceTimersByTimeAsync(100);
-    }
+    // loadReleaseArtifactsManifest runs real fs/promises I/O before arming fetchCachedR2Json's 1,000ms raceTimer.
+    // setInterval is intentionally left unfaked (toFake omits it), so wait for the 2nd fake timer before advancing time.
+    await new Promise<void>((resolve, reject) => {
+      let ticks = 0;
+      const poll = setInterval(() => {
+        if (secondDone || vi.getTimerCount() >= 2) {
+          clearInterval(poll);
+          resolve();
+          return;
+        }
+        ticks += 1;
+        if (ticks >= 1_000) {
+          clearInterval(poll);
+          reject(new Error('timed out waiting for desktopSecond to arm its R2 race timer'));
+        }
+      }, 5);
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(secondDone).toBe(true);
     const desktopSecondRes = await desktopSecond;
     expect(desktopSecondRes.status).toBe(200);

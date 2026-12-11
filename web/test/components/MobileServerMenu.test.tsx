@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render } from '@testing-library/preact';
 
 vi.mock('react-i18next', () => ({
@@ -10,6 +10,26 @@ vi.mock('react-i18next', () => ({
 
 import { MobileServerMenu } from '../../src/components/MobileServerMenu.js';
 import { MobileServerMenuItem } from '../../src/components/MobileServerMenuItem.js';
+
+const originalOnPointerDown = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onpointerdown');
+
+beforeAll(() => {
+  // Preact binds native lowercase `pointerdown` only when `onpointerdown` is present on the DOM prototype;
+  // jsdom lacks it and otherwise binds `PointerDown`.
+  Object.defineProperty(HTMLElement.prototype, 'onpointerdown', {
+    configurable: true,
+    writable: true,
+    value: null,
+  });
+});
+
+afterAll(() => {
+  if (originalOnPointerDown) {
+    Object.defineProperty(HTMLElement.prototype, 'onpointerdown', originalOnPointerDown);
+  } else {
+    delete (HTMLElement.prototype as HTMLElement & { onpointerdown?: unknown }).onpointerdown;
+  }
+});
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 

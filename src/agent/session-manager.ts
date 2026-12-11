@@ -6422,7 +6422,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
   let exists = false;
   if (isShellAgent && (storedBeforeLaunch?.terminalBackend === 'rust-pty' || rustPtyHost.hasSession(name))) {
     exists = rustPtyHost.isAlive(name);
-    useRustPty = exists ? true : resolvePreferredShellBackend() === 'rust-pty';
+    useRustPty = exists ? true : (await resolvePreferredShellBackend()) === 'rust-pty';
   } else {
     const tmuxAlive = await sessionExists(name);
     if (tmuxAlive) {
@@ -6430,7 +6430,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       useRustPty = false;
     } else {
       exists = false;
-      useRustPty = isShellAgent && resolvePreferredShellBackend() === 'rust-pty';
+      useRustPty = isShellAgent && (await resolvePreferredShellBackend()) === 'rust-pty';
     }
   }
   const activeBackend: 'rust-pty' | 'tmux' = useRustPty ? 'rust-pty' : 'tmux';

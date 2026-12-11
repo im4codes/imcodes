@@ -402,7 +402,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   });
 
   const isShellLike = isShellLikeAgentType(agentType);
-  const shellBackend: 'rust-pty' | 'tmux' = isShellLike ? resolvePreferredShellBackend() : 'tmux';
+  const shellBackend: 'rust-pty' | 'tmux' = isShellLike ? await resolvePreferredShellBackend() : 'tmux';
   const useRustPty = shellBackend === 'rust-pty';
   const releaseRecovery = (!sub.fresh && !isShellLike)
     ? claimProcessRestartContinuationRecovery(sessionName, resourceRuntimeEpoch)
@@ -920,7 +920,7 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
       exists = rustPtyHost.isAlive(sessionName);
     } else {
       exists = await sessionExists(sessionName);
-      liveBackend = exists ? 'tmux' : (isShellSub ? resolvePreferredShellBackend() : 'tmux');
+      liveBackend = exists ? 'tmux' : (isShellSub ? await resolvePreferredShellBackend() : 'tmux');
     }
     const useRustPty = liveBackend === 'rust-pty';
     if (!exists) {

@@ -1,4 +1,4 @@
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ import {
   resolveShellBin,
 } from '../agent/shell-history.js';
 import type { SessionRecord } from '../store/session-store.js';
+import { execFileOffMainIdempotent } from '../util/exec-helper.js';
 import { imcodesStatePath } from '../util/imcodes-state-dir.js';
 import logger from '../util/logger.js';
 
@@ -64,7 +65,7 @@ export interface RustPtyHostOptions {
   openTimeoutMs?: number;
   closeWaitMs?: number;
   maxPendingStdinBytes?: number;
-  probeBinary?: (binPath: string) => boolean;
+  probeBinary?: (binPath: string) => boolean | Promise<boolean>;
 }
 
 interface PendingOpen {
@@ -108,6 +109,7 @@ interface PendingStdinChunk {
 }
 
 const binaryProbeCache = new Map<string, boolean>();
+const binaryProbeInFlight = new Map<string, Promise<boolean>>();
 
 /**
  * Map current OS + architecture to the packaged helper subdirectory under `dist/edge-helper/`.
@@ -189,9 +191,9 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
-function defaultProbeBinarySupportsPtyHost(binPath: string): boolean {
+async function defaultProbeBinarySupportsPtyHost(binPath: string): Promise<boolean> {
   if (/\.(mjs|cjs|js)$/i.test(binPath)) return true;
-  let cacheKey: string | null = null;
+  let cacheKey: string;
   try {
     const st = statSync(binPath);
     cacheKey = `${binPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
@@ -201,26 +203,34 @@ function defaultProbeBinarySupportsPtyHost(binPath: string): boolean {
     return false;
   }
 
-  let supported = false;
-  try {
-    const out = execFileSync(binPath, ['--help'], {
-      encoding: 'utf8',
-      timeout: RUST_PTY_PROBE_TIMEOUT_MS,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    supported = typeof out === 'string' && out.includes('--pty-host');
-  } catch (err) {
-    const maybeOut = err && typeof err === 'object' ? (err as { stdout?: unknown; stderr?: unknown }) : null;
-    const combined = `${typeof maybeOut?.stdout === 'string' ? maybeOut.stdout : ''}\n${typeof maybeOut?.stderr === 'string' ? maybeOut.stderr : ''}`;
-    supported = combined.includes('--pty-host');
-  }
+  const inFlight = binaryProbeInFlight.get(cacheKey);
+  if (inFlight) return inFlight;
 
-  if (cacheKey) {
+  const probe = (async () => {
+    let supported = false;
+    try {
+      const { stdout, stderr } = await execFileOffMainIdempotent(binPath, ['--help'], {
+        encoding: 'utf8',
+        timeout: RUST_PTY_PROBE_TIMEOUT_MS,
+        windowsHide: true,
+      });
+      const combined = `${typeof stdout === 'string' ? stdout : ''}\n${typeof stderr === 'string' ? stderr : ''}`;
+      supported = combined.includes('--pty-host');
+    } catch (err) {
+      const maybeOut = err && typeof err === 'object' ? (err as { stdout?: unknown; stderr?: unknown }) : null;
+      const combined = `${typeof maybeOut?.stdout === 'string' ? maybeOut.stdout : ''}\n${typeof maybeOut?.stderr === 'string' ? maybeOut.stderr : ''}`;
+      supported = combined.includes('--pty-host');
+    }
+
     if (binaryProbeCache.size >= 64) binaryProbeCache.clear();
     binaryProbeCache.set(cacheKey, supported);
-  }
-  return supported;
+    return supported;
+  })().finally(() => {
+    binaryProbeInFlight.delete(cacheKey);
+  });
+
+  binaryProbeInFlight.set(cacheKey, probe);
+  return probe;
 }
 
 function clampDim(value: number | undefined, min: number, max: number, fallback: number): number {
@@ -228,23 +238,25 @@ function clampDim(value: number | undefined, min: number, max: number, fallback:
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
-function supportsPtyHost(
+async function supportsPtyHost(
   filePath: string,
-  customProbe?: (binPath: string) => boolean,
-): boolean {
+  customProbe?: (binPath: string) => boolean | Promise<boolean>,
+): Promise<boolean> {
   if (!isExecutableFile(filePath)) return false;
-  if (customProbe) return customProbe(filePath);
+  if (customProbe) return await customProbe(filePath);
   return defaultProbeBinarySupportsPtyHost(filePath);
 }
 
-function resolveBinaryFromEnvOrDisk(customProbe?: (binPath: string) => boolean): string | null {
+async function resolveBinaryFromEnvOrDisk(
+  customProbe?: (binPath: string) => boolean | Promise<boolean>,
+): Promise<string | null> {
   const backendPref = process.env.IMCODES_SHELL_BACKEND?.trim().toLowerCase();
   if (backendPref === 'tmux') return null;
 
   const explicitBin = process.env.IMCODES_EDGE_BIN?.trim();
   if (explicitBin) {
     const resolved = resolve(explicitBin);
-    return supportsPtyHost(resolved, customProbe) ? resolved : null;
+    return (await supportsPtyHost(resolved, customProbe)) ? resolved : null;
   }
 
   // Keep existing Vitest unit tests that mock tmux.js on their tmux mock path unless
@@ -298,7 +310,7 @@ function resolveBinaryFromEnvOrDisk(customProbe?: (binPath: string) => boolean):
   for (const candidate of candidates) {
     if (seen.has(candidate)) continue;
     seen.add(candidate);
-    if (supportsPtyHost(candidate, customProbe)) return candidate;
+    if (await supportsPtyHost(candidate, customProbe)) return candidate;
   }
   return null;
 }
@@ -315,9 +327,10 @@ export class RustPtyHost {
   private readonly openTimeoutMs: number;
   private readonly closeWaitMs: number;
   private readonly maxPendingStdinBytes: number;
-  private readonly probeBinary?: (binPath: string) => boolean;
+  private readonly probeBinary?: (binPath: string) => boolean | Promise<boolean>;
 
   private child: ChildProcessWithoutNullStreams | null = null;
+  private startingPromise: Promise<void> | null = null;
   private stdoutRemainder = '';
   private shuttingDown = false;
   private nextRequestSeq = 1;
@@ -353,20 +366,20 @@ export class RustPtyHost {
     this.probeBinary = options.probeBinary;
   }
 
-  resolveBinary(): string | null {
+  async resolveBinary(): Promise<string | null> {
     if (this.explicitBinaryPath !== undefined) {
       if (!this.explicitBinaryPath) return null;
-      return supportsPtyHost(this.explicitBinaryPath, this.probeBinary) ? this.explicitBinaryPath : null;
+      return (await supportsPtyHost(this.explicitBinaryPath, this.probeBinary)) ? this.explicitBinaryPath : null;
     }
     if (this.disableAutoResolve) return null;
     return resolveBinaryFromEnvOrDisk(this.probeBinary);
   }
 
-  isAvailable(): boolean {
+  async isAvailable(): Promise<boolean> {
     if (process.env.IMCODES_SHELL_BACKEND?.trim().toLowerCase() === 'tmux') {
       return false;
     }
-    return this.resolveBinary() !== null;
+    return (await this.resolveBinary()) !== null;
   }
 
   hasSession(sessionName: string): boolean {
@@ -463,8 +476,6 @@ export class RustPtyHost {
       throw new Error(`RustPtyHost previous PTY for ${sessionName} is still closing`);
     }
 
-    this.ensureStarted();
-
     const cols = clampDim(spec.cols, 1, RUST_PTY_MAX_COLS, 80);
     const rows = clampDim(spec.rows, 1, RUST_PTY_MAX_ROWS, 24);
     const shell = spec.shell ?? resolveShellBin(spec.shellBin);
@@ -502,6 +513,18 @@ export class RustPtyHost {
     };
     this.sessions.set(sessionName, state);
     this.ptyIdToSession.set(ptyId, state);
+
+    if (!this.child || this.child.killed || this.child.exitCode !== null) {
+      try {
+        await this.ensureStarted();
+      } catch (err) {
+        this.cleanupPtyState(state);
+        throw err;
+      }
+      if (state.closing || this.sessions.get(sessionName) !== state || this.shuttingDown) {
+        throw new Error(`Session ${sessionName} closed before opening completed`);
+      }
+    }
 
     return await new Promise<PtySessionMeta>((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
@@ -629,6 +652,10 @@ export class RustPtyHost {
       pending.reject(new Error(`RustPtyHost shutting down while opening ${state?.sessionName ?? ptyId}`));
     }
     this.pendingOpens.clear();
+
+    if (this.startingPromise) {
+      await this.startingPromise.catch(() => {});
+    }
 
     const child = this.child;
     if (!child) {
@@ -795,55 +822,74 @@ export class RustPtyHost {
     this.replays.clear();
   }
 
-  private ensureStarted(): void {
+  private async ensureStarted(): Promise<void> {
     if (this.child && !this.child.killed && this.child.exitCode === null) return;
-
-    const binPath = this.resolveBinary();
-    if (!binPath) {
-      throw new Error('imcodes-edge binary not found for RustPtyHost');
+    if (this.startingPromise) {
+      await this.startingPromise;
+      return;
     }
 
-    const args = ['--pty-host', '--max-sessions', String(this.maxSessions)];
-    const isJsHelper = /\.(mjs|cjs|js)$/i.test(binPath);
-    const command = isJsHelper ? process.execPath : binPath;
-    const spawnArgs = isJsHelper ? [binPath, ...args] : args;
+    this.startingPromise = (async () => {
+      if (this.shuttingDown) {
+        throw new Error('RustPtyHost is shutting down');
+      }
+      if (this.child && !this.child.killed && this.child.exitCode === null) return;
 
-    const child = spawn(command, spawnArgs, {
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    this.child = child;
-    this.stdoutRemainder = '';
-    this.pendingStdinChunks = [];
-    this.pendingStdinBytes = 0;
-    this.stdinDraining = false;
-    this.drainListenerChild = null;
+      const binPath = await this.resolveBinary();
+      if (this.shuttingDown) {
+        throw new Error('RustPtyHost is shutting down');
+      }
+      if (this.child && !this.child.killed && this.child.exitCode === null) return;
+      if (!binPath) {
+        throw new Error('imcodes-edge binary not found for RustPtyHost');
+      }
 
-    child.stdout.on('data', (chunk: Buffer) => {
-      if (this.child !== child) return;
-      this.handleStdoutChunk(chunk);
-    });
+      const args = ['--pty-host', '--max-sessions', String(this.maxSessions)];
+      const isJsHelper = /\.(mjs|cjs|js)$/i.test(binPath);
+      const command = isJsHelper ? process.execPath : binPath;
+      const spawnArgs = isJsHelper ? [binPath, ...args] : args;
 
-    child.stderr.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8').trim();
-      if (text) logger.warn({ stderr: text }, 'imcodes-edge --pty-host stderr');
-    });
-
-    child.on('error', (err) => {
-      if (this.child !== child) return;
-      logger.error({ err }, 'imcodes-edge --pty-host process error');
-    });
-
-    child.on('exit', (code, signal) => {
-      if (this.child !== child) return;
-      this.child = null;
+      const child = spawn(command, spawnArgs, {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      this.child = child;
       this.stdoutRemainder = '';
       this.pendingStdinChunks = [];
       this.pendingStdinBytes = 0;
       this.stdinDraining = false;
       this.drainListenerChild = null;
-      this.handleChildExit(code, signal);
+
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (this.child !== child) return;
+        this.handleStdoutChunk(chunk);
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf8').trim();
+        if (text) logger.warn({ stderr: text }, 'imcodes-edge --pty-host stderr');
+      });
+
+      child.on('error', (err) => {
+        if (this.child !== child) return;
+        logger.error({ err }, 'imcodes-edge --pty-host process error');
+      });
+
+      child.on('exit', (code, signal) => {
+        if (this.child !== child) return;
+        this.child = null;
+        this.stdoutRemainder = '';
+        this.pendingStdinChunks = [];
+        this.pendingStdinBytes = 0;
+        this.stdinDraining = false;
+        this.drainListenerChild = null;
+        this.handleChildExit(code, signal);
+      });
+    })().finally(() => {
+      this.startingPromise = null;
     });
+
+    await this.startingPromise;
   }
 
   private writeFrame(payload: Record<string, unknown>, options?: { bypassInputCap?: boolean }): void {
@@ -1129,24 +1175,26 @@ export class RustPtyHost {
     if (this.autoRestartTimer) clearTimeout(this.autoRestartTimer);
     this.autoRestartTimer = setTimeout(() => {
       this.autoRestartTimer = null;
-      if (this.shuttingDown) return;
-      try {
-        this.ensureStarted();
-      } catch (err) {
-        logger.error({ err }, 'RustPtyHost failed to respawn after crash');
-        for (const state of toReopen) {
-          this.cleanupPtyState(state);
-          this.notifyExit(state, {
-            sessionName: state.sessionName,
-            reason: 'pty_host_respawn_failed',
-            hostCrash: true,
-          });
+      void (async () => {
+        if (this.shuttingDown) return;
+        try {
+          await this.ensureStarted();
+        } catch (err) {
+          logger.error({ err }, 'RustPtyHost failed to respawn after crash');
+          for (const state of toReopen) {
+            this.cleanupPtyState(state);
+            this.notifyExit(state, {
+              sessionName: state.sessionName,
+              reason: 'pty_host_respawn_failed',
+              hostCrash: true,
+            });
+          }
+          return;
         }
-        return;
-      }
+        if (this.shuttingDown) return;
 
-      for (const state of toReopen) {
-        if (this.sessions.get(state.sessionName) !== state || state.closing) continue;
+        for (const state of toReopen) {
+          if (this.sessions.get(state.sessionName) !== state || state.closing) continue;
         const requestId = `reopen-${this.nextRequestSeq++}`;
         state.openRequestId = requestId;
         state.openOutcomeResolved = false;
@@ -1202,13 +1250,14 @@ export class RustPtyHost {
           clearTimeout(timer);
           this.pendingOpens.delete(state.ptyId);
           this.cleanupPtyState(state);
-          this.notifyExit(state, {
-            sessionName: state.sessionName,
-            reason: 'pty_host_reopen_write_failed',
-            hostCrash: true,
-          });
+            this.notifyExit(state, {
+              sessionName: state.sessionName,
+              reason: 'pty_host_reopen_write_failed',
+              hostCrash: true,
+            });
+          }
         }
-      }
+      })();
     }, RUST_PTY_CRASH_RESTART_DELAY_MS);
   }
 
@@ -1238,8 +1287,8 @@ export const rustPtyHost = new RustPtyHost();
 /**
  * Resolve the preferred terminal backend for newly launched `shell` / `script` sessions.
  */
-export function resolvePreferredShellBackend(): 'rust-pty' | 'tmux' {
-  return rustPtyHost.isAvailable() ? 'rust-pty' : 'tmux';
+export async function resolvePreferredShellBackend(): Promise<'rust-pty' | 'tmux'> {
+  return (await rustPtyHost.isAvailable()) ? 'rust-pty' : 'tmux';
 }
 
 /**
@@ -1256,6 +1305,6 @@ export function getLiveSessionTerminalBackend(
   return 'tmux';
 }
 
-export function usesRustPty(agentType?: string | null): boolean {
-  return isShellLikeAgentType(agentType) && resolvePreferredShellBackend() === 'rust-pty';
+export async function usesRustPty(agentType?: string | null): Promise<boolean> {
+  return isShellLikeAgentType(agentType) && (await resolvePreferredShellBackend()) === 'rust-pty';
 }

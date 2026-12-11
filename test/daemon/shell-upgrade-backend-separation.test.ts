@@ -129,7 +129,7 @@ rl.on('line', (line) => {
 
   it('keeps surviving legacy tmux shell sessions on tmux while routing new launches through rust-pty', async () => {
     const dir = setupFakeEdgeBin();
-    expect(resolvePreferredShellBackend()).toBe('rust-pty');
+    expect(await resolvePreferredShellBackend()).toBe('rust-pty');
 
     const legacyName = 'deck_legacy_brain';
     store.set(legacyName, {
