@@ -19,6 +19,7 @@ import { SUPPORTED_LOCALES } from '../../src/i18n/locales/index.js';
 import { applyUiScale } from '../../src/ui-scale.js';
 import { __resetPrefCacheForTests } from '../../src/hooks/usePref.js';
 import { PREF_KEY_AUTO_DICTATE_ON_FOCUS } from '../../src/constants/prefs.js';
+import { setFileRelayUser } from '../../src/r2-relay-preference.js';
 
 const DEFAULT_INNER_WIDTH = 1280;
 const { mockI18n, directFileTransferMocks, voiceOverlayMock } = vi.hoisted(() => ({
@@ -15460,6 +15461,221 @@ afterEach(() => {
           expect(uploadFileMock).toHaveBeenCalledTimes(2);
         });
       } finally {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: prevClipboard });
+      }
+    });
+
+    it('ignores old clipboard read completion after switching composer target, round-tripping A -> B -> A, switching account/server, or unmounting', async () => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      const prevClipboard = navigator.clipboard;
+      const deferred = <T,>() => {
+        let resolve!: (val: T) => void;
+        let reject!: (err: unknown) => void;
+        const promise = new Promise<T>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { promise, resolve, reject };
+      };
+
+      try {
+        setFileRelayUser('user-a');
+
+        // 1. Cross-session switch A -> B while readText() and error readText() are pending
+        const d1 = deferred<string>();
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { readText: vi.fn(() => d1.promise) },
+        });
+        const view = render(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-1"
+            activeSession={makeTransportSession({ name: 'sess-A' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        fireEvent.click(screen.getByTestId('composer-paste-btn'));
+
+        view.rerender(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-1"
+            activeSession={makeTransportSession({ name: 'sess-B' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        const inputB = screen.getByRole('textbox') as HTMLDivElement;
+        inputB.textContent = 'new draft';
+        fireEvent.input(inputB);
+
+        await act(async () => {
+          d1.resolve('old clipboard');
+          await d1.promise;
+        });
+        expect(inputB.textContent).toBe('new draft');
+
+        // Error from previous session read must also not warn in switched session
+        const dErr = deferred<string>();
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { readText: vi.fn(() => dErr.promise) },
+        });
+        fireEvent.click(screen.getByTestId('composer-paste-btn'));
+        view.rerender(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-1"
+            activeSession={makeTransportSession({ name: 'sess-C' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        await act(async () => {
+          dErr.reject(Object.assign(new Error('denied'), { name: 'NotAllowedError' }));
+          await dErr.promise.catch(() => {});
+        });
+        expect(screen.queryByText('paste_unavailable')).toBeNull();
+
+        // 2. Round-trip A -> B -> A must still discard stale read via scope epoch
+        const dRound = deferred<string>();
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { readText: vi.fn(() => dRound.promise) },
+        });
+        view.rerender(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-1"
+            activeSession={makeTransportSession({ name: 'sess-R1' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        const inputR1 = screen.getByRole('textbox') as HTMLDivElement;
+        inputR1.textContent = 'draft R1';
+        fireEvent.input(inputR1);
+        fireEvent.click(screen.getByTestId('composer-paste-btn'));
+        view.rerender(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-1"
+            activeSession={makeTransportSession({ name: 'sess-R2' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        view.rerender(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-1"
+            activeSession={makeTransportSession({ name: 'sess-R1' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        await act(async () => {
+          dRound.resolve('stale round-trip text');
+          await dRound.promise;
+        });
+        expect((screen.getByRole('textbox') as HTMLDivElement).textContent).toBe('draft R1');
+
+        // 3. Deferred clipboard file/image read across server/subSession switch must not upload
+        const dFile = deferred<Array<{ types: string[]; getType: () => Promise<Blob> }>>();
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { read: vi.fn(() => dFile.promise), readText: vi.fn(async () => '') },
+        });
+        view.rerender(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-1"
+            subSessionId="sub-1"
+            activeSession={makeTransportSession({ name: 'sess-sub' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        fireEvent.click(screen.getByTestId('composer-paste-btn'));
+        view.rerender(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-2"
+            subSessionId="sub-2"
+            activeSession={makeTransportSession({ name: 'sess-sub' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        await act(async () => {
+          dFile.resolve([{
+            types: ['image/png'],
+            getType: async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }),
+          }]);
+          await dFile.promise;
+        });
+        expect(uploadFileMock).not.toHaveBeenCalled();
+
+        // 4. Account switch without session change drops pending readText()
+        const inputAcct = screen.getByRole('textbox') as HTMLDivElement;
+        inputAcct.textContent = 'acct draft';
+        fireEvent.input(inputAcct);
+        const dAcct = deferred<string>();
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { readText: vi.fn(() => dAcct.promise) },
+        });
+        fireEvent.click(screen.getByTestId('composer-paste-btn'));
+        setFileRelayUser('user-b');
+        await act(async () => {
+          dAcct.resolve('user-a secret');
+          await dAcct.promise;
+        });
+        expect((screen.getByRole('textbox') as HTMLDivElement).textContent).toBe('acct draft');
+
+        // 5. Long-text upload completion after switching session suppresses warning/focus on new target
+        const dLongUpload = deferred<{ attachment: { daemonPath: string } }>();
+        uploadFileMock.mockImplementationOnce(() => dLongUpload.promise);
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { readText: vi.fn(async () => 'z'.repeat(20_500)) },
+        });
+        await act(async () => {
+          fireEvent.click(screen.getByTestId('composer-paste-btn'));
+        });
+        await waitFor(() => {
+          expect(uploadFileMock).toHaveBeenCalledTimes(1);
+        });
+        view.rerender(
+          <SessionControls
+            ws={makeWs() as any}
+            serverId="srv-3"
+            activeSession={makeTransportSession({ name: 'sess-C' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        const focusSpy = vi.spyOn(screen.getByRole('textbox'), 'focus');
+        await act(async () => {
+          dLongUpload.resolve({ attachment: { daemonPath: '/tmp/late-long.txt' } });
+          await dLongUpload.promise;
+        });
+        expect(screen.queryByText(/long_text_attached/)).toBeNull();
+        expect(focusSpy).not.toHaveBeenCalled();
+        focusSpy.mockRestore();
+
+        // 6. Unmount while clipboard.read() returning image blob is pending must not upload
+        uploadFileMock.mockClear();
+        const dUnmountFile = deferred<Array<{ types: string[]; getType: () => Promise<Blob> }>>();
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { read: vi.fn(() => dUnmountFile.promise), readText: vi.fn(async () => '') },
+        });
+        fireEvent.click(screen.getByTestId('composer-paste-btn'));
+        view.unmount();
+        await act(async () => {
+          dUnmountFile.resolve([{
+            types: ['image/png'],
+            getType: async () => new Blob([new Uint8Array([4, 5, 6])], { type: 'image/png' }),
+          }]);
+          await dUnmountFile.promise;
+        });
+        expect(uploadFileMock).not.toHaveBeenCalled();
+      } finally {
+        setFileRelayUser(null);
         Object.defineProperty(navigator, 'clipboard', { configurable: true, value: prevClipboard });
       }
     });

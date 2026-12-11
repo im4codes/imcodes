@@ -4776,6 +4776,18 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   activeSessionIncognitoRef.current = activeSessionIncognito;
   const composerDraftScope = buildComposerDraftScope(activeSession, subSessionId);
   composerDraftScopeRef.current = composerDraftScope;
+  const composerPasteServerIdRef = useRef<string | null>(null);
+  composerPasteServerIdRef.current = serverId ?? null;
+  const composerPasteSessionNameRef = useRef<string | null>(null);
+  composerPasteSessionNameRef.current = activeSession?.name ?? null;
+  const composerPasteOwnerKey = `${String(getFileRelayUser() ?? '')}\0${serverId ?? ''}\0${activeSession?.name ?? ''}\0${composerDraftScope ?? ''}\0${activeSessionIncognito ? '1' : '0'}`;
+  const composerPasteOwnerKeyRef = useRef<string>(composerPasteOwnerKey);
+  const composerPasteEpochRef = useRef<number>(0);
+  if (composerPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
+    composerPasteOwnerKeyRef.current = composerPasteOwnerKey;
+    composerPasteEpochRef.current += 1;
+  }
+  const mobilePasteSeqRef = useRef<number>(0);
   useEffect(() => {
     histIdxRef.current = -1;
     draftRef.current = '';
@@ -5044,6 +5056,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     return true;
   }, [focusComposerForTyping, updateComposerFocused]);
+  const focusComposerForTypingRef = useRef(focusComposerForTyping);
+  focusComposerForTypingRef.current = focusComposerForTyping;
 
   // Keep external inputRef and focus handler in sync so external callers can enter typing mode.
   useEffect(() => {
@@ -5139,6 +5153,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      composerPasteEpochRef.current += 1;
     };
   }, []);
 
@@ -12362,6 +12377,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   ): Promise<boolean> => (
     startComposerUploads(files.map((file) => ({ file, ...(options?.preferRelay ? { preferRelay: true } : {}) })))
   ), [startComposerUploads]);
+  const uploadAttachmentFilesRef = useRef(uploadAttachmentFiles);
+  uploadAttachmentFilesRef.current = uploadAttachmentFiles;
 
 
   const handleCancelUpload = useCallback((item: ComposerUploadItem) => {
@@ -12753,6 +12770,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
     void uploadAttachmentFiles(snapshot);
   }, [activeSession?.name, closeQuickSuggestions, inputDisabled, serverId, uploadAttachmentFiles]);
+  const requestOrUploadFilesRef = useRef(requestOrUploadFiles);
+  requestOrUploadFilesRef.current = requestOrUploadFiles;
 
   const consumedSharedUploadIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
@@ -12867,6 +12886,28 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   };
 
+  const captureComposerPasteOwner = () => ({
+    epoch: composerPasteEpochRef.current,
+    ownerKey: composerPasteOwnerKeyRef.current,
+    userId: getFileRelayUser(),
+    serverId: composerPasteServerIdRef.current,
+    sessionName: composerPasteSessionNameRef.current,
+    draftScope: composerDraftScopeRef.current,
+    incognito: activeSessionIncognitoRef.current,
+  });
+
+  const isCurrentComposerPasteOwner = (captured: ReturnType<typeof captureComposerPasteOwner>): boolean => {
+    if (!mountedRef.current || inputDisabledRef.current) return false;
+    if (composerPasteEpochRef.current !== captured.epoch) return false;
+    if (composerPasteOwnerKeyRef.current !== captured.ownerKey) return false;
+    if (getFileRelayUser() !== captured.userId) return false;
+    if (composerPasteServerIdRef.current !== captured.serverId) return false;
+    if (composerPasteSessionNameRef.current !== captured.sessionName) return false;
+    if (composerDraftScopeRef.current !== captured.draftScope) return false;
+    if (activeSessionIncognitoRef.current !== captured.incognito) return false;
+    return true;
+  };
+
   const insertPastedText = (
     rawText: string,
     options?: { requireFocusedForExecCommand?: boolean },
@@ -12881,13 +12922,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         showSendWarning(t('upload.long_text_requires_attachment'));
         return;
       }
+      const pasteOwner = captureComposerPasteOwner();
       const fileName = buildPastedTextFileName();
       const textFile = new File([text], fileName, { type: 'text/plain' });
       void (async () => {
-        const uploaded = await uploadAttachmentFiles([textFile]);
-        if (uploaded) {
-          showSendWarning(t('upload.long_text_attached', { name: fileName }));
-          focusComposerForTyping();
+        const uploaded = await uploadAttachmentFilesRef.current([textFile]);
+        if (uploaded && isCurrentComposerPasteOwner(pasteOwner)) {
+          showSendWarningRef.current(tRef.current('upload.long_text_attached', { name: fileName }));
+          focusComposerForTypingRef.current();
         }
       })();
       return;
@@ -12955,6 +12997,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setHasText(!!(divRef.current ? readComposerElementText(divRef.current).trim() : ''));
     if (!inserted) syncMobileComposerMetrics();
   };
+  const insertPastedTextRef = useRef(insertPastedText);
+  insertPastedTextRef.current = insertPastedText;
 
   // Paste: upload files from clipboard, or insert plain text
   const handlePaste = (e: Event) => {
@@ -12977,23 +13021,28 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   };
 
   const handleMobilePasteClick = async () => {
-    if (inputDisabledRef.current) return;
+    if (inputDisabledRef.current || !mountedRef.current) return;
+    const capturedOwner = captureComposerPasteOwner();
+    const pasteSeq = ++mobilePasteSeqRef.current;
     invalidateInlineVoiceIfPendingEdit();
     closeQuickSuggestions();
     const result = await readClipboardContent();
-    if (inputDisabledRef.current) return;
+    if (mobilePasteSeqRef.current !== pasteSeq) return;
+    if (!isCurrentComposerPasteOwner(capturedOwner)) return;
     if (!result.ok) {
-      showSendWarning(t(result.reason === 'empty' ? 'session.paste_empty' : 'session.paste_unavailable'));
+      showSendWarningRef.current(
+        tRef.current(result.reason === 'empty' ? 'session.paste_empty' : 'session.paste_unavailable'),
+      );
       return;
     }
     if (result.kind === 'files') {
       if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
         dismissInlineMachinePicker();
       }
-      requestOrUploadFiles(result.files, 'paste');
+      requestOrUploadFilesRef.current(result.files, 'paste');
       return;
     }
-    insertPastedText(result.text, { requireFocusedForExecCommand: true });
+    insertPastedTextRef.current(result.text, { requireFocusedForExecCommand: true });
   };
 
   const handleShortcut = (data: string) => {
