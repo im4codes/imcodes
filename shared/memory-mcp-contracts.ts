@@ -1030,6 +1030,7 @@ export const MEMORY_MCP_TOOL_CONTRACTS: Readonly<Record<MemoryMcpToolName, Memor
       createAuditor: objectSchema({ providerFamily: stringSchema('Provider family (default Brain).'), model: stringSchema('Model (default family secondary).') }),
       executionPool: { type: 'string', enum: ['primary', 'economy'], description: 'Executor pool: "economy" for bounded low-risk tasks; default "primary".' },
       workspace: { type: 'string', enum: [...TASK_PAIR_WORKSPACE_REQUESTS], description: TASK_PAIR_WORKSPACE_PARAMETER_DESCRIPTION },
+      executionPoolHandled: booleanSchema('True when pool setup/skip already ran for this request.'),
       idempotencyKey: stringSchema(IDEMPOTENCY_KEY_DESC),
     }, ['title', 'brief']),
     outputSchema: objectSchema({

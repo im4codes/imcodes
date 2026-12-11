@@ -2208,7 +2208,7 @@ function createPairSupportHelpers(
       return error(MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE, `project '${context.project}' has no Brain session, so pair_create cannot start a pair here`);
     }
     const brainName = caller.sessionName;
-    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'idempotencyKey', 'dependsOn']);
+    const args = pickAllowedMcpArgs(input, ['taskId', 'title', 'brief', 'executor', 'auditor', 'executorModel', 'auditorModel', 'createExecutor', 'createAuditor', 'executionPool', 'workspace', 'executionPoolHandled', 'idempotencyKey', 'dependsOn']);
     const executorArg = stringArg(args, 'executor');
     const workspaceArg = stringArg(args, 'workspace');
     // An unknown value is refused before anything is created or persisted.
@@ -2284,7 +2284,13 @@ function createPairSupportHelpers(
         'audited pair_create brief must include at least one unchecked "- [ ][ ] <acceptance item>" line outside code fences (plus how to verify it); use auditor="none" only for intentionally unaudited tasks',
       );
     }
-    return runExclusive(`pair-create:${context.project}:${brainName}`, async () => {
+    const executionPoolHandled = args.executionPoolHandled === true;
+    let postLockContext: {
+      executorExplicit: boolean;
+      auditorExplicit: boolean;
+      fallbackSession: SessionRecord | undefined;
+    } | null = null;
+    const creationResult = await runExclusive(`pair-create:${context.project}:${brainName}`, async () => {
       const title = stringArg(args, 'title');
       const executorModel = stringArg(args, 'executorModel');
       const auditorModel = auditorModelArg;
@@ -2397,25 +2403,45 @@ function createPairSupportHelpers(
       }
       const latest = store.getPair(context.project, taskId) ?? stored;
       const executionSelection = describeExecutionSelection(brainName, latest.state, { executorNamed: !!executorArg || !!executorModel, auditorNamed: !!auditorArg || !!auditorModel }, {}, ensured.created);
-      const executionPoolRecommendation = await resolvePairCreateExecutionPoolRecommendation({
-        brainName,
-        project: context.project,
-        trustedDelegation,
-        isUnauditedPairCreate,
-        workspaceRequest,
+      postLockContext = {
         executorExplicit: Boolean(executorArg || executorModel || args.createExecutor !== undefined),
         auditorExplicit: Boolean(auditorArg || auditorModel || args.createAuditor !== undefined),
-        getSessionRecord: (name) => getSession(name) ?? byName.get(name),
-        sessions: context.sessions,
-      });
+        fallbackSession: byName.get(brainName),
+      };
       return {
         status: 'ok', taskId, idempotentReplay: false, created: transition.effect === 'created', state: latest.state.status,
         workspace: { requested: latest.state.workspaceKind ?? 'auto', note: taskPairWorkspaceCreateNote(latest.state.workspaceKind ?? 'auto') },
         ...supervisionFields(context.project), executionSelection,
-        ...(executionPoolRecommendation ? { executionPoolRecommendation } : {}),
         deliveries,
       };
     });
+    if (!postLockContext) return creationResult;
+    const postContext = postLockContext as {
+      executorExplicit: boolean;
+      auditorExplicit: boolean;
+      fallbackSession: SessionRecord | undefined;
+    };
+    const getLatestSessionRecord = (name: string): SessionRecord | undefined => (
+      getSession(name)
+      ?? deps.sendDeps?.listSessions?.().find((session) => session.name === name)
+      ?? (name === brainName ? postContext.fallbackSession : undefined)
+      ?? context.sessions.find((session) => session.name === name)
+    );
+    const executionPoolRecommendation = await resolvePairCreateExecutionPoolRecommendation({
+      brainName,
+      project: context.project,
+      trustedDelegation,
+      isUnauditedPairCreate,
+      workspaceRequest,
+      executionPoolHandled,
+      executorExplicit: postContext.executorExplicit,
+      auditorExplicit: postContext.auditorExplicit,
+      getSessionRecord: getLatestSessionRecord,
+      sessions: context.sessions,
+    });
+    return executionPoolRecommendation
+      ? { ...creationResult, executionPoolRecommendation }
+      : creationResult;
   };
 
   async function resolvePairCreateExecutionPoolRecommendation(input: {
@@ -2424,12 +2450,13 @@ function createPairSupportHelpers(
     trustedDelegation?: TrustedEnterpriseDelegationCreateContext;
     isUnauditedPairCreate: boolean;
     workspaceRequest: TaskPairWorkspaceRequest;
+    executionPoolHandled: boolean;
     executorExplicit: boolean;
     auditorExplicit: boolean;
     getSessionRecord: (name: string) => SessionRecord | undefined;
     sessions: SessionRecord[];
   }): Promise<PairCreateExecutionPoolRecommendation | undefined> {
-    if (input.trustedDelegation) return undefined;
+    if (input.trustedDelegation || input.executionPoolHandled) return undefined;
     if (input.isUnauditedPairCreate || input.workspaceRequest === 'none') return undefined;
     if (input.executorExplicit && input.auditorExplicit) return undefined;
     if (brainHasConfiguredPools(input.brainName, { getSession: input.getSessionRecord })) return undefined;
@@ -2452,6 +2479,10 @@ function createPairSupportHelpers(
       return computeExecutionPoolRecommendations(probe, knowledge as readonly LearnedModelTierRecord[]);
     }, timeoutMs);
 
+    // Re-check after awaiting async probe in case pool defaults were saved concurrently outside the lock.
+    if (brainHasConfiguredPools(input.brainName, { getSession: input.getSessionRecord })) {
+      return undefined;
+    }
     if (!recommendation || !Array.isArray(recommendation.recommendedPresets) || recommendation.recommendedPresets.length === 0) {
       return undefined;
     }
@@ -6896,6 +6927,7 @@ const schemas = {
     createAuditor: z.object({ providerFamily: z.string().trim().min(1).optional(), model: z.string().trim().min(1).optional() }).strict().optional(),
     executionPool: z.enum(['primary', 'economy']).describe('"economy" or "primary".').optional(),
     workspace: z.enum(TASK_PAIR_WORKSPACE_REQUESTS).optional(),
+    executionPoolHandled: z.boolean().describe('True if pool check/skip already ran for this request.').optional(),
     idempotencyKey: z.string().trim().min(1).optional(),
   }).strict(),
   [MEMORY_MCP_TOOL_NAMES.PAIR_DISPATCH]: z.object({

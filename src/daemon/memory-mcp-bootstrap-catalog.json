@@ -503,6 +503,10 @@
               "none"
             ]
           },
+          "executionPoolHandled": {
+            "type": "boolean",
+            "description": "True if pool check/skip already ran for this request."
+          },
           "idempotencyKey": {
             "type": "string",
             "minLength": 1
@@ -2767,6 +2771,10 @@
               "dir",
               "none"
             ]
+          },
+          "executionPoolHandled": {
+            "type": "boolean",
+            "description": "True if pool check/skip already ran for this request."
           },
           "idempotencyKey": {
             "type": "string",

@@ -1951,7 +1951,30 @@ describe('pair MCP projections', () => {
       });
       expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('(Recommended)');
       expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('execution_pool_set');
+      expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).toContain('do NOT re-prompt');
       expect(String((autoPickRes.executionPoolRecommendation as { guidance: string }).guidance)).not.toContain('without waiting for approval');
+
+      // 1b. Counterexample (Round 1 P0 #1): normal execution_pool_get -> user skip passes executionPoolHandled: true -> omits recommendation without permanently suppressing future unconfigured requests
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const handledRes = await handlersUnconfigured[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'User chose skip-for-now',
+        brief: '## Goal\nProceed after skip\n## Acceptance\n- [ ][ ] 1. Verify\n',
+        executionPoolHandled: true,
+        idempotencyKey: 'rec-handled-skip-1',
+      });
+      expect(handledRes).toMatchObject({ status: 'ok', created: true });
+      expect(handledRes).not.toHaveProperty('executionPoolRecommendation');
+      expect(recommendCalls).toBe(1);
+
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      const laterOmittedRes = await handlersUnconfigured[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Later task without get',
+        brief: '## Goal\nFallback still active\n## Acceptance\n- [ ][ ] 1. Verify\n',
+        idempotencyKey: 'rec-later-unhandled-1',
+      });
+      expect(laterOmittedRes).toMatchObject({ status: 'ok', created: true, executionPoolRecommendation: { configured: false } });
+      expect(recommendCalls).toBe(2);
+      recommendCalls = 1; // keep baseline for count assertions below
 
       // 2. Boundary: auditor="none" does NOT invoke or attach recommendation
       setTaskPairStoreForTests(new TaskPairStore(':memory:'));
@@ -2077,6 +2100,74 @@ describe('pair MCP projections', () => {
       expect(configuredRes).toMatchObject({ status: 'ok', created: true });
       expect(configuredRes).not.toHaveProperty('executionPoolRecommendation');
       expect(recommendCalls).toBe(1);
+
+      // 8. Counterexample (Round 1 P0 #2): hanging probe MUST NOT hold the pair-create lock or delay a concurrent pair_create for the same Brain
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      upsertSession(unconfiguredBrain);
+      let probeStarted = false;
+      let releaseProbe: (() => void) | undefined;
+      const slowProbeHandlers = createMemoryMcpToolHandlers(caller, {
+        sendDeps: { listSessions: () => [unconfiguredBrain, execRec, audRec] },
+        recommendExecutionPoolTimeoutMs: 5_000,
+        recommendExecutionPool: () => {
+          probeStarted = true;
+          return new Promise<null>((resolve) => {
+            releaseProbe = () => resolve(null);
+          });
+        },
+      });
+      let firstSettled = false;
+      const firstPromise = slowProbeHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Slow probe task',
+        brief: '## Goal\nHold probe outside lock\n## Acceptance\n- [ ][ ] 1. Verify\n',
+        idempotencyKey: 'rec-concurrent-slow-1',
+      }).finally(() => {
+        firstSettled = true;
+      });
+      // Wait until first pair_create has completed its locked creation step and entered post-lock probe
+      for (let i = 0; i < 40 && !probeStarted; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(probeStarted).toBe(true);
+      expect(firstSettled).toBe(false);
+
+      const secondRes = await slowProbeHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Concurrent fast task',
+        brief: '## Goal\nRun without waiting for slow probe\n',
+        auditor: 'none',
+        idempotencyKey: 'rec-concurrent-fast-2',
+      });
+      expect(secondRes).toMatchObject({ status: 'ok', created: true });
+      expect(secondRes).not.toHaveProperty('executionPoolRecommendation');
+      // Mathematical proof that runExclusive was released before the probe resolved:
+      expect(firstSettled).toBe(false);
+
+      releaseProbe?.();
+      const firstRes = await firstPromise;
+      expect(firstRes).toMatchObject({ status: 'ok', created: true });
+      expect(firstRes).not.toHaveProperty('executionPoolRecommendation');
+
+      // 9. Counterexample (Round 1 P0 #2): post-probe re-check omits executionPoolRecommendation if pool becomes configured while probe runs
+      setTaskPairStoreForTests(new TaskPairStore(':memory:'));
+      upsertSession(unconfiguredBrain);
+      const midProbeConfiguredHandlers = createMemoryMcpToolHandlers(caller, {
+        sendDeps: { listSessions: () => [unconfiguredBrain, execRec, audRec] },
+        recommendExecutionPool: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          upsertSession({
+            ...unconfiguredBrain,
+            transportConfig: { supervision: configuredSnapshot },
+          });
+          return { recommendedPresets: presetFixture };
+        },
+      });
+      const midConfiguredRes = await midProbeConfiguredHandlers[MEMORY_MCP_TOOL_NAMES.PAIR_CREATE]({
+        title: 'Pool configured mid-probe',
+        brief: '## Goal\nRe-check after probe\n## Acceptance\n- [ ][ ] 1. Verify\n',
+        idempotencyKey: 'rec-mid-configured-1',
+      });
+      expect(midConfiguredRes).toMatchObject({ status: 'ok', created: true });
+      expect(midConfiguredRes).not.toHaveProperty('executionPoolRecommendation');
     } finally {
       await taskPairService.waitForIdle();
       setTaskPairDeliveryDepsForTests(undefined);
