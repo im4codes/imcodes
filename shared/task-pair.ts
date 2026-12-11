@@ -1250,7 +1250,7 @@ export const TASK_PAIR_MANUAL_MODE_NOTE: string =
 export const TASK_PAIR_CREATE_REQUIRED_MESSAGE =
   'New Brain work on the pairs engine must use pair_create; send_message task metadata and new DISPATCH/QUEUE markers cannot create a pair.';
 
-export const TASK_PAIR_DEFAULT_MAX_CONCURRENCY = 5;
+export const TASK_PAIR_DEFAULT_MAX_CONCURRENCY = 10;
 export const TASK_PAIR_HEARTBEAT_MS = 6 * 60_000;
 /**
  * A session with no turn in progress but leftover background work or open-tool

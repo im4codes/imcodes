@@ -43,7 +43,7 @@ const PROJECT = 'stuckproj';
 const BRAIN = 'deck_stuckproj_brain';
 const EXEC = 'deck_sub_stuckexec';
 const AUD = 'deck_sub_stuckaud';
-const SPARES = Array.from({ length: 10 }, (_, index) => `deck_sub_stuckspare${index}`);
+const SPARES = Array.from({ length: TASK_PAIR_DEFAULT_MAX_CONCURRENCY + 2 }, (_, index) => `deck_sub_stuckspare${index}`);
 
 function session(name: string, role: SessionRecord['role']): SessionRecord {
   return {

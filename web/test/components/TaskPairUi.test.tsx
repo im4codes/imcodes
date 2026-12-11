@@ -2694,12 +2694,12 @@ describe('TaskPairEventChip status colours', () => {
 describe('TaskPairSettingsSection', () => {
   afterEach(() => cleanup());
 
-  it('retires the supervision engine selector and edits max parallel pairs from default 5', () => {
+  it('retires the supervision engine selector and edits max parallel pairs from default 10', () => {
     let value: TaskPairSettingsValue = {};
     const onChange = vi.fn((next: TaskPairSettingsValue) => { value = next; });
     render(<TaskPairSettingsSection value={value} onChange={onChange} />);
     expect(screen.queryByTestId('task-pair-engine')).toBeNull();
-    expect((screen.getByTestId('task-pair-max-concurrency') as HTMLInputElement).value).toBe('5');
+    expect((screen.getByTestId('task-pair-max-concurrency') as HTMLInputElement).value).toBe('10');
     expect(screen.queryByTestId(/task-pair-allowlist-row-/)).toBeNull();
 
     fireEvent.input(screen.getByTestId('task-pair-max-concurrency'), { target: { value: '8' } });
@@ -2713,6 +2713,7 @@ describe('TaskPairSettingsSection', () => {
       const onChange = vi.fn((next: TaskPairSettingsValue) => { value = next; });
       render(<TaskPairSettingsSection value={value} onChange={onChange} />);
       expect(screen.queryByTestId('task-pair-engine')).toBeNull();
+      expect((screen.getByTestId('task-pair-max-concurrency') as HTMLInputElement).value).toBe('3');
 
       fireEvent.input(screen.getByTestId('task-pair-max-concurrency'), { target: { value: '6' } });
       expect(onChange).toHaveBeenCalledWith({ pairEngine: persistedEngine, pairMaxConcurrency: 6 });

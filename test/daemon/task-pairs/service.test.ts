@@ -1099,9 +1099,12 @@ describe('task-pair marker ingestion', () => {
     expect(brief?.text).toContain('Redo the thing that got cancelled.');
   });
 
-  it('stores QUEUE - max= as the writer queue limit', async () => {
+  it('stores QUEUE - max= as the writer queue limit and defaults unset max concurrency to 10', async () => {
+    expect(getTaskPairStore().getMaxConcurrency(BRAIN)).toBe(10);
+    expect(resolveTaskPairMaxConcurrency(BRAIN)).toBe(10);
     await say(BRAIN, '<!-- IMCODES_TASK QUEUE - max=8 -->');
     expect(getTaskPairStore().getMaxConcurrency(BRAIN)).toBe(8);
+    expect(resolveTaskPairMaxConcurrency(BRAIN)).toBe(8);
   });
 
   it('rejects Brain send_message task metadata when no structured pair exists', async () => {

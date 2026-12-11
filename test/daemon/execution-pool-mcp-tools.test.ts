@@ -630,4 +630,32 @@ describe('execution pool MCP tools', () => {
     expect(String(res.askUser)).toContain('ask the user');
     expect(String(res.askUser)).not.toContain('without waiting for approval');
   });
+
+  it('returns concurrencyCap 10 by default and preserves explicit custom concurrencyCap values', async () => {
+    const defaulted = normalizeSupervisorDefaultConfig({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+    const defaultHandlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => defaulted,
+      isProjectBrain: () => true,
+      loadKnowledge: () => [],
+    });
+    await expect(defaultHandlers.execution_pool_get()).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: 10,
+    });
+
+    const explicit = normalizeSupervisorDefaultConfig({
+      backend: 'codex-sdk',
+      model: 'gpt-6-luna',
+      pairMaxConcurrency: 12,
+    });
+    const explicitHandlers = createExecutionPoolMcpToolHandlers(caller, {
+      getDefaults: () => explicit,
+      isProjectBrain: () => true,
+      loadKnowledge: () => [],
+    });
+    await expect(explicitHandlers.execution_pool_get()).resolves.toMatchObject({
+      status: 'ok',
+      concurrencyCap: 12,
+    });
+  });
 });

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS,
   buildExecutionPoolRecommendations,
   buildSupervisionExecutionCapabilityId,
   classifySdkModelTiers,
@@ -963,5 +964,22 @@ describe('dynamic model tier classification & cross-SDK recommendations', () => 
       getSession: (name) => (name === brainExplicit46.name ? brainExplicit46 : name === worker45.name ? worker45 : worker46),
       hasPendingMessages: () => false,
     }).map((s) => s.name)).toEqual([worker46.name]);
+  });
+
+  it('defaults primary and economy pool maxConcurrency to 10 while preserving explicit overrides', () => {
+    expect(DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS.primary.maxConcurrency).toBe(10);
+    expect(DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS.economy.maxConcurrency).toBe(10);
+
+    const defaulted = normalizeSupervisionExecutionPools(undefined);
+    expect(defaulted.primaryDevelopmentPool.controls.maxConcurrency).toBe(10);
+    expect(defaulted.economyTaskPool.controls.maxConcurrency).toBe(10);
+
+    const preserved = normalizeSupervisionExecutionPools({
+      state: 'configured',
+      primaryDevelopmentPool: { configs: [opus], controls: { maxConcurrency: 3 } },
+      economyTaskPool: { configs: [], controls: { maxConcurrency: 12 } },
+    });
+    expect(preserved.primaryDevelopmentPool.controls.maxConcurrency).toBe(3);
+    expect(preserved.economyTaskPool.controls.maxConcurrency).toBe(12);
   });
 });

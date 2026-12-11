@@ -327,8 +327,8 @@ export function normalizeSupervisionEconomyTaskPolicy(value: unknown): Supervisi
 }
 
 export const DEFAULT_SUPERVISION_EXECUTION_POOL_CONTROLS: Readonly<Record<SupervisionExecutionPoolKind, SupervisionExecutionPoolControls>> = {
-  primary: { maxConcurrency: 4, maxSpawned: 2, leaseMs: 30 * 60_000, changeBudget: 200, auditHeadroomPerProviderFamily: 1 },
-  economy: { maxConcurrency: 4, maxSpawned: 2, leaseMs: 15 * 60_000, changeBudget: 40, auditHeadroomPerProviderFamily: 1 },
+  primary: { maxConcurrency: 10, maxSpawned: 2, leaseMs: 30 * 60_000, changeBudget: 200, auditHeadroomPerProviderFamily: 1 },
+  economy: { maxConcurrency: 10, maxSpawned: 2, leaseMs: 15 * 60_000, changeBudget: 40, auditHeadroomPerProviderFamily: 1 },
 };
 
 function text(value: unknown): string | undefined {

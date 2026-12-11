@@ -179,4 +179,54 @@ describe('resolveSupervisorDefaultsFromSdks (zero-touch execution pool resolutio
     if (res.ok) return;
     expect(res.error).toBe(SUPERVISION_AUTO_RESOLVE_ERROR.NO_LOGGED_IN_PROVIDER);
   });
+
+  it('defaults execution pool maxConcurrency to 10 and preserves explicit baseDefaults concurrency', () => {
+    const fresh = resolveSupervisorDefaultsFromSdks({
+      currentBrain: { provider: 'claude-code-sdk', providerFamily: 'anthropic', model: 'sonnet' },
+      availableSdks: [
+        makeSdk({
+          provider: 'claude-code-sdk',
+          providerFamily: 'anthropic',
+          loggedIn: true,
+          models: ['opus', 'sonnet'],
+          tiers: { flagship: 'opus', secondary: 'sonnet' },
+        }),
+      ],
+    });
+    expect(fresh.ok).toBe(true);
+    if (!fresh.ok) return;
+    expect(fresh.defaults.executionPools.primaryDevelopmentPool.controls.maxConcurrency).toBe(10);
+    expect(fresh.defaults.executionPools.economyTaskPool.controls.maxConcurrency).toBe(10);
+
+    const preserved = resolveSupervisorDefaultsFromSdks({
+      currentBrain: { provider: 'claude-code-sdk', providerFamily: 'anthropic', model: 'sonnet' },
+      availableSdks: [
+        makeSdk({
+          provider: 'claude-code-sdk',
+          providerFamily: 'anthropic',
+          loggedIn: true,
+          models: ['opus', 'sonnet'],
+          tiers: { flagship: 'opus', secondary: 'sonnet' },
+        }),
+      ],
+    }, {
+      pairMaxConcurrency: 3,
+      executionPools: {
+        state: 'legacy_unconfigured',
+        primaryDevelopmentPool: {
+          configs: [],
+          controls: { maxConcurrency: 3, maxSpawned: 2, leaseMs: 1_800_000, changeBudget: 200, auditHeadroomPerProviderFamily: 1 },
+        },
+        economyTaskPool: {
+          configs: [],
+          controls: { maxConcurrency: 12, maxSpawned: 2, leaseMs: 900_000, changeBudget: 40, auditHeadroomPerProviderFamily: 1 },
+        },
+      },
+    });
+    expect(preserved.ok).toBe(true);
+    if (!preserved.ok) return;
+    expect(preserved.defaults.pairMaxConcurrency).toBe(3);
+    expect(preserved.defaults.executionPools.primaryDevelopmentPool.controls.maxConcurrency).toBe(3);
+    expect(preserved.defaults.executionPools.economyTaskPool.controls.maxConcurrency).toBe(12);
+  });
 });
