@@ -5,9 +5,11 @@ import { Hono, type Context } from 'hono';
 import type { Env, EnvConfig } from '../env.js';
 import {
   ANDROID_RELEASE_CHANNEL_HEADER,
+  CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME,
   CLIENT_DOWNLOAD_RESOLVE_MODES,
   CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM,
   CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE,
+  resolveDesktopManifestArtifactKey,
   type ClientDownloadResolveResponse,
 } from '../../../shared/client-downloads.js';
 import {
@@ -18,9 +20,12 @@ import {
   resolveArtifactChannel,
   resolveControlledNodeManifestEntryByKey,
   resolveGitHubReleasesUrl,
+  resolvePublicR2ObjectUrl,
   resolveR2ObjectUrl,
   type ArtifactReleaseChannel,
 } from '../services/controlled-node-artifact-distribution.js';
+
+const DOWNLOADS_R2_PROBE_TIMEOUT_MS = 1_000;
 
 interface AndroidTargetSpec {
   kind: 'android';
@@ -206,21 +211,49 @@ export function createDownloadsRoutes(
       return respondRedirect(resolveGitHubReleasesUrl(env, channelQuery.channel));
     }
 
+    const respondDirectManifest = () => {
+      if (!resolveJson) return null;
+      const artifactKey = resolveDesktopManifestArtifactKey(targetName);
+      const manifestUrl = resolvePublicR2ObjectUrl(env, `${channel}/${CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME}`);
+      if (!artifactKey || !manifestUrl) return null;
+      return c.json<ClientDownloadResolveResponse>(
+        {
+          ok: true,
+          mode: CLIENT_DOWNLOAD_RESOLVE_MODES.MANIFEST,
+          url: null,
+          manifestUrl,
+          artifactKey,
+          channel,
+        },
+        200,
+      );
+    };
+
     if (!dir) {
-      return c.json({ error: 'not_found' }, 404);
+      return respondDirectManifest() ?? c.json({ error: 'not_found' }, 404);
     }
 
-    const resolved = await resolveControlledNodeManifestEntryByKey(dir, env, {
-      asset: spec.asset,
-      os: spec.os,
-      arch: spec.arch,
-    });
+    const resolved = await resolveControlledNodeManifestEntryByKey(
+      dir,
+      env,
+      {
+        asset: spec.asset,
+        os: spec.os,
+        arch: spec.arch,
+      },
+      { r2TimeoutMs: DOWNLOADS_R2_PROBE_TIMEOUT_MS },
+    );
     if (!resolved) {
-      return c.json({ error: 'not_found' }, 404);
+      return respondDirectManifest() ?? c.json({ error: 'not_found' }, 404);
     }
 
     if (resolved.external) {
       return respondRedirect(resolved.external.url);
+    }
+
+    if (resolved.r2Status === 'error') {
+      const directManifestResponse = respondDirectManifest();
+      if (directManifestResponse) return directManifestResponse;
     }
 
     const opened = await openVerifiedLocalInstaller(
@@ -230,6 +263,15 @@ export function createDownloadsRoutes(
       resolved.entry.sizeBytes,
     );
     if (!opened) {
+      if (!resolveJson && resolved.r2Status === 'error') {
+        const directR2Url = resolveR2ObjectUrl(env, `${channel}/${resolved.entry.assetFilename}`);
+        if (directR2Url) {
+          const location = directR2Url.includes('?')
+            ? directR2Url
+            : `${directR2Url}?v=${resolved.entry.sha256.slice(0, 16)}`;
+          return respondRedirect(location);
+        }
+      }
       return c.json({ error: 'not_found' }, 404);
     }
     if (resolveJson) {

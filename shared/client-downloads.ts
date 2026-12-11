@@ -5,6 +5,8 @@
  */
 
 export const CLIENT_DOWNLOAD_API_PREFIX = '/api/downloads/' as const;
+export const DEFAULT_CLIENT_DOWNLOAD_CDN_BASE_URL = 'https://dl.im.codes' as const;
+export const CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME = 'release-artifacts-manifest.json' as const;
 
 export const CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM = 'resolve' as const;
 export const CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE = 'json' as const;
@@ -12,10 +14,13 @@ export const CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE = 'json' as const;
 export const CLIENT_DOWNLOAD_RESOLVE_MODES = {
   REDIRECT: 'redirect',
   STREAM: 'stream',
+  MANIFEST: 'manifest',
 } as const;
 
 export type ClientDownloadResolveMode =
   (typeof CLIENT_DOWNLOAD_RESOLVE_MODES)[keyof typeof CLIENT_DOWNLOAD_RESOLVE_MODES];
+
+export type ClientDownloadChannel = 'master' | 'dev';
 
 export type ClientDownloadResolveResponse =
   | {
@@ -25,9 +30,33 @@ export type ClientDownloadResolveResponse =
     }
   | {
       ok: true;
+      mode: typeof CLIENT_DOWNLOAD_RESOLVE_MODES.MANIFEST;
+      url: null;
+      manifestUrl: string;
+      artifactKey: string;
+      channel: ClientDownloadChannel;
+    }
+  | {
+      ok: true;
       mode: typeof CLIENT_DOWNLOAD_RESOLVE_MODES.STREAM;
       url: null;
     };
+
+export const DESKTOP_DOWNLOAD_TARGET_MANIFEST_KEYS = Object.freeze({
+  'desktop-mac': 'desktop-installer-pkg:mac:arm64',
+  'desktop-mac-intel': 'desktop-installer-pkg:mac:x64',
+  'desktop-win': 'desktop-installer-exe:win:x64',
+  'desktop-linux-deb': 'desktop-installer-deb:linux:x64',
+  'desktop-linux-sh': 'desktop-installer-sh:linux:x64',
+} as const);
+
+export type DesktopDownloadTarget = keyof typeof DESKTOP_DOWNLOAD_TARGET_MANIFEST_KEYS;
+
+export function resolveDesktopManifestArtifactKey(target: string): string | null {
+  return Object.prototype.hasOwnProperty.call(DESKTOP_DOWNLOAD_TARGET_MANIFEST_KEYS, target)
+    ? DESKTOP_DOWNLOAD_TARGET_MANIFEST_KEYS[target as DesktopDownloadTarget]
+    : null;
+}
 
 export const ANDROID_FLAVORS = {
   WITH_FCM: 'withFcm',

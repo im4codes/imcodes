@@ -33,7 +33,7 @@ const CSP_HEAD_TIMEOUT_MS = 5_000;
  * Matches shared/app-content-security-policy.ts APP_CSP_DIRECTIVES without breaking pc-app's rootDir.
  */
 export const DEFAULT_PC_APP_CSP =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss: ws: https://api.github.com blob:; worker-src 'self' blob:; img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self'; frame-ancestors 'none'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss: ws: https://api.github.com https://dl.im.codes blob:; worker-src 'self' blob:; img-src 'self' data: blob: https:; media-src 'self' blob:; font-src 'self'; frame-ancestors 'none'";
 
 export type PcAppWebBundleState =
   | 'idle'

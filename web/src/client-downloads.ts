@@ -1,9 +1,12 @@
 import { encode } from 'uqr';
 import {
   CLIENT_DOWNLOAD_API_PREFIX,
+  CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME,
   CLIENT_DOWNLOAD_RESOLVE_MODES,
   CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM,
   CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE,
+  DEFAULT_CLIENT_DOWNLOAD_CDN_BASE_URL,
+  resolveDesktopManifestArtifactKey,
   type ClientDownloadResolveResponse,
 } from '@shared/client-downloads.js';
 import { getApiBaseUrl } from './api.js';
@@ -114,6 +117,36 @@ export function buildQrMatrixPath(data: string, border = 3): QrMatrixSvgData {
 }
 
 const PC_APP_DOWNLOAD_RESOLVE_TIMEOUT_MS = 5000;
+const SAFE_MANIFEST_ASSET_FILENAME_RE = /^[A-Za-z0-9._-]+$/u;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/iu;
+
+function isSafeHttpsUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
+function isSafeHttpsManifestUrl(rawUrl: string): boolean {
+  if (!isSafeHttpsUrl(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return !parsed.search && !parsed.hash && parsed.pathname.endsWith(`/${CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME}`);
+  } catch {
+    return false;
+  }
+}
+
+function extractDesktopTargetArtifactKey(downloadUrl: URL): string | null {
+  const prefix = `${CLIENT_DOWNLOAD_API_PREFIX}latest/`;
+  if (!downloadUrl.pathname.startsWith(prefix)) return null;
+  const target = downloadUrl.pathname.slice(prefix.length);
+  if (!target || target.includes('/')) return null;
+  return resolveDesktopManifestArtifactKey(target);
+}
 
 export function isPcAppClient(): boolean {
   if (isNative()) return false;
@@ -179,6 +212,81 @@ function triggerSamePageDownload(url: string): void {
   }
 }
 
+function openResolvedDownloadUrl(resolvedUrlStr: string, sourceOrigin: string, safeFallbackUrl: string): void {
+  const resolvedUrl = new URL(resolvedUrlStr);
+  if (isSameOriginUrl(resolvedUrl, sourceOrigin)) {
+    // Same-origin artifacts (e.g. reverse-proxied /artifacts/...) must download in-page
+    // via <a download> so old PC App shells never open a blank child BrowserWindow.
+    resolvedUrl.searchParams.delete(CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM);
+    const safeTarget = resolvedUrl.pathname.startsWith(CLIENT_DOWNLOAD_API_PREFIX)
+      ? safeFallbackUrl
+      : resolvedUrl.toString();
+    triggerSamePageDownload(safeTarget);
+    return;
+  }
+  if (typeof window !== 'undefined') {
+    window.open(resolvedUrl.toString(), '_blank', 'noopener,noreferrer');
+  }
+}
+
+async function resolveDirectFromCdnManifest(
+  manifestUrl: string,
+  artifactKey: string,
+): Promise<string | null> {
+  if (!isSafeHttpsManifestUrl(manifestUrl)) return null;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller
+    ? setTimeout(() => {
+        controller.abort();
+      }, PC_APP_DOWNLOAD_RESOLVE_TIMEOUT_MS)
+    : null;
+  try {
+    const res = await fetch(manifestUrl, {
+      signal: controller?.signal,
+      credentials: 'omit',
+      headers: { accept: 'application/json' },
+    });
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    const contentType = typeof res.headers?.get === 'function' ? (res.headers.get('content-type') ?? '') : '';
+    if (contentType && !contentType.toLowerCase().includes('json')) {
+      await res.body?.cancel?.().catch(() => {});
+      return null;
+    }
+    const parsed = (await res.json()) as {
+      schemaVersion?: unknown;
+      artifacts?: Record<string, { assetFilename?: unknown; sha256?: unknown }>;
+    } | null;
+    if (!parsed || parsed.schemaVersion !== 1 || !parsed.artifacts || typeof parsed.artifacts !== 'object') {
+      return null;
+    }
+    const entry = Object.prototype.hasOwnProperty.call(parsed.artifacts, artifactKey)
+      ? parsed.artifacts[artifactKey]
+      : undefined;
+    if (!entry || typeof entry.assetFilename !== 'string' || typeof entry.sha256 !== 'string') {
+      return null;
+    }
+    const file = entry.assetFilename.trim();
+    if (!file || file === '.' || file === '..' || !SAFE_MANIFEST_ASSET_FILENAME_RE.test(file)) {
+      return null;
+    }
+    if (!SHA256_HEX_RE.test(entry.sha256)) {
+      return null;
+    }
+    const candidate = new URL(
+      `${encodeURIComponent(file)}?v=${entry.sha256.slice(0, 16).toLowerCase()}`,
+      manifestUrl,
+    ).toString();
+    return isSafeHttpsUrl(candidate) ? candidate : null;
+  } catch {
+    return null;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
 export async function openPcAppDownloadUrl(url: string): Promise<void> {
   if (!isDownloadApiUrl(url)) return;
   const base = resolveBrowserBaseUrl() ?? 'http://localhost';
@@ -194,6 +302,17 @@ export async function openPcAppDownloadUrl(url: string): Promise<void> {
   resolveUrl.searchParams.set(CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM, CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE);
   fallbackUrl.searchParams.delete(CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM);
   const safeFallbackUrl = fallbackUrl.toString();
+  const desktopArtifactKey = extractDesktopTargetArtifactKey(fallbackUrl);
+
+  const tryDirectFallbackCdn = async (): Promise<boolean> => {
+    if (!desktopArtifactKey) return false;
+    const channel = fallbackUrl.searchParams.get('channel') === 'dev' ? 'dev' : 'master';
+    const cdnManifestUrl = `${DEFAULT_CLIENT_DOWNLOAD_CDN_BASE_URL}/${channel}/${CLIENT_DOWNLOAD_RELEASE_MANIFEST_FILENAME}`;
+    const cdnUrl = await resolveDirectFromCdnManifest(cdnManifestUrl, desktopArtifactKey);
+    if (!cdnUrl) return false;
+    openResolvedDownloadUrl(cdnUrl, sourceOrigin, safeFallbackUrl);
+    return true;
+  };
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const timer = controller
@@ -208,7 +327,15 @@ export async function openPcAppDownloadUrl(url: string): Promise<void> {
       credentials: 'same-origin',
     });
     const contentType = typeof res.headers?.get === 'function' ? (res.headers.get('content-type') ?? '') : '';
-    if (!res.ok || (contentType && !contentType.toLowerCase().includes('json'))) {
+    if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
+      if (res.status >= 500 && await tryDirectFallbackCdn()) {
+        return;
+      }
+      triggerSamePageDownload(safeFallbackUrl);
+      return;
+    }
+    if (contentType && !contentType.toLowerCase().includes('json')) {
       await res.body?.cancel?.().catch(() => {});
       triggerSamePageDownload(safeFallbackUrl);
       return;
@@ -222,24 +349,36 @@ export async function openPcAppDownloadUrl(url: string): Promise<void> {
       if (!isSafeHttpDownloadUrl(payload.url)) {
         return;
       }
-      const resolvedUrl = new URL(payload.url);
-      if (isSameOriginUrl(resolvedUrl, sourceOrigin)) {
-        // Same-origin artifacts (e.g. reverse-proxied /artifacts/...) must download in-page
-        // via <a download> so old PC App shells never open a blank child BrowserWindow.
-        resolvedUrl.searchParams.delete(CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM);
-        const safeTarget = resolvedUrl.pathname.startsWith(CLIENT_DOWNLOAD_API_PREFIX)
-          ? safeFallbackUrl
-          : resolvedUrl.toString();
-        triggerSamePageDownload(safeTarget);
+      openResolvedDownloadUrl(payload.url, sourceOrigin, safeFallbackUrl);
+      return;
+    }
+    if (
+      payload?.ok === true &&
+      payload.mode === CLIENT_DOWNLOAD_RESOLVE_MODES.MANIFEST &&
+      typeof payload.manifestUrl === 'string'
+    ) {
+      const artifactKey = typeof payload.artifactKey === 'string' ? payload.artifactKey : desktopArtifactKey;
+      if (
+        !desktopArtifactKey ||
+        !artifactKey ||
+        artifactKey !== desktopArtifactKey ||
+        !isSafeHttpsManifestUrl(payload.manifestUrl)
+      ) {
         return;
       }
-      if (typeof window !== 'undefined') {
-        window.open(resolvedUrl.toString(), '_blank', 'noopener,noreferrer');
+      const cdnUrl = await resolveDirectFromCdnManifest(payload.manifestUrl, artifactKey);
+      if (cdnUrl) {
+        openResolvedDownloadUrl(cdnUrl, sourceOrigin, safeFallbackUrl);
+        return;
       }
+      triggerSamePageDownload(safeFallbackUrl);
       return;
     }
     triggerSamePageDownload(safeFallbackUrl);
   } catch {
+    if (await tryDirectFallbackCdn()) {
+      return;
+    }
     triggerSamePageDownload(safeFallbackUrl);
   } finally {
     if (timer !== null) clearTimeout(timer);

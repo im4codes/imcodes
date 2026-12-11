@@ -12,7 +12,7 @@ export const APP_CSP_DIRECTIVES: Readonly<Record<string, readonly string[]>> = O
   // Vite bundles an inline runtime; tighten with hashes in future.
   'script-src': ["'self'", "'unsafe-inline'"],
   'style-src': ["'self'", "'unsafe-inline'"],
-  'connect-src': ["'self'", 'wss:', 'ws:', 'https://api.github.com', 'blob:'],
+  'connect-src': ["'self'", 'wss:', 'ws:', 'https://api.github.com', 'https://dl.im.codes', 'blob:'],
   'worker-src': ["'self'", 'blob:'],
   'img-src': ["'self'", 'data:', 'blob:', 'https:'],
   'media-src': ["'self'", 'blob:'],

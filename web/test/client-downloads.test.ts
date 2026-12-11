@@ -215,6 +215,117 @@ describe('client-downloads helpers', () => {
     await openPcAppDownloadUrl('https://selfhost.example/api/downloads/latest/desktop-linux-sh');
     expect(openSpy).not.toHaveBeenCalled();
     expect(clickedAnchors).toEqual([{ href: 'https://selfhost.example/api/downloads/latest/desktop-linux-sh', download: '' }]);
+
+    // 8. mode: 'manifest' resolves all 5 desktop targets directly from dl.im.codes without server R2 dependency
+    setWindowOrigin('https://cn-host.example');
+    configure('https://cn-host.example');
+    const cdnManifest = {
+      schemaVersion: 1,
+      version: '2026.12.7200-dev.1',
+      artifacts: {
+        'desktop-installer-pkg:mac:arm64': { assetFilename: 'imcodes-desktop-2026.12.7200-dev.1-darwin-arm64.pkg', sha256: 'a'.repeat(64) },
+        'desktop-installer-pkg:mac:x64': { assetFilename: 'imcodes-desktop-2026.12.7200-dev.1-darwin-x64.pkg', sha256: 'b'.repeat(64) },
+        'desktop-installer-exe:win:x64': { assetFilename: 'imcodes-desktop-2026.12.7200-dev.1-win32-x64.exe', sha256: 'c'.repeat(64) },
+        'desktop-installer-deb:linux:x64': { assetFilename: 'imcodes-desktop-2026.12.7200-dev.1-linux-amd64.deb', sha256: 'd'.repeat(64) },
+        'desktop-installer-sh:linux:x64': { assetFilename: 'imcodes-desktop-2026.12.7200-dev.1-linux-x64.sh', sha256: 'e'.repeat(64) },
+      },
+    };
+    const manifestTargets: Array<[string, string, string]> = [
+      ['desktop-mac', 'desktop-installer-pkg:mac:arm64', `https://dl.im.codes/dev/imcodes-desktop-2026.12.7200-dev.1-darwin-arm64.pkg?v=${'a'.repeat(16)}`],
+      ['desktop-mac-intel', 'desktop-installer-pkg:mac:x64', `https://dl.im.codes/dev/imcodes-desktop-2026.12.7200-dev.1-darwin-x64.pkg?v=${'b'.repeat(16)}`],
+      ['desktop-win', 'desktop-installer-exe:win:x64', `https://dl.im.codes/dev/imcodes-desktop-2026.12.7200-dev.1-win32-x64.exe?v=${'c'.repeat(16)}`],
+      ['desktop-linux-deb', 'desktop-installer-deb:linux:x64', `https://dl.im.codes/dev/imcodes-desktop-2026.12.7200-dev.1-linux-amd64.deb?v=${'d'.repeat(16)}`],
+      ['desktop-linux-sh', 'desktop-installer-sh:linux:x64', `https://dl.im.codes/dev/imcodes-desktop-2026.12.7200-dev.1-linux-x64.sh?v=${'e'.repeat(16)}`],
+    ];
+    for (const [target, artifactKey, expectedCdnUrl] of manifestTargets) {
+      openSpy.mockClear();
+      clickedAnchors.length = 0;
+      vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+        if (input === `https://cn-host.example/api/downloads/latest/${target}?resolve=json`) {
+          return new Response(JSON.stringify({
+            ok: true,
+            mode: 'manifest',
+            url: null,
+            manifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+            artifactKey,
+            channel: 'dev',
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (input === 'https://dl.im.codes/dev/release-artifacts-manifest.json') {
+          return new Response(JSON.stringify(cdnManifest), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        throw new Error(`unexpected_fetch:${input}`);
+      }));
+      await openPcAppDownloadUrl(`https://cn-host.example/api/downloads/latest/${target}`);
+      expect(openSpy, target).toHaveBeenCalledWith(expectedCdnUrl, '_blank', 'noopener,noreferrer');
+      expect(clickedAnchors, target).toHaveLength(0);
+    }
+
+    // 9. Rejects non-HTTPS, credential-bearing, mismatched artifactKey, and traversal manifest responses fail-closed
+    for (const badManifestPayload of [
+      { ok: true, mode: 'manifest', url: null, manifestUrl: 'http://dl.im.codes/dev/release-artifacts-manifest.json', artifactKey: 'desktop-installer-pkg:mac:arm64', channel: 'dev' },
+      { ok: true, mode: 'manifest', url: null, manifestUrl: 'https://user:pass@dl.im.codes/dev/release-artifacts-manifest.json', artifactKey: 'desktop-installer-pkg:mac:arm64', channel: 'dev' },
+      { ok: true, mode: 'manifest', url: null, manifestUrl: 'https://dl.im.codes/dev/other.json', artifactKey: 'desktop-installer-pkg:mac:arm64', channel: 'dev' },
+      { ok: true, mode: 'manifest', url: null, manifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json', artifactKey: 'desktop-installer-exe:win:x64', channel: 'dev' },
+    ]) {
+      openSpy.mockClear();
+      clickedAnchors.length = 0;
+      const cdnFetchSpy = vi.fn(async () => new Response(JSON.stringify(badManifestPayload), { status: 200, headers: { 'content-type': 'application/json' } }));
+      vi.stubGlobal('fetch', cdnFetchSpy);
+      await openPcAppDownloadUrl('https://cn-host.example/api/downloads/latest/desktop-mac');
+      expect(cdnFetchSpy).toHaveBeenCalledTimes(1);
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(clickedAnchors).toHaveLength(0);
+    }
+    // Traversal assetFilename in CDN manifest is rejected and falls back cleanly without opening bad URL
+    openSpy.mockClear();
+    clickedAnchors.length = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      if (input.includes('?resolve=json')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          mode: 'manifest',
+          url: null,
+          manifestUrl: 'https://dl.im.codes/master/release-artifacts-manifest.json',
+          artifactKey: 'desktop-installer-pkg:mac:arm64',
+          channel: 'master',
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        schemaVersion: 1,
+        artifacts: {
+          'desktop-installer-pkg:mac:arm64': { assetFilename: '../evil.pkg', sha256: 'f'.repeat(64) },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }));
+    await openPcAppDownloadUrl('https://cn-host.example/api/downloads/latest/desktop-mac');
+    expect(openSpy).not.toHaveBeenCalled();
+    expect(clickedAnchors).toEqual([{ href: 'https://cn-host.example/api/downloads/latest/desktop-mac', download: '' }]);
+
+    // 10. Server 503/timeout on ?resolve=json rescues desktop download directly from dl.im.codes
+    openSpy.mockClear();
+    clickedAnchors.length = 0;
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      if (input === 'https://cn-host.example/api/downloads/latest/desktop-win?resolve=json') {
+        return new Response(JSON.stringify({ error: 'unavailable' }), { status: 503, headers: { 'content-type': 'application/json' } });
+      }
+      if (input === 'https://dl.im.codes/master/release-artifacts-manifest.json') {
+        return new Response(JSON.stringify(cdnManifest), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`unexpected_fetch:${input}`);
+    }));
+    await openPcAppDownloadUrl('https://cn-host.example/api/downloads/latest/desktop-win');
+    expect(openSpy).toHaveBeenCalledWith(
+      `https://dl.im.codes/master/imcodes-desktop-2026.12.7200-dev.1-win32-x64.exe?v=${'c'.repeat(16)}`,
+      '_blank',
+      'noopener,noreferrer',
+    );
+    expect(clickedAnchors).toHaveLength(0);
+
+    // Explicitly verify credentialed/non-HTTP URLs rejected by isSafeHttpDownloadUrl & isDownloadApiUrl
+    expect(isSafeHttpDownloadUrl('https://user:pass@dl.im.codes/file.pkg')).toBe(false);
+    expect(isDownloadApiUrl('https://user:pass@cn-host.example/api/downloads/latest/desktop-mac')).toBe(false);
+    expect(isDownloadApiUrl('javascript:alert(1)')).toBe(false);
     clickSpy.mockRestore();
   });
 });

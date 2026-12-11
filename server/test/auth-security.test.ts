@@ -622,7 +622,7 @@ describe('Security headers on HTML responses', () => {
       expect(res.status).toBe(200);
       const directives = res.headers.get('Content-Security-Policy')?.split('; ');
       expect(directives?.find((directive) => directive.startsWith('connect-src '))).toBe(
-        `connect-src 'self' wss: ws: https://api.github.com blob: https://${r2Env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
+        `connect-src 'self' wss: ws: https://api.github.com https://dl.im.codes blob: https://${r2Env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`,
       );
       expect(directives?.find((directive) => directive.startsWith('frame-src '))).toBe(
         COLLABORA_PUBLIC_URL ? "frame-src 'self' https://collabora.cdn.example.com" : undefined,

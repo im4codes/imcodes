@@ -288,6 +288,14 @@ export function resolveR2ObjectUrl(
   return `${DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL}/${encodedPath}`;
 }
 
+export function resolvePublicR2ObjectUrl(
+  env: Partial<EnvConfig>,
+  relativeKey: string,
+): string | null {
+  const url = resolveR2ObjectUrl(env, relativeKey);
+  return url && !url.includes('?') ? url : null;
+}
+
 export function controlledNodeArtifactConnectOrigins(env: Partial<EnvConfig>): string[] {
   const origins = new Set([
     DEFAULT_CONTROLLED_NODE_ARTIFACT_R2_BASE_URL,
@@ -373,6 +381,7 @@ async function fetchCachedR2Json<T>(
   channel: ArtifactReleaseChannel,
   relativeKey: string,
   parse: (value: unknown) => T | null,
+  timeoutMs: number = R2_MANIFEST_FETCH_TIMEOUT_MS,
 ): Promise<R2JsonFetchResult<T> | null> {
   const manifestUrl = resolveR2ObjectUrl(env, relativeKey);
   if (!manifestUrl) return null;
@@ -386,7 +395,20 @@ async function fetchCachedR2Json<T>(
 
   const inFlight = r2JsonInFlight.get(cacheKey);
   if (inFlight) {
-    return inFlight as Promise<R2JsonFetchResult<T>>;
+    if (timeoutMs >= R2_MANIFEST_FETCH_TIMEOUT_MS) {
+      return inFlight as Promise<R2JsonFetchResult<T>>;
+    }
+    let raceTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        inFlight as Promise<R2JsonFetchResult<T>>,
+        new Promise<R2JsonFetchResult<T>>((resolve) => {
+          raceTimer = setTimeout(() => resolve({ status: 'error', data: null }), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (raceTimer !== null) clearTimeout(raceTimer);
+    }
   }
 
   const fetchImpl = r2ManifestFetchImpl ?? globalThis.fetch;
@@ -394,7 +416,7 @@ async function fetchCachedR2Json<T>(
     const controller = new AbortController();
     const timeoutId = setTimeout(() => {
       controller.abort();
-    }, R2_MANIFEST_FETCH_TIMEOUT_MS);
+    }, timeoutMs);
     const miss = (reason: string, httpStatus?: number): R2JsonFetchResult<T> => {
       if (
         httpStatus !== 404
@@ -453,11 +475,12 @@ async function fetchCachedR2Json<T>(
   return promise;
 }
 
-async function fetchLiveR2Version(
+async function fetchLiveR2VersionResult(
   env: Partial<EnvConfig>,
   channel: ArtifactReleaseChannel,
-): Promise<string | null> {
-  const result = await fetchCachedR2Json(
+  timeoutMs?: number,
+): Promise<R2JsonFetchResult<string> | null> {
+  return await fetchCachedR2Json(
     'controlled-node',
     env,
     channel,
@@ -468,8 +491,8 @@ async function fetchLiveR2Version(
       }
       return value.version.trim() || null;
     },
+    timeoutMs,
   );
-  return result?.status === 'ok' ? result.data : null;
 }
 
 interface ParsedAndroidVariantMeta {
@@ -571,23 +594,41 @@ export async function resolveControlledNodeExternalArtifactCandidates(
   env: Partial<EnvConfig>,
   identity: VerifyExternalArtifactIdentity,
 ): Promise<ResolvedExternalArtifactDistribution[]> {
+  const { candidates } = await resolveControlledNodeExternalArtifactCandidatesWithStatus(dir, env, identity);
+  return candidates;
+}
+
+async function resolveControlledNodeExternalArtifactCandidatesWithStatus(
+  dir: string,
+  env: Partial<EnvConfig>,
+  identity: VerifyExternalArtifactIdentity,
+  options?: { r2TimeoutMs?: number },
+): Promise<{
+  candidates: ResolvedExternalArtifactDistribution[];
+  r2Status: 'ok' | 'not_found' | 'error' | null;
+}> {
   const manifest = await loadReleaseArtifactsManifest(dir);
-  if (!manifest) return [];
+  if (!manifest) return { candidates: [], r2Status: null };
   const entry = findVerifiedManifestEntry(manifest, identity);
-  if (!entry) return [];
+  if (!entry) return { candidates: [], r2Status: null };
 
   const candidates: ResolvedExternalArtifactDistribution[] = [];
   const version = manifest.version ?? entry.version;
   const channel = resolveArtifactChannel(version);
   const r2Url = resolveR2Url(env, manifest, entry);
-  if (r2Url && version && await fetchLiveR2Version(env, channel) === version) {
-    candidates.push({ tier: 'r2', url: r2Url, entry });
+  let r2Status: 'ok' | 'not_found' | 'error' | null = null;
+  if (r2Url && version) {
+    const r2Result = await fetchLiveR2VersionResult(env, channel, options?.r2TimeoutMs);
+    r2Status = r2Result?.status ?? null;
+    if (r2Result?.status === 'ok' && r2Result.data === version) {
+      candidates.push({ tier: 'r2', url: r2Url, entry });
+    }
   }
   const githubUrl = resolveGitHubUrl(env, manifest, entry);
   if (githubUrl && githubUrl !== candidates[0]?.url) {
     candidates.push({ tier: 'github', url: githubUrl, entry });
   }
-  return candidates;
+  return { candidates, r2Status };
 }
 
 export async function resolveControlledNodeExternalArtifact(
@@ -603,15 +644,17 @@ export async function resolveControlledNodeManifestEntryByKey(
   dir: string,
   env: Partial<EnvConfig>,
   lookup: { asset: string; os?: string; arch?: string; abiProfile?: ControlledNodeAbiProfile },
+  options?: { r2TimeoutMs?: number },
 ): Promise<{
   entry: ControlledNodeReleaseArtifactEntry;
   external: ResolvedExternalArtifactDistribution | null;
+  r2Status: 'ok' | 'not_found' | 'error' | null;
 } | null> {
   const manifest = await loadReleaseArtifactsManifest(dir);
   if (!manifest) return null;
   const entry = manifest.artifacts[controlledNodeReleaseArtifactEntryKey(lookup)];
   if (!entry) return null;
-  const external = await resolveControlledNodeExternalArtifact(dir, env, {
+  const { candidates, r2Status } = await resolveControlledNodeExternalArtifactCandidatesWithStatus(dir, env, {
     asset: entry.asset,
     os: entry.os,
     arch: entry.arch,
@@ -620,8 +663,8 @@ export async function resolveControlledNodeManifestEntryByKey(
     sizeBytes: entry.sizeBytes,
     version: entry.version,
     authenticodeSignerSha256: entry.authenticodeSignerSha256,
-  });
-  return { entry, external };
+  }, options);
+  return { entry, external: candidates[0] ?? null, r2Status };
 }
 
 export function resolveGitHubReleasesUrl(

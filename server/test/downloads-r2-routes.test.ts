@@ -1059,4 +1059,102 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     expect(corsRes.headers.get('x-imcodes-release-channel')).toBe('master');
     expect((corsRes.headers.get('access-control-expose-headers') ?? '').toLowerCase()).toContain('x-imcodes-release-channel');
   });
+
+  it('returns direct R2 manifest descriptors on ?resolve=json without 10s stalls when the server cannot reach dl.im.codes', async () => {
+    const dir = makeTempDir('imcodes-downloads-r2-unreachable-');
+    const devVersion = '2026.11.7114-dev.7008';
+    const { manifest } = writeDesktopAndRdFixtures(dir, devVersion);
+    // Simulate production Docker image where local desktop installers are excluded from disk.
+    for (const rel of [
+      manifest.artifacts['desktop-installer-pkg:mac:arm64'].relativePath,
+      manifest.artifacts['desktop-installer-pkg:mac:x64'].relativePath,
+      manifest.artifacts['desktop-installer-exe:win:x64'].relativePath,
+      manifest.artifacts['desktop-installer-deb:linux:x64'].relativePath,
+      manifest.artifacts['desktop-installer-sh:linux:x64'].relativePath,
+    ]) {
+      rmSync(join(dir, rel), { force: true });
+    }
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-11T10:00:00Z'));
+    let started!: () => void;
+    const fetchStarted = new Promise<void>((resolve) => { started = resolve; });
+    const stalledR2Fetch = vi.fn<typeof fetch>(async (_url, init) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      started();
+    }));
+    setR2ManifestFetchForTests(stalledR2Fetch);
+
+    const makeAppWithEnv = (extraEnv: Partial<Env> = {}) => {
+      const app = new Hono<{ Bindings: Env }>();
+      app.use('*', async (c, next) => {
+        (c as unknown as { env: Record<string, unknown> }).env = {
+          ...extraEnv,
+        };
+        await next();
+      });
+      app.route('/api/downloads', createDownloadsRoutes(() => dir));
+      return app;
+    };
+
+    const app = makeAppWithEnv();
+    const firstPending = app.request('/api/downloads/latest/desktop-mac?resolve=json');
+    await fetchStarted;
+    // Route-level R2 probe aborts at 1,000ms rather than stalling 10,000ms.
+    await vi.advanceTimersByTimeAsync(1_000);
+    const firstRes = await firstPending;
+    expect(firstRes.status).toBe(200);
+    expect(await firstRes.json()).toEqual({
+      ok: true,
+      mode: 'manifest',
+      url: null,
+      manifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+      artifactKey: 'desktop-installer-pkg:mac:arm64',
+      channel: 'dev',
+    });
+    expect(stalledR2Fetch).toHaveBeenCalledTimes(1);
+
+    // Remaining 4 desktop targets hit cached error (0ms) and return their manifest keys cleanly.
+    const expectedTargets: Array<[string, string]> = [
+      ['desktop-mac-intel', 'desktop-installer-pkg:mac:x64'],
+      ['desktop-win', 'desktop-installer-exe:win:x64'],
+      ['desktop-linux-deb', 'desktop-installer-deb:linux:x64'],
+      ['desktop-linux-sh', 'desktop-installer-sh:linux:x64'],
+    ];
+    for (const [target, artifactKey] of expectedTargets) {
+      const res = await app.request(`/api/downloads/latest/${target}?resolve=json`);
+      expect(res.status, target).toBe(200);
+      expect(await res.json(), target).toEqual({
+        ok: true,
+        mode: 'manifest',
+        url: null,
+        manifestUrl: 'https://dl.im.codes/dev/release-artifacts-manifest.json',
+        artifactKey,
+        channel: 'dev',
+      });
+    }
+    expect(stalledR2Fetch).toHaveBeenCalledTimes(1);
+
+    // Plain browser navigation (no ?resolve=json) when local installer is excluded & R2 unreachable redirects instead of 404.
+    const browserRes = await app.request('/api/downloads/latest/desktop-mac');
+    expect(browserRes.status).toBe(302);
+    expect(browserRes.headers.get('location')).toBe(
+      `https://dl.im.codes/dev/imcodes-desktop-${devVersion}-darwin-arm64.pkg?v=${manifest.artifacts['desktop-installer-pkg:mac:arm64'].sha256.slice(0, 16)}`,
+    );
+
+    // Private presigned R2 mode must never emit a SigV4 presigned manifest URL as mode: 'manifest'.
+    const presignApp = makeAppWithEnv({
+      CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: undefined,
+      USE_R2_ARTIFACT: 'true',
+      R2_ACCOUNT_ID: 'c'.repeat(32),
+      R2_BUCKET: 'private-bucket',
+      R2_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
+      R2_SECRET_ACCESS_KEY: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+    });
+    setR2ManifestFetchForTests(async () => {
+      throw new Error('connect_timeout');
+    });
+    const presignRes = await presignApp.request('/api/downloads/latest/desktop-mac?resolve=json');
+    expect(presignRes.status).toBe(404);
+  });
 });
