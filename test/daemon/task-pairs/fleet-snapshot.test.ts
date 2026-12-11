@@ -974,4 +974,160 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('fences legacy working and in_audit pairs lacking *AssignedAt during cold-buffer disk reads and resumes on new role progress', () => {
+    const legacyExecReassigned = 'deck_sub_legacy_exec_ev';
+    const legacyExecBare = 'deck_sub_legacy_exec_bare';
+    const legacyAudReassigned = 'deck_sub_legacy_aud_ev';
+    const legacyAudBare = 'deck_sub_legacy_aud_bare';
+    const tempDir = mkdtempSync(join(tmpdir(), 'fleet-legacy-fence-'));
+    const filePathSpy = vi.spyOn(timelineStore, 'filePath').mockImplementation((name) => join(tempDir, `${name}.jsonl`));
+    const startTs = 100_000;
+    const materialAt = 110_000;
+    const reassignTs = 120_000;
+    const newProgressTs = 130_000;
+
+    const writeDiskEvents = (sessionName: string, events: Array<{ id: string; ts: number; text: string }>) => {
+      timelineEmitter.forgetSession(sessionName);
+      const rows = events.map((ev, idx) => JSON.stringify({
+        eventId: ev.id,
+        sessionId: sessionName,
+        ts: ev.ts,
+        seq: idx + 1,
+        epoch: 0,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'assistant.text',
+        payload: { text: ev.text, streaming: false },
+      }));
+      writeFileSync(join(tempDir, `${sessionName}.jsonl`), `${rows.join('\n')}\n`, 'utf8');
+    };
+
+    try {
+      // Seed cold disk tail with unrelated closed-task messages AFTER startedAt / material.at but BEFORE REASSIGN:
+      writeDiskEvents(legacyExecReassigned, [
+        { id: 'ev-old-1', ts: startTs + 5_000, text: 'Closed unrelated task on exec_ev before REASSIGN' },
+      ]);
+      writeDiskEvents(legacyExecBare, [
+        { id: 'ev-old-2', ts: startTs + 5_000, text: 'Closed unrelated task on exec_bare before REASSIGN' },
+      ]);
+      writeDiskEvents(legacyAudReassigned, [
+        { id: 'ev-old-3', ts: materialAt + 5_000, text: 'Closed unrelated task on aud_ev after material.at before REASSIGN' },
+      ]);
+      writeDiskEvents(legacyAudBare, [
+        { id: 'ev-old-4', ts: materialAt + 5_000, text: 'Closed unrelated task on aud_bare after material.at before REASSIGN' },
+      ]);
+
+      // 1) Legacy working row WITH durable REASSIGN event in SQLite (no executorAssignedAt in state_json, updatedAt moved later)
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_legacy_w_events',
+        executor: legacyExecReassigned,
+        previousExecutors: ['deck_sub_old_exec'],
+        status: 'working',
+        startedAt: startTs,
+        createdAt: startTs - 1_000,
+        updatedAt: reassignTs + 10_000,
+      }));
+      store.recordEvent({
+        id: 'ev-reassign-w',
+        project: 'proj',
+        taskId: 'tsk_legacy_w_events',
+        writer: 'daemon',
+        role: 'daemon',
+        verb: 'REASSIGN',
+        attrs: { executor: legacyExecReassigned },
+        effect: 'reassigned',
+        unusual: false,
+        source: 'heartbeat',
+        at: reassignTs,
+      });
+
+      // 2) Legacy working row WITHOUT events (bare state_json with previousExecutors + updatedAt)
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_legacy_w_bare',
+        executor: legacyExecBare,
+        previousExecutors: ['deck_sub_old_exec'],
+        status: 'working',
+        startedAt: startTs,
+        createdAt: startTs - 1_000,
+        updatedAt: reassignTs,
+      }));
+
+      // 3) Legacy in_audit row WITH durable REASSIGN event after material.at (no auditorAssignedAt in state_json)
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_legacy_a_events',
+        executor: 'deck_sub_exec_done',
+        auditor: legacyAudReassigned,
+        previousAuditors: ['deck_sub_old_aud'],
+        status: 'in_audit',
+        material: { path: '/tmp/wt', head: 'aaaaaaa', at: materialAt },
+        startedAt: startTs,
+        createdAt: startTs - 1_000,
+        updatedAt: reassignTs + 10_000,
+      }));
+      store.recordEvent({
+        id: 'ev-reassign-a',
+        project: 'proj',
+        taskId: 'tsk_legacy_a_events',
+        writer: 'daemon',
+        role: 'daemon',
+        verb: 'REASSIGN',
+        attrs: { auditor: legacyAudReassigned },
+        effect: 'reassigned_auditor',
+        unusual: false,
+        source: 'heartbeat',
+        at: reassignTs,
+      });
+
+      // 4) Legacy in_audit row WITHOUT events (bare state_json with previousAuditors + updatedAt after material.at)
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_legacy_a_bare',
+        executor: 'deck_sub_exec_done2',
+        auditor: legacyAudBare,
+        previousAuditors: ['deck_sub_old_aud'],
+        status: 'in_audit',
+        material: { path: '/tmp/wt', head: 'bbbbbbb', at: materialAt },
+        startedAt: startTs,
+        createdAt: startTs - 1_000,
+        updatedAt: reassignTs,
+      }));
+
+      // Cold-buffer frame before current participants emit post-assignment progress: none may leak old output!
+      const frameBefore = buildGlobalTaskFleetSnapshotPayload(reassignTs + 1_000);
+      expect(frameBefore.pairs.find((p) => p.taskId === 'tsk_legacy_w_events')?.liveSummary).toBeUndefined();
+      expect(frameBefore.pairs.find((p) => p.taskId === 'tsk_legacy_w_bare')?.liveSummary).toBeUndefined();
+      expect(frameBefore.pairs.find((p) => p.taskId === 'tsk_legacy_a_events')?.liveSummary).toBeUndefined();
+      expect(frameBefore.pairs.find((p) => p.taskId === 'tsk_legacy_a_bare')?.liveSummary).toBeUndefined();
+
+      // Current participants produce new progress >= reassignment (and notice for event-backed rows, even < updatedAt!):
+      writeDiskEvents(legacyExecReassigned, [
+        { id: 'ev-old-1', ts: startTs + 5_000, text: 'Closed unrelated task on exec_ev before REASSIGN' },
+        { id: 'ev-new-1', ts: reassignTs + 500, text: 'New executor progress from event-recovered leg' },
+      ]);
+      writeDiskEvents(legacyExecBare, [
+        { id: 'ev-old-2', ts: startTs + 5_000, text: 'Closed unrelated task on exec_bare before REASSIGN' },
+        { id: 'ev-new-2', ts: newProgressTs, text: 'New executor progress on bare legacy row' },
+      ]);
+      writeDiskEvents(legacyAudReassigned, [
+        { id: 'ev-old-3', ts: materialAt + 5_000, text: 'Closed unrelated task on aud_ev after material.at before REASSIGN' },
+        { id: 'ev-new-3', ts: reassignTs + 500, text: 'New auditor progress from event-recovered leg' },
+      ]);
+      writeDiskEvents(legacyAudBare, [
+        { id: 'ev-old-4', ts: materialAt + 5_000, text: 'Closed unrelated task on aud_bare after material.at before REASSIGN' },
+        { id: 'ev-new-4', ts: newProgressTs, text: 'New auditor progress on bare legacy row' },
+      ]);
+
+      const frameAfter = buildGlobalTaskFleetSnapshotPayload(newProgressTs + 1_000);
+      expect(frameAfter.pairs.find((p) => p.taskId === 'tsk_legacy_w_events')?.liveSummary).toBe('New executor progress from event-recovered leg');
+      expect(frameAfter.pairs.find((p) => p.taskId === 'tsk_legacy_w_bare')?.liveSummary).toBe('New executor progress on bare legacy row');
+      expect(frameAfter.pairs.find((p) => p.taskId === 'tsk_legacy_a_events')?.liveSummary).toBe('New auditor progress from event-recovered leg');
+      expect(frameAfter.pairs.find((p) => p.taskId === 'tsk_legacy_a_bare')?.liveSummary).toBe('New auditor progress on bare legacy row');
+    } finally {
+      filePathSpy.mockRestore();
+      rmSync(tempDir, { recursive: true, force: true });
+      for (const s of [legacyExecReassigned, legacyExecBare, legacyAudReassigned, legacyAudBare]) {
+        timelineEmitter.forgetSession(s);
+      }
+    }
+  });
 });

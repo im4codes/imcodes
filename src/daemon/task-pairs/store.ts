@@ -283,6 +283,7 @@ export class TaskPairStore {
    */
   #activeIndex: ActivePairIndex | undefined;
   readonly #livenessDbWriteAt = new Map<string, number>();
+  readonly #legacyRoleAssignedCache = new Map<string, { executorAssignedAt?: number; auditorAssignedAt?: number }>();
   /**
    * Both owner and participant machine authority JWTs stay strictly in daemon RAM
    * (never persisted to SQLite). Participant provenance (`kind = 'participant'`,
@@ -438,6 +439,7 @@ export class TaskPairStore {
     this.#livenessFlushTimer = undefined;
     this.#activeIndex = undefined;
     this.#livenessDbWriteAt.clear();
+    this.#legacyRoleAssignedCache.clear();
     this.#pendingLiveness.clear();
     this.#inMemoryPrivateAuthorities.clear();
     this.#db.close();
@@ -830,6 +832,10 @@ export class TaskPairStore {
     }
     this.#pendingLiveness.delete(pairKey(project, state.taskId));
     this.#livenessDbWriteAt.delete(pairKey(project, state.taskId));
+    const key = pairKey(project, state.taskId);
+    for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
+      if (cacheKey.startsWith(`${key}\u0000`)) this.#legacyRoleAssignedCache.delete(cacheKey);
+    }
     this.#refreshIndexEntry(project, state.taskId);
     for (const listener of this.#listeners) {
       try { listener(project, state.taskId); } catch { /* observers never break a write */ }
@@ -922,6 +928,12 @@ export class TaskPairStore {
       event.id, event.project, event.taskId, event.writer, event.role, event.verb, JSON.stringify(event.attrs),
       event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
     );
+    if (Number(result.changes) > 0 && (event.verb === 'REASSIGN' || event.verb === 'DISPATCH' || event.verb === 'QUEUE')) {
+      const prefix = `${pairKey(event.project, event.taskId)}\u0000`;
+      for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
+        if (cacheKey.startsWith(prefix)) this.#legacyRoleAssignedCache.delete(cacheKey);
+      }
+    }
     return Number(result.changes) > 0;
   }
 
@@ -956,6 +968,12 @@ export class TaskPairStore {
       event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
       ...guarded,
     );
+    if (Number(result.changes) > 0 && (event.verb === 'REASSIGN' || event.verb === 'DISPATCH' || event.verb === 'QUEUE')) {
+      const prefix = `${pairKey(event.project, event.taskId)}\u0000`;
+      for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
+        if (cacheKey.startsWith(prefix)) this.#legacyRoleAssignedCache.delete(cacheKey);
+      }
+    }
     return Number(result.changes) > 0;
   }
 
@@ -972,6 +990,54 @@ export class TaskPairStore {
     const rows = this.#db.prepare('SELECT * FROM task_pair_events WHERE project = ? AND task_id = ? ORDER BY at DESC LIMIT ?')
       .all(project, taskId, limit) as Array<Record<string, unknown>>;
     return rows.map(eventFromRow);
+  }
+
+  /**
+   * Recover role-assignment timestamps for active legacy pairs persisted before
+   * `executorAssignedAt`/`auditorAssignedAt` existed, using durable `task_pair_events`.
+   */
+  getLegacyRoleAssignedAt(
+    project: string,
+    state: Pick<TaskPairState, 'taskId' | 'executor' | 'auditor' | 'executorAssignedAt' | 'auditorAssignedAt'>,
+  ): { executorAssignedAt?: number; auditorAssignedAt?: number } {
+    const needExec = Boolean(state.executor && state.executorAssignedAt === undefined);
+    const needAud = Boolean(state.auditor && state.auditor !== TASK_PAIR_NO_AUDITOR && state.auditorAssignedAt === undefined);
+    if (!needExec && !needAud) return {};
+    const cacheKey = `${pairKey(project, state.taskId)}\u0000${state.executor ?? ''}\u0000${state.auditor ?? ''}`;
+    const cached = this.#legacyRoleAssignedCache.get(cacheKey);
+    if (cached) return cached;
+    const rows = this.#db.prepare(
+      "SELECT attrs_json, at FROM task_pair_events WHERE project = ? AND task_id = ? AND verb IN ('REASSIGN', 'DISPATCH', 'QUEUE') ORDER BY at ASC, rowid ASC",
+    ).all(project, state.taskId) as Array<{ attrs_json: string; at: number }>;
+    let curExec: string | undefined;
+    let curExecAt: number | undefined;
+    let curAud: string | undefined;
+    let curAudAt: number | undefined;
+    for (const row of rows) {
+      let attrs: Record<string, string>;
+      try {
+        attrs = JSON.parse(String(row.attrs_json)) as Record<string, string>;
+      } catch {
+        continue;
+      }
+      const at = Number(row.at);
+      if (!Number.isFinite(at) || at <= 0) continue;
+      if (attrs.executor && attrs.executor !== curExec) {
+        curExec = attrs.executor;
+        curExecAt = at;
+      }
+      if (attrs.auditor && attrs.auditor !== curAud) {
+        curAud = attrs.auditor;
+        curAudAt = attrs.auditor === TASK_PAIR_NO_AUDITOR ? undefined : at;
+      }
+    }
+    const resolved: { executorAssignedAt?: number; auditorAssignedAt?: number } = {
+      ...(needExec && curExec === state.executor && curExecAt ? { executorAssignedAt: curExecAt } : {}),
+      ...(needAud && curAud === state.auditor && curAudAt ? { auditorAssignedAt: curAudAt } : {}),
+    };
+    if (this.#legacyRoleAssignedCache.size >= 500) this.#legacyRoleAssignedCache.clear();
+    this.#legacyRoleAssignedCache.set(cacheKey, resolved);
+    return resolved;
   }
 
   /**

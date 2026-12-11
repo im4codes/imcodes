@@ -140,18 +140,65 @@ function validPositiveTs(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-function resolveParticipantProgressMinTs(state: TaskPairState, startedAt: number | undefined): number {
+function safeLegacyAssignedAt(
+  project: string,
+  state: TaskPairState,
+): { executorAssignedAt?: number; auditorAssignedAt?: number } {
+  try {
+    return getTaskPairStore().getLegacyRoleAssignedAt(project, state);
+  } catch {
+    return {};
+  }
+}
+
+function resolveParticipantProgressMinTs(
+  state: TaskPairState,
+  liveness: StoredTaskPair['liveness'] | undefined,
+  startedAt: number | undefined,
+  project?: string,
+  allowStoreLookup = false,
+): number {
   const pairFloorTs = Math.max(startedAt ?? 0, validPositiveTs(state.createdAt));
   if (state.status === 'in_audit') {
+    const explicitAudAt = validPositiveTs(state.auditorAssignedAt);
+    if (explicitAudAt > 0) {
+      return Math.max(pairFloorTs, validPositiveTs(state.material?.at), explicitAudAt);
+    }
+    // Legacy active row persisted without auditorAssignedAt: recover from durable REASSIGN/DISPATCH events
+    // first, or fall back conservatively to liveness instruction delivery / replacement updatedAt when no event exists.
+    const eventAudAt = allowStoreLookup && project
+      ? validPositiveTs(safeLegacyAssignedAt(project, state).auditorAssignedAt)
+      : 0;
+    const instructionAudAt = validPositiveTs(liveness?.lastInstructionAuditorAt);
+    const replacedAudFallback = eventAudAt === 0 && state.previousAuditors.length > 0
+      ? validPositiveTs(state.updatedAt)
+      : 0;
     return Math.max(
       pairFloorTs,
-      validPositiveTs(state.auditorAssignedAt),
       validPositiveTs(state.material?.at),
+      eventAudAt,
+      instructionAudAt,
+      replacedAudFallback,
     );
   }
+  const explicitExecAt = validPositiveTs(state.executorAssignedAt);
+  if (explicitExecAt > 0) {
+    return Math.max(pairFloorTs, explicitExecAt);
+  }
+  // Legacy active row persisted without executorAssignedAt: recover from durable REASSIGN/DISPATCH events
+  // first, or fall back conservatively to instruction delivery / replacement updatedAt when no event exists.
+  const eventExecAt = allowStoreLookup && project
+    ? validPositiveTs(safeLegacyAssignedAt(project, state).executorAssignedAt)
+    : 0;
+  const instructionExecAt = validPositiveTs(liveness?.lastInstructionExecutorAt);
+  const replacedExecFallback = eventExecAt === 0 && (state.previousExecutors?.length ?? 0) > 0
+    ? validPositiveTs(state.updatedAt)
+    : 0;
   return Math.max(
     pairFloorTs,
-    validPositiveTs(state.executorAssignedAt),
+    eventExecAt,
+    instructionExecAt,
+    replacedExecFallback,
   );
 }
 
@@ -161,7 +208,9 @@ function resolveParticipantProgressMinTs(state: TaskPairState, startedAt: number
  */
 function extractActiveParticipantProgress(
   state: TaskPairState,
+  liveness: StoredTaskPair['liveness'] | undefined,
   startedAt: number | undefined,
+  project?: string,
 ): string | undefined {
   if (state.status !== 'working' && state.status !== 'rework' && state.status !== 'in_audit') {
     return undefined;
@@ -171,7 +220,7 @@ function extractActiveParticipantProgress(
   }
   const participant = state.status === 'in_audit' ? state.auditor : state.executor;
   if (!participant || isNoAuditorSentinel(participant)) return undefined;
-  const minTs = resolveParticipantProgressMinTs(state, startedAt);
+  const minTs = resolveParticipantProgressMinTs(state, liveness, startedAt, project, true);
   const events = readRecentParticipantEvents(participant, minTs);
   if (events.length === 0) return undefined;
 
@@ -243,7 +292,7 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
   const liveSummary = state.blockedNote?.trim()
     || (verdictAppliesToLiveSummary ? lastAudit?.summary : undefined)
     || (verdictAppliesToLiveSummary ? appliedNoticeText : undefined)
-    || extractActiveParticipantProgress(state, startedAt)
+    || extractActiveParticipantProgress(state, stored.liveness, startedAt, project)
     || undefined;
   const rawEndedAt = state.workspace?.endedAt;
   const endedAt = typeof rawEndedAt === 'number' && Number.isFinite(rawEndedAt) && rawEndedAt > 0
@@ -340,7 +389,7 @@ export function isActiveTaskPairProgressEvent(
   }
   if (typeof event.ts === 'number' && Number.isFinite(event.ts)) {
     const startedAt = validPositiveTs(state.startedAt) || undefined;
-    if (event.ts < resolveParticipantProgressMinTs(state, startedAt)) return false;
+    if (event.ts < resolveParticipantProgressMinTs(state, stored.liveness, startedAt, stored.project, false)) return false;
   }
   return true;
 }
