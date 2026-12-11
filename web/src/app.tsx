@@ -19213,6 +19213,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           <MachineTerminalPanel
             tabs={machineTerminalState.tabs}
             activeTabId={machineTerminalState.activeTabId}
+            onSelectMachine={openMachineTerminal}
             onSelectTab={(tabId) => setMachineTerminalState((s) => ({ ...s, activeTabId: tabId }))}
             onCloseTab={(tabId) => setMachineTerminalState((s) => {
               const nextTabs = s.tabs.filter((t) => t.tabId !== tabId);

@@ -3196,4 +3196,17 @@ describe('styles.css regression contracts', () => {
       expect(builtCss).not.toMatch(/url\(\s*['"]?data:(?:font|application\/font|application\/x-font)/i);
     }
   });
+
+  it('styles machine-terminal-tab-add cleanly and keeps ControlledNodeMachineMenu z-index above mobile overlay', () => {
+    const quickMenuRule = cssWithoutComments.match(/\.controlled-node-quick-menu\s*\{([^}]*)\}/)?.[1] ?? '';
+    const zMatch = quickMenuRule.match(/z-index:\s*(\d+)/);
+    expect(zMatch).not.toBeNull();
+    expect(Number(zMatch![1])).toBeGreaterThan(6530);
+
+    const addRule = cssWithoutComments.match(/\.machine-terminal-tab-add\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(addRule).toContain('flex-shrink: 0');
+    const mobileCloseRules = cssWithoutComments.match(/\.machine-terminal-mobile-close\s*\{([^}]*)\}/g)?.join('\n') ?? '';
+    expect(mobileCloseRules).toContain('margin-left: auto');
+    expect(mobileCloseRules).toContain('flex-shrink: 0');
+  });
 });

@@ -11,12 +11,16 @@ import {
 import type { MachineListItem } from '../api/machines.js';
 import { getApiBaseUrl } from '../api.js';
 import {
+  canOpenMachineTerminal,
   clampMachineTerminalDims,
   createMachineTerminalId,
+  resolveMachineTerminalDisabledReason,
 } from '../controlled-node-terminal.js';
 import { openMachineTerminalWindow } from '../machine-terminal-window.js';
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
+import { isNative } from '../native.js';
 import { WsClient } from '../ws-client.js';
+import { ControlledNodeMachineMenu } from './ControlledNodeMachineMenu.js';
 import { FloatingPanel } from './FloatingPanel.js';
 import {
   rememberMinimizeOrigin,
@@ -477,6 +481,10 @@ export function MachineTerminalSession({
   }, [status, resolvedShell, shell, pid, exitInfo, t]);
 
   const readOnly = status !== 'open';
+  const handleShellSelect = (e: Event) => {
+    const next = ((e.currentTarget as HTMLSelectElement).value || 'default') as MachineTerminalShell;
+    if (next !== shell) onShellChange(next);
+  };
 
   return (
     <div
@@ -504,7 +512,8 @@ export function MachineTerminalSession({
               data-testid="machine-terminal-shell-select"
               aria-label={t('machine_terminal.shell_label', { defaultValue: 'Shell' })}
               value={shell}
-              onChange={(e) => onShellChange((e.currentTarget.value || 'default') as MachineTerminalShell)}
+              onInput={handleShellSelect}
+              onChange={handleShellSelect}
             >
               {MACHINE_TERMINAL_SHELLS.map((sh) => (
                 <option key={sh} value={sh}>
@@ -642,6 +651,7 @@ export interface MachineTerminalPanelProps {
   minimized?: boolean;
   onMinimize?: () => void;
   onRestore?: () => void;
+  onSelectMachine?: (machine: MachineListItem) => void;
   zIndex?: number;
   onFocus?: () => void;
   wsFactory?: (machine: MachineListItem) => WsClient;
@@ -657,6 +667,7 @@ export function MachineTerminalPanel({
   minimized = false,
   onMinimize,
   onRestore,
+  onSelectMachine,
   zIndex = 5110,
   onFocus,
   wsFactory,
@@ -664,10 +675,18 @@ export function MachineTerminalPanel({
   const { t } = useTranslation();
   const [isMobile, setIsMobile] = useState(() => isMobileDevice());
   const minimizeOriginRef = useRef<RemoteDesktopMinimizeOrigin | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => subscribeDeviceLayoutChange(() => {
     setIsMobile(isMobileDevice());
   }), []);
+
+  useEffect(() => {
+    if (tabs.length === 0 || !onSelectMachine) {
+      setPickerOpen(false);
+    }
+  }, [tabs.length, onSelectMachine]);
 
   if (tabs.length === 0) return null;
 
@@ -675,10 +694,11 @@ export function MachineTerminalPanel({
   const panelTitle = tabs.length === 1
     ? `${activeTab.machine.displayName} — ${t('machine_terminal.title', { defaultValue: 'Terminal' })}`
     : `${t('machine_terminal.title', { defaultValue: 'Terminal' })} (${tabs.length})`;
+  const showTabbar = tabs.length > 1 || isMobile || Boolean(onSelectMachine);
 
   const body = (
     <div class="machine-terminal-shell-root">
-      {(tabs.length > 1 || isMobile) && (
+      {showTabbar && (
         <div class="machine-terminal-tabbar" data-testid="machine-terminal-tabbar">
           <div class="machine-terminal-tabs">
             {tabs.map((tab) => {
@@ -710,6 +730,23 @@ export function MachineTerminalPanel({
               );
             })}
           </div>
+          {onSelectMachine && (
+            <button
+              ref={addButtonRef}
+              type="button"
+              class="machine-terminal-tab-add"
+              data-testid="machine-terminal-add"
+              aria-haspopup="menu"
+              aria-expanded={pickerOpen}
+              aria-label={t('machine_terminal.add_tab', { defaultValue: 'Open terminal on another node' })}
+              title={t('machine_terminal.add_tab', { defaultValue: 'Open terminal on another node' })}
+              onClick={() => setPickerOpen((open) => !open)}
+            >
+              <svg viewBox="0 0 20 20" aria-hidden="true">
+                <path d="M10 4v12M4 10h12" />
+              </svg>
+            </button>
+          )}
           {isMobile && (
             <button
               type="button"
@@ -722,6 +759,27 @@ export function MachineTerminalPanel({
             </button>
           )}
         </div>
+      )}
+
+      {onSelectMachine && (
+        <ControlledNodeMachineMenu
+          anchorRef={addButtonRef}
+          open={pickerOpen}
+          onClose={() => setPickerOpen(false)}
+          onSelect={(machine) => {
+            setPickerOpen(false);
+            onSelectMachine(machine);
+          }}
+          isSelectable={canOpenMachineTerminal}
+          disabledReason={(machine) => resolveMachineTerminalDisabledReason(machine, t)}
+          onOpenInWindow={!isMobile && !isNative()
+            ? (machine) => {
+                setPickerOpen(false);
+                openMachineTerminalWindow(machine.serverId, { accountUserId: machine.accountUserId ?? null });
+              }
+            : undefined}
+          label={t('controlled_nodes.machines_title', { defaultValue: 'Controlled Nodes' })}
+        />
       )}
 
       <div class="machine-terminal-body">

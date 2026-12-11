@@ -747,4 +747,198 @@ describe('MachineTerminalPanel', () => {
       anchor.remove();
     }
   });
+
+  it('omits + button and single-tab desktop tabbar when onSelectMachine is omitted', () => {
+    const fakeWs = createFakeWs();
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-compat', machine: makeMachine('srv-compat', 'Compat Host'), shell: 'default' }]}
+        activeTabId="tab-compat"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => fakeWs as unknown as WsClient}
+      />,
+    );
+
+    expect(screen.queryByTestId('machine-terminal-tabbar')).toBeNull();
+    expect(screen.queryByTestId('machine-terminal-add')).toBeNull();
+  });
+
+  it('opens grouped ControlledNodeMachineMenu from +, disables ineligible nodes, selects eligible nodes, and closes cleanly', async () => {
+    const fakeWs = createFakeWs();
+    const onSelectMachine = vi.fn();
+
+    const activeHost: MachineListItem = {
+      ...makeMachine('srv-alpha', 'Alpha Node'),
+      nodeId: 'cn_1111111111',
+      teamIds: ['grp-prod'],
+      teamNames: ['Prod'],
+    };
+    const eligibleOther: MachineListItem = {
+      ...makeMachine('srv-beta', 'Beta Node'),
+      nodeId: 'cn_2222222222',
+      teamIds: ['grp-edge'],
+      teamNames: ['Edge'],
+    };
+    const offlineHost: MachineListItem = {
+      ...makeMachine('srv-offline', 'Offline Box'),
+      nodeId: 'cn_3333333333',
+      online: false,
+      teamIds: ['grp-prod'],
+      teamNames: ['Prod'],
+    };
+    const noCapHost: MachineListItem = {
+      ...makeMachine('srv-nocap', 'Old Daemon Box'),
+      nodeId: 'cn_4444444444',
+      capabilities: [],
+    };
+    const viewerHost: MachineListItem = {
+      ...makeMachine('srv-viewer', 'Viewer Box'),
+      nodeId: 'cn_5555555555',
+      accessRole: 'viewer',
+    };
+
+    listControllableMachinesMock.mockResolvedValue([
+      activeHost,
+      eligibleOther,
+      offlineHost,
+      noCapHost,
+      viewerHost,
+    ]);
+
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-alpha', machine: activeHost, shell: 'default' }]}
+        activeTabId="tab-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        onSelectMachine={onSelectMachine}
+        wsFactory={() => fakeWs as unknown as WsClient}
+      />,
+    );
+
+    // Tabbar renders even with a single tab when onSelectMachine is provided
+    expect(screen.getByTestId('machine-terminal-tabbar')).toBeTruthy();
+    const addBtn = screen.getByTestId('machine-terminal-add');
+    expect(addBtn.getAttribute('aria-expanded')).toBe('false');
+
+    // Clicking + opens ControlledNodeMachineMenu with groups and search
+    fireEvent.click(addBtn);
+    expect(addBtn.getAttribute('aria-expanded')).toBe('true');
+
+    const menu = await screen.findByRole('menu');
+    expect(menu.className).toContain('controlled-node-quick-menu');
+    await waitFor(() => expect(screen.getByText('Beta Node')).toBeTruthy());
+
+    // Group tabs & search exist inside the reused menu
+    expect(screen.getByTestId('controlled-node-quick-group-grp-prod')).toBeTruthy();
+    expect(screen.getByTestId('controlled-node-quick-group-grp-edge')).toBeTruthy();
+    const searchInput = screen.getByPlaceholderText('controlled_nodes.search_placeholder');
+    expect(searchInput).toBeTruthy();
+
+    // Filter to Edge group and verify eligible selection
+    fireEvent.click(screen.getByTestId('controlled-node-quick-group-grp-edge'));
+    expect(screen.getByText('Beta Node')).toBeTruthy();
+    expect(screen.queryByText('Offline Box')).toBeNull();
+
+    // Search across groups under default Online filter hides Offline Box, while online ineligible rows are disabled with reason
+    fireEvent.input(searchInput, { target: { value: 'Box' } });
+    expect(screen.queryByText('Offline Box')).toBeNull();
+    const noCapRow = screen.getByText('Old Daemon Box').closest('button[role="menuitem"]')!;
+    const viewerRow = screen.getByText('Viewer Box').closest('button[role="menuitem"]')!;
+    expect(noCapRow.getAttribute('aria-disabled')).toBe('true');
+    expect(noCapRow.getAttribute('title')).toContain('machine.terminal.v1');
+    expect(viewerRow.getAttribute('aria-disabled')).toBe('true');
+    expect(viewerRow.getAttribute('title')).toContain('Viewers cannot open interactive terminals');
+
+    // Switch status filter to All so Offline Box is listed and disabled with Offline reason
+    fireEvent.click(screen.getByTestId('controlled-node-quick-status-all'));
+    const offlineRow = screen.getByText('Offline Box').closest('button[role="menuitem"]')!;
+    expect(offlineRow.getAttribute('aria-disabled')).toBe('true');
+    expect(offlineRow.getAttribute('title')).toBe('Offline');
+
+    // Clicking disabled rows does not fire onSelectMachine or close menu
+    fireEvent.click(offlineRow);
+    expect(onSelectMachine).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu')).toBeTruthy();
+
+    // Clear search and select eligible Beta Node
+    fireEvent.input(searchInput, { target: { value: '' } });
+    const betaRow = screen.getByText('Beta Node').closest('button[role="menuitem"]')!;
+    fireEvent.click(betaRow);
+    expect(onSelectMachine).toHaveBeenCalledWith(eligibleOther);
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(addBtn.getAttribute('aria-expanded')).toBe('false');
+
+    // Desktop provides Open in window action in menu
+    fireEvent.click(addBtn);
+    await screen.findByRole('menu');
+    const winButtons = screen.getAllByLabelText('remote_desktop.open_new_window');
+    const betaWinBtn = winButtons.find((btn) => btn.getAttribute('aria-disabled') !== 'true')!;
+    expect(betaWinBtn).toBeTruthy();
+    fireEvent.click(betaWinBtn);
+    expect(openedWindows).toContainEqual({ serverId: 'srv-beta', shell: undefined, accountUserId: null });
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    // Open again and toggle close by clicking + again
+    fireEvent.click(addBtn);
+    await screen.findByRole('menu');
+    fireEvent.click(addBtn);
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    // Open again and close via Escape
+    fireEvent.click(addBtn);
+    await screen.findByRole('menu');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    // Open again and close via outside pointerdown
+    fireEvent.click(addBtn);
+    await screen.findByRole('menu');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+      document.body.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+    });
+    expect(screen.queryByRole('menu')).toBeNull();
+  });
+
+  it('renders + alongside mobile close button and hides desktop pop-out action on mobile', async () => {
+    mockIsMobile = true;
+    const fakeWs = createFakeWs();
+    const onSelectMachine = vi.fn();
+    const mobileHost: MachineListItem = {
+      ...makeMachine('srv-mob', 'Mobile Host'),
+      nodeId: 'cn_6666666666',
+    };
+    listControllableMachinesMock.mockResolvedValue([mobileHost]);
+
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'tab-mob', machine: mobileHost, shell: 'default' }]}
+        activeTabId="tab-mob"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        onSelectMachine={onSelectMachine}
+        wsFactory={() => fakeWs as unknown as WsClient}
+      />,
+    );
+
+    const overlay = screen.getByTestId('machine-terminal-mobile-overlay');
+    expect(overlay).toBeTruthy();
+    expect(screen.getByTestId('machine-terminal-add')).toBeTruthy();
+    expect(screen.getByTestId('machine-terminal-mobile-close')).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId('machine-terminal-add'));
+    await screen.findByRole('menu');
+    expect(screen.queryByLabelText('remote_desktop.open_new_window')).toBeNull();
+  });
 });

@@ -6511,6 +6511,7 @@
     "restore": "恢复终端（{{count}}）",
     "open": "终端",
     "open_window": "独立窗口打开",
+    "add_tab": "打开其他节点终端",
     "shell_label": "Shell",
     "shell_default": "默认",
     "reconnect": "重新连接",

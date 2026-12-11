@@ -34543,7 +34543,7 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
@@ -34609,9 +34609,46 @@ html.pro-unlocked .settings-page-root::-webkit-scrollbar-thumb:hover {
   font-size: 14px;
 }
 
+.machine-terminal-tab-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #7fa3b8;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.machine-terminal-tab-add svg {
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.machine-terminal-tab-add:hover,
+.machine-terminal-tab-add:focus-visible,
+.machine-terminal-tab-add[aria-expanded="true"] {
+  border-color: rgba(255, 255, 255, 0.30);
+  background: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  outline: none;
+}
+
 .machine-terminal-mobile-close {
   width: 30px;
   height: 30px;
+  margin-left: auto;
   border-radius: 7px;
   border: 1px solid rgba(148, 163, 184, 0.22);
   font-size: 16px;

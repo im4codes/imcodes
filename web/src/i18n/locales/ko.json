@@ -6511,6 +6511,7 @@
     "restore": "터미널 복원 ({{count}})",
     "open": "터미널",
     "open_window": "새 창에서 열기",
+    "add_tab": "다른 노드에서 터미널 열기",
     "shell_label": "Shell",
     "shell_default": "기본값",
     "reconnect": "다시 연결",

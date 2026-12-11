@@ -6511,6 +6511,7 @@
     "restore": "還原終端機（{{count}}）",
     "open": "終端機",
     "open_window": "在新視窗開啟",
+    "add_tab": "開啟其他節點終端機",
     "shell_label": "Shell",
     "shell_default": "預設",
     "reconnect": "重新連線",

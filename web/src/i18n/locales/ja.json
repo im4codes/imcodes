@@ -6511,6 +6511,7 @@
     "restore": "ターミナルを復元（{{count}}）",
     "open": "ターミナル",
     "open_window": "別ウィンドウで開く",
+    "add_tab": "別のノードでターミナルを開く",
     "shell_label": "Shell",
     "shell_default": "デフォルト",
     "reconnect": "再接続",

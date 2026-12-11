@@ -6511,6 +6511,7 @@
     "restore": "Restaurar terminal ({{count}})",
     "open": "Terminal",
     "open_window": "Abrir en ventana",
+    "add_tab": "Abrir terminal en otro nodo",
     "shell_label": "Shell",
     "shell_default": "Predeterminado",
     "reconnect": "Reconectar",
