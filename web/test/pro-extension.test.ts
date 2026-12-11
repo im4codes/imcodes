@@ -2933,7 +2933,7 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     pendingByTask.get('tsk_high_behind_slow')!({ summary: 'AI:High full budget', summarized: true });
     expect(await highBehindSlow).toEqual({ summary: 'AI:High full budget', summarized: true });
 
-    // 4b. If a hung low call forces a high waiter to reject at 8s, the high key is NOT cooled down for 30s.
+    // 4b. If a hung low call forces a bounded high waiter (no waitForSlotUntilAborted) to reject at 8s, the high key is NOT cooled down for 30s.
     const hungLow = summarizeTaskSummaryViaNativePro(
       { taskId: 'tsk_hung_low', title: 'HL', rawText: 'Hung low text' },
       { serial: true, priority: 'low' },
@@ -2955,5 +2955,33 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     await vi.waitFor(() => expect(pendingByTask.has('tsk_rejected_high')).toBe(true));
     pendingByTask.get('tsk_rejected_high')!({ summary: 'AI:High immediate retry', summarized: true });
     expect(await retryRejectedHigh).toEqual({ summary: 'AI:High immediate retry', summarized: true });
+
+    // 4c. Cancellable high waiter with waitForSlotUntilAborted remains queued past 8s, auto-acquires when slow low call settles at 10s,
+    // and still dequeues immediately if its AbortSignal fires.
+    const hungLow2 = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_hung_low_2', title: 'HL2', rawText: 'Hung low 2 text' },
+      { serial: true, priority: 'low' },
+    );
+    const persistHighAc = new AbortController();
+    const persistHigh = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_persist_high', title: 'PH', rawText: 'Persistent high text' },
+      { serial: true, priority: 'high', signal: persistHighAc.signal, waitForSlotUntilAborted: true },
+    );
+    const abortHighAc = new AbortController();
+    const abortHigh = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_abort_persist_high', title: 'APH', rawText: 'Aborted persistent high' },
+      { serial: true, priority: 'high', signal: abortHighAc.signal, waitForSlotUntilAborted: true },
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await hungLow2).toEqual({ summary: 'Hung low 2 text', summarized: false });
+    expect(pendingByTask.has('tsk_persist_high')).toBe(false);
+    abortHighAc.abort();
+    expect(await abortHigh).toEqual({ summary: 'Aborted persistent high', summarized: false });
+
+    pendingByTask.get('tsk_hung_low_2')!({ summarized: false });
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_persist_high')).toBe(true));
+    expect(pendingByTask.has('tsk_abort_persist_high')).toBe(false);
+    pendingByTask.get('tsk_persist_high')!({ summary: 'AI:Persist high settled', summarized: true });
+    expect(await persistHigh).toEqual({ summary: 'AI:Persist high settled', summarized: true });
   });
 });

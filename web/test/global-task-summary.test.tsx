@@ -2751,4 +2751,158 @@ describe('GlobalTaskModeView smart summaries', () => {
     ]);
     view.unmount();
   });
+
+  it('automatically resumes updated active card, liveOverview, and remaining terminal cards without extra updates when in-flight low call settles after >8s', async () => {
+    vi.useFakeTimers();
+    const callOrder: string[] = [];
+    const cardQueueByTask = new Map<string, Array<(v: { summary?: string; summarized?: boolean }) => void>>();
+    const overviewQueue: Array<(v: { summary?: string; summarized?: boolean }) => void> = [];
+
+    const summarizeTaskSummary = vi.fn(({ taskId, rawText }: { taskId: string; rawText: string }) => {
+      callOrder.push(`card:${taskId}:${rawText}`);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        const list = cardQueueByTask.get(taskId) ?? [];
+        list.push(resolve);
+        cardQueueByTask.set(taskId, list);
+      });
+    });
+    const summarizeLiveOverview = vi.fn(({ items }: { items: Array<{ detail?: string }> }) => {
+      callOrder.push(`overview:${items[0]?.detail ?? ''}`);
+      return new Promise<{ summary?: string; summarized?: boolean }>((resolve) => {
+        overviewQueue.push(resolve);
+      });
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+    const makeActive = (liveSummary: string) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: 'deck_live',
+      brainLabel: 'Main',
+      taskId: 'tsk_live',
+      title: 'Live Task',
+      status: 'working',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 0, audited: 0 },
+      liveSummary,
+      createdAt: 100,
+      updatedAt: 900,
+      isTerminal: false,
+      needsAttention: false,
+    });
+    const makeDone = (taskId: string, updatedAt: number) => ({
+      serverId: 'srv-1',
+      serverName: 'M3',
+      serverOnline: true,
+      projectName: 'imcodes',
+      brainSession: `deck_${taskId}`,
+      brainLabel: 'Main',
+      taskId,
+      title: `Done ${taskId}`,
+      status: 'done',
+      flags: [] as string[],
+      round: 1,
+      checklist: { total: 1, implemented: 1, audited: 1 },
+      lastAudit: {
+        verb: 'PASS' as const,
+        round: 1,
+        counts: { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0 },
+        blocking: ['P0'],
+        blockingCount: 0,
+        findingsCount: 0,
+        summary: `Summary ${taskId}`,
+      },
+      createdAt: 100,
+      updatedAt,
+      isTerminal: true,
+      needsAttention: false,
+    });
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      tasks: [makeActive('Step 1'), makeDone('tsk_t1', 700), makeDone('tsk_t2', 600)],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cardQueueByTask.get('tsk_live')).toHaveLength(1);
+
+    cardQueueByTask.get('tsk_live')![0]!({ summary: 'AI Step 1', summarized: true });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(overviewQueue).toHaveLength(1);
+
+    overviewQueue[0]!({ summary: 'Overview Step 1', summarized: true });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cardQueueByTask.get('tsk_t1')).toHaveLength(1);
+
+    // Trigger active update once while tsk_t1 is in flight, with NO further updates afterwards.
+    await act(async () => {
+      globalTaskModeStore.setState({
+        tasks: [makeActive('Step 2'), makeDone('tsk_t1', 700), makeDone('tsk_t2', 600)],
+      });
+    });
+
+    // Advance past 8s UI/wait timeout while tsk_t1 STILL holds the native slot (total 10s > 8s):
+    // single-slot mutual exclusion stays intact, tsk_t2 is blocked, and Step 2 remains queued.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(cardQueueByTask.has('tsk_t2')).toBe(false);
+    expect(cardQueueByTask.get('tsk_live')).toHaveLength(1);
+
+    // When slow tsk_t1 finally settles after >8s with zero extra updates, Step 2 -> Live Overview -> tsk_t1 retry -> tsk_t2 execute in order!
+    cardQueueByTask.get('tsk_t1')![0]!({ summarized: false });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cardQueueByTask.get('tsk_live')).toHaveLength(2);
+    expect(cardQueueByTask.has('tsk_t2')).toBe(false);
+
+    cardQueueByTask.get('tsk_live')![1]!({ summary: 'AI Step 2', summarized: true });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(overviewQueue).toHaveLength(2);
+
+    overviewQueue[1]!({ summary: 'Overview Step 2', summarized: true });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(screen.getByTestId('task-mode-live-overview').textContent).toBe('Overview Step 2');
+    expect(cardQueueByTask.get('tsk_t1')).toHaveLength(2);
+
+    cardQueueByTask.get('tsk_t1')![1]!({ summary: 'AI Done t1', summarized: true });
+    await vi.advanceTimersByTimeAsync(10);
+    expect(cardQueueByTask.get('tsk_t2')).toHaveLength(1);
+
+    cardQueueByTask.get('tsk_t2')![0]!({ summary: 'AI Done t2', summarized: true });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(
+      document.querySelector('[data-testid="task-mode-audit-strip-tsk_t1"] .global-task-audit-strip-summary')?.textContent,
+    ).toBe('AI Done t1');
+    expect(
+      document.querySelector('[data-testid="task-mode-audit-strip-tsk_t2"] .global-task-audit-strip-summary')?.textContent,
+    ).toBe('AI Done t2');
+    expect(callOrder).toEqual([
+      'card:tsk_live:Step 1',
+      'overview:Step 1',
+      'card:tsk_t1:Summary tsk_t1',
+      'card:tsk_live:Step 2',
+      'overview:Step 2',
+      'card:tsk_t1:Summary tsk_t1',
+      'card:tsk_t2:Summary tsk_t2',
+    ]);
+    view.unmount();
+  });
 });

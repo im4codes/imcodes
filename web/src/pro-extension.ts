@@ -430,6 +430,8 @@ export interface NativeProTaskSummaryCallOptions {
   serial?: boolean;
   /** Scheduling priority inside the wait queue ('high' jumps ahead of queued 'low' items; default 'high'). */
   priority?: NativeProSummaryPriority;
+  /** Keep a cancellable (AbortSignal-backed) waiter queued until slot release or abort instead of expiring on wait timeout. */
+  waitForSlotUntilAborted?: boolean;
 }
 
 export interface NativeProLiveOverviewCallOptions extends NativeProTaskSummaryCallOptions {
@@ -610,11 +612,13 @@ function acquireTaskSummarySlot(
   timeoutMs: number,
   options?: {
     priority?: NativeProSummaryPriority;
+    waitForSlotUntilAborted?: boolean;
     isCancelled?: () => boolean;
     setCancelHook?: (fn: (() => void) | undefined) => void;
   },
 ): Promise<SlotAcquireOutcome> {
   const priority: NativeProSummaryPriority = options?.priority ?? 'high';
+  const waitUntilAborted = options?.waitForSlotUntilAborted === true;
   if (pool.disposed || options?.isCancelled?.()) {
     return Promise.resolve('cancelled');
   }
@@ -622,7 +626,7 @@ function acquireTaskSummarySlot(
     pool.activeCount += 1;
     return Promise.resolve('acquired');
   }
-  if (timeoutMs <= 0) {
+  if (!waitUntilAborted && timeoutMs <= 0) {
     return Promise.resolve('rejected');
   }
   if (pool.waitQueue.length >= TASK_SUMMARY_WAIT_QUEUE_MAX) {
@@ -677,12 +681,14 @@ function acquireTaskSummarySlot(
     options?.setCancelHook?.(() => {
       waiter.onCancel();
     });
-    waitTimer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve('rejected');
-    }, timeoutMs);
+    if (!waitUntilAborted) {
+      waitTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve('rejected');
+      }, timeoutMs);
+    }
     enqueueTaskSummaryWaiter(pool, waiter);
   });
 }
@@ -774,6 +780,7 @@ async function runCachedNativeProSummary(
   options?.signal?.addEventListener('abort', onAbort, { once: true });
 
   const priority: NativeProSummaryPriority = options?.priority ?? 'high';
+  const waitForSlotUntilAborted = options?.waitForSlotUntilAborted === true && Boolean(options?.signal);
   const slotPool: TaskSummarySlotPool = options?.serial
     ? ensureTaskModeSerialPool(scope.plugin)
     : scope;
@@ -788,6 +795,7 @@ async function runCachedNativeProSummary(
     } else {
       slotOutcome = await acquireTaskSummarySlot(slotPool, deadline - Date.now(), {
         priority,
+        waitForSlotUntilAborted,
         isCancelled: () => scope.disposed || !entry.hasActiveSubscriber(),
         setCancelHook: (fn) => {
           entry.cancelQueuedWaiter = fn;

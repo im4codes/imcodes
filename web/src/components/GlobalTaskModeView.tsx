@@ -1979,6 +1979,7 @@ export function GlobalTaskModeView({
         const res = await summarizeTaskSummaryViaNativePro(args, {
           serial: true,
           priority,
+          waitForSlotUntilAborted: priority === 'high',
           signal: abortController.signal,
           shouldStart: () => (
             isCardRunValid(key, sourceCardKeys)
@@ -2026,6 +2027,7 @@ export function GlobalTaskModeView({
           const res = await summarizeLiveOverviewViaNativePro(overviewCallItems, locale, {
             serial: true,
             priority: 'high',
+            waitForSlotUntilAborted: true,
             maxSummaryCharacters: LIVE_OVERVIEW_MAX_SUMMARY_CHARACTERS,
             signal: abortController.signal,
             shouldStart: () => !isOverviewStale(),
