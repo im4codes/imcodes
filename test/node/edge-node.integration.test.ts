@@ -440,6 +440,34 @@ describe('imcodes-edge compiled Rust binary integration', () => {
         expect(validateMachineExecChunkFrame(ch).ok).toBe(true);
       }
 
+      const nonZeroCmd = process.platform === 'win32'
+        ? 'echo edge-nonzero-out & echo edge-nonzero-err 1>&2 & exit /b 42'
+        : 'printf "edge-nonzero-out\\n"; printf "edge-nonzero-err\\n" >&2; exit 42';
+      connectedWs!.send(JSON.stringify({
+        type: 'machine.exec',
+        correlationId: 'exec-live-nonzero',
+        shell: execShell,
+        command: nonZeroCmd,
+        timeoutMs: 5000,
+      }));
+      const nonZeroRes = await waitFor(
+        () => inboundMessages.find((m) => m.type === 'machine.exec_result' && m.correlationId === 'exec-live-nonzero'),
+        10_000,
+        'machine.exec_result nonzero',
+      );
+      expect(validateMachineExecResultFrame(nonZeroRes)).toEqual({
+        ok: true,
+        value: expect.objectContaining({
+          correlationId: 'exec-live-nonzero',
+          ok: true,
+          exitCode: 42,
+          timedOut: false,
+        }),
+      });
+      expect(nonZeroRes.error).toBeUndefined();
+      expect(String(nonZeroRes.stdout)).toContain('edge-nonzero-out');
+      expect(String(nonZeroRes.stderr)).toContain('edge-nonzero-err');
+
       const timeoutCmd = process.platform === 'win32' ? 'ping -n 10 127.0.0.1 >nul' : 'sleep 10';
       connectedWs!.send(JSON.stringify({
         type: 'machine.exec',

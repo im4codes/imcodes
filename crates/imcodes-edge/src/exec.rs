@@ -1,5 +1,7 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -15,7 +17,13 @@ pub const REMOTE_EXEC_DEFAULT_TIMEOUT_MS: u64 = 900_000;
 pub const REMOTE_EXEC_MAX_OUTPUT_BYTES: usize = 1_000_000;
 pub const REMOTE_EXEC_MAX_CHUNK_BYTES: usize = 65_536;
 pub const REMOTE_EXEC_MAX_COMMAND_BYTES: usize = 1_000_000;
+pub const REMOTE_EXEC_MAX_ERROR_BYTES: usize = 4_096;
 pub const POST_KILL_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+pub const POST_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+pub const TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub struct MachineExecWorker {
@@ -167,6 +175,18 @@ async fn wait_auth_revoked(auth_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+fn normalize_error_message(err: &str) -> &str {
+    if err.is_empty() {
+        return "unknown_error";
+    }
+    let end = floor_char_boundary(err, REMOTE_EXEC_MAX_ERROR_BYTES);
+    if end == 0 {
+        "unknown_error"
+    } else {
+        &err[..end]
+    }
+}
+
 fn error_result(correlation_id: &str, err: &str, duration_ms: u64) -> Value {
     json!({
         "type": "machine.exec_result",
@@ -178,7 +198,7 @@ fn error_result(correlation_id: &str, err: &str, duration_ms: u64) -> Value {
         "truncated": false,
         "timedOut": false,
         "durationMs": duration_ms,
-        "error": err,
+        "error": normalize_error_message(err),
     })
 }
 
@@ -208,6 +228,21 @@ fn resolve_shell(cmd: &Value) -> Result<&str, &'static str> {
     }
 }
 
+fn build_powershell_script(command: &str) -> String {
+    format!(
+        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         $OutputEncoding = [Console]::OutputEncoding; \
+         try {{ chcp.com 65001 > $null }} catch {{}}; \
+         $global:LASTEXITCODE = 0;\n{command}"
+    )
+}
+
+#[allow(dead_code)]
+fn format_cmd_raw_arg(command: &str) -> String {
+    format!("\"{command}\"")
+}
+
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
     let mut cmd = match shell {
         "bash" => {
@@ -235,19 +270,34 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
             }
         }
         "powershell" => {
-            let script = format!(
-                "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); \
-                 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
-                 $OutputEncoding = [Console]::OutputEncoding; \
-                 try {{ chcp.com 65001 > $null }} catch {{}};\n{command}"
-            );
+            let script = build_powershell_script(command);
             #[cfg(windows)]
-            let exe = "powershell.exe";
+            {
+                let mut c = Command::new("powershell.exe");
+                c.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    &script,
+                ]);
+                c.creation_flags(CREATE_NO_WINDOW);
+                c
+            }
             #[cfg(not(windows))]
-            let exe = "pwsh";
-            let mut c = Command::new(exe);
-            c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script]);
-            c
+            {
+                let mut c = Command::new("pwsh");
+                c.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &script,
+                ]);
+                c
+            }
         }
         "cmd" => {
             #[cfg(not(windows))]
@@ -257,7 +307,9 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
             #[cfg(windows)]
             {
                 let mut c = Command::new("cmd.exe");
-                c.args(["/d", "/s", "/c", command]);
+                c.args(["/d", "/s", "/c"]);
+                c.raw_arg(format_cmd_raw_arg(command));
+                c.creation_flags(CREATE_NO_WINDOW);
                 c
             }
         }
@@ -315,12 +367,22 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
         }
         #[cfg(windows)]
         {
-            let _ = tokio::process::Command::new("taskkill")
+            let mut kill_cmd = tokio::process::Command::new("taskkill");
+            kill_cmd
                 .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status()
-                .await;
+                .kill_on_drop(true)
+                .creation_flags(CREATE_NO_WINDOW);
+            if let Ok(mut kill_child) = kill_cmd.spawn() {
+                if tokio::time::timeout(TASKKILL_TIMEOUT, kill_child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = kill_child.kill().await;
+                }
+            }
         }
     }
     let _ = child.kill().await;
@@ -614,26 +676,33 @@ async fn execute_single_with_pipe_drain(
 
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut wait_error: Option<String> = None;
     let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
     let exit_status = tokio::select! {
-        res = child.wait() => res.ok(),
+        res = child.wait() => match res {
+            Ok(status) => Some(status),
+            Err(e) => {
+                wait_error = Some(format!("wait_failed:{e}"));
+                None
+            }
+        },
         _ = tokio::time::sleep_until(overall_deadline) => {
             timed_out = true;
             kill_process_tree(&mut child).await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
             None
         }
         _ = wait_cancelled(&mut cancel_rx) => {
             cancelled = true;
             kill_process_tree(&mut child).await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
             None
         }
         _ = wait_auth_revoked(auth_rx) => {
             cancelled = true;
             kill_process_tree(&mut child).await;
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
             None
         }
     };
@@ -718,24 +787,72 @@ async fn execute_single_with_pipe_drain(
     let duration_ms = started.elapsed().as_millis() as u64;
     let truncated = stdout_cap.truncated || stderr_cap.truncated;
     let exit_code = exit_status.and_then(|s| s.code());
-    let ok = !timed_out && !cancelled && exit_code == Some(0);
+    #[cfg(unix)]
+    let signal = exit_status.and_then(|s| s.signal());
+    #[cfg(not(unix))]
+    let signal: Option<i32> = None;
+
+    build_exec_result(
+        correlation_id,
+        stdout_cap.text,
+        stderr_cap.text,
+        truncated,
+        timed_out,
+        cancelled,
+        wait_error.as_deref(),
+        exit_code,
+        signal,
+        duration_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_exec_result(
+    correlation_id: &str,
+    stdout: String,
+    stderr: String,
+    truncated: bool,
+    timed_out: bool,
+    cancelled: bool,
+    wait_error: Option<&str>,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    duration_ms: u64,
+) -> Value {
+    let failure_error: Option<String> = if timed_out {
+        Some("timeout".to_string())
+    } else if cancelled {
+        Some("cancelled".to_string())
+    } else if let Some(err) = wait_error {
+        Some(err.to_string())
+    } else if exit_code.is_some() {
+        None
+    } else if let Some(sig) = signal {
+        Some(format!("process terminated by signal {sig}"))
+    } else {
+        Some("process terminated without exit code".to_string())
+    };
+
+    let (ok, reported_exit_code) = if failure_error.is_none() {
+        (true, exit_code)
+    } else {
+        (false, None)
+    };
 
     let mut result = json!({
         "type": "machine.exec_result",
         "correlationId": correlation_id,
         "ok": ok,
-        "exitCode": exit_code,
-        "stdout": stdout_cap.text,
-        "stderr": stderr_cap.text,
+        "exitCode": reported_exit_code,
+        "stdout": stdout,
+        "stderr": stderr,
         "truncated": truncated,
         "timedOut": timed_out,
         "durationMs": duration_ms,
     });
 
-    if timed_out {
-        result["error"] = json!("timeout");
-    } else if cancelled {
-        result["error"] = json!("cancelled");
+    if let Some(err) = failure_error {
+        result["error"] = json!(normalize_error_message(&err));
     }
 
     result
@@ -919,7 +1036,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(worker.active_count().await, 0);
-        assert!(rx.try_recv().is_err(), "revoked session must suppress final exec_result");
+        assert!(
+            rx.try_recv().is_err(),
+            "revoked session must suppress final exec_result"
+        );
     }
 
     #[tokio::test]
@@ -953,7 +1073,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn normal_exit_with_detached_pipe_holder_converges_marks_truncated_and_frees_slot() {
-        let worker = MachineExecWorker::with_pipe_drain_timeout_for_test(Duration::from_millis(120));
+        let worker =
+            MachineExecWorker::with_pipe_drain_timeout_for_test(Duration::from_millis(120));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
 
@@ -1027,6 +1148,7 @@ mod tests {
             .expect("exec_result");
         assert_eq!(msg["type"], "machine.exec_result");
         assert_eq!(msg["ok"], false);
+        assert!(msg["exitCode"].is_null());
         assert_eq!(msg["error"], "cancelled");
         assert_eq!(msg["truncated"], true);
         worker_cancel.wait_until_idle_for_test().await;
@@ -1102,13 +1224,28 @@ mod tests {
     #[test]
     fn resolves_shell_and_validates_supported_shells_without_spawning() {
         assert_eq!(resolve_shell(&json!({})), Ok(default_shell()));
-        assert_eq!(resolve_shell(&json!({ "shell": null })), Ok(default_shell()));
-        assert_eq!(resolve_shell(&json!({ "shell": "powershell" })), Ok("powershell"));
+        assert_eq!(
+            resolve_shell(&json!({ "shell": null })),
+            Ok(default_shell())
+        );
+        assert_eq!(
+            resolve_shell(&json!({ "shell": "powershell" })),
+            Ok("powershell")
+        );
         assert_eq!(resolve_shell(&json!({ "shell": "" })), Ok(""));
         assert_eq!(resolve_shell(&json!({ "shell": "zsh" })), Ok("zsh"));
-        assert_eq!(resolve_shell(&json!({ "shell": 123 })), Err("invalid_shell"));
-        assert_eq!(resolve_shell(&json!({ "shell": true })), Err("invalid_shell"));
-        assert_eq!(resolve_shell(&json!({ "shell": ["sh"] })), Err("invalid_shell"));
+        assert_eq!(
+            resolve_shell(&json!({ "shell": 123 })),
+            Err("invalid_shell")
+        );
+        assert_eq!(
+            resolve_shell(&json!({ "shell": true })),
+            Err("invalid_shell")
+        );
+        assert_eq!(
+            resolve_shell(&json!({ "shell": ["sh"] })),
+            Err("invalid_shell")
+        );
 
         assert!(build_shell_command(default_shell(), "echo ok", None).is_ok());
         assert_eq!(
@@ -1143,14 +1280,21 @@ mod tests {
             .await;
         let mut omitted_result = None;
         while let Some(msg) = rx_omitted.recv().await {
-            if msg["type"] == "machine.exec_result" && msg["correlationId"] == "corr-shell-omitted" {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == "corr-shell-omitted"
+            {
                 omitted_result = Some(msg);
                 break;
             }
         }
         let omitted_res = omitted_result.expect("omitted shell result");
-        assert_eq!(omitted_res["ok"], true, "omitted shell failed: {omitted_res:?}");
-        assert_eq!(omitted_res["exitCode"], 0, "omitted shell exitCode: {omitted_res:?}");
+        assert_eq!(
+            omitted_res["ok"], true,
+            "omitted shell failed: {omitted_res:?}"
+        );
+        assert_eq!(
+            omitted_res["exitCode"], 0,
+            "omitted shell exitCode: {omitted_res:?}"
+        );
 
         // 2. Explicit null shell also defaults cleanly
         let (tx_null, mut rx_null) = mpsc::unbounded_channel();
@@ -1207,8 +1351,291 @@ mod tests {
             }
             let bad_res = bad_result.expect("bad shell result");
             assert_eq!(bad_res["ok"], false, "unexpected ok for {cid}: {bad_res:?}");
-            assert_eq!(bad_res["error"], expected_err, "unexpected error for {cid}: {bad_res:?}");
+            assert_eq!(
+                bad_res["error"], expected_err,
+                "unexpected error for {cid}: {bad_res:?}"
+            );
         }
         worker.wait_until_idle_for_test().await;
+    }
+
+    #[tokio::test]
+    async fn nonzero_exit_codes_return_ok_true_with_integer_exit_code_and_no_error() {
+        let worker = MachineExecWorker::new();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        for code in [1i32, 42, 255] {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let cid = format!("corr-nonzero-{code}");
+            #[cfg(not(windows))]
+            let (shell, cmd_str) = (
+                "sh",
+                format!("printf 'out-{code}\\n'; printf 'err-{code}\\n' >&2; exit {code}"),
+            );
+            #[cfg(windows)]
+            let (shell, cmd_str) = (
+                "cmd",
+                format!("echo out-{code} & echo err-{code} 1>&2 & exit /b {code}"),
+            );
+
+            worker
+                .dispatch(
+                    json!({
+                        "type": "machine.exec",
+                        "correlationId": cid,
+                        "shell": shell,
+                        "command": cmd_str,
+                        "timeoutMs": 10_000
+                    }),
+                    tx,
+                    auth_rx.clone(),
+                )
+                .await;
+
+            let mut final_msg = None;
+            while let Some(msg) = rx.recv().await {
+                if msg["type"] == "machine.exec_result" && msg["correlationId"] == cid {
+                    final_msg = Some(msg);
+                    break;
+                }
+            }
+            let res = final_msg.expect("nonzero exec_result");
+            assert_eq!(
+                res["ok"], true,
+                "nonzero exit must still be ok=true: {res:?}"
+            );
+            assert_eq!(res["exitCode"], code, "unexpected exitCode: {res:?}");
+            assert_eq!(res["timedOut"], false, "unexpected timedOut: {res:?}");
+            assert!(
+                res.get("error").is_none(),
+                "ok=true forbids error field: {res:?}"
+            );
+            assert!(res["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&format!("out-{code}")));
+            assert!(res["stderr"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&format!("err-{code}")));
+        }
+
+        worker.wait_until_idle_for_test().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_signal_termination_returns_ok_false_null_exit_code_and_signal_error() {
+        let worker = MachineExecWorker::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-signal-kill",
+                    "shell": "sh",
+                    "command": "kill -KILL $$",
+                    "timeoutMs": 5_000
+                }),
+                tx,
+                auth_rx,
+            )
+            .await;
+
+        let mut final_msg = None;
+        while let Some(msg) = rx.recv().await {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == "corr-signal-kill" {
+                final_msg = Some(msg);
+                break;
+            }
+        }
+        let res = final_msg.expect("signal exec_result");
+        assert_eq!(
+            res["ok"], false,
+            "signal termination must be ok=false: {res:?}"
+        );
+        assert!(
+            res["exitCode"].is_null(),
+            "signal termination must have null exitCode: {res:?}"
+        );
+        assert_eq!(res["timedOut"], false);
+        let err = res["error"]
+            .as_str()
+            .expect("signal termination requires non-empty error");
+        assert!(!err.is_empty() && err.len() <= REMOTE_EXEC_MAX_ERROR_BYTES);
+        assert!(err.contains("signal"), "unexpected signal error: {err}");
+        worker.wait_until_idle_for_test().await;
+    }
+
+    #[tokio::test]
+    async fn error_result_and_build_exec_result_enforce_protocol_invariants_and_utf8_cap() {
+        // 1. Direct build_exec_result cases
+        let ok_zero = build_exec_result(
+            "c0",
+            String::new(),
+            String::new(),
+            false,
+            false,
+            false,
+            None,
+            Some(0),
+            None,
+            5,
+        );
+        assert_eq!(ok_zero["ok"], true);
+        assert_eq!(ok_zero["exitCode"], 0);
+        assert!(ok_zero.get("error").is_none());
+
+        let ok_nonzero = build_exec_result(
+            "c42",
+            String::new(),
+            String::new(),
+            false,
+            false,
+            false,
+            None,
+            Some(42),
+            None,
+            5,
+        );
+        assert_eq!(ok_nonzero["ok"], true);
+        assert_eq!(ok_nonzero["exitCode"], 42);
+        assert!(ok_nonzero.get("error").is_none());
+
+        let post_exit_cancel = build_exec_result(
+            "c-cancel",
+            String::new(),
+            String::new(),
+            true,
+            false,
+            true,
+            None,
+            Some(0),
+            None,
+            5,
+        );
+        assert_eq!(post_exit_cancel["ok"], false);
+        assert!(post_exit_cancel["exitCode"].is_null());
+        assert_eq!(post_exit_cancel["error"], "cancelled");
+
+        let long_utf8_wait_err = "😀".repeat(1_200); // 4800 bytes > 4096
+        let wait_fail = build_exec_result(
+            "c-wait",
+            String::new(),
+            String::new(),
+            false,
+            false,
+            false,
+            Some(&long_utf8_wait_err),
+            None,
+            None,
+            5,
+        );
+        assert_eq!(wait_fail["ok"], false);
+        assert!(wait_fail["exitCode"].is_null());
+        let wait_err = wait_fail["error"].as_str().expect("wait error");
+        assert!(!wait_err.is_empty() && wait_err.len() <= REMOTE_EXEC_MAX_ERROR_BYTES);
+        assert_eq!(wait_err.len() % 4, 0);
+
+        let sig_fail = build_exec_result(
+            "c-sig",
+            String::new(),
+            String::new(),
+            false,
+            false,
+            false,
+            None,
+            None,
+            Some(9),
+            5,
+        );
+        assert_eq!(sig_fail["ok"], false);
+        assert!(sig_fail["exitCode"].is_null());
+        assert_eq!(sig_fail["error"], "process terminated by signal 9");
+
+        // 2. error_result normalizes empty and truncates oversized multibyte UTF-8 strings
+        let empty_err = error_result("c-empty", "", 1);
+        assert_eq!(empty_err["ok"], false);
+        assert!(empty_err["exitCode"].is_null());
+        assert_eq!(empty_err["error"], "unknown_error");
+
+        let long_cjk = "界".repeat(2_000); // 6000 bytes
+        let trunc_err = error_result("c-trunc", &long_cjk, 1);
+        let err_str = trunc_err["error"].as_str().expect("truncated error");
+        assert!(!err_str.is_empty() && err_str.len() <= REMOTE_EXEC_MAX_ERROR_BYTES);
+        assert_eq!(err_str.len() % 3, 0);
+
+        // 3. End-to-end dispatch with oversized invalid shell name truncates error <= 4096 bytes
+        let worker = MachineExecWorker::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let huge_shell = "😀".repeat(1_500);
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-huge-shell",
+                    "shell": huge_shell,
+                    "command": "echo nope",
+                    "timeoutMs": 5_000
+                }),
+                tx,
+                auth_rx,
+            )
+            .await;
+        let msg = rx.recv().await.expect("error result");
+        assert_eq!(msg["ok"], false);
+        assert!(msg["exitCode"].is_null());
+        let dispatched_err = msg["error"].as_str().expect("dispatched error");
+        assert!(!dispatched_err.is_empty() && dispatched_err.len() <= REMOTE_EXEC_MAX_ERROR_BYTES);
+    }
+
+    #[test]
+    fn windows_shell_command_helpers_preserve_quotes_and_reset_lastexitcode() {
+        let ps = build_powershell_script("Write-Output \"hi\"");
+        let chcp_pos = ps
+            .find("try { chcp.com 65001 > $null } catch {};")
+            .expect("chcp");
+        let reset_pos = ps
+            .find("$global:LASTEXITCODE = 0;")
+            .expect("LASTEXITCODE reset");
+        let cmd_pos = ps.find("Write-Output \"hi\"").expect("user command");
+        assert!(chcp_pos < reset_pos && reset_pos < cmd_pos);
+
+        assert_eq!(format_cmd_raw_arg("echo \"hello\""), "\"echo \"hello\"\"");
+        assert_eq!(
+            format_cmd_raw_arg("tasklist /FI \"STATUS eq RUNNING\" /NH 2>&1"),
+            "\"tasklist /FI \"STATUS eq RUNNING\" /NH 2>&1\""
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_build_shell_command_uses_raw_arg_bypass_and_valid_cmd_quotes() {
+        let cmd = build_shell_command("cmd", "echo \"hello\"", None).expect("cmd command");
+        let std_cmd = cmd.as_std();
+        assert_eq!(std_cmd.get_program(), "cmd.exe");
+        let cmd_args: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(cmd_args, vec!["/d", "/s", "/c", "\"echo \"hello\"\""]);
+
+        let ps = build_shell_command("powershell", "exit 0", None).expect("ps command");
+        let std_ps = ps.as_std();
+        assert_eq!(std_ps.get_program(), "powershell.exe");
+        let ps_args: Vec<String> = std_ps
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(ps_args
+            .windows(2)
+            .any(|w| w == ["-ExecutionPolicy", "Bypass"]));
+        assert!(ps_args
+            .last()
+            .unwrap()
+            .contains("$global:LASTEXITCODE = 0;"));
     }
 }
