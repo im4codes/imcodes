@@ -3794,25 +3794,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // reconnect+foreground double-fire and rapid desktop tab switches.
   useEffect(() => {
     let lastSyncAt = 0;
-    let cancelPending = () => {};
+    let cancelPending: (() => void) | null = null;
     const onVisibleSyncSessions = () => {
       if (document.visibilityState !== 'visible') {
-        cancelPending();
-        cancelPending = () => {};
+        cancelPending?.();
+        cancelPending = null;
         return;
       }
+      if (cancelPending !== null) return;
       const now = Date.now();
       if (now - lastSyncAt < 1500) return;
-      cancelPending();
       cancelPending = scheduleAfterForegroundPaint(() => {
-        cancelPending = () => {};
+        cancelPending = null;
         lastSyncAt = Date.now();
         wsRef.current?.requestSessionList();
       });
     };
     document.addEventListener('visibilitychange', onVisibleSyncSessions);
     return () => {
-      cancelPending();
+      cancelPending?.();
+      cancelPending = null;
       document.removeEventListener('visibilitychange', onVisibleSyncSessions);
     };
   }, []);
@@ -11987,11 +11988,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (refreshTimeline) requestActiveTimelineRefresh({ resetCooldowns: true });
       return true;
     };
-    let cancelPendingTimelineRefresh = () => {};
+    let cancelPendingTimelineRefresh: (() => void) | null = null;
+    let pendingTimelineRefresh = false;
+    let pendingTimelineNeedsReset = false;
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
-        cancelPendingTimelineRefresh();
-        cancelPendingTimelineRefresh = () => {};
+        cancelPendingTimelineRefresh?.();
+        cancelPendingTimelineRefresh = null;
         hiddenSinceAt = Date.now();
         return;
       }
@@ -11999,13 +12002,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const wasLongHidden = hiddenSinceAt > 0 && Date.now() - hiddenSinceAt > DISCUSSION_RECONCILE_HIDDEN_MS;
       hiddenSinceAt = 0;
       const dispatched = handleResume(wasLongHidden, false);
+      if (wasLongHidden || dispatched) pendingTimelineRefresh = true;
+      if (wasLongHidden) pendingTimelineNeedsReset = true;
       // Defer heavy timeline backfill / re-render until after WebKit commits
-      // the foreground paint frame while keeping WS reconnect immediate.
-      cancelPendingTimelineRefresh();
-      if (wasLongHidden || dispatched) {
+      // the foreground paint frame while keeping WS reconnect immediate, without
+      // dropping a cancelled-before-paint refresh if re-foregrounded within the coalesce window.
+      if (cancelPendingTimelineRefresh !== null) return;
+      if (pendingTimelineRefresh) {
         cancelPendingTimelineRefresh = scheduleAfterForegroundPaint(() => {
-          cancelPendingTimelineRefresh = () => {};
-          if (wasLongHidden) requestActiveTimelineRefresh({ resetCooldowns: true });
+          cancelPendingTimelineRefresh = null;
+          const resetCooldowns = pendingTimelineNeedsReset;
+          pendingTimelineRefresh = false;
+          pendingTimelineNeedsReset = false;
+          if (resetCooldowns) requestActiveTimelineRefresh({ resetCooldowns: true });
           else dispatchActiveTimelineRefresh();
         });
       }
@@ -12057,7 +12066,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     return () => {
       effectDisposed = true;
-      cancelPendingTimelineRefresh();
+      cancelPendingTimelineRefresh?.();
+      cancelPendingTimelineRefresh = null;
+      pendingTimelineRefresh = false;
+      pendingTimelineNeedsReset = false;
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('pageshow', onPageShow);

@@ -60,7 +60,8 @@ describe('iOS foreground resume snapshot bridge', () => {
     );
     expect(appDelegate).toContain('vc.view.insertSubview(coverView, aboveSubview: webView)');
     expect(appDelegate).toContain('UIGraphicsImageRenderer(bounds: bounds, format: format)');
-    expect(appDelegate).toContain('webView.drawHierarchy(in: bounds, afterScreenUpdates: false)');
+    expect(appDelegate).toContain('drawComplete = webView.drawHierarchy(in: bounds, afterScreenUpdates: false)');
+    expect(appDelegate).toContain('ResumeSnapshotBridgePolicy.shouldInstallCapturedSnapshot(');
 
     // First-paint double-rAF dismissal + safety timeout + non-duplicated becomeActive work
     const becomeActiveBlock = extractSwiftBlock(
@@ -76,6 +77,9 @@ describe('iOS foreground resume snapshot bridge', () => {
     expect(dismissBlock).toContain('Self.resumeSnapshotTimeoutSeconds');
     expect(dismissBlock).toContain('callAsyncJavaScript(');
     expect(dismissBlock).toContain('requestAnimationFrame');
+    expect(dismissBlock).toContain('case .success(let value):');
+    expect(dismissBlock).toContain('case .failure:');
+    expect(dismissBlock).toContain('ResumeSnapshotBridgePolicy.shouldDismissOnPaintProbe(');
 
     // Memory warning, geometry change, WebContent termination, WebView replacement all clear the cover
     const memWarningBlock = extractSwiftBlock(appDelegate, /private func handleMemoryWarning\(\)/);
@@ -108,6 +112,7 @@ describe('iOS foreground resume snapshot bridge', () => {
     async () => {
       const appDelegate = readFileSync(APP_DELEGATE_PATH, 'utf8');
       const reasonBlock = extractSwiftBlock(appDelegate, /enum ResumeSnapshotClearReason:\s*String,\s*Equatable/);
+      const probeBlock = extractSwiftBlock(appDelegate, /enum ResumeSnapshotPaintProbeResult:\s*Equatable/);
       const policyBlock = extractSwiftBlock(appDelegate, /struct ResumeSnapshotBridgePolicy/);
       const stateBlock = extractSwiftBlock(appDelegate, /final class ResumeSnapshotBridgeState/);
 
@@ -120,6 +125,8 @@ describe('iOS foreground resume snapshot bridge', () => {
           `import Foundation
 
 ${reasonBlock}
+
+${probeBlock}
 
 ${policyBlock}
 
@@ -180,6 +187,41 @@ guard let cap4 = state.beginOrRetainCapture(webViewKey: 202, width: 390, height:
     fatalError()
 }
 require(!cap4.reuseExisting && state.activeWebViewKey == 202, "changed webView must re-capture rather than reusing old cover")
+
+// 5. Incomplete drawHierarchy or missing CGImage must not install an opaque cover
+require(ResumeSnapshotBridgePolicy.shouldInstallCapturedSnapshot(drawComplete: true, hasCGImage: true), "complete drawHierarchy with CGImage may install cover")
+require(!ResumeSnapshotBridgePolicy.shouldInstallCapturedSnapshot(drawComplete: false, hasCGImage: true), "incomplete drawHierarchy must reject installing cover even if renderer returned a bitmap")
+require(!ResumeSnapshotBridgePolicy.shouldInstallCapturedSnapshot(drawComplete: true, hasCGImage: false), "missing CGImage must reject installing cover")
+
+// 6. callAsyncJavaScript failure / non-confirmed result must keep cover until timeout/explicit clear, and stale callbacks must not touch newer generations
+guard let cap5 = state.beginOrRetainCapture(webViewKey: 303, width: 390, height: 844, isMacDesktop: false) else {
+    require(false, "cap5 must succeed")
+    fatalError()
+}
+require(!state.dismissOnPaintProbeIfCurrent(generation: cap5.generation, probe: .failure), "JS probe failure must NOT dismiss cover as painted")
+require(state.hasActiveCover && state.lastClearReason == nil, "cover stays active on JS failure awaiting timeout/explicit clear")
+require(!state.dismissOnPaintProbeIfCurrent(generation: cap5.generation, probe: .success(false)), "non-true JS probe result must NOT dismiss cover")
+require(state.hasActiveCover, "cover stays active when JS probe returns false")
+require(state.dismissIfCurrent(generation: cap5.generation, reason: .timeout), "timeout fallback still dismisses active cover after JS failure")
+require(!state.hasActiveCover && state.lastClearReason == .timeout, "cover clears with .timeout after JS failure")
+
+// Explicit clear after JS failure still clears immediately, and stale JS callbacks (success or failure) for cap6 cannot touch cap7
+guard let cap6 = state.beginOrRetainCapture(webViewKey: 303, width: 390, height: 844, isMacDesktop: false) else {
+    require(false, "cap6 must succeed")
+    fatalError()
+}
+require(!state.dismissOnPaintProbeIfCurrent(generation: cap6.generation, probe: .failure), "cap6 JS failure keeps cover")
+require(state.forceClear(reason: .memoryWarning) && !state.hasActiveCover, "explicit memoryWarning clears immediately even after JS failure")
+
+guard let cap7 = state.beginOrRetainCapture(webViewKey: 303, width: 390, height: 844, isMacDesktop: false) else {
+    require(false, "cap7 must succeed")
+    fatalError()
+}
+require(!state.dismissOnPaintProbeIfCurrent(generation: cap6.generation, probe: .success(true)), "stale cap6 success callback must NOT dismiss cap7")
+require(!state.dismissOnPaintProbeIfCurrent(generation: cap6.generation, probe: .failure), "stale cap6 failure callback must NOT dismiss cap7")
+require(state.hasActiveCover && state.activeGeneration == cap7.generation, "cap7 remains active after stale cap6 callbacks")
+require(state.dismissOnPaintProbeIfCurrent(generation: cap7.generation, probe: .success(true)), "current cap7 confirmed true probe dismisses cover")
+require(!state.hasActiveCover && state.lastClearReason == .painted, "cap7 clears as .painted")
 
 print("ALL_IOS_RESUME_SNAPSHOT_CHECKS_OK")
 `,

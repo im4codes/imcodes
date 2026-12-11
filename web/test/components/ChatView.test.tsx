@@ -916,6 +916,90 @@ describe('ChatView', () => {
     }
   });
 
+  it('does not swallow final resume within coalesce window when earlier visible was cancelled before paint, and restores latest hidden snapshot once', async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const prevRaf = window.requestAnimationFrame;
+    const prevCancelRaf = window.cancelAnimationFrame;
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const makeEvents = (count: number) => Array.from({ length: count }, (_, index) => ({
+      eventId: `rapid-${index}`,
+      type: 'user.message',
+      ts: 1_700_000_000_000 + index,
+      payload: { text: `rapid-msg-${index}` },
+    }));
+
+    const { container } = render(
+      <ChatView events={makeEvents(30) as any} loading={false} sessionId="deck_resume_rapid" />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+    let scrollTopValue = 0;
+    const scrollHeightValue = 2_000;
+    let scrollTopWriteCount = 0;
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value) => {
+        scrollTopValue = value;
+        scrollTopWriteCount += 1;
+      },
+    });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 320 });
+    await waitFor(() => expect(scrollTopValue).toBe(2_000));
+
+    try {
+      vi.useFakeTimers();
+      window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      }) as typeof window.requestAnimationFrame;
+      window.cancelAnimationFrame = vi.fn();
+
+      // Start scrolled away from bottom (450) and let user-scroll intent grace expire cleanly
+      scrollTopValue = 450;
+      fireEvent.wheel(scrollEl, { deltaY: -20 });
+      fireEvent.scroll(scrollEl);
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      // 1. First hidden (450) -> visible -> cancelled before paint
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // 2. Before first paint, scroll position updates to 650 and hides again (20ms later)
+      await vi.advanceTimersByTimeAsync(20);
+      scrollTopValue = 650;
+      fireEvent.scroll(scrollEl);
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      // 3. Within 500ms coalesce window, return visible (plus duplicate pageshow) after scrollTop drifted to 0
+      await vi.advanceTimersByTimeAsync(30);
+      scrollTopValue = 0;
+      scrollTopWriteCount = 0;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      const pageShow = new Event('pageshow') as PageTransitionEvent;
+      Object.defineProperty(pageShow, 'persisted', { value: true });
+      window.dispatchEvent(pageShow);
+      expect(scrollTopWriteCount).toBe(0);
+
+      // Final visible paint commits ONCE using the last hidden snapshot (650, not swallowed and not old 450)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
+      });
+      expect(scrollTopValue).toBe(650);
+      expect(scrollTopWriteCount).toBe(1);
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = prevRaf;
+      window.cancelAnimationFrame = prevCancelRaf;
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+    }
+  });
+
   it('shows the loading placeholder only when nothing is cached yet', () => {
     render(
       <ChatView

@@ -2987,11 +2987,11 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   useEffect(() => {
     if (!enabled) return undefined;
     let lastResumeAt = 0;
-    let cancelPendingResume = () => {};
+    let cancelPendingResume: (() => void) | null = null;
     const capture = () => {
       if (document.visibilityState !== 'hidden') return;
-      cancelPendingResume();
-      cancelPendingResume = () => {};
+      cancelPendingResume?.();
+      cancelPendingResume = null;
       resumeSnapshotRef.current = {
         scrollTop: scrollTopRef.current,
         atBottom: wasAtBottomRef.current,
@@ -3003,9 +3003,11 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
       if (ev && ev.type === 'pageshow' && 'persisted' in ev && !(ev as PageTransitionEvent).persisted && !resumeSnapshotRef.current) {
         return;
       }
+      // Coalesce duplicate visible/pageshow triggers in the same visible cycle without
+      // consuming the throttle timestamp until setResumeGeneration actually commits.
+      if (cancelPendingResume !== null) return;
       const now = Date.now();
       if (now - lastResumeAt < WEB_UNLOCK_COALESCE_MS) return;
-      lastResumeAt = now;
       if (!resumeSnapshotRef.current) {
         const root = scrollRef.current;
         if (root) resumeSnapshotRef.current = {
@@ -3013,9 +3015,9 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
           atBottom: wasAtBottomRef.current,
         };
       }
-      cancelPendingResume();
       cancelPendingResume = scheduleAfterForegroundPaint(() => {
-        cancelPendingResume = () => {};
+        cancelPendingResume = null;
+        lastResumeAt = Date.now();
         setResumeGeneration((generation) => generation + 1);
       });
     };
@@ -3023,7 +3025,8 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('pageshow', resume);
     return () => {
-      cancelPendingResume();
+      cancelPendingResume?.();
+      cancelPendingResume = null;
       document.removeEventListener('visibilitychange', capture);
       document.removeEventListener('visibilitychange', resume);
       window.removeEventListener('pageshow', resume);

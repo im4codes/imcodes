@@ -616,11 +616,16 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         format.scale = cappedScale
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(bounds: bounds, format: format)
+        var drawComplete = false
         let snapshot = renderer.image { _ in
-            webView.drawHierarchy(in: bounds, afterScreenUpdates: false)
+            drawComplete = webView.drawHierarchy(in: bounds, afterScreenUpdates: false)
         }
-        guard let cgImage = snapshot.cgImage else {
-            _ = resumeSnapshotState.forceClear(reason: .geometryChange)
+        let cgImage = snapshot.cgImage
+        guard ResumeSnapshotBridgePolicy.shouldInstallCapturedSnapshot(
+            drawComplete: drawComplete,
+            hasCGImage: cgImage != nil
+        ), let cgImage else {
+            clearResumeSnapshotCover(reason: .geometryChange)
             return
         }
 
@@ -657,9 +662,25 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 arguments: [:],
                 in: nil,
                 in: .page
-            ) { [weak self] _ in
+            ) { [weak self] result in
+                let probe: ResumeSnapshotPaintProbeResult
+                switch result {
+                case .success(let value):
+                    probe = .success((value as? Bool) == true)
+                case .failure:
+                    probe = .failure
+                }
                 DispatchQueue.main.async {
-                    self?.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .painted, animated: true)
+                    guard let self else { return }
+                    guard ResumeSnapshotBridgePolicy.shouldDismissOnPaintProbe(
+                        probe,
+                        activeGeneration: self.resumeSnapshotState.activeGeneration,
+                        expectedGeneration: generation,
+                        hasActiveCover: self.resumeSnapshotState.hasActiveCover
+                    ) else {
+                        return
+                    }
+                    self.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .painted, animated: true)
                 }
             }
         } else {
@@ -1250,9 +1271,35 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         case macHost
     }
 
+    enum ResumeSnapshotPaintProbeResult: Equatable {
+        case success(Bool)
+        case failure
+    }
+
     struct ResumeSnapshotBridgePolicy {
         static func shouldCaptureSnapshot(isMacDesktop: Bool, width: Double, height: Double) -> Bool {
             !isMacDesktop && width.isFinite && height.isFinite && width > 1 && height > 1
+        }
+
+        static func shouldInstallCapturedSnapshot(drawComplete: Bool, hasCGImage: Bool) -> Bool {
+            drawComplete && hasCGImage
+        }
+
+        static func shouldDismissOnPaintProbe(
+            _ probe: ResumeSnapshotPaintProbeResult,
+            activeGeneration: UInt64,
+            expectedGeneration: UInt64,
+            hasActiveCover: Bool
+        ) -> Bool {
+            guard hasActiveCover, activeGeneration != 0, activeGeneration == expectedGeneration else {
+                return false
+            }
+            switch probe {
+            case .success(let confirmed):
+                return confirmed
+            case .failure:
+                return false
+            }
         }
 
         static func cappedSnapshotScale(_ screenScale: Double) -> Double {
@@ -1335,6 +1382,21 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             activeHeight = 0
             lastClearReason = reason
             return true
+        }
+
+        func dismissOnPaintProbeIfCurrent(
+            generation: UInt64,
+            probe: ResumeSnapshotPaintProbeResult
+        ) -> Bool {
+            guard ResumeSnapshotBridgePolicy.shouldDismissOnPaintProbe(
+                probe,
+                activeGeneration: activeGeneration,
+                expectedGeneration: generation,
+                hasActiveCover: hasActiveCover
+            ) else {
+                return false
+            }
+            return dismissIfCurrent(generation: generation, reason: .painted)
         }
 
         @discardableResult
