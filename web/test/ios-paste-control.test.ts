@@ -5,8 +5,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const pluginMocks = vi.hoisted(() => ({
   isSupported: vi.fn<() => Promise<{ supported?: boolean }>>(),
-  syncOverlay: vi.fn<(opts: Record<string, unknown>) => Promise<{ ok?: boolean; visible?: boolean }>>(),
-  hideOverlay: vi.fn<(opts?: { ownerId?: string }) => Promise<{ ok?: boolean }>>(),
+  syncOverlay: vi.fn<(opts: Record<string, unknown>) => Promise<{
+    ok?: boolean;
+    visible?: boolean;
+    currentOwnerId?: string | null;
+    stateVersion?: number;
+  }>>(),
+  hideOverlay: vi.fn<(opts?: { ownerId?: string }) => Promise<{
+    ok?: boolean;
+    currentOwnerId?: string | null;
+    stateVersion?: number;
+  }>>(),
   addListener: vi.fn(),
   listener: null as ((payload: unknown) => void) | null,
   removeListener: vi.fn<() => Promise<void>>(),
@@ -467,6 +476,81 @@ describe('ios-paste-control utility', () => {
       expect(nativeVisibleOwner).toBeNull();
 
       rA.unregister();
+      rB.unregister();
+    }
+
+    // 7. Stale rejected receipt containing currentOwnerId='owner-a' arriving AFTER A unmounted/hid
+    // MUST NOT resurrect 'owner-a' or block visible B from auto-acquiring on refresh (both with & without stateVersion).
+    for (const includeStateVersion of [true, false]) {
+      resetIosPasteControlStateForTests();
+      nativeVisibleOwner = null;
+      let swiftStateVersion = 0;
+      pluginMocks.syncOverlay.mockReset();
+      pluginMocks.hideOverlay.mockReset();
+
+      const rA = registerIosPasteConsumer('owner-a', { onPaste: () => {}, onOwnerChange: () => {} });
+      const rB = registerIosPasteConsumer('owner-b', { onPaste: () => {}, onOwnerChange: () => {} });
+      expect(await rA.readyPromise).toBe(true);
+      expect(await rB.readyPromise).toBe(true);
+
+      pluginMocks.syncOverlay.mockImplementationOnce(async () => {
+        nativeVisibleOwner = 'owner-a';
+        const ver = ++swiftStateVersion;
+        return includeStateVersion
+          ? { ok: true, visible: true, currentOwnerId: 'owner-a', stateVersion: ver }
+          : { ok: true, visible: true, currentOwnerId: 'owner-a' };
+      });
+      expect(await syncIosPasteOverlay({ ownerId: 'owner-a', ...BASE_SYNC, intent: 'claim' })).toBe(true);
+      expect(nativeVisibleOwner).toBe('owner-a');
+
+      let resolveDelayedRejectedB!: (res: {
+        ok: boolean;
+        visible: boolean;
+        currentOwnerId: string | null;
+        stateVersion?: number;
+      }) => void;
+      const delayedBPayload = (() => {
+        // Swift rejects invalid B, keeping currentOwnerId='owner-a' at snapshot time
+        const ver = ++swiftStateVersion;
+        return includeStateVersion
+          ? { ok: true, visible: false, currentOwnerId: 'owner-a', stateVersion: ver }
+          : { ok: true, visible: false, currentOwnerId: 'owner-a' };
+      })();
+      pluginMocks.syncOverlay.mockImplementationOnce(() => new Promise((r) => {
+        resolveDelayedRejectedB = r;
+      }));
+      const rejectedBP = syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, width: 0, intent: 'claim' });
+      await vi.waitFor(() => expect(resolveDelayedRejectedB).toBeTypeOf('function'));
+
+      // A unmounts / hides cleanly BEFORE B's stale rejected receipt finishes arriving
+      pluginMocks.hideOverlay.mockImplementationOnce(async (opts) => {
+        const scopedOwner = opts?.ownerId;
+        if (!scopedOwner || nativeVisibleOwner === scopedOwner) nativeVisibleOwner = null;
+        const ver = ++swiftStateVersion;
+        return includeStateVersion
+          ? { ok: true, currentOwnerId: nativeVisibleOwner, stateVersion: ver }
+          : { ok: true, currentOwnerId: nativeVisibleOwner };
+      });
+      rA.unregister();
+      await vi.waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'owner-a' }));
+      expect(nativeVisibleOwner).toBeNull();
+
+      // Now B's delayed rejected receipt (carrying stale currentOwnerId='owner-a') arrives
+      resolveDelayedRejectedB(delayedBPayload);
+      expect(await rejectedBP).toBe(false);
+
+      // Unmounted/hidden 'owner-a' MUST NOT block visible B from taking over on refresh
+      expect(canSyncIosPasteOverlay('owner-b', 'refresh')).toBe(true);
+      pluginMocks.syncOverlay.mockImplementationOnce(async () => {
+        nativeVisibleOwner = 'owner-b';
+        const ver = ++swiftStateVersion;
+        return includeStateVersion
+          ? { ok: true, visible: true, currentOwnerId: 'owner-b', stateVersion: ver }
+          : { ok: true, visible: true, currentOwnerId: 'owner-b' };
+      });
+      expect(await syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, x: 100, intent: 'refresh' })).toBe(true);
+      expect(nativeVisibleOwner).toBe('owner-b');
+
       rB.unregister();
     }
 

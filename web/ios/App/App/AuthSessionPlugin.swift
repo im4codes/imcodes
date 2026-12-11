@@ -645,6 +645,7 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
 
     private var overlayView: UIView?
     private var currentOwnerId: String?
+    private var stateVersion: Int = 0
     private var lifecycleTokens: [NSObjectProtocol] = []
 
     override public init() {
@@ -722,26 +723,14 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
                   let webView = self.bridge?.webView,
                   webView.window != nil else {
                 self.hideOverlayOnMain(ownerId: ownerId)
-                var payload: [String: Any] = ["ok": true, "visible": false]
-                if let currentOwnerId = self.currentOwnerId {
-                    payload["currentOwnerId"] = currentOwnerId
-                } else {
-                    payload["currentOwnerId"] = NSNull()
-                }
-                call.resolve(payload)
+                self.resolveOverlayState(call, extra: ["ok": true, "visible": false])
                 return
             }
 
             let rectInWebView = CGRect(x: x, y: y, width: width, height: height)
             guard !rectInWebView.isNull, !rectInWebView.isEmpty, webView.bounds.intersects(rectInWebView) else {
                 self.hideOverlayOnMain(ownerId: ownerId)
-                var payload: [String: Any] = ["ok": true, "visible": false]
-                if let currentOwnerId = self.currentOwnerId {
-                    payload["currentOwnerId"] = currentOwnerId
-                } else {
-                    payload["currentOwnerId"] = NSNull()
-                }
-                call.resolve(payload)
+                self.resolveOverlayState(call, extra: ["ok": true, "visible": false])
                 return
             }
 
@@ -775,11 +764,10 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             overlay.isHidden = false
             hostView.bringSubviewToFront(overlay)
-            call.resolve([
+            self.resolveOverlayState(call, extra: [
                 "ok": true,
                 "visible": true,
                 "ownerId": ownerId,
-                "currentOwnerId": ownerId,
                 "scopeEpoch": scopeEpoch,
                 "pasteSeq": pasteSeq,
             ])
@@ -790,21 +778,25 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
         let ownerId = call.getString("ownerId")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let scopedOwner = (ownerId?.isEmpty == false) ? ownerId : nil
         DispatchQueue.main.async { [weak self] in
-            self?.hideOverlayOnMain(ownerId: scopedOwner)
-            var payload: [String: Any] = ["ok": true]
-            if let currentOwnerId = self?.currentOwnerId {
-                payload["currentOwnerId"] = currentOwnerId
-            } else {
-                payload["currentOwnerId"] = NSNull()
-            }
-            call.resolve(payload)
+            guard let self else { return }
+            self.hideOverlayOnMain(ownerId: scopedOwner)
+            self.resolveOverlayState(call, extra: ["ok": true])
         }
+    }
+
+    private func resolveOverlayState(_ call: CAPPluginCall, extra: [String: Any]) {
+        stateVersion += 1
+        var payload = extra
+        payload["stateVersion"] = stateVersion
+        payload["currentOwnerId"] = currentOwnerId ?? NSNull()
+        call.resolve(payload)
     }
 
     private func hideOverlayOnMain(ownerId: String?) {
         if let ownerId, let currentOwnerId, currentOwnerId != ownerId {
             return
         }
+        stateVersion += 1
         currentOwnerId = nil
         overlayView?.isHidden = true
         if #available(iOS 16.0, *) {

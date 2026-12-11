@@ -45,10 +45,15 @@ export interface NativePasteControlPluginContract extends Plugin {
     supported?: boolean;
     ownerId?: string;
     currentOwnerId?: string | null;
+    stateVersion?: number;
     scopeEpoch?: number;
     pasteSeq?: number;
   }>;
-  hideOverlay(options?: { ownerId?: string }): Promise<{ ok?: boolean; currentOwnerId?: string | null }>;
+  hideOverlay(options?: { ownerId?: string }): Promise<{
+    ok?: boolean;
+    currentOwnerId?: string | null;
+    stateVersion?: number;
+  }>;
   addListener(
     eventName: 'nativePaste',
     listenerFunc: (payload: RawNativePasteEvent) => void,
@@ -80,8 +85,101 @@ let pendingOwnerId: string | null = null;
 let nativeMountedOwnerId: string | null = null;
 let lastConfirmedKey: string | null = null;
 let globalSyncSeq = 0;
-let lastNativeMountedSeq = 0;
-const lastCancelledSeqByOwner = new Map<string, number>();
+let nativeBridgeOpSeq = 0;
+let lastNativeStateVersion = 0;
+let lastFallbackMountedSeq = 0;
+let lastFallbackGlobalHideSeq = 0;
+const lastFallbackHideSeqByOwner = new Map<string, number>();
+
+interface NativeSettleContext {
+  opSeq: number;
+  kind: 'sync' | 'hide';
+  ownerId?: string;
+  confirmedMount?: boolean;
+}
+
+/**
+ * Unify native UIKit mounted-owner settlement across both `syncOverlay` and `hideOverlay`
+ * receipts: authoritative Swift `stateVersion` (when present) or monotonic fallback op/clear order
+ * prevents stale failed/superseded responses from resurrecting an already-hidden/unmounted owner.
+ */
+function settleNativeOverlayResponse(
+  res: { currentOwnerId?: string | null; stateVersion?: number } | null | undefined,
+  ctx: NativeSettleContext,
+): void {
+  const hasVersion = typeof res?.stateVersion === 'number' && Number.isFinite(res.stateVersion);
+  const hasExplicitCurrentOwner = Boolean(res && 'currentOwnerId' in res);
+  const explicitOwner = typeof res?.currentOwnerId === 'string' && res.currentOwnerId.trim()
+    ? res.currentOwnerId.trim()
+    : null;
+
+  if (hasVersion) {
+    const ver = res!.stateVersion as number;
+    if (ver < lastNativeStateVersion) return;
+    lastNativeStateVersion = ver;
+    if (hasExplicitCurrentOwner) {
+      nativeMountedOwnerId = explicitOwner;
+    } else if (ctx.kind === 'hide') {
+      if (!ctx.ownerId || nativeMountedOwnerId === ctx.ownerId) {
+        nativeMountedOwnerId = null;
+      }
+    } else if (ctx.confirmedMount && ctx.ownerId) {
+      nativeMountedOwnerId = ctx.ownerId;
+    } else if (ctx.ownerId && nativeMountedOwnerId === ctx.ownerId) {
+      nativeMountedOwnerId = null;
+    }
+    return;
+  }
+
+  if (ctx.opSeq <= lastFallbackGlobalHideSeq) return;
+
+  if (ctx.kind === 'hide') {
+    if (!ctx.ownerId) {
+      lastFallbackGlobalHideSeq = Math.max(lastFallbackGlobalHideSeq, ctx.opSeq);
+      nativeMountedOwnerId = null;
+      return;
+    }
+    const prevClear = lastFallbackHideSeqByOwner.get(ctx.ownerId) ?? 0;
+    lastFallbackHideSeqByOwner.set(ctx.ownerId, Math.max(prevClear, ctx.opSeq));
+    if (hasExplicitCurrentOwner) {
+      if (ctx.opSeq >= lastFallbackMountedSeq) {
+        if (explicitOwner === null || ctx.opSeq > (lastFallbackHideSeqByOwner.get(explicitOwner) ?? 0)) {
+          nativeMountedOwnerId = explicitOwner;
+          lastFallbackMountedSeq = ctx.opSeq;
+        }
+      }
+    } else if (nativeMountedOwnerId === ctx.ownerId) {
+      nativeMountedOwnerId = null;
+    }
+    return;
+  }
+
+  const ownerClearedAt = ctx.ownerId ? (lastFallbackHideSeqByOwner.get(ctx.ownerId) ?? 0) : 0;
+  if (ctx.confirmedMount && ctx.ownerId) {
+    if (ctx.opSeq >= lastFallbackMountedSeq && ctx.opSeq > ownerClearedAt) {
+      nativeMountedOwnerId = ctx.ownerId;
+      lastFallbackMountedSeq = ctx.opSeq;
+    }
+    return;
+  }
+
+  if (hasExplicitCurrentOwner) {
+    if (explicitOwner === null) {
+      if (ctx.opSeq >= lastFallbackMountedSeq && (!ctx.ownerId || nativeMountedOwnerId === ctx.ownerId)) {
+        nativeMountedOwnerId = null;
+        lastFallbackMountedSeq = ctx.opSeq;
+      }
+    } else {
+      const explicitClearedAt = lastFallbackHideSeqByOwner.get(explicitOwner) ?? 0;
+      if (ctx.opSeq >= lastFallbackMountedSeq && ctx.opSeq > explicitClearedAt) {
+        nativeMountedOwnerId = explicitOwner;
+        lastFallbackMountedSeq = ctx.opSeq;
+      }
+    }
+  } else if (ctx.ownerId && nativeMountedOwnerId === ctx.ownerId && ctx.opSeq >= lastFallbackMountedSeq) {
+    nativeMountedOwnerId = null;
+  }
+}
 
 const pasteConsumers = new Map<string, PasteConsumerEntry>();
 
@@ -197,8 +295,11 @@ export function resetIosPasteControlStateForTests(): void {
   nativeMountedOwnerId = null;
   lastConfirmedKey = null;
   globalSyncSeq += 1;
-  lastNativeMountedSeq = globalSyncSeq;
-  lastCancelledSeqByOwner.clear();
+  nativeBridgeOpSeq = 0;
+  lastNativeStateVersion = 0;
+  lastFallbackMountedSeq = 0;
+  lastFallbackGlobalHideSeq = 0;
+  lastFallbackHideSeqByOwner.clear();
   pasteConsumers.clear();
 }
 
@@ -523,6 +624,7 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
   }
 
   const reqSeq = ++globalSyncSeq;
+  const opSeq = ++nativeBridgeOpSeq;
   pendingOwnerId = ownerId;
   // Clear prior confirmation immediately when transferring ownership away from a previous owner,
   // while preserving `nativeMountedOwnerId` until the new owner actually succeeds in native UIKit.
@@ -535,31 +637,22 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
   try {
     const res = await plugin.syncOverlay(rounded);
     const confirmed = Boolean(res && res.ok !== false && res.visible === true);
-    const hasExplicitCurrentOwner = Boolean(res && 'currentOwnerId' in res);
-    const explicitCurrentOwner = typeof res?.currentOwnerId === 'string' && res.currentOwnerId.trim()
-      ? res.currentOwnerId.trim()
-      : null;
+    settleNativeOverlayResponse(res, {
+      opSeq,
+      kind: 'sync',
+      ownerId,
+      confirmedMount: confirmed,
+    });
 
-    // Even when a request was superseded (`reqSeq !== globalSyncSeq`), still settle what Swift
-    // actually mounted if this response is newer than the last settled mount mutation and was not
-    // cancelled for this owner.
-    const ownerCancelledSeq = lastCancelledSeqByOwner.get(ownerId) ?? 0;
-    if (reqSeq >= lastNativeMountedSeq && reqSeq > ownerCancelledSeq) {
-      if (confirmed) {
-        if (pasteConsumers.size > 0 && !pasteConsumers.has(ownerId)) {
-          if (nativeMountedOwnerId === ownerId) nativeMountedOwnerId = null;
-          lastNativeMountedSeq = reqSeq;
-          void plugin.hideOverlay({ ownerId }).catch(() => {});
-        } else {
-          nativeMountedOwnerId = ownerId;
-          lastNativeMountedSeq = reqSeq;
-        }
-      } else if (hasExplicitCurrentOwner) {
-        nativeMountedOwnerId = explicitCurrentOwner;
-        lastNativeMountedSeq = reqSeq;
-      } else if (nativeMountedOwnerId === ownerId) {
-        nativeMountedOwnerId = null;
-      }
+    if (confirmed && pasteConsumers.size > 0 && !pasteConsumers.has(ownerId)) {
+      const cleanupOpSeq = ++nativeBridgeOpSeq;
+      void plugin.hideOverlay({ ownerId }).then((hideRes) => {
+        settleNativeOverlayResponse(hideRes, {
+          opSeq: cleanupOpSeq,
+          kind: 'hide',
+          ownerId,
+        });
+      }).catch(() => {});
     }
 
     if (reqSeq !== globalSyncSeq) {
@@ -593,6 +686,7 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
  */
 export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
   let releasedOwnerId: string | undefined;
+  const opSeq = ++nativeBridgeOpSeq;
   if (ownerId !== undefined) {
     const ownsConfirmed = confirmedOwnerId === ownerId;
     const ownsPending = pendingOwnerId === ownerId;
@@ -603,10 +697,9 @@ export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
     releasedOwnerId = ownerId;
     if (ownsPending || (pendingOwnerId === null && (ownsConfirmed || ownsMounted))) {
       globalSyncSeq += 1;
-      lastCancelledSeqByOwner.set(ownerId, globalSyncSeq);
-    } else if (ownsMounted) {
-      lastCancelledSeqByOwner.set(ownerId, globalSyncSeq);
     }
+    const prevClear = lastFallbackHideSeqByOwner.get(ownerId) ?? 0;
+    lastFallbackHideSeqByOwner.set(ownerId, Math.max(prevClear, opSeq));
     if (ownsPending) pendingOwnerId = null;
     if (ownsMounted) nativeMountedOwnerId = null;
     if (ownsConfirmed) {
@@ -627,7 +720,7 @@ export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
     }
     releasedOwnerId = confirmedOwnerId ?? nativeMountedOwnerId ?? pendingOwnerId ?? undefined;
     globalSyncSeq += 1;
-    lastNativeMountedSeq = globalSyncSeq;
+    lastFallbackGlobalHideSeq = Math.max(lastFallbackGlobalHideSeq, opSeq);
     confirmedOwnerId = null;
     pendingOwnerId = null;
     nativeMountedOwnerId = null;
@@ -638,7 +731,12 @@ export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
   const plugin = await getNativePasteControlPlugin();
   if (!plugin) return;
   try {
-    await plugin.hideOverlay(ownerId !== undefined ? { ownerId } : {});
+    const hideRes = await plugin.hideOverlay(ownerId !== undefined ? { ownerId } : {});
+    settleNativeOverlayResponse(hideRes, {
+      opSeq,
+      kind: 'hide',
+      ownerId,
+    });
   } catch {
     // Ignore transient native bridge errors
   }

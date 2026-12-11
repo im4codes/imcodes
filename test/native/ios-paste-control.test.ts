@@ -40,6 +40,8 @@ describe('iOS NativePasteControlPlugin contract', () => {
     expect(pluginSrc).toContain('public static let maxPasteBytes = 50 * 1024 * 1024');
     expect(pluginSrc).toContain('scopeEpoch');
     expect(pluginSrc).toContain('pasteSeq');
+    expect(pluginSrc).toContain('stateVersion');
+    expect(pluginSrc).toContain('resolveOverlayState(');
     expect(pluginSrc).toContain('invalidatePendingTaps()');
     expect(pluginSrc).toContain('scanTextAt(');
     expect(pluginSrc).toContain('scanMediaAt(');
