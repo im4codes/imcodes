@@ -1571,8 +1571,8 @@ export function buildExecutionPoolRecommendations(input: {
 
   return {
     currentBrain: {
-      provider: primarySdk.provider,
-      providerFamily: primarySdk.providerFamily,
+      provider: currentBrainSummary.provider,
+      providerFamily: currentBrainSummary.providerFamily,
       ...(input.currentBrain.model ? { model: input.currentBrain.model } : {}),
       isEconomy,
     },
