@@ -9,9 +9,11 @@ import { isHtmlPreviewPath } from '@shared/html-preview.js';
 import {
   chatPathHasFileExtension,
   findNonLocalReferenceRanges,
+  hasExplicitLocalPathPrefix,
   isLikelyDomainPath,
   isLocalChatPath,
 } from '@shared/chat-local-path.js';
+import { FileTypeIcon } from './components/FileTypeIcon.js';
 import {
   splitPlainTextByCloudDocIds,
   splitTextByCloudDocQuoteTags,
@@ -85,7 +87,7 @@ const IMAGE_PREVIEW_EXTENSIONS = new Set([
   'webp',
 ]);
 
-export { chatPathHasFileExtension, findNonLocalReferenceRanges, isLikelyDomainPath, isLocalChatPath };
+export { chatPathHasFileExtension, findNonLocalReferenceRanges, hasExplicitLocalPathPrefix, isLikelyDomainPath, isLocalChatPath };
 
 export function isImagePreviewPath(path: string): boolean {
   const basename = path.split(/[/\\]/).pop() ?? '';
@@ -155,6 +157,11 @@ function ChatPathActions({
       <span class={actionsClass}>
         {useBadgeContentGroup ? (
           <span class="chat-path-badge-content" data-copy-text={copyText}>
+            {!hideInlineImagePreview && (
+              <span class="chat-path-badge-icon" data-copy-ignore="true" aria-hidden="true">
+                <FileTypeIcon name={chatPathBasename(path)} isDir={false} />
+              </span>
+            )}
             <span class="chat-path-badge-index">{badgePrefix}</span>
             {pathLabel}
           </span>

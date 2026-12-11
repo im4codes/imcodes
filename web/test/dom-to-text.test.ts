@@ -500,4 +500,34 @@ describe('domNodeToPlainText', () => {
       el.remove();
     }
   });
+
+  it('ignores .chat-path-badge-icon inside icon-prefixed compact badges and copies exact spaced #N:(path) references', () => {
+    const el = makeEl(
+      '<p>before <span class="chat-path-actions chat-path-actions-badge">' +
+        '<span class="chat-path-badge-content" data-copy-text="#1:(/home/k/.imcodes/uploads/abc/ScreenRecording_12-12-2026 04-32-07_1.mp4)">' +
+          '<span class="chat-path-badge-icon" data-copy-ignore="true" aria-hidden="true"><svg width="15" height="15"></svg></span>' +
+          '<span class="chat-path-badge-index">#1</span>' +
+          '<span class="chat-path-link">ScreenRecording_12-12-2026 04-32-07_1.mp4</span>' +
+        '</span>' +
+        '<button class="chat-dl-btn" data-copy-ignore="true">⬇</button>' +
+      '</span> after</p>',
+    );
+    document.body.appendChild(el);
+    const selection = window.getSelection()!;
+    try {
+      expect(domNodeToPlainText(el)).toBe(
+        'before #1:(/home/k/.imcodes/uploads/abc/ScreenRecording_12-12-2026 04-32-07_1.mp4) after',
+      );
+      const r = document.createRange();
+      r.selectNodeContents(el);
+      selection.removeAllRanges();
+      selection.addRange(r);
+      expect(selectionToPlainText(selection)).toBe(
+        'before #1:(/home/k/.imcodes/uploads/abc/ScreenRecording_12-12-2026 04-32-07_1.mp4) after',
+      );
+    } finally {
+      selection.removeAllRanges();
+      el.remove();
+    }
+  });
 });

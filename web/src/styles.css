@@ -15320,11 +15320,26 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
+}
+.chat-path-badge-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
+.chat-path-badge-icon svg {
+  width: 14px;
+  height: 14px;
+  display: block;
 }
 .chat-path-badge-index {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   padding: 0 4px;
   border-radius: 4px;
   background: rgba(34, 211, 238, 0.18);
@@ -15338,6 +15353,8 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
   color: #e0f2fe;
   text-decoration: none;
   font-weight: 500;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -15350,6 +15367,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .chat-path-actions-badge .chat-dl-btn {
   color: #7dd3fc;
   margin-left: 1px;
+  flex-shrink: 0;
 }
 .chat-path-actions-badge .chat-dl-btn:hover {
   color: #e0f2fe;
