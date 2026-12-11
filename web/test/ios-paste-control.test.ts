@@ -26,6 +26,7 @@ vi.mock('@capacitor/core', () => ({
 }));
 
 import {
+  canSyncIosPasteOverlay,
   hideIosPasteOverlay,
   isElementTopmostForPasteOverlay,
   isIosNativePasteControlSupported,
@@ -66,12 +67,12 @@ const BASE_SYNC = {
 
 describe('ios-paste-control utility', () => {
   beforeEach(() => {
-    resetIosPasteControlStateForTests();
     pluginMocks.isSupported.mockReset().mockResolvedValue({ supported: true });
     pluginMocks.syncOverlay.mockReset().mockResolvedValue({ ok: true, visible: true });
     pluginMocks.hideOverlay.mockReset().mockResolvedValue({ ok: true });
     pluginMocks.addListener.mockReset().mockResolvedValue(undefined);
     pluginMocks.removeListener.mockReset().mockResolvedValue(undefined);
+    resetIosPasteControlStateForTests();
     pluginMocks.listener = null;
     document.body.innerHTML = '';
     delete document.documentElement.dataset.theme;
@@ -248,6 +249,45 @@ describe('ios-paste-control utility', () => {
     await vi.waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'composer-ok' }));
     resolvePendingUnmount({ ok: true, visible: true });
     expect(await inFlightUnmount).toBe(false);
+
+    // Passive 'refresh' never preempts an active owner; explicit 'claim' transfers; hide broadcasts releasedOwnerId
+    resetIosPasteControlStateForTests();
+    pluginMocks.syncOverlay.mockReset().mockResolvedValue({ ok: true, visible: true });
+    const aEvents: Array<{ owner: string | null; released?: string }> = [];
+    const bEvents: Array<{ owner: string | null; released?: string }> = [];
+    const regA = registerIosPasteConsumer('owner-a', {
+      onPaste: () => {},
+      onOwnerChange: (owner, meta) => aEvents.push({ owner, released: meta?.releasedOwnerId }),
+    });
+    const regB = registerIosPasteConsumer('owner-b', {
+      onPaste: () => {},
+      onOwnerChange: (owner, meta) => bEvents.push({ owner, released: meta?.releasedOwnerId }),
+    });
+    expect(await regA.readyPromise).toBe(true);
+    expect(await regB.readyPromise).toBe(true);
+
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-a', ...BASE_SYNC, intent: 'claim' })).toBe(true);
+    expect(canSyncIosPasteOverlay('owner-b', 'refresh')).toBe(false);
+    expect(canSyncIosPasteOverlay('owner-a', 'refresh')).toBe(true);
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, x: 100, intent: 'refresh' })).toBe(false);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
+    expect(aEvents.at(-1)?.owner).toBe('owner-a');
+
+    // Explicit claim transfers cleanly and strips internal intent field from native bridge payload
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, x: 100, intent: 'claim' })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2);
+    expect('intent' in (pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] ?? {})).toBe(false);
+    expect(aEvents.map((e) => e.owner)).toEqual(['owner-a', null, 'owner-b']);
+    expect(bEvents.at(-1)?.owner).toBe('owner-b');
+
+    // Hiding owner-b notifies owner-a with releasedOwnerId so owner-a can re-acquire with refresh
+    await hideIosPasteOverlay('owner-b');
+    expect(aEvents.at(-1)).toEqual({ owner: null, released: 'owner-b' });
+    expect(canSyncIosPasteOverlay('owner-a', 'refresh')).toBe(true);
+    expect(await syncIosPasteOverlay({ ownerId: 'owner-a', ...BASE_SYNC, intent: 'refresh' })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(3);
+    regA.unregister();
+    regB.unregister();
   });
 
   it('subscribes and dispatches nativePaste events and cleans up listener on unsubscribe', async () => {

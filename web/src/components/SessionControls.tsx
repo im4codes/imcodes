@@ -65,6 +65,7 @@ import { formatByteSize } from '../util/byte-size.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../composer-inline-limit.js';
 import { readClipboardContent, type ClipboardContentResult } from '../util/clipboard.js';
 import {
+  canSyncIosPasteOverlay,
   hideIosPasteOverlay,
   isElementTopmostForPasteOverlay,
   isIosNativePasteControlSupported,
@@ -72,6 +73,7 @@ import {
   registerIosPasteConsumer,
   resolveOpaqueButtonColors,
   syncIosPasteOverlay,
+  type NativePasteSyncIntent,
   type ParsedNativePasteEvent,
 } from '../util/ios-paste-control.js';
 import { readChatClipboardText } from '../util/dom-to-text.js';
@@ -4985,6 +4987,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const [nativePasteListenerReady, setNativePasteListenerReady] = useState(false);
   const [nativePasteOverlayActive, setNativePasteOverlayActive] = useState(false);
   const nativePasteOverlayActiveRef = useRef(false);
+  const lastClaimedPasteOwnerKeyRef = useRef<string | null>(null);
   const schedulePasteOverlaySyncRef = useRef<(() => void) | null>(null);
   const setNativePasteOverlayActiveSafe = useCallback((active: boolean) => {
     if (nativePasteOverlayActiveRef.current === active) return;
@@ -13616,8 +13619,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const ownerId = pasteOverlayOwnerIdRef.current;
     const { readyPromise, unregister } = registerIosPasteConsumer(ownerId, {
       onPaste: (event) => handleNativePasteEventRef.current(event),
-      onOwnerChange: (confirmedOwnerId) => {
+      onOwnerChange: (confirmedOwnerId, meta) => {
         setNativePasteOverlayActiveSafe(confirmedOwnerId === ownerId);
+        if (confirmedOwnerId === null && meta?.releasedOwnerId && meta.releasedOwnerId !== ownerId) {
+          schedulePasteOverlaySyncRef.current?.();
+        }
       },
     });
     let cancelled = false;
@@ -13652,11 +13658,13 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
 
     let rafId: number | null = null;
+    let pendingIntent: NativePasteSyncIntent | null = null;
     const hideNow = () => {
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
       }
+      pendingIntent = null;
       nativePasteSeqRef.current += 1;
       syncedPasteSnapshotRef.current = null;
       setNativePasteOverlayActiveSafe(false);
@@ -13664,7 +13672,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
 
     const runSync = () => {
+      const intent: NativePasteSyncIntent = pendingIntent ?? 'refresh';
       rafId = null;
+      pendingIntent = null;
       const btn = embeddedPasteButtonRef.current;
       if (!btn || !mountedRef.current || inputDisabledRef.current) {
         hideNow();
@@ -13673,6 +13683,9 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const check = isElementTopmostForPasteOverlay(btn);
       if (!check.visible || !check.rect) {
         hideNow();
+        return;
+      }
+      if (!canSyncIosPasteOverlay(ownerId, intent)) {
         return;
       }
       const colors = resolveOpaqueButtonColors(btn);
@@ -13696,24 +13709,35 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         backgroundColor: colors.backgroundColor,
         foregroundColor: colors.foregroundColor,
         disabled: inputDisabledRef.current,
+        intent,
       });
     };
 
-    const scheduleSync = () => {
+    const scheduleSync = (intent: NativePasteSyncIntent = 'refresh') => {
+      if (intent === 'claim' || pendingIntent === null) {
+        pendingIntent = intent;
+      }
       if (rafId !== null) return;
       rafId = requestAnimationFrame(runSync);
     };
-    schedulePasteOverlaySyncRef.current = scheduleSync;
+    const scheduleRefreshSync = () => scheduleSync('refresh');
+    const scheduleClaimSync = () => scheduleSync('claim');
+    schedulePasteOverlaySyncRef.current = scheduleRefreshSync;
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') hideNow();
-      else scheduleSync();
+      else scheduleRefreshSync();
     };
 
-    scheduleSync();
+    if (lastClaimedPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
+      lastClaimedPasteOwnerKeyRef.current = composerPasteOwnerKey;
+      scheduleClaimSync();
+    } else {
+      scheduleRefreshSync();
+    }
 
     const resizeObs = typeof ResizeObserver === 'function'
-      ? new ResizeObserver(() => scheduleSync())
+      ? new ResizeObserver(() => scheduleRefreshSync())
       : null;
     if (resizeObs) {
       if (embeddedPasteButtonRef.current) resizeObs.observe(embeddedPasteButtonRef.current);
@@ -13724,10 +13748,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       ? new MutationObserver((records) => {
           const inputEl = divRef.current;
           for (const rec of records) {
-            if (!inputEl || !inputEl.contains(rec.target)) {
-              scheduleSync();
-              return;
-            }
+            const target = rec.target;
+            if (inputEl && inputEl.contains(target)) continue;
+            if (target instanceof Element && target.closest('[data-testid="composer-paste-btn"]')) continue;
+            scheduleRefreshSync();
+            return;
           }
         })
       : null;
@@ -13739,39 +13764,40 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
 
     const inputEl = divRef.current;
-    inputEl?.addEventListener('focusin', scheduleSync);
-    window.addEventListener('resize', scheduleSync);
-    window.addEventListener('scroll', scheduleSync, true);
-    window.addEventListener('focus', scheduleSync);
+    inputEl?.addEventListener('focusin', scheduleClaimSync);
+    window.addEventListener('resize', scheduleRefreshSync);
+    window.addEventListener('scroll', scheduleRefreshSync, true);
+    window.addEventListener('focus', scheduleRefreshSync);
     window.addEventListener('blur', hideNow);
-    window.addEventListener('imcodes:mac-bottom-inset', scheduleSync);
-    window.addEventListener('imcodes:native-host', scheduleSync);
+    window.addEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
+    window.addEventListener('imcodes:native-host', scheduleRefreshSync);
     document.addEventListener('visibilitychange', onVisibilityChange);
-    document.addEventListener('transitionend', scheduleSync, true);
-    document.addEventListener('animationend', scheduleSync, true);
-    window.visualViewport?.addEventListener('resize', scheduleSync);
-    window.visualViewport?.addEventListener('scroll', scheduleSync);
+    document.addEventListener('transitionend', scheduleRefreshSync, true);
+    document.addEventListener('animationend', scheduleRefreshSync, true);
+    window.visualViewport?.addEventListener('resize', scheduleRefreshSync);
+    window.visualViewport?.addEventListener('scroll', scheduleRefreshSync);
 
     return () => {
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
       }
+      pendingIntent = null;
       schedulePasteOverlaySyncRef.current = null;
       resizeObs?.disconnect();
       mutationObs?.disconnect();
-      inputEl?.removeEventListener('focusin', scheduleSync);
-      window.removeEventListener('resize', scheduleSync);
-      window.removeEventListener('scroll', scheduleSync, true);
-      window.removeEventListener('focus', scheduleSync);
+      inputEl?.removeEventListener('focusin', scheduleClaimSync);
+      window.removeEventListener('resize', scheduleRefreshSync);
+      window.removeEventListener('scroll', scheduleRefreshSync, true);
+      window.removeEventListener('focus', scheduleRefreshSync);
       window.removeEventListener('blur', hideNow);
-      window.removeEventListener('imcodes:mac-bottom-inset', scheduleSync);
-      window.removeEventListener('imcodes:native-host', scheduleSync);
+      window.removeEventListener('imcodes:mac-bottom-inset', scheduleRefreshSync);
+      window.removeEventListener('imcodes:native-host', scheduleRefreshSync);
       document.removeEventListener('visibilitychange', onVisibilityChange);
-      document.removeEventListener('transitionend', scheduleSync, true);
-      document.removeEventListener('animationend', scheduleSync, true);
-      window.visualViewport?.removeEventListener('resize', scheduleSync);
-      window.visualViewport?.removeEventListener('scroll', scheduleSync);
+      document.removeEventListener('transitionend', scheduleRefreshSync, true);
+      document.removeEventListener('animationend', scheduleRefreshSync, true);
+      window.visualViewport?.removeEventListener('resize', scheduleRefreshSync);
+      window.visualViewport?.removeEventListener('scroll', scheduleRefreshSync);
       nativePasteSeqRef.current += 1;
       syncedPasteSnapshotRef.current = null;
       setNativePasteOverlayActiveSafe(false);
@@ -13779,12 +13805,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     };
   }, [
     composerPasteOwnerKey,
+    pasteOverlayBlocked,
+    setNativePasteOverlayActiveSafe,
+  ]);
+
+  useEffect(() => {
+    if (!pasteOverlayBlocked) {
+      schedulePasteOverlaySyncRef.current?.();
+    }
+  }, [
     embeddedAttachmentColumnCount,
     hasSendContent,
     mobileComposerExpanded,
     mobileComposerMultiline,
     pasteOverlayBlocked,
-    setNativePasteOverlayActiveSafe,
     showEmbeddedVoiceButton,
   ]);
   const clearPendingUploadChoice = useCallback(() => {

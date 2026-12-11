@@ -391,7 +391,8 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     expect(inputB.textContent).toBe('valid in B');
     view.unmount();
 
-    // Dual visible composers A & B: confirming B restores A's HTML SVG fallback
+    // Dual visible composers A & B: confirming B restores A's HTML SVG fallback, settles quietly,
+    // transfers only on explicit focusin, and re-arbitrates immediately on owner occlusion.
     resetIosPasteControlStateForTests();
     pluginMocks.syncOverlay.mockReset().mockResolvedValue({ ok: true, visible: true });
     pluginMocks.hideOverlay.mockReset().mockResolvedValue({ ok: true });
@@ -411,12 +412,18 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
         />
       </div>,
     );
+    const [inputA, inputB2] = screen.getAllByRole('textbox') as HTMLDivElement[];
     const [btnA, btnB] = screen.getAllByTestId('composer-paste-btn') as HTMLButtonElement[];
+    let dualAOccluded = false;
+    let dualBOccluded = false;
     btnA.getBoundingClientRect = () => new DOMRect(100, 770, 28, 28);
     btnB.getBoundingClientRect = () => new DOMRect(300, 770, 28, 28);
     Object.defineProperty(document, 'elementFromPoint', {
       configurable: true,
-      value: (x: number) => (x < 200 ? btnA : btnB),
+      value: (x: number) => {
+        if (x < 200) return dualAOccluded ? null : btnA;
+        return dualBOccluded ? null : btnB;
+      },
     });
 
     await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2));
@@ -428,6 +435,42 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     });
     expect((btnA.querySelector('svg') as SVGElement).style.opacity).toBe('');
     expect((btnB.querySelector('svg') as SVGElement).style.opacity).toBe('0');
+
+    // Quiescence for 150ms + passive resize/body mutation: zero takeover ping-pong
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      const decoy = document.createElement('div');
+      document.body.appendChild(decoy);
+      decoy.remove();
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2);
+    expect(btnB.getAttribute('data-native-paste-overlay')).toBe('active');
+    expect((btnA.querySelector('svg') as SVGElement).style.opacity).toBe('');
+
+    // Explicit focusin on composer A transfers ownership cleanly and settles
+    await act(async () => {
+      inputA.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 150));
+    });
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(3);
+    expect(btnA.getAttribute('data-native-paste-overlay')).toBe('active');
+    expect((btnA.querySelector('svg') as SVGElement).style.opacity).toBe('0');
+    expect(btnB.getAttribute('data-native-paste-overlay')).toBeNull();
+    expect((btnB.querySelector('svg') as SVGElement).style.opacity).toBe('');
+
+    // Occluding active owner A immediately hides A and re-arbitrates native overlay to visible B
+    dualAOccluded = true;
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    await waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalled());
+    await waitFor(() => expect(btnB.getAttribute('data-native-paste-overlay')).toBe('active'));
+    expect(btnA.getAttribute('data-native-paste-overlay')).toBeNull();
+    expect((btnA.querySelector('svg') as SVGElement).style.opacity).toBe('');
+    expect((btnB.querySelector('svg') as SVGElement).style.opacity).toBe('0');
+    expect(inputB2).toBeTruthy();
     dual.unmount();
 
     // Sync failure / visible:false keeps HTML icon visible; subsequent retry recovers

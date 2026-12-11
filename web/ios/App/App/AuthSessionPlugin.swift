@@ -498,6 +498,134 @@ public class ShareReceiverPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 }
 
+// MARK: - NativePasteBoundedReader (Foundation-only)
+
+protocol NativePasteMediaSource {
+    func loadPasteFileRepresentation(
+        forTypeIdentifier typeIdentifier: String,
+        completion: @escaping (URL?, Error?) -> Void
+    )
+}
+
+enum NativePasteBoundedFileResult: Equatable {
+    case data(Data)
+    case oversize
+    case failed
+}
+
+enum NativePasteMediaDecision: Equatable {
+    case loadedFile(rawByteCount: Int, data: Data)
+    case transcodeImageFile(url: URL, knownFileSize: Int?, preloadedData: Data?)
+    case oversize
+    case failed
+}
+
+enum NativePasteBoundedReader {
+    static let maxReadChunkBytes = 65_536
+
+    static func resolveKnownFileSize(at url: URL) -> Int? {
+        if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let fileSize = values.fileSize,
+           fileSize > 0 {
+            return fileSize
+        }
+        return nil
+    }
+
+    static func readBoundedFile(
+        at url: URL,
+        knownFileSize: Int? = nil,
+        maxBytes: Int
+    ) -> NativePasteBoundedFileResult {
+        guard maxBytes > 0 else { return .oversize }
+        if let size = knownFileSize ?? resolveKnownFileSize(at: url), size > maxBytes {
+            return .oversize
+        }
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return .failed
+        }
+        defer { try? handle.close() }
+
+        var buffer = Data()
+        let limitPlusOne = maxBytes + 1
+        while buffer.count < limitPlusOne {
+            let toRead = min(Self.maxReadChunkBytes, limitPlusOne - buffer.count)
+            guard let chunk = try? handle.read(upToCount: toRead) else {
+                return .failed
+            }
+            if chunk.isEmpty {
+                break
+            }
+            buffer.append(chunk)
+            if buffer.count > maxBytes {
+                return .oversize
+            }
+        }
+        return buffer.isEmpty ? .failed : .data(buffer)
+    }
+
+    static func loadBoundedFilePayload(
+        from source: NativePasteMediaSource,
+        typeId: String,
+        requiresImageTranscode: Bool,
+        knownSizeOverride: Int? = nil,
+        maxBytes: Int,
+        completion: @escaping (NativePasteMediaDecision) -> Void
+    ) {
+        guard maxBytes > 0 else {
+            completion(.oversize)
+            return
+        }
+        source.loadPasteFileRepresentation(forTypeIdentifier: typeId) { fileUrl, _ in
+            guard let fileUrl else {
+                completion(.failed)
+                return
+            }
+            let knownSize = knownSizeOverride ?? Self.resolveKnownFileSize(at: fileUrl)
+            if let knownSize, knownSize > maxBytes {
+                completion(.oversize)
+                return
+            }
+            if requiresImageTranscode {
+                if let knownSize {
+                    completion(.transcodeImageFile(url: fileUrl, knownFileSize: knownSize, preloadedData: nil))
+                    return
+                }
+                switch Self.readBoundedFile(at: fileUrl, knownFileSize: nil, maxBytes: maxBytes) {
+                case .oversize:
+                    completion(.oversize)
+                case .failed:
+                    completion(.failed)
+                case .data(let boundedData):
+                    completion(.transcodeImageFile(url: fileUrl, knownFileSize: boundedData.count, preloadedData: boundedData))
+                }
+                return
+            }
+            switch Self.readBoundedFile(at: fileUrl, knownFileSize: knownSize, maxBytes: maxBytes) {
+            case .oversize:
+                completion(.oversize)
+            case .failed:
+                completion(.failed)
+            case .data(let boundedData):
+                completion(.loadedFile(rawByteCount: boundedData.count, data: boundedData))
+            }
+        }
+    }
+}
+
+// MARK: - NativePasteControlPlugin
+
+extension NSItemProvider: NativePasteMediaSource {
+    func loadPasteFileRepresentation(
+        forTypeIdentifier typeIdentifier: String,
+        completion: @escaping (URL?, Error?) -> Void
+    ) {
+        loadFileRepresentation(forTypeIdentifier: typeIdentifier) { url, err in
+            completion(url, err)
+        }
+    }
+}
+
 /// Capacitor plugin exposing a native iOS 16+ `UIPasteControl` overlay positioned over
 /// the web composer's paste button so users can paste text/media in a single tap without
 /// triggering WKWebView's secondary system "Allow Paste" prompt.
@@ -1051,99 +1179,78 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         maxBytes: Int,
         completion: @escaping (MediaLoadResult) -> Void
     ) {
-        provider.loadFileRepresentation(forTypeIdentifier: typeId) { fileUrl, _ in
-            if let fileUrl {
-                if let values = try? fileUrl.resourceValues(forKeys: [.fileSizeKey]),
-                   let fileSize = values.fileSize,
-                   fileSize > maxBytes {
-                    completion(.oversize)
-                    return
-                }
-                // Copy/downsample safely before leaving fileUrl's temporary scope.
-                let isDirectImage = Self.directImageTypes.contains(where: { type.conforms(to: $0) })
-                if type.conforms(to: .image), !isDirectImage {
-                    let result = autoreleasepool { () -> MediaLoadResult in
-                        Self.transcodeBoundedImageFile(at: fileUrl, suggestedName: provider.suggestedName, index: index, maxBytes: maxBytes)
-                    }
-                    completion(result)
-                    return
-                }
-                if let mapped = try? Data(contentsOf: fileUrl, options: [.mappedIfSafe]), !mapped.isEmpty {
-                    if mapped.count > maxBytes {
-                        completion(.oversize)
-                        return
-                    }
-                    let encoded = autoreleasepool { () -> MediaLoadResult in
-                        let mime = type.preferredMIMEType ?? (type.conforms(to: .image) ? "image/png" : "application/octet-stream")
-                        let ext = type.preferredFilenameExtension ?? (mime == "image/jpeg" ? "jpg" : (mime == "image/png" ? "png" : "bin"))
-                        let name = Self.buildFileName(suggested: provider.suggestedName, ext: ext, index: index)
-                        let entry: [String: Any] = [
-                            "name": name,
-                            "mimeType": mime,
-                            "size": mapped.count,
-                            "base64": mapped.base64EncodedString(),
-                        ]
-                        return .success(entry, mapped.count)
-                    }
-                    completion(encoded)
-                    return
-                }
-            }
-
-            if type.conforms(to: .image), provider.canLoadObject(ofClass: UIImage.self) {
-                provider.loadObject(ofClass: UIImage.self) { obj, _ in
-                    guard let image = obj as? UIImage else {
-                        completion(.failed)
-                        return
-                    }
-                    pasteWorkQueue.async {
-                        let result = autoreleasepool { () -> MediaLoadResult in
-                            Self.encodeBoundedUIImage(image, suggestedName: provider.suggestedName, index: index, maxBytes: maxBytes)
+        let isDirectImage = Self.directImageTypes.contains(where: { type.conforms(to: $0) })
+        let requiresImageTranscode = type.conforms(to: .image) && !isDirectImage
+        NativePasteBoundedReader.loadBoundedFilePayload(
+            from: provider,
+            typeId: typeId,
+            requiresImageTranscode: requiresImageTranscode,
+            maxBytes: maxBytes
+        ) { decision in
+            switch decision {
+            case .oversize:
+                completion(.oversize)
+            case .failed:
+                completion(.failed)
+            case .transcodeImageFile(let fileUrl, _, let preloadedData):
+                let result = autoreleasepool { () -> MediaLoadResult in
+                    if let preloadedData {
+                        guard let source = CGImageSourceCreateWithData(preloadedData as CFData, nil) else {
+                            return .failed
                         }
-                        completion(result)
+                        return Self.transcodeBoundedImageSource(
+                            source,
+                            suggestedName: provider.suggestedName,
+                            index: index,
+                            maxBytes: maxBytes
+                        )
                     }
-                }
-                return
-            }
-
-            provider.loadDataRepresentation(forTypeIdentifier: typeId) { data, _ in
-                guard let data, !data.isEmpty else {
-                    completion(.failed)
-                    return
-                }
-                guard data.count <= maxBytes else {
-                    completion(.oversize)
-                    return
-                }
-                pasteWorkQueue.async {
-                    let result = autoreleasepool { () -> MediaLoadResult in
-                        Self.normalizeMediaData(data, type: type, suggestedName: provider.suggestedName, index: index, maxBytes: maxBytes)
+                    guard let source = CGImageSourceCreateWithURL(fileUrl as CFURL, nil) else {
+                        return .failed
                     }
-                    completion(result)
+                    return Self.transcodeBoundedImageSource(
+                        source,
+                        suggestedName: provider.suggestedName,
+                        index: index,
+                        maxBytes: maxBytes
+                    )
                 }
+                completion(result)
+            case .loadedFile(let rawByteCount, let boundedData):
+                let result = autoreleasepool { () -> MediaLoadResult in
+                    let mime = type.preferredMIMEType ?? (type.conforms(to: .image) ? "image/png" : "application/octet-stream")
+                    let ext = type.preferredFilenameExtension ?? (mime == "image/jpeg" ? "jpg" : (mime == "image/png" ? "png" : "bin"))
+                    let name = Self.buildFileName(suggested: provider.suggestedName, ext: ext, index: index)
+                    let entry: [String: Any] = [
+                        "name": name,
+                        "mimeType": mime,
+                        "size": rawByteCount,
+                        "base64": boundedData.base64EncodedString(),
+                    ]
+                    return .success(entry, rawByteCount)
+                }
+                completion(result)
             }
         }
     }
 
-    private static func transcodeBoundedImageFile(
-        at url: URL,
+    private static func transcodeBoundedImageSource(
+        _ source: CGImageSource,
         suggestedName: String?,
         index: Int,
         maxBytes: Int
     ) -> MediaLoadResult {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return .failed
-        }
         var pixelWidth = 0
         var pixelHeight = 0
         if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
             pixelWidth = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
             pixelHeight = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
         }
+        let hasValidDims = pixelWidth > 0 && pixelHeight > 0
+        let totalPixels = hasValidDims ? Int64(pixelWidth) * Int64(pixelHeight) : Int64.max
         let maxDim = max(pixelWidth, pixelHeight)
-        let totalPixels = pixelWidth * pixelHeight
         let cgImage: CGImage?
-        if totalPixels > Self.maxImagePixels || maxDim > Int(Self.maxImageSide) {
+        if !hasValidDims || totalPixels > Int64(Self.maxImagePixels) || maxDim > Int(Self.maxImageSide) {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceThumbnailMaxPixelSize: Int(Self.maxImageSide),
@@ -1197,53 +1304,6 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
             return .success(entry, jpg.count)
         }
         return .oversize
-    }
-
-    private static func normalizeMediaData(
-        _ rawData: Data,
-        type: UTType,
-        suggestedName: String?,
-        index: Int,
-        maxBytes: Int
-    ) -> MediaLoadResult {
-        guard rawData.count <= maxBytes else { return .oversize }
-        if type.conforms(to: .image) && !Self.directImageTypes.contains(where: { type.conforms(to: $0) }) {
-            if let source = CGImageSourceCreateWithData(rawData as CFData, nil) {
-                var pixelWidth = 0
-                var pixelHeight = 0
-                if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
-                    pixelWidth = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-                    pixelHeight = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-                }
-                let cgImage: CGImage?
-                if (pixelWidth * pixelHeight) > Self.maxImagePixels || max(pixelWidth, pixelHeight) > Int(Self.maxImageSide) {
-                    let options: [CFString: Any] = [
-                        kCGImageSourceCreateThumbnailFromImageAlways: true,
-                        kCGImageSourceThumbnailMaxPixelSize: Int(Self.maxImageSide),
-                        kCGImageSourceCreateThumbnailWithTransform: true,
-                    ]
-                    cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-                } else {
-                    cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
-                }
-                if let cgImage {
-                    return Self.encodeBoundedUIImage(UIImage(cgImage: cgImage), suggestedName: suggestedName, index: index, maxBytes: maxBytes)
-                }
-            }
-            if let image = UIImage(data: rawData) {
-                return Self.encodeBoundedUIImage(image, suggestedName: suggestedName, index: index, maxBytes: maxBytes)
-            }
-        }
-        let mime = type.preferredMIMEType ?? (type.conforms(to: .image) ? "image/png" : "application/octet-stream")
-        let ext = type.preferredFilenameExtension ?? (mime == "image/jpeg" ? "jpg" : (mime == "image/png" ? "png" : "bin"))
-        let name = Self.buildFileName(suggested: suggestedName, ext: ext, index: index)
-        let entry: [String: Any] = [
-            "name": name,
-            "mimeType": mime,
-            "size": rawData.count,
-            "base64": rawData.base64EncodedString(),
-        ]
-        return .success(entry, rawData.count)
     }
 
     private static func buildFileName(suggested: String?, ext: String, index: Int) -> String {
