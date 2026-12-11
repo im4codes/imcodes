@@ -1130,4 +1130,145 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
       }
     }
   });
+
+  it('ignores unapplied recorded role events before actual assignment in legacy role recovery', () => {
+    const execSess = 'deck_sub_unapplied_exec';
+    const audSess = 'deck_sub_unapplied_aud';
+    const tempDir = mkdtempSync(join(tmpdir(), 'fleet-unapplied-ev-'));
+    const filePathSpy = vi.spyOn(timelineStore, 'filePath').mockImplementation((name) => join(tempDir, `${name}.jsonl`));
+    const startTs = 1_000;
+    const unappliedTs = 1_300;
+    const priorTaskTs = 1_500;
+    const appliedTs = 1_800;
+    const realProgressTs = 1_900;
+
+    const writeDiskEvents = (sessionName: string, events: Array<{ id: string; ts: number; text: string }>) => {
+      timelineEmitter.forgetSession(sessionName);
+      const rows = events.map((ev, idx) => JSON.stringify({
+        eventId: ev.id,
+        sessionId: sessionName,
+        ts: ev.ts,
+        seq: idx + 1,
+        epoch: 0,
+        source: 'daemon',
+        confidence: 'high',
+        type: 'assistant.text',
+        payload: { text: ev.text, streaming: false },
+      }));
+      writeFileSync(join(tempDir, `${sessionName}.jsonl`), `${rows.join('\n')}\n`, 'utf8');
+    };
+
+    try {
+      // Unrelated closed task output at ts=1500 (BETWEEN unapplied event 1300 and actual assignment 1800).
+      writeDiskEvents(execSess, [
+        { id: 'ev-exec-prior', ts: priorTaskTs, text: 'Prior unrelated task text on exec at 1500' },
+      ]);
+      writeDiskEvents(audSess, [
+        { id: 'ev-aud-prior', ts: priorTaskTs, text: 'Prior unrelated task text on aud at 1500' },
+      ]);
+
+      // Legacy working row (no executorAssignedAt) with an unapplied recorded REASSIGN at 1300 followed by real applied REASSIGN at 1800.
+      const workingState = makePairState({
+        taskId: 'tsk_unapplied_exec',
+        executor: execSess,
+        previousExecutors: ['deck_sub_old_exec'],
+        status: 'working',
+        startedAt: startTs,
+        createdAt: startTs,
+        updatedAt: appliedTs + 1_000,
+      });
+      store.savePair('proj', workingState);
+      store.recordEvent({
+        id: 'ev-unapplied-exec-1300',
+        project: 'proj',
+        taskId: 'tsk_unapplied_exec',
+        writer: 'deck_sub_old_exec',
+        role: 'executor',
+        verb: 'REASSIGN',
+        attrs: { executor: execSess },
+        effect: 'recorded',
+        unusual: true,
+        source: 'marker',
+        at: unappliedTs,
+      });
+      store.recordEvent({
+        id: 'ev-applied-exec-1800',
+        project: 'proj',
+        taskId: 'tsk_unapplied_exec',
+        writer: 'deck_proj_brain',
+        role: 'brain',
+        verb: 'REASSIGN',
+        attrs: { executor: execSess },
+        effect: 'reassigned',
+        unusual: false,
+        source: 'mcp',
+        at: appliedTs,
+      });
+
+      // Legacy in_audit row (no auditorAssignedAt) with unapplied recorded REASSIGN at 1300 followed by real applied REASSIGN at 1800.
+      const auditState = makePairState({
+        taskId: 'tsk_unapplied_aud',
+        executor: 'deck_sub_other_exec',
+        auditor: audSess,
+        previousAuditors: ['deck_sub_old_aud'],
+        status: 'in_audit',
+        material: { path: '/tmp/wt', head: 'cccccc', at: startTs + 100 },
+        startedAt: startTs,
+        createdAt: startTs,
+        updatedAt: appliedTs + 1_000,
+      });
+      store.savePair('proj', auditState);
+      store.recordEvent({
+        id: 'ev-unapplied-aud-1300',
+        project: 'proj',
+        taskId: 'tsk_unapplied_aud',
+        writer: 'deck_sub_old_aud',
+        role: 'auditor',
+        verb: 'REASSIGN',
+        attrs: { auditor: audSess },
+        effect: 'recorded',
+        unusual: true,
+        source: 'marker',
+        at: unappliedTs,
+      });
+      store.recordEvent({
+        id: 'ev-applied-aud-1800',
+        project: 'proj',
+        taskId: 'tsk_unapplied_aud',
+        writer: 'daemon',
+        role: 'daemon',
+        verb: 'REASSIGN',
+        attrs: { auditor: audSess },
+        effect: 'reassigned_auditor',
+        unusual: false,
+        source: 'heartbeat',
+        at: appliedTs,
+      });
+
+      // Both recovered bounds must be 1800 (NOT 1300), so prior-task text at 1500 is excluded:
+      expect(store.getLegacyRoleAssignedAt('proj', workingState)).toEqual({ executorAssignedAt: appliedTs });
+      expect(store.getLegacyRoleAssignedAt('proj', auditState)).toEqual({ auditorAssignedAt: appliedTs });
+      const beforeFrame = buildGlobalTaskFleetSnapshotPayload(appliedTs + 50);
+      expect(beforeFrame.pairs.find((p) => p.taskId === 'tsk_unapplied_exec')?.liveSummary).toBeUndefined();
+      expect(beforeFrame.pairs.find((p) => p.taskId === 'tsk_unapplied_aud')?.liveSummary).toBeUndefined();
+
+      // New progress emitted at 1900 (> 1800, and still < updatedAt=2800!) surfaces cleanly:
+      writeDiskEvents(execSess, [
+        { id: 'ev-exec-prior', ts: priorTaskTs, text: 'Prior unrelated task text on exec at 1500' },
+        { id: 'ev-exec-real', ts: realProgressTs, text: 'Real executor progress at 1900' },
+      ]);
+      writeDiskEvents(audSess, [
+        { id: 'ev-aud-prior', ts: priorTaskTs, text: 'Prior unrelated task text on aud at 1500' },
+        { id: 'ev-aud-real', ts: realProgressTs, text: 'Real auditor progress at 1900' },
+      ]);
+      const afterFrame = buildGlobalTaskFleetSnapshotPayload(realProgressTs + 50);
+      expect(afterFrame.pairs.find((p) => p.taskId === 'tsk_unapplied_exec')?.liveSummary).toBe('Real executor progress at 1900');
+      expect(afterFrame.pairs.find((p) => p.taskId === 'tsk_unapplied_aud')?.liveSummary).toBe('Real auditor progress at 1900');
+    } finally {
+      filePathSpy.mockRestore();
+      rmSync(tempDir, { recursive: true, force: true });
+      timelineEmitter.forgetSession(execSess);
+      timelineEmitter.forgetSession(audSess);
+    }
+  });
 });

@@ -267,6 +267,19 @@ function participantsOf(pair: StoredTaskPair): string[] {
   return [...new Set([pair.state.executor, pair.state.auditor, pair.state.brain])].filter((session): session is string => !!session);
 }
 
+const ROLE_APPLYING_EFFECTS_BY_VERB: Readonly<Record<string, ReadonlySet<string>>> = {
+  QUEUE: new Set(['created', 'updated', 'reopened']),
+  DISPATCH: new Set(['created', 'dispatched']),
+  REASSIGN: new Set(['reassigned', 'reassigned_auditor']),
+  STARTED: new Set(['created']),
+  WORKING: new Set(['created']),
+  READY_FOR_AUDIT: new Set(['created']),
+};
+
+function isAppliedRoleAssignmentEvent(verb: string, effect: string): boolean {
+  return Boolean(ROLE_APPLYING_EFFECTS_BY_VERB[verb]?.has(effect));
+}
+
 function pairKey(project: string, taskId: string): string {
   return `${project}\u0000${taskId}`;
 }
@@ -928,7 +941,7 @@ export class TaskPairStore {
       event.id, event.project, event.taskId, event.writer, event.role, event.verb, JSON.stringify(event.attrs),
       event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
     );
-    if (Number(result.changes) > 0 && (event.verb === 'REASSIGN' || event.verb === 'DISPATCH' || event.verb === 'QUEUE')) {
+    if (Number(result.changes) > 0 && isAppliedRoleAssignmentEvent(event.verb, event.effect)) {
       const prefix = `${pairKey(event.project, event.taskId)}\u0000`;
       for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
         if (cacheKey.startsWith(prefix)) this.#legacyRoleAssignedCache.delete(cacheKey);
@@ -968,7 +981,7 @@ export class TaskPairStore {
       event.effect, event.unusual ? 1 : 0, event.source, event.fromStatus ?? null, event.toStatus ?? null, event.at,
       ...guarded,
     );
-    if (Number(result.changes) > 0 && (event.verb === 'REASSIGN' || event.verb === 'DISPATCH' || event.verb === 'QUEUE')) {
+    if (Number(result.changes) > 0 && isAppliedRoleAssignmentEvent(event.verb, event.effect)) {
       const prefix = `${pairKey(event.project, event.taskId)}\u0000`;
       for (const cacheKey of this.#legacyRoleAssignedCache.keys()) {
         if (cacheKey.startsWith(prefix)) this.#legacyRoleAssignedCache.delete(cacheKey);
@@ -1007,13 +1020,23 @@ export class TaskPairStore {
     const cached = this.#legacyRoleAssignedCache.get(cacheKey);
     if (cached) return cached;
     const rows = this.#db.prepare(
-      "SELECT attrs_json, at FROM task_pair_events WHERE project = ? AND task_id = ? AND verb IN ('REASSIGN', 'DISPATCH', 'QUEUE') ORDER BY at ASC, rowid ASC",
-    ).all(project, state.taskId) as Array<{ attrs_json: string; at: number }>;
+      `SELECT verb, writer, attrs_json, effect, at
+       FROM task_pair_events
+       WHERE project = ? AND task_id = ?
+         AND (
+           (verb = 'QUEUE' AND effect IN ('created', 'updated', 'reopened'))
+           OR (verb = 'DISPATCH' AND effect IN ('created', 'dispatched'))
+           OR (verb = 'REASSIGN' AND effect IN ('reassigned', 'reassigned_auditor'))
+           OR (verb IN ('STARTED', 'WORKING', 'READY_FOR_AUDIT') AND effect = 'created')
+         )
+       ORDER BY at ASC, rowid ASC`,
+    ).all(project, state.taskId) as Array<{ verb: string; writer: string; attrs_json: string; effect: string; at: number }>;
     let curExec: string | undefined;
     let curExecAt: number | undefined;
     let curAud: string | undefined;
     let curAudAt: number | undefined;
     for (const row of rows) {
+      if (!isAppliedRoleAssignmentEvent(row.verb, row.effect)) continue;
       let attrs: Record<string, string>;
       try {
         attrs = JSON.parse(String(row.attrs_json)) as Record<string, string>;
@@ -1022,8 +1045,12 @@ export class TaskPairStore {
       }
       const at = Number(row.at);
       if (!Number.isFinite(at) || at <= 0) continue;
-      if (attrs.executor && attrs.executor !== curExec) {
-        curExec = attrs.executor;
+      const nextExec = attrs.executor
+        || (row.effect === 'created' && (row.verb === 'STARTED' || row.verb === 'WORKING' || row.verb === 'READY_FOR_AUDIT')
+          ? row.writer
+          : undefined);
+      if (nextExec && nextExec !== curExec) {
+        curExec = nextExec;
         curExecAt = at;
       }
       if (attrs.auditor && attrs.auditor !== curAud) {
