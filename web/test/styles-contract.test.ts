@@ -3234,7 +3234,7 @@ describe('styles.css regression contracts', () => {
     expect(countRule).toContain('font-variant-numeric: tabular-nums');
 
     const quickPillRule = cssWithoutComments.match(/\.controlled-node-quick-status-filter \.controlled-nodes-filter-pill\s*\{([^}]*)\}/)?.[1] ?? '';
-    expect(quickPillRule).toContain('flex: 1 1 0');
+    expect(quickPillRule).toContain('flex: 1 1 auto');
     expect(quickPillRule).toContain('min-width: 0');
   });
 });
