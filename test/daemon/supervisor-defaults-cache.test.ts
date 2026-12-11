@@ -546,5 +546,42 @@ describe('supervisor defaults cache', () => {
       await expect(failedUpdate).resolves.toBeNull();
       expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'claude-code-sdk', model: 'opus' });
     });
+
+    it('sends expectedRevision/expectedScope on mutation PUT and fails closed after repeated 409 conflicts', async () => {
+      let attempt = 0;
+      const fetchMock = vi.fn(async (_url: unknown, init?: RequestInit) => {
+        if (init?.method === 'GET') {
+          attempt += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              defaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+              scope: 'account',
+              revision: attempt * 10,
+            }),
+          };
+        }
+        return {
+          ok: false,
+          status: 409,
+          json: async () => ({
+            error: 'supervision_conflict',
+            defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' },
+            scope: 'device',
+            revision: 99,
+          }),
+        };
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      const res = await updateSupervisorDefaultsCache((current) => ({ ...current, model: 'opus' }));
+      expect(res).toBeNull();
+      // 4 attempts x (GET + PUT) = 8 calls.
+      expect(fetchMock).toHaveBeenCalledTimes(8);
+      const firstPutBody = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+      expect(firstPutBody).toMatchObject({ expectedRevision: 10, expectedScope: 'account' });
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+    });
   });
 });

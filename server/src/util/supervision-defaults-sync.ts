@@ -1,11 +1,11 @@
 import type { Database } from '../db/client.js';
-import { getFullServersByUserId, getUserPref } from '../db/queries.js';
+import { getFullServersByUserId, getUserPref, setUserPref } from '../db/queries.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import {
   parseSupervisorDefaultsJson,
   parseSupervisorServerOverrideJson,
   resolveEffectiveSupervisorDefaults,
-  SUPERVISION_SERVER_OVERRIDE_PREF_PREFIX,
+  SUPERVISION_DEFAULTS_REVISION_PREF_KEY,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
   supervisorServerOverridePrefKey,
   type EffectiveSupervisorDefaultsResolution,
@@ -20,7 +20,6 @@ import {
 import logger from './logger.js';
 
 const ownerPrefsQueues = new Map<string, Promise<void>>();
-const lastOwnerRevisions = new Map<string, number>();
 
 /**
  * Serialize supervision preference read-modify-write + revision allocation per
@@ -73,64 +72,34 @@ export async function withOwnerSupervisionPrefsTransaction<T>(
   });
 }
 
-function parseNumericTimestamp(raw: unknown): number {
-  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
-  if (typeof raw === 'string' && raw.trim()) {
-    const parsed = Number(raw);
-    return Number.isFinite(parsed) ? parsed : 0;
-  }
-  return 0;
-}
-
-async function readDbSupervisionMaxUpdatedAt(tx: Database, ownerUserId: string): Promise<number> {
-  if (!tx || typeof tx.queryOne !== 'function') return 0;
-  try {
-    const row = await tx.queryOne<{ max_ts?: unknown }>(
-      'SELECT COALESCE(MAX(updated_at), 0) AS max_ts FROM user_preferences WHERE user_id = $1 AND (key = $2 OR key LIKE $3)',
-      [ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY, `${SUPERVISION_SERVER_OVERRIDE_PREF_PREFIX}%`],
-    );
-    return parseNumericTimestamp(row?.max_ts);
-  } catch {
-    return 0;
-  }
+function parseSupervisionDefaultsRevision(raw: string | null | undefined): number | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 export async function allocateSupervisionDefaultsRevision(
   tx: Database,
   ownerUserId: string,
-  writtenKey?: string,
 ): Promise<number> {
-  const key = ownerUserId.trim() || ownerUserId;
-  const localPrev = lastOwnerRevisions.get(key) ?? 0;
-  const dbMax = await readDbSupervisionMaxUpdatedAt(tx, ownerUserId);
-  const nextRev = Math.max(Date.now(), dbMax + 1, localPrev + 1);
-  if (writtenKey && tx && typeof tx.execute === 'function') {
-    try {
-      await tx.execute(
-        'UPDATE user_preferences SET updated_at = $3 WHERE user_id = $1 AND key = $2 AND updated_at < $3',
-        [ownerUserId, writtenKey, nextRev],
-      );
-    } catch {
-      // Ignore on mock/minimal DBs.
-    }
-  }
-  lastOwnerRevisions.set(key, nextRev);
-  return nextRev;
+  const current = (await readSupervisionDefaultsRevision(tx, ownerUserId)) ?? 0;
+  const next = current + 1;
+  await setUserPref(tx, ownerUserId, SUPERVISION_DEFAULTS_REVISION_PREF_KEY, String(next));
+  return next;
 }
 
 export async function readSupervisionDefaultsRevision(
   tx: Database,
   ownerUserId: string,
 ): Promise<number | undefined> {
-  const key = ownerUserId.trim() || ownerUserId;
-  const localPrev = lastOwnerRevisions.get(key) ?? 0;
-  const dbMax = await readDbSupervisionMaxUpdatedAt(tx, ownerUserId);
-  const rev = Math.max(dbMax, localPrev);
-  if (rev > 0) {
-    lastOwnerRevisions.set(key, rev);
-    return rev;
+  try {
+    const raw = await getUserPref(tx, ownerUserId, SUPERVISION_DEFAULTS_REVISION_PREF_KEY);
+    return parseSupervisionDefaultsRevision(raw);
+  } catch {
+    return undefined;
   }
-  return undefined;
 }
 
 export interface EffectiveServerSupervisionDefaultsWithRevision extends EffectiveSupervisorDefaultsResolution {
@@ -319,5 +288,5 @@ setDefaultSupervisionDefaultsPushHandler(async (db, notification, findBridge) =>
 });
 
 export function __resetSupervisionDefaultsSyncForTests(): void {
-  lastOwnerRevisions.clear();
+  // Revisions now live exclusively in the transactional DB preference store.
 }

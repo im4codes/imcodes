@@ -28,6 +28,7 @@ const boundary = vi.hoisted(() => ({
   creds: vi.fn(),
   failSave: false,
   sharedHostCliDisabled: false,
+  actorKind: 'share' as 'share' | 'owner',
   onSendToDaemon: null as ((payload: string) => void) | null,
 }));
 vi.mock('../../src/bind/bind-flow.js', () => ({ loadCredentials: boundary.creds }));
@@ -51,7 +52,12 @@ vi.mock('../../server/src/share/host-cli-control.js', async (original) => ({
   isHostCliControlEnabled: async () => !boundary.sharedHostCliDisabled,
 }));
 vi.mock('../../server/src/routes/share-http-auth.js', async (original) => ({
-  ...await original<object>(), resolveHttpShareAccessForCoveredSession: async () => ({ actor: { kind: 'share', effectiveActorRole: 'participant' } }),
+  ...await original<object>(),
+  resolveHttpShareAccessForCoveredSession: async () => ({
+    actor: boundary.actorKind === 'owner'
+      ? { kind: 'owner', effectiveActorRole: 'owner' }
+      : { kind: 'share', effectiveActorRole: 'participant' },
+  }),
 }));
 vi.mock('../../server/src/ws/bridge.js', () => ({
   WsBridge: {
@@ -120,6 +126,7 @@ function provePicking(role: 'executor' | 'auditor' | 'both') {
 }
 afterEach(() => {
   boundary.sharedHostCliDisabled = false;
+  boundary.actorKind = 'share';
   boundary.onSendToDaemon = null;
   __resetSupervisorDefaultsCacheForTests();
   vi.unstubAllGlobals();
@@ -375,6 +382,128 @@ describe('owner preference HTTP → SQLite mirror → MCP → automatic pool sel
       // Single-role auditor comes first ahead of unconstrained worker
       const auditorCandidates = listTaskPairCandidates({ brain, role: 'auditor', pool: 'primary', exclude: new Set() }, deps);
       expect(auditorCandidates.map((s) => s.name)).toEqual(['deck_sub_sol', 'deck_sub_sonnet']);
+    } finally {
+      sql.close();
+    }
+  });
+
+  it('rejects stale GET->PUT cross-scope writes with 409 and retries on the live scope for ON->OFF and OFF->ON transitions', async () => {
+    const { app, sql, mcp } = await stack();
+    const accountDefaults = normalizeSupervisorDefaultConfig({
+      backend: 'claude-code-sdk',
+      model: 'sonnet',
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{
+            agentType: 'claude-code-sdk',
+            providerFamily: 'anthropic',
+            runtimeType: 'transport',
+            model: 'sonnet',
+            capabilityId: 'supervision-exec-v1:transport:claude-code-sdk:anthropic:sonnet',
+          }],
+        },
+        economyTaskPool: { configs: [] },
+      },
+    });
+    const deviceDefaults = normalizeSupervisorDefaultConfig({
+      backend: 'codex-sdk',
+      model: 'gpt-6-luna',
+      executionPools: {
+        state: 'configured',
+        primaryDevelopmentPool: {
+          configs: [{
+            agentType: 'codex-sdk',
+            providerFamily: 'openai',
+            runtimeType: 'transport',
+            model: 'gpt-6-luna',
+            capabilityId: 'supervision-exec-v1:transport:codex-sdk:openai:gpt-6-luna',
+          }],
+        },
+        economyTaskPool: { configs: [] },
+      },
+    });
+    boundary.actorKind = 'owner';
+    try {
+      // Seed account defaults + enabled device override on server-1 (srv-2 inherits account defaults).
+      await boundary.set({}, 'pool-owner', SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(accountDefaults));
+      const enableRes = await app.request(endpoint, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ defaults: deviceDefaults, deviceOverrideEnabled: true, scope: 'device' }),
+      });
+      expect(enableRes.status).toBe(200);
+
+      // Intercept the first PUT after GET returns device override ('opus'), then flip override OFF mid-flight!
+      const rawFetch = (url: string, init?: RequestInit) => app.request(new URL(url).pathname, init);
+      let flippedToOff = false;
+      const putStatuses: number[] = [];
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        if (init?.method === 'PUT' && !flippedToOff) {
+          flippedToOff = true;
+          const disableRes = await app.request(endpoint, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceOverrideEnabled: false, scope: 'account' }),
+          });
+          expect(disableRes.status).toBe(200);
+        }
+        const response = await rawFetch(url, init);
+        if (init?.method === 'PUT') putStatuses.push(response.status);
+        return response;
+      });
+
+      const offResult = await mcp.execution_pool_set({ concurrencyCap: 5 });
+      expect(offResult).toMatchObject({ status: 'ok', concurrencyCap: 5 });
+      expect(putStatuses).toEqual([409, 200]);
+
+      // Account defaults keep model='sonnet' + sonnet pool (NOT opus device defaults!), while srv-1 override stays disabled.
+      const savedAccount = JSON.parse(String(await boundary.get({}, 'pool-owner', SUPERVISION_USER_DEFAULT_PREF_KEY)));
+      const savedOverride = JSON.parse(String(await boundary.get({}, 'pool-owner', supervisorServerOverridePrefKey(serverId))));
+      expect(savedAccount).toMatchObject({
+        backend: 'claude-code-sdk',
+        model: 'sonnet',
+        pairMaxConcurrency: 5,
+      });
+      expect(savedOverride).toMatchObject({ enabled: false, defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' } });
+
+      // Reverse race (OFF -> ON mid-flight): GET reads account ('sonnet'), owner enables device override ('opus') before PUT.
+      let flippedToOn = false;
+      const reverseStatuses: number[] = [];
+      vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+        if (init?.method === 'PUT' && !flippedToOn) {
+          flippedToOn = true;
+          const reEnableRes = await app.request(endpoint, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ defaults: deviceDefaults, deviceOverrideEnabled: true, scope: 'device' }),
+          });
+          expect(reEnableRes.status).toBe(200);
+        }
+        const response = await rawFetch(url, init);
+        if (init?.method === 'PUT') reverseStatuses.push(response.status);
+        return response;
+      });
+
+      const onResult = await mcp.execution_pool_set({ concurrencyCap: 6 });
+      expect(onResult).toMatchObject({ status: 'ok', concurrencyCap: 6 });
+      expect(reverseStatuses).toEqual([409, 200]);
+
+      const accountAfterReverse = JSON.parse(String(await boundary.get({}, 'pool-owner', SUPERVISION_USER_DEFAULT_PREF_KEY)));
+      const overrideAfterReverse = JSON.parse(String(await boundary.get({}, 'pool-owner', supervisorServerOverridePrefKey(serverId))));
+      expect(accountAfterReverse.pairMaxConcurrency).toBe(5);
+      expect(overrideAfterReverse).toMatchObject({
+        enabled: true,
+        defaults: { backend: 'codex-sdk', model: 'gpt-6-luna', pairMaxConcurrency: 6 },
+      });
+
+      // Legacy compatibility: direct PUT without expectedRevision/expectedScope succeeds without conflict.
+      const legacyPut = await app.request(`/api/server/${serverId}/supervision/user-defaults/daemon`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ defaults: { ...deviceDefaults, pairMaxConcurrency: 7 } }),
+      });
+      expect(legacyPut.status).toBe(200);
     } finally {
       sql.close();
     }

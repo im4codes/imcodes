@@ -6,6 +6,7 @@ import { TTS_USER_CONFIG_PREF_KEY } from '../../../shared/tts-config.js';
 import { VOICE_HOTWORDS_PREF_KEY } from '../../../shared/voice-hotwords.js';
 import {
   parseSupervisorDefaultsJson,
+  SUPERVISION_DEFAULTS_REVISION_PREF_KEY,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
 } from '../../../shared/supervision-config.js';
 import { WsBridge } from '../ws/bridge.js';
@@ -23,7 +24,9 @@ preferencesRoutes.use('/*', requireAuth());
 const KEY_RE = /^[a-zA-Z0-9_.:@-]{1,128}$/;
 const MAX_VALUE_BYTES = 65536; // 64KB
 const isReservedPrefKey = (key: string): boolean => (
-  key === TTS_USER_CONFIG_PREF_KEY || key === VOICE_HOTWORDS_PREF_KEY
+  key === TTS_USER_CONFIG_PREF_KEY
+  || key === VOICE_HOTWORDS_PREF_KEY
+  || key === SUPERVISION_DEFAULTS_REVISION_PREF_KEY
 );
 
 /** GET /api/preferences/:key */
@@ -65,7 +68,7 @@ preferencesRoutes.put('/:key', async (c) => {
     const accountDefaults = parseSupervisorDefaultsJson(serialized);
     const revision = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
       await setUserPref(tx, userId, key, serialized);
-      return allocateSupervisionDefaultsRevision(tx, userId, key);
+      return allocateSupervisionDefaultsRevision(tx, userId);
     });
     await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
       accountDefaults,
@@ -74,7 +77,7 @@ preferencesRoutes.put('/:key', async (c) => {
       findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
       rebalancer: daemonPodRebalancer,
     });
-    return c.json({ ok: true });
+    return c.json({ ok: true, revision });
   }
 
   await setUserPref(c.env.DB, userId, key, serialized);
@@ -100,7 +103,7 @@ preferencesRoutes.delete('/:key', async (c) => {
       findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
       rebalancer: daemonPodRebalancer,
     });
-    return c.json({ ok: true });
+    return c.json({ ok: true, revision });
   }
 
   await deleteUserPref(c.env.DB, userId, key);

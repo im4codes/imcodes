@@ -5,6 +5,7 @@ import { WsBridge } from '../src/ws/bridge.js';
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import {
   normalizeSupervisorDefaultConfig,
+  SUPERVISION_DEFAULTS_REVISION_PREF_KEY,
   SUPERVISION_USER_DEFAULT_PREF_KEY,
   supervisorServerOverridePrefKey,
 } from '../../shared/supervision-config.js';
@@ -243,6 +244,7 @@ describe('supervision defaults server->daemon WS sync for shared hosts and multi
     const remoteInherited = 'srv-remote-inherited';
     const remoteOverridden = 'srv-remote-overridden';
     const prefs = new Map<string, string>([
+      [SUPERVISION_DEFAULTS_REVISION_PREF_KEY, '4200'],
       [SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify({ backend: 'codex-sdk', model: 'gpt-6-luna' })],
       [supervisorServerOverridePrefKey(remoteOverridden), JSON.stringify({
         enabled: true,
@@ -260,7 +262,6 @@ describe('supervision defaults server->daemon WS sync for shared hosts and multi
           return { user_id: 'owner-1', owner_status: 'active', actor_status: 'active' };
         }
         if (sql.includes('pg_advisory_xact_lock')) return {};
-        if (sql.includes('COALESCE(MAX(updated_at), 0)')) return { max_ts: 4200 };
         if (sql.includes('FROM user_preferences')) {
           const val = prefs.get(String(params[1]));
           return val !== undefined ? { value: val } : null;
@@ -342,7 +343,9 @@ describe('supervision defaults server->daemon WS sync for shared hosts and multi
         if (/SELECT user_id\b[\s\S]*FROM servers\s+WHERE id = \$1/.test(sql)) {
           return { user_id: 'owner-1', owner_status: 'active', actor_status: 'active' };
         }
-        if (sql.includes('COALESCE(MAX(updated_at), 0)')) return { max_ts: 9001 };
+        if (sql.includes('FROM user_preferences') && params[1] === SUPERVISION_DEFAULTS_REVISION_PREF_KEY) {
+          return { value: '9001' };
+        }
         if (sql.includes('FROM user_preferences') && params[1] === SUPERVISION_USER_DEFAULT_PREF_KEY) {
           return { value: JSON.stringify({ backend: 'claude-code-sdk', model: accountModel }) };
         }
@@ -413,5 +416,105 @@ describe('supervision defaults server->daemon WS sync for shared hosts and multi
 
     expect(lockQueries).toHaveLength(2);
     expect(activeTxSteps).toEqual(['tx1:start', 'tx1:end', 'tx2:start', 'tx2:end']);
+  });
+
+  it('persists strictly monotonic DB revisions across same-ms overwrites, deletes, clock skew, and reconnects while protecting the revision pref key', async () => {
+    const { preferencesRoutes } = await import('../src/routes/preferences.js');
+    const prefs = new Map<string, string>();
+    const serverId = 'srv-rev-mono';
+    let fakeNow = 1_800_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+
+    const db = {
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('token_hash')) {
+          return { token_hash: 'valid-hash', owner_status: 'active', user_id: 'owner-1', node_role: 'full' };
+        }
+        if (/SELECT user_id\b[\s\S]*FROM servers\s+WHERE id = \$1/.test(sql)) {
+          return { user_id: 'owner-1', owner_status: 'active', actor_status: 'active' };
+        }
+        if (sql.includes('pg_advisory_xact_lock')) return {};
+        if (sql.includes('FROM user_preferences')) {
+          const val = prefs.get(String(params[1]));
+          return val !== undefined ? { value: val } : null;
+        }
+        return null;
+      },
+      query: async (sql: string) => (
+        sql.includes('FROM servers') ? [{ id: serverId, user_id: 'owner-1', node_role: 'full' }] : []
+      ),
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('INSERT INTO user_preferences')) {
+          prefs.set(String(params[1]), String(params[2]));
+        } else if (sql.includes('DELETE FROM user_preferences')) {
+          prefs.delete(String(params[1]));
+        }
+        return { changes: 1 };
+      },
+      exec: async () => {},
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(db),
+      close: () => {},
+    } as unknown as import('../src/db/client.js').Database;
+
+    const buildPrefApp = () => {
+      const app = new Hono();
+      app.use('*', async (c, next) => {
+        (c as any).env = { DB: db, JWT_SIGNING_KEY: 'test-secret' };
+        await next();
+      });
+      app.route('/api/preferences', preferencesRoutes);
+      return app;
+    };
+
+    const podA = buildPrefApp();
+    const podB = buildPrefApp();
+    const daemon = new MockWs();
+    WsBridge.get(serverId).handleDaemonConnection(daemon as never, db, {} as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'token' }));
+    await flush();
+    daemon.sent = [];
+
+    // Protected pref key cannot be tampered with via /api/preferences.
+    expect((await podA.request(`/api/preferences/${SUPERVISION_DEFAULTS_REVISION_PREF_KEY}`)).status).toBe(403);
+    expect((await podA.request(`/api/preferences/${SUPERVISION_DEFAULTS_REVISION_PREF_KEY}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: '999999' }),
+    })).status).toBe(403);
+    expect((await podA.request(`/api/preferences/${SUPERVISION_DEFAULTS_REVISION_PREF_KEY}`, { method: 'DELETE' })).status).toBe(403);
+
+    // 1) Pod A sets account default (t = 1_800_000_000_000) -> rev 1.
+    const r1 = await podA.request(`/api/preferences/${SUPERVISION_USER_DEFAULT_PREF_KEY}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: { backend: 'claude-code-sdk', model: 'sonnet' } }),
+    });
+    expect(r1.status).toBe(200);
+
+    // 2) Pod B overwrites the exact same key at the exact same millisecond (and even backwards clock!) -> rev 2.
+    fakeNow -= 60_000;
+    const r2 = await podB.request(`/api/preferences/${SUPERVISION_USER_DEFAULT_PREF_KEY}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value: { backend: 'codex-sdk', model: 'gpt-6-luna' } }),
+    });
+    expect(r2.status).toBe(200);
+
+    // 3) Pod A deletes the last config row -> persistent rev advances to 3, never regresses or drops.
+    const r3 = await podA.request(`/api/preferences/${SUPERVISION_USER_DEFAULT_PREF_KEY}`, { method: 'DELETE' });
+    expect(r3.status).toBe(200);
+
+    const pushes = daemon.sentJson().filter((m) => m.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED);
+    expect(pushes.map((p) => p.revision)).toEqual([1, 2, 3]);
+    expect(pushes[2]?.defaults).toBeNull();
+
+    // 4) Reconnecting daemon on a fresh WS still observes persistent revision 3 with null defaults.
+    WsBridge.getAll().clear();
+    const reconnectedDaemon = new MockWs();
+    WsBridge.get(serverId).handleDaemonConnection(reconnectedDaemon as never, db, {} as never);
+    reconnectedDaemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'token' }));
+    await flush();
+    const reconnectPush = reconnectedDaemon.sentJson().find((m) => m.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED);
+    expect(reconnectPush).toMatchObject({ defaults: null, revision: 3 });
   });
 });

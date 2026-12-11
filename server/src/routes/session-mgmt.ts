@@ -720,7 +720,6 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
     let accountDefaults = parseSupervisorDefaultsJson(rawAccount);
     let serverOverride = parseSupervisorServerOverrideJson(rawOverride);
     let accountChanged = false;
-    let writtenKey: string | undefined;
 
     const shouldEnableOverride = body.deviceOverrideEnabled === true
       || scope === 'device'
@@ -737,7 +736,6 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
         overrideKey,
         JSON.stringify(serverOverride),
       );
-      writtenKey = overrideKey;
     } else if (body.deviceOverrideEnabled === false) {
       if (hasExplicitDefaults) {
         const parsed = parseSupervisorDefaultConfig(body.defaults);
@@ -750,7 +748,6 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
           JSON.stringify(accountDefaults),
         );
         accountChanged = true;
-        writtenKey = SUPERVISION_USER_DEFAULT_PREF_KEY;
       }
       if (rawOverride != null) {
         serverOverride = {
@@ -763,7 +760,6 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
           overrideKey,
           JSON.stringify(serverOverride),
         );
-        writtenKey ??= overrideKey;
       }
     } else {
       const parsed = parseSupervisorDefaultConfig(body.defaults);
@@ -776,11 +772,10 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
         JSON.stringify(accountDefaults),
       );
       accountChanged = true;
-      writtenKey = SUPERVISION_USER_DEFAULT_PREF_KEY;
     }
 
     const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
-    const revision = await allocateSupervisionDefaultsRevision(tx, resolved.ownerUserId, writtenKey);
+    const revision = await allocateSupervisionDefaultsRevision(tx, resolved.ownerUserId);
     return { ok: true as const, resolution, accountDefaults, accountChanged, revision };
   });
   if (!outcome.ok) return outcome.response;
@@ -933,7 +928,7 @@ async function resolveAndPersistOwnerSupervisionDefaults(
         overrideKey,
         JSON.stringify({ enabled: true, defaults: mergedDefaults }),
       );
-      const revision = await allocateSupervisionDefaultsRevision(tx, params.ownerUserId, overrideKey);
+      const revision = await allocateSupervisionDefaultsRevision(tx, params.ownerUserId);
       return {
         ok: true as const,
         defaults: mergedDefaults,
@@ -950,7 +945,7 @@ async function resolveAndPersistOwnerSupervisionDefaults(
       SUPERVISION_USER_DEFAULT_PREF_KEY,
       JSON.stringify(mergedDefaults),
     );
-    const revision = await allocateSupervisionDefaultsRevision(tx, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+    const revision = await allocateSupervisionDefaultsRevision(tx, params.ownerUserId);
     return {
       ok: true as const,
       defaults: mergedDefaults,

@@ -288,18 +288,67 @@ export async function updateSupervisorDefaultsCache(
     if (!creds) return null;
     const endpoint = `${creds.workerUrl}/api/server/${creds.serverId}/supervision/user-defaults/daemon`;
     const signal = AbortSignal.timeout(SUPERVISOR_DEFAULTS_UPDATE_TIMEOUT_MS);
-    let value: SupervisorDefaultConfig;
-    if (typeof update === 'function') {
-      const getResponse = await withSharedMachineAuthorityRetry(
+    const maxAttempts = typeof update === 'function' ? 4 : 1;
+    let lastConflictBody: { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown } | null = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      let value: SupervisorDefaultConfig;
+      let expectedRevision: number | null = null;
+      let expectedScope: 'account' | 'device' | null = null;
+      if (typeof update === 'function') {
+        const getResponse = await withSharedMachineAuthorityRetry(
+          {
+            initialAuthority: currentAuthority,
+            loadSharedMachineAuthority: options.loadSharedMachineAuthority,
+            refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
+          },
+          async (authority) => {
+            currentAuthority = authority;
+            const res = await fetch(endpoint, {
+              method: 'GET', signal, headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority: authority }),
+            });
+            return {
+              result: res,
+              authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
+            };
+          },
+        );
+        rejectScopeRefusal(getResponse);
+        if (!getResponse.ok) return null;
+        const body = await getResponse.json() as {
+          defaults?: Partial<SupervisorDefaultConfig> | null;
+          revision?: unknown;
+          scope?: unknown;
+        };
+        expectedRevision = parseRevision(body.revision);
+        expectedScope = body.scope === 'account' || body.scope === 'device' ? body.scope : null;
+        value = update(normalizeSupervisorDefaultConfig(body.defaults ?? null));
+      } else {
+        value = update;
+      }
+      // Recheck the live turn before a write that follows a read.
+      const latestAuthority = typeof update === 'function'
+        ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
+        : currentAuthority;
+      const seqBeforePut = pushedDefaultsSeq;
+      const putPayload: Record<string, unknown> = { defaults: value };
+      if (expectedRevision !== null) putPayload.expectedRevision = expectedRevision;
+      if (expectedScope !== null) putPayload.expectedScope = expectedScope;
+      const response = await withSharedMachineAuthorityRetry(
         {
-          initialAuthority: currentAuthority,
+          initialAuthority: latestAuthority,
           loadSharedMachineAuthority: options.loadSharedMachineAuthority,
           refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
         },
         async (authority) => {
-          currentAuthority = authority;
+          const headers = daemonServerAuthHeaders(
+            { ...creds, sharedMachineAuthority: authority },
+            { 'Content-Type': 'application/json' },
+          );
           const res = await fetch(endpoint, {
-            method: 'GET', signal, headers: daemonServerAuthHeaders({ ...creds, sharedMachineAuthority: authority }),
+            method: 'PUT',
+            signal,
+            headers,
+            body: JSON.stringify(putPayload),
           });
           return {
             result: res,
@@ -307,62 +356,44 @@ export async function updateSupervisorDefaultsCache(
           };
         },
       );
-      rejectScopeRefusal(getResponse);
-      if (!getResponse.ok) return null;
-      const body = await getResponse.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };
-      value = update(normalizeSupervisorDefaultConfig(body.defaults ?? null));
-    } else {
-      value = update;
-    }
-    // Recheck the live turn before a write that follows a read.
-    const latestAuthority = typeof update === 'function'
-      ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
-      : currentAuthority;
-    const seqBeforePut = pushedDefaultsSeq;
-    const response = await withSharedMachineAuthorityRetry(
-      {
-        initialAuthority: latestAuthority,
-        loadSharedMachineAuthority: options.loadSharedMachineAuthority,
-        refreshSharedMachineAuthority: options.refreshSharedMachineAuthority,
-      },
-      async (authority) => {
-        const headers = daemonServerAuthHeaders(
-          { ...creds, sharedMachineAuthority: authority },
-          { 'Content-Type': 'application/json' },
-        );
-        const res = await fetch(endpoint, {
-          method: 'PUT',
-          signal,
-          headers,
-          body: JSON.stringify({ defaults: value }),
-        });
-        return {
-          result: res,
-          authorityInvalidated: await readSharedMachineAuthorityInvalidationFromResponse(res),
-        };
-      },
-    );
-    rejectScopeRefusal(response);
-    if (!response.ok) return null;
-    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown };
-    const next = normalizeSupervisorDefaultConfig(body.defaults ?? value);
-    const putRev = parseRevision(body.revision);
-    const deferred = deferredPushedDefaults as { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null;
-    const deferredWins = Boolean(
-      deferred
-      && (
-        (deferred.revision !== null && putRev !== null && deferred.revision > putRev)
-        || (putRev === null && deferred.seq > seqBeforePut && JSON.stringify(deferred.defaults) !== JSON.stringify(next))
-      ),
-    );
-    if (deferredWins && deferred) {
+      rejectScopeRefusal(response);
+      if (response.status === 409 && typeof update === 'function') {
+        lastConflictBody = await response.json().catch(() => null) as {
+          defaults?: Partial<SupervisorDefaultConfig> | null;
+          revision?: unknown;
+        } | null;
+        if (attempt + 1 < maxAttempts) {
+          currentAuthority = await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority);
+          continue;
+        }
+        const conflictRev = parseRevision(lastConflictBody?.revision);
+        if (lastConflictBody && 'defaults' in lastConflictBody && (conflictRev === null || lastAppliedRevision === null || conflictRev >= lastAppliedRevision)) {
+          commitCachedSupervisorDefaults(normalizeSupervisorDefaultConfig(lastConflictBody.defaults ?? null), conflictRev);
+        }
+        return null;
+      }
+      if (!response.ok) return null;
+      const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown };
+      const next = normalizeSupervisorDefaultConfig(body.defaults ?? value);
+      const putRev = parseRevision(body.revision);
+      const deferred = deferredPushedDefaults as { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null;
+      const deferredWins = Boolean(
+        deferred
+        && (
+          (deferred.revision !== null && putRev !== null && deferred.revision > putRev)
+          || (putRev === null && deferred.seq > seqBeforePut && JSON.stringify(deferred.defaults) !== JSON.stringify(next))
+        ),
+      );
+      if (deferredWins && deferred) {
+        deferredPushedDefaults = null;
+        commitCachedSupervisorDefaults(deferred.defaults, deferred.revision);
+        return deferred.defaults;
+      }
       deferredPushedDefaults = null;
-      commitCachedSupervisorDefaults(deferred.defaults, deferred.revision);
-      return deferred.defaults;
+      commitCachedSupervisorDefaults(next, putRev);
+      return next;
     }
-    deferredPushedDefaults = null;
-    commitCachedSupervisorDefaults(next, putRev);
-    return next;
+    return null;
   } catch (err) {
     if (err instanceof DaemonSharedMachineAuthorityError) {
       throw new SupervisorDefaultsAuthorityError('could not verify shared-machine authority for supervision defaults', { cause: err.cause });

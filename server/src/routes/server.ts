@@ -117,7 +117,6 @@ import {
   SUPERVISION_USER_DEFAULT_PREF_KEY,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
-  parseSupervisorServerOverrideJson,
   supervisorServerOverridePrefKey,
 } from '../../../shared/supervision-config.js';
 import {
@@ -1627,7 +1626,9 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
   ));
   return c.json({
     defaults: resolution.defaults,
-    ...(resolution.revision !== undefined ? { revision: resolution.revision } : {}),
+    deviceOverrideEnabled: resolution.deviceOverrideEnabled,
+    scope: resolution.effectiveScope,
+    revision: resolution.revision ?? 0,
   });
 });
 
@@ -1637,29 +1638,80 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   if (!authed.ok) return daemonAuthFailure(c, authed);
   const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: true });
   if (denied) return denied;
-  const body = await c.req.json().catch(() => null) as { defaults?: unknown } | null;
+  const body = await c.req.json().catch(() => null) as {
+    defaults?: unknown;
+    expectedRevision?: unknown;
+    expectedScope?: unknown;
+  } | null;
   const parsed = parseSupervisorDefaultConfig(body?.defaults);
   if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
+  let expectedRevision: number | undefined;
+  if (body?.expectedRevision !== undefined) {
+    if (typeof body.expectedRevision !== 'number' || !Number.isInteger(body.expectedRevision) || body.expectedRevision < 0) {
+      return c.json({ error: 'invalid_supervision_defaults' }, 400);
+    }
+    expectedRevision = body.expectedRevision;
+  }
+  let expectedScope: 'account' | 'device' | undefined;
+  if (body?.expectedScope !== undefined) {
+    if (body.expectedScope !== 'account' && body.expectedScope !== 'device') {
+      return c.json({ error: 'invalid_supervision_defaults' }, 400);
+    }
+    expectedScope = body.expectedScope;
+  }
   const defaults = normalizeSupervisorDefaultConfig(parsed);
   const overrideKey = supervisorServerOverridePrefKey(serverId);
   const committed = await withOwnerSupervisionPrefsTransaction(c.env.DB, authed.auth.userId, async (tx) => {
-    const existingOverride = parseSupervisorServerOverrideJson(
-      await getUserPref(tx, authed.auth.userId, overrideKey),
-    );
-    if (existingOverride?.enabled) {
+    const current = await readEffectiveServerSupervisionDefaults(tx, authed.auth.userId, serverId);
+    const currentRevision = current.revision ?? 0;
+    if (
+      (expectedRevision !== undefined && expectedRevision !== currentRevision)
+      || (expectedScope !== undefined && expectedScope !== current.effectiveScope)
+    ) {
+      return {
+        conflict: true as const,
+        defaults: current.defaults,
+        deviceOverrideEnabled: current.deviceOverrideEnabled,
+        scope: current.effectiveScope,
+        revision: currentRevision,
+      };
+    }
+    if (current.deviceOverrideEnabled) {
       await setUserPref(
         tx,
         authed.auth.userId,
         overrideKey,
         JSON.stringify({ enabled: true, defaults }),
       );
-      const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId, overrideKey);
-      return { accountChanged: false, revision };
+      const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId);
+      return {
+        conflict: false as const,
+        accountChanged: false,
+        deviceOverrideEnabled: true,
+        scope: 'device' as const,
+        revision,
+      };
     }
     await setUserPref(tx, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
-    const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY);
-    return { accountChanged: true, revision };
+    const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId);
+    return {
+      conflict: false as const,
+      accountChanged: true,
+      deviceOverrideEnabled: false,
+      scope: 'account' as const,
+      revision,
+    };
   });
+  if (committed.conflict) {
+    return c.json({
+      error: 'supervision_conflict',
+      message: 'Supervision defaults or effective scope changed concurrently; re-read before updating.',
+      defaults: committed.defaults,
+      deviceOverrideEnabled: committed.deviceOverrideEnabled,
+      scope: committed.scope,
+      revision: committed.revision,
+    }, 409);
+  }
   await dispatchSupervisionDefaultsPush(c.env.DB, authed.auth.userId, {
     sourceServerId: serverId,
     sourceDefaults: defaults,
@@ -1670,7 +1722,13 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
     fallbackSend: (id, payload) => WsBridge.get(id).sendToDaemon(payload),
     rebalancer: daemonPodRebalancer,
   });
-  return c.json({ ok: true, defaults, revision: committed.revision });
+  return c.json({
+    ok: true,
+    defaults,
+    deviceOverrideEnabled: committed.deviceOverrideEnabled,
+    scope: committed.scope,
+    revision: committed.revision,
+  });
 });
 
 /**

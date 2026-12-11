@@ -280,6 +280,7 @@ export const SUPERVISION_TRANSPORT_CONFIG_KEY = 'supervision' as const;
 /** The only supervision field safe to project through a shared-tab boundary. */
 export const SUPERVISION_MODE_PROJECTION_KEY = 'supervisionMode' as const;
 export const SUPERVISION_USER_DEFAULT_PREF_KEY = 'supervision.user_default' as const;
+export const SUPERVISION_DEFAULTS_REVISION_PREF_KEY = 'supervision.defaults_revision' as const;
 export const SUPERVISION_SERVER_OVERRIDE_PREF_PREFIX = 'supervision.server_override:' as const;
 
 export function supervisorServerOverridePrefKey(serverId: string): string {
