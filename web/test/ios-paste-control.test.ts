@@ -400,6 +400,76 @@ describe('ios-paste-control utility', () => {
     expect(pluginMocks.hideOverlay).not.toHaveBeenCalled();
     expect(nativeVisibleOwner).toBe('owner-c');
 
+    // 6. Overlapping takeover where B mounts in Swift (pending JS receipt), A claims and fails visible:false:
+    // Both receipt orders (B->A and A->B) MUST settle nativeMountedOwnerId = 'owner-b' so hideIosPasteOverlay('owner-b') revokes it!
+    // Use standard mock responses WITHOUT explicit currentOwnerId to also cover mocks that omit currentOwnerId.
+    for (const deliveryOrder of ['b-then-a', 'a-then-b'] as const) {
+      resetIosPasteControlStateForTests();
+      nativeVisibleOwner = null;
+      pluginMocks.syncOverlay.mockReset();
+      pluginMocks.hideOverlay.mockReset().mockImplementation(async (opts) => {
+        const scopedOwner = opts?.ownerId;
+        if (!scopedOwner || nativeVisibleOwner === scopedOwner) nativeVisibleOwner = null;
+        return { ok: true };
+      });
+      const rA = registerIosPasteConsumer('owner-a', { onPaste: () => {}, onOwnerChange: () => {} });
+      const rB = registerIosPasteConsumer('owner-b', { onPaste: () => {}, onOwnerChange: () => {} });
+      expect(await rA.readyPromise).toBe(true);
+      expect(await rB.readyPromise).toBe(true);
+
+      pluginMocks.syncOverlay.mockImplementationOnce(async () => {
+        nativeVisibleOwner = 'owner-a';
+        return { ok: true, visible: true };
+      });
+      expect(await syncIosPasteOverlay({ ownerId: 'owner-a', ...BASE_SYNC, intent: 'claim' })).toBe(true);
+      expect(nativeVisibleOwner).toBe('owner-a');
+
+      let resolveB!: (res: { ok: boolean; visible: boolean }) => void;
+      let resolveA!: (res: { ok: boolean; visible: boolean }) => void;
+      pluginMocks.syncOverlay.mockImplementationOnce(() => {
+        // Swift immediately moves UIKit control to owner-b before JS receipt resolves
+        nativeVisibleOwner = 'owner-b';
+        return new Promise((r) => { resolveB = r; });
+      });
+      const pB = syncIosPasteOverlay({ ownerId: 'owner-b', ...BASE_SYNC, x: 100, intent: 'claim' });
+      await vi.waitFor(() => expect(resolveB).toBeTypeOf('function'));
+
+      pluginMocks.syncOverlay.mockImplementationOnce(() => {
+        // Swift rejects owner-a invalid rect and leaves owner-b mounted in UIKit
+        return new Promise((r) => { resolveA = r; });
+      });
+      const pA = syncIosPasteOverlay({ ownerId: 'owner-a', ...BASE_SYNC, width: 0, intent: 'claim' });
+      await vi.waitFor(() => expect(resolveA).toBeTypeOf('function'));
+
+      if (deliveryOrder === 'b-then-a') {
+        resolveB({ ok: true, visible: true });
+        expect(await pB).toBe(false);
+        resolveA({ ok: true, visible: false });
+        expect(await pA).toBe(false);
+      } else {
+        resolveA({ ok: true, visible: false });
+        expect(await pA).toBe(false);
+        resolveB({ ok: true, visible: true });
+        expect(await pB).toBe(false);
+      }
+      expect(nativeVisibleOwner).toBe('owner-b');
+
+      // Control: A hides/unmounts -> MUST NOT touch native owner-b
+      pluginMocks.hideOverlay.mockClear();
+      await hideIosPasteOverlay('owner-a');
+      expect(pluginMocks.hideOverlay).not.toHaveBeenCalled();
+      expect(nativeVisibleOwner).toBe('owner-b');
+
+      // Target: B hides/occludes -> MUST call hideOverlay(owner-b) and clear nativeVisibleOwner
+      await hideIosPasteOverlay('owner-b');
+      expect(pluginMocks.hideOverlay).toHaveBeenCalledTimes(1);
+      expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'owner-b' });
+      expect(nativeVisibleOwner).toBeNull();
+
+      rA.unregister();
+      rB.unregister();
+    }
+
     regB.unregister();
     regC.unregister();
   });

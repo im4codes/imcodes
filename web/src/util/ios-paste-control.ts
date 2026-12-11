@@ -44,10 +44,11 @@ export interface NativePasteControlPluginContract extends Plugin {
     visible?: boolean;
     supported?: boolean;
     ownerId?: string;
+    currentOwnerId?: string | null;
     scopeEpoch?: number;
     pasteSeq?: number;
   }>;
-  hideOverlay(options?: { ownerId?: string }): Promise<{ ok?: boolean }>;
+  hideOverlay(options?: { ownerId?: string }): Promise<{ ok?: boolean; currentOwnerId?: string | null }>;
   addListener(
     eventName: 'nativePaste',
     listenerFunc: (payload: RawNativePasteEvent) => void,
@@ -79,6 +80,8 @@ let pendingOwnerId: string | null = null;
 let nativeMountedOwnerId: string | null = null;
 let lastConfirmedKey: string | null = null;
 let globalSyncSeq = 0;
+let lastNativeMountedSeq = 0;
+const lastCancelledSeqByOwner = new Map<string, number>();
 
 const pasteConsumers = new Map<string, PasteConsumerEntry>();
 
@@ -194,6 +197,8 @@ export function resetIosPasteControlStateForTests(): void {
   nativeMountedOwnerId = null;
   lastConfirmedKey = null;
   globalSyncSeq += 1;
+  lastNativeMountedSeq = globalSyncSeq;
+  lastCancelledSeqByOwner.clear();
   pasteConsumers.clear();
 }
 
@@ -529,25 +534,45 @@ export async function syncIosPasteOverlay(params: NativePasteSyncParams): Promis
 
   try {
     const res = await plugin.syncOverlay(rounded);
+    const confirmed = Boolean(res && res.ok !== false && res.visible === true);
+    const hasExplicitCurrentOwner = Boolean(res && 'currentOwnerId' in res);
+    const explicitCurrentOwner = typeof res?.currentOwnerId === 'string' && res.currentOwnerId.trim()
+      ? res.currentOwnerId.trim()
+      : null;
+
+    // Even when a request was superseded (`reqSeq !== globalSyncSeq`), still settle what Swift
+    // actually mounted if this response is newer than the last settled mount mutation and was not
+    // cancelled for this owner.
+    const ownerCancelledSeq = lastCancelledSeqByOwner.get(ownerId) ?? 0;
+    if (reqSeq >= lastNativeMountedSeq && reqSeq > ownerCancelledSeq) {
+      if (confirmed) {
+        if (pasteConsumers.size > 0 && !pasteConsumers.has(ownerId)) {
+          if (nativeMountedOwnerId === ownerId) nativeMountedOwnerId = null;
+          lastNativeMountedSeq = reqSeq;
+          void plugin.hideOverlay({ ownerId }).catch(() => {});
+        } else {
+          nativeMountedOwnerId = ownerId;
+          lastNativeMountedSeq = reqSeq;
+        }
+      } else if (hasExplicitCurrentOwner) {
+        nativeMountedOwnerId = explicitCurrentOwner;
+        lastNativeMountedSeq = reqSeq;
+      } else if (nativeMountedOwnerId === ownerId) {
+        nativeMountedOwnerId = null;
+      }
+    }
+
     if (reqSeq !== globalSyncSeq) {
       return false;
     }
     pendingOwnerId = null;
-    const confirmed = Boolean(res && res.ok !== false && res.visible === true);
     if (!confirmed || (pasteConsumers.size > 0 && !pasteConsumers.has(ownerId))) {
       confirmedOwnerId = null;
-      if (nativeMountedOwnerId === ownerId) {
-        nativeMountedOwnerId = null;
-      }
       lastConfirmedKey = null;
       broadcastConfirmedOwner(null);
-      if (confirmed && pasteConsumers.size > 0 && !pasteConsumers.has(ownerId)) {
-        void plugin.hideOverlay({ ownerId }).catch(() => {});
-      }
       return false;
     }
     confirmedOwnerId = ownerId;
-    nativeMountedOwnerId = ownerId;
     lastConfirmedKey = key;
     broadcastConfirmedOwner(ownerId);
     return true;
@@ -578,6 +603,9 @@ export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
     releasedOwnerId = ownerId;
     if (ownsPending || (pendingOwnerId === null && (ownsConfirmed || ownsMounted))) {
       globalSyncSeq += 1;
+      lastCancelledSeqByOwner.set(ownerId, globalSyncSeq);
+    } else if (ownsMounted) {
+      lastCancelledSeqByOwner.set(ownerId, globalSyncSeq);
     }
     if (ownsPending) pendingOwnerId = null;
     if (ownsMounted) nativeMountedOwnerId = null;
@@ -599,6 +627,7 @@ export async function hideIosPasteOverlay(ownerId?: string): Promise<void> {
     }
     releasedOwnerId = confirmedOwnerId ?? nativeMountedOwnerId ?? pendingOwnerId ?? undefined;
     globalSyncSeq += 1;
+    lastNativeMountedSeq = globalSyncSeq;
     confirmedOwnerId = null;
     pendingOwnerId = null;
     nativeMountedOwnerId = null;

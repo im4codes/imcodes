@@ -722,14 +722,26 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
                   let webView = self.bridge?.webView,
                   webView.window != nil else {
                 self.hideOverlayOnMain(ownerId: ownerId)
-                call.resolve(["ok": true, "visible": false])
+                var payload: [String: Any] = ["ok": true, "visible": false]
+                if let currentOwnerId = self.currentOwnerId {
+                    payload["currentOwnerId"] = currentOwnerId
+                } else {
+                    payload["currentOwnerId"] = NSNull()
+                }
+                call.resolve(payload)
                 return
             }
 
             let rectInWebView = CGRect(x: x, y: y, width: width, height: height)
             guard !rectInWebView.isNull, !rectInWebView.isEmpty, webView.bounds.intersects(rectInWebView) else {
                 self.hideOverlayOnMain(ownerId: ownerId)
-                call.resolve(["ok": true, "visible": false])
+                var payload: [String: Any] = ["ok": true, "visible": false]
+                if let currentOwnerId = self.currentOwnerId {
+                    payload["currentOwnerId"] = currentOwnerId
+                } else {
+                    payload["currentOwnerId"] = NSNull()
+                }
+                call.resolve(payload)
                 return
             }
 
@@ -767,6 +779,7 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
                 "ok": true,
                 "visible": true,
                 "ownerId": ownerId,
+                "currentOwnerId": ownerId,
                 "scopeEpoch": scopeEpoch,
                 "pasteSeq": pasteSeq,
             ])
@@ -778,7 +791,13 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
         let scopedOwner = (ownerId?.isEmpty == false) ? ownerId : nil
         DispatchQueue.main.async { [weak self] in
             self?.hideOverlayOnMain(ownerId: scopedOwner)
-            call.resolve(["ok": true])
+            var payload: [String: Any] = ["ok": true]
+            if let currentOwnerId = self?.currentOwnerId {
+                payload["currentOwnerId"] = currentOwnerId
+            } else {
+                payload["currentOwnerId"] = NSNull()
+            }
+            call.resolve(payload)
         }
     }
 
