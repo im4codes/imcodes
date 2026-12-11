@@ -20,6 +20,59 @@ const configuredCoverageReporters = process.env.COVERAGE_REPORTERS
  * every standing config, from this one constant.
  */
 export const HARNESS_OWNED_PROBE_FIXTURES = 'test/setup/fixtures/**';
+export const DAEMON_TEST_INCLUDE = ['src/**/*.test.ts', 'test/**/*.test.ts'];
+export const DAEMON_TEST_EXCLUDE = [
+  'test/e2e/**',
+  'test/**/*.integration.test.ts',
+  HARNESS_OWNED_PROBE_FIXTURES,
+  '**/node_modules/**',
+];
+export const MACOS_REMOTE_DESKTOP_SPEC_GLOB = 'test/spec/macos-remote-desktop-*.test.ts';
+export const DAEMON_POOL_OPTIONS = {
+  forks: {
+    execArgv: ['--max-old-space-size=4096'],
+  },
+};
+
+export function createDaemonTestProject(options: {
+  name: string;
+  include?: string[];
+  exclude?: string[];
+}) {
+  return {
+    test: {
+      name: options.name,
+      include: options.include ?? DAEMON_TEST_INCLUDE,
+      exclude: options.exclude ?? DAEMON_TEST_EXCLUDE,
+      environment: 'node' as const,
+      globals: false,
+      // Result-update IPC needs a real event-loop turn between synchronous
+      // fixtures, independently of test/hookTimeout. Keep stock semantics.
+      runner: './test/setup/cooperative-runner.ts',
+      // Runs before each test file is imported, which is the only point
+      // early enough: daemon modules resolve ~/.imcodes paths at import
+      // time (src/util/logger.ts even opens daemon.log there), so without
+      // this the suite appends to the developer's real production log.
+      // See test/setup/isolated-home.ts.
+      setupFiles: ['./test/setup/isolated-home.ts'],
+      // Owns the directory those per-worker homes live in and removes it once
+      // every worker has exited — including workers that were killed. See
+      // test/setup/isolated-home-global.ts.
+      globalSetup: ['./test/setup/isolated-home-global.ts'],
+      // The context-store-worker-isolation change adds real-Worker-thread tests
+      // (context-store-worker / context-store-production-owner / memory-recall-l3-*
+      // / materialization warm-worker e2e) that spawn threads + do real SQLite work,
+      // raising the suite's steady-state CPU contention. Under full-suite parallel
+      // load that contention can starve slow-but-correct tests (multi-MB JSONL
+      // replay, stdio MCP server, etc.) past vitest's tight 5000ms default — they
+      // pass in isolation but intermittently time out in the full run. A
+      // contention-tolerant default keeps parallel-load starvation from failing a
+      // correct test while genuine hangs (>>20s) still fail. Heavy real-worker
+      // cases keep their explicit per-test overrides (20_000/30_000), which win.
+      testTimeout: process.platform === 'darwin' && process.arch === 'x64' ? 60000 : 20000,
+    },
+  };
+}
 
 // Every suite is a project; `--project <name>` selects one (see the test:*
 // scripts). This replaced a separate `vitest.workspace.ts`, which vitest 3
@@ -31,45 +84,9 @@ export default defineConfig({
   test: {
     // Vitest 3 createForksPool reads poolOptions.forks from root test.poolOptions
     // when creating the shared Tinypool; project-level execArgv is ignored.
-    poolOptions: {
-      forks: {
-        execArgv: ['--max-old-space-size=4096'],
-      },
-    },
+    poolOptions: DAEMON_POOL_OPTIONS,
     projects: [
-      {
-        test: {
-          name: 'daemon',
-          include: ['src/**/*.test.ts', 'test/**/*.test.ts'],
-          exclude: ['test/e2e/**', 'test/**/*.integration.test.ts', HARNESS_OWNED_PROBE_FIXTURES, '**/node_modules/**'],
-          environment: 'node',
-          globals: false,
-          // Result-update IPC needs a real event-loop turn between synchronous
-          // fixtures, independently of test/hookTimeout. Keep stock semantics.
-          runner: './test/setup/cooperative-runner.ts',
-          // Runs before each test file is imported, which is the only point
-          // early enough: daemon modules resolve ~/.imcodes paths at import
-          // time (src/util/logger.ts even opens daemon.log there), so without
-          // this the suite appends to the developer's real production log.
-          // See test/setup/isolated-home.ts.
-          setupFiles: ['./test/setup/isolated-home.ts'],
-          // Owns the directory those per-worker homes live in and removes it once
-          // every worker has exited — including workers that were killed. See
-          // test/setup/isolated-home-global.ts.
-          globalSetup: ['./test/setup/isolated-home-global.ts'],
-          // The context-store-worker-isolation change adds real-Worker-thread tests
-          // (context-store-worker / context-store-production-owner / memory-recall-l3-*
-          // / materialization warm-worker e2e) that spawn threads + do real SQLite work,
-          // raising the suite's steady-state CPU contention. Under full-suite parallel
-          // load that contention can starve slow-but-correct tests (multi-MB JSONL
-          // replay, stdio MCP server, etc.) past vitest's tight 5000ms default — they
-          // pass in isolation but intermittently time out in the full run. A
-          // contention-tolerant default keeps parallel-load starvation from failing a
-          // correct test while genuine hangs (>>20s) still fail. Heavy real-worker
-          // cases keep their explicit per-test overrides (20_000/30_000), which win.
-          testTimeout: process.platform === 'darwin' && process.arch === 'x64' ? 60000 : 20000,
-        },
-      },
+      createDaemonTestProject({ name: 'daemon' }),
       './web/vitest.config.ts',
       {
         test: {
