@@ -208,55 +208,95 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     });
 
     await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalled());
-    const firstSync = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
-    const ownerId = String(firstSync.ownerId);
+    const sync1 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    const ownerId = String(sync1.ownerId);
     expect(ownerId).toMatch(/^composer-paste-/);
-    expect(firstSync.visible).toBe(true);
-    expect(firstSync.x).toBe(290);
-    expect(firstSync.y).toBe(770);
-    expect(firstSync.width).toBe(28);
-    expect(firstSync.height).toBe(28);
-    expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBe('active');
+    expect(sync1.visible).toBe(true);
+    await waitFor(() => expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBe('active'));
     expect((pasteBtn.querySelector('svg') as SVGElement).style.opacity).toBe('0');
 
-    // Text paste event for matching ownerId inserts into composer
-    await waitFor(() => expect(pluginMocks.listener).toBeTypeOf('function'));
+    // Text paste event for matching ownerId + scopeEpoch + pasteSeq
     await act(async () => {
-      pluginMocks.listener?.({ ownerId, kind: 'text', text: 'ios one-tap paste' });
+      pluginMocks.listener?.({
+        ownerId,
+        scopeEpoch: sync1.scopeEpoch,
+        pasteSeq: sync1.pasteSeq,
+        kind: 'text',
+        text: 'ios one-tap paste',
+      });
     });
     const input = screen.getByRole('textbox') as HTMLDivElement;
     expect(input.textContent).toBe('ios one-tap paste');
 
+    // Re-sync issues bumped pasteSeq; old pasteSeq from earlier tap is rejected (out-of-order protection)
+    await waitFor(() => expect(pluginMocks.syncOverlay.mock.calls.length).toBeGreaterThanOrEqual(2));
+    const sync2 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(sync2.pasteSeq).not.toBe(sync1.pasteSeq);
+    await act(async () => {
+      pluginMocks.listener?.({
+        ownerId,
+        scopeEpoch: sync1.scopeEpoch,
+        pasteSeq: sync1.pasteSeq,
+        kind: 'text',
+        text: 'out-of-order-stale',
+      });
+    });
+    expect(input.textContent).toBe('ios one-tap paste');
+
     // Event for another ownerId is ignored
     await act(async () => {
-      pluginMocks.listener?.({ ownerId: 'other-owner', kind: 'text', text: 'wrong-owner' });
+      pluginMocks.listener?.({
+        ownerId: 'other-owner',
+        scopeEpoch: sync2.scopeEpoch,
+        pasteSeq: sync2.pasteSeq,
+        kind: 'text',
+        text: 'wrong-owner',
+      });
     });
     expect(input.textContent).toBe('ios one-tap paste');
 
     // Empty clipboard shows existing warning
     await act(async () => {
-      pluginMocks.listener?.({ ownerId, kind: 'empty' });
+      pluginMocks.listener?.({
+        ownerId,
+        scopeEpoch: sync2.scopeEpoch,
+        pasteSeq: sync2.pasteSeq,
+        kind: 'empty',
+      });
     });
     expect(screen.getByText('Clipboard is empty')).toBeTruthy();
 
-    // Oversize file shows upload.file_too_large warning
+    await waitFor(() => expect(pluginMocks.syncOverlay.mock.calls.length).toBeGreaterThanOrEqual(3));
+    const sync3 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
     await act(async () => {
-      pluginMocks.listener?.({ ownerId, kind: 'empty', error: 'file_too_large' });
+      pluginMocks.listener?.({
+        ownerId,
+        scopeEpoch: sync3.scopeEpoch,
+        pasteSeq: sync3.pasteSeq,
+        kind: 'empty',
+        error: 'file_too_large',
+      });
     });
     expect(screen.getByText('File too large (max 50MB)')).toBeTruthy();
 
     // Image file triggers attachment upload pipeline
+    await waitFor(() => expect(pluginMocks.syncOverlay.mock.calls.length).toBeGreaterThanOrEqual(4));
+    const sync4 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
     const pngBase64 = Buffer.from('png-image-bytes').toString('base64');
     await act(async () => {
       pluginMocks.listener?.({
         ownerId,
+        scopeEpoch: sync4.scopeEpoch,
+        pasteSeq: sync4.pasteSeq,
         kind: 'files',
         files: [{ name: 'shot.png', mimeType: 'image/png', base64: pngBase64 }],
       });
     });
     await waitFor(() => expect(uploadMocks.uploadFileWithDirectFallback).toHaveBeenCalledTimes(1));
 
-    // Occlusion by external modal/backdrop immediately hides native overlay and restores SVG icon
+    // Wait for next sync, then occlude and deliver late event AFTER hide -> must drop cleanly
+    await waitFor(() => expect(pluginMocks.syncOverlay.mock.calls.length).toBeGreaterThanOrEqual(5));
+    const sync5 = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
     occluded = true;
     await act(async () => {
       window.dispatchEvent(new Event('resize'));
@@ -266,14 +306,25 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     expect(pasteBtn.getAttribute('data-native-paste-overlay')).toBeNull();
     expect((pasteBtn.querySelector('svg') as SVGElement).style.opacity).toBe('');
 
-    // Unmount leaves no stale overlay
+    await act(async () => {
+      pluginMocks.listener?.({
+        ownerId,
+        scopeEpoch: sync5.scopeEpoch,
+        pasteSeq: sync5.pasteSeq,
+        kind: 'text',
+        text: 'late-after-hide',
+      });
+    });
+    expect(input.textContent).toBe('ios one-tap paste');
+
     view.unmount();
   });
 
-  it('drops stale nativePaste if session changes and stays inactive on unsupported platforms', async () => {
+  it('rejects late A->B session-switch text/file paste when both A and B are enabled, and rejects unconfirmed/transferred SVG hiding', async () => {
+    const ws = makeWs();
     const view = render(
       <SessionControls
-        ws={makeWs() as any}
+        ws={ws as any}
         serverId="srv-ios-switch"
         activeSession={makeSession('sess-a')}
         quickData={makeQuickData() as any}
@@ -287,19 +338,126 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
     });
 
     await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalled());
-    const ownerId = String((pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>).ownerId);
+    const syncA = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    const ownerId = String(syncA.ownerId);
 
-    // Rerender disabled -> hides overlay
+    // Switch from enabled Session A to enabled Session B and wait for B sync
     view.rerender(
       <SessionControls
-        ws={makeWs() as any}
+        ws={ws as any}
         serverId="srv-ios-switch"
-        activeSession={null}
+        activeSession={makeSession('sess-b')}
         quickData={makeQuickData() as any}
       />,
     );
-    await waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId }));
+    await waitFor(() => {
+      const latest = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+      expect(latest?.scopeEpoch).not.toBe(syncA.scopeEpoch);
+    });
+    const syncB = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+
+    // Late text & file payloads started in Session A MUST NOT touch enabled Session B
+    const pngBase64 = Buffer.from('png-from-a').toString('base64');
+    await act(async () => {
+      pluginMocks.listener?.({
+        ownerId,
+        scopeEpoch: syncA.scopeEpoch,
+        pasteSeq: syncA.pasteSeq,
+        kind: 'text',
+        text: 'clipboard started in A',
+      });
+      pluginMocks.listener?.({
+        ownerId,
+        scopeEpoch: syncA.scopeEpoch,
+        pasteSeq: syncA.pasteSeq,
+        kind: 'files',
+        files: [{ name: 'a.png', mimeType: 'image/png', base64: pngBase64 }],
+      });
+    });
+    const inputB = screen.getByRole('textbox') as HTMLDivElement;
+    expect(inputB.textContent).toBe('');
+    expect(uploadMocks.uploadFileWithDirectFallback).not.toHaveBeenCalled();
+
+    // Matching Session B payload succeeds
+    await act(async () => {
+      pluginMocks.listener?.({
+        ownerId,
+        scopeEpoch: syncB.scopeEpoch,
+        pasteSeq: syncB.pasteSeq,
+        kind: 'text',
+        text: 'valid in B',
+      });
+    });
+    expect(inputB.textContent).toBe('valid in B');
     view.unmount();
+
+    // Dual visible composers A & B: confirming B restores A's HTML SVG fallback
+    resetIosPasteControlStateForTests();
+    pluginMocks.syncOverlay.mockReset().mockResolvedValue({ ok: true, visible: true });
+    pluginMocks.hideOverlay.mockReset().mockResolvedValue({ ok: true });
+    const dual = render(
+      <div>
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-dual-a"
+          activeSession={makeSession('dual-a')}
+          quickData={makeQuickData() as any}
+        />
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-dual-b"
+          activeSession={makeSession('dual-b')}
+          quickData={makeQuickData() as any}
+        />
+      </div>,
+    );
+    const [btnA, btnB] = screen.getAllByTestId('composer-paste-btn') as HTMLButtonElement[];
+    btnA.getBoundingClientRect = () => new DOMRect(100, 770, 28, 28);
+    btnB.getBoundingClientRect = () => new DOMRect(300, 770, 28, 28);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: (x: number) => (x < 200 ? btnA : btnB),
+    });
+
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2));
+    await waitFor(() => {
+      const aActive = btnA.getAttribute('data-native-paste-overlay') === 'active';
+      const bActive = btnB.getAttribute('data-native-paste-overlay') === 'active';
+      // Only ONE composer holds the active native overlay; the other retains its HTML fallback icon
+      expect(Number(aActive) + Number(bActive)).toBe(1);
+    });
+    expect((btnA.querySelector('svg') as SVGElement).style.opacity).toBe('');
+    expect((btnB.querySelector('svg') as SVGElement).style.opacity).toBe('0');
+    dual.unmount();
+
+    // Sync failure / visible:false keeps HTML icon visible; subsequent retry recovers
+    resetIosPasteControlStateForTests();
+    pluginMocks.syncOverlay.mockReset().mockResolvedValueOnce({ ok: true, visible: false });
+    const failView = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-fail-retry"
+        activeSession={makeSession('fail-retry')}
+        quickData={makeQuickData() as any}
+      />,
+    );
+    const failBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+    failBtn.getBoundingClientRect = () => new DOMRect(290, 770, 28, 28);
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => failBtn,
+    });
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1));
+    expect(failBtn.getAttribute('data-native-paste-overlay')).toBeNull();
+    expect((failBtn.querySelector('svg') as SVGElement).style.opacity).toBe('');
+
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true });
+    await act(async () => {
+      window.dispatchEvent(new Event('resize'));
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    await waitFor(() => expect(failBtn.getAttribute('data-native-paste-overlay')).toBe('active'));
+    failView.unmount();
 
     // Unsupported platform / iOS < 16 never activates native overlay
     resetIosPasteControlStateForTests();

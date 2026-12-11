@@ -18,8 +18,8 @@ vi.mock('@capacitor/core', () => ({
     syncOverlay: (opts: Record<string, unknown>) => pluginMocks.syncOverlay(opts),
     hideOverlay: (opts?: { ownerId?: string }) => pluginMocks.hideOverlay(opts),
     addListener: async (_event: string, fn: (payload: unknown) => void) => {
+      await pluginMocks.addListener(_event, fn);
       pluginMocks.listener = fn;
-      pluginMocks.addListener(_event, fn);
       return { remove: pluginMocks.removeListener };
     },
   }),
@@ -31,6 +31,7 @@ import {
   isIosNativePasteControlSupported,
   isNativeIosRuntime,
   parseNativePasteEvent,
+  registerIosPasteConsumer,
   resetIosPasteControlStateForTests,
   resolveOpaqueButtonColors,
   subscribeIosNativePaste,
@@ -49,13 +50,27 @@ function setCapacitorEnv(opts?: { native?: boolean; platform?: string; pluginAva
   };
 }
 
+const BASE_SYNC = {
+  scopeEpoch: 1,
+  pasteSeq: 1,
+  visible: true,
+  x: 100,
+  y: 700,
+  width: 28,
+  height: 28,
+  cornerRadius: 14,
+  backgroundColor: 'rgb(30, 41, 59)',
+  foregroundColor: 'rgb(203, 213, 225)',
+  disabled: false,
+};
+
 describe('ios-paste-control utility', () => {
   beforeEach(() => {
     resetIosPasteControlStateForTests();
     pluginMocks.isSupported.mockReset().mockResolvedValue({ supported: true });
     pluginMocks.syncOverlay.mockReset().mockResolvedValue({ ok: true, visible: true });
     pluginMocks.hideOverlay.mockReset().mockResolvedValue({ ok: true });
-    pluginMocks.addListener.mockReset();
+    pluginMocks.addListener.mockReset().mockResolvedValue(undefined);
     pluginMocks.removeListener.mockReset().mockResolvedValue(undefined);
     pluginMocks.listener = null;
     document.body.innerHTML = '';
@@ -87,12 +102,20 @@ describe('ios-paste-control utility', () => {
     expect(await isIosNativePasteControlSupported()).toBe(false);
   });
 
-  it('parses text, base64 files, empty, and error nativePaste payloads safely', async () => {
+  it('parses text, base64 files, empty, error, and scopeEpoch/pasteSeq metadata safely', async () => {
     expect(parseNativePasteEvent(null)).toBeNull();
     expect(parseNativePasteEvent({ kind: 'text', text: 'abc' })).toBeNull();
 
-    expect(parseNativePasteEvent({ ownerId: 'owner-1', kind: 'text', text: 'hello\nworld' })).toEqual({
+    expect(parseNativePasteEvent({
       ownerId: 'owner-1',
+      scopeEpoch: 3,
+      pasteSeq: 7,
+      kind: 'text',
+      text: 'hello\nworld',
+    })).toEqual({
+      ownerId: 'owner-1',
+      scopeEpoch: 3,
+      pasteSeq: 7,
       kind: 'text',
       text: 'hello\nworld',
     });
@@ -100,6 +123,8 @@ describe('ios-paste-control utility', () => {
     const pngBytes = Buffer.from('fake-png-binary-content');
     const filesRes = parseNativePasteEvent({
       ownerId: 'owner-1',
+      scopeEpoch: 4,
+      pasteSeq: 9,
       kind: 'files',
       files: [
         {
@@ -110,6 +135,8 @@ describe('ios-paste-control utility', () => {
       ],
     });
     expect(filesRes?.kind).toBe('files');
+    expect(filesRes?.scopeEpoch).toBe(4);
+    expect(filesRes?.pasteSeq).toBe(9);
     if (filesRes?.kind === 'files') {
       expect(filesRes.files).toHaveLength(1);
       expect(filesRes.files[0].name).toBe('screenshot.png');
@@ -124,48 +151,116 @@ describe('ios-paste-control utility', () => {
     });
   });
 
-  it('coordinates multi-composer ownership and prevents non-owner hide races', async () => {
+  it('coordinates multi-composer confirmation, transfers ownership cleanly, and blocks non-owner hide races', async () => {
     setCapacitorEnv({ native: true, platform: 'ios' });
+    const ownerStatesA: Array<string | null> = [];
+    const ownerStatesB: Array<string | null> = [];
+    const regA = registerIosPasteConsumer('composer-1', {
+      onPaste: () => {},
+      onOwnerChange: (owner) => ownerStatesA.push(owner),
+    });
+    const regB = registerIosPasteConsumer('composer-2', {
+      onPaste: () => {},
+      onOwnerChange: (owner) => ownerStatesB.push(owner),
+    });
+    expect(await regA.readyPromise).toBe(true);
+    expect(await regB.readyPromise).toBe(true);
 
-    const baseSync = {
-      visible: true,
-      x: 100,
-      y: 700,
-      width: 28,
-      height: 28,
-      cornerRadius: 14,
-      backgroundColor: 'rgb(30, 41, 59)',
-      foregroundColor: 'rgb(203, 213, 225)',
-      disabled: false,
-    };
-
-    await syncIosPasteOverlay({ ownerId: 'composer-1', ...baseSync });
-    await syncIosPasteOverlay({ ownerId: 'composer-1', ...baseSync });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-1', ...BASE_SYNC })).toBe(true);
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-1', ...BASE_SYNC })).toBe(true);
     expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1);
+    expect(ownerStatesA.at(-1)).toBe('composer-1');
 
-    await syncIosPasteOverlay({ ownerId: 'composer-2', ...baseSync, y: 500 });
+    // Transfer to composer-2 immediately notifies composer-1 of loss
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-2', ...BASE_SYNC, y: 500 })).toBe(true);
     expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(2);
+    expect(ownerStatesA.at(-1)).toBe('composer-2');
+    expect(ownerStatesB.at(-1)).toBe('composer-2');
 
     // Non-owner hiding composer-1 must NOT dismiss active composer-2 overlay
     await hideIosPasteOverlay('composer-1');
     expect(pluginMocks.hideOverlay).not.toHaveBeenCalled();
 
-    // Active owner hiding composer-2 DOES dismiss
+    // Active owner hiding composer-2 DOES dismiss and broadcasts null
     await hideIosPasteOverlay('composer-2');
     expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'composer-2' });
+    expect(ownerStatesB.at(-1)).toBeNull();
+
+    regA.unregister();
+    regB.unregister();
+  });
+
+  it('refuses confirmation when listener fails or syncOverlay fails/rejects, and retries identical geometry cleanly', async () => {
+    setCapacitorEnv({ native: true, platform: 'ios' });
+
+    // Listener failure blocks activation, and subsequent retry recovers
+    pluginMocks.addListener.mockRejectedValueOnce(new Error('listener_failed'));
+    const failedReg = registerIosPasteConsumer('composer-fail', {
+      onPaste: () => {},
+      onOwnerChange: () => {},
+    });
+    expect(await failedReg.readyPromise).toBe(false);
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-fail', ...BASE_SYNC })).toBe(false);
+    expect(pluginMocks.syncOverlay).not.toHaveBeenCalled();
+    failedReg.unregister();
+
+    const ownerEvents: Array<string | null> = [];
+    const okReg = registerIosPasteConsumer('composer-ok', {
+      onPaste: () => {},
+      onOwnerChange: (owner) => ownerEvents.push(owner),
+    });
+    expect(await okReg.readyPromise).toBe(true);
+
+    // Explicit visible:false response never confirms and does NOT cache deduplication key
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: false });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-ok', ...BASE_SYNC })).toBe(false);
+    expect(ownerEvents.at(-1)).toBeNull();
+
+    // Rejection also does not poison dedupe key
+    pluginMocks.syncOverlay.mockRejectedValueOnce(new Error('ipc_error'));
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-ok', ...BASE_SYNC })).toBe(false);
+
+    // Identical geometry retries and confirms when native returns visible:true
+    pluginMocks.syncOverlay.mockResolvedValueOnce({ ok: true, visible: true });
+    expect(await syncIosPasteOverlay({ ownerId: 'composer-ok', ...BASE_SYNC })).toBe(true);
+    expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(3);
+    expect(ownerEvents.at(-1)).toBe('composer-ok');
+
+    // In-flight sync cancelled by hide or unmount still triggers hideOverlay and ignores late resolution
+    let resolvePending!: (val: { ok: boolean; visible: boolean }) => void;
+    pluginMocks.syncOverlay.mockImplementationOnce(() => new Promise((r) => { resolvePending = r; }));
+    const inFlight = syncIosPasteOverlay({ ownerId: 'composer-ok', ...BASE_SYNC, y: 650 });
+    await vi.waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(4));
+    await hideIosPasteOverlay('composer-ok');
+    expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'composer-ok' });
+    expect(ownerEvents.at(-1)).toBeNull();
+    resolvePending({ ok: true, visible: true });
+    expect(await inFlight).toBe(false);
+    expect(ownerEvents.at(-1)).toBeNull();
+
+    // Unmount during a pending sync also triggers hideOverlay even after consumer removal
+    pluginMocks.hideOverlay.mockClear();
+    let resolvePendingUnmount!: (val: { ok: boolean; visible: boolean }) => void;
+    pluginMocks.syncOverlay.mockImplementationOnce(() => new Promise((r) => { resolvePendingUnmount = r; }));
+    const inFlightUnmount = syncIosPasteOverlay({ ownerId: 'composer-ok', ...BASE_SYNC, y: 640 });
+    await vi.waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(5));
+    okReg.unregister();
+    await vi.waitFor(() => expect(pluginMocks.hideOverlay).toHaveBeenCalledWith({ ownerId: 'composer-ok' }));
+    resolvePendingUnmount({ ok: true, visible: true });
+    expect(await inFlightUnmount).toBe(false);
   });
 
   it('subscribes and dispatches nativePaste events and cleans up listener on unsubscribe', async () => {
     setCapacitorEnv({ native: true, platform: 'ios' });
     const received: unknown[] = [];
-    const unsubscribe = subscribeIosNativePaste((ev) => received.push(ev));
+    const unsubscribe = subscribeIosNativePaste((ev) => received.push(ev), 'composer-1');
     await vi.waitFor(() => expect(pluginMocks.addListener).toHaveBeenCalledTimes(1));
 
-    pluginMocks.listener?.({ ownerId: 'composer-1', kind: 'text', text: 'pasted!' });
-    expect(received).toEqual([{ ownerId: 'composer-1', kind: 'text', text: 'pasted!' }]);
+    pluginMocks.listener?.({ ownerId: 'composer-1', scopeEpoch: 1, pasteSeq: 1, kind: 'text', text: 'pasted!' });
+    expect(received).toEqual([{ ownerId: 'composer-1', scopeEpoch: 1, pasteSeq: 1, kind: 'text', text: 'pasted!' }]);
 
     unsubscribe();
-    pluginMocks.listener?.({ ownerId: 'composer-1', kind: 'text', text: 'ignored-after-unsub' });
+    pluginMocks.listener?.({ ownerId: 'composer-1', scopeEpoch: 1, pasteSeq: 2, kind: 'text', text: 'ignored-after-unsub' });
     expect(received).toHaveLength(1);
     expect(pluginMocks.removeListener).toHaveBeenCalledTimes(1);
   });
@@ -202,11 +297,9 @@ describe('ios-paste-control utility', () => {
 
     expect(isElementTopmostForPasteOverlay(btn).visible).toBe(true);
 
-    // Center covered by modal
     elemSpy.mockImplementation(() => modal);
     expect(isElementTopmostForPasteOverlay(btn).visible).toBe(false);
 
-    // Only bottom-right corner covered by partial drawer/popover -> still considered occluded
     let call = 0;
     elemSpy.mockImplementation(() => {
       call += 1;
@@ -214,7 +307,6 @@ describe('ios-paste-control utility', () => {
     });
     expect(isElementTopmostForPasteOverlay(btn).visible).toBe(false);
 
-    // Disabled or hidden button
     elemSpy.mockImplementation(() => btn);
     btn.disabled = true;
     expect(isElementTopmostForPasteOverlay(btn).visible).toBe(false);

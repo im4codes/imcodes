@@ -8,7 +8,7 @@ const AUTH_PLUGIN_PATH = join(REPO_ROOT, 'web/ios/App/App/AuthSessionPlugin.swif
 const APP_DELEGATE_PATH = join(REPO_ROOT, 'web/ios/App/App/AppDelegate.swift');
 
 describe('iOS NativePasteControlPlugin contract', () => {
-  it('defines @available(iOS 16.0, *) UIPasteControl overlay and registers it in AppDelegate', () => {
+  it('defines @available(iOS 16.0, *) UIPasteControl overlay with scope/tap guards, bounded sequential loading, and AppDelegate registration', () => {
     const pluginSrc = readFileSync(AUTH_PLUGIN_PATH, 'utf8');
     const appDelegateSrc = readFileSync(APP_DELEGATE_PATH, 'utf8');
 
@@ -24,6 +24,12 @@ describe('iOS NativePasteControlPlugin contract', () => {
     expect(pluginSrc).toContain('override func paste(itemProviders: [NSItemProvider])');
     expect(pluginSrc).toContain('notifyListeners("nativePaste"');
     expect(pluginSrc).toContain('public static let maxPasteBytes = 50 * 1024 * 1024');
+    expect(pluginSrc).toContain('scopeEpoch');
+    expect(pluginSrc).toContain('pasteSeq');
+    expect(pluginSrc).toContain('invalidatePendingTaps()');
+    expect(pluginSrc).toContain('scanTextAt(');
+    expect(pluginSrc).toContain('scanMediaAt(');
+    expect(pluginSrc).toContain('CGImageSourceCreateThumbnailAtIndex');
     expect(pluginSrc).toContain('UIApplication.willResignActiveNotification');
     expect(pluginSrc).toContain('UIApplication.didEnterBackgroundNotification');
 

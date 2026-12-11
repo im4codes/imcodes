@@ -1,6 +1,7 @@
 import Capacitor
 import AuthenticationServices
 import Foundation
+import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
@@ -569,6 +570,8 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("Missing ownerId")
             return
         }
+        let scopeEpoch = Int(call.getDouble("scopeEpoch") ?? 0)
+        let pasteSeq = Int(call.getDouble("pasteSeq") ?? 0)
         let visible = call.getBool("visible") ?? false
         let disabled = call.getBool("disabled") ?? false
         let x = call.getDouble("x") ?? 0
@@ -609,6 +612,8 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
 
             self.currentOwnerId = ownerId
             overlay.ownerId = ownerId
+            overlay.scopeEpoch = scopeEpoch
+            overlay.pasteSeq = pasteSeq
             overlay.jsDisabled = disabled
             overlay.onPastePayload = { [weak self] payload in
                 guard let self, self.bridge != nil else { return }
@@ -627,7 +632,13 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
             }
             overlay.isHidden = false
             hostView.bringSubviewToFront(overlay)
-            call.resolve(["ok": true, "visible": true])
+            call.resolve([
+                "ok": true,
+                "visible": true,
+                "ownerId": ownerId,
+                "scopeEpoch": scopeEpoch,
+                "pasteSeq": pasteSeq,
+            ])
         }
     }
 
@@ -646,6 +657,9 @@ public class NativePasteControlPlugin: CAPPlugin, CAPBridgedPlugin {
         }
         currentOwnerId = nil
         overlayView?.isHidden = true
+        if #available(iOS 16.0, *) {
+            (overlayView as? NativePasteOverlayView)?.invalidatePendingTaps()
+        }
     }
 
     @available(iOS 16.0, *)
@@ -720,15 +734,27 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         UTType.audio.identifier,
     ]
     private static let directImageTypes: [UTType] = [.png, .jpeg, .gif, .webP]
+    private static let maxImagePixels = 24_000_000
+    private static let maxImageSide: CGFloat = 4096
     private static let pasteWorkQueue = DispatchQueue(label: "com.imcodes.native-paste-read", qos: .userInitiated)
 
     var ownerId: String = ""
+    var scopeEpoch: Int = 0
+    var pasteSeq: Int = 0
     var jsDisabled: Bool = false
     var onPastePayload: (([String: Any]) -> Void)?
 
     private var pasteControl: UIPasteControl?
     private var styleSignature: String = ""
     private var emptyTapRecognizer: UITapGestureRecognizer?
+    private var latestTapGeneration: Int = 0
+
+    func invalidatePendingTaps() {
+        latestTapGeneration &+= 1
+        ownerId = ""
+        scopeEpoch = 0
+        pasteSeq = 0
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -794,9 +820,11 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
     }
 
     @objc private func handleEmptyFallbackTap() {
-        guard !jsDisabled, !ownerId.isEmpty else { return }
+        guard !jsDisabled, !isHidden, !ownerId.isEmpty else { return }
         onPastePayload?([
             "ownerId": ownerId,
+            "scopeEpoch": scopeEpoch,
+            "pasteSeq": pasteSeq,
             "kind": "empty",
         ])
     }
@@ -809,176 +837,128 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
 
     override func paste(itemProviders: [NSItemProvider]) {
         let capturedOwnerId = ownerId
-        guard !capturedOwnerId.isEmpty else { return }
+        let capturedScopeEpoch = scopeEpoch
+        let capturedPasteSeq = pasteSeq
+        guard !capturedOwnerId.isEmpty, !jsDisabled, !isHidden else { return }
+        latestTapGeneration &+= 1
+        let capturedTapGen = latestTapGeneration
+
+        let isTapValidOnMain: () -> Bool = { [weak self] in
+            guard let self else { return false }
+            return !self.jsDisabled
+                && !self.isHidden
+                && self.latestTapGeneration == capturedTapGen
+                && self.ownerId == capturedOwnerId
+                && self.scopeEpoch == capturedScopeEpoch
+                && self.pasteSeq == capturedPasteSeq
+        }
+
+        let emitIfValid: ([String: Any]) -> Void = { [weak self] payload in
+            DispatchQueue.main.async {
+                guard let self, isTapValidOnMain() else { return }
+                var enriched = payload
+                enriched["ownerId"] = capturedOwnerId
+                enriched["scopeEpoch"] = capturedScopeEpoch
+                enriched["pasteSeq"] = capturedPasteSeq
+                self.onPastePayload?(enriched)
+            }
+        }
+
         guard !itemProviders.isEmpty else {
-            onPastePayload?([
-                "ownerId": capturedOwnerId,
-                "kind": "empty",
-            ])
+            emitIfValid(["kind": "empty"])
             return
         }
 
-        struct ProviderExtraction {
-            var plainText: String?
-            var urlText: String?
-            var fileName: String?
-            var mimeType: String?
-            var fileData: Data?
-            var oversize = false
-            var readFailed = false
-        }
-
-        final class PasteExtractionAccumulator: @unchecked Sendable {
-            private let lock = NSLock()
-            private var slots: [ProviderExtraction]
-
-            init(count: Int) {
-                self.slots = Array(repeating: ProviderExtraction(), count: count)
-            }
-
-            func update(_ index: Int, _ body: (inout ProviderExtraction) -> Void) {
-                lock.lock()
-                body(&slots[index])
-                lock.unlock()
-            }
-
-            func snapshot() -> [ProviderExtraction] {
-                lock.lock()
-                let copy = slots
-                lock.unlock()
-                return copy
-            }
-        }
-
-        let accumulator = PasteExtractionAccumulator(count: itemProviders.count)
-        let group = DispatchGroup()
-
-        for (idx, provider) in itemProviders.enumerated() {
-            let wantsMedia = Self.preferredMediaType(for: provider)
-            let wantsPlain = Self.preferredPlainTextType(for: provider)
-            let wantsUrl = wantsMedia == nil && provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
-
-            if let mediaInfo = wantsMedia {
-                group.enter()
-                Self.loadMediaItem(provider: provider, type: mediaInfo.utType, typeId: mediaInfo.identifier, index: idx) { result in
-                    accumulator.update(idx) { slot in
-                        switch result {
-                        case .success(let file):
-                            slot.fileName = file.name
-                            slot.mimeType = file.mimeType
-                            slot.fileData = file.data
-                        case .oversize:
-                            slot.oversize = true
-                        case .failed:
-                            slot.readFailed = true
+        // Phase 1: check higher-priority plain text sequentially before loading any media bytes.
+        func scanTextAt(_ idx: Int) {
+            DispatchQueue.main.async {
+                guard isTapValidOnMain() else { return }
+                if idx >= itemProviders.count {
+                    scanMediaAt(0, remainingBudget: NativePasteControlPlugin.maxPasteBytes, encodedFiles: [], urlFallback: nil, hadOversize: false, hadReadFailure: false)
+                    return
+                }
+                let provider = itemProviders[idx]
+                if let textTypeId = Self.preferredPlainTextType(for: provider) {
+                    Self.loadPlainText(provider: provider, typeId: textTypeId) { text in
+                        if let text, !text.isEmpty {
+                            emitIfValid(["kind": "text", "text": text])
+                        } else {
+                            scanTextAt(idx + 1)
                         }
                     }
-                    group.leave()
-                }
-            }
-
-            if let textTypeId = wantsPlain {
-                group.enter()
-                Self.loadPlainText(provider: provider, typeId: textTypeId) { text in
-                    if let text, !text.isEmpty {
-                        accumulator.update(idx) { $0.plainText = text }
-                    }
-                    group.leave()
-                }
-            } else if wantsUrl {
-                group.enter()
-                Self.loadUrlText(provider: provider) { urlStr in
-                    if let urlStr, !urlStr.isEmpty {
-                        accumulator.update(idx) { $0.urlText = urlStr }
-                    }
-                    group.leave()
+                } else {
+                    scanTextAt(idx + 1)
                 }
             }
         }
 
-        group.notify(queue: .main) { [weak self] in
-            guard let self else { return }
-            let slots = accumulator.snapshot()
-            var plainText = ""
-            var urlText = ""
-            var files: [[String: Any]] = []
-            var totalBytes = 0
-            var hadOversize = false
-            var hadReadFailure = false
-
-            for slot in slots {
-                if plainText.isEmpty, let t = slot.plainText, !t.isEmpty {
-                    plainText = t
-                }
-                if urlText.isEmpty, let u = slot.urlText, !u.isEmpty {
-                    urlText = u
-                }
-                if slot.oversize { hadOversize = true }
-                if slot.readFailed { hadReadFailure = true }
-                if let data = slot.fileData, let name = slot.fileName, let mime = slot.mimeType, !data.isEmpty {
-                    if totalBytes + data.count <= NativePasteControlPlugin.maxPasteBytes {
-                        totalBytes += data.count
-                        files.append([
-                            "name": name,
-                            "mimeType": mime,
-                            "size": data.count,
-                            "base64": data.base64EncodedString(),
-                        ])
+        // Phase 2: sequentially load media within the shared remaining byte budget (never retain >50 MiB).
+        func scanMediaAt(
+            _ idx: Int,
+            remainingBudget: Int,
+            encodedFiles: [[String: Any]],
+            urlFallback: String?,
+            hadOversize: Bool,
+            hadReadFailure: Bool
+        ) {
+            DispatchQueue.main.async {
+                guard isTapValidOnMain() else { return }
+                if idx >= itemProviders.count {
+                    if !encodedFiles.isEmpty {
+                        emitIfValid(["kind": "files", "files": encodedFiles])
+                    } else if let urlFallback, !urlFallback.isEmpty {
+                        emitIfValid(["kind": "text", "text": urlFallback])
+                    } else if hadOversize {
+                        emitIfValid(["kind": "empty", "error": "file_too_large"])
+                    } else if hadReadFailure {
+                        emitIfValid(["kind": "empty", "error": "read_failed"])
                     } else {
-                        hadOversize = true
+                        emitIfValid(["kind": "empty"])
                     }
+                    return
+                }
+
+                let provider = itemProviders[idx]
+                if let mediaInfo = Self.preferredMediaType(for: provider) {
+                    guard remainingBudget > 0 else {
+                        scanMediaAt(itemProviders.count, remainingBudget: 0, encodedFiles: encodedFiles, urlFallback: urlFallback, hadOversize: true, hadReadFailure: hadReadFailure)
+                        return
+                    }
+                    Self.loadBoundedMediaItem(
+                        provider: provider,
+                        type: mediaInfo.utType,
+                        typeId: mediaInfo.identifier,
+                        index: idx,
+                        maxBytes: remainingBudget
+                    ) { result in
+                        switch result {
+                        case .success(let entry, let rawByteCount):
+                            var nextFiles = encodedFiles
+                            nextFiles.append(entry)
+                            let nextBudget = max(0, remainingBudget - rawByteCount)
+                            scanMediaAt(idx + 1, remainingBudget: nextBudget, encodedFiles: nextFiles, urlFallback: urlFallback, hadOversize: hadOversize, hadReadFailure: hadReadFailure)
+                        case .oversize:
+                            scanMediaAt(idx + 1, remainingBudget: remainingBudget, encodedFiles: encodedFiles, urlFallback: urlFallback, hadOversize: true, hadReadFailure: hadReadFailure)
+                        case .failed:
+                            scanMediaAt(idx + 1, remainingBudget: remainingBudget, encodedFiles: encodedFiles, urlFallback: urlFallback, hadOversize: hadOversize, hadReadFailure: true)
+                        }
+                    }
+                } else if urlFallback == nil && provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
+                    Self.loadUrlText(provider: provider) { urlStr in
+                        let nextUrl = (urlStr?.isEmpty == false) ? urlStr : nil
+                        scanMediaAt(idx + 1, remainingBudget: remainingBudget, encodedFiles: encodedFiles, urlFallback: nextUrl, hadOversize: hadOversize, hadReadFailure: hadReadFailure)
+                    }
+                } else {
+                    scanMediaAt(idx + 1, remainingBudget: remainingBudget, encodedFiles: encodedFiles, urlFallback: urlFallback, hadOversize: hadOversize, hadReadFailure: hadReadFailure)
                 }
             }
-
-            // Preserve `readClipboardContent()` priority:
-            // files-only -> files; non-empty plainText -> text; else files -> files; else URL -> text; else empty.
-            if !files.isEmpty && plainText.isEmpty {
-                self.onPastePayload?([
-                    "ownerId": capturedOwnerId,
-                    "kind": "files",
-                    "files": files,
-                ])
-            } else if !plainText.isEmpty {
-                self.onPastePayload?([
-                    "ownerId": capturedOwnerId,
-                    "kind": "text",
-                    "text": plainText,
-                ])
-            } else if !files.isEmpty {
-                self.onPastePayload?([
-                    "ownerId": capturedOwnerId,
-                    "kind": "files",
-                    "files": files,
-                ])
-            } else if !urlText.isEmpty {
-                self.onPastePayload?([
-                    "ownerId": capturedOwnerId,
-                    "kind": "text",
-                    "text": urlText,
-                ])
-            } else if hadOversize {
-                self.onPastePayload?([
-                    "ownerId": capturedOwnerId,
-                    "kind": "empty",
-                    "error": "file_too_large",
-                ])
-            } else if hadReadFailure {
-                self.onPastePayload?([
-                    "ownerId": capturedOwnerId,
-                    "kind": "empty",
-                    "error": "read_failed",
-                ])
-            } else {
-                self.onPastePayload?([
-                    "ownerId": capturedOwnerId,
-                    "kind": "empty",
-                ])
-            }
         }
+
+        scanTextAt(0)
     }
 
     private enum MediaLoadResult {
-        case success((name: String, mimeType: String, data: Data))
+        case success([String: Any], Int)
         case oversize
         case failed
     }
@@ -1063,29 +1043,49 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         }
     }
 
-    private static func loadMediaItem(
+    private static func loadBoundedMediaItem(
         provider: NSItemProvider,
         type: UTType,
         typeId: String,
         index: Int,
+        maxBytes: Int,
         completion: @escaping (MediaLoadResult) -> Void
     ) {
         provider.loadFileRepresentation(forTypeIdentifier: typeId) { fileUrl, _ in
             if let fileUrl {
                 if let values = try? fileUrl.resourceValues(forKeys: [.fileSizeKey]),
                    let fileSize = values.fileSize,
-                   fileSize > NativePasteControlPlugin.maxPasteBytes {
+                   fileSize > maxBytes {
                     completion(.oversize)
                     return
                 }
-                if let rawData = try? Data(contentsOf: fileUrl, options: [.mappedIfSafe]), !rawData.isEmpty {
-                    if rawData.count > NativePasteControlPlugin.maxPasteBytes {
+                // Copy/downsample safely before leaving fileUrl's temporary scope.
+                let isDirectImage = Self.directImageTypes.contains(where: { type.conforms(to: $0) })
+                if type.conforms(to: .image), !isDirectImage {
+                    let result = autoreleasepool { () -> MediaLoadResult in
+                        Self.transcodeBoundedImageFile(at: fileUrl, suggestedName: provider.suggestedName, index: index, maxBytes: maxBytes)
+                    }
+                    completion(result)
+                    return
+                }
+                if let mapped = try? Data(contentsOf: fileUrl, options: [.mappedIfSafe]), !mapped.isEmpty {
+                    if mapped.count > maxBytes {
                         completion(.oversize)
                         return
                     }
-                    pasteWorkQueue.async {
-                        completion(Self.normalizeMediaData(rawData, type: type, suggestedName: provider.suggestedName, index: index))
+                    let encoded = autoreleasepool { () -> MediaLoadResult in
+                        let mime = type.preferredMIMEType ?? (type.conforms(to: .image) ? "image/png" : "application/octet-stream")
+                        let ext = type.preferredFilenameExtension ?? (mime == "image/jpeg" ? "jpg" : (mime == "image/png" ? "png" : "bin"))
+                        let name = Self.buildFileName(suggested: provider.suggestedName, ext: ext, index: index)
+                        let entry: [String: Any] = [
+                            "name": name,
+                            "mimeType": mime,
+                            "size": mapped.count,
+                            "base64": mapped.base64EncodedString(),
+                        ]
+                        return .success(entry, mapped.count)
                     }
+                    completion(encoded)
                     return
                 }
             }
@@ -1097,15 +1097,10 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
                         return
                     }
                     pasteWorkQueue.async {
-                        if let png = image.pngData(), png.count <= NativePasteControlPlugin.maxPasteBytes {
-                            let name = Self.buildFileName(suggested: provider.suggestedName, ext: "png", index: index)
-                            completion(.success((name, "image/png", png)))
-                        } else if let jpg = image.jpegData(compressionQuality: 0.9), jpg.count <= NativePasteControlPlugin.maxPasteBytes {
-                            let name = Self.buildFileName(suggested: provider.suggestedName, ext: "jpg", index: index)
-                            completion(.success((name, "image/jpeg", jpg)))
-                        } else {
-                            completion(.oversize)
+                        let result = autoreleasepool { () -> MediaLoadResult in
+                            Self.encodeBoundedUIImage(image, suggestedName: provider.suggestedName, index: index, maxBytes: maxBytes)
                         }
+                        completion(result)
                     }
                 }
                 return
@@ -1116,40 +1111,139 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
                     completion(.failed)
                     return
                 }
-                if data.count > NativePasteControlPlugin.maxPasteBytes {
+                guard data.count <= maxBytes else {
                     completion(.oversize)
                     return
                 }
                 pasteWorkQueue.async {
-                    completion(Self.normalizeMediaData(data, type: type, suggestedName: provider.suggestedName, index: index))
+                    let result = autoreleasepool { () -> MediaLoadResult in
+                        Self.normalizeMediaData(data, type: type, suggestedName: provider.suggestedName, index: index, maxBytes: maxBytes)
+                    }
+                    completion(result)
                 }
             }
         }
+    }
+
+    private static func transcodeBoundedImageFile(
+        at url: URL,
+        suggestedName: String?,
+        index: Int,
+        maxBytes: Int
+    ) -> MediaLoadResult {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return .failed
+        }
+        var pixelWidth = 0
+        var pixelHeight = 0
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            pixelWidth = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            pixelHeight = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        }
+        let maxDim = max(pixelWidth, pixelHeight)
+        let totalPixels = pixelWidth * pixelHeight
+        let cgImage: CGImage?
+        if totalPixels > Self.maxImagePixels || maxDim > Int(Self.maxImageSide) {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: Int(Self.maxImageSide),
+                kCGImageSourceCreateThumbnailWithTransform: true,
+            ]
+            cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        } else {
+            cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        }
+        guard let cgImage else { return .failed }
+        return Self.encodeBoundedUIImage(UIImage(cgImage: cgImage), suggestedName: suggestedName, index: index, maxBytes: maxBytes)
+    }
+
+    private static func encodeBoundedUIImage(
+        _ image: UIImage,
+        suggestedName: String?,
+        index: Int,
+        maxBytes: Int
+    ) -> MediaLoadResult {
+        let pxW = image.size.width * image.scale
+        let pxH = image.size.height * image.scale
+        var targetImage = image
+        if (pxW * pxH) > CGFloat(Self.maxImagePixels) || max(pxW, pxH) > Self.maxImageSide {
+            let scaleFactor = min(Self.maxImageSide / max(pxW, 1), Self.maxImageSide / max(pxH, 1))
+            let targetSize = CGSize(width: max(1, floor(pxW * scaleFactor)), height: max(1, floor(pxH * scaleFactor)))
+            let format = UIGraphicsImageRendererFormat.default()
+            format.scale = 1.0
+            let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+            targetImage = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+        }
+        if let png = targetImage.pngData(), png.count <= maxBytes {
+            let name = Self.buildFileName(suggested: suggestedName, ext: "png", index: index)
+            let entry: [String: Any] = [
+                "name": name,
+                "mimeType": "image/png",
+                "size": png.count,
+                "base64": png.base64EncodedString(),
+            ]
+            return .success(entry, png.count)
+        }
+        if let jpg = targetImage.jpegData(compressionQuality: 0.9), jpg.count <= maxBytes {
+            let name = Self.buildFileName(suggested: suggestedName, ext: "jpg", index: index)
+            let entry: [String: Any] = [
+                "name": name,
+                "mimeType": "image/jpeg",
+                "size": jpg.count,
+                "base64": jpg.base64EncodedString(),
+            ]
+            return .success(entry, jpg.count)
+        }
+        return .oversize
     }
 
     private static func normalizeMediaData(
         _ rawData: Data,
         type: UTType,
         suggestedName: String?,
-        index: Int
+        index: Int,
+        maxBytes: Int
     ) -> MediaLoadResult {
+        guard rawData.count <= maxBytes else { return .oversize }
         if type.conforms(to: .image) && !Self.directImageTypes.contains(where: { type.conforms(to: $0) }) {
+            if let source = CGImageSourceCreateWithData(rawData as CFData, nil) {
+                var pixelWidth = 0
+                var pixelHeight = 0
+                if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+                    pixelWidth = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+                    pixelHeight = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+                }
+                let cgImage: CGImage?
+                if (pixelWidth * pixelHeight) > Self.maxImagePixels || max(pixelWidth, pixelHeight) > Int(Self.maxImageSide) {
+                    let options: [CFString: Any] = [
+                        kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceThumbnailMaxPixelSize: Int(Self.maxImageSide),
+                        kCGImageSourceCreateThumbnailWithTransform: true,
+                    ]
+                    cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+                } else {
+                    cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil)
+                }
+                if let cgImage {
+                    return Self.encodeBoundedUIImage(UIImage(cgImage: cgImage), suggestedName: suggestedName, index: index, maxBytes: maxBytes)
+                }
+            }
             if let image = UIImage(data: rawData) {
-                if let png = image.pngData(), png.count <= NativePasteControlPlugin.maxPasteBytes {
-                    let name = Self.buildFileName(suggested: suggestedName, ext: "png", index: index)
-                    return .success((name, "image/png", png))
-                }
-                if let jpg = image.jpegData(compressionQuality: 0.9), jpg.count <= NativePasteControlPlugin.maxPasteBytes {
-                    let name = Self.buildFileName(suggested: suggestedName, ext: "jpg", index: index)
-                    return .success((name, "image/jpeg", jpg))
-                }
-                return .oversize
+                return Self.encodeBoundedUIImage(image, suggestedName: suggestedName, index: index, maxBytes: maxBytes)
             }
         }
         let mime = type.preferredMIMEType ?? (type.conforms(to: .image) ? "image/png" : "application/octet-stream")
         let ext = type.preferredFilenameExtension ?? (mime == "image/jpeg" ? "jpg" : (mime == "image/png" ? "png" : "bin"))
         let name = Self.buildFileName(suggested: suggestedName, ext: ext, index: index)
-        return .success((name, mime, rawData))
+        let entry: [String: Any] = [
+            "name": name,
+            "mimeType": mime,
+            "size": rawData.count,
+            "base64": rawData.base64EncodedString(),
+        ]
+        return .success(entry, rawData.count)
     }
 
     private static func buildFileName(suggested: String?, ext: String, index: Int) -> String {

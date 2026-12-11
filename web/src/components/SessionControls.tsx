@@ -69,8 +69,8 @@ import {
   isElementTopmostForPasteOverlay,
   isIosNativePasteControlSupported,
   isNativeIosRuntime,
+  registerIosPasteConsumer,
   resolveOpaqueButtonColors,
-  subscribeIosNativePaste,
   syncIosPasteOverlay,
   type ParsedNativePasteEvent,
 } from '../util/ios-paste-control.js';
@@ -4966,7 +4966,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       draftScope: string | null;
       incognito: boolean;
     };
-    seq: number;
+    scopeEpoch: number;
+    pasteSeq: number;
   } | null>(null);
   if (composerPasteOwnerKeyRef.current !== composerPasteOwnerKey) {
     composerPasteOwnerKeyRef.current = composerPasteOwnerKey;
@@ -4979,8 +4980,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     pasteOverlayOwnerIdRef.current = `composer-paste-${++composerPasteInstanceSeq}`;
   }
   const [nativePasteOverlaySupported, setNativePasteOverlaySupported] = useState(false);
+  const [nativePasteListenerReady, setNativePasteListenerReady] = useState(false);
   const [nativePasteOverlayActive, setNativePasteOverlayActive] = useState(false);
   const nativePasteOverlayActiveRef = useRef(false);
+  const schedulePasteOverlaySyncRef = useRef<(() => void) | null>(null);
   const setNativePasteOverlayActiveSafe = useCallback((active: boolean) => {
     if (nativePasteOverlayActiveRef.current === active) return;
     nativePasteOverlayActiveRef.current = active;
@@ -13283,12 +13286,14 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (inputDisabledRef.current || !mountedRef.current) return;
     const capturedOwner = captureComposerPasteOwner();
     const pasteSeq = ++mobilePasteSeqRef.current;
+    syncedPasteSnapshotRef.current = null;
     invalidateInlineVoiceIfPendingEdit();
     closeQuickSuggestions();
     const result = await readClipboardContent();
     if (mobilePasteSeqRef.current !== pasteSeq) return;
     if (!isCurrentComposerPasteOwner(capturedOwner)) return;
     applyClipboardPasteResult(result);
+    schedulePasteOverlaySyncRef.current?.();
   };
 
   const handleNativePasteEventRef = useRef<(event: ParsedNativePasteEvent) => void>(() => {});
@@ -13296,30 +13301,29 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     if (event.ownerId !== pasteOverlayOwnerIdRef.current) return;
     if (inputDisabledRef.current || !mountedRef.current) return;
     const snap = syncedPasteSnapshotRef.current;
-    if (snap) {
-      if (mobilePasteSeqRef.current !== snap.seq) return;
-      if (!isCurrentComposerPasteOwner(snap.owner)) return;
-    }
+    if (!snap) return;
+    if (event.scopeEpoch !== snap.scopeEpoch || event.pasteSeq !== snap.pasteSeq) return;
+    if (snap.scopeEpoch !== composerPasteEpochRef.current) return;
+    if (mobilePasteSeqRef.current !== snap.pasteSeq) return;
+    if (!isCurrentComposerPasteOwner(snap.owner)) return;
+
     mobilePasteSeqRef.current += 1;
-    if (syncedPasteSnapshotRef.current) {
-      syncedPasteSnapshotRef.current.seq = mobilePasteSeqRef.current;
-    }
+    syncedPasteSnapshotRef.current = null;
     invalidateInlineVoiceIfPendingEdit();
     closeQuickSuggestions();
     if (event.kind === 'files') {
       applyClipboardPasteResult({ ok: true, kind: 'files', files: event.files });
-      return;
-    }
-    if (event.kind === 'text') {
+    } else if (event.kind === 'text') {
       applyClipboardPasteResult({ ok: true, kind: 'text', text: event.text });
-      return;
+    } else {
+      const reason = event.error === 'file_too_large'
+        ? 'file_too_large'
+        : event.error === 'read_failed'
+          ? 'unavailable'
+          : 'empty';
+      applyClipboardPasteResult({ ok: false, reason });
     }
-    const reason = event.error === 'file_too_large'
-      ? 'file_too_large'
-      : event.error === 'read_failed'
-        ? 'unavailable'
-        : 'empty';
-    applyClipboardPasteResult({ ok: false, reason });
+    schedulePasteOverlaySyncRef.current?.();
   };
 
   const handleShortcut = (data: string) => {
@@ -13600,13 +13604,32 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   }, [showEmbeddedPasteButton]);
 
   useEffect(() => {
-    if (!nativePasteOverlaySupported || !showEmbeddedPasteButton) return;
-    return subscribeIosNativePaste((event) => {
-      handleNativePasteEventRef.current(event);
+    if (!nativePasteOverlaySupported || !showEmbeddedPasteButton) {
+      setNativePasteListenerReady(false);
+      setNativePasteOverlayActiveSafe(false);
+      return;
+    }
+    const ownerId = pasteOverlayOwnerIdRef.current;
+    const { readyPromise, unregister } = registerIosPasteConsumer(ownerId, {
+      onPaste: (event) => handleNativePasteEventRef.current(event),
+      onOwnerChange: (confirmedOwnerId) => {
+        setNativePasteOverlayActiveSafe(confirmedOwnerId === ownerId);
+      },
     });
-  }, [nativePasteOverlaySupported, showEmbeddedPasteButton]);
+    let cancelled = false;
+    void readyPromise.then((ready) => {
+      if (!cancelled) setNativePasteListenerReady(ready);
+    });
+    return () => {
+      cancelled = true;
+      setNativePasteListenerReady(false);
+      setNativePasteOverlayActiveSafe(false);
+      unregister();
+    };
+  }, [nativePasteOverlaySupported, setNativePasteOverlayActiveSafe, showEmbeddedPasteButton]);
 
   const pasteOverlayBlocked = !nativePasteOverlaySupported
+    || !nativePasteListenerReady
     || !showEmbeddedPasteButton
     || inputDisabled
     || overlayOpen
@@ -13616,6 +13639,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   useEffect(() => {
     const ownerId = pasteOverlayOwnerIdRef.current;
     if (pasteOverlayBlocked) {
+      schedulePasteOverlaySyncRef.current = null;
+      mobilePasteSeqRef.current += 1;
       syncedPasteSnapshotRef.current = null;
       setNativePasteOverlayActiveSafe(false);
       void hideIosPasteOverlay(ownerId);
@@ -13628,6 +13653,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         cancelAnimationFrame(rafId);
         rafId = null;
       }
+      mobilePasteSeqRef.current += 1;
       syncedPasteSnapshotRef.current = null;
       setNativePasteOverlayActiveSafe(false);
       void hideIosPasteOverlay(ownerId);
@@ -13646,13 +13672,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         return;
       }
       const colors = resolveOpaqueButtonColors(btn);
+      const scopeEpoch = composerPasteEpochRef.current;
+      const pasteSeq = mobilePasteSeqRef.current;
       syncedPasteSnapshotRef.current = {
         owner: captureComposerPasteOwner(),
-        seq: mobilePasteSeqRef.current,
+        scopeEpoch,
+        pasteSeq,
       };
-      setNativePasteOverlayActiveSafe(true);
       void syncIosPasteOverlay({
         ownerId,
+        scopeEpoch,
+        pasteSeq,
         visible: true,
         x: check.rect.left,
         y: check.rect.top,
@@ -13669,6 +13699,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       if (rafId !== null) return;
       rafId = requestAnimationFrame(runSync);
     };
+    schedulePasteOverlaySyncRef.current = scheduleSync;
 
     const onVisibilityChange = () => {
       if (document.visibilityState === 'hidden') hideNow();
@@ -13703,6 +13734,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'aria-modal'],
     });
 
+    const inputEl = divRef.current;
+    inputEl?.addEventListener('focusin', scheduleSync);
     window.addEventListener('resize', scheduleSync);
     window.addEventListener('scroll', scheduleSync, true);
     window.addEventListener('focus', scheduleSync);
@@ -13720,8 +13753,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         cancelAnimationFrame(rafId);
         rafId = null;
       }
+      schedulePasteOverlaySyncRef.current = null;
       resizeObs?.disconnect();
       mutationObs?.disconnect();
+      inputEl?.removeEventListener('focusin', scheduleSync);
       window.removeEventListener('resize', scheduleSync);
       window.removeEventListener('scroll', scheduleSync, true);
       window.removeEventListener('focus', scheduleSync);
@@ -13733,6 +13768,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       document.removeEventListener('animationend', scheduleSync, true);
       window.visualViewport?.removeEventListener('resize', scheduleSync);
       window.visualViewport?.removeEventListener('scroll', scheduleSync);
+      mobilePasteSeqRef.current += 1;
       syncedPasteSnapshotRef.current = null;
       setNativePasteOverlayActiveSafe(false);
       void hideIosPasteOverlay(ownerId);
