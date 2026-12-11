@@ -615,14 +615,13 @@ describe('MachineTerminalPanel', () => {
     const onChangeShell = vi.fn();
 
     try {
+      // Render in the real app.tsx DOM order (MachineTerminalPanel BEFORE RemoteDesktopWorkspace):
+      // remote desktop starts minimized (slot 0 -> 39px), then terminal minimizes AFTER it and takes slot 0 (39px),
+      // pushing remote desktop down to slot 1 (67px) cleanly without overlap.
       const dummyOrigin = { current: null };
+      const onRestoreRd = vi.fn();
       const view = render(
         <>
-          <RemoteDesktopMinimizedDock
-            originRef={dummyOrigin}
-            label="Remote Desktop · 1"
-            onRestore={vi.fn()}
-          />
           <MachineTerminalPanel
             tabs={tabs}
             activeTabId="t-1"
@@ -636,10 +635,19 @@ describe('MachineTerminalPanel', () => {
             onFocus={onFocus}
             wsFactory={wsFactory}
           />
+          <RemoteDesktopMinimizedDock
+            originRef={dummyOrigin}
+            label="Remote Desktop · 1"
+            onRestore={onRestoreRd}
+          />
         </>,
       );
 
       await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(2));
+
+      const rdDock = () => Array.from(document.querySelectorAll('.remote-desktop-minimized-dock'))
+        .find((el) => el.textContent === 'Remote Desktop · 1') as HTMLButtonElement;
+      expect(parseFloat(rdDock().style.top)).toBe(39);
 
       fireEvent.click(screen.getByTestId('floating-panel-minimize'));
       expect(onMinimize).toHaveBeenCalledTimes(1);
@@ -648,11 +656,6 @@ describe('MachineTerminalPanel', () => {
 
       view.rerender(
         <>
-          <RemoteDesktopMinimizedDock
-            originRef={dummyOrigin}
-            label="Remote Desktop · 1"
-            onRestore={vi.fn()}
-          />
           <MachineTerminalPanel
             tabs={tabs}
             activeTabId="t-1"
@@ -665,6 +668,11 @@ describe('MachineTerminalPanel', () => {
             onRestore={onRestore}
             onFocus={onFocus}
             wsFactory={wsFactory}
+          />
+          <RemoteDesktopMinimizedDock
+            originRef={dummyOrigin}
+            label="Remote Desktop · 1"
+            onRestore={onRestoreRd}
           />
         </>,
       );
@@ -681,13 +689,40 @@ describe('MachineTerminalPanel', () => {
       expect(docks).toHaveLength(2);
       const terminalDock = screen.getByRole('button', { name: 'Restore terminal (2)' }) as HTMLButtonElement;
       expect(terminalDock.textContent).toBe('Terminal · 2');
-      // Stacked below the remote-desktop dock chip (gap 5 + pitch 28 = 39 + 28 = 67px)
-      expect(parseFloat(docks[0]!.style.top)).toBe(39);
-      expect(parseFloat(terminalDock.style.top)).toBe(67);
+      // Terminal sits at slot 0 (39px), and pre-existing Remote Desktop restacked below it to slot 1 (67px)
+      expect(parseFloat(terminalDock.style.top)).toBe(39);
+      expect(parseFloat(rdDock().style.top)).toBe(67);
 
+      fireEvent.click(rdDock());
+      expect(onRestoreRd).toHaveBeenCalledTimes(1);
       fireEvent.click(terminalDock);
       expect(onRestore).toHaveBeenCalledTimes(1);
       expect(onFocus).toHaveBeenCalledTimes(1);
+
+      // Restoring terminal closes the gap for Remote Desktop back to 39px
+      view.rerender(
+        <>
+          <MachineTerminalPanel
+            tabs={tabs}
+            activeTabId="t-1"
+            onSelectTab={onSelectTab}
+            onCloseTab={onCloseTab}
+            onChangeShell={onChangeShell}
+            onClosePanel={onClosePanel}
+            minimized={false}
+            onMinimize={onMinimize}
+            onRestore={onRestore}
+            onFocus={onFocus}
+            wsFactory={wsFactory}
+          />
+          <RemoteDesktopMinimizedDock
+            originRef={dummyOrigin}
+            label="Remote Desktop · 1"
+            onRestore={onRestoreRd}
+          />
+        </>,
+      );
+      expect(parseFloat(rdDock().style.top)).toBe(39);
 
       // Mobile layout ignores minimized flag so mobile overlay stays visible without desktop dock
       mockIsMobile = true;

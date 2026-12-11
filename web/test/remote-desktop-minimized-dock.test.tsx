@@ -101,6 +101,92 @@ describe('RemoteDesktopMinimizedDock', () => {
     });
   });
 
+  it('restacks existing chip when a preceding chip mounts before it, and closes gap regardless of restore order', () => {
+    addAnchor(rect(40, 100, 120, 30));
+    const originRef = { current: null as RemoteDesktopMinimizeOrigin | null };
+    const onRestoreTerminal = vi.fn();
+    const onRestoreRd = vi.fn();
+    const onRestoreWall = vi.fn();
+
+    // Matches app.tsx DOM order: MachineTerminalPanel slot sits BEFORE RemoteDesktopWorkspace & RemoteDesktopWall.
+    // Minimize RemoteDesktopWorkspace first -> sits at slot 0 (135px).
+    const view = render(
+      <>
+        {false}
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Workspace · 3" onRestore={onRestoreRd} />
+        {false}
+      </>,
+    );
+    const rdChip = () => Array.from(document.querySelectorAll<HTMLButtonElement>('.remote-desktop-minimized-dock'))
+      .find((el) => el.textContent === 'Workspace · 3')!;
+    expect(rdChip().style.top).toBe('135px');
+
+    // Now minimize MachineTerminalPanel AFTER RemoteDesktopWorkspace -> Terminal takes preceding DOM slot 0 (135px),
+    // and already-mounted RemoteDesktopWorkspace restacks down to slot 1 (163px).
+    view.rerender(
+      <>
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Terminal · 2" onRestore={onRestoreTerminal} />
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Workspace · 3" onRestore={onRestoreRd} />
+        {false}
+      </>,
+    );
+    const termChip = () => Array.from(document.querySelectorAll<HTMLButtonElement>('.remote-desktop-minimized-dock'))
+      .find((el) => el.textContent === 'Terminal · 2')!;
+    expect(termChip().style.top).toBe('135px');
+    expect(rdChip().style.top).toBe('163px');
+
+    // Independently clickable without overlapping
+    termChip().click();
+    rdChip().click();
+    expect(onRestoreTerminal).toHaveBeenCalledTimes(1);
+    expect(onRestoreRd).toHaveBeenCalledTimes(1);
+
+    // Mount Wall chip after Workspace -> stacks at slot 2 (191px)
+    view.rerender(
+      <>
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Terminal · 2" onRestore={onRestoreTerminal} />
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Workspace · 3" onRestore={onRestoreRd} />
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Wall · 1" onRestore={onRestoreWall} />
+      </>,
+    );
+    const wallChip = () => Array.from(document.querySelectorAll<HTMLButtonElement>('.remote-desktop-minimized-dock'))
+      .find((el) => el.textContent === 'Wall · 1')!;
+    expect(wallChip().style.top).toBe('191px');
+
+    // Restore Terminal (first chip) -> Workspace & Wall close the gap to 135px / 163px
+    view.rerender(
+      <>
+        {false}
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Workspace · 3" onRestore={onRestoreRd} />
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Wall · 1" onRestore={onRestoreWall} />
+      </>,
+    );
+    expect(rdChip().style.top).toBe('135px');
+    expect(wallChip().style.top).toBe('163px');
+
+    // Re-minimize Terminal, then restore middle chip (Workspace) -> Terminal stays 135px, Wall closes gap to 163px
+    view.rerender(
+      <>
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Terminal · 2" onRestore={onRestoreTerminal} />
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Workspace · 3" onRestore={onRestoreRd} />
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Wall · 1" onRestore={onRestoreWall} />
+      </>,
+    );
+    expect(termChip().style.top).toBe('135px');
+    expect(rdChip().style.top).toBe('163px');
+    expect(wallChip().style.top).toBe('191px');
+
+    view.rerender(
+      <>
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Terminal · 2" onRestore={onRestoreTerminal} />
+        {false}
+        <RemoteDesktopMinimizedDock originRef={originRef} label="Wall · 1" onRestore={onRestoreWall} />
+      </>,
+    );
+    expect(termChip().style.top).toBe('135px');
+    expect(wallChip().style.top).toBe('163px');
+  });
+
   it('does not animate when the window position was not captured', () => {
     const originRef = { current: null as RemoteDesktopMinimizeOrigin | null };
     rememberMinimizeOrigin(originRef, document.createElement('button'));

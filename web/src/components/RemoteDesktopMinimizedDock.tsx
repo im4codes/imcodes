@@ -14,7 +14,7 @@ const DOCK_GAP_PX = 5;
 /** Vertical pitch between chips when more than one window is minimized. */
 const DOCK_SLOT_PITCH_PX = 28;
 const MINIMIZE_ANIMATION_MS = 280;
-const DOCK_SELECTOR = '.remote-desktop-minimized-dock';
+const DOCK_SELECTOR = '.remote-desktop-minimized-dock:not([data-dock-unmounting])';
 /** Fired when a chip goes away so the ones below it close the gap. */
 const DOCK_LAYOUT_EVENT = 'imcodes:remote-desktop-dock-layout';
 
@@ -68,13 +68,22 @@ export function RemoteDesktopMinimizedDock({
   // Track the AI Desk shortcut across layout changes; without one on screen
   // the stylesheet's corner placement stays in effect.
   useLayoutEffect(() => {
-    const update = () => setPosition(measureAnchor(dockRef.current));
+    const update = () => {
+      const next = measureAnchor(dockRef.current);
+      setPosition((prev) => (
+        prev && next
+          ? (prev.left === next.left && prev.top === next.top ? prev : next)
+          : (prev === next ? prev : next)
+      ));
+    };
     update();
+    window.dispatchEvent(new Event(DOCK_LAYOUT_EVENT));
     window.addEventListener('resize', update);
     window.addEventListener(DOCK_LAYOUT_EVENT, update);
     return () => {
       window.removeEventListener('resize', update);
       window.removeEventListener(DOCK_LAYOUT_EVENT, update);
+      dockRef.current?.setAttribute('data-dock-unmounting', 'true');
       window.dispatchEvent(new Event(DOCK_LAYOUT_EVENT));
     };
   }, []);
