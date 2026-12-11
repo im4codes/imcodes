@@ -3,9 +3,19 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-const { spawnSyncMock } = vi.hoisted(() => ({
+const { spawnSyncMock, fakeWindowsCliPaths } = vi.hoisted(() => ({
   spawnSyncMock: vi.fn(),
+  fakeWindowsCliPaths: new Set<string>(),
 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    existsSync: (path: Parameters<typeof actual.existsSync>[0]) =>
+      (typeof path === 'string' && fakeWindowsCliPaths.has(path)) || actual.existsSync(path),
+  };
+});
 
 vi.mock('node:child_process', () => ({
   spawnSync: (...args: unknown[]) => spawnSyncMock(...args),
@@ -33,6 +43,7 @@ describe('postinstall sharp repair contracts', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
+    fakeWindowsCliPaths.clear();
     pkgRoot = mkdtempSync(join(tmpdir(), 'imc-sharp-repair-'));
     npmCli = join(pkgRoot, 'fake-npm-cli.js');
     vi.spyOn(process, 'cwd').mockReturnValue(pkgRoot);
@@ -49,6 +60,7 @@ describe('postinstall sharp repair contracts', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     rmSync(pkgRoot, { recursive: true, force: true });
   });
 
@@ -100,21 +112,62 @@ describe('postinstall sharp repair contracts', () => {
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('transformers import verified'));
   });
 
-  it('uses shell mode for Windows npm shims and logs non-fatal repair failures', async () => {
+  it.each([
+    ['npm', 'npm', ''],
+    ['npm.cmd', 'npm.cmd', ''],
+    ['C:\\Program Files\\nodejs\\npm.cmd', 'npm.cmd', 'C:\\Program Files\\nodejs'],
+    ['D:\\custom tools\\npm.bat', 'npm.bat', 'D:\\custom tools'],
+    ['', 'npm.cmd', ''],
+  ])('uses Windows shell PATH lookup for %s and logs non-fatal repair failures', async (configured, command, directory) => {
     mkdirSync(join(pkgRoot, 'dist'), { recursive: true });
-    process.env.npm_execpath = 'C:\\nodejs\\npm.cmd';
-    spawnSyncMock.mockReturnValueOnce(importFailure).mockReturnValueOnce({ status: 7, signal: null, error: undefined, stdout: Buffer.from(''), stderr: Buffer.from('') });
-    const platformSpy = vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    if (configured) vi.stubEnv('IMCODES_NPM_BIN', configured);
+    vi.stubEnv('PATH', 'C:\\Windows\\System32');
+    vi.stubEnv('NPM_CONFIG_PREFIX', 'C:\\unrelated prefix');
+    spawnSyncMock.mockReturnValueOnce(importFailure).mockReturnValueOnce({ status: 7, signal: null, stderr: '' });
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
 
     await importScriptExpectExit();
 
-    expect(spawnSyncMock).toHaveBeenCalledWith(
-      'C:\\nodejs\\npm.cmd',
-      npmArgs().filter((_, i) => i !== 4 && i !== 5),
-      expect.objectContaining({ shell: true, env: expect.objectContaining({ npm_config_prefix: pkgRoot }) }),
-    );
+    const call = spawnSyncMock.mock.calls[1];
+    expect(call[0]).toBe(command);
+    expect(call[1]).toEqual(npmArgs().filter((_, i) => i !== 4 && i !== 5));
+    expect(call[2]).toMatchObject({
+      cwd: pkgRoot, shell: true,
+      env: {
+        PATH: directory ? `${directory};C:\\Windows\\System32` : 'C:\\Windows\\System32',
+        npm_config_prefix: pkgRoot,
+      },
+    });
+    expect(Object.keys(call[2].env).filter(k => k.toLowerCase() === 'path')).toEqual(['PATH']);
+    expect(Object.keys(call[2].env).filter(k => k.toLowerCase() === 'npm_config_prefix')).toEqual(['npm_config_prefix']);
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('sharp repair FAILED'));
-    platformSpy.mockRestore();
+  });
+
+  it.each([
+    'C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js',
+    'C:\\Program Files\\lib\\node_modules\\npm\\bin\\npm-cli.js',
+  ])('prefers the actual npm-cli.js in either Windows installation layout (%s)', async (cli) => {
+    mkdirSync(join(pkgRoot, 'dist'), { recursive: true });
+    vi.stubEnv('IMCODES_NPM_BIN', 'C:\\Program Files\\nodejs\\npm.cmd');
+    fakeWindowsCliPaths.add(cli);
+    spawnSyncMock.mockReturnValueOnce(importFailure);
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+
+    await importScriptExpectExit();
+
+    expect(spawnSyncMock).toHaveBeenCalledWith(process.execPath, [cli, ...npmArgs()], expect.objectContaining({ shell: false, cwd: pkgRoot }));
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('transformers import verified'));
+  });
+
+  it.each(['C:\\Program Files\\npm.exe', 'D:\\tools\\npm.com'])('preserves direct spawning of Windows native executable %s', async command => {
+    mkdirSync(join(pkgRoot, 'dist'), { recursive: true });
+    vi.stubEnv('IMCODES_NPM_BIN', command);
+    spawnSyncMock.mockReturnValueOnce(importFailure);
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+
+    await importScriptExpectExit();
+
+    expect(spawnSyncMock).toHaveBeenCalledWith(command, npmArgs(), expect.objectContaining({ shell: false, cwd: pkgRoot }));
   });
 
   it('detects a missing platform binary even with every package.json present, and requires a successful re-import', async () => {

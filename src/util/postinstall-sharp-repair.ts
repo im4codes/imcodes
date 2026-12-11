@@ -7,7 +7,7 @@
  * result when import still fails. Only sharp-related failures are repaired.
  */
 import { existsSync, rmdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve, win32 } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { SHARP_REQUIRED_DEPS } from './sharp-repair-script.js';
 
@@ -95,60 +95,47 @@ function runRepair(): boolean {
     }
   }
 
-  // Resolve npm. `npm_execpath` is set by npm for every lifecycle script,
-  // and per npm convention points at the JS entrypoint (npm-cli.js or
-  // similar). To launch it we re-invoke our own Node binary with that
-  // script as its first argv. If npm_execpath happens to be a native
-  // shim (uncommon, but valid per the spec), invoke it directly. If it's
-  // not set at all (run by a tool that doesn't set npm_*), fall back to
-  // `npm` / `npm.cmd` on PATH.
-  //
-  // Using a fully-resolved argv (no `shell: true`) sidesteps the quoting
-  // hazard where a JS execpath gets concatenated with the args and then
-  // re-parsed by /bin/sh into a single non-existent binary path.
-  let npmExec = process.env.IMCODES_NPM_BIN || process.env.npm_execpath;
-  if (npmExec && process.platform === 'win32' && /\.(cmd|bat)$/i.test(npmExec)) {
-    const cli = join(dirname(npmExec), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    if (existsSync(cli)) npmExec = cli;
+  // Match the Windows upgrade runner: prefer a direct npm-cli.js invocation
+  // (no cmd.exe quoting), otherwise use PATH lookup of the bare shim. A bare
+  // "npm" on Windows may resolve to npm.cmd, which cannot be spawned directly.
+  const isWindows = process.platform === 'win32';
+  let npmExec = process.env.IMCODES_NPM_BIN || process.env.npm_execpath || (isWindows ? 'npm.cmd' : 'npm');
+  if (isWindows && /\.(cmd|bat)$/i.test(npmExec) && /[\\/]/.test(npmExec)) {
+    const npmDir = win32.dirname(npmExec);
+    const cli = [
+      win32.join(npmDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+      win32.join(npmDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+    ].find(candidate => existsSync(candidate));
+    if (cli) npmExec = cli;
   }
   const installArgs = ['install', '--no-save', '--ignore-scripts', '--global=false', '--prefix', pkgRoot, '--include=optional', '--no-audit', '--no-fund', ...(checkoutRepair ? [] : ['--omit=dev']), 'sharp@0.35.5'];
-  let cmd: string;
-  let argv: string[];
-  let useShell = false;
-  if (npmExec && /\.(c|m)?js$/i.test(npmExec)) {
+  let cmd = npmExec;
+  let argv = installArgs;
+  const installEnv = { ...process.env };
+  const useShell = isWindows && !/\.(?:[cm]?js|exe|com)$/i.test(npmExec);
+  if (/\.[cm]?js$/i.test(npmExec)) {
     cmd = process.execPath;
     argv = [npmExec, ...installArgs];
-  } else if (npmExec) {
-    cmd = npmExec;
-    argv = installArgs;
-    // npm on Windows occasionally exposes npm_execpath as the .cmd / .bat
-    // shim itself rather than the JS entrypoint. Node's spawn will not
-    // launch a .cmd shim without going through the shell, so detect by
-    // extension and route through cmd.exe.
-    if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(npmExec)) {
-      useShell = true;
-    }
-  } else {
-    cmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    argv = installArgs;
-    // PATH lookup of `npm.cmd` on Windows requires the shell.
-    useShell = process.platform === 'win32';
-  }
-  dbg(`spawn cmd=${cmd} argv=${JSON.stringify(argv)} useShell=${useShell}`);
-  // In debug mode, capture stdout/stderr so test output shows what npm
-  // (or our stub) emitted; production keeps `inherit` so end users see
-  // npm install progress live.
-  // Avoid passing an unquoted filesystem path through cmd.exe fallback.
-  // npm's own CLI normally uses the explicit --prefix argument above.
-  const installEnv = { ...process.env };
-  if (useShell) {
+  } else if (useShell) {
+    // cmd.exe handles spaces in PATH directories natively. Do not pass the
+    // absolute shim path or package-root path through shell concatenation.
+    const npmDir = /[\\/]/.test(npmExec) ? win32.dirname(npmExec) : '';
+    cmd = win32.basename(npmExec);
+    const pathKey = Object.keys(installEnv).find(key => key.toLowerCase() === 'path');
+    const currentPath = installEnv.PATH ?? installEnv.Path ?? (pathKey ? installEnv[pathKey] ?? '' : '');
     for (const key of Object.keys(installEnv)) {
-      if (key.toLowerCase() === 'npm_config_prefix') delete installEnv[key];
+      if (key.toLowerCase() === 'path' || key.toLowerCase() === 'npm_config_prefix') {
+        delete installEnv[key];
+      }
     }
+    installEnv.PATH = npmDir ? [npmDir, currentPath].filter(Boolean).join(win32.delimiter) : currentPath;
     installEnv.npm_config_prefix = pkgRoot;
     const prefixIndex = argv.indexOf('--prefix');
     argv = argv.filter((_, i) => i !== prefixIndex && i !== prefixIndex + 1);
   }
+  dbg(`spawn cmd=${cmd} argv=${JSON.stringify(argv)} useShell=${useShell}`);
+  // In debug mode, capture stdout/stderr; production keeps inherit so users
+  // see npm install progress live.
   const result = spawnSync(cmd, argv, {
     cwd: pkgRoot,
     stdio: DEBUG ? ['ignore', 'pipe', 'pipe'] : 'inherit',
