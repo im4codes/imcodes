@@ -14,7 +14,7 @@ export type EmbeddingState =
   | 'loading'
   /** Local pipeline is loaded and serving requests. */
   | 'ready'
-  /** Local pipeline sticky-disabled but server fallback is still eligible. */
+  /** Local pipeline dependency failed but server fallback is still eligible. */
   | 'fallback'
   /** Both local and server fallback are dead. Semantic search returns null. */
   | 'unavailable';
@@ -24,7 +24,7 @@ export interface EmbeddingStatus {
   /**
    * Underlying error code from the local pipeline (e.g. 'MODULE_NOT_FOUND',
    * 'ERR_DLOPEN_FAILED'). Populated whenever the local pipeline has
-   * sticky-failed, even when state === 'fallback' (so the UI can explain
+   * failed, even when state === 'fallback' (so the UI can explain
    * WHY we're routing through the server).
    */
   reason: string | null;

@@ -17,6 +17,12 @@ describe('SHARP_REQUIRED_DEPS', () => {
 describe('buildBashSharpRepair', () => {
   const block = buildBashSharpRepair();
 
+  it('delegates to the staged package import-checking repair when present, with legacy fallback', () => {
+    expect(block).toContain('imcodes/dist/src/util/postinstall-sharp-repair.js');
+    expect(block).toContain('dist/src/util/postinstall-sharp-repair.js --strict');
+    expect(block.indexOf('postinstall-sharp-repair.js --strict')).toBeLessThan(block.indexOf('SHARP_BROKEN=0'));
+  });
+
   it('checks every required dep, not just sharp/package.json', () => {
     // Regression: 2026.4.1948-dev.1927 only checked sharp/package.json,
     // missed detect-libc / semver / @img/colour as empty dirs, daemon

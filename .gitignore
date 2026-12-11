@@ -76,3 +76,6 @@ web/test-results/
 web/playwright-report/
 
 deliverable/
+
+# Reversible sharp staging during npm pack
+.imcodes-sharp-pack-backup/

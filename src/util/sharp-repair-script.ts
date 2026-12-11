@@ -50,6 +50,13 @@ export function buildBashSharpRepair(): string {
 # permanently sticky-disabled. This costs ~2 s when needed, ~0 s when
 # the install was clean.
 GLOBAL_ROOT_CHECK="\${IMCODES_REPAIR_ROOT:-$(eval "$NPM_RUN root -g" 2>/dev/null)}"
+if [ -f "$GLOBAL_ROOT_CHECK/imcodes/dist/src/util/postinstall-sharp-repair.js" ]; then
+  if (cd "$GLOBAL_ROOT_CHECK/imcodes" && IMCODES_NPM_BIN="\${NPM_CLI:-npm}" "$NODE" dist/src/util/postinstall-sharp-repair.js --strict) >> "$LOG" 2>&1; then
+    log "[step 2.1] sharp repair check complete"
+  else
+    log "[step 2.1] sharp repair FAILED — semantic memory recall may fall back"
+  fi
+else
 SHARP_BROKEN=0
 SHARP_BROKEN_DEP=""
 for dep in ${SHARP_REQUIRED_DEPS.join(' ')}; do
@@ -72,6 +79,7 @@ if [ "$SHARP_BROKEN" = "1" ]; then
   else
     log "[step 2.1] sharp repair FAILED (exit $?) — semantic memory recall will sticky-disable"
   fi
+fi
 fi`;
 }
 

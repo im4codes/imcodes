@@ -41,6 +41,12 @@ describe('postinstall-sharp-repair (built)', () => {
     workdir = mkdtempSync(join(tmpdir(), 'imc-postinstall-'));
     // Mark as a "published install" (has dist/), not a dev checkout.
     mkdirSync(join(workdir, 'dist'), { recursive: true });
+    // Real Node import with a minimal package fixture; missing sharp (or
+    // native entrypoint) fails just as the published transformers import.
+    const hfDir = join(workdir, 'node_modules', '@huggingface', 'transformers');
+    mkdirSync(hfDir, { recursive: true });
+    writeFileSync(join(hfDir, 'package.json'), JSON.stringify({ name: '@huggingface/transformers', type: 'module', exports: './index.js' }));
+    writeFileSync(join(hfDir, 'index.js'), "import '../../sharp/index.js';");
 
     // Stub npm: record args + cwd to a log file, exit 0.
     stubNpmLog = join(workdir, 'npm-invocations.log');
@@ -105,7 +111,8 @@ process.exit(0);
   function plantDep(root: string, dep: string) {
     const dir = join(root, 'node_modules', dep);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: dep, version: '0.0.0-stub' }));
+    writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: dep, version: '0.0.0-stub', main: 'index.js' }));
+    writeFileSync(join(dir, 'index.js'), 'module.exports = {};');
   }
 
   /** Plant an empty placeholder dir (the npm-global bug we self-heal). */
@@ -172,11 +179,19 @@ process.exit(0);
     expect(existsSync(stubNpmLog), `npm stub log missing — script bailed before spawn?${diag}`).toBe(true);
     const lines = readFileSync(stubNpmLog, 'utf8').trim().split('\n');
     expect(lines, diag).toHaveLength(1);
+    expect(result.stderr).toContain('Transformers import still fails');
     const { argv, cwd } = JSON.parse(lines[0]);
     expect(argv).toEqual([
       'install',
       '--no-save',
       '--ignore-scripts',
+      '--global=false',
+      '--prefix',
+      cwd,
+      '--include=optional',
+      '--no-audit',
+      '--no-fund',
+      '--omit=dev',
       'sharp@0.35.5',
     ]);
     // macOS resolves /var/folders/... → /private/var/folders/... when the

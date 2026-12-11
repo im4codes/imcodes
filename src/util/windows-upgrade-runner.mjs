@@ -352,6 +352,21 @@ function resolveNpmPrefix() {
  *  Failure here doesn't block the upgrade — semantic search degrades
  *  gracefully. */
 function sharpRepair(npmPrefix) {
+  const imcodesDir = join(npmPrefix, 'node_modules', 'imcodes');
+  const repairScript = join(imcodesDir, 'dist', 'src', 'util', 'postinstall-sharp-repair.js');
+  if (existsSync(repairScript)) {
+    const result = spawnSync(process.execPath, [repairScript, '--strict'], {
+      cwd: imcodesDir,
+      env: { ...process.env, IMCODES_NPM_BIN: resolveNpmCliJs(NPM_CMD) || NPM_CMD },
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true, timeout: 6 * 60_000,
+    });
+    if (result.stdout) log(result.stdout.trim());
+    if (result.stderr) log(result.stderr.trim());
+    if (result.status !== 0) log(`sharp repair FAILED [exit ${result.status ?? 'unknown'}]`);
+    return;
+  }
+  // Older target versions without the published repair entrypoint.
   const root = join(npmPrefix, 'node_modules', 'imcodes', 'node_modules');
   const checkDeps = ['sharp', 'detect-libc', 'semver'];
   let broken = false;
@@ -372,7 +387,6 @@ function sharpRepair(npmPrefix) {
       try { cleanTree(dir); } catch { /* ignore */ }
     }
   }
-  const imcodesDir = join(npmPrefix, 'node_modules', 'imcodes');
   const result = spawnNpm(NPM_CMD, ['install', '--no-save', '--ignore-scripts', 'sharp@0.35.5'], {
     cwd: imcodesDir,
     encoding: 'utf8',

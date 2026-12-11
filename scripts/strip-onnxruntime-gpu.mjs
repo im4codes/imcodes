@@ -42,6 +42,7 @@
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stageSharpForPack } from './sharp-pack-stage.mjs';
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..');
@@ -238,55 +239,9 @@ if (existsSync(ortWebDist)) {
 //    and rejected on the user's platform". Stripping the parent wrapper
 //    is the load-bearing fix — without it, optionalDependencies
 //    re-resolution doesn't kick in.
-const imgRoot = join(repoRoot, 'node_modules', '@img');
-if (existsSync(imgRoot)) {
-  let imgRemovedCount = 0;
-  let imgRemovedBytes = 0;
-  for (const name of readdirSync(imgRoot)) {
-    // Strip every @img package — colour is a regular dep of sharp, so
-    // letting npm re-resolve sharp will also re-fetch colour for us.
-    // Keeping colour while removing sharp/@img-binary leaves an
-    // inconsistent tree where npm sees colour bundled but sharp re-
-    // resolved → npm may complain about the version skew.
-    const abs = join(imgRoot, name);
-    const bytes = dirSize(abs);
-    rmSync(abs, { recursive: true, force: true });
-    imgRemovedBytes += bytes;
-    imgRemovedCount += 1;
-    console.log(`  - node_modules/@img/${name} (${(bytes / 1024 / 1024).toFixed(1)} MB)`);
-  }
-  if (imgRemovedCount > 0) {
-    console.log(`[strip-onnxruntime-gpu] removed ${imgRemovedCount} @img/* dirs = ${(imgRemovedBytes / 1024 / 1024).toFixed(1)} MB`);
-  }
-  // Also walk transformers' nested node_modules in case any @img got hoisted
-  // there instead of the top-level. Defensive — we've not seen this
-  // structure in our published tarballs but bundleDependencies behavior can
-  // vary across npm versions.
-  const transformersImgRoot = join(repoRoot, 'node_modules', '@huggingface', 'transformers', 'node_modules', '@img');
-  if (existsSync(transformersImgRoot)) {
-    for (const name of readdirSync(transformersImgRoot)) {
-      const abs = join(transformersImgRoot, name);
-      const bytes = dirSize(abs);
-      rmSync(abs, { recursive: true, force: true });
-      console.log(`  - (nested) ${join('node_modules/@huggingface/transformers/node_modules/@img', name)} (${(bytes / 1024 / 1024).toFixed(1)} MB)`);
-    }
-  }
-}
-
-// Strip the `sharp` wrapper itself so npm re-resolves it (and via its
-// optionalDependencies, the correct platform binary) at install time.
-// Check both top-level AND nested under transformers in case
-// bundleDependencies hoisting differs across npm versions.
-for (const sharpRoot of [
-  join(repoRoot, 'node_modules', 'sharp'),
-  join(repoRoot, 'node_modules', '@huggingface', 'transformers', 'node_modules', 'sharp'),
-]) {
-  if (!existsSync(sharpRoot)) continue;
-  const bytes = dirSize(sharpRoot);
-  rmSync(sharpRoot, { recursive: true, force: true });
-  const rel = sharpRoot.startsWith(repoRoot) ? sharpRoot.slice(repoRoot.length + 1) : sharpRoot;
-  console.log(`[strip-onnxruntime-gpu] removed ${rel} (${(bytes / 1024 / 1024).toFixed(1)} MB) — npm will re-resolve at install`);
-}
+// Move these trees out of the publish bundle, rather than deleting the
+// developer's installed runtime. postpack restores them after tar creation.
+// The staging itself is performed after validating the postinstall below.
 
 // 7. Rewrite imcodes's own lifecycle scripts in the to-be-published
 //    package.json:
@@ -357,7 +312,7 @@ if (existsSync(imcodesPkgPath)) {
   const PREINSTALL_CMD = 'node dist/src/util/preinstall-cleanup.mjs || true';
   let neutralized = 0;
   for (const key of Object.keys(imcodesPkg.scripts)) {
-    if (key === 'postinstall' || key === 'preinstall') continue; // handled below
+    if (key === 'postinstall' || key === 'preinstall' || key === 'repair:embedding') continue; // handled below
     if (imcodesPkg.scripts[key] !== NOOP) {
       imcodesPkg.scripts[key] = NOOP;
       neutralized += 1;
@@ -369,6 +324,7 @@ if (existsSync(imcodesPkgPath)) {
   if (imcodesPkg.scripts.preinstall !== PREINSTALL_CMD) {
     imcodesPkg.scripts.preinstall = PREINSTALL_CMD;
   }
+  imcodesPkg.scripts['repair:embedding'] = POSTINSTALL_CMD + ' --strict';
   if (imcodesPkg.scripts.postinstall !== POSTINSTALL_CMD) {
     imcodesPkg.scripts.postinstall = POSTINSTALL_CMD;
   }
@@ -391,4 +347,5 @@ if (existsSync(imcodesPkgPath)) {
   }
 }
 
+stageSharpForPack(repoRoot);
 console.log('[strip-onnxruntime-gpu] done.');

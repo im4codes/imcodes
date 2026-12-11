@@ -31,6 +31,7 @@
     "prepack": "node scripts/strip-onnxruntime-gpu.mjs",
     "postpack": "node scripts/restore-package-json-after-pack.mjs",
     "dev": "tsx src/index.ts",
+    "repair:embedding": "tsx src/util/postinstall-sharp-repair.ts --repair-checkout",
     "start": "node dist/index.ts",
     "test": "node --max-old-space-size=8192 ./node_modules/vitest/vitest.mjs run",
     "lint:no-sync-context-store": "node scripts/lint-no-sync-context-store.mjs",

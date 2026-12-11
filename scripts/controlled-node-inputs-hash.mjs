@@ -95,6 +95,7 @@ export const CONTROLLED_NODE_INPUT_FILES = Object.freeze([
   'scripts/resolve-windows-native-cache-identity.ps1',
   'scripts/restore-package-json-after-pack.mjs',
   'scripts/strip-onnxruntime-gpu.mjs',
+  'scripts/sharp-pack-stage.mjs',
   'scripts/sync-edge-local-panel-assets.mjs',
   'scripts/windows-libwebrtc-sdk-archive.ps1',
   'scripts/windows-sign-release-artifact.ps1',
