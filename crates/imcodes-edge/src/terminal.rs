@@ -1567,7 +1567,6 @@ struct UnixTargetUser {
     gid: libc::gid_t,
     supplementary_gids: Vec<libc::gid_t>,
     home_dir: String,
-    effective_home: String,
     login_shell: String,
 }
 
@@ -1726,41 +1725,22 @@ fn unix_path_allows_enter(
 }
 
 #[cfg(unix)]
-fn resolve_user_accessible_home_with(
+fn resolve_user_home_dir(
     home_dir: &str,
     uid: libc::uid_t,
     gid: libc::gid_t,
     supplementary_gids: &[libc::gid_t],
-    fallbacks: &[std::path::PathBuf],
 ) -> Result<String, (&'static str, String)> {
     let trimmed = home_dir.trim();
-    if !trimmed.is_empty() && unix_path_allows_enter(Path::new(trimmed), uid, gid, supplementary_gids) {
-        return Ok(trimmed.to_string());
+    if trimmed.is_empty()
+        || !unix_path_allows_enter(Path::new(trimmed), uid, gid, supplementary_gids)
+    {
+        return Err((
+            "spawn_failed",
+            format!("bound user home directory '{home_dir}' is missing or inaccessible"),
+        ));
     }
-    for candidate in fallbacks {
-        if unix_path_allows_enter(candidate, uid, gid, supplementary_gids) {
-            return Ok(candidate.to_string_lossy().into_owned());
-        }
-    }
-    Err((
-        "spawn_failed",
-        format!("bound user home directory '{home_dir}' and fallback directories are inaccessible"),
-    ))
-}
-
-#[cfg(unix)]
-fn resolve_user_accessible_home(
-    home_dir: &str,
-    uid: libc::uid_t,
-    gid: libc::gid_t,
-    supplementary_gids: &[libc::gid_t],
-) -> Result<String, (&'static str, String)> {
-    let fallbacks = [
-        std::env::temp_dir(),
-        std::path::PathBuf::from("/tmp"),
-        std::path::PathBuf::from("/"),
-    ];
-    resolve_user_accessible_home_with(home_dir, uid, gid, supplementary_gids, &fallbacks)
+    Ok(trimmed.to_string())
 }
 
 #[cfg(unix)]
@@ -1812,15 +1792,15 @@ fn lookup_unix_user(username: &str) -> Result<UnixTargetUser, (&'static str, Str
         let pw = unsafe { &*result };
         validate_non_root_target_uid(username, pw.pw_uid)?;
         let supplementary_gids = resolve_supplementary_gids(&c_name, pw.pw_gid)?;
-        let home_dir = if pw.pw_dir.is_null() {
+        let raw_home = if pw.pw_dir.is_null() {
             String::new()
         } else {
             unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) }
                 .to_string_lossy()
                 .into_owned()
         };
-        let effective_home =
-            resolve_user_accessible_home(&home_dir, pw.pw_uid, pw.pw_gid, &supplementary_gids)?;
+        let home_dir =
+            resolve_user_home_dir(&raw_home, pw.pw_uid, pw.pw_gid, &supplementary_gids)?;
         let login_shell = if pw.pw_shell.is_null() {
             String::new()
         } else {
@@ -1834,7 +1814,6 @@ fn lookup_unix_user(username: &str) -> Result<UnixTargetUser, (&'static str, Str
             gid: pw.pw_gid,
             supplementary_gids,
             home_dir,
-            effective_home,
             login_shell,
         });
     }
@@ -1847,7 +1826,7 @@ fn resolve_target_user_cwd(
 ) -> Result<String, (&'static str, String)> {
     match explicit_cwd {
         Some(dir) => Ok(dir),
-        None => resolve_user_accessible_home(
+        None => resolve_user_home_dir(
             &target_user.home_dir,
             target_user.uid,
             target_user.gid,
@@ -1862,7 +1841,7 @@ fn build_target_user_env<'a>(
     shell_executable: &'a str,
 ) -> [(&'static str, &'a str); 4] {
     [
-        ("HOME", user.effective_home.as_str()),
+        ("HOME", user.home_dir.as_str()),
         ("USER", user.username.as_str()),
         ("LOGNAME", user.username.as_str()),
         ("SHELL", shell_executable),
@@ -4747,7 +4726,6 @@ mod tests {
             gid: 1000,
             supplementary_gids: vec![1000, 27],
             home_dir: "/home/ai".to_string(),
-            effective_home: "/home/ai".to_string(),
             login_shell: "/bin/sh".to_string(),
         };
         let resolved_default = resolve_shell_spec_for_user("default", Some(&fake_target)).unwrap();
@@ -4760,7 +4738,6 @@ mod tests {
             gid: 1000,
             supplementary_gids: vec![1000],
             home_dir: "/home/ai".to_string(),
-            effective_home: "/home/ai".to_string(),
             login_shell: "/nonexistent/custom/shell_xyz".to_string(),
         };
         let resolved_fallback =
@@ -4778,94 +4755,82 @@ mod tests {
             Some(&fake_missing_shell)
         );
 
+        // Use the actual current process UID/GID and private temp dir so the fixture
+        // never assumes UID 1000 or public /tmp permissions (e.g. 0700 private TMPDIR).
         use std::os::unix::fs::PermissionsExt;
-        let base_tmp = std::env::temp_dir().join(format!(
-            "imcodes-bound-user-home-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base_tmp);
+        let current_uid = unsafe { libc::geteuid() };
+        let current_gid = unsafe { libc::getegid() };
+        let (fixture_uid, fixture_gid, base_tmp) = if current_uid == 0 {
+            let root_tmp = std::path::PathBuf::from(format!(
+                "/tmp/imcodes-bound-user-home-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root_tmp);
+            std::fs::create_dir_all(&root_tmp).unwrap();
+            std::fs::set_permissions(&root_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            (1000 as libc::uid_t, 1000 as libc::gid_t, root_tmp)
+        } else {
+            let user_tmp = std::env::temp_dir().join(format!(
+                "imcodes-bound-user-home-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&user_tmp);
+            std::fs::create_dir_all(&user_tmp).unwrap();
+            (current_uid, current_gid, user_tmp)
+        };
         let ok_home = base_tmp.join("ok-home");
         let blocked_home = base_tmp.join("blocked-home");
-        let fallback_dir = base_tmp.join("safe-fallback");
         std::fs::create_dir_all(&ok_home).unwrap();
         std::fs::create_dir_all(&blocked_home).unwrap();
-        std::fs::create_dir_all(&fallback_dir).unwrap();
-        std::fs::set_permissions(&base_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&ok_home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&ok_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if current_uid == 0 {
+            let c_ok = std::ffi::CString::new(ok_home.to_string_lossy().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::chown(c_ok.as_ptr(), fixture_uid, fixture_gid) }, 0);
+        }
         std::fs::set_permissions(&blocked_home, std::fs::Permissions::from_mode(0o000)).unwrap();
-        std::fs::set_permissions(&fallback_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let ok_home_str = ok_home.to_string_lossy().into_owned();
         let blocked_home_str = blocked_home.to_string_lossy().into_owned();
-        let fallback_str = fallback_dir.to_string_lossy().into_owned();
 
-        // Accessible home is chosen directly.
+        // Accessible private user home succeeds and preserves user's own HOME/cwd.
         assert_eq!(
-            resolve_user_accessible_home_with(
-                &ok_home_str,
-                1000,
-                1000,
-                &[1000],
-                std::slice::from_ref(&fallback_dir),
-            )
-            .unwrap(),
+            resolve_user_home_dir(&ok_home_str, fixture_uid, fixture_gid, &[fixture_gid]).unwrap(),
             ok_home_str
         );
-        // Missing or inaccessible home falls back cleanly instead of inheriting root's HOME/cwd.
+        // Another non-root UID cannot enter 0700 ok_home.
         assert_eq!(
-            resolve_user_accessible_home_with(
-                "/nonexistent_imcodes_home_xyz",
-                1000,
-                1000,
-                &[1000],
-                std::slice::from_ref(&fallback_dir),
-            )
-            .unwrap(),
-            fallback_str
+            resolve_user_home_dir(&ok_home_str, fixture_uid + 1, fixture_gid + 1, &[])
+                .unwrap_err()
+                .0,
+            "spawn_failed"
         );
-        assert_eq!(
-            resolve_user_accessible_home_with(
-                "",
-                1000,
-                1000,
-                &[1000],
-                std::slice::from_ref(&fallback_dir),
-            )
-            .unwrap(),
-            fallback_str
-        );
-        assert_eq!(
-            resolve_user_accessible_home_with(
-                &blocked_home_str,
-                1000,
-                1000,
-                &[1000],
-                std::slice::from_ref(&fallback_dir),
-            )
-            .unwrap(),
-            fallback_str
-        );
+        // Missing, empty, or inaccessible home MUST fail closed (never use shared /tmp as HOME).
+        for bad_home in ["/nonexistent_imcodes_home_xyz", "", "   ", &blocked_home_str] {
+            let err = resolve_user_home_dir(bad_home, fixture_uid, fixture_gid, &[fixture_gid])
+                .unwrap_err();
+            assert_eq!(err.0, "spawn_failed", "expected spawn_failed for {bad_home:?}");
+        }
 
-        let target_with_missing_home = UnixTargetUser {
+        let target_with_home = UnixTargetUser {
             username: "ai".to_string(),
-            uid: 1000,
-            gid: 1000,
-            supplementary_gids: vec![1000],
-            home_dir: "/nonexistent_imcodes_home_xyz".to_string(),
-            effective_home: fallback_str.clone(),
+            uid: fixture_uid,
+            gid: fixture_gid,
+            supplementary_gids: vec![fixture_gid],
+            home_dir: ok_home_str.clone(),
             login_shell: "/bin/bash".to_string(),
         };
-        let resolved_cwd = resolve_target_user_cwd(None, &target_with_missing_home).unwrap();
-        assert!(!resolved_cwd.is_empty());
-        assert_ne!(resolved_cwd, "/nonexistent_imcodes_home_xyz");
         assert_eq!(
-            resolve_target_user_cwd(Some("/tmp".to_string()), &target_with_missing_home).unwrap(),
+            resolve_target_user_cwd(None, &target_with_home).unwrap(),
+            ok_home_str
+        );
+        assert_eq!(
+            resolve_target_user_cwd(Some("/tmp".to_string()), &target_with_home).unwrap(),
             "/tmp"
         );
         assert_eq!(
-            build_target_user_env(&target_with_missing_home, "/bin/bash"),
+            build_target_user_env(&target_with_home, "/bin/bash"),
             [
-                ("HOME", fallback_str.as_str()),
+                ("HOME", ok_home_str.as_str()),
                 ("USER", "ai"),
                 ("LOGNAME", "ai"),
                 ("SHELL", "/bin/bash"),
@@ -4998,69 +4963,97 @@ mod tests {
                 .unwrap()
                 .to_string();
             if username != "root" {
-                let expected = lookup_unix_user(&username).unwrap();
-                assert!(
-                    expected.supplementary_gids.contains(&expected.gid),
-                    "supplementary_gids must include primary gid"
-                );
                 let mut valid_mgr = MachineTerminalManager::with_bound_user(Some(username.clone()));
                 valid_mgr.simulate_root = true;
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 let (_auth_tx, auth_rx) = watch::channel(true);
-                let expected_clone = expected.clone();
-                valid_mgr
-                    .open_with_spawner(
-                        json!({
-                            "type": "machine.terminal.open",
-                            "terminalId": "valid-user-term",
-                            "cols": 80,
-                            "rows": 24,
-                        }),
-                        tx,
-                        auth_rx,
-                        Box::new(move |spec, cwd, _, _| {
-                            assert_eq!(spec.target_user.as_ref(), Some(&expected_clone));
-                            assert_eq!(cwd, Some(expected_clone.effective_home.as_str()));
-                            let (r_tx, r_rx) = mpsc::channel::<Vec<u8>>(1);
-                            drop(r_tx);
-                            struct ImmediateReader(mpsc::Receiver<Vec<u8>>);
-                            impl std::io::Read for ImmediateReader {
-                                fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                                    match self.0.blocking_recv() {
-                                        Some(_) => Ok(0),
-                                        None => Ok(0),
+                match lookup_unix_user(&username) {
+                    Ok(expected) => {
+                        assert!(
+                            expected.supplementary_gids.contains(&expected.gid),
+                            "supplementary_gids must include primary gid"
+                        );
+                        let expected_clone = expected.clone();
+                        valid_mgr
+                            .open_with_spawner(
+                                json!({
+                                    "type": "machine.terminal.open",
+                                    "terminalId": "valid-user-term",
+                                    "cols": 80,
+                                    "rows": 24,
+                                }),
+                                tx,
+                                auth_rx,
+                                Box::new(move |spec, cwd, _, _| {
+                                    assert_eq!(spec.target_user.as_ref(), Some(&expected_clone));
+                                    assert_eq!(cwd, Some(expected_clone.home_dir.as_str()));
+                                    let (r_tx, r_rx) = mpsc::channel::<Vec<u8>>(1);
+                                    drop(r_tx);
+                                    struct ImmediateReader(mpsc::Receiver<Vec<u8>>);
+                                    impl std::io::Read for ImmediateReader {
+                                        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                                            match self.0.blocking_recv() {
+                                                Some(_) => Ok(0),
+                                                None => Ok(0),
+                                            }
+                                        }
                                     }
-                                }
-                            }
-                            struct ImmediateWaiter;
-                            impl ChildWaiter for ImmediateWaiter {
-                                fn wait(&mut self) -> ExitStatusInfo {
-                                    ExitStatusInfo {
-                                        exit_code: Some(0),
-                                        signal: None,
+                                    struct ImmediateWaiter;
+                                    impl ChildWaiter for ImmediateWaiter {
+                                        fn wait(&mut self) -> ExitStatusInfo {
+                                            ExitStatusInfo {
+                                                exit_code: Some(0),
+                                                signal: None,
+                                            }
+                                        }
                                     }
-                                }
-                            }
-                            struct NoopKiller;
-                            impl ChildKiller for NoopKiller {
-                                fn kill(self: Box<Self>, _resizer: &PtyResizer) {}
-                            }
-                            Ok(SpawnedPty {
-                                pid: None,
-                                reader: Some(Box::new(ImmediateReader(r_rx))),
-                                writer: Some(Box::new(std::io::sink())),
-                                waiter: Some(Box::new(ImmediateWaiter)),
-                                killer: Some(Box::new(NoopKiller)),
-                                resizer: Arc::new(PtyResizer::noop()),
-                            })
-                        }),
-                    )
-                    .await;
-                let opened = recv_until(&mut rx, |m| {
-                    m["type"] == "machine.terminal.opened" && m["terminalId"] == "valid-user-term"
-                })
-                .await;
-                assert_eq!(opened["type"], "machine.terminal.opened");
+                                    struct NoopKiller;
+                                    impl ChildKiller for NoopKiller {
+                                        fn kill(self: Box<Self>, _resizer: &PtyResizer) {}
+                                    }
+                                    Ok(SpawnedPty {
+                                        pid: None,
+                                        reader: Some(Box::new(ImmediateReader(r_rx))),
+                                        writer: Some(Box::new(std::io::sink())),
+                                        waiter: Some(Box::new(ImmediateWaiter)),
+                                        killer: Some(Box::new(NoopKiller)),
+                                        resizer: Arc::new(PtyResizer::noop()),
+                                    })
+                                }),
+                            )
+                            .await;
+                        let opened = recv_until(&mut rx, |m| {
+                            m["type"] == "machine.terminal.opened"
+                                && m["terminalId"] == "valid-user-term"
+                        })
+                        .await;
+                        assert_eq!(opened["type"], "machine.terminal.opened");
+                    }
+                    Err((code, _)) => {
+                        assert_eq!(code, "spawn_failed");
+                        valid_mgr
+                            .open_with_spawner(
+                                json!({
+                                    "type": "machine.terminal.open",
+                                    "terminalId": "missing-home-user-term",
+                                    "cols": 80,
+                                    "rows": 24,
+                                }),
+                                tx,
+                                auth_rx,
+                                Box::new(|_, _, _, _| {
+                                    Err(("spawn_failed", "should not spawn without valid home".into()))
+                                }),
+                            )
+                            .await;
+                        let err = recv_until(&mut rx, |m| {
+                            m["type"] == "machine.terminal.error"
+                                && m["terminalId"] == "missing-home-user-term"
+                        })
+                        .await;
+                        assert_eq!(err["code"], "spawn_failed");
+                    }
+                }
             }
         }
     }
@@ -5119,8 +5112,12 @@ mod tests {
             assert!(err.is_err());
             assert_eq!(err.err().unwrap().0, "spawn_failed");
         } else {
-            // If running in a privileged root test container, verify real root -> bound_user drop.
-            let candidate = ["nobody", "daemon"]
+            // If running in a privileged root test container, verify real root -> bound_user drop
+            // (and verify a user with missing home like `nobody` -> /nonexistent fails closed).
+            if let Err((code, _)) = lookup_unix_user("nobody") {
+                assert_eq!(code, "spawn_failed");
+            }
+            let candidate = ["daemon", "bin", "sys", "www-data", "games"]
                 .into_iter()
                 .find_map(|u| lookup_unix_user(u).ok());
             if let Some(target) = candidate {
@@ -5162,7 +5159,7 @@ mod tests {
                 .await;
                 assert_eq!(opened["type"], "machine.terminal.opened");
 
-                let cmd_str = "id -u; id -g; id -G; stat -c '%u:%g' \"$(tty)\"; printf '%s|%s\\n' \"$HOME\" \"$USER\"; exit 0\n";
+                let cmd_str = "id -u; id -g; id -G; (stat -c '%u:%g' \"$(tty)\" 2>/dev/null || stat -f '%u:%g' \"$(tty)\"); printf '%s|%s\\n' \"$HOME\" \"$USER\"; exit 0\n";
                 let encoded = BASE64.encode(cmd_str.as_bytes());
                 mgr.dispatch(
                     "machine.terminal.input",
@@ -5202,7 +5199,7 @@ mod tests {
                 assert!(collected.contains(&format!("{}", target.uid)), "output: {collected}");
                 assert!(collected.contains(&format!("{}:{}", target.uid, target.gid)), "output: {collected}");
                 assert!(
-                    collected.contains(&format!("{}|{}", target.effective_home, target.username)),
+                    collected.contains(&format!("{}|{}", target.home_dir, target.username)),
                     "output: {collected}"
                 );
             }
