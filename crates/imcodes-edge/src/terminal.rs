@@ -2349,6 +2349,13 @@ mod platform_pty {
                 let _ = guard.take();
             }
         }
+
+        #[cfg(test)]
+        pub fn noop() -> Self {
+            Self {
+                hpcon: std::sync::Mutex::new(None),
+            }
+        }
     }
 
     #[derive(Copy, Clone, Debug)]
@@ -4172,7 +4179,8 @@ mod tests {
 
         let mut saw_a_backpressure = false;
         let mut saw_b_exit = false;
-        let mut buffered_frames_for_a = 0usize;
+        let mut buffered_bytes_for_a = 0usize;
+        let mut retained_a_frames = Vec::new();
         let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !(saw_a_backpressure && saw_b_exit) {
             let frame = tokio::time::timeout_at(drain_deadline, frame_rx.recv())
@@ -4180,7 +4188,15 @@ mod tests {
                 .expect("timed out waiting for backpressure error and ctrl-b exit")
                 .expect("frame_rx closed");
             if frame.payload["type"] == "machine.terminal.output" && frame.payload["terminalId"] == "flood-a" {
-                buffered_frames_for_a += 1;
+                let raw = BASE64
+                    .decode(
+                        frame.payload["data"]
+                            .as_str()
+                            .expect("flood-a output data must be a base64 string"),
+                    )
+                    .expect("flood-a output data must be valid base64");
+                buffered_bytes_for_a += raw.len();
+                retained_a_frames.push(frame);
             } else if frame.payload["type"] == "machine.terminal.error"
                 && frame.payload["terminalId"] == "flood-a"
                 && frame.payload["code"] == "output_backpressure"
@@ -4192,10 +4208,15 @@ mod tests {
                 saw_b_exit = true;
             }
         }
+        drop(retained_a_frames);
         assert!(saw_a_backpressure);
         assert!(saw_b_exit);
         // Output for flood-a was bounded by session_limit (2048 bytes) instead of queuing all 500 lines
-        assert!(buffered_frames_for_a <= 8, "expected bounded output frames, got {buffered_frames_for_a}");
+        // (may be 0 if a single read chunk > 2048 bytes hits the limit immediately).
+        assert!(
+            buffered_bytes_for_a <= 2048,
+            "expected bounded output bytes <= 2048, got {buffered_bytes_for_a}"
+        );
 
         drop(cmd_tx);
         host_task.await.unwrap();
