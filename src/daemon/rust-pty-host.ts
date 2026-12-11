@@ -61,6 +61,7 @@ export interface RustPtyHostOptions {
   maxSessions?: number;
   replayMaxBytes?: number;
   disableAutoResolve?: boolean;
+  openTimeoutMs?: number;
   closeWaitMs?: number;
   maxPendingStdinBytes?: number;
   probeBinary?: (binPath: string) => boolean;
@@ -83,6 +84,8 @@ interface PtySessionState {
   sessionName: string;
   ptyId: string;
   generation: number;
+  openRequestId?: string;
+  openOutcomeResolved?: boolean;
   alive: boolean;
   opening: boolean;
   closing: boolean;
@@ -309,6 +312,7 @@ export class RustPtyHost {
   private readonly disableAutoResolve: boolean;
   private readonly maxSessions: number;
   private readonly replayMaxBytes: number;
+  private readonly openTimeoutMs: number;
   private readonly closeWaitMs: number;
   private readonly maxPendingStdinBytes: number;
   private readonly probeBinary?: (binPath: string) => boolean;
@@ -343,6 +347,7 @@ export class RustPtyHost {
     this.disableAutoResolve = Boolean(options.disableAutoResolve);
     this.maxSessions = options.maxSessions ?? RUST_PTY_DEFAULT_MAX_SESSIONS;
     this.replayMaxBytes = options.replayMaxBytes ?? RUST_PTY_REPLAY_MAX_BYTES;
+    this.openTimeoutMs = options.openTimeoutMs ?? RUST_PTY_OPEN_TIMEOUT_MS;
     this.closeWaitMs = options.closeWaitMs ?? RUST_PTY_CLOSE_WAIT_MS;
     this.maxPendingStdinBytes = Math.max(1024, options.maxPendingStdinBytes ?? RUST_PTY_STDIN_HIGH_WATER_BYTES);
     this.probeBinary = options.probeBinary;
@@ -474,10 +479,13 @@ export class RustPtyHost {
     this.replays.set(sessionName, replay);
 
     const { ptyId, generation } = this.mintPtyId(sessionName);
+    const requestId = `open-${this.nextRequestSeq++}`;
     const state: PtySessionState = {
       sessionName,
       ptyId,
       generation,
+      openRequestId: requestId,
+      openOutcomeResolved: false,
       alive: false,
       opening: true,
       closing: false,
@@ -495,7 +503,6 @@ export class RustPtyHost {
     this.sessions.set(sessionName, state);
     this.ptyIdToSession.set(ptyId, state);
 
-    const requestId = `open-${this.nextRequestSeq++}`;
     return await new Promise<PtySessionMeta>((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         this.pendingOpens.delete(ptyId);
@@ -513,7 +520,7 @@ export class RustPtyHost {
           // closingBySession remains armed until exit or host shutdown
         }
         rejectPromise(new Error(`RustPtyHost open timed out for ${sessionName}`));
-      }, RUST_PTY_OPEN_TIMEOUT_MS);
+      }, this.openTimeoutMs);
 
       this.pendingOpens.set(ptyId, {
         resolve: resolvePromise,
@@ -921,7 +928,9 @@ export class RustPtyHost {
     const state = this.ptyIdToSession.get(ptyId);
 
     if (type === 'machine.terminal.opened') {
-      if (!state || state.closing || this.sessions.get(state.sessionName) !== state) {
+      if (!state) return;
+      state.openOutcomeResolved = true;
+      if (state.closing || this.sessions.get(state.sessionName) !== state) {
         return;
       }
       state.opening = false;
@@ -976,6 +985,7 @@ export class RustPtyHost {
 
     if (type === 'machine.terminal.exit') {
       if (!state) return;
+      state.openOutcomeResolved = true;
       const exitInfo: PtySessionExitInfo = {
         sessionName: state.sessionName,
         ...(typeof msg.exitCode === 'number' ? { exitCode: msg.exitCode } : {}),
@@ -1013,18 +1023,22 @@ export class RustPtyHost {
     if (type === 'machine.terminal.error') {
       const code = typeof msg.code === 'string' ? msg.code : 'pty_error';
       const errMsg = typeof msg.message === 'string' ? msg.message : code;
+      const reqId = typeof msg.requestId === 'string' ? msg.requestId : undefined;
       if (!state) return;
 
+      const matchesOpenRequest = Boolean(!state.openOutcomeResolved && reqId && state.openRequestId && reqId === state.openRequestId);
       const pending = this.pendingOpens.get(ptyId);
       if (pending) {
         clearTimeout(pending.timer);
         this.pendingOpens.delete(ptyId);
+        state.openOutcomeResolved = true;
         this.cleanupPtyState(state);
         pending.reject(new Error(`${code}: ${errMsg}`));
         return;
       }
 
-      if (state.closing && (code === 'not_found' || (state.opening && !state.alive))) {
+      if (state.closing && (matchesOpenRequest || (!state.openOutcomeResolved && code === 'not_found'))) {
+        state.openOutcomeResolved = true;
         const waiters = this.pendingCloses.get(ptyId);
         if (waiters) {
           this.pendingCloses.delete(ptyId);
@@ -1134,6 +1148,8 @@ export class RustPtyHost {
       for (const state of toReopen) {
         if (this.sessions.get(state.sessionName) !== state || state.closing) continue;
         const requestId = `reopen-${this.nextRequestSeq++}`;
+        state.openRequestId = requestId;
+        state.openOutcomeResolved = false;
         const timer = setTimeout(() => {
           this.pendingOpens.delete(state.ptyId);
           this.markClosing(state);

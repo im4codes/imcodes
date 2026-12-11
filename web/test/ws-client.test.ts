@@ -4221,4 +4221,39 @@ describe('WsClient', () => {
     unsub();
     client.disconnect();
   });
+
+  it('flushes pending staggered terminal.subscribe BEFORE terminal.snapshot_request on multi-window reconnect (P0 #2)', async () => {
+    const client = await connectClient();
+    vi.useFakeTimers();
+    try {
+      client.subscribeTerminal('deck_reconn_1', true);
+      client.subscribeTerminal('deck_reconn_2', true);
+      client.subscribeTerminal('deck_reconn_3', true);
+      await vi.advanceTimersByTimeAsync(200);
+
+      // Simulate socket drop + reconnect
+      lastWs!.emit('close', { code: 1006, reason: 'network_drop' });
+      await vi.advanceTimersByTimeAsync(2_000);
+      lastWs!.emit('open');
+      lastWs!.send.mockClear();
+
+      // Reconnecting views immediately ask for snapshots (governed by 60ms stagger vs 90ms subscribe stagger)
+      client.sendSnapshotRequest('deck_reconn_1');
+      client.sendSnapshotRequest('deck_reconn_2');
+      client.sendSnapshotRequest('deck_reconn_3');
+      await vi.advanceTimersByTimeAsync(300);
+
+      const sent = lastWs!.send.mock.calls.map((c) => JSON.parse(c[0] as string) as { type: string; session?: string; sessionName?: string; raw?: boolean });
+      for (const s of ['deck_reconn_1', 'deck_reconn_2', 'deck_reconn_3']) {
+        const subIdx = sent.findIndex((m) => m.type === 'terminal.subscribe' && m.session === s && m.raw === true);
+        const snapIdx = sent.findIndex((m) => m.type === 'terminal.snapshot_request' && m.sessionName === s);
+        expect(subIdx).toBeGreaterThan(-1);
+        expect(snapIdx).toBeGreaterThan(subIdx);
+      }
+
+      client.disconnect();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

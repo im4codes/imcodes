@@ -32,7 +32,7 @@ describe('controlled-node executable release wiring', () => {
   it('packs the versioned, already-tested npm release before publishing without duplicate lifecycle tests', () => {
     const workflow = readFileSync('.github/workflows/ci.yml', 'utf8');
     const setVersion = workflow.indexOf('npm version ${{ needs.release_version.outputs.app_version }} --no-git-tag-version');
-    const build = workflow.indexOf('- run: npm run build', setVersion);
+    const build = workflow.indexOf('run: npm run build', setVersion);
     const pack = workflow.indexOf('npm pack --pack-destination "$RUNNER_TEMP"');
     const publish = workflow.indexOf('npm publish "$PACKAGE_TARBALL" "${PUBLISH_ARGS[@]}" --provenance --ignore-scripts');
     expect([setVersion, build, pack, publish].every((position) => position >= 0)).toBe(true);
@@ -2266,6 +2266,138 @@ process.stdout.write(res);
         expectedCommit: commit,
       })).rejects.toThrow(/invalid_provenance_manifest_entry/);
       writeFileSync(provPath, origProv);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('gates publish job safely across changed, unchanged (skipped controlled-node-edge-executables), failure, and cancelled states and bundles edge helpers via both paths', () => {
+    const workflowText = readFileSync('.github/workflows/ci.yml', 'utf8');
+    const parsed = parseYaml(workflowText) as {
+      jobs: {
+        publish: {
+          if: string;
+          needs: string[];
+          steps: Array<{ name?: string; if?: string; uses?: string; run?: string; with?: Record<string, string> }>;
+        };
+      };
+    };
+
+    const publish = parsed.jobs.publish;
+    expect(publish.needs).toContain('controlled-node-edge-executables');
+    expect(publish.needs).toContain('release_version');
+    expect(publish.if).toContain('!cancelled()');
+
+    // Evaluate the GitHub Actions expression grammar of publish.if directly across all state combinations
+    const requiredSuccessNeeds = publish.needs.filter((n) => n !== 'controlled-node-edge-executables');
+    const evalPublishIf = (ctx: {
+      cancelled: boolean;
+      ref: string;
+      controlledNodeChanged: 'true' | 'false';
+      edgeResult: 'success' | 'skipped' | 'failure' | 'cancelled';
+      needOverrides?: Record<string, 'success' | 'failure' | 'skipped' | 'cancelled'>;
+    }): boolean => {
+      if (ctx.cancelled) return false;
+      const onReleaseBranch =
+        ctx.ref === 'refs/heads/master' || ctx.ref === 'refs/heads/main' || ctx.ref === 'refs/heads/dev';
+      if (!onReleaseBranch) return false;
+      for (const need of requiredSuccessNeeds) {
+        const res = ctx.needOverrides?.[need] ?? 'success';
+        if (res !== 'success') return false;
+      }
+      if (ctx.edgeResult === 'success') return true;
+      return ctx.controlledNodeChanged === 'false' && ctx.edgeResult === 'skipped';
+    };
+
+    // Spot-check that the actual YAML condition explicitly mentions every required gate & !cancelled()
+    for (const need of requiredSuccessNeeds) {
+      expect(publish.if).toContain(`needs.${need}.result == 'success'`);
+    }
+    expect(publish.if).toContain(
+      "needs.controlled-node-edge-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-edge-executables.result == 'skipped')",
+    );
+
+    // 1. Unchanged controlled-node -> edge job skipped -> publish STILL runs!
+    expect(evalPublishIf({
+      cancelled: false,
+      ref: 'refs/heads/dev',
+      controlledNodeChanged: 'false',
+      edgeResult: 'skipped',
+    })).toBe(true);
+
+    // 2. Changed controlled-node -> edge job succeeded -> publish runs!
+    expect(evalPublishIf({
+      cancelled: false,
+      ref: 'refs/heads/main',
+      controlledNodeChanged: 'true',
+      edgeResult: 'success',
+    })).toBe(true);
+
+    // 3. Required gate failure or cancellation blocks publish
+    expect(evalPublishIf({
+      cancelled: false,
+      ref: 'refs/heads/dev',
+      controlledNodeChanged: 'false',
+      edgeResult: 'skipped',
+      needOverrides: { 'unit-tests': 'failure' },
+    })).toBe(false);
+    expect(evalPublishIf({
+      cancelled: true,
+      ref: 'refs/heads/dev',
+      controlledNodeChanged: 'false',
+      edgeResult: 'skipped',
+    })).toBe(false);
+    expect(evalPublishIf({
+      cancelled: false,
+      ref: 'refs/heads/dev',
+      controlledNodeChanged: 'true',
+      edgeResult: 'skipped',
+    })).toBe(false);
+
+    // Both artifact staging steps are wired cleanly
+    const downloadStep = publish.steps.find((s) => s.name === 'Download built edge PTY helpers');
+    const restoreStep = publish.steps.find((s) => s.name === 'Restore cached edge PTY helpers');
+    expect(downloadStep?.if).toContain("controlled_node_changed == 'true'");
+    expect(downloadStep?.with?.pattern).toBe('controlled-node-edge-*');
+    expect(downloadStep?.with?.path).toBe('dist-edge-helpers');
+    expect(restoreStep?.if).toContain("controlled_node_changed == 'false'");
+    expect(restoreStep?.run).toContain('controlled-node-image-bundle.mjs restore');
+    expect(restoreStep?.run).toContain('--artifacts-dir dist-edge-helpers');
+
+    // Verify scripts/copy-edge-helper.mjs stages all 4 targets when present and fails closed if incomplete
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'imcodes-copy-edge-helper-'));
+    try {
+      const stageDir = join(tmpRoot, 'dist-edge-helpers');
+      const outDir = join(tmpRoot, 'out-edge-helper');
+      mkdirSync(stageDir, { recursive: true });
+      for (const name of ['imcodes-edge-linux', 'imcodes-edge-linux-arm64', 'imcodes-edge-macos', 'imcodes-edge.exe']) {
+        writeFileSync(join(stageDir, name), `#!/bin/sh\necho "--pty-host ${name}"\n`, 'utf8');
+      }
+      execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
+        env: {
+          ...process.env,
+          IMCODES_EDGE_HELPER_SOURCE: stageDir,
+          IMCODES_EDGE_HELPER_DEST: outDir,
+          IMCODES_REQUIRE_EDGE_HELPER: '1',
+        },
+        stdio: 'pipe',
+      });
+      expect(existsSync(join(outDir, 'linux-x64', 'imcodes-edge'))).toBe(true);
+      expect(existsSync(join(outDir, 'linux-arm64', 'imcodes-edge'))).toBe(true);
+      expect(existsSync(join(outDir, 'darwin-universal', 'imcodes-edge'))).toBe(true);
+      expect(existsSync(join(outDir, 'win32-x64', 'imcodes-edge.exe'))).toBe(true);
+
+      // Missing target fails closed when IMCODES_REQUIRE_EDGE_HELPER=1
+      rmSync(join(stageDir, 'imcodes-edge-linux-arm64'));
+      expect(() => execFileSync(process.execPath, ['scripts/copy-edge-helper.mjs'], {
+        env: {
+          ...process.env,
+          IMCODES_EDGE_HELPER_SOURCE: stageDir,
+          IMCODES_EDGE_HELPER_DEST: outDir,
+          IMCODES_REQUIRE_EDGE_HELPER: '1',
+        },
+        stdio: 'pipe',
+      })).toThrow();
     } finally {
       rmSync(tmpRoot, { recursive: true, force: true });
     }

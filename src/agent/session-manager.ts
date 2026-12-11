@@ -1146,8 +1146,13 @@ export async function restartSession(record: SessionRecord): Promise<boolean> {
   // terminal subscription is still alive. Rebind its pipe immediately after
   // the replacement pane is created so output and input resume in-place.
   try {
-    const { terminalStreamer } = await import('../daemon/terminal-streamer.js');
-    await terminalStreamer.rebindSession(effectiveRecord.name);
+    const ch = await import('../daemon/command-handler.js');
+    if (typeof ch.rebindActiveTerminalSubscription === 'function') {
+      await ch.rebindActiveTerminalSubscription(effectiveRecord.name);
+    } else {
+      const { terminalStreamer } = await import('../daemon/terminal-streamer.js');
+      await terminalStreamer.rebindSession(effectiveRecord.name);
+    }
   } catch (error) {
     logger.warn({ session: effectiveRecord.name, error }, 'Terminal stream rebind after restart failed');
   }
@@ -1270,6 +1275,9 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
       updatedAt: now,
     };
     upsertSession(updated);
+    void import('../daemon/command-handler.js')
+      .then((ch) => (typeof ch.rebindActiveTerminalSubscription === 'function' ? ch.rebindActiveTerminalSubscription(record.name) : undefined))
+      .catch(() => {});
     return true;
   }
 
@@ -1305,9 +1313,17 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
       throw markLaunchFailure(record, error);
     }
 
-    // Immediately rebind pipe-pane stream (don't wait for old pipe close + 1s delay)
-    const { terminalStreamer } = await import('../daemon/terminal-streamer.js');
-    void terminalStreamer.rebindSession(record.name);
+    // Immediately rebind active terminal subscription / pipe-pane stream
+    void import('../daemon/command-handler.js')
+      .then(async (ch) => {
+        if (typeof ch.rebindActiveTerminalSubscription === 'function') {
+          await ch.rebindActiveTerminalSubscription(record.name);
+          return;
+        }
+        const { terminalStreamer } = await import('../daemon/terminal-streamer.js');
+        void terminalStreamer.rebindSession(record.name);
+      })
+      .catch(() => {});
 
     const updated: SessionRecord = {
       ...effectiveRecord,
@@ -2007,6 +2023,16 @@ export async function relaunchSessionWithSettings(
   const launchedTransport = targetRuntimeType === RUNTIME_TYPES.TRANSPORT
     ? transportRuntimes.get(record.name)
     : undefined;
+  if (targetRuntimeType !== RUNTIME_TYPES.TRANSPORT) {
+    try {
+      const ch = await import('../daemon/command-handler.js');
+      if (typeof ch.rebindActiveTerminalSubscription === 'function') {
+        await ch.rebindActiveTerminalSubscription(record.name);
+      }
+    } catch {
+      // non-fatal during mock tests or early startup
+    }
+  }
   const launchedRecord = getSession(record.name);
   const launchedRuntimeEpoch = launchedRecord?.runtimeEpoch;
   const launchedSessionInstanceId = launchedRecord?.sessionInstanceId;

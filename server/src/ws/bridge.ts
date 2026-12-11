@@ -3417,6 +3417,8 @@ export class WsBridge {
    * Used to ignore stale async subscribe callbacks when a later subscribe/unsubscribe wins.
    */
   private terminalSubscriptionRevisions = new Map<WebSocket, Map<string, number>>();
+  /** In-flight async ownership/addBrowserSessionSubscription promises keyed by (ws, session). */
+  private pendingTerminalSubscribes = new Map<WebSocket, Map<string, Promise<void>>>();
 
   /**
    * Per-(session, browser) forwarding queues.
@@ -8964,14 +8966,28 @@ export class WsBridge {
         const sessionName = msg.session;
         const rawMode = typeof msg.raw === 'boolean' ? msg.raw : true;
         const revision = this.bumpTerminalSubscriptionRevision(ws, sessionName);
-        void this.verifySessionOwnershipWithSubSessionRetry(sessionName).then((allowed) => {
-          if (!allowed) {
-            logger.warn({ serverId: this.serverId, sessionName }, 'terminal.subscribe: session not owned by this server — rejected');
-            return;
-          }
-          if (!this.isCurrentTerminalSubscriptionRevision(ws, sessionName, revision)) return;
-          this.addBrowserSessionSubscription(ws, sessionName, rawMode, raw, revision);
-        });
+        let socketPendingSubs = this.pendingTerminalSubscribes.get(ws);
+        if (!socketPendingSubs) {
+          socketPendingSubs = new Map();
+          this.pendingTerminalSubscribes.set(ws, socketPendingSubs);
+        }
+        const subPromise = this.verifySessionOwnershipWithSubSessionRetry(sessionName)
+          .then((allowed) => {
+            if (!allowed) {
+              logger.warn({ serverId: this.serverId, sessionName }, 'terminal.subscribe: session not owned by this server — rejected');
+              return;
+            }
+            if (!this.isCurrentTerminalSubscriptionRevision(ws, sessionName, revision)) return;
+            this.addBrowserSessionSubscription(ws, sessionName, rawMode, raw, revision);
+          })
+          .finally(() => {
+            const currentMap = this.pendingTerminalSubscribes.get(ws);
+            if (currentMap?.get(sessionName) === subPromise) {
+              currentMap.delete(sessionName);
+              if (currentMap.size === 0) this.pendingTerminalSubscribes.delete(ws);
+            }
+          });
+        socketPendingSubs.set(sessionName, subPromise);
         return;
       } else if (msg.type === 'terminal.unsubscribe' && typeof msg.session === 'string') {
         this.removeBrowserSessionSubscription(ws, msg.session);
@@ -8986,7 +9002,12 @@ export class WsBridge {
         const clientRequestId = typeof msg.requestId === 'string' && msg.requestId.trim()
           ? msg.requestId.trim()
           : undefined;
-        void this.verifySessionOwnershipWithSubSessionRetry(sessionName).then((allowed) => {
+        const pendingSub = this.pendingTerminalSubscribes.get(ws)?.get(sessionName);
+        void (async () => {
+          if (pendingSub) {
+            await pendingSub.catch(() => {});
+          }
+          const allowed = await this.verifySessionOwnershipWithSubSessionRetry(sessionName);
           if (!allowed) {
             logger.warn({ serverId: this.serverId, sessionName }, 'terminal.snapshot_request: session not owned by this server — rejected');
             return;
@@ -9009,7 +9030,7 @@ export class WsBridge {
             sessionName,
             requestId: bridgeRequestId,
           }));
-        });
+        })();
         return;
       }
 
@@ -13578,6 +13599,7 @@ export class WsBridge {
     }
     this.browserSubscriptions.delete(ws);
     this.terminalSubscriptionRevisions.delete(ws);
+    this.pendingTerminalSubscribes.delete(ws);
     this.transportSubscriptionRevisions.delete(ws);
     this.transportSubscriptions.delete(ws);
     this.timelineSubscriptions.delete(ws);

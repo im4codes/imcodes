@@ -2171,6 +2171,20 @@ export class WsClient {
   }
 
   private emitSnapshotRequest(session: string): void {
+    // Ensure a live subscription on this socket (pending debounce or stagger queue)
+    // reaches the bridge/daemon BEFORE the snapshot request so no output is lost in
+    // the gap between unicast replay and live raw streaming.
+    const desiredRaw = this.terminalSubscriptions.get(session);
+    if (desiredRaw !== undefined) {
+      const pendingTimer = this.terminalSubscriptionTimers.get(session);
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        this.terminalSubscriptionTimers.delete(session);
+      }
+      if (this.sentTerminalSubscriptions.get(session) !== desiredRaw) {
+        this.flushTerminalSubscription(session);
+      }
+    }
     try {
       this.send({ type: 'terminal.snapshot_request', sessionName: session });
     } catch {

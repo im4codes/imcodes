@@ -246,4 +246,52 @@ describe('WsBridge unicast terminal.raw_replay routing (P0 #2)', () => {
       requestId: 'shr-r1',
     });
   });
+
+  it('orders terminal.subscribe ahead of terminal.snapshot_request even across slow async DB ownership resolution', async () => {
+    const serverId = `srv-order-${Math.random().toString(36).slice(2)}`;
+    const bridge = WsBridge.get(serverId);
+    let releaseFirstLookup!: () => void;
+    const firstLookupBarrier = new Promise<void>((res) => { releaseFirstLookup = res; });
+    let lookupCalls = 0;
+    const slowDb = {
+      queryOne: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('FROM servers')) {
+          return { token_hash: 'valid-hash', owner_status: 'active', user_id: 'owner-1' };
+        }
+        if (sql.includes('FROM sessions') && Array.isArray(params)) {
+          lookupCalls += 1;
+          if (lookupCalls === 1) await firstLookupBarrier;
+          return { name: String(params[1] ?? ''), state: 'idle', agent_type: 'shell', runtime_type: 'process' };
+        }
+        return null;
+      },
+      query: async () => [],
+      execute: async () => ({ changes: 1 }),
+      exec: async () => {},
+      close: () => {},
+    } as unknown as import('../src/db/client.js').Database;
+
+    const daemonWs = new MockWs();
+    bridge.handleDaemonConnection(daemonWs as never, slowDb, {} as never);
+    daemonWs.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'valid-token' }));
+    await flush();
+
+    const browserWs = new MockWs();
+    bridge.handleBrowserConnection(browserWs as never, 'owner-1', slowDb);
+    daemonWs.sent.length = 0;
+
+    browserWs.emit('message', JSON.stringify({ type: 'terminal.subscribe', session: 'deck_shell_1', raw: true }));
+    browserWs.emit('message', JSON.stringify({ type: 'terminal.snapshot_request', sessionName: 'deck_shell_1', requestId: 'ord-1' }));
+    await flush();
+
+    // Release slow ownership lookup
+    releaseFirstLookup();
+    await flush();
+
+    const sentTypes = daemonWs.sent.map((s) => JSON.parse(s).type);
+    const subIdx = sentTypes.indexOf('terminal.subscribe');
+    const snapIdx = sentTypes.indexOf('terminal.snapshot_request');
+    expect(subIdx).toBeGreaterThan(-1);
+    expect(snapIdx).toBeGreaterThan(subIdx);
+  });
 });

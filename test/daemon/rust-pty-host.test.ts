@@ -375,6 +375,23 @@ rl.on('line', (line) => {
       // Hold opening without sending opened yet; emit exit only after close arrives
       return;
     }
+    if (cmd.env?.FAIL_OPEN_ON_CLOSE === '1') {
+      // Simulate real open failure (invalid_cwd / spawn_failed) emitting error WITH requestId and NO exit
+      setTimeout(() => {
+        emit({ type: 'machine.terminal.error', terminalId: cmd.terminalId, requestId: cmd.requestId, code: 'invalid_cwd', message: 'working directory does not exist' });
+      }, 40);
+      return;
+    }
+    if (cmd.env?.FAIL_AFTER_TIMEOUT === '1') {
+      // Unrelated non-open pty_error must NOT clear closing generation; only the matching requestId open error or exit does
+      setTimeout(() => {
+        emit({ type: 'machine.terminal.error', terminalId: cmd.terminalId, code: 'pty_error', message: 'unrelated non-open error' });
+      }, 130);
+      setTimeout(() => {
+        emit({ type: 'machine.terminal.error', terminalId: cmd.terminalId, requestId: cmd.requestId, code: 'spawn_failed', message: 'delayed spawn failure' });
+      }, 240);
+      return;
+    }
     emit({ type: 'machine.terminal.opened', terminalId: cmd.terminalId, requestId: cmd.requestId, pid: 7001, shell: 'sh', cols: cmd.cols, rows: cmd.rows });
     emit({ type: 'machine.terminal.output', terminalId: cmd.terminalId, data: Buffer.from('GEN:' + cmd.terminalId + '\\n').toString('base64') });
     return;
@@ -406,6 +423,10 @@ rl.on('line', (line) => {
       }
       return;
     }
+    if (cmd.reason === 'no_slot_after_open_fail' || cmd.reason === 'open_timeout') {
+      // Mirror Rust handle_close seeing None after open failed (silently ignored, no exit frame)
+      return;
+    }
     emit({ type: 'machine.terminal.exit', terminalId: cmd.terminalId, reason: cmd.reason || 'cancelled_during_open' });
   }
 });`,
@@ -418,6 +439,8 @@ rl.on('line', (line) => {
     // Warm up host process so child spawn latency does not skew the close race window
     await host.openSession('deck_warmup', { shell: '/bin/sh' });
     await host.closeSession('deck_warmup', 'warmup_done');
+    const siblingMeta = await host.openSession('deck_other_alive', { shell: '/bin/sh' });
+    expect(siblingMeta.alive).toBe(true);
 
     // 1. Cancel while Opening: waits for cancelled_during_open exit, then reopens cleanly on new ptyId
     const openPending = host.openSession('deck_race', { shell: '/bin/sh', env: { HOLD_OPEN: '1' } });
@@ -459,5 +482,35 @@ rl.on('line', (line) => {
     expect(chunks.join('')).not.toContain('STALE_LEAK');
     expect(exits).toHaveLength(0);
     unsub();
+
+    // 3. P0 #3 Round 2: close while opening + open fails with invalid_cwd/spawn_failed (no exit frame)
+    // must settle closing generation cleanly so reopen succeeds while concurrent sibling stays alive!
+    const failOpenPending = host.openSession('deck_fail_open', { shell: '/bin/sh', env: { FAIL_OPEN_ON_CLOSE: '1' } });
+    const failClose = host.closeSession('deck_fail_open', 'no_slot_after_open_fail');
+    await expect(failOpenPending).rejects.toThrow(/closed before opening completed/);
+    await expect(failClose).resolves.toBeUndefined();
+    expect(host.hasSession('deck_fail_open')).toBe(false);
+
+    const reopenedAfterFail = await host.openSession('deck_fail_open', { shell: '/bin/sh' });
+    expect(reopenedAfterFail.alive).toBe(true);
+    expect(host.isAlive('deck_other_alive')).toBe(true);
+
+    // 4. Open timeout triggers close -> unrelated non-open error keeps closing armed, then matching open requestId error clears it cleanly
+    const timeoutHost = new RustPtyHost({ binaryPath: trickyBin, disableAutoResolve: true, openTimeoutMs: 70, closeWaitMs: 300 });
+    hosts.push(timeoutHost);
+    await timeoutHost.openSession('deck_timeout_warmup', { shell: '/bin/sh' });
+    await timeoutHost.closeSession('deck_timeout_warmup', 'warmup');
+    await expect(timeoutHost.openSession('deck_timeout_fail', { shell: '/bin/sh', env: { FAIL_AFTER_TIMEOUT: '1' } }))
+      .rejects.toThrow(/open timed out/);
+    expect(timeoutHost.hasSession('deck_timeout_fail')).toBe(true);
+    // At ~130ms unrelated error fired (no requestId) -> still held in closing state
+    await new Promise((r) => setTimeout(r, 95));
+    expect(timeoutHost.hasSession('deck_timeout_fail')).toBe(true);
+    // At ~240ms matching open requestId spawn_failed arrives -> cleared cleanly so reopen succeeds!
+    await vi.waitFor(() => {
+      expect(timeoutHost.hasSession('deck_timeout_fail')).toBe(false);
+    }, { timeout: 1_500 });
+    const afterTimeoutReopen = await timeoutHost.openSession('deck_timeout_fail', { shell: '/bin/sh' });
+    expect(afterTimeoutReopen.alive).toBe(true);
   });
 });

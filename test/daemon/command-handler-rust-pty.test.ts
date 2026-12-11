@@ -97,9 +97,14 @@ vi.mock('../../src/daemon/supervision-automation.js', () => ({
   },
 }));
 
-import { handleWebCommand, stopSessionNow } from '../../src/daemon/command-handler.js';
+import {
+  handleWebCommand,
+  rebindActiveTerminalSubscription,
+  stopSessionNow,
+} from '../../src/daemon/command-handler.js';
 import { rustPtyHost } from '../../src/daemon/rust-pty-host.js';
 import { killSessionProcesses } from '../../src/agent/session-close.js';
+import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../shared/terminal-protocol.js';
 
 function decodeRawFrames(frames: Buffer[]): Array<{ sessionName: string; payload: string }> {
   return frames.map((buf) => {
@@ -239,5 +244,113 @@ rl.on('line', (line) => {
     handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_sub_sh1' }, serverLink as any);
     handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_sub_sc1' }, serverLink as any);
     handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_legacy_sh' }, serverLink as any);
+  });
+
+  it('flushes buffered 42ms raw batch BEFORE sending terminal.raw_replay and rebinds active tmux subscription to rust-pty on restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cmd-rust-order-'));
+    tempDirs.push(dir);
+    const fakeBin = join(dir, 'fake-host.mjs');
+    writeFileSync(
+      fakeBin,
+      `import * as readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const emit = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.type === 'machine.terminal.open') {
+    emit({ type: 'machine.terminal.opened', terminalId: msg.terminalId, requestId: msg.requestId, pid: 2222, shell: 'sh', cols: msg.cols, rows: msg.rows });
+    emit({ type: 'machine.terminal.output', terminalId: msg.terminalId, data: Buffer.from('INIT_LINE\\n').toString('base64') });
+  } else if (msg.type === 'machine.terminal.input') {
+    emit({ type: 'machine.terminal.output', terminalId: msg.terminalId, data: msg.data });
+  } else if (msg.type === 'machine.terminal.close') {
+    emit({ type: 'machine.terminal.exit', terminalId: msg.terminalId, reason: msg.reason || 'closed' });
+  }
+});`,
+      'utf8',
+    );
+    process.env.IMCODES_EDGE_BIN = fakeBin;
+
+    // Track exact emission order between binary 0x01 and JSON terminal.raw_replay
+    const timeline: Array<{ kind: 'binary' | 'json'; type?: string; payload: string }> = [];
+    const orderedServerLink = {
+      send: vi.fn((msg: Record<string, unknown>) => {
+        timeline.push({ kind: 'json', type: String(msg.type ?? ''), payload: JSON.stringify(msg) });
+      }),
+      sendBinary: vi.fn((buf: Buffer) => {
+        const nameLen = buf.readUInt16BE(1);
+        timeline.push({ kind: 'binary', payload: buf.subarray(3 + nameLen).toString('utf8') });
+      }),
+      sendTimelineEvent: vi.fn(),
+      daemonVersion: '0.1.0',
+    };
+
+    let switchedToRust = false;
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_switch_sh') {
+        return {
+          name,
+          agentType: 'shell',
+          terminalBackend: switchedToRust ? 'rust-pty' : 'tmux',
+          projectName: 'proj',
+          role: 'w1',
+          projectDir: dir,
+          state: 'idle',
+          restarts: 0,
+          restartTimestamps: [],
+          createdAt: 1,
+          updatedAt: 1,
+        };
+      }
+      return undefined;
+    });
+
+    // 1. Browser starts subscribed while session is on legacy tmux
+    const legacyUnsub = vi.fn();
+    streamerSubscribeMock.mockReturnValueOnce(legacyUnsub);
+    handleWebCommand({ type: 'terminal.subscribe', session: 'deck_switch_sh', raw: true }, orderedServerLink as any);
+    expect(streamerSubscribeMock).toHaveBeenCalledTimes(1);
+
+    // 2. Restart switches the session backend to rust-pty; rebindActiveTerminalSubscription
+    //    must unsubscribe legacy tmux streamer, subscribe to rustPtyHost, and emit STREAM_RESET!
+    switchedToRust = true;
+    await rustPtyHost.openSession('deck_switch_sh', { agentType: 'shell', shell: '/bin/sh', cwd: dir });
+    await new Promise((r) => setTimeout(r, 30));
+
+    await rebindActiveTerminalSubscription('deck_switch_sh');
+    expect(legacyUnsub).toHaveBeenCalledTimes(1);
+    expect(orderedServerLink.send).toHaveBeenCalledWith({
+      type: TERMINAL_CONTROL.STREAM_RESET,
+      session: 'deck_switch_sh',
+      reason: TERMINAL_STREAM_RESET_REASON.REBIND,
+    });
+
+    // 3. Emit output inside the 42ms batching window and request snapshot IMMEDIATELY (before 42ms timer fires).
+    //    flush() must push the buffered batch over binary BEFORE terminal.raw_replay leaves JSON.
+    timeline.length = 0;
+    handleWebCommand({ type: 'session.input', sessionName: 'deck_switch_sh', data: 'IN_42MS_WINDOW\n' }, orderedServerLink as any);
+    await vi.waitFor(() => {
+      expect(rustPtyHost.getReplay('deck_switch_sh').toString('utf8')).toContain('IN_42MS_WINDOW');
+    });
+    // Still inside 42ms batching window or wait: if binary hasn't fired yet, snapshot_request flushes it first;
+    // either way, binary containing IN_42MS_WINDOW must appear strictly BEFORE terminal.raw_replay, and NOT repeat after!
+    handleWebCommand({ type: 'terminal.snapshot_request', sessionName: 'deck_switch_sh', requestId: 'req-order-1' }, orderedServerLink as any);
+
+    await new Promise((r) => setTimeout(r, 60));
+    const replayIdx = timeline.findIndex((e) => e.kind === 'json' && e.type === 'terminal.raw_replay');
+    expect(replayIdx).toBeGreaterThan(-1);
+    const replays = timeline.filter((e) => e.kind === 'json' && e.type === 'terminal.raw_replay');
+    expect(replays).toHaveLength(1);
+    const replayMsg = JSON.parse(replays[0]!.payload) as { data: string; requestId: string };
+    expect(Buffer.from(replayMsg.data, 'base64').toString('utf8')).toContain('IN_42MS_WINDOW');
+    const binaryAfterReplay = timeline.slice(replayIdx + 1).filter((e) => e.kind === 'binary');
+    expect(binaryAfterReplay.some((b) => b.payload.includes('IN_42MS_WINDOW'))).toBe(false);
+
+    // 4. Subsequent live input after replay still flows cleanly to the rebound subscriber
+    handleWebCommand({ type: 'session.input', sessionName: 'deck_switch_sh', data: 'AFTER_REBIND\n' }, orderedServerLink as any);
+    await vi.waitFor(() => {
+      expect(timeline.slice(replayIdx + 1).some((e) => e.kind === 'binary' && e.payload.includes('AFTER_REBIND'))).toBe(true);
+    });
+
+    handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_switch_sh' }, orderedServerLink as any);
   });
 });

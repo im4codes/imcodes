@@ -438,13 +438,26 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       });
     }
 
-    // Rebind pipe-pane stream — on restart (stopSubSession killed the old tmux session),
-    // the streamer's pipe broke and scheduleRebind may have a pending timer that will fail.
-    // rebindSession clears old state + timers, then starts a fresh pipe.
-    if (!useRustPty) {
-      const { terminalStreamer } = await import('./terminal-streamer.js');
-      void terminalStreamer.rebindSession(sessionName);
-    }
+    // Rebind active subscriber to the new backend (tmux pipe-pane OR rustPtyHost + STREAM_RESET)
+    // so an open sub-session window continues receiving output across restarts or backend switches.
+    void import('./command-handler.js')
+      .then(async (ch) => {
+        if (typeof ch.rebindActiveTerminalSubscription === 'function') {
+          await ch.rebindActiveTerminalSubscription(sessionName);
+          return;
+        }
+        if (!useRustPty) {
+          const { terminalStreamer } = await import('./terminal-streamer.js');
+          void terminalStreamer.rebindSession(sessionName);
+        }
+      })
+      .catch(() => {
+        if (!useRustPty) {
+          void import('./terminal-streamer.js')
+            .then(({ terminalStreamer }) => terminalStreamer.rebindSession(sessionName))
+            .catch(() => {});
+        }
+      });
 
     // Auto-dismiss startup prompts, then resolve and inject init message (never for interactive shell/script panes)
     const hasResolverExport = (exportName: string): boolean => Object.keys(identityResolver).includes(exportName);

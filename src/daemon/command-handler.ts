@@ -654,7 +654,7 @@ import { attachMemoryShortRefs } from '../context/memory-recall-refs.js';
 import { getQwenOAuthQuotaUsageLabel, recordQwenOAuthRequest } from '../agent/provider-quota.js';
 import { listProviderSessions as listProviderSessionsImpl } from './provider-sessions.js';
 import { buildMemoryContextTimelinePayload, buildMemoryContextStatusPayload } from './memory-context-timeline.js';
-import { TERMINAL_CONTROL } from '../../shared/terminal-protocol.js';
+import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../shared/terminal-protocol.js';
 import {
   loadDaemonP2pStaticPolicy,
   readCachedHelloSnapshot,
@@ -728,7 +728,13 @@ const FILE_TOKEN_RE = /@((?:[a-zA-Z0-9_.\-/]+\/)*[a-zA-Z0-9_.\-]+\.[a-zA-Z0-9]+)
 const PROCESS_MEMORY_RECALL_DEADLINE_MS = 2_500;
 const processDeliveryChains = new Map<string, Promise<void>>();
 const sessionDedups = new Map<string, CommandDedup>();
-const activeSubscriptions = new Map<string, { subscriber: StreamSubscriber; unsubscribe: () => void }>();
+const activeSubscriptions = new Map<string, {
+  subscriber: StreamSubscriber;
+  unsubscribe: () => void;
+  raw?: boolean;
+  serverLink?: ServerLink;
+  flush?: () => void;
+}>();
 let routerCtx: RouterContext | null = null;
 // Model intent is independent of the ordinary send/process mutex. A slow
 // catalogue lookup must not let an older selection overwrite a newer one.
@@ -8286,6 +8292,9 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
     const unsubPty = rustPtyHost.subscribe(session, pushRawChunk, { replay: false });
     activeSubscriptions.set(session, {
       subscriber: dummySubscriber,
+      raw: true,
+      serverLink,
+      flush: flushRawBatch,
       unsubscribe: () => {
         unsubPty();
         if (rawBatchTimer) { clearTimeout(rawBatchTimer); rawBatchTimer = null; }
@@ -8390,11 +8399,46 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
   // and empty-line snapshot spam).
   const unsubscribe = terminalStreamer.subscribe(subscriber);
   const existing = activeSubscriptions.get(session);
-  activeSubscriptions.set(session, { subscriber, unsubscribe });
+  activeSubscriptions.set(session, {
+    subscriber,
+    raw,
+    serverLink,
+    flush: flushRawBatch,
+    unsubscribe: () => {
+      unsubscribe();
+      if (rawBatchTimer) { clearTimeout(rawBatchTimer); rawBatchTimer = null; }
+      rawBatch = [];
+      rawBatchBytes = 0;
+    },
+  });
   if (existing) {
     existing.unsubscribe();
   }
   logger.debug({ session }, 'Terminal subscribed via web');
+}
+
+export async function rebindActiveTerminalSubscription(sessionName: string): Promise<void> {
+  const existing = activeSubscriptions.get(sessionName);
+  const record = getSession(sessionName);
+  const liveBackend = getLiveSessionTerminalBackend(sessionName, record);
+  if (existing?.serverLink) {
+    handleSubscribe({ session: sessionName, raw: existing.raw ?? true }, existing.serverLink);
+    if (liveBackend === 'rust-pty') {
+      try {
+        existing.serverLink.send({
+          type: TERMINAL_CONTROL.STREAM_RESET,
+          session: sessionName,
+          reason: TERMINAL_STREAM_RESET_REASON.REBIND,
+        });
+      } catch {
+        // not connected
+      }
+      return;
+    }
+    await terminalStreamer.rebindSession(sessionName);
+    return;
+  }
+  await terminalStreamer.rebindSession(sessionName);
 }
 
 function handleUnsubscribe(cmd: Record<string, unknown>): void {
@@ -8416,6 +8460,9 @@ function handleSnapshotRequest(cmd: Record<string, unknown>, serverLink: ServerL
   if (record?.runtimeType === 'transport') return;
   if (getLiveSessionTerminalBackend(sessionName, record) === 'rust-pty') {
     const requestId = typeof cmd.requestId === 'string' && cmd.requestId.trim() ? cmd.requestId.trim() : undefined;
+    // Flush any pending 42ms live raw batch BEFORE capturing the replay boundary so live
+    // binary chunks cannot be sent out-of-order after the replay that already includes them.
+    activeSubscriptions.get(sessionName)?.flush?.();
     const replay = rustPtyHost.getReplay(sessionName);
     try {
       serverLink.send({

@@ -923,7 +923,23 @@ jobs:
     timeout-minutes: 20
     needs: [lint, typecheck, secret-scan, unit-tests, macos-unit-tests, macos-remote-desktop-tests, windows-unit-tests, windows-conpty-tests, web-tests-unit, web-tests-components, web-chat-perf, server-tests, server-db-tests, e2e-tests, release_version, controlled-node-edge-executables]
     if: >-
-      (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      !cancelled()
+      && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+      && needs.lint.result == 'success'
+      && needs.typecheck.result == 'success'
+      && needs.secret-scan.result == 'success'
+      && needs.unit-tests.result == 'success'
+      && needs.macos-unit-tests.result == 'success'
+      && needs.macos-remote-desktop-tests.result == 'success'
+      && needs.windows-unit-tests.result == 'success'
+      && needs.windows-conpty-tests.result == 'success'
+      && needs.web-tests-unit.result == 'success'
+      && needs.web-tests-components.result == 'success'
+      && needs.web-chat-perf.result == 'success'
+      && needs.server-tests.result == 'success'
+      && needs.server-db-tests.result == 'success'
+      && needs.e2e-tests.result == 'success'
+      && needs.release_version.result == 'success'
       && (needs.controlled-node-edge-executables.result == 'success' || (needs.release_version.outputs.controlled_node_changed == 'false' && needs.controlled-node-edge-executables.result == 'skipped'))
     permissions:
       id-token: write

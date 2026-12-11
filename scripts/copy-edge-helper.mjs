@@ -73,7 +73,8 @@ const localCargoBinName = process.platform === 'win32' ? 'imcodes-edge.exe' : 'i
 const localCargoRelease = join(root, 'target', 'release', localCargoBinName);
 const localCargoDebug = join(root, 'target', 'debug', localCargoBinName);
 
-const destRoot = join(root, 'dist', 'edge-helper');
+const explicitDest = process.env.IMCODES_EDGE_HELPER_DEST?.trim();
+const destRoot = explicitDest ? resolve(explicitDest) : join(root, 'dist', 'edge-helper');
 rmSync(destRoot, { recursive: true, force: true });
 
 let copiedCount = 0;
