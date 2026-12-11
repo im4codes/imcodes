@@ -13,7 +13,7 @@ use crate::terminal::{
     MACHINE_TERMINAL_REATTACH_CAPABILITY,
 };
 use crate::upgrade::UpgradeCoordinator;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use url::Url;
 
 pub const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 pub const SILENCE_TIMEOUT_MS: u64 = 30_000;
+pub const WS_SEND_TIMEOUT_MS: u64 = SILENCE_TIMEOUT_MS;
 pub const INITIAL_BACKOFF_MS: u64 = 500;
 pub const MAX_BACKOFF_MS: u64 = 30_000;
 pub const MAX_AUTH_CAPABILITIES: usize = 32;
@@ -500,6 +501,321 @@ async fn finish_shutdown(
     ConnectionExitReason::Shutdown
 }
 
+enum WriterStopReason {
+    Closed,
+    SendError,
+    WriteTimeout,
+}
+
+enum ConnectedLoopOutcome {
+    Shutdown,
+    Disconnected {
+        permanent_close: Option<ConnectionExitReason>,
+        authority_revoked: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_connected_ws_loop<S, R, SE, RE>(
+    mut ws_sink: S,
+    mut ws_read: R,
+    cfg: &EdgeConfig,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    exec_worker: &MachineExecWorker,
+    terminal_manager: &Arc<MachineTerminalManager>,
+    file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
+    upgrader: &UpgradeCoordinator,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    shutdown_tx: &watch::Sender<bool>,
+    cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<&watch::Sender<String>>,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    mut out_rx: mpsc::UnboundedReceiver<Value>,
+    pty_out_tx: &mpsc::UnboundedSender<MeteredTerminalFrame>,
+    mut pty_out_rx: mpsc::UnboundedReceiver<MeteredTerminalFrame>,
+    ws_buffered_bytes: &Arc<AtomicUsize>,
+    sent_caps: &[String],
+    heartbeat_interval_ms: u64,
+    ws_write_timeout: Duration,
+    backoff_ms: &mut u64,
+) -> ConnectedLoopOutcome
+where
+    S: Sink<Message, Error = SE> + Unpin + Send + 'static,
+    R: Stream<Item = Result<Message, RE>> + Unpin + Send,
+    SE: Send + 'static,
+{
+    let mut hb_interval = tokio::time::interval_at(
+        Instant::now() + Duration::from_millis(heartbeat_interval_ms),
+        Duration::from_millis(heartbeat_interval_ms),
+    );
+    hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_inbound = Instant::now();
+    let mut session_auth = SessionAuthState::default();
+    let mut permanent_close: Option<ConnectionExitReason> = None;
+    let mut authority_revoked = false;
+    let mut cap_watch = bridge.capability_watch();
+    let mut fence_watch = bridge.upgrade_fence_watch();
+
+    // Dedicated single-writer task so stalled socket writes (TCP backpressure)
+    // never block inbound control polling (close, heartbeat silence detection, shutdown).
+    let (ctrl_ws_tx, mut ctrl_ws_rx) = mpsc::channel::<Message>(64);
+    let (writer_shutdown_tx, mut writer_shutdown_rx) = watch::channel(false);
+    let (writer_done_tx, mut writer_done_rx) = tokio::sync::oneshot::channel::<WriterStopReason>();
+
+    let ws_buffered_bytes_writer = Arc::clone(ws_buffered_bytes);
+    let pf_manager_writer = Arc::clone(pf_manager);
+    let terminal_manager_writer = Arc::clone(terminal_manager);
+    let auth_rx_writer = auth_rx.clone();
+
+    let mut writer_handle = tokio::spawn(async move {
+        let mut stop_reason = WriterStopReason::Closed;
+        loop {
+            if *writer_shutdown_rx.borrow() {
+                let _ = tokio::time::timeout(Duration::from_millis(750), ws_sink.close()).await;
+                break;
+            }
+            let next_item: Option<(Message, Option<MeteredTerminalFrame>)> = tokio::select! {
+                biased;
+                changed = writer_shutdown_rx.changed() => {
+                    if changed.is_ok() && *writer_shutdown_rx.borrow() {
+                        let _ = tokio::time::timeout(Duration::from_millis(750), ws_sink.close()).await;
+                        break;
+                    }
+                    None
+                }
+                ctrl_msg = ctrl_ws_rx.recv() => match ctrl_msg {
+                    Some(msg) => Some((msg, None)),
+                    None => break,
+                },
+                outbound = out_rx.recv() => match outbound {
+                    Some(val) => {
+                        let is_relay = val.get("type").and_then(|v| v.as_str()) == Some("port_forward.relay_frame");
+                        let text = val.to_string();
+                        let text_len = text.len();
+                        if is_relay {
+                            let _ = ws_buffered_bytes_writer.fetch_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |cur| Some(cur.saturating_sub(text_len)),
+                            );
+                            pf_manager_writer.notify_ws_flushed();
+                            terminal_manager_writer.notify_ws_flushed();
+                        }
+                        if !*auth_rx_writer.borrow() {
+                            None
+                        } else {
+                            Some((Message::Text(text.into()), None))
+                        }
+                    }
+                    None => break,
+                },
+                term_outbound = pty_out_rx.recv() => match term_outbound {
+                    Some(frame) => {
+                        if !*auth_rx_writer.borrow() {
+                            None
+                        } else if frame
+                            .output_session_gen()
+                            .is_some_and(|session_gen| {
+                                terminal_manager_writer.is_session_output_suppressed(session_gen)
+                            })
+                        {
+                            None
+                        } else {
+                            let text = frame.payload.to_string();
+                            Some((Message::Text(text.into()), Some(frame)))
+                        }
+                    }
+                    None => break,
+                },
+            };
+
+            let Some((msg, _permit_guard)) = next_item else {
+                continue;
+            };
+            match tokio::time::timeout(ws_write_timeout, ws_sink.send(msg)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {
+                    stop_reason = WriterStopReason::SendError;
+                    break;
+                }
+                Err(_) => {
+                    eprintln!("imcodes-edge: ws write timeout, reconnecting");
+                    let _ = tokio::time::timeout(Duration::from_millis(250), ws_sink.close()).await;
+                    stop_reason = WriterStopReason::WriteTimeout;
+                    break;
+                }
+            }
+        }
+        let _ = writer_done_tx.send(stop_reason);
+    });
+
+    let mut is_shutdown = false;
+    loop {
+        if *shutdown_rx.borrow() {
+            let _ = auth_tx.send(false);
+            bridge.on_disconnected();
+            is_shutdown = true;
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_ok() && *shutdown_rx.borrow() {
+                    let _ = auth_tx.send(false);
+                    bridge.on_disconnected();
+                    is_shutdown = true;
+                    break;
+                }
+            }
+            writer_res = &mut writer_done_rx => {
+                let _ = writer_res;
+                let _ = auth_tx.send(false);
+                break;
+            }
+            cap_changed = async {
+                match cap_watch.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            } => {
+                if cap_changed
+                    && *auth_rx.borrow()
+                    && !bridge.is_upgrade_blocked()
+                    && build_advertised_capabilities(bridge.as_ref()) != sent_caps
+                {
+                    eprintln!("imcodes-edge: capabilities changed, reconnecting to republish auth frame");
+                    let _ = auth_tx.send(false);
+                    break;
+                }
+            }
+            fence_changed = async {
+                match fence_watch.as_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            } => {
+                if fence_changed && *auth_rx.borrow() {
+                    upgrader
+                        .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
+                        .await;
+                    if !bridge.is_upgrade_blocked()
+                        && build_advertised_capabilities(bridge.as_ref()) != sent_caps
+                    {
+                        eprintln!("imcodes-edge: capabilities changed after fence release, reconnecting");
+                        let _ = auth_tx.send(false);
+                        break;
+                    }
+                }
+            }
+            _ = hb_interval.tick() => {
+                let _ = write_liveness_lease(cfg);
+                if last_inbound.elapsed() > Duration::from_millis(SILENCE_TIMEOUT_MS) {
+                    eprintln!("imcodes-edge: ws silence timeout, reconnecting");
+                    let _ = auth_tx.send(false);
+                    break;
+                }
+                let hb = build_heartbeat_frame();
+                let _ = ctrl_ws_tx.try_send(Message::Text(hb.to_string().into()));
+            }
+            inbound = ws_read.next() => {
+                match inbound {
+                    Some(Ok(Message::Text(txt))) => {
+                        last_inbound = Instant::now();
+                        let was_auth = session_auth.authenticated;
+                        let decision = handle_inbound_text_frame_with_cred_watch(
+                            &txt,
+                            &mut session_auth,
+                            auth_tx,
+                            auth_rx,
+                            cred_shared,
+                            cfg,
+                            exec_worker,
+                            file_state,
+                            pf_manager,
+                            upgrader,
+                            bridge,
+                            out_tx,
+                            shutdown_tx,
+                            crate::service::is_upgrade_probe_process(),
+                            cred_watch_tx,
+                            Some(terminal_manager.as_ref()),
+                        )
+                        .await;
+                        if !was_auth && session_auth.authenticated {
+                            *backoff_ms = INITIAL_BACKOFF_MS;
+                            terminal_manager
+                                .on_ws_authenticated(
+                                    out_tx.clone(),
+                                    pty_out_tx.clone(),
+                                    Arc::clone(ws_buffered_bytes),
+                                    auth_rx.clone(),
+                                )
+                                .await;
+                            if let Some(tx) = ws_state_tx {
+                                let _ = tx.send("connected".to_string());
+                            }
+                        }
+                        if decision == InboundDecision::Reconnect {
+                            authority_revoked = true;
+                            let _ = auth_tx.send(false);
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        last_inbound = Instant::now();
+                        let _ = ctrl_ws_tx.try_send(Message::Pong(p));
+                    }
+                    Some(Ok(Message::Close(frame))) => {
+                        let _ = auth_tx.send(false);
+                        if let Some(cf) = frame {
+                            let code = u16::from(cf.code);
+                            if code == 4002 {
+                                permanent_close = Some(ConnectionExitReason::PermanentClose {
+                                    code,
+                                    reason: "capabilities_rejected",
+                                });
+                            } else if code == 4003 {
+                                permanent_close = Some(ConnectionExitReason::PermanentClose {
+                                    code,
+                                    reason: "credential_revoked",
+                                });
+                            }
+                        }
+                        break;
+                    }
+                    Some(Err(_)) | None => {
+                        let _ = auth_tx.send(false);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let _ = writer_shutdown_tx.send(true);
+    if tokio::time::timeout(Duration::from_millis(750), &mut writer_handle)
+        .await
+        .is_err()
+    {
+        writer_handle.abort();
+        let _ = writer_handle.await;
+    }
+
+    if is_shutdown {
+        ConnectedLoopOutcome::Shutdown
+    } else {
+        ConnectedLoopOutcome::Disconnected {
+            permanent_close,
+            authority_revoked,
+        }
+    }
+}
+
 async fn run_ws_loop_with_heartbeat(
     cfg: EdgeConfig,
     cred_shared: Arc<Mutex<ControlledNodeCredential>>,
@@ -515,7 +831,9 @@ async fn run_ws_loop_with_heartbeat(
 
     let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::new();
-    let terminal_manager = MachineTerminalManager::with_bound_user(initial_cred.bound_user.clone());
+    let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
+        initial_cred.bound_user.clone(),
+    ));
     let file_state = Arc::new(FileTransferState::new(
         initial_cred.server_id.clone(),
         initial_cred.server_url.clone(),
@@ -558,12 +876,12 @@ async fn run_ws_loop_with_heartbeat(
 
         match connect_res {
             Ok((ws_stream, _)) => {
-                let (mut ws_sink, mut ws_read) = ws_stream.split();
-                let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-                let (pty_out_tx, mut pty_out_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
+                let (mut ws_sink, ws_read) = ws_stream.split();
+                let (out_tx, out_rx) = mpsc::unbounded_channel::<Value>();
+                let (pty_out_tx, pty_out_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
                 let (auth_tx, auth_rx) = watch::channel(false);
                 let ws_buffered_bytes = Arc::new(AtomicUsize::new(0));
-                let pf_manager = match PortForwardManager::new(
+                let pf_manager = Arc::new(match PortForwardManager::new(
                     cfg.state_dir.clone(),
                     out_tx.clone(),
                     Arc::clone(&ws_buffered_bytes),
@@ -584,7 +902,7 @@ async fn run_ws_loop_with_heartbeat(
                         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                         continue;
                     }
-                };
+                });
                 let sent_caps = build_advertised_capabilities(bridge.as_ref());
                 let auth_frame = build_auth_frame(&cred_snapshot, bridge.as_ref());
                 let auth_send_res = tokio::select! {
@@ -660,225 +978,45 @@ async fn run_ws_loop_with_heartbeat(
                     Some(Ok(())) => {}
                 }
 
-                let mut hb_interval = tokio::time::interval_at(
-                    Instant::now() + Duration::from_millis(heartbeat_interval_ms),
-                    Duration::from_millis(heartbeat_interval_ms),
-                );
-                hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                let mut last_inbound = Instant::now();
-                let mut session_auth = SessionAuthState::default();
-                let mut permanent_close: Option<ConnectionExitReason> = None;
-                let mut authority_revoked = false;
-                let mut cap_watch = bridge.capability_watch();
-                let mut fence_watch = bridge.upgrade_fence_watch();
-
-                loop {
-                    if *shutdown_rx.borrow() {
-                        let _ = auth_tx.send(false);
-                        bridge.on_disconnected();
-                        let _ = tokio::time::timeout(Duration::from_millis(750), ws_sink.close())
-                            .await;
+                let (permanent_close, authority_revoked) = match run_connected_ws_loop(
+                    ws_sink,
+                    ws_read,
+                    &cfg,
+                    &cred_shared,
+                    &bridge,
+                    &exec_worker,
+                    &terminal_manager,
+                    &file_state,
+                    &pf_manager,
+                    &upgrader,
+                    &mut shutdown_rx,
+                    &shutdown_tx,
+                    cred_watch_tx.as_ref(),
+                    ws_state_tx.as_ref(),
+                    &auth_tx,
+                    &auth_rx,
+                    &out_tx,
+                    out_rx,
+                    &pty_out_tx,
+                    pty_out_rx,
+                    &ws_buffered_bytes,
+                    &sent_caps,
+                    heartbeat_interval_ms,
+                    Duration::from_millis(WS_SEND_TIMEOUT_MS),
+                    &mut backoff_ms,
+                )
+                .await
+                {
+                    ConnectedLoopOutcome::Shutdown => {
                         pf_manager.close_all("shutdown").await;
                         return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
                             .await;
                     }
-                    // Prioritize control, inbound commands (e.g. terminal.close), and heartbeat ticks
-                    // ahead of bulk PTY stream frames so continuous output floods cannot starve control.
-                    tokio::select! {
-                        biased;
-                        changed = shutdown_rx.changed() => {
-                            if changed.is_ok() && *shutdown_rx.borrow() {
-                                let _ = auth_tx.send(false);
-                                bridge.on_disconnected();
-                                // Bound WS close and terminal drains so half-open sockets or
-                                // stalled PTY workers cannot trap the old process alive, while
-                                // awaiting upgrader.wait_idle() completely so in-flight
-                                // upgrade commits/rollbacks are never truncated.
-                                let _ = tokio::time::timeout(
-                                    Duration::from_millis(750),
-                                    ws_sink.close(),
-                                )
-                                .await;
-                                pf_manager.close_all("shutdown").await;
-                                return finish_shutdown(
-                                    &bridge,
-                                    &exec_worker,
-                                    &terminal_manager,
-                                    &upgrader,
-                                )
-                                .await;
-                            }
-                        }
-                        cap_changed = async {
-                            match cap_watch.as_mut() {
-                                Some(rx) => rx.changed().await.is_ok(),
-                                None => std::future::pending::<bool>().await,
-                            }
-                        } => {
-                            if cap_changed
-                                && *auth_rx.borrow()
-                                && !bridge.is_upgrade_blocked()
-                                && build_advertised_capabilities(bridge.as_ref()) != sent_caps
-                            {
-                                eprintln!("imcodes-edge: capabilities changed, reconnecting to republish auth frame");
-                                let _ = auth_tx.send(false);
-                                session_auth = SessionAuthState::default();
-                                let _ = ws_sink.close().await;
-                                break;
-                            }
-                        }
-                        fence_changed = async {
-                            match fence_watch.as_mut() {
-                                Some(rx) => rx.changed().await.is_ok(),
-                                None => std::future::pending::<bool>().await,
-                            }
-                        } => {
-                            if fence_changed && *auth_rx.borrow() {
-                                upgrader
-                                    .retry_deferred_if_ready(out_tx.clone(), shutdown_tx.clone(), auth_rx.clone())
-                                    .await;
-                                if !bridge.is_upgrade_blocked()
-                                    && build_advertised_capabilities(bridge.as_ref()) != sent_caps
-                                {
-                                    eprintln!("imcodes-edge: capabilities changed after fence release, reconnecting");
-                                    let _ = auth_tx.send(false);
-                                    session_auth = SessionAuthState::default();
-                                    let _ = ws_sink.close().await;
-                                    break;
-                                }
-                            }
-                        }
-                        _ = hb_interval.tick() => {
-                            let _ = write_liveness_lease(&cfg);
-                            if last_inbound.elapsed() > Duration::from_millis(SILENCE_TIMEOUT_MS) {
-                                eprintln!("imcodes-edge: ws silence timeout, reconnecting");
-                                let _ = auth_tx.send(false);
-                                session_auth = SessionAuthState::default();
-                                break;
-                            }
-                            let hb = build_heartbeat_frame();
-                            if ws_sink.send(Message::Text(hb.to_string().into())).await.is_err() {
-                                let _ = auth_tx.send(false);
-                                session_auth = SessionAuthState::default();
-                                break;
-                            }
-                        }
-                        inbound = ws_read.next() => {
-                            match inbound {
-                                Some(Ok(Message::Text(txt))) => {
-                                    last_inbound = Instant::now();
-                                    let was_auth = session_auth.authenticated;
-                                    let decision = handle_inbound_text_frame_with_cred_watch(
-                                        &txt,
-                                        &mut session_auth,
-                                        &auth_tx,
-                                        &auth_rx,
-                                        &cred_shared,
-                                        &cfg,
-                                        &exec_worker,
-                                        &file_state,
-                                        &pf_manager,
-                                        &upgrader,
-                                        &bridge,
-                                        &out_tx,
-                                        &shutdown_tx,
-                                        crate::service::is_upgrade_probe_process(),
-                                        cred_watch_tx.as_ref(),
-                                        Some(&terminal_manager),
-                                    )
-                                    .await;
-                                    if !was_auth && session_auth.authenticated {
-                                        backoff_ms = INITIAL_BACKOFF_MS;
-                                        terminal_manager
-                                            .on_ws_authenticated(
-                                                out_tx.clone(),
-                                                pty_out_tx.clone(),
-                                                Arc::clone(&ws_buffered_bytes),
-                                                auth_rx.clone(),
-                                            )
-                                            .await;
-                                        if let Some(ref tx) = ws_state_tx {
-                                            let _ = tx.send("connected".to_string());
-                                        }
-                                    }
-                                    if decision == InboundDecision::Reconnect {
-                                        authority_revoked = true;
-                                        let _ = auth_tx.send(false);
-                                        let _ = ws_sink.close().await;
-                                        break;
-                                    }
-                                }
-                                Some(Ok(Message::Ping(p))) => {
-                                    last_inbound = Instant::now();
-                                    let _ = ws_sink.send(Message::Pong(p)).await;
-                                }
-                                Some(Ok(Message::Close(frame))) => {
-                                    let _ = auth_tx.send(false);
-                                    session_auth = SessionAuthState::default();
-                                    if let Some(cf) = frame {
-                                        let code = u16::from(cf.code);
-                                        if code == 4002 {
-                                            permanent_close = Some(ConnectionExitReason::PermanentClose {
-                                                code,
-                                                reason: "capabilities_rejected",
-                                            });
-                                        } else if code == 4003 {
-                                            permanent_close = Some(ConnectionExitReason::PermanentClose {
-                                                code,
-                                                reason: "credential_revoked",
-                                            });
-                                        }
-                                    }
-                                    break;
-                                }
-                                Some(Err(_)) | None => {
-                                    let _ = auth_tx.send(false);
-                                    session_auth = SessionAuthState::default();
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some(outbound) = out_rx.recv() => {
-                            let is_relay = outbound.get("type").and_then(|v| v.as_str()) == Some("port_forward.relay_frame");
-                            let text = outbound.to_string();
-                            let text_len = text.len();
-                            if is_relay {
-                                let _ = ws_buffered_bytes.fetch_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |cur| Some(cur.saturating_sub(text_len)),
-                                );
-                                pf_manager.notify_ws_flushed();
-                                terminal_manager.notify_ws_flushed();
-                            }
-                            if !*auth_rx.borrow() {
-                                continue;
-                            }
-                            if ws_sink.send(Message::Text(text.into())).await.is_err() {
-                                let _ = auth_tx.send(false);
-                                break;
-                            }
-                        }
-                        Some(term_outbound) = pty_out_rx.recv() => {
-                            if !*auth_rx.borrow() {
-                                continue;
-                            }
-                            if term_outbound
-                                .output_session_gen()
-                                .is_some_and(|session_gen| terminal_manager.is_session_output_suppressed(session_gen))
-                            {
-                                continue;
-                            }
-                            let text = term_outbound.payload.to_string();
-                            if ws_sink.send(Message::Text(text.into())).await.is_err() {
-                                let _ = auth_tx.send(false);
-                                break;
-                            }
-                            drop(term_outbound);
-                        }
-                    }
-                }
+                    ConnectedLoopOutcome::Disconnected {
+                        permanent_close,
+                        authority_revoked,
+                    } => (permanent_close, authority_revoked),
+                };
 
                 let _ = auth_tx.send(false);
                 if let Some(ref tx) = ws_state_tx {
@@ -3244,6 +3382,578 @@ Connection: close\r\n\r\n"
         );
 
         srv_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    struct WritePauseGate {
+        paused: std::sync::atomic::AtomicBool,
+        in_flush_wait: Arc<tokio::sync::Notify>,
+        waker: std::sync::Mutex<Option<std::task::Waker>>,
+    }
+
+    #[cfg(unix)]
+    impl WritePauseGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                paused: std::sync::atomic::AtomicBool::new(false),
+                in_flush_wait: Arc::new(tokio::sync::Notify::new()),
+                waker: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn pause(&self) {
+            self.paused.store(true, std::sync::atomic::Ordering::Release);
+        }
+
+        fn resume(&self) {
+            self.paused.store(false, std::sync::atomic::Ordering::Release);
+            if let Some(w) = self.waker.lock().unwrap().take() {
+                w.wake();
+            }
+        }
+
+        fn is_paused(&self) -> bool {
+            self.paused.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[cfg(unix)]
+    struct PausableWsSink<S> {
+        inner: S,
+        gate: Arc<WritePauseGate>,
+        pause_current_flush: bool,
+    }
+
+    #[cfg(unix)]
+    impl<S> PausableWsSink<S> {
+        fn new(inner: S, gate: Arc<WritePauseGate>) -> Self {
+            Self {
+                inner,
+                gate,
+                pause_current_flush: false,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl<S> futures_util::Sink<Message> for PausableWsSink<S>
+    where
+        S: futures_util::Sink<Message> + Unpin,
+    {
+        type Error = S::Error;
+
+        fn poll_ready(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::pin::Pin::new(&mut self.inner).poll_ready(cx)
+        }
+
+        fn start_send(mut self: std::pin::Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            let is_pty_output = match &item {
+                Message::Text(txt) => txt.contains("\"machine.terminal.output\""),
+                _ => false,
+            };
+            self.pause_current_flush = is_pty_output && self.gate.is_paused();
+            std::pin::Pin::new(&mut self.inner).start_send(item)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            if self.pause_current_flush && self.gate.is_paused() {
+                *self.gate.waker.lock().unwrap() = Some(cx.waker().clone());
+                if self.gate.is_paused() {
+                    self.gate.in_flush_wait.notify_waiters();
+                    return std::task::Poll::Pending;
+                }
+            }
+            self.pause_current_flush = false;
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_close(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::pin::Pin::new(&mut self.inner).poll_close(cx)
+        }
+    }
+
+    #[cfg(unix)]
+    async fn spawn_pausable_ws_loop(
+        ws_write_timeout: Duration,
+    ) -> (
+        tokio::task::JoinHandle<ConnectedLoopOutcome>,
+        tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        Arc<WritePauseGate>,
+        Arc<MachineTerminalManager>,
+        watch::Sender<bool>,
+        std::path::PathBuf,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_ws_pausable_sink_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_pausable_1".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("5287571499".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let exec_worker = MachineExecWorker::new();
+        let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
+            cred.bound_user.clone(),
+        ));
+        let file_state = Arc::new(FileTransferState::new(
+            cred.server_id.clone(),
+            cred.server_url.clone(),
+            cfg.clone(),
+        ));
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Value>();
+        let (pty_out_tx, pty_out_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
+        let ws_buffered_bytes = Arc::new(AtomicUsize::new(0));
+        let pf_manager = Arc::new(
+            PortForwardManager::new(
+                cfg.state_dir.clone(),
+                out_tx.clone(),
+                Arc::clone(&ws_buffered_bytes),
+                ManagerOptions::default(),
+            )
+            .unwrap(),
+        );
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let sent_caps = build_advertised_capabilities(bridge.as_ref());
+
+        let connect_fut = tokio_tungstenite::connect_async(format!("ws://{addr}"));
+        let accept_fut = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(tcp).await.unwrap()
+        };
+        let (client_res, mut srv_ws) = tokio::join!(connect_fut, accept_fut);
+        let (client_ws, _) = client_res.unwrap();
+
+        let (ws_sink, ws_read) = client_ws.split();
+        let gate = WritePauseGate::new();
+        let pausable_sink = PausableWsSink::new(ws_sink, Arc::clone(&gate));
+
+        srv_ws
+            .send(Message::Text(
+                json!({
+                    "type": "heartbeat_ack",
+                    "abiProfile": ABI_PROFILE_EDGE,
+                    "serverId": "srv_pausable_1",
+                    "nodeId": "5287571499",
+                    "daemonVersion": DAEMON_VERSION,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+        let tm_for_task = Arc::clone(&terminal_manager);
+        let shutdown_tx_for_task = shutdown_tx.clone();
+        let loop_handle = tokio::spawn(async move {
+            let mut backoff_ms = INITIAL_BACKOFF_MS;
+            let outcome = run_connected_ws_loop(
+                pausable_sink,
+                ws_read,
+                &cfg,
+                &cred_shared,
+                &bridge,
+                &exec_worker,
+                &tm_for_task,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &mut shutdown_rx,
+                &shutdown_tx_for_task,
+                None,
+                None,
+                &auth_tx,
+                &auth_rx,
+                &out_tx,
+                out_rx,
+                &pty_out_tx,
+                pty_out_rx,
+                &ws_buffered_bytes,
+                &sent_caps,
+                HEARTBEAT_INTERVAL_MS,
+                ws_write_timeout,
+                &mut backoff_ms,
+            )
+            .await;
+            let _ = tm_for_task.close_all("test_cleanup").await;
+            exec_worker.cancel_all().await;
+            pf_manager.close_all("test_cleanup").await;
+            outcome
+        });
+
+        (loop_handle, srv_ws, gate, terminal_manager, shutdown_tx, dir)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ws_writer_decouples_inbound_close_from_stalled_pty_write_and_resumes_exit_and_reopen() {
+        use base64::Engine as _;
+
+        let (loop_handle, mut ws, gate, terminal_manager, shutdown_tx, dir) =
+            spawn_pausable_ws_loop(Duration::from_millis(WS_SEND_TIMEOUT_MS)).await;
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "stalled-term-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.opened" && v["terminalId"] == "stalled-term-1" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("opened frame");
+
+        // Suspend outbound WS flush on the first PTY output frame so ws_sink.send hangs in Poll::Pending.
+        gate.pause();
+        let notified = gate.in_flush_wait.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let flood = base64::engine::general_purpose::STANDARD.encode(
+            b"while :; do printf '0123456789abcdef0123456789abcdef\\n'; done\n",
+        );
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "stalled-term-1",
+                "data": flood,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), notified)
+            .await
+            .expect("ws_writer must enter stalled poll_flush on PTY output");
+        assert!(gate.is_paused());
+
+        // While ws_sink.send is STILL suspended in Poll::Pending, inbound close must be read and
+        // processed immediately by the control loop (session torn down internally before resume).
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "stalled-term-1",
+                "reason": "stalled_close",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if terminal_manager.active_count().await == 0
+                    && terminal_manager.unfinished_task_count().await == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("terminal close must complete internally while ws_sink.send is stalled");
+        assert!(
+            gate.is_paused(),
+            "terminal must finish closing BEFORE socket flush resumes"
+        );
+
+        // Also confirm Ping/Pong & inbound loop remain responsive while paused.
+        gate.resume();
+
+        // In-flight frame completes cleanly as valid JSON, then prioritized exit frame arrives promptly.
+        let mut saw_valid_in_flight_output = false;
+        let exit_msg: Value = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt)
+                    .expect("in-flight frame must flush complete valid JSON");
+                if v["type"] == "machine.terminal.output" && v["terminalId"] == "stalled-term-1" {
+                    saw_valid_in_flight_output = true;
+                }
+                if v["type"] == "machine.terminal.exit" && v["terminalId"] == "stalled-term-1" {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("resumed transport must flush complete in-flight frame and deliver exit");
+        assert!(saw_valid_in_flight_output);
+        assert_eq!(exit_msg["reason"], "stalled_close");
+
+        // Reopen the exact same terminalId and confirm fresh output is NOT suppressed.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "stalled-term-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.opened" && v["terminalId"] == "stalled-term-1" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("reopen opened frame");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "stalled-term-1",
+                "data": base64::engine::general_purpose::STANDARD.encode(b"printf 'STALLED_REOPEN_OK_77\\n'\n"),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut reopened_out = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.output" && v["terminalId"] == "stalled-term-1" {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(v["data"].as_str().unwrap())
+                        .unwrap();
+                    reopened_out.push_str(&String::from_utf8_lossy(&bytes));
+                    if reopened_out.contains("STALLED_REOPEN_OK_77") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reopened terminal must emit output after stalled close");
+
+        let _ = shutdown_tx.send(true);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert!(matches!(outcome, ConnectedLoopOutcome::Shutdown));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ws_writer_breaks_stalled_socket_after_write_timeout() {
+        use base64::Engine as _;
+
+        let (loop_handle, mut ws, gate, _terminal_manager, _shutdown_tx, dir) =
+            spawn_pausable_ws_loop(Duration::from_millis(120)).await;
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "wedged-term-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.opened" && v["terminalId"] == "wedged-term-1" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("opened frame");
+
+        gate.pause();
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "wedged-term-1",
+                "data": base64::engine::general_purpose::STANDARD.encode(b"printf 'WEDGED_FRAME\\n'\n"),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), loop_handle)
+            .await
+            .expect("stalled ws_writer must break connection once write timeout expires")
+            .unwrap();
+        assert!(matches!(outcome, ConnectedLoopOutcome::Disconnected { .. }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ws_writer_natural_child_exit_preserves_trailing_output_before_exit() {
+        use base64::Engine as _;
+
+        let (loop_handle, mut ws, gate, terminal_manager, shutdown_tx, dir) =
+            spawn_pausable_ws_loop(Duration::from_millis(WS_SEND_TIMEOUT_MS)).await;
+
+        gate.pause();
+        let first_output_paused = gate.in_flush_wait.notified();
+        tokio::pin!(first_output_paused);
+        first_output_paused.as_mut().enable();
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "natural-exit-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.opened" && v["terminalId"] == "natural-exit-1" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("opened frame");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "natural-exit-1",
+                "data": base64::engine::general_purpose::STANDARD.encode(
+                    b"printf 'TAIL_FIRST\\nTAIL_SECOND\\n'; exit 0\n"
+                ),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), first_output_paused)
+            .await
+            .expect("first output frame should enter paused ws_sink");
+        // Wait for ChildExited to finish draining trailing output and close internally
+        // while outbound output flush is still paused.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.active_count().await == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("natural child exit must finish internally");
+
+        gate.resume();
+
+        let mut collected = String::new();
+        let exit_msg: Value = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "natural-exit-1" {
+                    if v["type"] == "machine.terminal.output" {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(v["data"].as_str().unwrap())
+                            .unwrap();
+                        collected.push_str(&String::from_utf8_lossy(&bytes));
+                    } else if v["type"] == "machine.terminal.exit" {
+                        return v;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("natural exit must flush trailing output and exit");
+        assert_eq!(exit_msg["exitCode"], 0);
+        assert!(
+            collected.contains("TAIL_FIRST") && collected.contains("TAIL_SECOND"),
+            "trailing output must arrive strictly before natural exit: {collected:?}"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert!(matches!(outcome, ConnectedLoopOutcome::Shutdown));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

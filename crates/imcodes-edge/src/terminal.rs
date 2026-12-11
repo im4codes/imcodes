@@ -700,6 +700,38 @@ impl MachineTerminalManager {
         ))
     }
 
+    fn resolve_live_transport_ctrl(&self) -> Option<mpsc::UnboundedSender<Value>> {
+        let guard = self.transport_sink.lock().ok()?;
+        if guard.generation > 0
+            && guard.authenticated
+            && guard.auth_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        {
+            guard.ctrl_tx.clone()
+        } else {
+            None
+        }
+    }
+
+    fn send_terminal_exit_frame(
+        &self,
+        prioritize_ctrl: bool,
+        exit_frame: Value,
+        metered_sink: Option<&mpsc::UnboundedSender<MeteredTerminalFrame>>,
+        fallback_tx: &mpsc::UnboundedSender<Value>,
+    ) {
+        if prioritize_ctrl {
+            if let Some(ctrl_tx) = self.resolve_live_transport_ctrl() {
+                let _ = ctrl_tx.send(exit_frame);
+                return;
+            }
+        }
+        if let Some(pty_tx) = metered_sink {
+            let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
+        } else {
+            let _ = fallback_tx.send(exit_frame);
+        }
+    }
+
     #[cfg(test)]
     pub fn total_replay_bytes(&self) -> usize {
         self.total_replay_bytes.load(Ordering::Acquire)
@@ -757,25 +789,26 @@ impl MachineTerminalManager {
         }
         self.outbound_gate.wake_all();
 
-        let task_ids: Vec<String> = { self.tasks.lock().await.keys().cloned().collect() };
+        let drained: Vec<(String, tokio::task::JoinHandle<()>)> =
+            { self.tasks.lock().await.drain().collect() };
         let deadline = tokio::time::Instant::now() + timeout;
-        for tid in task_ids {
-            let maybe_handle = { self.tasks.lock().await.remove(&tid) };
-            let Some(mut handle) = maybe_handle else {
-                continue;
-            };
-            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if rem.is_zero() {
-                if !handle.is_finished() {
-                    self.tasks.lock().await.insert(tid, handle);
+        let unfinished = futures_util::future::join_all(drained.into_iter().map(
+            |(tid, mut handle)| async move {
+                if tokio::time::timeout_at(deadline, &mut handle).await.is_err()
+                    && !handle.is_finished()
+                {
+                    Some((tid, handle))
+                } else {
+                    None
                 }
-                continue;
-            }
-            if tokio::time::timeout(rem, &mut handle).await.is_err() && !handle.is_finished() {
-                self.tasks.lock().await.insert(tid, handle);
-            }
+            },
+        ))
+        .await;
+        let mut tasks = self.tasks.lock().await;
+        for (tid, handle) in unfinished.into_iter().flatten() {
+            tasks.insert(tid, handle);
         }
-        self.tasks.lock().await.len()
+        tasks.len()
     }
 
     pub async fn dispatch(
@@ -1247,11 +1280,12 @@ impl MachineTerminalManager {
                         "terminalId": tid,
                         "reason": "cancelled_during_open",
                     });
-                    if let Some(ref pty_tx) = metered_sink {
-                        let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
-                    } else {
-                        let _ = outbound_tx.send(exit_frame);
-                    }
+                    manager.send_terminal_exit_frame(
+                        true,
+                        exit_frame,
+                        metered_sink.as_ref(),
+                        &outbound_tx,
+                    );
                 }
                 manager.sessions.lock().await.remove(&tid);
                 manager.tasks.lock().await.remove(&tid);
@@ -1845,11 +1879,12 @@ impl MachineTerminalManager {
                     if let Some(reason) = close_reason {
                         exit_frame["reason"] = json!(reason);
                     }
-                    if let Some(ref pty_tx) = metered_sink {
-                        let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
-                    } else {
-                        let _ = outbound_tx.send(exit_frame);
-                    }
+                    manager.send_terminal_exit_frame(
+                        was_explicit_close,
+                        exit_frame,
+                        metered_sink.as_ref(),
+                        &outbound_tx,
+                    );
                 }
             } else if !suppress_exit_for_revocation {
                 let mut delivered_exit = false;
@@ -1895,7 +1930,9 @@ impl MachineTerminalManager {
                     manager.resolve_live_delivery(&outbound_tx, &auth_rx)
                 {
                     if was_attached && (expected_sink_gen == 0 || cur_gen == expected_sink_gen) {
-                        delivered_exit = if let Some(ref pty_tx) = pty_tx_opt {
+                        delivered_exit = if was_explicit_close && cur_gen > 0 {
+                            ctrl_tx.send(exit_frame).is_ok()
+                        } else if let Some(ref pty_tx) = pty_tx_opt {
                             pty_tx.send(MeteredTerminalFrame::control(exit_frame)).is_ok()
                         } else {
                             ctrl_tx.send(exit_frame).is_ok()
@@ -5616,10 +5653,20 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
 
+        struct SignalReleaseGuard(Vec<GateSignal>);
+        impl Drop for SignalReleaseGuard {
+            fn drop(&mut self) {
+                for sig in &self.0 {
+                    sig.release();
+                }
+            }
+        }
+
         // Slot 0 keeps BOTH wait_task (slot0_wait_sig) and reader_task (slot0_read_sig)
         // blocked past the 25ms inner join timeout even after kill() runs.
         let slot0_wait_sig = GateSignal::new();
         let slot0_read_sig = GateSignal::new();
+        let mut cleanup_signals = vec![slot0_wait_sig.clone(), slot0_read_sig.clone()];
         let slot0_wait_clone = slot0_wait_sig.clone();
         let slot0_read_clone = slot0_read_sig.clone();
 
@@ -5659,6 +5706,8 @@ mod tests {
             let tid = format!("slot-{i}");
             let wait_sig = GateSignal::new();
             let read_sig = GateSignal::new();
+            cleanup_signals.push(wait_sig.clone());
+            cleanup_signals.push(read_sig.clone());
             let killer_targets = vec![wait_sig.clone(), read_sig.clone()];
             mgr.open_with_spawner(
                 json!({
@@ -5692,6 +5741,7 @@ mod tests {
             })
             .await;
         }
+        let _signal_guard = SignalReleaseGuard(cleanup_signals);
         assert_eq!(mgr.active_count().await, MAX_CONCURRENT_TERMINALS);
 
         // Request close of slot-0 and wait well past the 25ms inner join timeout.
