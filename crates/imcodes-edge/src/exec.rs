@@ -31,6 +31,17 @@ pub struct MachineExecWorker {
     pipe_drain_timeout: Duration,
     #[cfg(test)]
     pipe_drain_entered_tx: watch::Sender<usize>,
+    #[cfg(test)]
+    test_cleanup: Option<TestCleanupConfig>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct TestCleanupConfig {
+    taskkill_budget: Duration,
+    reap_budget: Duration,
+    simulate_pending_taskkill: bool,
+    simulate_pending_target_wait: bool,
 }
 
 impl MachineExecWorker {
@@ -42,6 +53,8 @@ impl MachineExecWorker {
             pipe_drain_timeout: POST_KILL_PIPE_DRAIN_TIMEOUT,
             #[cfg(test)]
             pipe_drain_entered_tx,
+            #[cfg(test)]
+            test_cleanup: None,
         }
     }
 
@@ -52,6 +65,18 @@ impl MachineExecWorker {
             active: Arc::new(Mutex::new(HashMap::new())),
             pipe_drain_timeout: timeout,
             pipe_drain_entered_tx,
+            test_cleanup: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_test_cleanup_for_test(pipe_drain_timeout: Duration, cfg: TestCleanupConfig) -> Self {
+        let (pipe_drain_entered_tx, _) = watch::channel(0usize);
+        Self {
+            active: Arc::new(Mutex::new(HashMap::new())),
+            pipe_drain_timeout,
+            pipe_drain_entered_tx,
+            test_cleanup: Some(cfg),
         }
     }
 
@@ -133,6 +158,8 @@ impl MachineExecWorker {
         let pipe_drain_timeout = self.pipe_drain_timeout;
         #[cfg(test)]
         let pipe_drain_entered_tx = self.pipe_drain_entered_tx.clone();
+        #[cfg(test)]
+        let test_cleanup = self.test_cleanup;
         tokio::spawn(async move {
             let result = execute_single_with_pipe_drain(
                 &correlation_id,
@@ -143,6 +170,8 @@ impl MachineExecWorker {
                 pipe_drain_timeout,
                 #[cfg(test)]
                 Some(&pipe_drain_entered_tx),
+                #[cfg(test)]
+                test_cleanup,
             )
             .await;
             worker.active.lock().await.remove(&correlation_id);
@@ -359,7 +388,79 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
     Ok(cmd)
 }
 
-async fn kill_process_tree(child: &mut tokio::process::Child) {
+#[cfg(test)]
+async fn wait_or_start_kill_and_reap<W1, F, W2>(
+    initial_wait: Option<(W1, Duration)>,
+    start_kill: F,
+    reap_wait: W2,
+    reap_budget: Duration,
+) -> bool
+where
+    W1: std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+    F: FnOnce(),
+    W2: std::future::Future<Output = std::io::Result<std::process::ExitStatus>>,
+{
+    if let Some((wait_fut, budget)) = initial_wait {
+        if tokio::time::timeout(budget, wait_fut).await.is_ok() {
+            return true;
+        }
+    }
+    start_kill();
+    tokio::time::timeout(reap_budget, reap_wait).await.is_ok()
+}
+
+async fn reap_child_with_budget(
+    child: &mut tokio::process::Child,
+    wait_budget: Option<Duration>,
+    reap_budget: Duration,
+) {
+    if let Some(budget) = wait_budget {
+        if tokio::time::timeout(budget, child.wait()).await.is_ok() {
+            return;
+        }
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(reap_budget, child.wait()).await;
+}
+
+async fn kill_process_tree(
+    child: &mut tokio::process::Child,
+    #[cfg(test)] test_cleanup: Option<TestCleanupConfig>,
+) {
+    let reap_budget = {
+        #[cfg(test)]
+        {
+            test_cleanup.map_or(POST_KILL_WAIT_TIMEOUT, |c| c.reap_budget)
+        }
+        #[cfg(not(test))]
+        {
+            POST_KILL_WAIT_TIMEOUT
+        }
+    };
+    #[cfg(any(windows, test))]
+    let taskkill_budget = {
+        #[cfg(test)]
+        {
+            test_cleanup.map_or(
+                {
+                    #[cfg(windows)]
+                    {
+                        TASKKILL_TIMEOUT
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        POST_KILL_WAIT_TIMEOUT
+                    }
+                },
+                |c| c.taskkill_budget,
+            )
+        }
+        #[cfg(not(test))]
+        {
+            TASKKILL_TIMEOUT
+        }
+    };
+
     if let Some(pid) = child.id() {
         #[cfg(unix)]
         unsafe {
@@ -376,16 +477,50 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
                 .kill_on_drop(true)
                 .creation_flags(CREATE_NO_WINDOW);
             if let Ok(mut kill_child) = kill_cmd.spawn() {
-                if tokio::time::timeout(TASKKILL_TIMEOUT, kill_child.wait())
-                    .await
-                    .is_err()
-                {
-                    let _ = kill_child.kill().await;
-                }
+                reap_child_with_budget(&mut kill_child, Some(taskkill_budget), reap_budget).await;
             }
         }
     }
-    let _ = child.kill().await;
+
+    #[cfg(test)]
+    if let Some(cfg) = test_cleanup {
+        if cfg.simulate_pending_taskkill {
+            let mut tk_killed = false;
+            wait_or_start_kill_and_reap(
+                Some((
+                    std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
+                    taskkill_budget,
+                )),
+                || {
+                    tk_killed = true;
+                },
+                std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
+                reap_budget,
+            )
+            .await;
+            assert!(tk_killed);
+        }
+        if cfg.simulate_pending_target_wait {
+            let _ = child.start_kill();
+            let mut target_killed = false;
+            wait_or_start_kill_and_reap(
+                None::<(
+                    std::future::Pending<std::io::Result<std::process::ExitStatus>>,
+                    Duration,
+                )>,
+                || {
+                    target_killed = true;
+                },
+                std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
+                reap_budget,
+            )
+            .await;
+            assert!(target_killed);
+            return;
+        }
+    }
+
+    reap_child_with_budget(child, None, reap_budget).await;
 }
 
 struct StreamCapture {
@@ -609,10 +744,13 @@ async fn execute_single(
         POST_KILL_PIPE_DRAIN_TIMEOUT,
         #[cfg(test)]
         None,
+        #[cfg(test)]
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_single_with_pipe_drain(
     correlation_id: &str,
     cmd: &Value,
@@ -621,6 +759,7 @@ async fn execute_single_with_pipe_drain(
     auth_rx: &mut watch::Receiver<bool>,
     pipe_drain_timeout: Duration,
     #[cfg(test)] pipe_drain_entered_tx: Option<&watch::Sender<usize>>,
+    #[cfg(test)] test_cleanup: Option<TestCleanupConfig>,
 ) -> Value {
     if !*auth_rx.borrow() {
         return error_result(correlation_id, "cancelled", 0);
@@ -689,20 +828,32 @@ async fn execute_single_with_pipe_drain(
         },
         _ = tokio::time::sleep_until(overall_deadline) => {
             timed_out = true;
-            kill_process_tree(&mut child).await;
-            let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
+            kill_process_tree(
+                &mut child,
+                #[cfg(test)]
+                test_cleanup,
+            )
+            .await;
             None
         }
         _ = wait_cancelled(&mut cancel_rx) => {
             cancelled = true;
-            kill_process_tree(&mut child).await;
-            let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
+            kill_process_tree(
+                &mut child,
+                #[cfg(test)]
+                test_cleanup,
+            )
+            .await;
             None
         }
         _ = wait_auth_revoked(auth_rx) => {
             cancelled = true;
-            kill_process_tree(&mut child).await;
-            let _ = tokio::time::timeout(POST_KILL_WAIT_TIMEOUT, child.wait()).await;
+            kill_process_tree(
+                &mut child,
+                #[cfg(test)]
+                test_cleanup,
+            )
+            .await;
             None
         }
     };
@@ -744,7 +895,12 @@ async fn execute_single_with_pipe_drain(
                 }
                 _ = wait_cancelled(&mut cancel_rx) => {
                     cancelled = true;
-                    kill_process_tree(&mut child).await;
+                    kill_process_tree(
+                        &mut child,
+                        #[cfg(test)]
+                        test_cleanup,
+                    )
+                    .await;
                     if stdout_done.is_none() {
                         stdout_task.abort();
                         let _ = (&mut stdout_task).await;
@@ -758,7 +914,12 @@ async fn execute_single_with_pipe_drain(
                 }
                 _ = wait_auth_revoked(auth_rx) => {
                     cancelled = true;
-                    kill_process_tree(&mut child).await;
+                    kill_process_tree(
+                        &mut child,
+                        #[cfg(test)]
+                        test_cleanup,
+                    )
+                    .await;
                     if stdout_done.is_none() {
                         stdout_task.abort();
                         let _ = (&mut stdout_task).await;
@@ -1637,5 +1798,289 @@ mod tests {
             .last()
             .unwrap()
             .contains("$global:LASTEXITCODE = 0;"));
+    }
+
+    #[tokio::test]
+    async fn bounded_cleanup_converges_on_pending_taskkill_and_target_wait_across_timeout_cancel_and_revocation(
+    ) {
+        // 1. Direct bounded-cleanup primitive: both initial wait and post-start_kill reap hang forever,
+        //    yet start_kill() fires and convergence finishes within budget.
+        let mut kill_called = false;
+        let started = Instant::now();
+        let reaped = wait_or_start_kill_and_reap(
+            Some((
+                std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
+                Duration::from_millis(25),
+            )),
+            || {
+                kill_called = true;
+            },
+            std::future::pending::<std::io::Result<std::process::ExitStatus>>(),
+            Duration::from_millis(25),
+        )
+        .await;
+        assert!(!reaped);
+        assert!(kill_called);
+        assert!(started.elapsed() < Duration::from_millis(400));
+
+        let cleanup_cfg = TestCleanupConfig {
+            taskkill_budget: Duration::from_millis(25),
+            reap_budget: Duration::from_millis(25),
+            simulate_pending_taskkill: true,
+            simulate_pending_target_wait: true,
+        };
+        #[cfg(not(windows))]
+        let (shell, slow_cmd, pipe_cmd) = ("sh", "sleep 10", "(sleep 2) &");
+        #[cfg(windows)]
+        let (shell, slow_cmd, pipe_cmd) = (
+            "cmd",
+            "ping -n 15 127.0.0.1 >nul",
+            "powershell -NoProfile -Command \"Start-Process -NoNewWindow ping -ArgumentList '-n','3','127.0.0.1'\"",
+        );
+
+        // 2. Timeout with simulated stuck taskkill + stuck target wait converges & frees slot.
+        let worker_to =
+            MachineExecWorker::with_test_cleanup_for_test(Duration::from_millis(80), cleanup_cfg);
+        let (tx_to, mut rx_to) = mpsc::unbounded_channel();
+        let (_auth_tx_to, auth_rx_to) = watch::channel(true);
+        let to_started = Instant::now();
+        worker_to
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-stuck-timeout",
+                    "shell": shell,
+                    "command": slow_cmd,
+                    "timeoutMs": REMOTE_EXEC_MIN_TIMEOUT_MS
+                }),
+                tx_to,
+                auth_rx_to,
+            )
+            .await;
+        let to_msg = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(msg) = rx_to.recv().await {
+                if msg["type"] == "machine.exec_result" {
+                    return msg;
+                }
+            }
+            panic!("missing timeout exec_result");
+        })
+        .await
+        .expect("timeout with stuck cleanup must converge promptly");
+        assert!(to_started.elapsed() < Duration::from_secs(2));
+        assert_eq!(to_msg["ok"], false);
+        assert!(to_msg["exitCode"].is_null());
+        assert_eq!(to_msg["timedOut"], true);
+        assert_eq!(to_msg["error"], "timeout");
+        worker_to.wait_until_idle_for_test().await;
+
+        // 3. Cancel during child wait with simulated stuck taskkill + stuck target wait.
+        let worker_cancel =
+            MachineExecWorker::with_test_cleanup_for_test(Duration::from_millis(80), cleanup_cfg);
+        let (tx_c, mut rx_c) = mpsc::unbounded_channel();
+        let (_auth_tx_c, auth_rx_c) = watch::channel(true);
+        worker_cancel
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-stuck-cancel",
+                    "shell": shell,
+                    "command": slow_cmd,
+                    "timeoutMs": 10_000
+                }),
+                tx_c,
+                auth_rx_c,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        worker_cancel.cancel_all().await;
+        let cancel_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = rx_c.recv().await {
+                if msg["type"] == "machine.exec_result" {
+                    return msg;
+                }
+            }
+            panic!("missing cancel exec_result");
+        })
+        .await
+        .expect("cancel with stuck cleanup must converge promptly");
+        assert_eq!(cancel_msg["ok"], false);
+        assert!(cancel_msg["exitCode"].is_null());
+        assert_eq!(cancel_msg["timedOut"], false);
+        assert_eq!(cancel_msg["error"], "cancelled");
+        worker_cancel.wait_until_idle_for_test().await;
+
+        // 4. Auth revocation during wait with simulated stuck cleanup suppresses result & frees slot.
+        let worker_auth =
+            MachineExecWorker::with_test_cleanup_for_test(Duration::from_millis(80), cleanup_cfg);
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+        let (auth_tx_a, auth_rx_a) = watch::channel(true);
+        worker_auth
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-stuck-auth",
+                    "shell": shell,
+                    "command": slow_cmd,
+                    "timeoutMs": 10_000
+                }),
+                tx_a,
+                auth_rx_a,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = auth_tx_a.send(false);
+        worker_auth.wait_until_idle_for_test().await;
+        assert!(rx_a.try_recv().is_err());
+
+        // 5. Unix post-exit pipe-drain cancel & auth revocation with simulated stuck cleanup.
+        #[cfg(unix)]
+        {
+            let worker_drain_c =
+                MachineExecWorker::with_test_cleanup_for_test(Duration::from_secs(5), cleanup_cfg);
+            let (tx_dc, mut rx_dc) = mpsc::unbounded_channel();
+            let (_auth_tx_dc, auth_rx_dc) = watch::channel(true);
+            worker_drain_c
+                .dispatch(
+                    json!({
+                        "type": "machine.exec",
+                        "correlationId": "corr-stuck-drain-cancel",
+                        "shell": "sh",
+                        "command": pipe_cmd,
+                        "timeoutMs": 10_000
+                    }),
+                    tx_dc,
+                    auth_rx_dc,
+                )
+                .await;
+            worker_drain_c.wait_for_pipe_drain_entered_for_test().await;
+            worker_drain_c.cancel_all().await;
+            let dc_msg = tokio::time::timeout(Duration::from_secs(2), rx_dc.recv())
+                .await
+                .expect("post-exit drain cancel with stuck cleanup must converge")
+                .expect("exec_result");
+            assert_eq!(dc_msg["ok"], false);
+            assert!(dc_msg["exitCode"].is_null());
+            assert_eq!(dc_msg["error"], "cancelled");
+            worker_drain_c.wait_until_idle_for_test().await;
+
+            let worker_drain_a =
+                MachineExecWorker::with_test_cleanup_for_test(Duration::from_secs(5), cleanup_cfg);
+            let (tx_da, mut rx_da) = mpsc::unbounded_channel();
+            let (auth_tx_da, auth_rx_da) = watch::channel(true);
+            worker_drain_a
+                .dispatch(
+                    json!({
+                        "type": "machine.exec",
+                        "correlationId": "corr-stuck-drain-auth",
+                        "shell": "sh",
+                        "command": pipe_cmd,
+                        "timeoutMs": 10_000
+                    }),
+                    tx_da,
+                    auth_rx_da,
+                )
+                .await;
+            worker_drain_a.wait_for_pipe_drain_entered_for_test().await;
+            let _ = auth_tx_da.send(false);
+            worker_drain_a.wait_until_idle_for_test().await;
+            assert!(rx_da.try_recv().is_err());
+        }
+        #[cfg(windows)]
+        let _ = pipe_cmd;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_and_powershell_execute_embedded_double_quotes_with_pipe_and_redirection() {
+        let cmd_str = r#"for /f "delims=" %A in ("quoted-pipe") do @echo %A | findstr "quoted-pipe" && echo "stderr-quoted" 1>&2 && exit /b 7"#;
+
+        // Counterexample: old `.args(["/d", "/s", "/c", cmd_str])` escapes quotes into `\"`, breaking cmd.exe parsing.
+        let legacy_out = tokio::process::Command::new("cmd.exe")
+            .args(["/d", "/s", "/c", cmd_str])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .expect("legacy cmd.exe run");
+        let legacy_stdout = String::from_utf8_lossy(&legacy_out.stdout);
+        assert!(
+            legacy_out.status.code() != Some(7) || legacy_stdout.contains("\\\""),
+            "expected legacy args path to fail or corrupt quotes, got status={:?} stdout={legacy_stdout:?}",
+            legacy_out.status.code()
+        );
+
+        // Production `build_shell_command("cmd", ...)` via `MachineExecWorker::dispatch` executes cleanly.
+        let worker = MachineExecWorker::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-win-cmd-quotes",
+                    "shell": "cmd",
+                    "command": cmd_str,
+                    "timeoutMs": 15_000
+                }),
+                tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let mut cmd_res = None;
+        while let Some(msg) = rx.recv().await {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == "corr-win-cmd-quotes"
+            {
+                cmd_res = Some(msg);
+                break;
+            }
+        }
+        let cmd_res = cmd_res.expect("cmd quote result");
+        assert_eq!(cmd_res["ok"], true, "cmd failed: {cmd_res:?}");
+        assert_eq!(cmd_res["exitCode"], 7, "cmd exitCode: {cmd_res:?}");
+        assert_eq!(cmd_res["timedOut"], false);
+        assert!(cmd_res.get("error").is_none());
+        let stdout = cmd_res["stdout"].as_str().unwrap_or("");
+        let stderr = cmd_res["stderr"].as_str().unwrap_or("");
+        assert!(
+            stdout.contains("quoted-pipe") && !stdout.contains("\\\""),
+            "stdout={stdout:?}"
+        );
+        assert!(
+            stderr.contains("\"stderr-quoted\"") && !stderr.contains("\\\""),
+            "stderr={stderr:?}"
+        );
+
+        // Production `powershell` resets $global:LASTEXITCODE = 0 after chcp preamble and handles quotes + exit code.
+        let (tx_ps, mut rx_ps) = mpsc::unbounded_channel();
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-win-ps-quotes",
+                    "shell": "powershell",
+                    "command": "if ($LASTEXITCODE -ne 0) { exit 99 }; Write-Output \"ps-quoted\"; exit 9",
+                    "timeoutMs": 60_000
+                }),
+                tx_ps,
+                auth_rx,
+            )
+            .await;
+        let mut ps_res = None;
+        while let Some(msg) = rx_ps.recv().await {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == "corr-win-ps-quotes"
+            {
+                ps_res = Some(msg);
+                break;
+            }
+        }
+        let ps_res = ps_res.expect("ps quote result");
+        assert_eq!(ps_res["ok"], true, "ps failed: {ps_res:?}");
+        assert_eq!(ps_res["exitCode"], 9, "ps exitCode: {ps_res:?}");
+        assert!(ps_res.get("error").is_none());
+        assert!(ps_res["stdout"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ps-quoted"));
+        worker.wait_until_idle_for_test().await;
     }
 }
