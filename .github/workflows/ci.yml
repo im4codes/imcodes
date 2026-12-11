@@ -194,9 +194,15 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION_PRIMARY }}
           cache: 'npm'
+      - name: Cache Homebrew tmux bottles
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/homebrew-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-homebrew-tmux-v1
       - name: Install tmux
         timeout-minutes: 10
         env:
+          HOMEBREW_CACHE: ${{ runner.temp }}/homebrew-cache
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
@@ -2587,8 +2593,10 @@ jobs:
             APP_VERSION=${{ needs.release_version.outputs.app_version }}
             SOURCE_COMMIT=${{ github.sha }}
             IMCODES_EMBEDDING_PRELOAD_SOFT_FAIL=1
-          cache-from: type=gha
-          cache-to: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && 'type=gha,mode=max' || '' }}
+          cache-from: |
+            ${{ github.ref == 'refs/heads/dev' && 'type=gha,scope=docker-dev' || '' }}
+            type=gha
+          cache-to: ${{ (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main') && 'type=gha,mode=max' || (github.ref == 'refs/heads/dev' && 'type=gha,mode=max,scope=docker-dev' || '') }}
           load: true
           push: false
 

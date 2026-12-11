@@ -217,15 +217,44 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(jobs['android-release']!.if).toContain("github.event_name == 'workflow_dispatch'");
   });
 
-  it('builds docker once into local daemon, skips GHA cache upload on dev, and pushes verified tags with fail-closed digest output', () => {
+  it('builds docker once into local daemon, uses scoped GHA cache on dev plus release cache on main/master, and pushes verified tags with fail-closed digest output', () => {
     const jobs = ci().jobs;
     const dockerSteps = jobs.docker!.steps;
     const buildActions = dockerSteps.filter((s) => s.uses === 'docker/build-push-action@v6');
     expect(buildActions).toHaveLength(1);
     expect(buildActions[0]!.with?.load).toBe(true);
     expect(buildActions[0]!.with?.push).toBe(false);
-    expect(String(buildActions[0]!.with?.['cache-to'] ?? '')).toContain("github.ref == 'refs/heads/master'");
-    expect(String(buildActions[0]!.with?.['cache-to'] ?? '')).not.toContain("refs/heads/dev");
+    const cacheFromRaw = String(buildActions[0]!.with?.['cache-from'] ?? '');
+    const cacheToRaw = String(buildActions[0]!.with?.['cache-to'] ?? '');
+    expect(cacheFromRaw).toContain("github.ref == 'refs/heads/dev'");
+    expect(cacheFromRaw).toContain('type=gha,scope=docker-dev');
+    expect(cacheFromRaw).toContain('type=gha');
+    expect(cacheToRaw).toContain("github.ref == 'refs/heads/master'");
+    expect(cacheToRaw).toContain("github.ref == 'refs/heads/main'");
+    expect(cacheToRaw).toContain("github.ref == 'refs/heads/dev'");
+    expect(cacheToRaw).toContain('type=gha,mode=max,scope=docker-dev');
+
+    const evalExpr = (expr: string, ref: string) => {
+      const jsExpr = expr
+        .replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+        .replace(/github\.ref/g, JSON.stringify(ref));
+      return new Function(`return (${jsExpr});`)() as string;
+    };
+    const resolveCacheFrom = (ref: string) =>
+      cacheFromRaw
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .map((line) => (line.startsWith('${{') ? evalExpr(line, ref) : line))
+        .filter(Boolean);
+
+    expect(resolveCacheFrom('refs/heads/dev')).toEqual(['type=gha,scope=docker-dev', 'type=gha']);
+    expect(resolveCacheFrom('refs/heads/master')).toEqual(['type=gha']);
+    expect(resolveCacheFrom('refs/heads/main')).toEqual(['type=gha']);
+    expect(evalExpr(cacheToRaw, 'refs/heads/dev')).toBe('type=gha,mode=max,scope=docker-dev');
+    expect(evalExpr(cacheToRaw, 'refs/heads/master')).toBe('type=gha,mode=max');
+    expect(evalExpr(cacheToRaw, 'refs/heads/main')).toBe('type=gha,mode=max');
+    expect(evalExpr(cacheToRaw, 'refs/pull/42/merge')).toBe('');
 
     const smokeIdx = dockerSteps.findIndex((s) => s.name === 'Container startup smoke test');
     const pushStepIdx = dockerSteps.findIndex((s) => s.name === 'Push verified image');
@@ -292,8 +321,17 @@ describe('bounded parallel daemon CI, with unchanged release safety', () => {
     expect(macRdTests['runs-on']).toBe('macos-15-intel');
     expect(macRdTests['timeout-minutes']).toBe(45);
     expect(jobs.docker!.needs).toEqual(expect.arrayContaining(['macos-unit-tests', 'macos-remote-desktop-tests']));
-    const tmuxInstallStep = macUnit.steps.find((s) => s.name === 'Install tmux')!;
+    const brewCacheIdx = macUnit.steps.findIndex((s) => s.name === 'Cache Homebrew tmux bottles');
+    const tmuxInstallIdx = macUnit.steps.findIndex((s) => s.name === 'Install tmux');
+    expect(brewCacheIdx).toBeGreaterThan(-1);
+    expect(tmuxInstallIdx).toBeGreaterThan(brewCacheIdx);
+    const brewCacheStep = macUnit.steps[brewCacheIdx]!;
+    expect(brewCacheStep.uses).toBe('actions/cache@v4');
+    expect(brewCacheStep.with?.path).toBe('${{ runner.temp }}/homebrew-cache');
+    expect(brewCacheStep.with?.key).toBe('${{ runner.os }}-${{ runner.arch }}-homebrew-tmux-v1');
+    const tmuxInstallStep = macUnit.steps[tmuxInstallIdx]!;
     expect(tmuxInstallStep['timeout-minutes']).toBeLessThanOrEqual(15);
+    expect(tmuxInstallStep.env?.HOMEBREW_CACHE).toBe('${{ runner.temp }}/homebrew-cache');
     expect(tmuxInstallStep.env?.HOMEBREW_NO_AUTO_UPDATE).toBe('1');
     expect(tmuxInstallStep.env?.HOMEBREW_NO_INSTALL_CLEANUP).toBe('1');
     expect(tmuxInstallStep.env?.HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK).toBe('1');
