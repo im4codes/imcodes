@@ -16,7 +16,7 @@ import {
   CONTROLLED_NODE_OS_MAC,
   CONTROLLED_NODE_OS_WIN,
 } from '../../shared/controlled-node-artifacts.js';
-import { CONTROLLED_NODE_UPGRADE_STATUS, DAEMON_UPGRADE_DELIVERY_STATUS, DAEMON_UPGRADE_SOURCE } from '../../shared/daemon-upgrade.js';
+import { CONTROLLED_NODE_UPGRADE_STATUS, DAEMON_UPGRADE_DELIVERY_STATUS, DAEMON_UPGRADE_SOURCE, controlledNodeUpgradeStaggerMs } from '../../shared/daemon-upgrade.js';
 import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../shared/remote-desktop.js';
 import {
@@ -212,11 +212,16 @@ function writeLinuxRemoteDesktopWorker(dir: string, version: string): void {
   );
 }
 
+// Wait for real asynchronous artifact/DB work without moving the fake clock.
+// Capture these before vi.useFakeTimers() installs the virtual clock.
+const realNow = Date.now;
+const realSetTimeout = setTimeout;
+
 async function waitForReal(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = realNow() + timeoutMs;
   while (!predicate()) {
-    if (Date.now() > deadline) throw new Error('waitForReal timeout');
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    if (realNow() > deadline) throw new Error('waitForReal timeout');
+    await new Promise((resolve) => realSetTimeout(resolve, 5));
   }
 }
 
@@ -227,11 +232,13 @@ async function waitForReal(predicate: () => boolean, timeoutMs = 2_000): Promise
  */
 async function waitForPostAuthUpgradeArmed(bridge: WsBridge): Promise<void> {
   const internal = bridge as unknown as { authPromise: Promise<void> | null };
-  await waitForReal(() => bridge.isDaemonConnected());
-  while (internal.authPromise) {
-    await internal.authPromise;
-  }
-  await Promise.resolve();
+  // The auth frame installs this promise synchronously. Await it directly so
+  // no polling interval can consume the post-auth upgrade stagger.
+  const authPromise = internal.authPromise;
+  expect(authPromise).not.toBeNull();
+  await authPromise;
+  expect(internal.authPromise).toBeNull();
+  expect(bridge.isDaemonConnected()).toBe(true);
 }
 
 describe('controlled-node upgrade artifact availability', () => {
@@ -323,7 +330,7 @@ describe('controlled-node upgrade artifact availability', () => {
   });
 
   it('prevents WsBridge auto-upgrade and legacy rescue for Windows nodes lacking artifacts, clears stale failed DB state, and resumes once artifacts exist', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     const dir = makeTempDir();
     writeLinuxAndMacArtifacts(dir, '2026.11.6643-dev.6687');
     process.env.IMCODES_NODE_EXE_DIR = dir;
@@ -765,7 +772,7 @@ describe('controlled-node upgrade artifact availability', () => {
   });
 
   it('verifies edge upgrade availability and legacy worker compatibility for TS -> Rust migration (including equal-version and skewed edge versions)', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     const dir = makeTempDir();
     const catalog = new ArtifactCatalog();
     const edgeVersion = '2026.12.1-edge.1';
@@ -914,7 +921,7 @@ describe('controlled-node upgrade artifact availability', () => {
   });
 
   it('preserves pending manual requests and failed/backoff lifecycle across same-version TS->Rust reconnects until edge promotes', async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     const dir = makeTempDir();
     const edgeVersion = '2026.12.2-edge.1';
     const edgeSpecs = [
@@ -950,7 +957,11 @@ describe('controlled-node upgrade artifact availability', () => {
 
     const token = 'same-version-lifecycle-token';
     const tokenHash = sha256Hex(token);
-    const serverId = `same-ver-bridge-${randomBytes(4).toString('hex')}`;
+    // A 1ms stagger exposes the original auto-advancing-clock race rather than
+    // hiding it behind a randomly selected multi-second delay.
+    const serverId = 'same-ver-bridge-00002ef9';
+    const stagger = controlledNodeUpgradeStaggerMs(serverId);
+    expect(stagger).toBe(1);
     let persistedAbi = CONTROLLED_NODE_ABI_MODERN;
     const sharedDb = {
       queryOne: async () => ({
@@ -990,7 +1001,7 @@ describe('controlled-node upgrade artifact availability', () => {
     ws0.emit('close');
 
     // 2. Queue a manual upgrade while offline; reconnecting same-version as modern must NOT clear it
-    //    and must flush the manual command immediately upon auth.
+    //    and must flush the manual command at the controlled-node post-auth stagger.
     const manualReq = bridge.requestDaemonUpgrade({
       targetVersion: edgeVersion,
       source: DAEMON_UPGRADE_SOURCE.MANUAL,
@@ -1004,6 +1015,7 @@ describe('controlled-node upgrade artifact availability', () => {
     });
 
     const ws1 = new MockWs();
+    const beforeReconnect = Date.now();
     bridge.handleDaemonConnection(ws1 as never, sharedDb, {} as never);
     ws1.emit('message', JSON.stringify({
       type: 'auth',
@@ -1014,13 +1026,18 @@ describe('controlled-node upgrade artifact availability', () => {
       abiProfile: CONTROLLED_NODE_ABI_MODERN,
     }));
     await waitForPostAuthUpgradeArmed(bridge);
+    expect(Date.now()).toBe(beforeReconnect);
+    expect(ws1.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
     expect(bridge.daemonUpgradeStatus().upgrade).toMatchObject({
       status: 'pending_offline',
       source: DAEMON_UPGRADE_SOURCE.MANUAL,
       targetVersion: edgeVersion,
       upgradeId: manualReq.upgradeId,
     });
-    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(stagger);
+    expect(ws1.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(1);
+    // A later auto-trigger must not deliver a second copy of the pending request.
+    await vi.advanceTimersByTimeAsync(20_000 - stagger);
 
     const manualUpgrades = ws1.sentMessages().filter((m) => m.type === 'daemon.upgrade');
     expect(manualUpgrades).toHaveLength(1);
