@@ -2596,7 +2596,8 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.btn-paste-embedded\s*\{[^}]*width:\s*28px[^}]*height:\s*28px[^}]*border-radius:\s*999px[^}]*align-self:\s*flex-end/);
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.controls-composer-trailing-actions\)\s+\.controls-input\.controls-input-with-trailing-4\s*\{[^}]*padding-right:\s*132px/);
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.controls-composer-trailing-actions\)\s+\.controls-input\.controls-input-with-trailing-5\s*\{[^}]*padding-right:\s*162px/);
-    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded:has\(\.controls-composer-trailing-actions\)\s+\.controls-input\.controls-input-with-trailing-5\s*\{[^}]*padding-right:\s*176px/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.controls-composer-trailing-actions\s*\{[^}]*flex-direction:\s*column[^}]*justify-content:\s*flex-start[^}]*align-items:\s*center[^}]*top:\s*10px[^}]*bottom:\s*10px[^}]*right:\s*10px[^}]*transform:\s*none/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.controls-composer-trailing-actions \.composer-upload-split\s*\{[^}]*flex-direction:\s*column/);
     expect(mobileBlocks).toMatch(/\.controls-composer-with-send-compact\s+\.controls-input\.controls-input-with-trailing-1\s*\{[^}]*padding-right:\s*44px/);
     expect(mobileBlocks).toMatch(/\.controls-composer-with-send-compact\s+\.controls-input\.controls-input-with-trailing-2\s*\{[^}]*padding-right:\s*74px/);
     expect(mobileBlocks).toMatch(/\.controls-composer-with-send-compact\s+\.controls-input\.controls-input-with-trailing-3\s*\{[^}]*padding-right:\s*118px/);
@@ -2607,14 +2608,14 @@ describe('styles.css regression contracts', () => {
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-3\s*\{[^}]*padding-right:\s*118px/);
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-4\s*\{[^}]*padding-right:\s*132px/);
     expect(mobileBlocks).toMatch(/\.controls-composer:has\(\.btn-send-embedded-compact\)\s+\.controls-input\.controls-input-with-trailing-5\s*\{[^}]*padding-right:\s*162px/);
-    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded:has\(\.controls-composer-trailing-actions\)\s+\.controls-input\.controls-input-with-trailing-5|\.controls-composer-mobile-expanded\.controls-composer-with-send-compact\s+\.controls-input\.controls-input-with-trailing-5\s*\{[^}]*padding-right:\s*176px/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded:has\(\.controls-composer-trailing-actions\)\s+\.controls-input:is\([^)]*controls-input-with-trailing-5[^)]*\)[\s\S]*?\.controls-composer-mobile-expanded\.controls-composer-with-send-compact\s+\.controls-input:is\([^)]*controls-input-with-trailing-5[^)]*\)[\s\S]*?\.controls-composer-mobile-expanded:has\(\.btn-send-embedded-compact\)\s+\.controls-input:is\([^)]*controls-input-with-trailing-5[^)]*\)\s*\{[^}]*padding-right:\s*46px/);
     expect(cssWithoutComments).toMatch(/\.layout\s+\.controls\s+\.btn-voice-embedded,\s*\.layout\s+\.controls\s+\.btn-attachment-embedded,\s*\.layout\s+\.controls\s+\.btn-paste-embedded/);
     expect(cssWithoutComments).toMatch(/\.btn-voice\.btn-voice-inline-ready\s*\{[^}]*color:\s*#38bdf8/);
     expect(cssWithoutComments).toMatch(/\.auto-dictate-prompt\s*\{[^}]*display:\s*flex/);
     expect(cssWithoutComments).toMatch(/\.layout\s+\.controls\s+\.btn-voice\.btn-voice-inline-ready\s*\{[^}]*color:\s*#38bdf8/);
     expect(cssWithoutComments).toMatch(/\.layout\s+\.auto-dictate-prompt\s*\{/);
     expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn-voice\.btn-voice-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
-    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn\.btn-primary\.btn-send-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center/);
+    expect(mobileBlocks).toMatch(/\.controls-composer-mobile-expanded \.btn\.btn-primary\.btn-send-embedded-compact\s*\{[^}]*width:\s*30px[^}]*height:\s*30px[^}]*align-self:\s*center[^}]*margin-top:\s*auto/);
     expect(mobileBlocks).toMatch(/\.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(220px,\s*38vh\)/);
     expect(cssWithoutComments).toMatch(/\.subcard \.controls-input\.controls-input-inline-voice-expanded\s*\{[^}]*max-height:\s*min\(160px,\s*35vh\)/);
   });

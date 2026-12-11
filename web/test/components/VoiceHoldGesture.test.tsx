@@ -5861,19 +5861,29 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           trailingCount: 3,
         });
 
-        // Expanded fullscreen mobile composer: 30x30 centered compact Send
+        // Expanded fullscreen mobile composer: vertical right-edge stack (Voice top, Send bottom) with single-column padding-right
         await page.click('.btn-input-expand');
         await page.waitForSelector('.controls-composer-mobile-expanded .btn-send-embedded-compact');
         const expandedMetrics = await page.evaluate(() => {
+          const input = document.querySelector('.controls-input') as HTMLElement;
           const send = document.querySelector('.btn-send-embedded-compact')!.getBoundingClientRect();
           const mic = document.querySelector('.btn-voice-embedded-compact')!.getBoundingClientRect();
+          const paste = document.querySelector('.btn-paste-embedded')!.getBoundingClientRect();
           return {
             width: Math.round(send.width),
             height: Math.round(send.height),
-            centeredWithMic: Math.abs((send.top + send.bottom) / 2 - (mic.top + mic.bottom) / 2) <= 1,
+            columnAligned: Math.abs((send.left + send.right) / 2 - (mic.left + mic.right) / 2) <= 1,
+            voiceTopPasteMidSendBottom: mic.bottom <= paste.top + 0.5 && paste.bottom <= send.top + 0.5,
+            paddingRightNarrow: Number.parseFloat(getComputedStyle(input).paddingRight || '0') <= 56,
           };
         });
-        expect(expandedMetrics).toEqual({ width: 30, height: 30, centeredWithMic: true });
+        expect(expandedMetrics).toEqual({
+          width: 30,
+          height: 30,
+          columnAligned: true,
+          voiceTopPasteMidSendBottom: true,
+          paddingRightNarrow: true,
+        });
 
         // Wait for expansion's deferred focus, then blur before collapsing so
         // the collapse's own deferred focus() must produce a real focus transition.

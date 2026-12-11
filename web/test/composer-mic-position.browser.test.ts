@@ -333,26 +333,48 @@ describe('Composer mic stationary geometry in real Chromium', () => {
         expect(procMetrics.direct.right).toBeLessThanOrEqual(procMetrics.send.left + 0.5);
         expect(procMetrics.paddingRight).toBeGreaterThanOrEqual(procMetrics.neededRight);
 
-        // 3. Expanded mobile composer keeps embedded split horizontal (26x26 row)
+        // 3. Expanded mobile composer stacks trailing actions + embedded split vertically (Voice top, split middle, Send bottom) with single-column padding-right
         const expandedMetrics = await page.evaluate(() => {
           const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
           const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
           composer.classList.add('controls-composer-mobile-expanded');
           input.classList.remove('controls-input-with-trailing-3');
           input.classList.add('controls-input-with-trailing-4');
           const split = document.querySelector('[data-testid="embedded-split"]') as HTMLElement;
+          const composerRect = composer.getBoundingClientRect();
+          const inputRect = input.getBoundingClientRect();
+          const trailingRect = trailing.getBoundingClientRect();
+          const mic = document.querySelector('[data-testid="mob-mic"]')!.getBoundingClientRect();
+          const direct = document.querySelector('[data-testid="split-direct"]')!.getBoundingClientRect();
+          const relay = document.querySelector('[data-testid="split-relay"]')!.getBoundingClientRect();
+          const send = document.querySelector('[data-testid="mob-send"]')!.getBoundingClientRect();
           return {
+            trailingDirection: getComputedStyle(trailing).flexDirection,
             flexDirection: getComputedStyle(split).flexDirection,
-            direct: document.querySelector('[data-testid="split-direct"]')!.getBoundingClientRect(),
-            relay: document.querySelector('[data-testid="split-relay"]')!.getBoundingClientRect(),
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: inputRect.right - trailingRect.left,
+            composerRect,
+            trailingRect,
+            mic,
+            direct,
+            relay,
+            send,
           };
         });
-        expect(expandedMetrics.flexDirection).toBe('row');
+        expect(expandedMetrics.trailingDirection).toBe('column');
+        expect(expandedMetrics.flexDirection).toBe('column');
+        expect(expandedMetrics.paddingRight).toBeLessThanOrEqual(56);
+        expect(expandedMetrics.paddingRight).toBeGreaterThanOrEqual(expandedMetrics.neededRight);
         expect(expandedMetrics.direct.width).toBe(26);
         expect(expandedMetrics.direct.height).toBe(26);
         expect(expandedMetrics.relay.width).toBe(26);
         expect(expandedMetrics.relay.height).toBe(26);
-        expect(expandedMetrics.direct.right).toBeLessThanOrEqual(expandedMetrics.relay.left + 0.5);
+        expect(expandedMetrics.mic.bottom).toBeLessThanOrEqual(expandedMetrics.direct.top + 0.5);
+        expect(expandedMetrics.direct.bottom).toBeLessThanOrEqual(expandedMetrics.relay.top + 0.5);
+        expect(expandedMetrics.relay.bottom).toBeLessThanOrEqual(expandedMetrics.send.top + 0.5);
+        expect(expandedMetrics.send.bottom).toBeLessThanOrEqual(expandedMetrics.composerRect.bottom + 0.5);
+        expect(expandedMetrics.mic.top).toBeGreaterThanOrEqual(expandedMetrics.composerRect.top - 0.5);
 
         // 4. Multiline transport stacked side-actions: vertical column shrunk to 24x24 (total height <= 80px)
         const stackedMetrics = await page.evaluate((modeName) => {
@@ -477,6 +499,96 @@ describe('Composer mic stationary geometry in real Chromium', () => {
         });
         expect(noSendMetrics.relayRightmost).toBe(true);
         expect(noSendMetrics.paddingRight).toBeGreaterThanOrEqual(noSendMetrics.neededRight);
+
+        // 6. Expanded mobile composer boundaries:
+        //    (a) Voice + Paste (no Send when empty): Voice top, Paste below, single-column padding-right <= 56px
+        const expandedNoSend = await page.evaluate(() => {
+          const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          document.querySelector('[data-testid="embedded-split"]')?.remove();
+          composer.classList.add('controls-composer-mobile-expanded');
+          input.classList.remove('controls-input-with-trailing-4');
+          input.classList.add('controls-input-with-trailing-2');
+          const mic = document.querySelector('[data-testid="mob-mic"]')!.getBoundingClientRect();
+          const paste = document.querySelector('[data-testid="mob-paste"]')!.getBoundingClientRect();
+          const composerRect = composer.getBoundingClientRect();
+          const trailingRect = trailing.getBoundingClientRect();
+          const inputRect = input.getBoundingClientRect();
+          return {
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: inputRect.right - trailingRect.left,
+            trailingDirection: getComputedStyle(trailing).flexDirection,
+            mic,
+            paste,
+            composerRect,
+          };
+        });
+        expect(expandedNoSend.trailingDirection).toBe('column');
+        expect(expandedNoSend.paddingRight).toBeLessThanOrEqual(56);
+        expect(expandedNoSend.paddingRight).toBeGreaterThanOrEqual(expandedNoSend.neededRight);
+        expect(expandedNoSend.mic.bottom).toBeLessThanOrEqual(expandedNoSend.paste.top + 0.5);
+        expect(expandedNoSend.paste.bottom).toBeLessThanOrEqual(expandedNoSend.composerRect.bottom + 0.5);
+
+        //    (b) Voice + Paste + Send: Voice top, Paste middle, Send bottom, no clipping
+        const expandedWithSend = await page.evaluate(() => {
+          const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          const send = document.createElement('button');
+          send.type = 'button';
+          send.className = 'btn btn-primary btn-send-embedded-compact';
+          send.setAttribute('data-testid', 'mob-send');
+          send.textContent = '↑';
+          trailing.appendChild(send);
+          composer.classList.add('controls-composer-with-send-compact');
+          input.classList.remove('controls-input-with-trailing-2');
+          input.classList.add('controls-input-with-trailing-3');
+          const mic = document.querySelector('[data-testid="mob-mic"]')!.getBoundingClientRect();
+          const paste = document.querySelector('[data-testid="mob-paste"]')!.getBoundingClientRect();
+          const sendRect = send.getBoundingClientRect();
+          const composerRect = composer.getBoundingClientRect();
+          const trailingRect = trailing.getBoundingClientRect();
+          const inputRect = input.getBoundingClientRect();
+          return {
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: inputRect.right - trailingRect.left,
+            columnAligned: Math.abs((mic.left + mic.right) / 2 - (sendRect.left + sendRect.right) / 2) <= 1,
+            mic,
+            paste,
+            sendRect,
+            composerRect,
+          };
+        });
+        expect(expandedWithSend.paddingRight).toBeLessThanOrEqual(56);
+        expect(expandedWithSend.paddingRight).toBeGreaterThanOrEqual(expandedWithSend.neededRight);
+        expect(expandedWithSend.columnAligned).toBe(true);
+        expect(expandedWithSend.mic.bottom).toBeLessThanOrEqual(expandedWithSend.paste.top + 0.5);
+        expect(expandedWithSend.paste.bottom).toBeLessThanOrEqual(expandedWithSend.sendRect.top + 0.5);
+        expect(expandedWithSend.sendRect.bottom).toBeLessThanOrEqual(expandedWithSend.composerRect.bottom + 0.5);
+
+        //    (c) Voice + Send only: Voice top, Send bottom, no overlap
+        const expandedVoiceSendOnly = await page.evaluate(() => {
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          document.querySelector('[data-testid="mob-paste"]')?.remove();
+          input.classList.remove('controls-input-with-trailing-3');
+          input.classList.add('controls-input-with-trailing-2');
+          const mic = document.querySelector('[data-testid="mob-mic"]')!.getBoundingClientRect();
+          const sendRect = document.querySelector('[data-testid="mob-send"]')!.getBoundingClientRect();
+          const composerRect = document.querySelector('[data-testid="composer"]')!.getBoundingClientRect();
+          return {
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: input.getBoundingClientRect().right - trailing.getBoundingClientRect().left,
+            mic,
+            sendRect,
+            composerRect,
+          };
+        });
+        expect(expandedVoiceSendOnly.paddingRight).toBeLessThanOrEqual(56);
+        expect(expandedVoiceSendOnly.paddingRight).toBeGreaterThanOrEqual(expandedVoiceSendOnly.neededRight);
+        expect(expandedVoiceSendOnly.mic.bottom).toBeLessThanOrEqual(expandedVoiceSendOnly.sendRect.top + 0.5);
+        expect(expandedVoiceSendOnly.sendRect.bottom).toBeLessThanOrEqual(expandedVoiceSendOnly.composerRect.bottom + 0.5);
       }
     } finally {
       await browser.close();
