@@ -1278,15 +1278,21 @@ afterEach(() => {
     expect(document.querySelector('.controls-input')?.getAttribute('data-placeholder')).toBe('Send to my-project…\n/ commands · # phrases · @ files/agents · ; aliases · ^ nodes · % tasks · paste or drag files');
   });
 
-  it('shows embedded voice and disabled compact send button flush right on mobile when empty', () => {
+  it('shows embedded voice and paste flush right without compact send when empty on mobile, and reveals enabled compact send on input', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
     render(<SessionControls ws={makeWs() as any} activeSession={makeSession({ name: 'my-session' })} quickData={makeQuickData() as any} />);
-    const sendBtn = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
-    expect(sendBtn).toBeTruthy();
-    expect(sendBtn!.disabled).toBe(true);
+    expect(document.querySelector('.btn-send-embedded-compact')).toBeNull();
     expect(document.querySelector('.btn-voice-embedded')).toBeTruthy();
+    expect(document.querySelector('.btn-paste-embedded')).toBeTruthy();
     expect(document.querySelector('.controls-composer-trailing-reserve-send')).toBeNull();
     expect(screen.getByTitle('voice_input')).toBeDefined();
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.textContent = 'hi';
+    fireEvent.input(input);
+    const sendBtn = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
+    expect(sendBtn).toBeTruthy();
+    expect(sendBtn!.disabled).toBe(false);
   });
 
   it('uses an icon-only mobile delivery toggle and places attachment after voice inside the composer', () => {
@@ -1310,10 +1316,10 @@ afterEach(() => {
     expect(trailing!.classList.contains('controls-composer-trailing-reserve-send')).toBe(false);
     expect(Array.from(trailing!.children).map((node) => (node as HTMLElement).className)).toEqual([
       expect.stringContaining('btn-voice-embedded'),
+      expect.stringContaining('btn-paste-embedded'),
       expect.stringContaining('btn-attachment-embedded'),
-      expect.stringContaining('btn-send-embedded-compact'),
     ]);
-    expect((trailing!.querySelector('.btn-send-embedded-compact') as HTMLButtonElement).disabled).toBe(true);
+    expect(trailing!.querySelector('.btn-send-embedded-compact')).toBeNull();
     expect(screen.getAllByTitle('upload_file')).toHaveLength(1);
   });
 
@@ -1515,7 +1521,7 @@ afterEach(() => {
     expect(compactMic.classList.contains('btn-voice-inline-ready')).toBe(true);
     expect(compactMic.querySelector('[data-voice-icon="inline"]')).toBeTruthy();
     expect(compactMic.getAttribute('aria-pressed')).toBe('false');
-    expect(document.querySelector('.controls-composer')?.classList.contains('controls-composer-with-send-compact')).toBe(true);
+    expect(document.querySelector('.controls-composer')?.classList.contains('controls-composer-with-send-compact')).toBe(false);
 
     // Tapping compact mic starts inline dictation in empty composer (never opens VoiceOverlay)
     fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
@@ -1644,11 +1650,12 @@ afterEach(() => {
     fireEvent.input(input);
 
     expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
-    expect(input.classList.contains('controls-input-with-trailing-2')).toBe(true);
+    expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
     const trailing = container.querySelector('.controls-composer-trailing-actions');
     expect(trailing).toBeTruthy();
     expect(Array.from(trailing!.children).map((node) => (node as HTMLElement).className)).toEqual([
       expect.stringContaining('btn-voice-embedded-compact'),
+      expect.stringContaining('btn-paste-embedded'),
       expect.stringContaining('btn-send-embedded-compact'),
     ]);
     expect(container.querySelector('.composer-mobile-side-actions .btn-attachment-mobile-stacked')).toBeTruthy();
@@ -1667,35 +1674,31 @@ afterEach(() => {
     );
     const input = screen.getByRole('textbox') as HTMLDivElement;
 
-    // 1. Idle unfocused empty mobile composer: all 3 embedded buttons shown by default ([mic, +, send(disabled)]), flush right
+    // 1. Idle unfocused empty mobile composer: Send button is hidden ([mic, paste, +]), flush right
     const trailingIdle = view.container.querySelector('.controls-composer-trailing-actions')!;
     expect(trailingIdle.classList.contains('controls-composer-trailing-reserve-send')).toBe(false);
     expect(view.container.querySelector('.controls-composer-with-reserve-send')).toBeNull();
-    expect(view.container.querySelector('.controls-composer-with-send-compact')).toBeTruthy();
+    expect(view.container.querySelector('.controls-composer-with-send-compact')).toBeNull();
     expect(Array.from(trailingIdle.children).map((node) => (node as HTMLElement).className)).toEqual([
       expect.stringContaining('btn-voice-embedded'),
+      expect.stringContaining('btn-paste-embedded'),
       expect.stringContaining('btn-attachment-embedded'),
-      expect.stringContaining('btn-send-embedded-compact'),
     ]);
     expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
-    const sendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
-    expect(sendBtn).toBeTruthy();
-    expect(sendBtn.getAttribute('data-composer-send')).toBe('mobile-compact');
-    expect(sendBtn.disabled).toBe(true);
+    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
 
-    // 2. Focusing empty mobile composer keeps [compact mic, +, compact send(disabled)] in place
+    // 2. Focusing empty mobile composer keeps Send hidden ([compact mic, paste, +])
     fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
     const trailingFocused = view.container.querySelector('.controls-composer-trailing-actions')!;
     expect(Array.from(trailingFocused.children).map((node) => (node as HTMLElement).className)).toEqual([
       expect.stringContaining('btn-voice-embedded-compact'),
+      expect.stringContaining('btn-paste-embedded'),
       expect.stringContaining('btn-attachment-embedded'),
-      expect.stringContaining('btn-send-embedded-compact'),
     ]);
     expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
-    expect(view.container.querySelector('.btn-send-embedded-compact')).toBe(sendBtn);
-    expect(sendBtn.disabled).toBe(true);
+    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
 
-    // 3. Dictating into empty composer enables Send; pointerdown prevents blur, and tapping Send stops active dictation & sends
+    // 3. Dictating into empty composer reveals & enables Send; pointerdown prevents blur, and tapping Send stops active dictation, sends & hides Send again
     const compactMic = view.container.querySelector('.btn-voice-embedded.btn-voice-embedded-compact') as HTMLButtonElement;
     fireEvent.pointerDown(compactMic, { button: 0, pointerType: 'touch' });
     fireEvent.click(compactMic);
@@ -1703,7 +1706,11 @@ afterEach(() => {
       voiceOverlayMock.onResult?.('dictated command', false);
     });
     expect(input.textContent).toBe('dictated command');
+    const sendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
+    expect(sendBtn).toBeTruthy();
+    expect(sendBtn.getAttribute('data-composer-send')).toBe('mobile-compact');
     expect(sendBtn.disabled).toBe(false);
+    expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
     const pointerDownCancelled = !fireEvent.pointerDown(sendBtn, { button: 0, cancelable: true });
     expect(pointerDownCancelled).toBe(true);
 
@@ -1737,7 +1744,7 @@ afterEach(() => {
     voiceOverlayMock.onResult?.('phantom tail', false);
     expect(input.textContent).toBe('');
 
-    // 4. Typed/dictated text persists after blur (keyboard dismissed) -> compact Send remains enabled, sends cleanly & reverts to idle
+    // 4. Typed/dictated text persists after blur (keyboard dismissed) -> compact Send remains enabled, sends cleanly & disappears once empty
     input.textContent = 'send without keyboard';
     fireEvent.input(input);
     act(() => input.blur());
@@ -1746,9 +1753,7 @@ afterEach(() => {
     expect(dismissedSendBtn.disabled).toBe(false);
     fireEvent.click(dismissedSendBtn);
     expectSendPayload(ws, { sessionName: 'transport-mob-send', text: 'send without keyboard' });
-    const postSendBtn = view.container.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
-    expect(postSendBtn).toBeTruthy();
-    expect(postSendBtn!.disabled).toBe(true);
+    expect(view.container.querySelector('.btn-send-embedded-compact')).toBeNull();
     expect(view.container.querySelector('.btn-voice-embedded')?.classList.contains('btn-voice-embedded-compact')).toBe(false);
 
     // 5. Attachment-only while focused on mobile enables compact Send and sends cleanly
@@ -1765,7 +1770,7 @@ afterEach(() => {
     fireEvent.click(attSendBtn);
     expect(gatherSendCalls(ws).some((p) => /\/tmp\/att\.txt/.test(String(p.text ?? '')))).toBe(true);
 
-    // 6. Send-only boundary when voice is unavailable and no serverId on mobile -> trailing-1 with Send visible
+    // 6. Boundary when voice is unavailable and no serverId on mobile -> trailing-1 with Paste only while empty, trailing-2 with Paste + Send when typed
     cleanup();
     voiceOverlayMock.inputAvailable = false;
     try {
@@ -1774,8 +1779,13 @@ afterEach(() => {
       );
       const sendOnlyInput = screen.getByRole('textbox') as HTMLDivElement;
       expect(sendOnly.container.querySelector('.btn-voice-embedded')).toBeNull();
-      expect(sendOnly.container.querySelector('.btn-send-embedded-compact')).toBeTruthy();
+      expect(sendOnly.container.querySelector('.btn-paste-embedded')).toBeTruthy();
+      expect(sendOnly.container.querySelector('.btn-send-embedded-compact')).toBeNull();
       expect(sendOnlyInput.classList.contains('controls-input-with-trailing-1')).toBe(true);
+      sendOnlyInput.textContent = 'ready';
+      fireEvent.input(sendOnlyInput);
+      expect(sendOnly.container.querySelector('.btn-send-embedded-compact')).toBeTruthy();
+      expect(sendOnlyInput.classList.contains('controls-input-with-trailing-2')).toBe(true);
     } finally {
       voiceOverlayMock.inputAvailable = true;
     }
@@ -13487,20 +13497,21 @@ afterEach(() => {
         />,
       );
 
-      // Single-line embedded unfocused: voice + split(direct, relay) + always-visible compact Send => 4 trailing slots
+      // Single-line embedded unfocused empty: voice + paste + split(direct, relay) => 4 trailing slots (Send hidden while empty)
       const input = screen.getByRole('textbox') as HTMLDivElement;
       const trailing = container.querySelector('.controls-composer-trailing-actions');
       expect(trailing).toBeTruthy();
       expect(trailing!.classList.contains('controls-composer-trailing-reserve-send')).toBe(false);
       expect(trailing!.querySelector('.composer-upload-split')).toBeTruthy();
-      expect(trailing!.querySelector('.btn-send-embedded-compact')).toBeTruthy();
+      expect(trailing!.querySelector('.btn-paste-embedded')).toBeTruthy();
+      expect(trailing!.querySelector('.btn-send-embedded-compact')).toBeNull();
       expect(screen.queryByTestId('composer-upload-menu-btn')).toBeNull();
       expect(screen.getByTestId('composer-upload-direct-btn')).toBeTruthy();
       expect(screen.getByTestId('composer-r2-upload-btn')).toBeTruthy();
       expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
       expect(container.textContent ?? '').not.toContain('R2↑');
 
-      // Focusing single-line composer keeps 4 trailing slots
+      // Focusing single-line empty composer keeps 4 trailing slots
       fireEvent(input, new FocusEvent('focusin', { bubbles: true }));
       expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
 
@@ -13553,7 +13564,7 @@ afterEach(() => {
         expect(directFileTransferMocks.uploadFileWithDirectFallback.mock.calls.at(-1)?.[0]).not.toHaveProperty('preferRelay', true);
       });
 
-      // Multiline process session: keeps .composer-upload-split inside trailing actions with vertical single-column slot count (3 with send)
+      // Multiline process session: keeps .composer-upload-split inside trailing actions with vertical single-column slot count (4 with voice + paste + send)
       rerender(
         <SessionControls
           ws={ws as any}
@@ -13565,12 +13576,12 @@ afterEach(() => {
       expect(container.querySelector('.controls-mobile-multiline')).toBeTruthy();
       expect(container.querySelector('.composer-mobile-side-actions')).toBeNull();
       expect(container.querySelector('.controls-composer-trailing-actions .composer-upload-split')).toBeTruthy();
-      expect(input.classList.contains('controls-input-with-trailing-3')).toBe(true);
+      expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
 
-      // Expanded mobile composer restores horizontal slot count (4 with voice + split + send)
+      // Expanded mobile composer restores horizontal slot count (5 with voice + paste + split + send)
       fireEvent.click(container.querySelector('.btn-input-expand-floating') as HTMLElement);
       expect(container.querySelector('.controls-composer-mobile-expanded .composer-upload-split')).toBeTruthy();
-      expect(input.classList.contains('controls-input-with-trailing-4')).toBe(true);
+      expect(input.classList.contains('controls-input-with-trailing-5')).toBe(true);
 
       // When r2RelayAvailable is false, mobile falls back cleanly to a single direct upload trigger
       setServerR2RelayEnabled(false);
@@ -15281,6 +15292,191 @@ afterEach(() => {
       expect(saveUserPrefMock).toHaveBeenLastCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS, false);
       expect(deskMic.getAttribute('data-auto-dictate')).toBe('false');
       deskView.unmount();
+    });
+  });
+
+  describe('mobile composer paste button', () => {
+    it('renders icon-only paste button immediately to the right of the embedded mic on mobile and hides it on desktop', () => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      const mobView = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-mob-paste-pos"
+          activeSession={makeTransportSession({ name: 'mob-paste-pos' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      const trailing = mobView.container.querySelector('.controls-composer-trailing-actions')!;
+      expect(trailing).toBeTruthy();
+      const children = Array.from(trailing.children) as HTMLElement[];
+      const micIdx = children.findIndex((el) => el.classList.contains('btn-voice-embedded'));
+      const pasteIdx = children.findIndex((el) => el.dataset.testid === 'composer-paste-btn');
+      const attachIdx = children.findIndex((el) => el.querySelector('.btn-attachment-embedded') || el.classList.contains('btn-attachment-embedded'));
+      expect(micIdx).toBe(0);
+      expect(pasteIdx).toBe(micIdx + 1);
+      expect(attachIdx).toBe(pasteIdx + 1);
+      expect(children.findIndex((el) => el.classList.contains('btn-send-embedded-compact'))).toBe(-1);
+
+      // Typing text inserts Send at the rightmost slot ([mic] -> [paste] -> [attachment] -> [send])
+      const mobInput = screen.getByRole('textbox') as HTMLDivElement;
+      mobInput.textContent = 'hello';
+      fireEvent.input(mobInput);
+      const childrenWithText = Array.from(trailing.children) as HTMLElement[];
+      const sendIdx = childrenWithText.findIndex((el) => el.classList.contains('btn-send-embedded-compact'));
+      expect(sendIdx).toBe(attachIdx + 1);
+
+      const pasteBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+      expect(pasteBtn.classList.contains('btn-paste-embedded')).toBe(true);
+      expect(pasteBtn.textContent?.trim()).toBe('');
+      expect(pasteBtn.querySelector('svg')).toBeTruthy();
+      expect(pasteBtn.getAttribute('aria-label')).toBe('paste');
+      expect(pasteBtn.getAttribute('title')).toBe('paste');
+      expect(pasteBtn.disabled).toBe(false);
+
+      // Disabled when no session is selected / inputDisabled
+      mobView.rerender(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-mob-paste-pos"
+          activeSession={null}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect((screen.getByTestId('composer-paste-btn') as HTMLButtonElement).disabled).toBe(true);
+      mobView.unmount();
+
+      // Desktop layout omits mobile paste button completely
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      const deskView = render(
+        <SessionControls
+          ws={makeWs() as any}
+          serverId="srv-desk-no-paste"
+          activeSession={makeTransportSession({ name: 'desk-no-paste' })}
+          quickData={makeQuickData() as any}
+        />,
+      );
+      expect(screen.queryByTestId('composer-paste-btn')).toBeNull();
+      deskView.unmount();
+    });
+
+    it('keeps composer focus on pointerDown, inserts clipboard text (including long-text fallback), uploads clipboard image blobs, and handles empty/denied clipboard gracefully', async () => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      const prevClipboard = navigator.clipboard;
+      const readTextMock = vi.fn<() => Promise<string>>();
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { readText: readTextMock },
+      });
+
+      try {
+        const ws = makeWs();
+        render(
+          <SessionControls
+            ws={ws as any}
+            serverId="srv-mob-paste-op"
+            activeSession={makeTransportSession({ name: 'mob-paste-op' })}
+            quickData={makeQuickData() as any}
+          />,
+        );
+        const input = screen.getByRole('textbox') as HTMLDivElement;
+        const pasteBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+
+        // Primary pointerDown cancels default to preserve mobile keyboard focus
+        const pointerDownEventName = 'onpointerdown' in pasteBtn ? 'pointerdown' : 'PointerDown';
+        const pd = new MouseEvent(pointerDownEventName, { bubbles: true, cancelable: true, button: 0 });
+        fireEvent(pasteBtn, pd);
+        expect(pd.defaultPrevented).toBe(true);
+
+        // 1. Plain text paste via navigator.clipboard.readText() (unfocused -> manual insert fallback; focused -> execCommand)
+        readTextMock.mockResolvedValueOnce('hello pasted');
+        await act(async () => {
+          fireEvent.click(pasteBtn);
+        });
+        expect(readTextMock).toHaveBeenCalledTimes(1);
+        expect(input.textContent).toBe('hello pasted');
+
+        input.focus();
+        execCommandMock.mockClear();
+        readTextMock.mockResolvedValueOnce(' world');
+        await act(async () => {
+          fireEvent.click(pasteBtn);
+        });
+        expect(execCommandMock).toHaveBeenCalledWith('insertText', false, ' world');
+        expect(input.textContent).toBe('hello pasted world');
+
+        // 2. Empty clipboard shows warning and preserves existing text
+        readTextMock.mockResolvedValueOnce('');
+        await act(async () => {
+          fireEvent.click(pasteBtn);
+        });
+        expect(await screen.findByText('paste_empty')).toBeTruthy();
+        expect(input.textContent).toBe('hello pasted world');
+
+        // 3. Permission denied / unavailable shows warning and preserves existing text
+        readTextMock.mockRejectedValueOnce(Object.assign(new Error('denied'), { name: 'NotAllowedError' }));
+        await act(async () => {
+          fireEvent.click(pasteBtn);
+        });
+        expect(await screen.findByText('paste_unavailable')).toBeTruthy();
+        expect(input.textContent).toBe('hello pasted world');
+
+        // 4. Missing navigator.clipboard shows warning cleanly
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: undefined });
+        await act(async () => {
+          fireEvent.click(pasteBtn);
+        });
+        expect(await screen.findByText('paste_unavailable')).toBeTruthy();
+        expect(input.textContent).toBe('hello pasted world');
+
+        // 5. Clipboard image blob via navigator.clipboard.read() uploads attachment cleanly
+        uploadFileMock.mockResolvedValueOnce({ attachment: { daemonPath: '/tmp/clip.png' } });
+        const imgBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' });
+        const readMock = vi.fn(async () => [{
+          types: ['image/png'],
+          getType: vi.fn(async () => imgBlob),
+        }]);
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { read: readMock, readText: readTextMock },
+        });
+        await act(async () => {
+          fireEvent.click(pasteBtn);
+        });
+        await waitFor(() => {
+          expect(uploadFileMock).toHaveBeenCalledTimes(1);
+        });
+
+        // 6. Long text (> INLINE_PASTE_TEXT_CHAR_LIMIT) converts to pasted-text file upload
+        uploadFileMock.mockResolvedValueOnce({ attachment: { daemonPath: '/tmp/long.txt' } });
+        const huge = 'x'.repeat(20_500);
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { readText: vi.fn(async () => huge) },
+        });
+        await act(async () => {
+          fireEvent.click(pasteBtn);
+        });
+        await waitFor(() => {
+          expect(uploadFileMock).toHaveBeenCalledTimes(2);
+        });
+      } finally {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: prevClipboard });
+      }
+    });
+
+    it('defines session.paste, session.paste_empty, and session.paste_unavailable across all 7 locales', () => {
+      const webRoot = resolve(process.cwd().endsWith('/web') ? process.cwd() : resolve(process.cwd(), 'web'));
+      for (const locale of SUPPORTED_LOCALES) {
+        const messages = JSON.parse(readFileSync(resolve(webRoot, `src/i18n/locales/${locale}.json`), 'utf8')) as {
+          session?: Record<string, unknown>;
+        };
+        expect(typeof messages.session?.paste, `${locale} session.paste`).toBe('string');
+        expect((messages.session?.paste as string).trim().length, `${locale} session.paste`).toBeGreaterThan(0);
+        expect(typeof messages.session?.paste_empty, `${locale} session.paste_empty`).toBe('string');
+        expect((messages.session?.paste_empty as string).trim().length, `${locale} session.paste_empty`).toBeGreaterThan(0);
+        expect(typeof messages.session?.paste_unavailable, `${locale} session.paste_unavailable`).toBe('string');
+        expect((messages.session?.paste_unavailable as string).trim().length, `${locale} session.paste_unavailable`).toBeGreaterThan(0);
+      }
     });
   });
 });

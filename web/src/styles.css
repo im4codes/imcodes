@@ -1640,6 +1640,10 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   position: static;
   transform: none;
 }
+.btn-paste-embedded {
+  position: static;
+  transform: none;
+}
 .btn-voice.btn-voice-embedded-compact {
   width: 26px;
   height: 26px;
@@ -2391,6 +2395,7 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
 .controls-input.controls-input-with-trailing-2 { padding-right: 96px; }
 .controls-input.controls-input-with-trailing-3 { padding-right: 138px; }
 .controls-input.controls-input-with-trailing-4 { padding-right: 164px; }
+.controls-input.controls-input-with-trailing-5 { padding-right: 196px; }
 /* ── Desktop composer: one box, controls tucked underneath ────────────────
    The buttons live in the DOM as SIBLINGS of `.controls-composer`, not inside
    it, so this needs no markup change: letting `.controls` wrap and giving the
@@ -3767,6 +3772,28 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     color: #cbd5e1;
     flex-shrink: 0;
   }
+  .btn-paste-embedded {
+    width: 28px;
+    height: 28px;
+    min-width: 28px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 999px;
+    align-self: flex-end;
+    background: rgba(15,23,42,0.82);
+    border: 1px solid rgba(125,211,252,0.18);
+    color: #cbd5e1;
+    flex-shrink: 0;
+    -webkit-touch-callout: none;
+  }
+  .btn-paste-embedded svg {
+    width: 14px;
+    height: 14px;
+    display: block;
+    pointer-events: none;
+  }
   .controls-composer-trailing-actions .composer-upload-split {
     gap: 3px;
     align-self: flex-end;
@@ -3843,6 +3870,21 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     display: block;
     pointer-events: none;
   }
+  .controls-composer:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-1 {
+    padding-right: 44px;
+  }
+  .controls-composer:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-2 {
+    padding-right: 74px;
+  }
+  .controls-composer:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-3 {
+    padding-right: 118px;
+  }
+  .controls-composer:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-4 {
+    padding-right: 132px;
+  }
+  .controls-composer:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-5 {
+    padding-right: 162px;
+  }
   .controls-composer-with-send-compact .controls-input.controls-input-with-trailing-1 {
     padding-right: 44px;
   }
@@ -3855,6 +3897,9 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   .controls-composer-with-send-compact .controls-input.controls-input-with-trailing-4 {
     padding-right: 132px;
   }
+  .controls-composer-with-send-compact .controls-input.controls-input-with-trailing-5 {
+    padding-right: 162px;
+  }
   .controls-composer:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-1 {
     padding-right: 44px;
   }
@@ -3866,6 +3911,9 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   }
   .controls-composer:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-4 {
     padding-right: 132px;
+  }
+  .controls-composer:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-5 {
+    padding-right: 162px;
   }
   .controls .btn-attachment-mobile-stacked {
     width: 38px;
@@ -3933,7 +3981,8 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     top: auto;
   }
   .controls-composer-mobile-expanded .btn-voice-embedded,
-  .controls-composer-mobile-expanded .btn-attachment-embedded {
+  .controls-composer-mobile-expanded .btn-attachment-embedded,
+  .controls-composer-mobile-expanded .btn-paste-embedded {
     width: 30px;
     height: 30px;
     min-width: 30px;
@@ -3972,6 +4021,21 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     min-width: 30px;
     align-self: center;
   }
+  .controls-composer-mobile-expanded:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-1 {
+    padding-right: 50px;
+  }
+  .controls-composer-mobile-expanded:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-2 {
+    padding-right: 82px;
+  }
+  .controls-composer-mobile-expanded:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-3 {
+    padding-right: 126px;
+  }
+  .controls-composer-mobile-expanded:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-4 {
+    padding-right: 146px;
+  }
+  .controls-composer-mobile-expanded:has(.controls-composer-trailing-actions) .controls-input.controls-input-with-trailing-5 {
+    padding-right: 176px;
+  }
   .controls-composer-mobile-expanded.controls-composer-with-send-compact .controls-input.controls-input-with-trailing-1 {
     padding-right: 50px;
   }
@@ -3983,6 +4047,9 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   }
   .controls-composer-mobile-expanded.controls-composer-with-send-compact .controls-input.controls-input-with-trailing-4 {
     padding-right: 146px;
+  }
+  .controls-composer-mobile-expanded.controls-composer-with-send-compact .controls-input.controls-input-with-trailing-5 {
+    padding-right: 176px;
   }
   .controls-composer-mobile-expanded:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-1 {
     padding-right: 50px;
@@ -3996,6 +4063,9 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   .controls-composer-mobile-expanded:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-4 {
     padding-right: 146px;
   }
+  .controls-composer-mobile-expanded:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-5 {
+    padding-right: 176px;
+  }
   .controls-wrapper-mobile-expanded .btn-input-expand-floating {
     position: fixed;
     left: 18px;
@@ -4005,6 +4075,8 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   }
   .btn-voice-embedded:hover,
   .btn-voice-embedded:active,
+  .btn-paste-embedded:hover,
+  .btn-paste-embedded:active,
   .btn-attachment-embedded:hover,
   .btn-attachment-embedded:active,
   .btn-attachment-mobile-stacked:hover,
@@ -36237,6 +36309,7 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
   .layout .controls .btn-voice-embedded,
   .layout .controls .btn-attachment-embedded,
+  .layout .controls .btn-paste-embedded,
   .layout .controls .btn-voice.btn-voice-embedded-compact {
     background: rgba(255, 255, 255, 0.08);
     border: 0;

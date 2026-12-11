@@ -729,6 +729,9 @@
     "tool_activity_nondev_done": "Used {{count}} tools"
   },
   "session": {
+    "paste": "Paste",
+    "paste_empty": "Clipboard is empty",
+    "paste_unavailable": "Cannot read clipboard — paste directly into the box",
     "incognito": "Incognito session",
     "incognito_hint": "History stays in memory and is erased when the session closes or disconnects. Memory tools are disabled. Agent-created project files are kept.",
     "incognito_available": "Available for Claude SDK, Codex SDK, Antigravity SDK, and Pi.",

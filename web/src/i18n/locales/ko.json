@@ -729,6 +729,9 @@
     "tool_activity_nondev_done": "도구 {{count}}개 호출됨"
   },
   "session": {
+    "paste": "붙여넣기",
+    "paste_empty": "클립보드가 비어 있습니다",
+    "paste_unavailable": "클립보드를 읽을 수 없습니다. 입력창에 직접 붙여넣으세요",
     "incognito": "시크릿 세션",
     "incognito_hint": "기록은 메모리에만 보관되며 세션을 닫거나 연결을 끊으면 삭제됩니다. 메모리 도구는 비활성화됩니다. 에이전트가 만든 프로젝트 파일은 유지됩니다.",
     "incognito_available": "현재 Claude SDK, Codex SDK, Antigravity SDK 및 Pi를 지원합니다.",

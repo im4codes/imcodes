@@ -185,13 +185,18 @@ export type ClipboardReadResult =
   | { ok: true; text: string }
   | { ok: false; reason: 'empty' | 'unavailable' };
 
+export type ClipboardContentResult =
+  | { ok: true; kind: 'text'; text: string }
+  | { ok: true; kind: 'files'; files: File[] }
+  | { ok: false; reason: 'empty' | 'unavailable' };
+
 type NativeClipboardPlugin = {
   readText(): Promise<{ text?: string }>;
 };
 
 let nativeClipboardPlugin: NativeClipboardPlugin | null | undefined;
 
-async function getNativeClipboard(): Promise<NativeClipboardPlugin | null> {
+function hasNativeClipboardCandidate(): boolean {
   const cap = (globalThis as {
     Capacitor?: {
       isNativePlatform?: () => boolean;
@@ -199,9 +204,16 @@ async function getNativeClipboard(): Promise<NativeClipboardPlugin | null> {
     };
   }).Capacitor;
   if (!cap || typeof cap.isNativePlatform !== 'function' || !cap.isNativePlatform()) {
-    return null;
+    return false;
   }
   if (typeof cap.isPluginAvailable === 'function' && !cap.isPluginAvailable('NativeClipboard')) {
+    return false;
+  }
+  return true;
+}
+
+async function getNativeClipboard(): Promise<NativeClipboardPlugin | null> {
+  if (!hasNativeClipboardCandidate()) {
     return null;
   }
   if (nativeClipboardPlugin !== undefined) return nativeClipboardPlugin;
@@ -236,6 +248,113 @@ export async function readFromClipboard(): Promise<ClipboardReadResult> {
     const raw = await navigator.clipboard.readText();
     const text = raw.trim();
     return text ? { ok: true, text } : { ok: false, reason: 'empty' };
+  } catch {
+    return { ok: false, reason: 'unavailable' };
+  }
+}
+
+function isClipboardPermissionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'NotAllowedError' || name === 'SecurityError';
+}
+
+function isClipboardMediaFileMime(type: string): boolean {
+  return (
+    type.startsWith('image/')
+    || type.startsWith('video/')
+    || type.startsWith('audio/')
+    || type === 'application/pdf'
+  );
+}
+
+function clipboardFileExtension(mimeType: string): string {
+  const raw = mimeType.split('/')[1]?.split(';')[0]?.trim().toLowerCase() ?? '';
+  if (!raw) return 'bin';
+  if (raw === 'jpeg') return 'jpg';
+  if (raw === 'svg+xml') return 'svg';
+  return raw.replace(/[^a-z0-9]/g, '') || 'bin';
+}
+
+/**
+ * Read raw clipboard text or media/file blobs for composer paste.
+ * Calls `navigator.clipboard` synchronously on web so transient user activation
+ * (e.g. Safari iOS paste prompt) is never consumed by an earlier microtask.
+ */
+export async function readClipboardContent(): Promise<ClipboardContentResult> {
+  if (hasNativeClipboardCandidate()) {
+    const nativeClipboard = await getNativeClipboard();
+    if (nativeClipboard) {
+      try {
+        const res = await nativeClipboard.readText();
+        const text = typeof res?.text === 'string' ? res.text : '';
+        if (text.length > 0) {
+          return { ok: true, kind: 'text', text };
+        }
+        if (typeof navigator.clipboard?.read !== 'function') {
+          return { ok: false, reason: 'empty' };
+        }
+      } catch {
+        // Fall through to Web Clipboard API if native bridge fails
+      }
+    }
+  }
+
+  const clipboard = navigator.clipboard;
+  if (typeof clipboard?.read === 'function') {
+    try {
+      // Invoke synchronously before awaiting to preserve Safari transient activation.
+      const items = await clipboard.read();
+      let plainText = '';
+      const files: File[] = [];
+      let fileIdx = 0;
+      for (const item of items) {
+        const types = Array.isArray(item?.types) ? item.types : [];
+        if (!plainText && types.includes(CLIPBOARD_TEXT_TYPE)) {
+          try {
+            const blob = await item.getType(CLIPBOARD_TEXT_TYPE);
+            plainText = await blob.text();
+          } catch {
+            // Ignore unreadable text representation and inspect remaining types
+          }
+        }
+        for (const type of types) {
+          if (!isClipboardMediaFileMime(type)) continue;
+          try {
+            const blob = await item.getType(type);
+            if (!blob || blob.size === 0) continue;
+            const mime = blob.type || type;
+            fileIdx += 1;
+            files.push(new File([blob], `clipboard-${Date.now()}-${fileIdx}.${clipboardFileExtension(mime)}`, { type: mime }));
+            break;
+          } catch {
+            // Ignore unreadable file representation
+          }
+        }
+      }
+      if (files.length > 0 && !plainText) {
+        return { ok: true, kind: 'files', files };
+      }
+      if (plainText.length > 0) {
+        return { ok: true, kind: 'text', text: plainText };
+      }
+      if (files.length > 0) {
+        return { ok: true, kind: 'files', files };
+      }
+      return { ok: false, reason: 'empty' };
+    } catch (err) {
+      if (isClipboardPermissionError(err)) {
+        return { ok: false, reason: 'unavailable' };
+      }
+    }
+  }
+
+  if (typeof clipboard?.readText !== 'function') {
+    return { ok: false, reason: 'unavailable' };
+  }
+  try {
+    const raw = await clipboard.readText();
+    return raw.length > 0 ? { ok: true, kind: 'text', text: raw } : { ok: false, reason: 'empty' };
   } catch {
     return { ok: false, reason: 'unavailable' };
   }

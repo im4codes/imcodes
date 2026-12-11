@@ -729,6 +729,9 @@
     "tool_activity_nondev_done": "ツールを {{count}} 件呼び出しました"
   },
   "session": {
+    "paste": "貼り付け",
+    "paste_empty": "クリップボードが空です",
+    "paste_unavailable": "クリップボードを読み取れません。入力欄に直接貼り付けてください",
     "incognito": "シークレットセッション",
     "incognito_hint": "履歴はメモリ内のみで保持し、終了・切断時に消去します。メモリツールは無効です。エージェントが作成したプロジェクトファイルは残ります。",
     "incognito_available": "現在は Claude SDK、Codex SDK、Antigravity SDK、Pi に対応しています。",

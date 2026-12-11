@@ -729,6 +729,9 @@
     "tool_activity_nondev_done": "Se usaron {{count}} herramientas"
   },
   "session": {
+    "paste": "Pegar",
+    "paste_empty": "El portapapeles está vacío",
+    "paste_unavailable": "No se pudo leer el portapapeles; pega directamente en el campo",
     "incognito": "Sesión de incógnito",
     "incognito_hint": "El historial solo permanece en memoria y se borra al cerrar o desconectar. Las herramientas de memoria están desactivadas. Los archivos del proyecto creados por el agente se conservan.",
     "incognito_available": "Disponible para Claude SDK, Codex SDK, Antigravity SDK y Pi.",

@@ -5773,30 +5773,31 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         await page.evaluate(() => { (window as any).__sentCommands = []; });
         await page.addScriptTag({ content: bundleCode });
         await page.waitForSelector('.btn-voice-embedded');
-        await page.waitForSelector('.btn-send-embedded-compact');
+        await page.waitForSelector('.btn-paste-embedded');
         const initialDefaultMetrics = await page.evaluate(() => {
           const composer = document.querySelector('.controls-composer')!.getBoundingClientRect();
           const trailing = document.querySelector('.controls-composer-trailing-actions')!.getBoundingClientRect();
-          const send = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement;
-          const sendRect = send.getBoundingClientRect();
+          const attach = document.querySelector('.btn-attachment-embedded')!.getBoundingClientRect();
           return {
             hasReserveClass: !!document.querySelector('.controls-composer-trailing-reserve-send, .controls-composer-with-reserve-send'),
+            hasSendWhileEmpty: !!document.querySelector('.btn-send-embedded-compact'),
             trailingPaddingRight: getComputedStyle(document.querySelector('.controls-composer-trailing-actions')!).paddingRight,
-            sendDisabled: send.disabled,
-            sendRightmost: Math.abs(sendRect.right - trailing.right) <= 1,
+            attachRightmost: Math.abs(attach.right - trailing.right) <= 1,
             trailingRightInset: composer.right - trailing.right,
           };
         });
         expect(initialDefaultMetrics.hasReserveClass).toBe(false);
+        expect(initialDefaultMetrics.hasSendWhileEmpty).toBe(false);
         expect(initialDefaultMetrics.trailingPaddingRight).toBe('0px');
-        expect(initialDefaultMetrics.sendDisabled).toBe(true);
-        expect(initialDefaultMetrics.sendRightmost).toBe(true);
+        expect(initialDefaultMetrics.attachRightmost).toBe(true);
         expect(Math.abs(initialDefaultMetrics.trailingRightInset - 5)).toBeLessThanOrEqual(1);
 
-        // Focus empty composer (single-line with [+]): [mic][+][send]
+        // Focus + type single-line text -> [mic][paste][+][send]
         await page.evaluate(() => {
           const el = document.querySelector('.controls-input') as HTMLElement;
           el.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+          el.textContent = 'hello';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
         });
         await page.waitForSelector('.btn-send-embedded-compact');
 
@@ -5808,6 +5809,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           const trailing = document.querySelector('.controls-composer-trailing-actions')!.getBoundingClientRect();
           const send = document.querySelector('.btn-send-embedded-compact')!.getBoundingClientRect();
           const mic = document.querySelector('.btn-voice-embedded-compact')!.getBoundingClientRect();
+          const paste = document.querySelector('.btn-paste-embedded')!.getBoundingClientRect();
           const paddingRight = Number.parseFloat(getComputedStyle(input).paddingRight);
           return {
             docOverflow,
@@ -5815,7 +5817,8 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
             paddingCoversTrailing: paddingRight >= (composer.right - trailing.left),
             sendWidth: Math.round(send.width),
             sendHeight: Math.round(send.height),
-            sendRightOfMic: send.left >= mic.right,
+            pasteRightOfMic: paste.left >= mic.right,
+            sendRightOfPaste: send.left >= paste.right,
             sendRightmost: Math.abs(send.right - trailing.right) <= 1,
             sendBottomAligned: Math.abs(send.bottom - trailing.bottom) <= 1,
           };
@@ -5826,12 +5829,13 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           paddingCoversTrailing: true,
           sendWidth: 28,
           sendHeight: 28,
-          sendRightOfMic: true,
+          pasteRightOfMic: true,
+          sendRightOfPaste: true,
           sendRightmost: true,
           sendBottomAligned: true,
         });
 
-        // Multiline: [+] stacks above toggle, trailing becomes [mic][send] with padding >= trailing width
+        // Multiline: [+] stacks above toggle, trailing becomes [mic][paste][send] with padding >= trailing width
         await page.evaluate(() => {
           const input = document.querySelector('.controls-input') as HTMLDivElement;
           input.textContent = 'first line\nsecond line';
@@ -5854,7 +5858,7 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         expect(multilineMetrics).toEqual({
           docOverflow: false,
           paddingCoversTrailing: true,
-          trailingCount: 2,
+          trailingCount: 3,
         });
 
         // Expanded fullscreen mobile composer: 30x30 centered compact Send
@@ -5901,20 +5905,21 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         });
         await page.click('.btn-send-embedded-compact');
         await page.waitForFunction(() => {
-          const send = document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null;
-          return !document.querySelector('.btn-voice-embedded-compact') && !!send && send.disabled;
+          return !document.querySelector('.btn-voice-embedded-compact')
+            && !document.querySelector('.btn-send-embedded-compact')
+            && !!document.querySelector('.btn-paste-embedded');
         });
         const sentState = await page.evaluate(() => ({
           sent: (window as any).__sentCommands,
           sendExists: !!document.querySelector('.btn-send-embedded-compact'),
-          sendDisabled: (document.querySelector('.btn-send-embedded-compact') as HTMLButtonElement | null)?.disabled ?? null,
           micCompact: !!document.querySelector('.btn-voice-embedded-compact'),
+          pasteExists: !!document.querySelector('.btn-paste-embedded'),
         }));
         expect(sentState).toEqual({
           sent: [expect.objectContaining({ cmd: 'send', payload: expect.objectContaining({ text: 'first line\nsecond line' }) })],
-          sendExists: true,
-          sendDisabled: true,
+          sendExists: false,
           micCompact: false,
+          pasteExists: true,
         });
         await context.close();
       }

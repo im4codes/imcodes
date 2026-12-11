@@ -398,6 +398,86 @@ describe('Composer mic stationary geometry in real Chromium', () => {
           expect(stackedMetrics.relay.bottom).toBeLessThanOrEqual(stackedMetrics.delivery.top + 0.5);
         }
       }
+
+      // 5. Five trailing columns ([mic][paste][split(2)][send]) on mobile 390px and narrow 320px clear text without overflow
+      for (const viewportWidth of [390, 320]) {
+        await page.setViewportSize({ width: viewportWidth, height: 844 });
+        await page.setContent(`<!doctype html>
+<html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body>
+  <div id="app">
+    <div class="layout" data-testid="shell">
+      <main class="main">
+        <div class="controls-wrapper">
+          <div class="controls" data-testid="controls">
+            <div class="controls-composer controls-composer-with-trailing controls-composer-with-send-compact" data-testid="composer">
+              <div class="controls-input controls-input-with-trailing controls-input-with-trailing-5" data-testid="input" contenteditable="true" role="textbox">one line</div>
+              <div class="controls-composer-trailing-actions" data-testid="trailing">
+                <button type="button" class="btn btn-voice btn-voice-embedded btn-voice-embedded-compact" data-testid="mob-mic">M</button>
+                <button type="button" class="btn btn-paste-embedded" data-testid="mob-paste"></button>
+                <div class="composer-upload-menu-anchor composer-upload-split" data-testid="embedded-split">
+                  <button type="button" class="btn btn-voice btn-attachment-embedded composer-upload-trigger" data-testid="split-direct">📎</button>
+                  <button type="button" class="btn btn-voice btn-attachment-embedded composer-upload-trigger" data-testid="split-relay"><svg class="composer-upload-relay-icon" viewBox="0 0 20 20"></svg></button>
+                </div>
+                <button type="button" class="btn btn-primary btn-send-embedded-compact" data-testid="mob-send">↑</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+</body>
+</html>`);
+        await page.addStyleTag({ content: css });
+        const fiveCol = await page.evaluate(() => {
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          const mic = document.querySelector('[data-testid="mob-mic"]')!.getBoundingClientRect();
+          const paste = document.querySelector('[data-testid="mob-paste"]')!.getBoundingClientRect();
+          const direct = document.querySelector('[data-testid="split-direct"]')!.getBoundingClientRect();
+          const send = document.querySelector('[data-testid="mob-send"]')!.getBoundingClientRect();
+          return {
+            docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: input.getBoundingClientRect().right - trailing.getBoundingClientRect().left,
+            pasteWidth: paste.width,
+            pasteHeight: paste.height,
+            micRight: mic.right,
+            pasteLeft: paste.left,
+            pasteRight: paste.right,
+            directLeft: direct.left,
+            sendLeft: send.left,
+          };
+        });
+        expect(fiveCol.docOverflow).toBe(false);
+        expect(fiveCol.pasteWidth).toBe(28);
+        expect(fiveCol.pasteHeight).toBe(28);
+        expect(fiveCol.micRight).toBeLessThanOrEqual(fiveCol.pasteLeft + 0.5);
+        expect(fiveCol.pasteRight).toBeLessThanOrEqual(fiveCol.directLeft + 0.5);
+        expect(fiveCol.paddingRight).toBeGreaterThanOrEqual(fiveCol.neededRight);
+
+        // Also verify empty composer WITHOUT send button ([mic][paste][split(2)], trailing-4) clears text flush right
+        const noSendMetrics = await page.evaluate(() => {
+          const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
+          const input = document.querySelector('[data-testid="input"]') as HTMLElement;
+          const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
+          document.querySelector('[data-testid="mob-send"]')?.remove();
+          composer.classList.remove('controls-composer-with-send-compact');
+          input.classList.remove('controls-input-with-trailing-5');
+          input.classList.add('controls-input-with-trailing-4');
+          const relay = document.querySelector('[data-testid="split-relay"]')!.getBoundingClientRect();
+          const trailingRect = trailing.getBoundingClientRect();
+          return {
+            paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
+            neededRight: input.getBoundingClientRect().right - trailingRect.left,
+            relayRightmost: Math.abs(relay.right - trailingRect.right) <= 1,
+          };
+        });
+        expect(noSendMetrics.relayRightmost).toBe(true);
+        expect(noSendMetrics.paddingRight).toBeGreaterThanOrEqual(noSendMetrics.neededRight);
+      }
     } finally {
       await browser.close();
     }

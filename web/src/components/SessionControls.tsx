@@ -63,6 +63,7 @@ import { moveCaretToEnd, registerComposerFocusHandler, type FocusComposerOptions
 import { triggerHaptic } from '../util/haptics.js';
 import { formatByteSize } from '../util/byte-size.js';
 import { INLINE_PASTE_TEXT_CHAR_LIMIT } from '../composer-inline-limit.js';
+import { readClipboardContent } from '../util/clipboard.js';
 import { readChatClipboardText } from '../util/dom-to-text.js';
 import {
   buildNotepadInlineMessage,
@@ -3352,6 +3353,7 @@ interface ComposerTrailingActionsSectionProps {
   embeddedVoiceButtonRef: { current: HTMLButtonElement | null };
   inputDisabled: boolean;
   sendDisabled: boolean;
+  showEmbeddedMobileSendButton: boolean;
   hasVoiceNotepadDraft: boolean;
   onPointerDownVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
   onPointerMoveVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
@@ -3361,6 +3363,7 @@ interface ComposerTrailingActionsSectionProps {
   onLostPointerCaptureVoice: (e: JSX.TargetedPointerEvent<HTMLButtonElement>) => void;
   onContextMenuVoice: (e: JSX.TargetedMouseEvent<HTMLButtonElement>) => void;
   onClickVoice: () => void;
+  onPasteClick: () => void;
   onSend: () => void;
   embeddedAttachmentNode: ComponentChildren;
 }
@@ -3377,6 +3380,7 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
   embeddedVoiceButtonRef,
   inputDisabled,
   sendDisabled,
+  showEmbeddedMobileSendButton,
   hasVoiceNotepadDraft,
   onPointerDownVoice,
   onPointerMoveVoice,
@@ -3386,6 +3390,7 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
   onLostPointerCaptureVoice,
   onContextMenuVoice,
   onClickVoice,
+  onPasteClick,
   onSend,
   embeddedAttachmentNode,
 }: ComposerTrailingActionsSectionProps) {
@@ -3400,12 +3405,12 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
     isMobileLayout,
   });
   const showEmbeddedVoiceButton = voiceAvailable && isMobileLayout;
-  const showEmbeddedMobileSendButton = isMobileLayout;
+  const showEmbeddedPasteButton = isMobileLayout;
   const inlineReady = inlineVoiceActive || focused || hasText || inlineDesktopVoice;
   const voiceVisualMode: VoiceMicVisualMode = inlineVoiceActive
     ? 'active'
     : (inlineReady ? 'inline' : 'overlay');
-  if (!showEmbeddedVoiceButton && !embeddedAttachmentNode && !showEmbeddedMobileSendButton) return null;
+  if (!showEmbeddedVoiceButton && !showEmbeddedPasteButton && !embeddedAttachmentNode && !showEmbeddedMobileSendButton) return null;
   return (
     <div class="controls-composer-trailing-actions">
       {showEmbeddedVoiceButton && (
@@ -3434,6 +3439,26 @@ const ComposerTrailingActionsSection = memo(function ComposerTrailingActionsSect
           aria-label={inlineVoiceActive ? t('voice.stop_voice') : t('voice.voice_input')}
         >
           <VoiceMicIcon mode={voiceVisualMode} size={useCompactInlineVoiceButton ? 14 : 16} autoDictate={autoDictate} />
+        </button>
+      )}
+      {showEmbeddedPasteButton && (
+        <button
+          type="button"
+          class="btn btn-paste-embedded"
+          data-testid="composer-paste-btn"
+          disabled={inputDisabled}
+          aria-label={t('session.paste')}
+          title={t('session.paste')}
+          onPointerDown={(e) => {
+            if (e.button !== undefined && e.button !== 0) return;
+            e.preventDefault();
+          }}
+          onClick={onPasteClick}
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="8" y="2" width="8" height="4" rx="1" ry="1" />
+            <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+          </svg>
         </button>
       )}
       {embeddedAttachmentNode}
@@ -3868,6 +3893,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const voiceHoldLiveAudioRef = useRef(false);
   const voiceHoldTranscriptRef = useRef<HTMLDivElement | null>(null);
   const inputDisabledRef = useRef(false);
+  const hasAttachmentOrDelegateRef = useRef(false);
   const voiceHoldReadyRef = useRef(false);
   const composerFocusedRef = useRef(false);
   const voiceWindowCleanupRef = useRef<(() => void) | null>(null);
@@ -6911,12 +6937,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       return;
     }
     const hasEmbeddedVoice = VoiceInput.isAvailable();
+    const hasEmbeddedSend = readComposerElementText(root).trim().length > 0
+      || hasAttachmentOrDelegateRef.current;
     const singleLineAttachmentSlots = serverId
       ? (isServerR2RelayEnabled() && !showAndroidMediaPickerRef.current ? 2 : 1)
       : 0;
     const singleLineTrailingCount = singleLineAttachmentSlots
       + (hasEmbeddedVoice ? 1 : 0)
-      + 1;
+      + 1 // mobile paste button
+      + (hasEmbeddedSend ? 1 : 0);
     const html = root.innerHTML;
     const clientWidth = root.clientWidth;
     responsiveComposerWidthRef.current = clientWidth;
@@ -6945,12 +6974,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       const desiredClass = `controls-input-with-trailing-${singleLineTrailingCount}`;
       const hasTrailing = root.classList.contains('controls-input-with-trailing');
       const hasDesired = root.classList.contains(desiredClass);
-      const hasOther = [1, 2, 3, 4].some(
+      const hasOther = [1, 2, 3, 4, 5].some(
         (n) => n !== singleLineTrailingCount && root.classList.contains(`controls-input-with-trailing-${n}`),
       );
       if (!hasTrailing || !hasDesired || hasOther) {
         const prevClassName = root.className;
-        root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2', 'controls-input-with-trailing-3', 'controls-input-with-trailing-4');
+        root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2', 'controls-input-with-trailing-3', 'controls-input-with-trailing-4', 'controls-input-with-trailing-5');
         root.classList.add('controls-input', 'controls-input-with-trailing', desiredClass);
         try {
           measuredScrollHeight = root.scrollHeight;
@@ -12686,7 +12715,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     await uploadAttachmentFiles(Array.from(files), options);
   }, [closeQuickSuggestions, uploadAttachmentFiles]);
 
-  const requestOrUploadFiles = useCallback((files: FileList | null, source: 'paste' | 'drop' | 'camera' | 'gallery') => {
+  const requestOrUploadFiles = useCallback((files: FileList | File[] | null, source: 'paste' | 'drop' | 'camera' | 'gallery') => {
     if (!files || files.length === 0 || inputDisabled) return;
     // Snapshot FileList synchronously before clipboard/DataTransfer clears after event dispatch.
     const snapshot = Array.from(files);
@@ -12838,24 +12867,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     }
   };
 
-  // Paste: upload files from clipboard, or insert plain text
-  const handlePaste = (e: Event) => {
-    const ce = e as ClipboardEvent;
-    invalidateInlineVoiceIfPendingEdit();
-    closeQuickSuggestions();
-    const clipboard = ce.clipboardData;
-    const files = clipboard?.files;
-    const plainText = clipboard?.getData('text/plain') ?? '';
-    const chatText = files?.length ? readChatClipboardText(clipboard?.getData('text/html') ?? '', plainText) : null;
-    e.preventDefault();
-    if (files?.length && chatText === null) {
-      if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
-        dismissInlineMachinePicker();
-      }
-      requestOrUploadFiles(files, 'paste');
-      return;
-    }
-    const rawText = chatText ?? plainText;
+  const insertPastedText = (
+    rawText: string,
+    options?: { requireFocusedForExecCommand?: boolean },
+  ) => {
     if (!rawText) return;
     const text = convertRemoteDesktopCitationsToComposerReferences(rawText);
     if (text.length > INLINE_PASTE_TEXT_CHAR_LIMIT && !isShellLike) {
@@ -12901,10 +12916,16 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     cloudDocPasteSuppressRef.current = true;
     quickPhraseInputSuppressRef.current = true;
     let inserted = false;
-    try {
-      inserted = document.execCommand('insertText', false, effectivePasteText);
-    } catch {
-      inserted = false;
+    const canExecInsert = !options?.requireFocusedForExecCommand || (!!divRef.current && (
+      document.activeElement === divRef.current
+      || divRef.current.contains(document.activeElement)
+    ));
+    if (canExecInsert) {
+      try {
+        inserted = document.execCommand('insertText', false, effectivePasteText);
+      } catch {
+        inserted = false;
+      }
     }
     if (!inserted && divRef.current) {
       const current = readComposerElementText(divRef.current, { preserveEditingLines: true });
@@ -12933,6 +12954,46 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     });
     setHasText(!!(divRef.current ? readComposerElementText(divRef.current).trim() : ''));
     if (!inserted) syncMobileComposerMetrics();
+  };
+
+  // Paste: upload files from clipboard, or insert plain text
+  const handlePaste = (e: Event) => {
+    const ce = e as ClipboardEvent;
+    invalidateInlineVoiceIfPendingEdit();
+    closeQuickSuggestions();
+    const clipboard = ce.clipboardData;
+    const files = clipboard?.files;
+    const plainText = clipboard?.getData('text/plain') ?? '';
+    const chatText = files?.length ? readChatClipboardText(clipboard?.getData('text/html') ?? '', plainText) : null;
+    e.preventDefault();
+    if (files?.length && chatText === null) {
+      if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+        dismissInlineMachinePicker();
+      }
+      requestOrUploadFiles(files, 'paste');
+      return;
+    }
+    insertPastedText(chatText ?? plainText);
+  };
+
+  const handleMobilePasteClick = async () => {
+    if (inputDisabledRef.current) return;
+    invalidateInlineVoiceIfPendingEdit();
+    closeQuickSuggestions();
+    const result = await readClipboardContent();
+    if (inputDisabledRef.current) return;
+    if (!result.ok) {
+      showSendWarning(t(result.reason === 'empty' ? 'session.paste_empty' : 'session.paste_unavailable'));
+      return;
+    }
+    if (result.kind === 'files') {
+      if (machinePickerOpenRef.current || activeInlineMachinePrefixRef.current !== null) {
+        dismissInlineMachinePicker();
+      }
+      requestOrUploadFiles(result.files, 'paste');
+      return;
+    }
+    insertPastedText(result.text, { requireFocusedForExecCommand: true });
   };
 
   const handleShortcut = (data: string) => {
@@ -13166,7 +13227,10 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       clearEmbeddedVoicePress();
     }
   }, [clearEmbeddedVoicePress, inputDisabled, showEmbeddedVoiceButton]);
-  const showEmbeddedMobileSendButton = isMobileLayout;
+  const hasSendContent = hasText || attachments.length > 0 || !!pendingDelegateTarget;
+  hasAttachmentOrDelegateRef.current = attachments.length > 0 || !!pendingDelegateTarget;
+  const showEmbeddedPasteButton = isMobileLayout;
+  const showEmbeddedMobileSendButton = isMobileLayout && hasSendContent;
   const showMobileStackedAttachmentButton = isMobileLayout
     && isTransport
     && !!serverId
@@ -13181,6 +13245,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ? (showEmbeddedSplitUpload && !(mobileComposerMultiline && !mobileComposerExpanded) ? 2 : 1)
     : 0;
   const embeddedComposerActionCount = Number(showEmbeddedVoiceButton)
+    + Number(showEmbeddedPasteButton)
     + embeddedAttachmentColumnCount
     + Number(showEmbeddedMobileSendButton);
   const uploadDisabled = inputDisabled || uploading;
@@ -16572,6 +16637,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             embeddedVoiceButtonRef={embeddedVoiceButtonRef}
             inputDisabled={inputDisabled}
             sendDisabled={sendDisabled}
+            showEmbeddedMobileSendButton={showEmbeddedMobileSendButton}
             hasVoiceNotepadDraft={hasVoiceNotepadDraft}
             onPointerDownVoice={handleEmbeddedVoicePointerDown}
             onPointerMoveVoice={handleEmbeddedVoicePointerMove}
@@ -16581,6 +16647,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
             onLostPointerCaptureVoice={handleEmbeddedVoiceLostPointerCapture}
             onContextMenuVoice={handleEmbeddedVoiceContextMenu}
             onClickVoice={handleEmbeddedVoiceClick}
+            onPasteClick={handleMobilePasteClick}
             onSend={handleSend}
             embeddedAttachmentNode={showEmbeddedAttachmentButton ? (
               <ComposerUploadAction

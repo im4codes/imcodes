@@ -729,6 +729,9 @@
     "tool_activity_nondev_done": "已调用 {{count}} 个工具"
   },
   "session": {
+    "paste": "粘贴",
+    "paste_empty": "剪贴板为空",
+    "paste_unavailable": "无法读取剪贴板，请长按输入框粘贴",
     "incognito": "无痕会话",
     "incognito_hint": "聊天仅保留在内存中，关闭或断线即清除，不写入记忆。禁用记忆工具；Agent 生成的项目文件仍会保留。",
     "incognito_available": "目前支持 Claude SDK、Codex SDK、Antigravity SDK 与 Pi。",
