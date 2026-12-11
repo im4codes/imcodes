@@ -8237,8 +8237,13 @@ afterEach(() => {
     expect(gatherCancelCalls(ws)).toEqual([]);
     expect(screen.getByRole('button', { name: /^stop$/i }).classList.contains('shortcut-btn-stop-pending')).toBe(false);
 
-    // Second Escape after voice stopped triggers normal transport cancel.
-    fireEvent.keyDown(input, { key: 'Escape' });
+    // Held-key auto-repeat from the same physical Escape must NOT cancel the running session.
+    fireEvent.keyDown(input, { key: 'Escape', repeat: true });
+    expect(gatherCancelCalls(ws)).toEqual([]);
+    expect(screen.getByRole('button', { name: /^stop$/i }).classList.contains('shortcut-btn-stop-pending')).toBe(false);
+
+    // Second distinct Escape press (repeat=false) after voice stopped triggers normal transport cancel.
+    fireEvent.keyDown(input, { key: 'Escape', repeat: false });
     expectUrgentCancelPayload(ws, { sessionName: 'deck_sub_worker' });
     expect(screen.getByRole('button', { name: /^stop$/i }).classList.contains('shortcut-btn-stop-pending')).toBe(true);
   });
@@ -8274,7 +8279,11 @@ afterEach(() => {
     expect(desktopMic.classList.contains('btn-voice-inline-active')).toBe(false);
     expect(gatherCancelCalls(ws)).toEqual([]);
 
-    fireEvent.keyDown(document, { key: 'Escape' });
+    // Held-key auto-repeat from the same Escape press on document must NOT trigger transport cancel.
+    fireEvent.keyDown(document, { key: 'Escape', repeat: true });
+    expect(gatherCancelCalls(ws)).toEqual([]);
+
+    fireEvent.keyDown(document, { key: 'Escape', repeat: false });
     expectUrgentCancelPayload(ws, { sessionName: 'deck_sub_worker' });
   });
 
@@ -8356,6 +8365,11 @@ afterEach(() => {
     // First Escape closes the picker without stopping voice or session.
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(screen.queryByRole('listbox')).toBeNull();
+    expect(voiceOverlayMock.stopListening).not.toHaveBeenCalled();
+    expect(gatherCancelCalls(ws)).toEqual([]);
+
+    // Held-key auto-repeat right after closing the picker must stop neither voice nor session.
+    fireEvent.keyDown(input, { key: 'Escape', repeat: true });
     expect(voiceOverlayMock.stopListening).not.toHaveBeenCalled();
     expect(gatherCancelCalls(ws)).toEqual([]);
 

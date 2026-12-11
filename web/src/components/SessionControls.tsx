@@ -8525,6 +8525,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
   const isSharedEscapeBlocked = useCallback((e: KeyboardEvent): boolean => {
     if (e.key !== 'Escape') return true;
+    if (e.repeat) return true;
     if (e.defaultPrevented) return true;
     if (imeComposingRef.current || isImeComposingKeyEvent(e)) return true;
     if (Date.now() - lastImeCompositionAtRef.current < IME_ESCAPE_CANCEL_GRACE_MS) return true;
