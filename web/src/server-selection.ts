@@ -1,3 +1,4 @@
+import { pickPreferredMainSession } from './keyboard-shortcuts.js';
 import { isWorkerSessionName } from './session-list-merge.js';
 import { classifyServerPresence, SERVER_PRESENCE_STALENESS_MS } from '@shared/tab-sharing.js';
 
@@ -34,12 +35,18 @@ export interface AutoEntrySelection {
   sessionName: string | null;
 }
 
+export interface TabOrderPreference {
+  tabOrder?: readonly string[];
+  pinnedTabs?: ReadonlySet<string>;
+}
+
 /** Resolve a remembered tab against the current server's navigable sessions. */
 export function resolveServerSessionSnapshot(
   serverId: string,
   rememberedSession: string | null | undefined,
   candidates: readonly RecentSessionCandidate[],
   fallbackRememberedSession?: string | null,
+  tabPreference?: TabOrderPreference,
 ): string | null {
   const serverCandidates = candidates.filter((candidate) => candidate.serverId === serverId);
   const isNavigable = (candidate: RecentSessionCandidate): boolean => (
@@ -54,6 +61,13 @@ export function resolveServerSessionSnapshot(
     candidate.sessionName === fallbackRememberedSession && isNavigable(candidate)
   ))) {
     return fallbackRememberedSession;
+  }
+  if (tabPreference) {
+    return pickPreferredMainSession(
+      serverCandidates.filter(isNavigable).map((candidate) => ({ name: candidate.sessionName })),
+      tabPreference.tabOrder ?? [],
+      tabPreference.pinnedTabs ?? new Set<string>(),
+    )?.name ?? null;
   }
   return pickMostRecentMainSession(serverCandidates)?.sessionName ?? null;
 }

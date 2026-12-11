@@ -1412,4 +1412,358 @@ describe('Server switch tab restoration race', () => {
     expect(localStorage.getItem('rcc_server')).toBe('srv-a');
     expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_other');
   }, 15_000);
+
+  it('persists re-clicking an already-active tab over a stale remembered tab on both owned and server-kind shared servers across A -> B -> A', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_hotwave_brain');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    // Stale older remembered tabs differ from the active tab being worked in.
+    writeServerSession('srv-a', 'deck_welcome_brain');
+    writeServerSession('srv-b', 'deck_b_only');
+    writeSharedServerSession('vm-124-pub', 'deck_shared_welcome');
+
+    const sharedServerEntry = {
+      id: 'share-srv-pub',
+      grantKind: 'server',
+      serverId: 'vm-124-pub',
+      serverName: 'vm-124-pub',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      targetLabel: 'vm-124-pub',
+      role: 'participant',
+      effectiveRole: 'participant',
+      coverage: { kind: 'server', effectiveRole: 'participant', shareIds: ['share-srv-pub'] },
+      status: 'active',
+    };
+
+    discoverSharedEntriesMock.mockResolvedValue([sharedServerEntry]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'vm-124-pub', name: 'vm-124-pub', status: 'online', lastHeartbeatAt: Date.now() },
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      coverage: { kind: 'server', effectiveRole: 'participant' },
+      sessions: [
+        { sessionName: 'deck_shared_alpha', title: 'Alpha', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_hotwave', title: 'Hotwave', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_welcome', title: 'Welcome', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+      ],
+      subSessions: [],
+    });
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({
+          sessions: [
+            restRow('deck_alpha_brain', 'Alpha'),
+            restRow('deck_hotwave_brain', 'Hotwave'),
+            restRow('deck_welcome_brain', 'Welcome'),
+          ],
+        });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    const wsA = await waitForLatestWs(1);
+    await act(async () => {
+      wsA.connected = true;
+      wsA.emit({
+        type: 'session_list',
+        sessions: [
+          wsRow('deck_alpha_brain', { project: 'Alpha' }),
+          wsRow('deck_hotwave_brain', { project: 'Hotwave' }),
+          wsRow('deck_welcome_brain', { project: 'Welcome' }),
+        ],
+      });
+    });
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Re-click already-active owned tab -> must persist over stale deck_welcome_brain
+    fireEvent.click(view.getByTestId('tab-pick-deck_hotwave_brain'));
+    expect(readServerSession('srv-a')).toBe('deck_hotwave_brain');
+
+    // Switch to srv-b and back to srv-a -> must stay on deck_hotwave_brain
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_hotwave_brain');
+
+    // Switch to shared server vm-124-pub via hash route targeting deck_shared_hotwave while stale memory held deck_shared_welcome
+    await act(async () => {
+      window.location.hash = '#/vm-124-pub/deck_shared_hotwave?shared=share-srv-pub';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_hotwave')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Re-click already-active shared tab -> must persist deck_shared_hotwave
+    fireEvent.click(view.getByTestId('tab-pick-deck_shared_hotwave'));
+    expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_hotwave');
+
+    // Switch to srv-b and back to vm-124-pub -> must restore deck_shared_hotwave (not stale deck_shared_welcome)
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+    const sharedBtn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+      (b.getAttribute('title') ?? '').includes('vm-124-pub') || (b.textContent ?? '').includes('vm-124-pub'),
+    )!;
+    fireEvent.click(sharedBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_hotwave')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_hotwave');
+  }, 15_000);
+
+  it('preserves autoEntry and external-route active tabs across A -> B -> A without a second tab click', async () => {
+    history.replaceState(null, '', '/');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    // No rcc_server so autoEntry runs; srv-a has stale rcc_session = deck_welcome_brain while recent activity is on deck_hotwave_brain.
+    writeServerSession('srv-a', 'deck_welcome_brain');
+    writeServerSession('srv-b', 'deck_b_only');
+
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) {
+        const serverId = new URL(path, 'http://x').searchParams.get('serverId');
+        if (serverId === 'srv-a') {
+          return Promise.resolve({
+            sessions: [
+              { serverId: 'srv-a', sessionName: 'deck_welcome_brain', previewUpdatedAt: 100 },
+              { serverId: 'srv-a', sessionName: 'deck_hotwave_brain', previewUpdatedAt: 999_999 },
+            ],
+          });
+        }
+        return Promise.resolve({ sessions: [] });
+      }
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({
+          sessions: [
+            restRow('deck_alpha_brain', 'Alpha'),
+            restRow('deck_hotwave_brain', 'Hotwave'),
+            restRow('deck_welcome_brain', 'Welcome'),
+          ],
+        });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    // autoEntry picks srv-a + deck_hotwave_brain; REST must not revert it to stale deck_welcome_brain.
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+    });
+    const wsA = await waitForLatestWs(1);
+    await act(async () => {
+      wsA.connected = true;
+      wsA.emit({
+        type: 'session_list',
+        sessions: [
+          wsRow('deck_alpha_brain', { project: 'Alpha' }),
+          wsRow('deck_hotwave_brain', { project: 'Hotwave' }),
+          wsRow('deck_welcome_brain', { project: 'Welcome' }),
+        ],
+      });
+    });
+
+    // Switch A -> B -> A WITHOUT clicking any tab -> must preserve deck_hotwave_brain
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_hotwave_brain');
+
+    // Now test external route (hashchange) selecting deck_alpha_brain while stale memory would differ:
+    // switch to srv-b first, then hashchange to #/srv-a/deck_alpha_brain, then switch A -> B -> A without clicking tab.
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+    await act(async () => {
+      window.location.hash = '#/srv-a/deck_alpha_brain';
+      window.dispatchEvent(new HashChangeEvent('hashchange'));
+    });
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_alpha_brain')?.getAttribute('data-active')).toBe('true');
+    });
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server A"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_alpha_brain')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('deck_alpha_brain');
+  }, 15_000);
+
+  it('honors pinnedTabs + tabOrder for fallback selection across initial hydration, server switch, and shared server open while preserving PR #72 fallback race guard', async () => {
+    history.replaceState(null, '', '/#/srv-a');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    // Pinned tab is deck_hotwave_brain (and deck_shared_hotwave for shared server, plus deck_b_only on srv-b).
+    localStorage.setItem('rcc_sync_tab_pinned', JSON.stringify({
+      v: ['deck_hotwave_brain', 'deck_shared_hotwave', 'deck_b_only'],
+      t: 1,
+    }));
+    localStorage.setItem('rcc_sync_tab_order', JSON.stringify({
+      v: ['deck_welcome_brain', 'deck_alpha_brain', 'deck_hotwave_brain', 'deck_shared_welcome', 'deck_shared_alpha', 'deck_shared_hotwave'],
+      t: 1,
+    }));
+    // Cached sessions on srv-a have raw/alphabetical order BEFORE deck_hotwave_brain, and NO remembered tab.
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_welcome_brain', project: 'Welcome', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_hotwave_brain', project: 'Hotwave', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+
+    const sharedServerEntry = {
+      id: 'share-srv-pub',
+      grantKind: 'server',
+      serverId: 'vm-124-pub',
+      serverName: 'vm-124-pub',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      targetLabel: 'vm-124-pub',
+      role: 'participant',
+      effectiveRole: 'participant',
+      coverage: { kind: 'server', effectiveRole: 'participant', shareIds: ['share-srv-pub'] },
+      status: 'active',
+    };
+    discoverSharedEntriesMock.mockResolvedValue([sharedServerEntry]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'vm-124-pub', name: 'vm-124-pub', status: 'online', lastHeartbeatAt: Date.now() },
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      coverage: { kind: 'server', effectiveRole: 'participant' },
+      sessions: [
+        { sessionName: 'deck_shared_alpha', title: 'Alpha', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_welcome', title: 'Welcome', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_hotwave', title: 'Hotwave', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+      ],
+      subSessions: [],
+    });
+
+    let srvARestCount = 0;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        srvARestCount += 1;
+        if (srvARestCount === 1) {
+          return Promise.resolve({
+            sessions: [
+              restRow('deck_alpha_brain', 'Alpha'),
+              restRow('deck_welcome_brain', 'Welcome'),
+              restRow('deck_hotwave_brain', 'Hotwave'),
+            ],
+          });
+        }
+        // Later switch back to srv-a: incomplete REST lacking remembered target-tab
+        return Promise.resolve({
+          sessions: [
+            restRow('deck_alpha_brain', 'Alpha'),
+            restRow('deck_hotwave_brain', 'Hotwave'),
+          ],
+        });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_b_only', 'B')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+
+    // Initial hydration with no remembered tab picks pinned Tab #1 (deck_hotwave_brain), not alphabetical deck_alpha_brain
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+    });
+
+    // Open shared server with no remembered shared tab -> picks pinned deck_shared_hotwave, not raw/alphabetical deck_shared_alpha
+    const sharedBtn = await waitFor(() => {
+      const btn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+        (b.getAttribute('title') ?? '').includes('vm-124-pub') || (b.textContent ?? '').includes('vm-124-pub'),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(sharedBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_hotwave')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readSharedServerSession('vm-124-pub')).toBeNull();
+
+    // PR #72 guard: set srv-a remembered tab to 'target-tab' (absent from incomplete cache & incomplete REST)
+    writeServerSession('srv-a', 'target-tab');
+    writeCachedServerSessions('srv-a', [
+      { name: 'deck_alpha_brain', project: 'Alpha', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+      { name: 'deck_hotwave_brain', project: 'Hotwave', role: 'brain', state: 'idle', agentType: 'codex-sdk', runtimeType: 'transport' } as any,
+    ]);
+
+    // Switch to srv-a before WS delivers target-tab -> transient fallback shows pinned deck_hotwave_brain
+    const srvABtn = Array.from(view.container.querySelectorAll('button.server-icon-server')).find((b) =>
+      b.getAttribute('aria-label') === 'Server A',
+    ) as HTMLButtonElement;
+    fireEvent.click(srvABtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_hotwave_brain')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_hotwave');
+
+    // Switch away to srv-b BEFORE WS session_list settles -> must NOT overwrite remembered 'target-tab'
+    fireEvent.click(view.container.querySelector('button.server-icon-server[aria-label="Server B"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-b-deck_b_only')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession('srv-a')).toBe('target-tab');
+  }, 15_000);
 });

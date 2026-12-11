@@ -182,6 +182,36 @@ describe('resolveServerSessionSnapshot', () => {
     expect(resolveServerSessionSnapshot('srv-a', 'deck_shared_brain', sessions)).toBe('deck_shared_brain');
     expect(resolveServerSessionSnapshot('srv-a', 'deck_missing_brain', sessions)).toBe('deck_shared_brain');
   });
+
+  it('prefers pinnedTabs and tabOrder over alphabetical or recent fallback when tabPreference is provided', () => {
+    const sessions = [
+      { serverId: 'srv-a', sessionName: 'deck_alpha_brain', previewUpdatedAt: 10 },
+      { serverId: 'srv-a', sessionName: 'deck_welcome_brain', previewUpdatedAt: 999 },
+      { serverId: 'srv-a', sessionName: 'deck_hotwave_brain', previewUpdatedAt: 5 },
+    ];
+
+    expect(resolveServerSessionSnapshot(
+      'srv-a',
+      null,
+      sessions,
+      null,
+      {
+        tabOrder: ['deck_welcome_brain', 'deck_alpha_brain', 'deck_hotwave_brain'],
+        pinnedTabs: new Set(['deck_hotwave_brain']),
+      },
+    )).toBe('deck_hotwave_brain');
+
+    expect(resolveServerSessionSnapshot(
+      'srv-a',
+      'deck_deleted_brain',
+      sessions,
+      null,
+      {
+        tabOrder: ['deck_welcome_brain', 'deck_alpha_brain', 'deck_hotwave_brain'],
+        pinnedTabs: new Set(),
+      },
+    )).toBe('deck_welcome_brain');
+  });
 });
 
 describe('isServerOnline', () => {

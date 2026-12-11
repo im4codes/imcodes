@@ -167,6 +167,8 @@ import {
   matchTaskPairSplitQuickShortcut,
   matchesOpenSettingsShortcut,
   matchesSidebarToggleShortcut,
+  pickPreferredMainSession,
+  pickPreferredTabOrderSessionName,
   readLegacyTabOrder,
   resolveFocusedKeyboardViewMode,
   resolveKeyboardShortcutSlots,
@@ -4635,6 +4637,21 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     sessionsLoadedRef.current = next;
     setSessionsLoadedRaw(next);
   }, []);
+  const [pinnedTabsArr, setPinnedTabsArr] = useSyncedPreference<string[]>(
+    'tab_pinned',
+    readLegacyPinnedSessionTabs(),
+    0,
+  );
+  const pinnedTabs = useMemo(() => new Set(pinnedTabsArr), [pinnedTabsArr]);
+  const [tabOrder, setTabOrder, tabOrderHydrated] = useSyncedPreference<string[]>(
+    'tab_order',
+    readLegacyTabOrder(),
+    0,
+  );
+  const tabOrderRef = useRef(tabOrder);
+  tabOrderRef.current = tabOrder;
+  const pinnedTabsRef = useRef(pinnedTabs);
+  pinnedTabsRef.current = pinnedTabs;
   const initialActiveSessionFallbackRef = useRef<{ serverId: string; sessionName: string } | null>(null);
   const [activeSession, setActiveSessionState] = useState<string | null>(() => {
     initialActiveSessionFallbackRef.current = null;
@@ -4646,12 +4663,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const navigableCached = sessions.filter(isNavigableMainSession);
     if (navigableCached.length === 0) return null;
     const remembered = readServerSession(initialServerId);
+    const tabPreference = { tabOrder, pinnedTabs };
     const resolved = resolveServerSessionSnapshot(
       initialServerId,
       remembered,
       navigableCached.map((s) => ({ serverId: initialServerId, sessionName: s.name })),
       remembered,
-    ) ?? navigableCached[0]!.name;
+      tabPreference,
+    ) ?? pickPreferredMainSession(navigableCached, tabOrder, pinnedTabs)!.name;
     if (!remembered || !navigableCached.some((s) => s.name === remembered)) {
       initialActiveSessionFallbackRef.current = { serverId: initialServerId, sessionName: resolved };
     }
@@ -5167,19 +5186,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   // Panels pinned to the sidebar — synced to server, write-through cache
   const [pinnedPanels, setPinnedPanels] = useSyncedPreference<PinnedPanel[]>('sidebar_pinned_panels', [], 0);
-  // Pinned session tabs — lifted to app.tsx so handleStopProject can guard
-  // against stopping pinned sessions. SessionTabs reads/writes via props.
-  const [pinnedTabsArr, setPinnedTabsArr] = useSyncedPreference<string[]>(
-    'tab_pinned',
-    readLegacyPinnedSessionTabs(),
-    0,
-  );
-  const pinnedTabs = useMemo(() => new Set(pinnedTabsArr), [pinnedTabsArr]);
-  const [tabOrder, setTabOrder, tabOrderHydrated] = useSyncedPreference<string[]>(
-    'tab_order',
-    readLegacyTabOrder(),
-    0,
-  );
   const orderedVisibleMainSessions = useMemo(
     () => sortSessionsByTabOrder(visibleMainSessions, tabOrder, pinnedTabs),
     [visibleMainSessions, tabOrder, pinnedTabs],
@@ -5190,10 +5196,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   orderedTabsNavRef.current = orderedVisibleMainSessions;
   const resolvedSelectedServerNameNavRef = useRef<string | null>(null);
   const selectedShareTargetNavRef = useRef<typeof selectedShareTarget>(null);
-  const tabOrderRef = useRef(tabOrder);
-  tabOrderRef.current = tabOrder;
-  const pinnedTabsRef = useRef(pinnedTabs);
-  pinnedTabsRef.current = pinnedTabs;
   const dashboardReturnWorkspaceRef = useRef<{
     serverId: string;
     serverName: string | null;
@@ -7273,6 +7275,19 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     updatePendingNav((prev) => (prev?.nativeProOrigin ? null : prev));
   };
 
+  const persistServerTabSnapshot = useCallback((
+    serverId: string | null | undefined,
+    sessionName: string | null | undefined,
+    shareTarget: ShareTarget | null | undefined,
+  ) => {
+    if (!serverId || !sessionName) return;
+    if (shareTarget?.kind === 'server') {
+      writeSharedServerSession(serverId, sessionName);
+    } else if (!shareTarget) {
+      writeServerSession(serverId, sessionName);
+    }
+  }, []);
+
   // Keep a server-scoped snapshot of the tab the user deliberately opened.
   // It is written ONLY for an explicit choice (rememberIntentRef): an
   // unresolved selection (null, e.g. a boot from a server-only hash) must not
@@ -7293,12 +7308,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       incognitoActiveSessionByServerRef.current.set(selectedServerId, activeSession);
       return;
     }
-    if (selectedShareTarget?.kind === 'server') {
-      writeSharedServerSession(selectedServerId, activeSession);
-    } else {
-      writeServerSession(selectedServerId, activeSession);
-    }
-  }, [activeSession, isIncognitoMainSessionName, selectedServerId, selectedShareTarget, sharedHashRestorePending]);
+    persistServerTabSnapshot(selectedServerId, activeSession, selectedShareTarget);
+  }, [activeSession, isIncognitoMainSessionName, persistServerTabSnapshot, selectedServerId, selectedShareTarget, sharedHashRestorePending]);
 
   /**
    * Restore the tab the user last had open on `serverId` once its session list
@@ -7318,6 +7329,42 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       && explicitSelectionServerRef.current !== serverId,
     );
   }, []);
+
+  const persistActiveSessionBeforeLeave = useCallback((
+    leavingServerId: string | null | undefined,
+    currentSession: string | null | undefined,
+    outgoingShareTarget: ShareTarget | null | undefined,
+  ) => {
+    if (!leavingServerId || !currentSession) return;
+    if (isIncognitoMainSessionName(leavingServerId, currentSession)) {
+      incognitoActiveSessionByServerRef.current.set(leavingServerId, currentSession);
+      return;
+    }
+    if (outgoingShareTarget && outgoingShareTarget.kind !== 'server') {
+      return;
+    }
+    const confirmedLoadedSession = !isUnconfirmedFallbackActive(leavingServerId)
+      && sessionsLoadedRef.current
+      && sessionsServerIdRef.current === leavingServerId
+      && sessionsRef.current.some((s) => s.name === currentSession && isNavigableMainSession(s));
+    if (rememberIntentRef.current !== currentSession && !confirmedLoadedSession) {
+      return;
+    }
+    persistServerTabSnapshot(leavingServerId, currentSession, outgoingShareTarget);
+  }, [isIncognitoMainSessionName, isUnconfirmedFallbackActive, persistServerTabSnapshot]);
+
+  const recordExplicitMainSessionChoice = useCallback((serverId: string | null | undefined, name: string) => {
+    rememberIntentRef.current = name;
+    if (serverId) explicitSelectionServerRef.current = serverId;
+    fallbackRestoredSessionRef.current = null;
+    if (!serverId) return;
+    if (isIncognitoMainSessionName(serverId, name)) {
+      incognitoActiveSessionByServerRef.current.set(serverId, name);
+      return;
+    }
+    incognitoActiveSessionByServerRef.current.delete(serverId);
+    persistServerTabSnapshot(serverId, name, selectedShareTargetRef.current);
+  }, [isIncognitoMainSessionName, persistServerTabSnapshot]);
 
   const shouldRestoreUnconfirmedOrEmptyTab = useCallback((serverId: string | null | undefined): boolean => (
     Boolean(serverId) && (!activeSessionRef.current || isUnconfirmedFallbackActive(serverId))
@@ -7339,14 +7386,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const matchedExplicitHash = Boolean(explicitHashSession && navigableNames.includes(explicitHashSession));
     const matchedRemembered = Boolean(remembered && navigableNames.includes(remembered));
     const usedFallback = !incogHit && !(explicitHashSession ? matchedExplicitHash : matchedRemembered);
+    const tabPreference = { tabOrder: tabOrderRef.current, pinnedTabs: pinnedTabsRef.current };
     const preferred = incogHit
       ?? resolveServerSessionSnapshot(
         serverId,
         explicitHashSession ?? remembered,
         navigableNames.map((sessionName) => ({ serverId, sessionName })),
         remembered,
+        tabPreference,
       )
-      ?? navigableNames[0]!;
+      ?? pickPreferredTabOrderSessionName(navigableNames, tabPreference.tabOrder, tabPreference.pinnedTabs)!;
     const alreadyShowingSameFallback = usedFallback
       && fallbackRestoredSessionRef.current?.serverId === serverId
       && fallbackRestoredSessionRef.current.sessionName === preferred
@@ -7356,16 +7405,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     if (alreadyShowingSameFallback) {
       return preferred;
     }
-    setActiveSession(preferred, { remember: false });
+    const isIncogPreferred = isIncognitoMainSessionName(serverId, preferred);
+    const explicitHashSelected = Boolean(!isIncogPreferred && matchedExplicitHash && preferred === explicitHashSession);
+    setActiveSession(preferred, { remember: explicitHashSelected });
     fallbackRestoredSessionRef.current = usedFallback
       ? { serverId, sessionName: preferred }
       : null;
-    // Migration: a tab that came from the hash or from an older build's single
-    // global value (not from a fallback) is where the user really was, so it
-    // becomes this server's memory when none exists yet. Otherwise a user who
-    // upgrades and never clicks a tab would lose it on the next server switch.
-    const isIncogPreferred = isIncognitoMainSessionName(serverId, preferred);
-    if (!isIncogPreferred && !remembered && matchedExplicitHash && preferred === explicitHashSession) {
+    // Persist an explicit URL hash tab selection over any stale per-server
+    // snapshot so switching away and back retains the navigated tab.
+    if (explicitHashSelected && remembered !== preferred) {
       writeServerSession(serverId, preferred);
     }
     const canSyncHash = externalRouteInFlightKeyRef.current === null && ownedSwitchInFlightRef.current === null;
@@ -7457,13 +7505,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     claimExplicitSessionNavigation(name);
     if (name === activeSessionRef.current) {
+      recordExplicitMainSessionChoice(serverId, name);
       closeAllSubSessionWindows();
       scheduleMainChatScrollToBottom(name);
     } else {
       setActiveSession(name);
     }
     dismissIdleAlerts([name]);
-  }, [cancelInFlightSharedOpen, claimExplicitSessionNavigation, closeAllSubSessionWindows, dismissIdleAlerts, scheduleMainChatScrollToBottom, setActiveSession]);
+  }, [cancelInFlightSharedOpen, claimExplicitSessionNavigation, closeAllSubSessionWindows, dismissIdleAlerts, recordExplicitMainSessionChoice, scheduleMainChatScrollToBottom, setActiveSession]);
 
   const selectSubSessionFromTree = useCallback((sub: SubSession) => {
     const serverId = selectedServerIdRef.current;
@@ -7511,10 +7560,24 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     const replacement = (hiddenActive
       ? navigableMainSessions.find((session) => session.project === hiddenActive.project)
       : undefined)
-      ?? navigableMainSessions[0];
+      ?? pickPreferredMainSession(navigableMainSessions, tabOrderRef.current, pinnedTabsRef.current);
     // Automatic: the replacement is a fallback, not something the user chose.
-    setActiveSession(replacement?.name ?? null, { remember: false });
-  }, [activeSession, navigableMainSessions, sessions, sessionsLoaded, setActiveSession]);
+    const nextName = replacement?.name ?? null;
+    setActiveSession(nextName, { remember: false });
+    const serverId = selectedServerIdRef.current;
+    if (serverId && nextName && !isIncognitoMainSessionName(serverId, nextName)) {
+      const remembered = selectedShareTargetRef.current?.kind === 'server'
+        ? readSharedServerSession(serverId)
+        : (!selectedShareTargetRef.current ? readServerSession(serverId) : null);
+      if (
+        (remembered && remembered !== nextName)
+        || authoritativeMainCatalogRef.current?.serverId !== serverId
+        || !authoritativeMainCatalogRef.current?.complete
+      ) {
+        fallbackRestoredSessionRef.current = { serverId, sessionName: nextName };
+      }
+    }
+  }, [activeSession, isIncognitoMainSessionName, navigableMainSessions, sessions, sessionsLoaded, setActiveSession]);
 
   useEffect(() => {
     if (!auth || selectedServerId || !serversLoaded || servers.length === 0 || manualDashboard) return;
@@ -7551,8 +7614,15 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const rememberedTab = fallback ? readServerSession(fallback.serverId) : null;
       const rememberedStillThere = fallback && rememberedTab
         && resolveServerSessionSnapshot(fallback.serverId, rememberedTab, rows) === rememberedTab;
+      const tabPreference = { tabOrder: tabOrderRef.current, pinnedTabs: pinnedTabsRef.current };
       const savedFallbackSession = fallback
-        ? resolveServerSessionSnapshot(fallback.serverId, readServerSession(fallback.serverId), rows)
+        ? resolveServerSessionSnapshot(
+            fallback.serverId,
+            readServerSession(fallback.serverId),
+            rows,
+            undefined,
+            tabPreference,
+          )
         : null;
       const firstMain = pickMostRecentMainSession(rows);
       const selection = (rememberedStillThere && fallback ? { ...fallback, sessionName: rememberedTab } : null)
@@ -7574,12 +7644,32 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setSelectedServerAccountScope(nextScope);
       setSessionsLoaded(false);
       setAuthoritativeMainCatalog(null);
+      selectedServerIdRef.current = selection.serverId;
       setSelectedServerId(selection.serverId);
       setSelectedServerName(server?.name ?? null);
-      // Automatic entry: whatever it lands on is a fallback, never recorded as
-      // the user's own last tab (that memory is only written by a real choice).
       const entered = selection.sessionName ?? savedFallbackSession;
-      setActiveSession(entered, { remember: false });
+      const rememberedOnTarget = readServerSession(selection.serverId);
+      const isRememberedMissingFromWatchRows = Boolean(
+        rememberedOnTarget
+        && !rows.some((row) => row.serverId === selection.serverId && row.sessionName === rememberedOnTarget),
+      );
+      if (entered && !isRememberedMissingFromWatchRows) {
+        const isIncogEntered = isIncognitoMainSessionName(selection.serverId, entered);
+        initialHashStateRef.current = {
+          serverId: selection.serverId,
+          sessionName: isIncogEntered ? null : entered,
+          sharedEntryId: null,
+        };
+        setActiveSession(entered);
+        if (!isIncogEntered && rememberedOnTarget !== entered) {
+          writeServerSession(selection.serverId, entered);
+        }
+      } else {
+        setActiveSession(entered, { remember: false });
+        if (entered && isRememberedMissingFromWatchRows) {
+          fallbackRestoredSessionRef.current = { serverId: selection.serverId, sessionName: entered };
+        }
+      }
       writeSafeHashState(selection.serverId, entered);
     };
 
@@ -8565,22 +8655,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       }
       const leavingServerId = selectedServerIdRef.current;
       if (opened.server.id !== leavingServerId) {
-        const currentSession = activeSessionRef.current;
-        if (leavingServerId && currentSession && rememberIntentRef.current === currentSession) {
-          const isCurrentIncog = isIncognitoTimelineSession(leavingServerId, currentSession)
-            || sessionsRef.current.some((s) => s.name === currentSession && s.incognito === true)
-            || (incognitoMainSessionsByServerRef.current.get(leavingServerId)?.some((s) => s.name === currentSession) ?? false);
-          if (isCurrentIncog) {
-            incognitoActiveSessionByServerRef.current.set(leavingServerId, currentSession);
-          } else {
-            const outgoingShareTarget = selectedShareTargetRef.current;
-            if (!outgoingShareTarget) {
-              writeServerSession(leavingServerId, currentSession);
-            } else if (outgoingShareTarget.kind === 'server') {
-              writeSharedServerSession(leavingServerId, currentSession);
-            }
-          }
-        }
+        persistActiveSessionBeforeLeave(leavingServerId, activeSessionRef.current, selectedShareTargetRef.current);
         resetServerScopedOverlaysAndTargets();
         openSubPersistenceSessionRef.current = null;
         openSubPersistenceServerRef.current = null;
@@ -8601,6 +8676,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       ownedServerEpochRef.current += 1;
       wsAuthoritativeServerEpochRef.current = null;
+      selectedShareTargetRef.current = opened.target;
       setSelectedShareTarget(opened.target);
       setSelectedShareCoverageRole(opened.coverage.effectiveRole);
       setAuthorizedScopedSubState({
@@ -8664,9 +8740,22 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         && !options?.openSubSessionId
         ? readSharedServerSession(opened.server.id)
         : null;
-      const activeFromTarget = preferredSessionName
-        && mappedSessions.some((session) => session.name === preferredSessionName)
-        ? preferredSessionName
+      const matchedPreferred = Boolean(
+        preferredSessionName
+        && mappedSessions.some((session) => session.name === preferredSessionName),
+      );
+      const matchedRemembered = !matchedPreferred && Boolean(
+        rememberedSharedSession
+        && mappedSessions.some((session) => session.name === rememberedSharedSession && isNavigableMainSession(session)),
+      );
+      const orderedFallbackSharedSession = pickPreferredMainSession(
+        mappedSessions,
+        tabOrderRef.current,
+        pinnedTabsRef.current,
+        isNavigableMainSession,
+      )?.name ?? null;
+      const activeFromTarget = matchedPreferred
+        ? preferredSessionName!
         : openedTarget.kind === 'main'
         ? openedTarget.sessionName
         : openedTarget.kind === 'subsession'
@@ -8674,12 +8763,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               const parentName = opened.subSessions.find((sub) => sub.subSessionId === openedTarget.subSessionId)?.parentSessionName ?? null;
               return parentName && mappedSessions.some((session) => session.name === parentName && isNavigableMainSession(session))
                 ? parentName
-                : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
+                : orderedFallbackSharedSession;
             })()
-          : rememberedSharedSession
-            && mappedSessions.some((session) => session.name === rememberedSharedSession && isNavigableMainSession(session))
-            ? rememberedSharedSession
-            : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
+          : matchedRemembered
+            ? rememberedSharedSession!
+            : orderedFallbackSharedSession;
       safeCriticalLocalStorageSetItem('rcc_server', opened.server.id, { preferredServerId: opened.server.id });
       safeCriticalLocalStorageSetItem('rcc_server_name', opened.server.name, { preferredServerId: opened.server.id });
       if (activeFromTarget) {
@@ -8691,7 +8779,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // full `server`-kind shared entries restore their own `shared:<serverId>`
       // tab + per-tab sub-session windows without touching the owner's key.
       const shouldRestoreSharedSubWindows = openedTarget.kind === 'server' && !options?.openSubSessionId;
-      setActiveSession(activeFromTarget, { keepSubWindows: !shouldRestoreSharedSubWindows, remember: false });
+      const shouldRememberServerShare = openedTarget.kind === 'server' && (matchedPreferred || matchedRemembered);
+      setActiveSession(activeFromTarget, {
+        keepSubWindows: !shouldRestoreSharedSubWindows,
+        remember: shouldRememberServerShare,
+      });
+      if (openedTarget.kind === 'server' && !shouldRememberServerShare && rememberedSharedSession && activeFromTarget) {
+        fallbackRestoredSessionRef.current = { serverId: opened.server.id, sessionName: activeFromTarget };
+      }
+      if (openedTarget.kind === 'server' && matchedPreferred && activeFromTarget && rememberedSharedSession !== activeFromTarget) {
+        writeSharedServerSession(opened.server.id, activeFromTarget);
+      }
       if (openedTarget.kind === 'subsession') {
         const subIdToOpen = openedTarget.subSessionId;
         if (options?.openSubSessionLayout === 'maximized' && !isMobileRef.current) {
@@ -8822,7 +8920,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         setOpeningSharedEntryId(null);
       }
     }
-  }, [bringSubToFront, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, exitRevokedSharedServer, hydrateSharedSubSessions, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
+  }, [bringSubToFront, clearPendingMainChatScroll, clearPendingSubChatScroll, clearSubSessionMaximized, exitRevokedSharedServer, hydrateSharedSubSessions, persistActiveSessionBeforeLeave, refreshSharedEntries, resetServerScopedOverlaysAndTargets, resolvedSelectedServerName, scheduleSubChatScrollToBottom, selectedServerId, selectedShareTarget, servers, setActiveSession, setOpenSubIds, setSubSessionMaximized, sharedReturnServer, trans, unpinSubSessionPanel]);
   handleOpenSharedEntryLatestRef.current = handleOpenSharedEntry;
 
   const openSharedServerEntryPreferringLast = useCallback((entry: SharedEntrySummary) => {
@@ -10474,7 +10572,16 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             ? restoreLastTabRef.current(selectedServerId, navigableNewSessions.map((s) => s.name))
             : null;
           if (!restoredForFallback) {
-            setActiveSession(replacement?.name ?? null, { remember: false });
+            const nextName = replacement?.name ?? null;
+            setActiveSession(nextName, { remember: false });
+            if (nextName && !isIncognitoMainSessionName(selectedServerId, nextName)) {
+              const remembered = selectedShareTarget?.kind === 'server'
+                ? readSharedServerSession(selectedServerId)
+                : (!selectedShareTarget ? readServerSession(selectedServerId) : null);
+              if (remembered && remembered !== nextName) {
+                fallbackRestoredSessionRef.current = { serverId: selectedServerId, sessionName: nextName };
+              }
+            }
           }
         } else if ((!activeSessionRef.current || isUnconfirmedFallback) && !selectedShareTarget && !sharedHashRestorePending) {
           // Nothing selected yet (slow/failed REST), or only an unconfirmed
@@ -12632,35 +12739,20 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setMobileFoldedOpen(false);
     setManualDashboard(false);
     dashboardReturnWorkspaceRef.current = null;
+    // Save current active session for the server we're leaving BEFORE clearing
+    // selectedShareTargetRef so outgoing `kind: 'server'` shared servers persist
+    // into `rcc_shared_session_` and restricted shares stay isolated.
+    const prevServer = selectedServerIdRef.current ?? localStorage.getItem('rcc_server');
+    const currentSession = activeSessionRef.current;
+    if (prevServer && prevServer !== serverId) {
+      persistActiveSessionBeforeLeave(prevServer, currentSession, selectedShareTargetRef.current);
+    }
+    selectedShareTargetRef.current = null;
     setSelectedShareTarget(null);
     setSelectedShareCoverageRole(null);
     setSelectedSharedEntryId(null);
     clearSharedTabRestoreMarker();
     setShowSharedReturnGuide(false);
-    // Save current active session for the server we're leaving.
-    // Prefer live route refs over the cross-tab legacy fallback.  The latter
-    // may still point at a different server while a hash/back-forward route is
-    // converging.
-    // Only a tab the user deliberately opened is remembered; leaving a server
-    // with nothing selected (or with an automatic fallback showing) must keep
-    // what was remembered before, never erase or replace it.
-    const prevServer = selectedServerIdRef.current ?? localStorage.getItem('rcc_server');
-    const currentSession = activeSessionRef.current;
-    if (prevServer && prevServer !== serverId && currentSession) {
-      const isCurrentIncog = isIncognitoTimelineSession(prevServer, currentSession)
-        || sessionsRef.current.some((s) => s.name === currentSession && s.incognito === true)
-        || (incognitoMainSessionsByServerRef.current.get(prevServer)?.some((s) => s.name === currentSession) ?? false);
-      if (isCurrentIncog) {
-        incognitoActiveSessionByServerRef.current.set(prevServer, currentSession);
-      } else if (rememberIntentRef.current === currentSession) {
-        const outgoingShareTarget = selectedShareTargetRef.current;
-        if (!outgoingShareTarget) {
-          writeServerSession(prevServer, currentSession);
-        } else if (outgoingShareTarget.kind === 'server') {
-          writeSharedServerSession(prevServer, currentSession);
-        }
-      }
-    }
 
     safeCriticalLocalStorageSetItem('rcc_server', serverId, { preferredServerId: serverId });
     if (serverName) safeCriticalLocalStorageSetItem('rcc_server_name', serverName, { preferredServerId: serverId });
@@ -12706,7 +12798,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         sessionName: isIncogExplicit ? null : explicitTarget,
         sharedEntryId: null,
       };
-      setActiveSession(explicitTarget, { remember: false });
+      setActiveSession(explicitTarget);
+      if (!isIncogExplicit && navigableSwitchNames.includes(explicitTarget)) {
+        writeServerSession(serverId, explicitTarget);
+      }
       writeSafeHashState(serverId, explicitTarget, null);
     } else if (pendingDashboardTabCandidateRef.current?.serverId === serverId) {
       writeSafeHashState(serverId, null, null);
@@ -12715,7 +12810,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     } else {
       writeSafeHashState(serverId, null, null);
     }
-  }, [isIncognitoMainSessionName, prewarmServerTimeline, resetServerScopedStateForSwitch, selectedShareTarget, setActiveSession, writeSafeHashState]);
+  }, [isIncognitoMainSessionName, persistActiveSessionBeforeLeave, prewarmServerTimeline, resetServerScopedStateForSwitch, setActiveSession, writeSafeHashState]);
 
   const switchToOwnedServerInApp = useCallback((
     serverId: string,
@@ -12983,6 +13078,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             externalRouteInFlightKeyRef.current = null;
           }
           if (switchingServers) {
+            persistActiveSessionBeforeLeave(
+              selectedServerIdRef.current,
+              activeSessionRef.current,
+              selectedShareTargetRef.current,
+            );
             flushPendingTimelineSnapshotWrites();
             prewarmServerTimeline(ownedServer.id, route.sessionName);
             setMobileFoldedOpen(false);
@@ -12997,6 +13097,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             : sessions;
           // Converge atomically onto the owned server; any prior shared authority
           // is dropped in the same turn so no privileged pane survives the move.
+          selectedShareTargetRef.current = null;
           setSelectedShareTarget(null);
           setSelectedSharedEntryId(null);
           clearSharedTabRestoreMarker();
@@ -13020,7 +13121,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             .map((session) => session.name);
           if (route.sessionName && navigableSwitchNames.includes(route.sessionName)) {
             explicitSelectionServerRef.current = ownedServer.id;
-            setActiveSession(route.sessionName, { remember: false });
+            setActiveSession(route.sessionName);
+            if (!isIncognitoMainSessionName(ownedServer.id, route.sessionName)) {
+              writeServerSession(ownedServer.id, route.sessionName);
+            }
             writeSafeHashState(ownedServer.id, route.sessionName, null);
           } else if (switchingServers && !route.sessionName && navigableSwitchNames.length > 0) {
             restoreLastTabRef.current(ownedServer.id, navigableSwitchNames);
@@ -13100,6 +13204,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     auth,
     cancelDowngradedFallbackRecovery,
     handleOpenSharedEntry,
+    isIncognitoMainSessionName,
+    persistActiveSessionBeforeLeave,
     selectedServerId,
     selectedSharedEntryId,
     servers,
@@ -14350,19 +14456,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           })),
         }
       : null;
-    if (prevServer && currentSession) {
-      const isCurrentIncog = isIncognitoMainSessionName(prevServer, currentSession);
-      if (isCurrentIncog) {
-        incognitoActiveSessionByServerRef.current.set(prevServer, currentSession);
-      } else if (rememberIntentRef.current === currentSession) {
-        const outgoingShareTarget = selectedShareTargetNavRef.current;
-        if (!outgoingShareTarget) {
-          writeServerSession(prevServer, currentSession);
-        } else if (outgoingShareTarget.kind === 'server') {
-          writeSharedServerSession(prevServer, currentSession);
-        }
-      }
-    }
+    persistActiveSessionBeforeLeave(prevServer, currentSession, selectedShareTargetNavRef.current);
     resetServerScopedOverlaysAndTargets();
     openSubPersistenceSessionRef.current = null;
     openSubPersistenceServerRef.current = null;
@@ -14380,12 +14474,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     setSelectedServerAccountScope(null);
     setSelectedServerId(null);
     setSelectedServerName(null);
+    selectedShareTargetRef.current = null;
     setSelectedShareTarget(null);
     setSelectedShareCoverageRole(null);
     setSelectedSharedEntryId(null);
     setActiveSession(null, { remember: false, keepSubWindows: true });
     closeMobileServerMenu();
-  }, [closeMobileServerMenu, isIncognitoMainSessionName, resetServerScopedOverlaysAndTargets, setActiveSession]);
+  }, [closeMobileServerMenu, persistActiveSessionBeforeLeave, resetServerScopedOverlaysAndTargets, setActiveSession]);
 
   const canStopProjectForCurrentShare = !selectedShareTarget || (
     selectedShareTarget.kind === 'server'
@@ -15301,6 +15396,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   handleOpenSharedEntryNavRef.current = handleOpenSharedEntry;
   const selectMainSessionTabNavRef = useRef(selectMainSessionTab);
   selectMainSessionTabNavRef.current = selectMainSessionTab;
+  const recordExplicitMainSessionChoiceNavRef = useRef(recordExplicitMainSessionChoice);
+  recordExplicitMainSessionChoiceNavRef.current = recordExplicitMainSessionChoice;
   const manualDashboardRef = useRef(manualDashboard);
   manualDashboardRef.current = manualDashboard;
   selectedShareTargetNavRef.current = selectedShareTarget;
@@ -15768,10 +15865,14 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         if (wasInTaskMode) {
           setShowTaskMode(false);
         }
+        const shareTarget = selectedShareTargetNavRef.current;
         const alreadyActiveMainTab = !wasInTaskMode
           && !wasInDashboard
           && activeSessionRef.current === targetTab.name;
         if (alreadyActiveMainTab) {
+          if (!shareTarget || shareTarget.kind === 'server') {
+            recordExplicitMainSessionChoiceNavRef.current(selectedServerIdRef.current, targetTab.name);
+          }
           const hasOpenOverlay = openSubIdsRef.current.size > 0
             || (remoteDesktopWorkspaceOpenRef.current && !remoteDesktopWorkspaceMinimizedRef.current)
             || (remoteDesktopWallOpenRef.current && !remoteDesktopWallMinimizedRef.current);
@@ -15780,7 +15881,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           }
           return;
         }
-        const shareTarget = selectedShareTargetNavRef.current;
         if (!shareTarget || shareTarget.kind === 'server') {
           const serverId = selectedServerIdRef.current;
           const serverName = resolvedSelectedServerNameNavRef.current
