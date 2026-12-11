@@ -327,7 +327,10 @@ import { ControlledNodeQuickMenu } from './components/ControlledNodeQuickMenu.js
 import type { MachineTerminalTab } from './components/MachineTerminalPanel.js';
 import {
   canOpenMachineTerminal,
+  readMachineTerminalLastShell,
   readPersistedMachineTerminalState,
+  resolveMachineTerminalAccountScope,
+  writeMachineTerminalLastShell,
   writePersistedMachineTerminalState,
 } from './controlled-node-terminal.js';
 import {
@@ -5981,6 +5984,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   const openMachineTerminal = useCallback((machine: MachineListItem) => {
     if (!canOpenMachineTerminal(machine)) return;
+    const accountScope = resolveMachineTerminalAccountScope(machine.accountUserId, auth?.userId ?? null);
     setMachineTerminalState((prev) => {
       const existing = prev.tabs.find((t) => t.machine.serverId === machine.serverId);
       if (existing) {
@@ -5990,8 +5994,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         };
       }
       const tabId = `mterm:${machine.serverId}`;
+      const shell = readMachineTerminalLastShell({
+        serverId: machine.serverId,
+        accountScope,
+      });
       return {
-        tabs: [...prev.tabs, { tabId, machine, shell: 'default' }],
+        tabs: [...prev.tabs, { tabId, machine, shell }],
         activeTabId: tabId,
       };
     });
@@ -5999,7 +6007,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ensureDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal, {
       kind: DESKTOP_WINDOW_KINDS.machineTerminal,
     }, { bringToFront: true });
-  }, [ensureDesktopWindow]);
+  }, [auth?.userId, ensureDesktopWindow]);
 
   const openRemoteDesktop = useCallback((machine: MachineListItem) => {
     const hostKey = remoteDesktopHostKey(machine);
@@ -19313,10 +19321,23 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 : s.activeTabId;
               return { tabs: nextTabs, activeTabId: nextActive };
             })}
-            onChangeShell={(tabId, shell) => setMachineTerminalState((s) => ({
-              ...s,
-              tabs: s.tabs.map((t) => (t.tabId === tabId ? { ...t, shell } : t)),
-            }))}
+            onChangeShell={(tabId, shell) => setMachineTerminalState((s) => {
+              const targetTab = s.tabs.find((t) => t.tabId === tabId);
+              if (targetTab) {
+                writeMachineTerminalLastShell({
+                  serverId: targetTab.machine.serverId,
+                  accountScope: resolveMachineTerminalAccountScope(
+                    targetTab.machine.accountUserId,
+                    auth?.userId ?? null,
+                  ),
+                  shell,
+                });
+              }
+              return {
+                ...s,
+                tabs: s.tabs.map((t) => (t.tabId === tabId ? { ...t, shell } : t)),
+              };
+            })}
             minimized={machineTerminalMinimized}
             onMinimize={() => setMachineTerminalMinimized(true)}
             onRestore={() => setMachineTerminalMinimized(false)}

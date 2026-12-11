@@ -1685,4 +1685,186 @@ describe('MachineTerminalPanel', () => {
     })).toEqual([]);
     expect(ws.disconnect).toHaveBeenCalledTimes(1);
   });
+
+  it('auto-reopens a fresh PTY after OPENED->reconnect NOT_FOUND and resumable EXIT, and protects newer S2 clues from stale S1 NOT_FOUND across windows', async () => {
+    const reattachMachine: MachineListItem = {
+      ...makeMachine('srv-reattach-recover', 'Recover Box'),
+      capabilities: [MACHINE_TERMINAL_CAPABILITY, MACHINE_TERMINAL_REATTACH_CAPABILITY],
+    };
+    const scope = resolveMachineTerminalAccountScope(null, 'usr-alpha');
+
+    // 1. OPENED(S1) -> disconnect -> reconnect ATTACH(S1) -> NOT_FOUND -> clears S1 and opens fresh S2 cleanly (no Error state)
+    const ws1 = createFakeWs();
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'mterm:srv-reattach-recover', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="mterm:srv-reattach-recover"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => ws1 as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(1));
+    const tid1 = (ws1.openMachineTerminal.mock.calls[0][0] as { terminalId: string }).terminalId;
+
+    act(() => {
+      ws1.emitMachineEvent(tid1, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: tid1,
+        sessionId: 'trm_s1_open',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 1001,
+        resumable: true,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('/bin/bash · PID 1001'));
+
+    act(() => {
+      ws1.disconnect();
+      ws1.emitSessionEvent({ type: 'session.event', event: 'disconnected', reason: 'host_reboot' });
+    });
+    expect(screen.getByTestId('machine-terminal-status').textContent).toBe('Reconnecting…');
+
+    act(() => {
+      ws1.connect();
+    });
+    await waitFor(() => expect(ws1.attachMachineTerminal).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      ws1.emitMachineEvent(tid1, {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: tid1,
+        code: MACHINE_TERMINAL_ERROR.NOT_FOUND,
+      });
+    });
+
+    await waitFor(() => expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(2));
+    const tid2 = (ws1.openMachineTerminal.mock.calls[1][0] as { terminalId: string }).terminalId;
+    expect(tid2).not.toBe(tid1);
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach-recover',
+        accountScope: scope,
+        shell: 'default',
+      }),
+    ).toBeNull();
+
+    // 2. Receiving OPENED(S2) resets recovery guard; when S2 exits (EXIT), auto-opens fresh S3 cleanly instead of stopping on Exited banner
+    act(() => {
+      ws1.emitMachineEvent(tid2, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: tid2,
+        sessionId: 'trm_s2_exit',
+        shell: '/bin/bash',
+        cols: 110,
+        rows: 32,
+        pid: 1002,
+        resumable: true,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('/bin/bash · PID 1002'));
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach-recover',
+        accountScope: scope,
+        shell: 'default',
+      })?.sessionId,
+    ).toBe('trm_s2_exit');
+
+    act(() => {
+      ws1.emitMachineEvent(tid2, {
+        type: MACHINE_TERMINAL_MSG.EXIT,
+        terminalId: tid2,
+        exitCode: 0,
+      });
+    });
+    await waitFor(() => expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(3));
+    const tid3 = (ws1.openMachineTerminal.mock.calls[2][0] as { terminalId: string }).terminalId;
+    expect(tid3).not.toBe(tid2);
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach-recover',
+        accountScope: scope,
+        shell: 'default',
+      }),
+    ).toBeNull();
+
+    // If recovery OPEN immediately fails with EXIT before OPENED, stop at Exited without looping
+    act(() => {
+      ws1.emitMachineEvent(tid3, {
+        type: MACHINE_TERMINAL_MSG.EXIT,
+        terminalId: tid3,
+        exitCode: 1,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('Exited (1)'));
+    expect(ws1.openMachineTerminal).toHaveBeenCalledTimes(3);
+    cleanup();
+
+    // 3. Multi-window race counterexample: Window B starts with S1 and sends ATTACH(S1);
+    // Window A overwrites shared clue with S2 before Window B's S1 NOT_FOUND arrives.
+    // Window B MUST keep S2 in localStorage and attach to S2 instead of deleting S2 or calling OPEN.
+    writeMachineTerminalRecoveryClue(undefined, {
+      terminalId: 'mt_win_s1',
+      sessionId: 'trm_win_s1',
+      shell: 'default',
+      serverId: 'srv-reattach-recover',
+      accountScope: scope,
+    });
+    const winBWs = createFakeWs();
+    render(
+      <MachineTerminalPanel
+        tabs={[{ tabId: 'mterm:srv-reattach-recover', machine: reattachMachine, shell: 'default' }]}
+        activeTabId="mterm:srv-reattach-recover"
+        authUserId="usr-alpha"
+        onSelectTab={vi.fn()}
+        onCloseTab={vi.fn()}
+        onChangeShell={vi.fn()}
+        onClosePanel={vi.fn()}
+        wsFactory={() => winBWs as unknown as WsClient}
+      />,
+    );
+    await waitFor(() => expect(winBWs.attachMachineTerminal).toHaveBeenCalledTimes(1));
+    expect(winBWs.attachMachineTerminal.mock.calls[0][0]).toMatchObject({
+      terminalId: 'mt_win_s1',
+      sessionId: 'trm_win_s1',
+    });
+
+    // Window A resets and writes S2
+    writeMachineTerminalRecoveryClue(undefined, {
+      terminalId: 'mt_win_s2',
+      sessionId: 'trm_win_s2',
+      shell: 'default',
+      serverId: 'srv-reattach-recover',
+      accountScope: scope,
+    });
+
+    // Window B now receives stale NOT_FOUND for S1
+    act(() => {
+      winBWs.emitMachineEvent('mt_win_s1', {
+        type: MACHINE_TERMINAL_MSG.ERROR,
+        terminalId: 'mt_win_s1',
+        code: MACHINE_TERMINAL_ERROR.NOT_FOUND,
+      });
+    });
+
+    await waitFor(() => expect(winBWs.attachMachineTerminal).toHaveBeenCalledTimes(2));
+    expect(winBWs.openMachineTerminal).not.toHaveBeenCalled();
+    expect(winBWs.attachMachineTerminal.mock.calls[1][0]).toMatchObject({
+      terminalId: 'mt_win_s2',
+      sessionId: 'trm_win_s2',
+    });
+    expect(
+      readMachineTerminalRecoveryClue({
+        serverId: 'srv-reattach-recover',
+        accountScope: scope,
+        shell: 'default',
+      })?.sessionId,
+    ).toBe('trm_win_s2');
+  });
 });

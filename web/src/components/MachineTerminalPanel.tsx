@@ -22,6 +22,7 @@ import {
   removePendingMachineTerminalClose,
   resolveMachineTerminalAccountScope,
   resolveMachineTerminalDisabledReason,
+  writeMachineTerminalLastShell,
   writeMachineTerminalRecoveryClue,
 } from '../controlled-node-terminal.js';
 import { openMachineTerminalWindow } from '../machine-terminal-window.js';
@@ -147,11 +148,15 @@ export function MachineTerminalSession({
   const skipClueForKeyRef = useRef<{ key: string; generation: number } | null>(null);
   const explicitResetCleanupRef = useRef(false);
   const staleFallbackCleanupRef = useRef(false);
-  const staleFallbackDoneRef = useRef<{ key: string; done: boolean }>({ key: shellKey, done: false });
+  const recoveryGuardRef = useRef<{
+    key: string;
+    openTried: boolean;
+    retriedSessions: Set<string>;
+  }>({ key: shellKey, openTried: false, retriedSessions: new Set() });
   if (prevShellKeyRef.current !== shellKey) {
     prevShellKeyRef.current = shellKey;
     skipClueForKeyRef.current = null;
-    staleFallbackDoneRef.current = { key: shellKey, done: false };
+    recoveryGuardRef.current = { key: shellKey, openTried: false, retriedSessions: new Set() };
   }
   const shouldSkipClue =
     skipClueForKeyRef.current?.key === shellKey
@@ -226,6 +231,7 @@ export function MachineTerminalSession({
   const fitTerminalRef = useRef<(() => void) | null>(null);
   const closedManuallyRef = useRef(false);
   const liveSessionOpenedInGenRef = useRef(false);
+  const lastRequestWasAttachRef = useRef(false);
   const triggerAttachRef = useRef<((forceSnapshot?: boolean) => void) | null>(null);
   const resetSessionActionRef = useRef<(() => void) | null>(null);
 
@@ -251,6 +257,7 @@ export function MachineTerminalSession({
         requestId,
       });
       if (sent) {
+        lastRequestWasAttachRef.current = true;
         attachInFlightRef.current = true;
         openSentRef.current = true;
         if (statusRef.current === 'connecting') {
@@ -273,6 +280,7 @@ export function MachineTerminalSession({
       ...(requestResumable ? { resumable: true } : {}),
     });
     if (sent) {
+      lastRequestWasAttachRef.current = false;
       openSentRef.current = true;
       statusRef.current = 'opening';
       setStatus('opening');
@@ -284,6 +292,7 @@ export function MachineTerminalSession({
     openSentRef.current = false;
     openedRef.current = false;
     liveSessionOpenedInGenRef.current = false;
+    lastRequestWasAttachRef.current = false;
     closedManuallyRef.current = false;
     explicitResetCleanupRef.current = false;
     staleFallbackCleanupRef.current = false;
@@ -434,18 +443,77 @@ export function MachineTerminalSession({
       openedRef.current = false;
       bufferedRawRef.current = { chunks: [], bytes: 0, gen };
       bufferedReplayRef.current = { data: null, gen };
+      const expectedSessionId = sessionIdRef.current ?? initialClue?.sessionId ?? undefined;
       clearMachineTerminalRecoveryClue({
         recoveryKey,
         serverId: machine.serverId,
         accountScope,
         shell,
+        ...(expectedSessionId ? { expectedSessionId } : {}),
+        expectedTerminalId: terminalId,
       });
+      if (code === MACHINE_TERMINAL_ERROR.UNSUPPORTED_SHELL && shell !== 'default') {
+        writeMachineTerminalLastShell({
+          serverId: machine.serverId,
+          accountScope,
+          shell: 'default',
+        });
+      }
       statusRef.current = 'error';
       if (closeReason) {
         sendOrPersistClose(closeReason);
       }
       setStatus('error');
       setErrorInfo({ code, ...(message ? { message } : {}) });
+    };
+
+    const tryRecoverFromDeadSession = (failedSessionId: string | null): boolean => {
+      if (gen !== activeGenRef.current) return false;
+      clearMachineTerminalRecoveryClue({
+        recoveryKey,
+        serverId: machine.serverId,
+        accountScope,
+        shell,
+        ...(failedSessionId ? { expectedSessionId: failedSessionId } : {}),
+        expectedTerminalId: terminalId,
+      });
+      const latestClue = reattachCapable
+        ? readMachineTerminalRecoveryClue({
+            recoveryKey,
+            serverId: machine.serverId,
+            accountScope,
+            shell,
+          })
+        : null;
+      if (latestClue && latestClue.sessionId !== failedSessionId) {
+        if (recoveryGuardRef.current.retriedSessions.has(latestClue.sessionId)) {
+          return false;
+        }
+        recoveryGuardRef.current.retriedSessions.add(latestClue.sessionId);
+        skipClueForKeyRef.current = null;
+      } else {
+        if (recoveryGuardRef.current.openTried) {
+          return false;
+        }
+        recoveryGuardRef.current.openTried = true;
+        skipClueForKeyRef.current = { key: shellKey, generation: generation + 1 };
+      }
+      clearStartupTimer();
+      clearReconnectRetry();
+      attachInFlightRef.current = false;
+      closedManuallyRef.current = true;
+      openedRef.current = false;
+      staleFallbackCleanupRef.current = true;
+      sessionIdRef.current = null;
+      openedOnceRef.current = false;
+      resumableRef.current = false;
+      lastRequestWasAttachRef.current = false;
+      statusRef.current = 'connecting';
+      setStatus('connecting');
+      setExitInfo(null);
+      setErrorInfo(null);
+      setGeneration((g) => g + 1);
+      return true;
     };
 
     resetSessionActionRef.current = () => {
@@ -470,7 +538,8 @@ export function MachineTerminalSession({
       openedOnceRef.current = false;
       resumableRef.current = false;
       legacyOpenFallbackRef.current = false;
-      staleFallbackDoneRef.current = { key: shellKey, done: false };
+      lastRequestWasAttachRef.current = false;
+      recoveryGuardRef.current = { key: shellKey, openTried: false, retriedSessions: new Set() };
       statusRef.current = 'connecting';
       setStatus('connecting');
       setExitInfo(null);
@@ -494,7 +563,7 @@ export function MachineTerminalSession({
         attachInFlightRef.current = false;
         snapshotBufRef.current = null;
         liveSessionOpenedInGenRef.current = true;
-        staleFallbackDoneRef.current = { key: shellKey, done: false };
+        recoveryGuardRef.current = { key: shellKey, openTried: false, retriedSessions: new Set() };
         const confirmedResumable = msg.resumable === true;
         resumableRef.current = confirmedResumable;
         resumableRequestedRef.current = confirmedResumable;
@@ -516,6 +585,8 @@ export function MachineTerminalSession({
             serverId: machine.serverId,
             accountScope,
             shell,
+            ...(sessionIdRef.current ? { expectedSessionId: sessionIdRef.current } : {}),
+            expectedTerminalId: terminalId,
           });
           if (!confirmedResumable) {
             sessionIdRef.current = null;
@@ -648,6 +719,14 @@ export function MachineTerminalSession({
         return;
       }
       if (msg.type === MACHINE_TERMINAL_MSG.EXIT) {
+        const exitedSessionId = sessionIdRef.current ?? initialClue?.sessionId ?? null;
+        if (
+          (resumableRef.current || (reattachCapable && !legacyOpenFallbackRef.current))
+          && (liveSessionOpenedInGenRef.current || lastRequestWasAttachRef.current)
+          && tryRecoverFromDeadSession(exitedSessionId)
+        ) {
+          return;
+        }
         clearStartupTimer();
         clearReconnectRetry();
         attachInFlightRef.current = false;
@@ -658,6 +737,8 @@ export function MachineTerminalSession({
           serverId: machine.serverId,
           accountScope,
           shell,
+          ...(exitedSessionId ? { expectedSessionId: exitedSessionId } : {}),
+          expectedTerminalId: terminalId,
         });
         statusRef.current = 'exited';
         setStatus('exited');
@@ -711,31 +792,12 @@ export function MachineTerminalSession({
         }
         if (
           msg.code === MACHINE_TERMINAL_ERROR.NOT_FOUND
-          && !liveSessionOpenedInGenRef.current
-          && (Boolean(initialClue) || Boolean(sessionIdRef.current))
-          && !staleFallbackDoneRef.current.done
+          && (lastRequestWasAttachRef.current || Boolean(initialClue) || Boolean(sessionIdRef.current))
         ) {
-          staleFallbackDoneRef.current = { key: shellKey, done: true };
-          clearStartupTimer();
-          clearReconnectRetry();
-          attachInFlightRef.current = false;
-          closedManuallyRef.current = true;
-          openedRef.current = false;
-          staleFallbackCleanupRef.current = true;
-          skipClueForKeyRef.current = { key: shellKey, generation: generation + 1 };
-          clearMachineTerminalRecoveryClue({
-            recoveryKey,
-            serverId: machine.serverId,
-            accountScope,
-            shell,
-          });
-          sessionIdRef.current = null;
-          openedOnceRef.current = false;
-          resumableRef.current = false;
-          statusRef.current = 'connecting';
-          setStatus('connecting');
-          setGeneration((g) => g + 1);
-          return;
+          const failedSessionId = sessionIdRef.current ?? initialClue?.sessionId ?? null;
+          if (tryRecoverFromDeadSession(failedSessionId)) {
+            return;
+          }
         }
         failGeneration(msg.code, msg.message);
       }
@@ -886,11 +948,14 @@ export function MachineTerminalSession({
       let handedOffClose = false;
       if (!unloadingRef.current) {
         if (!wasExplicitReset && !wasStaleFallback && !shouldDetachAndKeep) {
+          const expectedSessionId = sessionIdRef.current ?? initialClue?.sessionId ?? undefined;
           clearMachineTerminalRecoveryClue({
             recoveryKey,
             serverId: machine.serverId,
             accountScope,
             shell,
+            ...(expectedSessionId ? { expectedSessionId } : {}),
+            expectedTerminalId: terminalId,
           });
           sendOrPersistClose('panel_closed');
         }

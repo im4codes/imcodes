@@ -23,6 +23,7 @@ import {
   TEAM_DISCUSSION_LAYOUT_STORAGE_KEY,
 } from '../src/team-discussion-layout-preference.js';
 import { serverSessionStorageKey } from '../src/server-tab-state.js';
+import { MACHINE_TERMINAL_MSG } from '@shared/machine-terminal.js';
 import {
   readPendingMachineTerminalCloses,
   recordPendingMachineTerminalClose,
@@ -63,7 +64,13 @@ const {
   enterpriseMockState,
   auditI18nKeys,
   capacitorAppState,
+  machineTerminalHarnessState,
 } = vi.hoisted(() => ({
+  machineTerminalHarnessState: {
+    realComponent: null as any,
+    emitConnectOnConnect: false,
+    extraCapabilities: [] as string[],
+  },
   capacitorAppState: {
     launchUrl: null as string | null,
     appUrlListeners: new Set<(event: { url?: string | null }) => void>(),
@@ -135,6 +142,10 @@ const {
     repoDetect: ReturnType<typeof vi.fn>;
     resumeConnection: ReturnType<typeof vi.fn>;
     reconnectNow: ReturnType<typeof vi.fn>;
+    openMachineTerminal: ReturnType<typeof vi.fn>;
+    attachMachineTerminal: ReturnType<typeof vi.fn>;
+    closeMachineTerminal: ReturnType<typeof vi.fn>;
+    emitMachineEvent?: (terminalId: string, msg: any) => void;
     onMessage(handler: (message: any) => void): () => void;
     onLatency(handler: ((ms: number) => void) | null): void;
     onPongLiveness(handler: (() => void) | null): void;
@@ -346,11 +357,37 @@ vi.mock('../src/ws-client.js', () => ({
     options?: { shareTarget?: unknown };
     messageHandlers: Array<(message: any) => void> = [];
     sessionHandlers = new Map<string, Set<(message: any) => void>>();
+    machineEventHandlers = new Map<string, Set<(message: any) => void>>();
     latencyHandler: ((ms: number) => void) | null = null;
     pongLivenessHandler: (() => void) | null = null;
-    connect = vi.fn(() => { this.connected = true; });
+    connect = vi.fn(() => {
+      this.connected = true;
+      if (machineTerminalHarnessState.emitConnectOnConnect) {
+        for (const h of this.sessionHandlers.get('*') ?? []) {
+          h({ type: 'session.event', event: 'connected' });
+        }
+      }
+    });
     disconnect = vi.fn(() => { this.connected = false; });
+    openMachineTerminal = vi.fn((_params: any) => this.connected);
+    attachMachineTerminal = vi.fn((_params: any) => this.connected);
+    sendMachineTerminalInput = vi.fn((_terminalId: string, _data: string) => this.connected);
+    sendMachineTerminalResize = vi.fn();
     closeMachineTerminal = vi.fn((_terminalId: string, _reason?: string) => this.connected);
+    onMachineTerminalEvent = vi.fn((terminalId: string, handler: (msg: any) => void) => {
+      let set = this.machineEventHandlers.get(terminalId);
+      if (!set) {
+        set = new Set();
+        this.machineEventHandlers.set(terminalId, set);
+      }
+      set.add(handler);
+      return () => {
+        this.machineEventHandlers.get(terminalId)?.delete(handler);
+      };
+    });
+    emitMachineEvent = (terminalId: string, msg: any) => {
+      for (const h of [...(this.machineEventHandlers.get(terminalId) ?? [])]) h(msg);
+    };
     consumeFlushedMachineTerminalCloseIds = vi.fn(() => []);
     requestSessionList = vi.fn();
     setClaudeWeeklyQuotaOptIn = vi.fn();
@@ -1690,7 +1727,7 @@ vi.mock('../src/components/ControlledNodesPanel.js', () => ({
         online: true,
         execEnabled: true,
         accessRole: 'owner',
-        capabilities: ['machine.terminal.v1'],
+        capabilities: ['machine.terminal.v1', ...machineTerminalHarnessState.extraCapabilities],
       })}>controlled-nodes-terminal</button>
       <button onClick={onOpenRemoteDesktopWall}>controlled-nodes-wall</button>
       <button onClick={() => onConnectById?.('5123456789')}>controlled-nodes-connect-by-id</button>
@@ -1755,23 +1792,43 @@ vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({
     </div>
   ),
 }));
+vi.mock('../src/components/TerminalView.js', async () => {
+  const hooks = await import('preact/hooks');
+  return {
+    TerminalView: (props: any) => {
+      hooks.useEffect(() => {
+        props.onFocusFn?.(vi.fn());
+        props.onFitFn?.(vi.fn());
+        props.transport?.onReady?.({ cols: 110, rows: 32 });
+      }, [props.sessionName]);
+      return <div data-testid={`app-mock-terminal-view-${props.sessionName}`} />;
+    },
+  };
+});
 vi.mock('../src/components/MachineTerminalPanel.js', () => ({
-  MachineTerminalPanel: ({ tabs, activeTabId, zIndex, dockZIndex, minimized, onMinimize, onRestore, onFocus, onCloseTab, onClosePanel }: any) => (
-    <div class="machine-terminal-panel" data-testid="machine-terminal-panel" style={{ zIndex }} onMouseDown={onFocus}>
-      machine-terminal:{activeTabId ?? ''}:{tabs?.length ?? 0}
-      <span>machine-terminal-minimized:{String(Boolean(minimized))}</span>
-      <button onClick={onMinimize}>machine-terminal-minimize</button>
-      {minimized && (
-        <button
-          data-testid="machine-terminal-restore-dock"
-          style={dockZIndex !== undefined ? { zIndex: dockZIndex } : undefined}
-          onClick={() => { onRestore?.(); onFocus?.(); }}
-        >machine-terminal-restore</button>
-      )}
-      <button onClick={() => activeTabId && onCloseTab?.(activeTabId)}>machine-terminal-close-tab</button>
-      <button onClick={onClosePanel}>machine-terminal-close</button>
-    </div>
-  ),
+  MachineTerminalPanel: (props: any) => {
+    if (machineTerminalHarnessState.realComponent) {
+      const RealPanel = machineTerminalHarnessState.realComponent;
+      return <RealPanel {...props} />;
+    }
+    const { tabs, activeTabId, zIndex, dockZIndex, minimized, onMinimize, onRestore, onFocus, onCloseTab, onClosePanel } = props;
+    return (
+      <div class="machine-terminal-panel" data-testid="machine-terminal-panel" style={{ zIndex }} onMouseDown={onFocus}>
+        machine-terminal:{activeTabId ?? ''}:{tabs?.length ?? 0}
+        <span>machine-terminal-minimized:{String(Boolean(minimized))}</span>
+        <button onClick={onMinimize}>machine-terminal-minimize</button>
+        {minimized && (
+          <button
+            data-testid="machine-terminal-restore-dock"
+            style={dockZIndex !== undefined ? { zIndex: dockZIndex } : undefined}
+            onClick={() => { onRestore?.(); onFocus?.(); }}
+          >machine-terminal-restore</button>
+        )}
+        <button onClick={() => activeTabId && onCloseTab?.(activeTabId)}>machine-terminal-close-tab</button>
+        <button onClick={onClosePanel}>machine-terminal-close</button>
+      </div>
+    );
+  },
 }));
 vi.mock('../src/components/RemoteDesktopWall.js', () => ({
   REMOTE_DESKTOP_WALL_WINDOW_ID: 'remote-desktop-wall',
@@ -1951,6 +2008,9 @@ beforeEach(() => {
   vi.resetModules();
   inlineAskChatView = null;
   syncedPrefs.enabled = false;
+  machineTerminalHarnessState.realComponent = null;
+  machineTerminalHarnessState.emitConnectOnConnect = false;
+  machineTerminalHarnessState.extraCapabilities = [];
   syncedPrefs.get.mockReset().mockResolvedValue(null);
   syncedPrefs.save.mockReset().mockResolvedValue(undefined);
   history.replaceState(null, '', '/');
@@ -2033,6 +2093,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  machineTerminalHarnessState.realComponent = null;
+  machineTerminalHarnessState.emitConnectOnConnect = false;
+  machineTerminalHarnessState.extraCapabilities = [];
   cleanup();
   vi.restoreAllMocks();
 });
@@ -4176,6 +4239,82 @@ describe('App shell', () => {
     fireEvent.click(screen.getByText('machine-terminal-close'));
     await waitFor(() => expect(screen.queryByTestId('machine-terminal-panel')).toBeNull());
     expect(terminalPanel).toBeTruthy();
+  }, 20_000);
+
+  it('reopens closed non-default zsh machine terminal tab from App entry and auto-attaches original zsh sessionId', async () => {
+    const actualPanel = await vi.importActual<typeof import('../src/components/MachineTerminalPanel.js')>(
+      '../src/components/MachineTerminalPanel.js',
+    );
+    machineTerminalHarnessState.realComponent = actualPanel.MachineTerminalPanel;
+    machineTerminalHarnessState.emitConnectOnConnect = true;
+    machineTerminalHarnessState.extraCapabilities = ['machine.terminal.reattach.v1'];
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-1');
+    localStorage.setItem('rcc_session', 'deck_alpha_brain');
+
+    const { App } = await importApp();
+    render(<App />);
+
+    await waitFor(() => expect(wsInstances.length).toBe(1));
+    fireEvent.click(await screen.findByText('controlled_nodes.title'));
+    await screen.findByTestId('floating-panel-controlled-nodes');
+
+    // Open terminal on controlled node term-1 (starts on default shell)
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    const termWs1 = await waitFor(() => {
+      const found = wsInstances.slice(1).find((w) => w.openMachineTerminal.mock.calls.length > 0);
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    const defaultCall = termWs1.openMachineTerminal.mock.calls[0][0] as { terminalId: string; shell?: string };
+    expect(defaultCall.shell).toBe('default');
+
+    // Switch shell to zsh -> detaches default without closing, spawns new WsClient, and opens zsh
+    const beforeZshCount = wsInstances.length;
+    fireEvent.change(screen.getByTestId('machine-terminal-shell-select'), { target: { value: 'zsh' } });
+    const termWsZsh = await waitFor(() => {
+      const found = wsInstances.slice(beforeZshCount).find((w) => w.openMachineTerminal.mock.calls.length > 0);
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    expect(termWs1.closeMachineTerminal).not.toHaveBeenCalled();
+    const zshCall = termWsZsh.openMachineTerminal.mock.calls[0][0] as { terminalId: string; shell?: string };
+    expect(zshCall.shell).toBe('zsh');
+    act(() => {
+      termWsZsh.emitMachineEvent?.(zshCall.terminalId, {
+        type: MACHINE_TERMINAL_MSG.OPENED,
+        terminalId: zshCall.terminalId,
+        sessionId: 'trm_app_zsh_1',
+        shell: '/bin/zsh',
+        cols: 110,
+        rows: 32,
+        pid: 8080,
+        resumable: true,
+      });
+    });
+    await waitFor(() => expect(screen.getByTestId('machine-terminal-status').textContent).toContain('/bin/zsh · PID 8080'));
+
+    // Close the terminal tab (x) -> MUST detach cleanly without closing zsh PTY
+    const closeTabBtn = document.querySelector('[data-testid="machine-terminal-tab-term-1"] .machine-terminal-tab-close') as HTMLButtonElement | null;
+    expect(closeTabBtn).toBeTruthy();
+    fireEvent.click(closeTabBtn!);
+    await waitFor(() => expect(screen.queryByTestId('machine-terminal-session-term-1')).toBeNull());
+    expect(termWsZsh.closeMachineTerminal).not.toHaveBeenCalled();
+
+    // Reopen same controlled node from ControlledNodesPanel -> restores zsh shell AND attaches trm_app_zsh_1!
+    const beforeCount = wsInstances.length;
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    const termWs2 = await waitFor(() => {
+      const found = wsInstances.slice(beforeCount).find((w) => w.attachMachineTerminal.mock.calls.length > 0);
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    expect(termWs2.openMachineTerminal).not.toHaveBeenCalled();
+    expect(termWs2.attachMachineTerminal.mock.calls[0][0]).toMatchObject({
+      terminalId: zshCall.terminalId,
+      sessionId: 'trm_app_zsh_1',
+    });
+    expect((screen.getByTestId('machine-terminal-shell-select') as HTMLSelectElement).value).toBe('zsh');
   }, 20_000);
 
   it('keeps mobile remote desktop workspace above earlier floating surfaces', async () => {
@@ -12407,6 +12546,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       expect(customKeycaps).toEqual(['Shift', 'PgDn']);
     } finally {
       syncedPrefs.enabled = false;
+  machineTerminalHarnessState.realComponent = null;
+  machineTerminalHarnessState.emitConnectOnConnect = false;
+  machineTerminalHarnessState.extraCapabilities = [];
     }
   }, 15000);
 
@@ -12836,6 +12978,9 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       winXtermWrap.remove();
     } finally {
       syncedPrefs.enabled = false;
+  machineTerminalHarnessState.realComponent = null;
+  machineTerminalHarnessState.emitConnectOnConnect = false;
+  machineTerminalHarnessState.extraCapabilities = [];
       Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
     }
   }, 20_000);

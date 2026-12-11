@@ -105,6 +105,7 @@ export function createMachineTerminalId(): string {
 
 const MACHINE_TERMINAL_WINDOW_PREFIX = 'imc_mterm_win_';
 const MACHINE_TERMINAL_CLUE_PREFIX = 'imc.machine_terminal.clue.v1';
+const MACHINE_TERMINAL_LAST_SHELL_PREFIX = 'imc.machine_terminal.last_shell.v1';
 const MACHINE_TERMINAL_TABS_PREFIX = 'imc.machine_terminal.tabs.v1';
 const MACHINE_TERMINAL_PENDING_CLOSE_PREFIX = 'imc.machine_terminal.pending_close.v1';
 const MACHINE_TERMINAL_CLUE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -229,17 +230,89 @@ export function clearMachineTerminalRecoveryClue(params: {
   serverId: string;
   accountScope: string;
   shell?: MachineTerminalShell;
+  expectedSessionId?: string;
+  expectedTerminalId?: string;
 }): void {
   if (!params.serverId || !params.accountScope || typeof window === 'undefined') return;
   try {
     const shells = params.shell ? [params.shell] : MACHINE_TERMINAL_SHELLS;
+    const hasExpectation =
+      params.expectedSessionId !== undefined || params.expectedTerminalId !== undefined;
     for (const s of shells) {
-      window.localStorage?.removeItem(
-        clueStorageKey(params.serverId, params.accountScope, s),
-      );
+      const key = clueStorageKey(params.serverId, params.accountScope, s);
+      if (hasExpectation) {
+        const raw = window.localStorage?.getItem(key);
+        if (!raw) continue;
+        let parsed: Partial<MachineTerminalRecoveryClue> | null = null;
+        try {
+          parsed = JSON.parse(raw) as Partial<MachineTerminalRecoveryClue> | null;
+        } catch {
+          parsed = null;
+        }
+        if (parsed && typeof parsed === 'object') {
+          if (
+            params.expectedSessionId !== undefined
+            && parsed.sessionId !== params.expectedSessionId
+          ) {
+            continue;
+          }
+          if (
+            params.expectedTerminalId !== undefined
+            && parsed.terminalId !== params.expectedTerminalId
+          ) {
+            continue;
+          }
+        }
+      }
+      window.localStorage?.removeItem(key);
     }
   } catch {
     // ignore
+  }
+}
+
+function lastShellStorageKey(serverId: string, accountScope: string): string {
+  return `${MACHINE_TERMINAL_LAST_SHELL_PREFIX}:${encodeURIComponent(accountScope)}:${encodeURIComponent(serverId)}`;
+}
+
+export function readMachineTerminalLastShell(params: {
+  serverId: string;
+  accountScope: string;
+  supportedShells?: readonly string[];
+}): MachineTerminalShell {
+  if (!params.serverId || !params.accountScope || typeof window === 'undefined') return 'default';
+  try {
+    const raw = window.localStorage?.getItem(
+      lastShellStorageKey(params.serverId, params.accountScope),
+    );
+    if (!raw || !isValidMachineTerminalShell(raw)) return 'default';
+    if (params.supportedShells && !params.supportedShells.includes(raw)) return 'default';
+    return raw;
+  } catch {
+    return 'default';
+  }
+}
+
+export function writeMachineTerminalLastShell(params: {
+  serverId: string;
+  accountScope: string;
+  shell: MachineTerminalShell;
+}): void {
+  if (
+    !params.serverId
+    || !params.accountScope
+    || !isValidMachineTerminalShell(params.shell)
+    || typeof window === 'undefined'
+  ) {
+    return;
+  }
+  try {
+    window.localStorage?.setItem(
+      lastShellStorageKey(params.serverId, params.accountScope),
+      params.shell,
+    );
+  } catch {
+    // ignore storage quota errors
   }
 }
 

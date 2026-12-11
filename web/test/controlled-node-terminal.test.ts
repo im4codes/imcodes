@@ -20,11 +20,13 @@ import {
   createMachineTerminalId,
   hasMachineTerminalCapability,
   isValidMachineTerminalShell,
+  readMachineTerminalLastShell,
   readMachineTerminalRecoveryClue,
   readPendingMachineTerminalCloses,
   recordPendingMachineTerminalClose,
   resolveMachineTerminalAccountScope,
   resolveMachineTerminalDisabledReason,
+  writeMachineTerminalLastShell,
   writeMachineTerminalRecoveryClue,
 } from '../src/controlled-node-terminal.js';
 import {
@@ -641,6 +643,55 @@ describe('WsClient machine terminal transport', () => {
       accessRole: 'admin' as unknown as 'owner',
       capabilities: [MACHINE_TERMINAL_CAPABILITY],
     })).toBe(false);
+
+    // Compare-and-delete: an older session's stale expectedSessionId / expectedTerminalId must NOT delete a newer session S2
+    writeMachineTerminalRecoveryClue(undefined, {
+      terminalId: 'mt_newer_s2',
+      sessionId: 'trm_newer_s2',
+      shell: 'zsh',
+      serverId: 'srv-1',
+      accountScope: scopeA,
+    });
+    clearMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'zsh',
+      expectedSessionId: 'trm_alpha_zsh',
+      expectedTerminalId: 'mt_alpha_zsh',
+    });
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'zsh',
+    })?.sessionId).toBe('trm_newer_s2');
+
+    // Matching expectedSessionId & expectedTerminalId deletes S2 cleanly
+    clearMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'zsh',
+      expectedSessionId: 'trm_newer_s2',
+      expectedTerminalId: 'mt_newer_s2',
+    });
+    expect(readMachineTerminalRecoveryClue({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      shell: 'zsh',
+    })).toBeNull();
+
+    // Persistent last-selected shell per (accountScope, serverId) with unsupported fallback to 'default'
+    expect(readMachineTerminalLastShell({ serverId: 'srv-1', accountScope: scopeA })).toBe('default');
+    writeMachineTerminalLastShell({ serverId: 'srv-1', accountScope: scopeA, shell: 'zsh' });
+    expect(readMachineTerminalLastShell({ serverId: 'srv-1', accountScope: scopeA })).toBe('zsh');
+    expect(readMachineTerminalLastShell({ serverId: 'srv-1', accountScope: scopeB })).toBe('default');
+    expect(readMachineTerminalLastShell({ serverId: 'srv-2', accountScope: scopeA })).toBe('default');
+    expect(readMachineTerminalLastShell({
+      serverId: 'srv-1',
+      accountScope: scopeA,
+      supportedShells: ['default', 'bash'],
+    })).toBe('default');
+    window.localStorage.setItem('imc.machine_terminal.last_shell.v1:user%3Ausr-alpha:srv-1', 'fish');
+    expect(readMachineTerminalLastShell({ serverId: 'srv-1', accountScope: scopeA })).toBe('default');
 
     // Clear all shells when shell omitted
     clearMachineTerminalRecoveryClue({
