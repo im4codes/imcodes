@@ -766,6 +766,116 @@ describe('dynamic model tier classification & cross-SDK recommendations', () => 
     });
   });
 
+  it('classifies live AGY 20-model and Codex 8-model catalogs cleanly, excludes orchestrators, ranks neon flagship, hydrogen-low economy, carbon secondary, and codex terra economy', () => {
+    const agyLiveCatalog = [
+      'gemini-4-neon-xhigh',
+      'gemini-4-neon-high',
+      'gemini-4-neon-medium',
+      'gemini-4-neon-low',
+      'gemini-4-carbon-medium',
+      'gemini-4-carbon-high',
+      'gemini-4-carbon-low',
+      'gemini-4-hydrogen-xhigh',
+      'gemini-4-hydrogen-high',
+      'gemini-4-hydrogen-medium',
+      'gemini-4-hydrogen-low',
+      'gemini-pro-orchestrator-neon',
+      'gemini-pro-orchestrator',
+      'gemini-pro-orchestrator-argon',
+      'claude-opus-5-5-low',
+      'claude-opus-5-5-medium',
+      'claude-opus-5-5-high',
+      'claude-sonnet-5-5-low',
+      'claude-sonnet-5-5-medium',
+      'claude-sonnet-5-5-high',
+    ];
+    const codexLiveCatalog = [
+      'gpt-6.2-sol',
+      'gpt-6.2-astra',
+      'gpt-6.1-terra',
+      'gpt-6.1-sol',
+      'gpt-6-astra',
+      'gpt-6-sol',
+      'gpt-6-luna',
+      'gpt-5.6-luna',
+    ];
+
+    const agy = classifySdkModelTiers('agy-sdk', agyLiveCatalog);
+    expect(agy.unknownModels).toEqual([]);
+    expect(agy.tiers).toEqual({
+      flagship: 'gemini-4-neon-high',
+      secondary: 'gemini-4-hydrogen-high',
+      economy: 'gemini-4-hydrogen-low',
+    });
+
+    const codex = classifySdkModelTiers('codex-sdk', codexLiveCatalog);
+    expect(codex.unknownModels).toEqual([]);
+    expect(codex.tiers).toEqual({
+      flagship: 'gpt-6.2-astra',
+      secondary: 'gpt-6.2-sol',
+      economy: 'gpt-6.1-terra',
+    });
+
+    const sdks: ExecutionPoolSdkSummary[] = [
+      { provider: 'agy-sdk', providerFamily: 'google', loggedIn: true, ...agy, source: 'live_catalog' },
+      { provider: 'codex-sdk', providerFamily: 'openai', loggedIn: true, ...codex, source: 'live_catalog' },
+    ];
+
+    const rec = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'agy-sdk', providerFamily: 'google', model: 'gemini-4-neon-high' },
+      availableSdks: sdks,
+    });
+    expect(rec.unknownModels).toEqual([]);
+    expect(rec.needsModelResearch).toBe(false);
+    expect(rec.currentBrain.isEconomy).toBe(false);
+    expect(rec.brainModelHint).toBeUndefined();
+    expect(rec.recommendedPresets[0]).toMatchObject({
+      id: 'balanced_cross_vendor',
+      recommended: true,
+      primaryEntries: [
+        { provider: 'agy-sdk', model: 'gemini-4-hydrogen-high', role: 'executor', enabled: true },
+        { provider: 'codex-sdk', model: 'gpt-6.2-sol', role: 'auditor', enabled: true },
+      ],
+      economyEntries: [
+        { provider: 'agy-sdk', model: 'gemini-4-hydrogen-low', role: 'both', enabled: true },
+      ],
+    });
+    for (const preset of rec.recommendedPresets) {
+      for (const entry of [...preset.primaryEntries, ...preset.economyEntries]) {
+        expect(entry.model).not.toContain('orchestrator');
+      }
+    }
+
+    // Brain running economy model (gemini-4-hydrogen-low or gpt-6.1-terra) correctly triggers brainModelHint
+    const recEcoAgy = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'agy-sdk', providerFamily: 'google', model: 'gemini-4-hydrogen-low' },
+      availableSdks: sdks,
+    });
+    expect(recEcoAgy.currentBrain.isEconomy).toBe(true);
+    expect(recEcoAgy.brainModelHint).toContain('gemini-4-hydrogen-low');
+
+    const recEcoCodex = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'codex-sdk', providerFamily: 'openai', model: 'gpt-6.1-terra' },
+      availableSdks: sdks,
+    });
+    expect(recEcoCodex.currentBrain.isEconomy).toBe(true);
+    expect(recEcoCodex.brainModelHint).toContain('gpt-6.1-terra');
+
+    // Backward-compatible boundaries: legacy argon / flash without hydrogen-low still classify as economy, and explicit learnedKnowledge overrides
+    const legacyArgon = classifySdkModelTiers('agy-sdk', ['gemini-4-hydrogen-high', 'gemini-4-argon-medium']);
+    expect(legacyArgon.tiers).toEqual({
+      flagship: 'gemini-4-hydrogen-high',
+      secondary: 'gemini-4-hydrogen-high',
+      economy: 'gemini-4-argon-medium',
+    });
+    expect(legacyArgon.unknownModels).toEqual([]);
+
+    const learnedOverride = classifySdkModelTiers('agy-sdk', ['gemini-pro-orchestrator-argon', 'gemini-4-hydrogen-high'], [
+      { provider: 'agy-sdk', model: 'gemini-pro-orchestrator-argon', tier: 'economy', source: 'user', updatedAt: 1 },
+    ]);
+    expect(learnedOverride.tiers.economy).toBe('gemini-pro-orchestrator-argon');
+  });
+
   it('never guesses or drops completely unknown model names and applies learned knowledge once updated', () => {
     const unknownCatalog = ['claude-aurora-7', 'gpt-7-quasar', 'nova-x1'];
     const before = classifySdkModelTiers('claude-code-sdk', [...unknownCatalog, 'sonnet', 'haiku']);

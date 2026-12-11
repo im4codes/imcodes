@@ -1066,7 +1066,8 @@ function hasModelToken(base: string, token: string): boolean {
 
 function extractEffortWeight(lower: string): number {
   const clean = lower.replace(/\[[^\]]*\]$/g, '');
-  if (/(?:^|-)high$/i.test(clean)) return 3;
+  if (/(?:^|-)high$/i.test(clean)) return 4;
+  if (/(?:^|-)xhigh$/i.test(clean)) return 3;
   if (/(?:^|-)medium$/i.test(clean)) return 2;
   if (/(?:^|-)low$/i.test(clean)) return 1;
   return 2;
@@ -1075,10 +1076,18 @@ function extractEffortWeight(lower: string): number {
 function stripEffortAndContextSuffixes(lower: string): string {
   let prev = lower.trim().replace(/\[[^\]]*\]$/g, '');
   while (true) {
-    const next = prev.replace(/-(?:high|medium|low|free)$/i, '');
+    const next = prev.replace(/-(?:xhigh|high|medium|low|free)$/i, '');
     if (next === prev) return next;
     prev = next;
   }
+}
+
+/** Models reserved for orchestration/planning routers rather than pair execution or audit. */
+export function isExcludedNonWorkerModel(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  if (!lower) return false;
+  const base = stripEffortAndContextSuffixes(lower);
+  return hasModelToken(base, 'orchestrator') || hasModelToken(lower, 'orchestrator');
 }
 
 function computeNativeProviderAffinity(providerFamily: string, lowerModel: string): number {
@@ -1111,7 +1120,9 @@ function classifyHeuristicTier(
 ): { tier: ModelTier; subRank: number } | null {
   const lower = modelId.trim().toLowerCase();
   if (!lower) return null;
-  const base = stripEffortAndContextSuffixes(lower);
+  if (isExcludedNonWorkerModel(lower)) return null;
+  const cleanLower = lower.replace(/\[[^\]]*\]$/g, '');
+  const base = stripEffortAndContextSuffixes(cleanLower);
   if (!base) return null;
 
   // 1. Economy tier tokens
@@ -1119,11 +1130,13 @@ function classifyHeuristicTier(
     hasModelToken(base, 'haiku')
     || hasModelToken(base, 'flash')
     || hasModelToken(base, 'luna')
+    || hasModelToken(base, 'terra')
     || hasModelToken(base, 'mini')
     || hasModelToken(base, 'nano')
     || hasModelToken(base, 'lite')
     || hasModelToken(base, 'spark')
     || hasModelToken(base, 'fast')
+    || (hasModelToken(base, 'hydrogen') && /(?:^|-)low$/i.test(cleanLower))
   ) {
     return { tier: 'economy', subRank: 2 };
   }
@@ -1143,6 +1156,9 @@ function classifyHeuristicTier(
   ) {
     return { tier: 'secondary', subRank: 2 };
   }
+  if (hasModelToken(base, 'carbon')) {
+    return { tier: 'secondary', subRank: 1 };
+  }
   if (base.startsWith('muse-wonder') && !base.includes('full')) {
     return { tier: 'secondary', subRank: 1 };
   }
@@ -1151,7 +1167,7 @@ function classifyHeuristicTier(
   }
 
   // 3. Flagship tier tokens
-  if (hasModelToken(base, 'fable') || hasModelToken(base, 'mythos')) {
+  if (hasModelToken(base, 'fable') || hasModelToken(base, 'mythos') || hasModelToken(base, 'neon')) {
     return { tier: 'flagship', subRank: 3 };
   }
   if (
@@ -1267,6 +1283,10 @@ export function classifySdkModelTiers(
         effortWeight,
         index: i,
       });
+      continue;
+    }
+
+    if (isExcludedNonWorkerModel(model)) {
       continue;
     }
 
