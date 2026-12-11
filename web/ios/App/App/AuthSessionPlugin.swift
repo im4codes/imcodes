@@ -550,10 +550,13 @@ enum NativePasteBoundedReader {
         let limitPlusOne = maxBytes + 1
         while buffer.count < limitPlusOne {
             let toRead = min(Self.maxReadChunkBytes, limitPlusOne - buffer.count)
-            guard let chunk = try? handle.read(upToCount: toRead) else {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: toRead)
+            } catch {
                 return .failed
             }
-            if chunk.isEmpty {
+            guard let chunk, !chunk.isEmpty else {
                 break
             }
             buffer.append(chunk)

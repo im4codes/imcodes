@@ -188,12 +188,20 @@ let fifoImageDecision = runSyncLoad(source: MockSource(url: fifoImageUrl), requi
 imgWriteDone.wait()
 require(fifoImageDecision == .oversize, "unknown-size oversize image must abort before image decode/transcode")
 
-// 5. Within-budget file returns exact bytes.
+// 5. Within-budget file returns exact bytes; exact maxBytes succeeds, maxBytes - 1 rejects, empty fails.
 let validUrl = tmpDir.appendingPathComponent("valid-small.bin")
 let validPayload = Data([1, 2, 3, 4, 5, 6, 7, 8])
 try! validPayload.write(to: validUrl)
 let validDecision = runSyncLoad(source: MockSource(url: validUrl), maxBytes: 1024)
 require(validDecision == .loadedFile(rawByteCount: 8, data: validPayload), "within-budget file must load exact bytes")
+let exactDecision = runSyncLoad(source: MockSource(url: validUrl), maxBytes: 8)
+require(exactDecision == .loadedFile(rawByteCount: 8, data: validPayload), "exact-budget file must succeed")
+let oneOverDecision = runSyncLoad(source: MockSource(url: validUrl), knownSizeOverride: nil, maxBytes: 7)
+require(oneOverDecision == .oversize, "one byte over budget must fail with .oversize")
+let emptyUrl = tmpDir.appendingPathComponent("empty.bin")
+try! Data().write(to: emptyUrl)
+let emptyDecision = runSyncLoad(source: MockSource(url: emptyUrl), maxBytes: 1024)
+require(emptyDecision == .failed, "empty file must fail cleanly")
 
 print("ALL_BOUNDED_PASTE_CHECKS_OK")
 `,
