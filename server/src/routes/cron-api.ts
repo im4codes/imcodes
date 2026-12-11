@@ -12,6 +12,7 @@ import { listActiveSharesForUser, shareTargetFromSessionName, shareTargetSession
 import { getSubSessionById, isExecutionCloneRow } from '../db/queries.js';
 import { randomHex } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
+import { clampIntLimit } from '../util/clamp-int-limit.js';
 import {
   CRON_API_AUTH_ERRORS,
   CRON_COMPLETION_POLICY,
@@ -1662,8 +1663,7 @@ router.get('/executions', requireCronAuth(), async (c) => {
   const requestedProjectName = c.req.query('projectName') || null;
   const pinnedSessionName = pinnedSessionForAuthority(authority);
   const externalCliRestricted = isExternalCliRestrictedAuthority(c, routeServerId, authority);
-  const limitParam = parseInt(c.req.query('limit') || '50', 10);
-  const limit = Math.min(Math.max(1, limitParam), 200);
+  const limit = clampIntLimit(c.req.query('limit'), 50, 1, 200);
   const access = serverId
     ? await resolveCronScope(c, { serverId, userId, requestedProjectName, mode: 'read', pinnedSessionName })
     : { ok: true as const, scope: { ownerUserId: userId, projectName: requestedProjectName, shared: false, sharedSessionName: null, sharedTargetKind: null } };
@@ -1746,8 +1746,7 @@ router.get('/:id/executions', requireCronAuth(), async (c) => {
   const routeServerId = getPodStickyServerId(c);
   const jobId = c.req.param('id');
   if (!jobId) return c.json({ error: 'not_found' }, 404);
-  const limitParam = parseInt(c.req.query('limit') || '20', 10);
-  const limit = Math.min(Math.max(1, limitParam), 100);
+  const limit = clampIntLimit(c.req.query('limit'), 20, 1, 100);
 
   const job = await c.env.DB.queryOne<DbCronJob>(
     'SELECT * FROM cron_jobs WHERE id = $1',

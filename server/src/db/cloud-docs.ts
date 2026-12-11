@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from './client.js';
+import { clampIntLimit } from '../util/clamp-int-limit.js';
 import type {
   CloudDocAiIndexMode,
   CloudDocAiSummarySource,
@@ -563,7 +564,7 @@ export async function listCloudDocSummaryBatchPlan(
     limit: number;
   },
 ): Promise<CloudDocSummaryBatchPlan> {
-  const boundedLimit = Math.max(1, Math.min(500, Math.floor(params.limit)));
+  const boundedLimit = clampIntLimit(params.limit, 100, 1, 500);
   const cleanCursor = typeof params.cursor === 'string' && params.cursor.trim() ? params.cursor.trim() : null;
   const fetchLimit = boundedLimit + 1;
 
@@ -1120,7 +1121,7 @@ export async function listRecentDocumentsRaw(
   userId: string,
   limit = CLOUD_DOCS_RECENT_DEFAULT_LIMIT,
 ): Promise<RecentDocumentRow[]> {
-  const clamped = Math.max(1, Math.min(CLOUD_DOCS_RECENT_MAX_LIMIT, Math.floor(limit || CLOUD_DOCS_RECENT_DEFAULT_LIMIT)));
+  const clamped = clampIntLimit(limit, CLOUD_DOCS_RECENT_DEFAULT_LIMIT, 1, CLOUD_DOCS_RECENT_MAX_LIMIT);
   // Read-side eligibility guard (before ORDER BY / LIMIT): if an older server pod
   // writes an unverified Markdown entry (opened_with_onlyoffice = FALSE) after
   // migration 108 ran, exclude it here so it never resurfaces or consumes slots.

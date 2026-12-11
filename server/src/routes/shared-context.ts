@@ -32,6 +32,7 @@ import {
   type MemoryFeatureFlagValues,
 } from '../../../shared/feature-flags.js';
 import { searchSemanticMemoryView } from '../util/semantic-memory-view.js';
+import { clampIntLimit } from '../util/clamp-int-limit.js';
 import { applyRuntimeAuthoredContextBudget } from '../memory/authored-context-runtime.js';
 import {
   broadcastSharedContextAclInvalidated,
@@ -487,7 +488,7 @@ sharedContextRoutes.get('/personal-memory', async (c) => {
     ? c.req.query('projectionClass') as 'recent_summary' | 'durable_memory_candidate'
     : undefined;
   const query = c.req.query('query')?.trim();
-  const limit = Math.max(1, Math.min(100, Number.parseInt(c.req.query('limit') ?? '20', 10) || 20));
+  const limit = clampIntLimit(c.req.query('limit'), 20, 1, 100);
 
   if (query) {
     const semanticView = await searchSemanticMemoryView({
@@ -604,7 +605,7 @@ sharedContextRoutes.post('/memory/search', async (c) => {
     return c.json(sameShapeSearchEnvelope());
   }
   const requestedScope = isSearchRequestScope(body?.scope) ? body.scope : 'all_authorized';
-  const limit = Math.max(1, Math.min(100, typeof body?.limit === 'number' ? body.limit : 20));
+  const limit = clampIntLimit(body?.limit, 20, 1, 100);
   const excludeSourceSessionName = typeof body?.excludeSourceSessionName === 'string'
     ? body.excludeSourceSessionName.trim().slice(0, 512) || null
     : null;
@@ -1636,7 +1637,7 @@ sharedContextRoutes.get('/enterprises/:enterpriseId/memory', async (c) => {
     ? c.req.query('projectionClass') as 'recent_summary' | 'durable_memory_candidate'
     : undefined;
   const query = c.req.query('query')?.trim();
-  const limit = Math.max(1, Math.min(100, Number.parseInt(c.req.query('limit') ?? '20', 10) || 20));
+  const limit = clampIntLimit(c.req.query('limit'), 20, 1, 100);
   const scopeFilter = await resolveSharedMemoryReadScope(c.env.DB, {
     userId: auth.userId,
     actorUserId: auth.userId,
@@ -2070,7 +2071,7 @@ sharedContextRoutes.post('/:id/shared-context/memory/recall', async (c) => {
   }
   const limitCap = searchMode ? 100 : 20;
   const defaultLimit = searchMode ? 20 : 5;
-  const limit = typeof rawLimit === 'number' && rawLimit > 0 ? Math.min(rawLimit, limitCap) : defaultLimit;
+  const limit = clampIntLimit(rawLimit, defaultLimit, 1, limitCap);
   const candidateLimit = Math.max(limit * 4, searchMode ? 40 : 20);
 
   // Try vector search first, fall back to pg_trgm

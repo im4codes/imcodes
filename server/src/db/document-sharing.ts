@@ -21,10 +21,19 @@ import { USER_STATUS, isUserStatusActive } from '../../../shared/user-status.js'
  * that have passed mandatory PIN verification (`verifyAndBindExternalShareDevice`),
  * ensuring PIN-protected links cannot be bypassed even when `device_lock_enabled` is false.
  */
+const VERIFIED_PIN_TOKEN_MAX_ENTRIES = 10_000;
 const verifiedExternalPinTokens = new Map<string, number>();
 
 function makeVerifiedPinKey(shareId: string, accessCodeHash: string, deviceTokenHash: string): string {
   return `${shareId}:${accessCodeHash}:${deviceTokenHash}`;
+}
+
+function sweepExpiredVerifiedExternalSharePins(now: number): void {
+  for (const [key, exp] of verifiedExternalPinTokens) {
+    if (exp <= now) {
+      verifiedExternalPinTokens.delete(key);
+    }
+  }
 }
 
 export function recordVerifiedExternalSharePin(
@@ -32,12 +41,22 @@ export function recordVerifiedExternalSharePin(
   accessCodeHash: string,
   deviceToken: string,
   ttlMs = 30 * 24 * 3600 * 1000,
+  now = Date.now(),
 ): void {
   const tokenHash = sha256Hex(deviceToken.trim());
-  verifiedExternalPinTokens.set(
-    makeVerifiedPinKey(shareId, accessCodeHash, tokenHash),
-    Date.now() + ttlMs,
-  );
+  const key = makeVerifiedPinKey(shareId, accessCodeHash, tokenHash);
+  sweepExpiredVerifiedExternalSharePins(now);
+  if (ttlMs <= 0) {
+    verifiedExternalPinTokens.delete(key);
+    return;
+  }
+  verifiedExternalPinTokens.delete(key);
+  while (verifiedExternalPinTokens.size >= VERIFIED_PIN_TOKEN_MAX_ENTRIES) {
+    const oldestKey = verifiedExternalPinTokens.keys().next().value;
+    if (oldestKey === undefined) break;
+    verifiedExternalPinTokens.delete(oldestKey);
+  }
+  verifiedExternalPinTokens.set(key, now + ttlMs);
 }
 
 export function hasVerifiedExternalSharePin(
@@ -71,6 +90,10 @@ export function hasVerifiedExternalSharePin(
 
 export function clearVerifiedExternalSharePinsForTests(): void {
   verifiedExternalPinTokens.clear();
+}
+
+export function getVerifiedExternalSharePinCacheSizeForTests(): number {
+  return verifiedExternalPinTokens.size;
 }
 
 /**
