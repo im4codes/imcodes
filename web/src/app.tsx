@@ -3894,6 +3894,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     await performDaemonUpgrade(target);
   }, [daemonUpgradeConfirmTarget, performDaemonUpgrade, serverAccountScope, servers, trans]);
 
+  const [toasts, setToasts] = useState<AppToast[]>([]);
+  const showSuccessToast = useCallback((title: string) => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev, { id, kind: 'success', title }]);
+    setTimeout(() => setToasts((prev) => prev.filter((toast) => toast.id !== id)), 4000);
+  }, []);
+  const showErrorToast = useCallback((title: string) => {
+    const id = Date.now() + Math.random();
+    setToasts((prev) => [...prev, { id, kind: 'error', title }]);
+    setTimeout(() => setToasts((prev) => prev.filter((toast) => toast.id !== id)), 5000);
+  }, []);
+
   const handleDeleteServer = useCallback(async (server: ServerInfo) => {
     try {
       await apiFetch(`/api/server/${server.id}`, {
@@ -3919,9 +3931,9 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       setDeleteTarget(null);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      try { window.alert(trans('server.delete_error', { error: message })); } catch { /* ignore */ }
+      showErrorToast(trans('server.delete_error', { error: message }));
     }
-  }, [selectedServerId, serverAccountScope, trans]);
+  }, [selectedServerId, serverAccountScope, showErrorToast, trans]);
 
   const mergeSharedEntryList = useCallback((
     primaryEntries: readonly SharedEntrySummary[],
@@ -4721,7 +4733,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   }, [clearIdleAlertTimer]);
   useEffect(() => () => clearAllIdleAlertTimers(), [clearAllIdleAlertTimers]);
   const [idleFlashTokens, setIdleFlashTokens] = useState<Map<string, number>>(() => new Map());
-  const [toasts, setToasts] = useState<AppToast[]>([]);
   const lastUpgradeBlockedToastRef = useRef<DaemonUpgradeBlockedToastState | null>(null);
   const loadedWebBuildId = useMemo(() => getLoadedWebBuildId(), []);
   const [appUpdateNotice, setAppUpdateNotice] = useState<AppUpdateNotice | null>(null);
@@ -4869,16 +4880,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       unsubscribe?.();
     };
   }, [loadedWebBuildId, markAppUpdateRequired]);
-  const showSuccessToast = useCallback((title: string) => {
-    const id = Date.now() + Math.random();
-    setToasts((prev) => [...prev, { id, kind: 'success', title }]);
-    setTimeout(() => setToasts((prev) => prev.filter((toast) => toast.id !== id)), 4000);
-  }, []);
-  const showErrorToast = useCallback((title: string) => {
-    const id = Date.now() + Math.random();
-    setToasts((prev) => [...prev, { id, kind: 'error', title }]);
-    setTimeout(() => setToasts((prev) => prev.filter((toast) => toast.id !== id)), 5000);
-  }, []);
   useEffect(() => {
     void checkForAppUpdate();
     let cancelDeferred = () => {};
@@ -7894,12 +7895,89 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     serverId: selectedServerId ?? undefined,
     sessionName: appOpenSpecAutoSessionName,
   });
+  const appOpenSpecAutoProjection = appOpenSpecAutoDeliver.projection;
   const appOpenSpecAutoRequestStatusRef = useRef<() => string | null>(() => null);
   appOpenSpecAutoRequestStatusRef.current = appOpenSpecAutoDeliver.requestStatus;
+  type OpenSpecAutoStopConfirmTarget = {
+    ws: WsClient;
+    serverId: string;
+    sessionName: string;
+    runId: string;
+    targetImplementationSessionName: string | null;
+    launchedFromSessionName: string | null;
+    owningMainSessionName: string | null;
+  };
+  const [openSpecAutoStopConfirmTarget, setOpenSpecAutoStopConfirmTarget] = useState<OpenSpecAutoStopConfirmTarget | null>(null);
+  const latestOpenSpecAutoStopContextRef = useRef<{
+    ws: WsClient | null;
+    serverId: string | null;
+    sessionName: string | null;
+    projection: typeof appOpenSpecAutoProjection;
+  }>({
+    ws: wsRef.current,
+    serverId: selectedServerId ?? null,
+    sessionName: appOpenSpecAutoSessionName,
+    projection: appOpenSpecAutoProjection,
+  });
+  latestOpenSpecAutoStopContextRef.current = {
+    ws: wsRef.current,
+    serverId: selectedServerId ?? null,
+    sessionName: appOpenSpecAutoSessionName,
+    projection: appOpenSpecAutoProjection,
+  };
+  const matchesOpenSpecAutoStopTarget = useCallback((
+    target: OpenSpecAutoStopConfirmTarget | null,
+    live: typeof latestOpenSpecAutoStopContextRef.current,
+  ): target is OpenSpecAutoStopConfirmTarget => {
+    if (!target || !live.ws || live.ws !== target.ws) return false;
+    if (!live.serverId || live.serverId !== target.serverId) return false;
+    if (!live.sessionName || live.sessionName !== target.sessionName) return false;
+    const proj = live.projection;
+    if (!proj || !proj.runId || proj.runId !== target.runId) return false;
+    if (proj.visibility === 'conflict' || proj.canStop === false || !isOpenSpecAutoDeliverActiveProjection(proj)) {
+      return false;
+    }
+    if ((proj.targetImplementationSessionName ?? null) !== target.targetImplementationSessionName) return false;
+    if ((proj.launchedFromSessionName ?? null) !== target.launchedFromSessionName) return false;
+    if ((proj.owningMainSessionName ?? null) !== target.owningMainSessionName) return false;
+    return true;
+  }, []);
   const confirmOpenSpecAutoStop = useCallback(() => {
-    if (typeof window !== 'undefined' && !window.confirm(transRef.current('openspec.auto.confirm_stop'))) return;
-    appOpenSpecAutoDeliver.stop();
-  }, [appOpenSpecAutoDeliver.stop]);
+    const live = latestOpenSpecAutoStopContextRef.current;
+    const proj = live.projection;
+    if (!live.ws || !live.serverId || !live.sessionName || !proj?.runId) return;
+    if (proj.visibility === 'conflict' || proj.canStop === false || !isOpenSpecAutoDeliverActiveProjection(proj)) {
+      return;
+    }
+    setOpenSpecAutoStopConfirmTarget({
+      ws: live.ws,
+      serverId: live.serverId,
+      sessionName: live.sessionName,
+      runId: proj.runId,
+      targetImplementationSessionName: proj.targetImplementationSessionName ?? null,
+      launchedFromSessionName: proj.launchedFromSessionName ?? null,
+      owningMainSessionName: proj.owningMainSessionName ?? null,
+    });
+  }, []);
+  useEffect(() => {
+    if (!openSpecAutoStopConfirmTarget) return;
+    if (!matchesOpenSpecAutoStopTarget(openSpecAutoStopConfirmTarget, latestOpenSpecAutoStopContextRef.current)) {
+      setOpenSpecAutoStopConfirmTarget(null);
+    }
+  }, [
+    appOpenSpecAutoProjection,
+    appOpenSpecAutoSessionName,
+    connected,
+    matchesOpenSpecAutoStopTarget,
+    openSpecAutoStopConfirmTarget,
+    selectedServerId,
+  ]);
+  const handleConfirmOpenSpecAutoStop = useCallback(() => {
+    const target = openSpecAutoStopConfirmTarget;
+    setOpenSpecAutoStopConfirmTarget(null);
+    if (!matchesOpenSpecAutoStopTarget(target, latestOpenSpecAutoStopContextRef.current)) return;
+    appOpenSpecAutoDeliver.stop(target.runId);
+  }, [appOpenSpecAutoDeliver.stop, matchesOpenSpecAutoStopTarget, openSpecAutoStopConfirmTarget]);
   const requestP2pStatusWithCachedRunConfirmation = useCallback((ws: WsClient, scope?: P2pWorkflowRequestScope) => {
     ws.p2pStatus(scope);
     const seen = new Set<string>();
@@ -7914,7 +7992,6 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [appOpenSpecAutoDetailsOpen, setAppOpenSpecAutoDetailsOpen] = useState(false);
   const [appOpenSpecAutoRunbarCompact, setAppOpenSpecAutoRunbarCompact] = useState(readOpenSpecAutoRunbarCompactPreference);
   const [appOpenSpecAutoRunbarHiddenRunId, setAppOpenSpecAutoRunbarHiddenRunId] = useState<string | null>(null);
-  const appOpenSpecAutoProjection = appOpenSpecAutoDeliver.projection;
   const appOpenSpecAutoRunbarHidden = appOpenSpecAutoRunbarHiddenRunId === appOpenSpecAutoProjection?.runId;
   const appOpenSpecAutoHasActiveRun = !!appOpenSpecAutoProjection
     && appOpenSpecAutoProjection.visibility !== 'conflict'
@@ -10936,12 +11013,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       // ── P2P Quick Discussion progress → map to discussions state ──────────
       if (msg.type === P2P_WORKFLOW_MSG.CONFLICT) {
         // Active P2P run exists — notify user
-        if (typeof window !== 'undefined') {
-          window.alert(
-            trans('p2p.conflict_alert') ||
-            'A P2P discussion is already running. Your message was sent as a regular message instead. Wait for the current discussion to finish, or stop it first.'
-          );
-        }
+        showErrorToast(
+          trans('p2p.conflict_alert') ||
+          'A P2P discussion is already running. Your message was sent as a regular message instead. Wait for the current discussion to finish, or stop it first.',
+        );
       }
       if ((msg.type === P2P_WORKFLOW_MSG.RUN_UPDATE || msg.type === P2P_WORKFLOW_MSG.RUN_SAVE) && msg.run) {
         const entry = mapP2pRunToDiscussion(msg.run as Record<string, any>);
@@ -14459,7 +14534,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // pinned session. User must unpin first. Defense-in-depth so all stop
     // paths (tab context menu, session-controls menu) honor this.
     if (sessions.some((s) => s.project === project && pinnedTabs.has(s.name))) {
-      try { window.alert(trans('session.unpin_to_stop')); } catch { /* ignore */ }
+      showErrorToast(trans('session.unpin_to_stop'));
       return;
     }
     if (selectedServerId) {
@@ -14474,7 +14549,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     ));
     wsRef.current.sendSessionCommand('stop', { project });
     requestActiveTimelineRefreshAfterUserAction();
-  }, [canStopProjectForCurrentShare, pinnedTabs, selectedServerId, sessions, trans]);
+  }, [canStopProjectForCurrentShare, pinnedTabs, selectedServerId, sessions, showErrorToast, trans]);
 
   const handleRestartProject = useCallback((project: string, fresh?: boolean) => {
     wsRef.current?.sendSessionCommand('restart', { project, ...(fresh ? { fresh: true } : {}) });
@@ -18038,6 +18113,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 onDiff={(apply) => registerDiffApplyer(s.name, apply)}
                 onHistory={(apply) => registerHistoryApplyer(s.name, apply)}
                 onStopProject={handleStopProject}
+                onErrorToast={showErrorToast}
                 onRestart={() => handleRestartProject(s.project)}
                 onRenameSession={() => setRenameRequest(s.name)}
                 onSettings={(openIntent) => setSettingsTarget({ sessionName: s.name, sessionInstanceId: s.sessionInstanceId, runtimeEpoch: s.runtimeEpoch, activeModel: s.activeModel, requestedModel: s.requestedModel, modelDisplay: s.modelDisplay, providerId: s.providerId, label: s.label || '', description: s.description || '', cwd: s.projectDir || '', type: s.agentType || '', parentSession: null, transportConfig: s.transportConfig ?? null, supervisionMode: s.supervisionMode ?? null, openIntent, canControlAutomaticSupervision: canSharedActorControlSession(s.sharedState) && canSessionRoleOwnAutomaticSupervision(s.role) })}
@@ -18665,26 +18741,29 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                       {daemonUpgradingLabel(daemonUpgrading, trans, formatDaemonVersionShort)}
                     </span>
                   )}
-                  <button
-                    class="mobile-sidebar-watch-sync"
-                    onClick={async () => {
-                      try {
-                        const snapshot = watchProjectionStore.getSnapshot();
-                        const WB = await import('./plugins/watch-bridge.js');
-                        await WB.default.syncSnapshot({ context: {
-                          ...snapshot,
-                          generatedAt: Date.now(),
-                          apiKey: getApiKey() ?? '',
-                        } } as any);
-                        const mainCount = snapshot.sessions.filter(s => !s.isSubSession).length;
-                        const subCount = snapshot.sessions.filter(s => s.isSubSession).length;
-                        const withParent = snapshot.sessions.filter(s => s.parentSessionName).length;
-                        alert(`${mainCount} main + ${subCount} sub (${withParent} with parent)\nhook has ${subSessions.length}`);
-                      } catch (e: any) {
-                        alert('Error: ' + (e?.message ?? e));
-                      }
-                    }}
-                  >⌚</button>
+                  {isNative()
+                    && (globalThis as { Capacitor?: { getPlatform?: () => string } }).Capacitor?.getPlatform?.() === 'ios'
+                    && !isNativeMacDesktop() && (
+                    <button
+                      type="button"
+                      class="mobile-sidebar-watch-sync"
+                      onClick={async () => {
+                        try {
+                          const snapshot = watchProjectionStore.getSnapshot();
+                          const WB = await import('./plugins/watch-bridge.js');
+                          await WB.default.syncSnapshot({ context: {
+                            ...snapshot,
+                            generatedAt: Date.now(),
+                            apiKey: getApiKey() ?? '',
+                          } } as any);
+                          showSuccessToast(trans('sidebar.watch_synced', { defaultValue: 'Watch synced' }));
+                        } catch (e: unknown) {
+                          const msg = e instanceof Error ? e.message : String(e ?? '');
+                          showErrorToast(msg || trans('common.disconnected', { defaultValue: 'Sync failed' }));
+                        }
+                      }}
+                    >⌚</button>
+                  )}
                 </div>
               )}
               <div style={{ marginBottom: 8 }}>
@@ -20072,6 +20151,43 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       {/* First-install native UI scale onboarding card */}
       <UiScaleOnboardingCard />
+
+      {openSpecAutoStopConfirmTarget && (
+        <div
+          class="dialog-overlay"
+          role="dialog"
+          aria-modal="true"
+          data-testid="openspec-auto-stop-confirm-dialog"
+          onClick={(e) => { if (e.target === e.currentTarget) setOpenSpecAutoStopConfirmTarget(null); }}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              e.stopPropagation();
+              setOpenSpecAutoStopConfirmTarget(null);
+            }
+          }}
+        >
+          <div class="dialog" style={{ maxWidth: '420px' }} onClick={(e) => e.stopPropagation()}>
+            <div class="dialog-body" style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+              <div style={{ fontSize: '14px', color: '#e2e8f0', lineHeight: 1.5 }}>{trans('openspec.auto.confirm_stop')}</div>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px' }}>
+                <button
+                  type="button"
+                  class="btn btn-secondary"
+                  data-testid="openspec-auto-stop-cancel"
+                  onClick={() => setOpenSpecAutoStopConfirmTarget(null)}
+                >{trans('common.cancel')}</button>
+                <button
+                  type="button"
+                  class="btn btn-danger"
+                  data-testid="openspec-auto-stop-confirm"
+                  autoFocus
+                  onClick={handleConfirmOpenSpecAutoStop}
+                >{trans('common.confirm')}</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Toasts: idle completions + CC notifications */}
       {toasts.length > 0 && (

@@ -319,6 +319,7 @@ export function useOpenSpecAutoDeliver({
     if (projection?.visibility === 'conflict') return null;
     if (projection && isTerminalProjection(projection)) return null;
     if (projection?.canStop === false) return null;
+    if (runId && projection?.runId && runId !== projection.runId) return null;
     const stopSessionName = projection?.targetImplementationSessionName
       || projection?.launchedFromSessionName
       || projection?.owningMainSessionName

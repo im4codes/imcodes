@@ -139,7 +139,8 @@
     "this_feature": "This feature",
     "remove": "Remove",
     "on": "On",
-    "off": "Off"
+    "off": "Off",
+    "retry": "Retry"
   },
   "usageSummary": {
     "title": "Usage",
@@ -1439,7 +1440,8 @@
     "copy_item": "Copy",
     "copied_item": "Copied",
     "edit_item": "Edit",
-    "delete_item": "Delete"
+    "delete_item": "Delete",
+    "verification_source": "Verification source"
   },
   "file_browser": {
     "title_dir": "Select Directory",
@@ -2180,7 +2182,8 @@
         "name_label": "Workflow name",
         "name_placeholder": "e.g. Audit + plan workflow"
       }
-    }
+    },
+    "conflict_alert": "A P2P discussion is already running. Your message was sent as a regular message instead. Wait for the current discussion to finish, or stop it first."
   },
   "openspec": {
     "title": "OpenSpec",
@@ -3295,7 +3298,8 @@
     "pin_to_sidebar": "Pin to sidebar",
     "expand_all": "Expand all",
     "collapse_all": "Collapse all",
-    "drag_to_resize": "Drag to resize"
+    "drag_to_resize": "Drag to resize",
+    "serverNav": "Server navigation"
   },
   "subsessionBar": {
     "switch_to_vertical": "Switch sub-sessions to vertical rail",
@@ -4386,7 +4390,8 @@
           "generic": "Something went wrong."
         },
         "builtIn": "Built into IM.codes"
-      }
+      },
+      "processingLoading": "Loading…"
     },
     "diagnostics": {
       "title": "Diagnostics",
@@ -4839,7 +4844,8 @@
     "cite_action": "Cite node",
     "copy_link_action": "Copy direct link",
     "link_copied": "Copied direct link for {{name}}",
-    "identity_unavailable": "Node ID unavailable"
+    "identity_unavailable": "Node ID unavailable",
+    "loading": "Loading…"
   },
   "peerAuditQuick": {
     "iconLabel": "Peer audit",

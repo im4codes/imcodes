@@ -139,7 +139,8 @@
     "this_feature": "此功能",
     "remove": "删除",
     "on": "开启",
-    "off": "关闭"
+    "off": "关闭",
+    "retry": "重试"
   },
   "usageSummary": {
     "title": "Usage",
@@ -1439,7 +1440,8 @@
     "copy_item": "复制",
     "copied_item": "已复制",
     "edit_item": "编辑",
-    "delete_item": "删除"
+    "delete_item": "删除",
+    "verification_source": "验证来源"
   },
   "file_browser": {
     "title_dir": "选择目录",
@@ -2180,7 +2182,8 @@
         "name_label": "工作流名称",
         "name_placeholder": "例如：审计 + 计划工作流"
       }
-    }
+    },
+    "conflict_alert": "已有 P2P 讨论正在进行，你的消息已作为普通消息发送。请等待当前讨论结束，或先停止当前讨论。"
   },
   "openspec": {
     "title": "OpenSpec",
@@ -3295,7 +3298,8 @@
     "pin_to_sidebar": "固定到侧边栏",
     "expand_all": "全部展开",
     "collapse_all": "全部折叠",
-    "drag_to_resize": "拖动调整宽度"
+    "drag_to_resize": "拖动调整宽度",
+    "serverNav": "服务器导航"
   },
   "subsessionBar": {
     "switch_to_vertical": "将子会话切换为竖排栏",
@@ -4386,7 +4390,8 @@
           "generic": "出错了。"
         },
         "builtIn": "IM.codes 内置"
-      }
+      },
+      "processingLoading": "加载中…"
     },
     "diagnostics": {
       "title": "诊断",
@@ -4839,7 +4844,8 @@
     "cite_action": "引用节点",
     "copy_link_action": "复制直达链接",
     "link_copied": "已复制 {{name}} 的直达链接",
-    "identity_unavailable": "节点 ID 不可用"
+    "identity_unavailable": "节点 ID 不可用",
+    "loading": "加载中…"
   },
   "peerAuditQuick": {
     "iconLabel": "对等审计",

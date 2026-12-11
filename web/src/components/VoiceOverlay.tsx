@@ -13,6 +13,7 @@ import {
   type ActiveVoiceServiceInfo,
 } from '../voice-recognition-backend.js';
 import { VoiceStreamingRobot } from './VoiceStreamingRobot.js';
+import { ConfirmButton } from './ConfirmButton.js';
 import {
   getRemoteVoiceState,
   refreshRemoteVoiceProviders,
@@ -1433,11 +1434,10 @@ export function VoiceOverlay({
   }, [onClose, onSend, onSendNotepad, saveDraft, sendingNotepad, settleDraft, t]);
 
   const handleReviewDiscard = useCallback(() => {
-    if (!window.confirm(t('voice.notepad_discard_confirm'))) return;
     settleDraft();
     notepadRef.current = false;
     onClose();
-  }, [onClose, settleDraft, t]);
+  }, [onClose, settleDraft]);
 
   /** Back from review to recording, keeping every edit made there. */
   const handleReviewContinue = useCallback(() => {
@@ -1498,12 +1498,11 @@ export function VoiceOverlay({
   }, [adoptRecoverableDraft, setReview, t]);
 
   const handleDiscardRecoverableDraft = useCallback((draft: VoiceNotepadDraft) => {
-    if (!window.confirm(t('voice.notepad_discard_confirm'))) return;
     deleteVoiceNotepadDraft(draft.scope);
     setRecoverableDraft(null);
     // What the user opened the overlay for: ordinary dictation.
     void startSession(taRef.current?.value.length ?? 0);
-  }, [startSession, t]);
+  }, [startSession]);
 
   const handleClose = useCallback(() => {
     // Closing is neither sending nor discarding: the notepad stays on this
@@ -1768,9 +1767,14 @@ export function VoiceOverlay({
             <button type="button" class="voice-notepad-review-draft" onClick={() => handleReviewRecoverableDraft(recoverableDraft)}>
               {t('voice.notepad_send')}
             </button>
-            <button type="button" class="voice-notepad-discard-draft" onClick={() => handleDiscardRecoverableDraft(recoverableDraft)}>
-              {t('voice.notepad_discard')}
-            </button>
+            <ConfirmButton
+              className="voice-notepad-discard-draft"
+              confirmClassName="voice-notepad-discard-draft"
+              label={t('voice.notepad_discard')}
+              confirmLabel={t('voice.notepad_discard_confirm')}
+              resetKey={recoverableDraft.startedAt}
+              onConfirm={() => handleDiscardRecoverableDraft(recoverableDraft)}
+            />
           </div>
         </div>
       )}
@@ -1814,9 +1818,15 @@ export function VoiceOverlay({
             <button type="button" class="voice-notepad-continue" onClick={handleReviewContinue} disabled={sendingNotepad}>
               {t('voice.notepad_continue')}
             </button>
-            <button type="button" class="voice-notepad-discard" onClick={handleReviewDiscard} disabled={sendingNotepad}>
-              {t('voice.notepad_discard')}
-            </button>
+            <ConfirmButton
+              className="voice-notepad-discard"
+              confirmClassName="voice-notepad-discard"
+              label={t('voice.notepad_discard')}
+              confirmLabel={t('voice.notepad_discard_confirm')}
+              disabled={sendingNotepad}
+              resetKey={review.transcript}
+              onConfirm={handleReviewDiscard}
+            />
             <button
               type="button"
               class="voice-overlay-send voice-notepad-review-send"
