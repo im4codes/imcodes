@@ -8202,6 +8202,170 @@ afterEach(() => {
     }));
   });
 
+  it('stops inline voice on Escape in focused textarea without stopping the running transport session, then allows normal Escape stop on second press', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeTransportSession({
+          name: 'deck_sub_worker',
+          agentType: 'qwen',
+          runtimeType: 'transport',
+          state: 'running',
+        })}
+        subSessionId="worker"
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.focus();
+    const desktopMic = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    fireEvent.click(desktopMic);
+    expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+    expect(desktopMic.classList.contains('btn-voice-inline-active')).toBe(true);
+
+    voiceOverlayMock.onResult?.('dictated text', false);
+    expect(input.textContent).toBe('dictated text');
+
+    fireEvent.keyDown(input, { key: 'Escape' });
+
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
+    expect(desktopMic.classList.contains('btn-voice-inline-active')).toBe(false);
+    expect(input.textContent).toBe('dictated text');
+    expect(gatherCancelCalls(ws)).toEqual([]);
+    expect(screen.getByRole('button', { name: /^stop$/i }).classList.contains('shortcut-btn-stop-pending')).toBe(false);
+
+    // Second Escape after voice stopped triggers normal transport cancel.
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expectUrgentCancelPayload(ws, { sessionName: 'deck_sub_worker' });
+    expect(screen.getByRole('button', { name: /^stop$/i }).classList.contains('shortcut-btn-stop-pending')).toBe(true);
+  });
+
+  it('stops inline voice on Escape from document/mic focus without stopping the running transport session', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeTransportSession({
+          name: 'deck_sub_worker',
+          agentType: 'qwen',
+          runtimeType: 'transport',
+          state: 'running',
+        })}
+        subSessionId="worker"
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.focus();
+    const desktopMic = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    fireEvent.click(desktopMic);
+    expect(desktopMic.classList.contains('btn-voice-inline-active')).toBe(true);
+
+    // Move focus away from the textarea onto the mic button; Escape must still stop inline voice only.
+    desktopMic.focus();
+    fireEvent.keyDown(desktopMic, { key: 'Escape' });
+
+    expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
+    expect(desktopMic.classList.contains('btn-voice-inline-active')).toBe(false);
+    expect(gatherCancelCalls(ws)).toEqual([]);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expectUrgentCancelPayload(ws, { sessionName: 'deck_sub_worker' });
+  });
+
+  it('suppresses auto-dictate immediate restart after stopping inline voice via Escape while focused', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    __resetPrefCacheForTests();
+    getUserPrefMock.mockResolvedValue(true);
+    try {
+      const ws = makeWs();
+      render(
+        <SessionControls
+          ws={ws as any}
+          serverId="srv-auto-esc"
+          activeSession={makeTransportSession({
+            name: 'deck_sub_worker',
+            agentType: 'qwen',
+            runtimeType: 'transport',
+            state: 'running',
+          })}
+          subSessionId="worker"
+          quickData={makeQuickData() as any}
+        />,
+      );
+      await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const input = screen.getByRole('textbox') as HTMLDivElement;
+
+      fireEvent.click(input);
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(voiceOverlayMock.stopListening).toHaveBeenCalledWith({ abort: false });
+      expect(gatherCancelCalls(ws)).toEqual([]);
+
+      // Clicking inside the still-focused composer must not immediately restart auto-dictate.
+      fireEvent.click(input);
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(1);
+
+      // Blurring and re-clicking starts inline voice again cleanly.
+      act(() => input.blur());
+      fireEvent.click(input);
+      expect(voiceOverlayMock.startListening).toHaveBeenCalledTimes(2);
+    } finally {
+      __resetPrefCacheForTests();
+    }
+  });
+
+  it('closes an open inline picker before stopping inline voice and protects IME Escape during inline voice', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+    const ws = makeWs();
+    render(
+      <SessionControls
+        ws={ws as any}
+        activeSession={makeTransportSession({
+          name: 'deck_sub_worker',
+          agentType: 'qwen',
+          runtimeType: 'transport',
+          state: 'running',
+        })}
+        subSessionId="worker"
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    input.focus();
+    // Open inline alias picker (`;`), then start inline voice while picker is open.
+    input.textContent = ';';
+    fireEvent.input(input);
+    expect(screen.getByRole('listbox')).toBeTruthy();
+
+    const desktopMic = document.querySelector('button[data-voice-trigger="desktop"]') as HTMLButtonElement;
+    fireEvent.click(desktopMic);
+    expect(desktopMic.classList.contains('btn-voice-inline-active')).toBe(true);
+
+    // First Escape closes the picker without stopping voice or session.
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(voiceOverlayMock.stopListening).not.toHaveBeenCalled();
+    expect(gatherCancelCalls(ws)).toEqual([]);
+
+    // IME Escape while voice is active is also protected (stops neither voice nor session).
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    expect(voiceOverlayMock.stopListening).not.toHaveBeenCalled();
+    expect(gatherCancelCalls(ws)).toEqual([]);
+  });
+
   it('keeps transport Stop enabled even when session state is idle', () => {
     const ws = makeWs();
     render(
@@ -14604,6 +14768,10 @@ afterEach(() => {
         <SessionControls ws={makeWs() as any} serverId="srv-auto-null" activeSession={makeSession()} quickData={makeQuickData() as any} />,
       );
       await waitFor(() => expect(getUserPrefMock).toHaveBeenCalledWith(PREF_KEY_AUTO_DICTATE_ON_FOCUS));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
       const input = screen.getByRole('textbox') as HTMLDivElement;
 
       // Never shows before click or on programmatic focus

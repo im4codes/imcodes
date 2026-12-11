@@ -3930,6 +3930,11 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const suppressAutoDictateUntilBlurRef = useRef(false);
   const voiceOpenRef = useRef(voiceOpen);
   voiceOpenRef.current = voiceOpen;
+  const stopInlineVoiceRef = useRef<(options?: {
+    abort?: boolean;
+    restoreCaret?: boolean;
+    skipStateUpdate?: boolean;
+  }) => void>(() => {});
   const [menuOpen, setMenuOpen] = useState(false);
   const [atPickerOpen, setAtPickerOpen] = useState(false);
   const [atQuery, setAtQuery] = useState('');
@@ -8518,7 +8523,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     || openSpecOpen
     || !!mobileFileBrowserOpen;
 
-  const shouldProtectTransportEscape = useCallback((e: KeyboardEvent): boolean => {
+  const isSharedEscapeBlocked = useCallback((e: KeyboardEvent): boolean => {
     if (e.key !== 'Escape') return true;
     if (e.defaultPrevented) return true;
     if (imeComposingRef.current || isImeComposingKeyEvent(e)) return true;
@@ -8535,12 +8540,20 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
 
     // If a different text entry owns focus (rename input, picker field, hidden
     // terminal helper textarea, etc.), Esc belongs to that owner, not to the
-    // transport turn. Window/body/chat-surface focus is allowed to cancel.
+    // composer voice input or transport turn. Window/body/chat-surface focus is allowed.
     if (target && isTextEntryKeyboardOwner(target) && !targetIsComposer) return true;
     if (active && isTextEntryKeyboardOwner(active) && !activeIsComposer) return true;
 
     return false;
   }, [escapeKeyboardOwnerOpen]);
+
+  const shouldProtectTransportEscape = useCallback((e: KeyboardEvent): boolean => {
+    if (isSharedEscapeBlocked(e)) return true;
+    return inlineVoiceActiveRef.current
+      || voiceHoldActiveRef.current
+      || voiceHoldPendingRef.current
+      || voiceModelLoading;
+  }, [isSharedEscapeBlocked, voiceModelLoading]);
 
   // Clear the optimistic state once the turn actually settles (session leaves
   // the running state) or after a safety timeout so a stuck turn re-enables it.
@@ -8936,6 +8949,15 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     handleStopPress(options);
   }, [activeSession, cancelActiveTransportTurn, handleStopPress, inputDisabled, isShellLike, isTransport, makeCommandId, onAfterAction, queuedTransportEntries, showAppendSuccessNotice, showSendWarning, showStopFeedback, t, ws]);
 
+  const handleInlineVoiceEscape = useCallback((e: KeyboardEvent): boolean => {
+    if (isSharedEscapeBlocked(e)) return false;
+    if (!inlineVoiceActiveRef.current) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    stopInlineVoiceRef.current({ abort: false, restoreCaret: true });
+    return true;
+  }, [isSharedEscapeBlocked]);
+
   // Escape and the visible Stop button must share the same queue-first policy.
   // Keeping a separate direct-cancel path here would let one Escape press skip
   // queued messages even though the button correctly appends them first.
@@ -8957,11 +8979,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     const enabled = !compact && (keyboardActive ?? true);
     if (!enabled) return;
     const handler = (e: KeyboardEvent) => {
+      if (handleInlineVoiceEscape(e)) return;
       handleTransportEscapeCancel(e);
     };
     document.addEventListener('keydown', handler);
     return () => document.removeEventListener('keydown', handler);
-  }, [compact, handleTransportEscapeCancel, keyboardActive]);
+  }, [compact, handleInlineVoiceEscape, handleTransportEscapeCancel, keyboardActive]);
 
   const handleQueuedMessageRetry = useCallback((entry: LocalQueuedTransportEntry) => {
     if (entry.status !== 'failed') return;
@@ -9308,6 +9331,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         });
     }
   }, []);
+  stopInlineVoiceRef.current = stopInlineVoice;
 
   const handleSend = useCallback(() => {
     inlineVoicePolishTokenRef.current += 1;
@@ -11989,7 +12013,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
       }
     }
 
-    if (e.key === 'Escape' && handleTransportEscapeCancel(e)) {
+    if (e.key === 'Escape' && (handleInlineVoiceEscape(e) || handleTransportEscapeCancel(e))) {
       return;
     }
 
