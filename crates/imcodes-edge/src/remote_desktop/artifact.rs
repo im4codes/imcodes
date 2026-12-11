@@ -2918,12 +2918,40 @@ async fn stage_and_promote_windows_worker(
             Some(exe_sha256.to_string()),
         );
     }
+    promote_windows_stage_dir_with(
+        &sidecar_root,
+        &dest_dir,
+        &stage_dir,
+        &mut stage_guard,
+        current_version,
+        target_version,
+        exe_sha256,
+        |src, dst| fs::rename(src, dst),
+        |src, dst| fs::rename(src, dst),
+        |src, dst| fs::rename(src, dst),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn promote_windows_stage_dir_with(
+    sidecar_root: &Path,
+    dest_dir: &Path,
+    stage_dir: &Path,
+    stage_guard: &mut StagingDirGuard,
+    current_version: Option<&str>,
+    target_version: &str,
+    exe_sha256: &str,
+    backup_fn: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    swap_fn: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    restore_fn: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> WorkerInstallOutcome {
     let backup_dir = sidecar_root.join(format!("win32-x64.bak-{}", Uuid::new_v4()));
     if let Some(parent) = dest_dir.parent() {
         let _ = fs::create_dir_all(parent);
     }
     if dest_dir.exists() {
-        if let Err(e) = fs::rename(&dest_dir, &backup_dir) {
+        if let Err(e) = backup_fn(dest_dir, &backup_dir) {
             return WorkerInstallOutcome {
                 updated: false,
                 installed_version: current_version.map(str::to_string),
@@ -2936,7 +2964,7 @@ async fn stage_and_promote_windows_worker(
             };
         }
     }
-    match fs::rename(&stage_dir, &dest_dir) {
+    match swap_fn(stage_dir, dest_dir) {
         Ok(_) => {
             stage_guard.disarm();
             let _ = fs::remove_dir_all(&backup_dir);
@@ -2955,16 +2983,19 @@ async fn stage_and_promote_windows_worker(
             }
         }
         Err(e) => {
+            let mut reason = format!("win_swap:{e}");
             if backup_dir.exists() {
-                let _ = fs::rename(&backup_dir, &dest_dir);
+                if let Err(restore_err) = restore_fn(&backup_dir, dest_dir) {
+                    reason = format!("win_swap:{e};win_restore:{restore_err}");
+                }
             }
-            let _ = fs::remove_dir_all(&stage_dir);
+            let _ = fs::remove_dir_all(stage_dir);
             WorkerInstallOutcome {
                 updated: false,
                 installed_version: current_version.map(str::to_string),
                 target_version: Some(target_version.to_string()),
                 artifact_sha256: Some(exe_sha256.to_string()),
-                reason: format!("win_swap:{e}"),
+                reason,
                 install_error_code: Some(
                     crate::remote_desktop::REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
                 ),
@@ -5984,6 +6015,236 @@ mod tests {
             assert_eq!(sym_outcome.reason, "windows_worker_symlink_refused");
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn windows_sidecar_promotion_handles_backup_swap_and_restore_failures() {
+        let dir = std::env::temp_dir().join(format!("imcodes_win_promote_{}", Uuid::new_v4()));
+        let sidecar_root = dir.join("state").join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+        let dest_dir = sidecar_root.join("win32-x64");
+        fs::create_dir_all(&dest_dir).unwrap();
+        fs::write(dest_dir.join("version.txt"), b"0.1.0").unwrap();
+
+        // 1. Destination-to-backup failure preserves existing dest_dir, cleans up stage_dir, and reports updated=false.
+        let stage_1 = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_1).unwrap();
+        fs::write(stage_1.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard_1 = StagingDirGuard::new(stage_1.clone());
+        let out_backup_err = promote_windows_stage_dir_with(
+            &sidecar_root,
+            &dest_dir,
+            &stage_1,
+            &mut guard_1,
+            Some("0.1.0"),
+            "0.2.0",
+            "sha-new",
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "backup_denied")),
+            |src, dst| fs::rename(src, dst),
+            |src, dst| fs::rename(src, dst),
+        )
+        .await;
+        drop(guard_1);
+        assert!(!out_backup_err.updated);
+        assert_eq!(out_backup_err.installed_version.as_deref(), Some("0.1.0"));
+        assert!(out_backup_err.reason.starts_with("win_backup:"));
+        assert_eq!(fs::read(dest_dir.join("version.txt")).unwrap(), b"0.1.0");
+        assert!(!stage_1.exists());
+        assert!(fs::read_dir(&sidecar_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.file_name().to_string_lossy().starts_with("win32-x64.bak-")));
+
+        // 2. Stage-to-destination swap failure with successful restore restores previous dest_dir and cleans up stage_dir + backup.
+        let stage_2 = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_2).unwrap();
+        fs::write(stage_2.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard_2 = StagingDirGuard::new(stage_2.clone());
+        let out_swap_restore = promote_windows_stage_dir_with(
+            &sidecar_root,
+            &dest_dir,
+            &stage_2,
+            &mut guard_2,
+            Some("0.1.0"),
+            "0.2.0",
+            "sha-new",
+            |src, dst| fs::rename(src, dst),
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "swap_denied")),
+            |src, dst| fs::rename(src, dst),
+        )
+        .await;
+        drop(guard_2);
+        assert!(!out_swap_restore.updated);
+        assert_eq!(out_swap_restore.installed_version.as_deref(), Some("0.1.0"));
+        assert!(out_swap_restore.reason.starts_with("win_swap:"));
+        assert_eq!(fs::read(dest_dir.join("version.txt")).unwrap(), b"0.1.0");
+        assert!(!stage_2.exists());
+        assert!(fs::read_dir(&sidecar_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.file_name().to_string_lossy().starts_with("win32-x64.bak-")));
+
+        // 3. Stage-to-destination swap failure where restore ALSO fails retains explicit backup_dir on disk.
+        let stage_3 = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_3).unwrap();
+        fs::write(stage_3.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard_3 = StagingDirGuard::new(stage_3.clone());
+        let out_restore_fail = promote_windows_stage_dir_with(
+            &sidecar_root,
+            &dest_dir,
+            &stage_3,
+            &mut guard_3,
+            Some("0.1.0"),
+            "0.2.0",
+            "sha-new",
+            |src, dst| fs::rename(src, dst),
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "swap_denied")),
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "restore_denied")),
+        )
+        .await;
+        drop(guard_3);
+        assert!(!out_restore_fail.updated);
+        assert_eq!(out_restore_fail.installed_version.as_deref(), Some("0.1.0"));
+        assert!(out_restore_fail.reason.contains("win_swap:"));
+        assert!(out_restore_fail.reason.contains("win_restore:"));
+        assert!(!stage_3.exists());
+        let retained_backups: Vec<_> = fs::read_dir(&sidecar_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("win32-x64.bak-"))
+            .collect();
+        assert_eq!(retained_backups.len(), 1, "failed restore must explicitly retain backup");
+        assert_eq!(
+            fs::read(retained_backups[0].path().join("version.txt")).unwrap(),
+            b"0.1.0"
+        );
+        // Restore dest_dir from backup before checking successful promotion below.
+        fs::rename(retained_backups[0].path(), &dest_dir).unwrap();
+
+        // 4. Successful promotion atomically swaps stage_dir -> dest_dir and deletes backup_dir.
+        let stage_4 = windows_sidecar_stage_dir(&sidecar_root);
+        fs::create_dir_all(&stage_4).unwrap();
+        fs::write(stage_4.join("version.txt"), b"0.2.0").unwrap();
+        let mut guard_4 = StagingDirGuard::new(stage_4.clone());
+        let out_ok = promote_windows_stage_dir_with(
+            &sidecar_root,
+            &dest_dir,
+            &stage_4,
+            &mut guard_4,
+            Some("0.1.0"),
+            "0.2.0",
+            "sha-new",
+            |src, dst| fs::rename(src, dst),
+            |src, dst| fs::rename(src, dst),
+            |src, dst| fs::rename(src, dst),
+        )
+        .await;
+        assert!(out_ok.updated);
+        assert_eq!(out_ok.installed_version.as_deref(), Some("0.2.0"));
+        assert_eq!(fs::read(dest_dir.join("version.txt")).unwrap(), b"0.2.0");
+        assert!(!stage_4.exists());
+        assert!(fs::read_dir(&sidecar_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .all(|e| !e.file_name().to_string_lossy().starts_with("win32-x64.bak-")));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn windows_worker_install_refuses_symlinked_dest_before_staging() {
+        let dir = std::env::temp_dir().join(format!("imcodes_win_e2e_sym_{}", Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        let sidecar = state_dir.join(REMOTE_DESKTOP_WORKER_SIDECAR_DIR);
+        let outside = dir.join("outside");
+        fs::create_dir_all(&sidecar).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sidecar.join("win32-x64")).unwrap();
+
+        let exe_bytes = b"MZ-fake".to_vec();
+        let vd_bytes = b"PK-fake".to_vec();
+        let manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "manifestVersion": 2,
+            "workerVersion": "0.2.0",
+            "protocolVersion": 2,
+            "ipcVersion": 1,
+            "os": "win32",
+            "arch": "x64",
+            "fileName": REMOTE_DESKTOP_WIN_WORKER_FILENAME,
+            "size": exe_bytes.len(),
+            "sha256": sha256_hex(&exe_bytes),
+            "authenticodeSignerSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "libwebrtcRevision": LIBWEBRTC_REVISION,
+            "toolchain": {
+                "msvc": "14.42",
+                "windowsSdk": "10.0.22621.0",
+                "cmake": "3.30.0",
+                "ninja": "1.12.1",
+                "depotTools": DEPOT_TOOLS_REVISION
+            },
+            "virtualDisplay": {
+                "archiveFileName": REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+                "packageManifestFileName": REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME,
+                "size": vd_bytes.len(),
+                "sha256": sha256_hex(&vd_bytes),
+            }
+        }))
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (m, e, v) = (manifest_bytes.clone(), exe_bytes.clone(), vd_bytes.clone());
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let body = if first.contains(ASSET_REMOTE_DESKTOP_WORKER_MANIFEST) {
+                        m
+                    } else if first.contains(ASSET_REMOTE_DESKTOP_VIRTUAL_DISPLAY) {
+                        v
+                    } else {
+                        e
+                    };
+                    let sha = sha256_hex(&body);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nx-imcodes-node-artifact-sha256: {sha}\r\nx-imcodes-node-artifact-size-bytes: {}\r\nx-imcodes-node-artifact-version: 0.2.0\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv-1".into(),
+            server_url: format!("http://127.0.0.1:{port}"),
+            node_id: Some("node-1".into()),
+            token: "tok-1".into(),
+            install_id: "inst-1".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+        };
+        let out = install_or_refresh_platform_worker_cancellable_for_target(
+            &state_dir, &cred, None, "win", "x64", &|| false,
+        )
+        .await;
+        srv.abort();
+        assert!(!out.updated);
+        assert_eq!(out.reason, "windows_worker_symlink_refused");
         let _ = fs::remove_dir_all(&dir);
     }
 }
