@@ -63,6 +63,14 @@ impl MeteredTerminalFrame {
         }
     }
 
+    fn opened(payload: Value, session_gen: u64) -> Self {
+        Self {
+            payload,
+            _permit: None,
+            output_session_gen: Some(session_gen),
+        }
+    }
+
     fn output(payload: Value, permit: OutputPermit, session_gen: u64) -> Self {
         Self {
             payload,
@@ -748,6 +756,25 @@ impl MachineTerminalManager {
     }
 
     #[cfg(test)]
+    pub async fn is_session_active(&self, terminal_id: &str) -> bool {
+        matches!(
+            self.sessions.lock().await.get(terminal_id),
+            Some(SessionSlot::Active(_))
+        )
+    }
+
+    #[cfg(test)]
+    pub async fn is_resumable_attached(&self, terminal_id: &str) -> bool {
+        let map = self.sessions.lock().await;
+        match map.get(terminal_id) {
+            Some(SessionSlot::Active(handle)) => {
+                handle.resumable && handle.state.lock().map(|st| st.attached).unwrap_or(false)
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
     pub async fn unfinished_task_count(&self) -> usize {
         self.tasks.lock().await.len()
     }
@@ -1349,11 +1376,12 @@ impl MachineTerminalManager {
                             "terminalId": tid,
                             "reason": "cancelled_during_open",
                         });
-                        if let Some(ref pty_tx) = metered_sink {
-                            let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
-                        } else {
-                            let _ = outbound_tx.send(exit_frame);
-                        }
+                        manager.send_terminal_exit_frame(
+                            true,
+                            exit_frame,
+                            metered_sink.as_ref(),
+                            &outbound_tx,
+                        );
                     }
                     manager.sessions.lock().await.remove(&tid);
                     manager.tasks.lock().await.remove(&tid);
@@ -1383,13 +1411,17 @@ impl MachineTerminalManager {
                 if !*auth_rx.borrow() {
                     true
                 } else if let Some(ref pty_tx) = metered_sink {
-                    pty_tx.send(MeteredTerminalFrame::control(opened)).is_ok()
+                    pty_tx
+                        .send(MeteredTerminalFrame::opened(opened, session_gen))
+                        .is_ok()
                 } else {
                     outbound_tx.send(opened).is_ok()
                 }
             } else if let Some((_, ref ctrl_tx, ref pty_tx_opt, _)) = initial_delivery {
                 if let Some(ref pty_tx) = pty_tx_opt {
-                    pty_tx.send(MeteredTerminalFrame::control(opened)).is_ok()
+                    pty_tx
+                        .send(MeteredTerminalFrame::opened(opened, session_gen))
+                        .is_ok()
                 } else {
                     ctrl_tx.send(opened).is_ok()
                 }
@@ -2166,6 +2198,17 @@ impl MachineTerminalManager {
 
         match slot {
             Some(SessionSlot::Active(handle)) => {
+                if handle.suppress_output.load(Ordering::Acquire) {
+                    send_error(
+                        &ctrl_tx,
+                        &cur_auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        "closing",
+                        Some("terminal session is closing"),
+                    );
+                    return;
+                }
                 if !handle.resumable {
                     send_error(
                         &ctrl_tx,
@@ -2242,7 +2285,7 @@ impl MachineTerminalManager {
                     }
                     // Enqueue OPENED while holding `st` lock so no stale replay worker
                     // or live reader frame from another epoch can interleave around OPENED.
-                    if !send_terminal_frame(&ctrl_tx, pty_tx_opt.as_ref(), opened) {
+                    if !send_opened_terminal_frame(&ctrl_tx, pty_tx_opt.as_ref(), opened, handle.session_gen) {
                         st.attached = false;
                         handle.attached_flag.store(false, Ordering::Release);
                         drop(st);
@@ -2903,7 +2946,8 @@ impl MachineTerminalManager {
             }
             Some(SessionSlot::Active(handle)) => {
                 if let Ok(mut st) = handle.state.lock() {
-                    st.attached = false;
+                    // Keep `st.attached` intact until teardown reads `was_attached` so
+                    // attached resumable sessions still emit `machine.terminal.exit`.
                     handle.attached_flag.store(false, Ordering::Release);
                     if let Some(flag) = st.active_replay_flag.take() {
                         flag.store(false, Ordering::Release);
@@ -2918,6 +2962,20 @@ impl MachineTerminalManager {
             }
             Some(SessionSlot::Closing) | None => {}
         }
+    }
+}
+
+fn send_opened_terminal_frame(
+    ctrl_tx: &mpsc::UnboundedSender<Value>,
+    pty_tx: Option<&mpsc::UnboundedSender<MeteredTerminalFrame>>,
+    payload: Value,
+    session_gen: u64,
+) -> bool {
+    if let Some(tx) = pty_tx {
+        tx.send(MeteredTerminalFrame::opened(payload, session_gen))
+            .is_ok()
+    } else {
+        ctrl_tx.send(payload).is_ok()
     }
 }
 

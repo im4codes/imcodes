@@ -3625,6 +3625,13 @@ Connection: close\r\n\r\n"
 
         let (loop_handle, mut ws, gate, terminal_manager, shutdown_tx, dir) =
             spawn_pausable_ws_loop(Duration::from_millis(WS_SEND_TIMEOUT_MS)).await;
+        struct ShutdownOnDrop(watch::Sender<bool>);
+        impl Drop for ShutdownOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let _shutdown_guard = ShutdownOnDrop(shutdown_tx.clone());
 
         ws.send(Message::Text(
             json!({
@@ -3860,6 +3867,13 @@ Connection: close\r\n\r\n"
 
         let (loop_handle, mut ws, gate, terminal_manager, shutdown_tx, dir) =
             spawn_pausable_ws_loop(Duration::from_millis(WS_SEND_TIMEOUT_MS)).await;
+        struct ShutdownOnDrop(watch::Sender<bool>);
+        impl Drop for ShutdownOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let _shutdown_guard = ShutdownOnDrop(shutdown_tx.clone());
 
         gate.pause();
         let first_output_paused = gate.in_flush_wait.notified();
@@ -3947,6 +3961,598 @@ Connection: close\r\n\r\n"
             collected.contains("TAIL_FIRST") && collected.contains("TAIL_SECOND"),
             "trailing output must arrive strictly before natural exit: {collected:?}"
         );
+
+        let _ = shutdown_tx.send(true);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert!(matches!(outcome, ConnectedLoopOutcome::Shutdown));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ws_writer_discards_queued_opened_on_early_close_and_allows_reopen() {
+        use base64::Engine as _;
+
+        let (loop_handle, mut ws, gate, terminal_manager, shutdown_tx, dir) =
+            spawn_pausable_ws_loop(Duration::from_millis(WS_SEND_TIMEOUT_MS)).await;
+        struct ShutdownOnDrop(watch::Sender<bool>);
+        impl Drop for ShutdownOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let _shutdown_guard = ShutdownOnDrop(shutdown_tx.clone());
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "blocker-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.opened" && v["terminalId"] == "blocker-1" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("blocker-1 opened");
+
+        gate.pause();
+        let notified = gate.in_flush_wait.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let flood = base64::engine::general_purpose::STANDARD.encode(
+            b"while :; do printf 'BLOCKER_FLOOD_LINE_0123456789\\n'; done\n",
+        );
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "blocker-1",
+                "data": flood,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), notified)
+            .await
+            .expect("ws_writer paused in blocker-1 output flush");
+
+        // Open early-close-1 while ws_writer is suspended -> its OPENED sits undelivered in pty_out_rx.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "early-close-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.is_session_active("early-close-1").await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("early-close-1 must reach Active (queueing OPENED) while ws_writer is stalled");
+
+        // Close early-close-1 BEFORE its OPENED could ever be dequeued by ws_writer.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "early-close-1",
+                "reason": "closed_before_opened",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.active_count().await == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("early-close-1 must finish closing while ws_writer is stalled");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "blocker-1",
+                "reason": "done_blocking",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.active_count().await == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("blocker-1 closed");
+
+        // Open a sentinel on pty_out_rx before resuming so observing sentinel OPENED guarantees
+        // pty_out_rx drained strictly past any queued frames from early-close-1.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "sentinel-probe-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.is_session_active("sentinel-probe-1").await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sentinel opened");
+
+        gate.resume();
+
+        let mut early_opened_count = 0usize;
+        let mut early_exit_reason: Option<String> = None;
+        let mut saw_sentinel_opened = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !saw_sentinel_opened || early_exit_reason.is_none() {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "early-close-1" {
+                    if v["type"] == "machine.terminal.opened" {
+                        early_opened_count += 1;
+                    } else if v["type"] == "machine.terminal.exit" {
+                        early_exit_reason = v["reason"].as_str().map(|s| s.to_string());
+                    }
+                } else if v["terminalId"] == "sentinel-probe-1"
+                    && v["type"] == "machine.terminal.opened"
+                {
+                    saw_sentinel_opened = true;
+                }
+            }
+        })
+        .await
+        .expect("early-close-1 exit and sentinel opened must arrive");
+
+        assert_eq!(early_exit_reason.as_deref(), Some("closed_before_opened"));
+        assert_eq!(
+            early_opened_count, 0,
+            "undelivered OPENED from closed session must be discarded and never appear after EXIT"
+        );
+
+        // Close sentinel cleanly.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "sentinel-probe-1",
+                "reason": "cleanup",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        // Reopen exact same terminalId and confirm fresh OPENED + output succeed.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "early-close-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "early-close-1" && v["type"] == "machine.terminal.opened" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("reopened early-close-1 must emit fresh OPENED");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "early-close-1",
+                "data": base64::engine::general_purpose::STANDARD.encode(b"printf 'REOPEN_EARLY_OK_99\\n'\n"),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut reopened_out = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "early-close-1" && v["type"] == "machine.terminal.output" {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(v["data"].as_str().unwrap())
+                        .unwrap();
+                    reopened_out.push_str(&String::from_utf8_lossy(&bytes));
+                    if reopened_out.contains("REOPEN_EARLY_OK_99") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reopened early-close-1 must deliver output");
+
+        let _ = shutdown_tx.send(true);
+        let outcome = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert!(matches!(outcome, ConnectedLoopOutcome::Shutdown));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ws_writer_discards_queued_resumed_opened_on_close_after_reattach() {
+        use base64::Engine as _;
+
+        let (loop_handle, mut ws, gate, terminal_manager, shutdown_tx, dir) =
+            spawn_pausable_ws_loop(Duration::from_millis(WS_SEND_TIMEOUT_MS)).await;
+        struct ShutdownOnDrop(watch::Sender<bool>);
+        impl Drop for ShutdownOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(true);
+            }
+        }
+        let _shutdown_guard = ShutdownOnDrop(shutdown_tx.clone());
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "resumable-early-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+                "resumable": true,
+                "ownerId": "u1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "resumable-early-1" && v["type"] == "machine.terminal.opened" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial resumable opened");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.detach",
+                "terminalId": "resumable-early-1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !terminal_manager.is_resumable_attached("resumable-early-1").await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resumable-early-1 detached");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "blocker-2",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "blocker-2" && v["type"] == "machine.terminal.opened" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("blocker-2 opened");
+
+        gate.pause();
+        let notified = gate.in_flush_wait.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let flood = base64::engine::general_purpose::STANDARD.encode(
+            b"while :; do printf 'BLOCKER2_FLOOD_0123456789\\n'; done\n",
+        );
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "blocker-2",
+                "data": flood,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), notified)
+            .await
+            .expect("ws_writer paused on blocker-2 output");
+
+        // Reattach resumable-early-1 while ws_writer is suspended -> resumed OPENED sits in pty_out_rx.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.attach",
+                "terminalId": "resumable-early-1",
+                "cols": 80,
+                "rows": 24,
+                "ownerId": "u1",
+                "afterSeq": 0,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.is_resumable_attached("resumable-early-1").await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resumable-early-1 reattached while stalled");
+
+        // Explicit close before resumed OPENED is dequeued.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "resumable-early-1",
+                "reason": "closed_before_attach_opened",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.active_count().await == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resumable-early-1 closed while stalled");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "blocker-2",
+                "reason": "done_blocking",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.active_count().await == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("blocker-2 closed");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "sentinel-probe-2",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if terminal_manager.is_session_active("sentinel-probe-2").await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("sentinel-probe-2 opened");
+
+        gate.resume();
+
+        let mut resumed_opened_count = 0usize;
+        let mut resumable_exit_reason: Option<String> = None;
+        let mut saw_sentinel_opened = false;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !saw_sentinel_opened || resumable_exit_reason.is_none() {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "resumable-early-1" {
+                    if v["type"] == "machine.terminal.opened" {
+                        resumed_opened_count += 1;
+                    } else if v["type"] == "machine.terminal.exit" {
+                        resumable_exit_reason = v["reason"].as_str().map(|s| s.to_string());
+                    }
+                } else if v["terminalId"] == "sentinel-probe-2"
+                    && v["type"] == "machine.terminal.opened"
+                {
+                    saw_sentinel_opened = true;
+                }
+            }
+        })
+        .await
+        .expect("resumable-early-1 exit and sentinel-probe-2 opened must arrive");
+
+        assert_eq!(
+            resumable_exit_reason.as_deref(),
+            Some("closed_before_attach_opened")
+        );
+        assert_eq!(
+            resumed_opened_count, 0,
+            "undelivered resumed OPENED must be discarded after close and never appear after EXIT"
+        );
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "sentinel-probe-2",
+                "reason": "cleanup",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        // Reopen the exact same terminalId and confirm fresh OPENED + output succeed.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "resumable-early-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+                "resumable": true,
+                "ownerId": "u1",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "resumable-early-1" && v["type"] == "machine.terminal.opened" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("reopened resumable-early-1 must emit fresh OPENED");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "resumable-early-1",
+                "data": base64::engine::general_purpose::STANDARD.encode(b"printf 'REATTACH_REOPEN_OK_55\\n'\n"),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut reopened_out = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["terminalId"] == "resumable-early-1"
+                    && v["type"] == "machine.terminal.output"
+                {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(v["data"].as_str().unwrap())
+                        .unwrap();
+                    reopened_out.push_str(&String::from_utf8_lossy(&bytes));
+                    if reopened_out.contains("REATTACH_REOPEN_OK_55") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reopened resumable-early-1 must deliver output");
 
         let _ = shutdown_tx.send(true);
         let outcome = tokio::time::timeout(Duration::from_secs(3), loop_handle)
