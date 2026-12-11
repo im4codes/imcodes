@@ -235,7 +235,7 @@ impl MachineTerminalManager {
 
     pub fn with_bound_user(bound_user: Option<String>) -> Self {
         let mut mgr = Self::new();
-        mgr.bound_user = bound_user.filter(|u| !u.is_empty());
+        mgr.bound_user = bound_user;
         mgr
     }
 
@@ -670,7 +670,23 @@ impl MachineTerminalManager {
         };
 
         #[cfg(unix)]
-        let cwd = effective_cwd_for_user(cwd, resolved_target_user.as_ref());
+        let cwd = match resolved_target_user.as_ref() {
+            Some(user) => match resolve_target_user_cwd(cwd, user) {
+                Ok(dir) => Some(dir),
+                Err((code, msg)) => {
+                    send_error(
+                        &outbound_tx,
+                        &auth_rx,
+                        Some(&terminal_id),
+                        request_id.as_deref(),
+                        code,
+                        Some(&msg),
+                    );
+                    return;
+                }
+            },
+            None => cwd,
+        };
 
         let mut resolved_shell = match cmd.get("shell") {
             None | Some(Value::Null) => {
@@ -1549,7 +1565,9 @@ struct UnixTargetUser {
     username: String,
     uid: libc::uid_t,
     gid: libc::gid_t,
+    supplementary_gids: Vec<libc::gid_t>,
     home_dir: String,
+    effective_home: String,
     login_shell: String,
 }
 
@@ -1564,11 +1582,185 @@ struct ShellSpec {
 }
 
 #[cfg(unix)]
-fn should_drop_privileges_for_bound_user(is_root: bool, bound_user: Option<&str>) -> Option<&str> {
-    if !is_root {
-        return None;
+fn validate_explicit_bound_user(raw: &str) -> Result<Option<&str>, (&'static str, String)> {
+    if raw == "root" {
+        return Ok(None);
     }
-    bound_user.filter(|u| !u.is_empty() && *u != "root")
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains('/')
+        || raw.contains(':')
+        || raw.chars().any(char::is_whitespace)
+    {
+        return Err((
+            "spawn_failed",
+            format!("invalid bound user name '{raw}'"),
+        ));
+    }
+    Ok(Some(raw))
+}
+
+#[cfg(unix)]
+fn validate_non_root_target_uid(
+    username: &str,
+    uid: libc::uid_t,
+) -> Result<(), (&'static str, String)> {
+    if uid == 0 {
+        return Err((
+            "spawn_failed",
+            format!("bound user '{username}' resolved to privileged uid 0"),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn resolve_supplementary_gids(
+    c_name: &std::ffi::CStr,
+    primary_gid: libc::gid_t,
+) -> Result<Vec<libc::gid_t>, (&'static str, String)> {
+    #[cfg(target_vendor = "apple")]
+    type GroupElem = libc::c_int;
+    #[cfg(not(target_vendor = "apple"))]
+    type GroupElem = libc::gid_t;
+
+    let mut ngroups: libc::c_int = 64;
+    let mut groups: Vec<GroupElem> = vec![0; ngroups as usize];
+    let rc = unsafe {
+        libc::getgrouplist(
+            c_name.as_ptr(),
+            primary_gid as GroupElem,
+            groups.as_mut_ptr(),
+            &mut ngroups,
+        )
+    };
+    if rc == -1 {
+        let needed = ngroups.max(0) as usize;
+        if needed == 0 || needed > 65_536 {
+            return Err((
+                "spawn_failed",
+                format!("failed to resolve supplementary groups (ngroups={ngroups})"),
+            ));
+        }
+        groups.resize(needed, 0);
+        let rc2 = unsafe {
+            libc::getgrouplist(
+                c_name.as_ptr(),
+                primary_gid as GroupElem,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if rc2 == -1 {
+            return Err((
+                "spawn_failed",
+                "getgrouplist failed resolving supplementary groups".to_string(),
+            ));
+        }
+    }
+    let count = ngroups.max(0).min(groups.len() as libc::c_int) as usize;
+    let mut resolved: Vec<libc::gid_t> = Vec::with_capacity(count.max(1));
+    resolved.push(primary_gid);
+    for &g in &groups[..count] {
+        let gid_val = g as libc::gid_t;
+        if !resolved.contains(&gid_val) {
+            resolved.push(gid_val);
+        }
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let max_groups = unsafe { libc::sysconf(libc::_SC_NGROUPS_MAX) };
+        let cap = if max_groups > 0 {
+            max_groups as usize
+        } else {
+            16
+        };
+        resolved.truncate(cap);
+    }
+    Ok(resolved)
+}
+
+#[cfg(unix)]
+fn unix_dir_mode_allows_enter(
+    meta: &std::fs::Metadata,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    supplementary_gids: &[libc::gid_t],
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !meta.is_dir() {
+        return false;
+    }
+    if uid == 0 {
+        return true;
+    }
+    let mode = meta.mode();
+    if meta.uid() == uid {
+        return (mode & 0o100) != 0;
+    }
+    if meta.gid() == gid || supplementary_gids.contains(&meta.gid()) {
+        return (mode & 0o010) != 0;
+    }
+    (mode & 0o001) != 0
+}
+
+#[cfg(unix)]
+fn unix_path_allows_enter(
+    path: &Path,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    supplementary_gids: &[libc::gid_t],
+) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    for ancestor in path.ancestors() {
+        let Ok(meta) = std::fs::metadata(ancestor) else {
+            return false;
+        };
+        if !unix_dir_mode_allows_enter(&meta, uid, gid, supplementary_gids) {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn resolve_user_accessible_home_with(
+    home_dir: &str,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    supplementary_gids: &[libc::gid_t],
+    fallbacks: &[std::path::PathBuf],
+) -> Result<String, (&'static str, String)> {
+    let trimmed = home_dir.trim();
+    if !trimmed.is_empty() && unix_path_allows_enter(Path::new(trimmed), uid, gid, supplementary_gids) {
+        return Ok(trimmed.to_string());
+    }
+    for candidate in fallbacks {
+        if unix_path_allows_enter(candidate, uid, gid, supplementary_gids) {
+            return Ok(candidate.to_string_lossy().into_owned());
+        }
+    }
+    Err((
+        "spawn_failed",
+        format!("bound user home directory '{home_dir}' and fallback directories are inaccessible"),
+    ))
+}
+
+#[cfg(unix)]
+fn resolve_user_accessible_home(
+    home_dir: &str,
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+    supplementary_gids: &[libc::gid_t],
+) -> Result<String, (&'static str, String)> {
+    let fallbacks = [
+        std::env::temp_dir(),
+        std::path::PathBuf::from("/tmp"),
+        std::path::PathBuf::from("/"),
+    ];
+    resolve_user_accessible_home_with(home_dir, uid, gid, supplementary_gids, &fallbacks)
 }
 
 #[cfg(unix)]
@@ -1618,6 +1810,8 @@ fn lookup_unix_user(username: &str) -> Result<UnixTargetUser, (&'static str, Str
             ));
         }
         let pw = unsafe { &*result };
+        validate_non_root_target_uid(username, pw.pw_uid)?;
+        let supplementary_gids = resolve_supplementary_gids(&c_name, pw.pw_gid)?;
         let home_dir = if pw.pw_dir.is_null() {
             String::new()
         } else {
@@ -1625,6 +1819,8 @@ fn lookup_unix_user(username: &str) -> Result<UnixTargetUser, (&'static str, Str
                 .to_string_lossy()
                 .into_owned()
         };
+        let effective_home =
+            resolve_user_accessible_home(&home_dir, pw.pw_uid, pw.pw_gid, &supplementary_gids)?;
         let login_shell = if pw.pw_shell.is_null() {
             String::new()
         } else {
@@ -1636,37 +1832,41 @@ fn lookup_unix_user(username: &str) -> Result<UnixTargetUser, (&'static str, Str
             username: username.to_string(),
             uid: pw.pw_uid,
             gid: pw.pw_gid,
+            supplementary_gids,
             home_dir,
+            effective_home,
             login_shell,
         });
     }
 }
 
 #[cfg(unix)]
-fn effective_cwd_for_user(
-    cwd: Option<String>,
-    target_user: Option<&UnixTargetUser>,
-) -> Option<String> {
-    cwd.or_else(|| {
-        target_user
-            .filter(|u| !u.home_dir.is_empty() && Path::new(&u.home_dir).is_dir())
-            .map(|u| u.home_dir.clone())
-    })
+fn resolve_target_user_cwd(
+    explicit_cwd: Option<String>,
+    target_user: &UnixTargetUser,
+) -> Result<String, (&'static str, String)> {
+    match explicit_cwd {
+        Some(dir) => Ok(dir),
+        None => resolve_user_accessible_home(
+            &target_user.home_dir,
+            target_user.uid,
+            target_user.gid,
+            &target_user.supplementary_gids,
+        ),
+    }
 }
 
 #[cfg(unix)]
 fn build_target_user_env<'a>(
     user: &'a UnixTargetUser,
     shell_executable: &'a str,
-) -> Vec<(&'static str, &'a str)> {
-    let mut vars = Vec::with_capacity(4);
-    if !user.home_dir.is_empty() {
-        vars.push(("HOME", user.home_dir.as_str()));
-    }
-    vars.push(("USER", user.username.as_str()));
-    vars.push(("LOGNAME", user.username.as_str()));
-    vars.push(("SHELL", shell_executable));
-    vars
+) -> [(&'static str, &'a str); 4] {
+    [
+        ("HOME", user.effective_home.as_str()),
+        ("USER", user.username.as_str()),
+        ("LOGNAME", user.username.as_str()),
+        ("SHELL", shell_executable),
+    ]
 }
 
 #[cfg(unix)]
@@ -1674,7 +1874,13 @@ fn resolve_bound_user_for_spawn_with(
     is_root: bool,
     bound_user: Option<&str>,
 ) -> Result<Option<UnixTargetUser>, (&'static str, String)> {
-    let Some(username) = should_drop_privileges_for_bound_user(is_root, bound_user) else {
+    if !is_root {
+        return Ok(None);
+    }
+    let Some(raw) = bound_user else {
+        return Ok(None);
+    };
+    let Some(username) = validate_explicit_bound_user(raw)? else {
         return Ok(None);
     };
     lookup_unix_user(username).map(Some)
@@ -2100,6 +2306,16 @@ mod platform_pty {
         cols: u16,
         rows: u16,
     ) -> Result<SpawnedPty, (&'static str, String)> {
+        spawn_inner(shell, cwd, cols, rows, false)
+    }
+
+    pub(super) fn spawn_inner(
+        shell: &ShellSpec,
+        cwd: Option<&str>,
+        cols: u16,
+        rows: u16,
+        force_pre_exec_chdir: bool,
+    ) -> Result<SpawnedPty, (&'static str, String)> {
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -2117,9 +2333,26 @@ mod platform_pty {
 
         let mut cmd = Command::new(&shell.executable);
         cmd.args(&shell.args);
-        if let Some(dir) = cwd {
-            cmd.current_dir(dir);
-        }
+        let pre_exec_cwd = if let Some(ref user) = shell.target_user {
+            let resolved_dir = super::resolve_target_user_cwd(cwd.map(str::to_string), user)?;
+            let c_dir = std::ffi::CString::new(resolved_dir).map_err(|_| {
+                ("spawn_failed", "invalid working directory".to_string())
+            })?;
+            Some(c_dir)
+        } else if force_pre_exec_chdir {
+            match cwd {
+                Some(dir) => Some(
+                    std::ffi::CString::new(dir)
+                        .map_err(|_| ("spawn_failed", "invalid working directory".to_string()))?,
+                ),
+                None => None,
+            }
+        } else {
+            if let Some(dir) = cwd {
+                cmd.current_dir(dir);
+            }
+            None
+        };
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::null());
         cmd.stderr(Stdio::null());
@@ -2129,16 +2362,10 @@ mod platform_pty {
             cmd.env("LANG", "C.UTF-8");
         }
         let drop_privs = if let Some(ref user) = shell.target_user {
-            for (k, v) in build_target_user_env(user, &shell.executable) {
+            for (k, v) in super::build_target_user_env(user, &shell.executable) {
                 cmd.env(k, v);
             }
-            let c_username = std::ffi::CString::new(user.username.as_str()).map_err(|_| {
-                (
-                    "spawn_failed",
-                    format!("invalid bound user name '{}'", user.username),
-                )
-            })?;
-            Some((c_username, user.uid, user.gid))
+            Some((user.uid, user.gid, user.supplementary_gids.clone()))
         } else {
             None
         };
@@ -2149,7 +2376,7 @@ mod platform_pty {
         let slave_fd_num = slave_fd.as_raw_fd();
         unsafe {
             cmd.pre_exec(move || {
-                if let Some((_, uid, gid)) = drop_privs.as_ref() {
+                if let Some((uid, gid, _)) = drop_privs.as_ref() {
                     if libc::fchown(slave_fd_num, *uid, *gid) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
@@ -2182,14 +2409,23 @@ mod platform_pty {
                         let _ = libc::close(fd);
                     }
                 }
-                if let Some((ref c_user, uid, gid)) = drop_privs {
-                    if libc::initgroups(c_user.as_ptr(), gid as _) == -1 {
+                if let Some((uid, gid, ref supplementary_gids)) = drop_privs {
+                    if libc::setgroups(
+                        supplementary_gids.len() as _,
+                        supplementary_gids.as_ptr(),
+                    ) == -1
+                    {
                         return Err(std::io::Error::last_os_error());
                     }
                     if libc::setgid(gid) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
                     if libc::setuid(uid) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(ref c_dir) = pre_exec_cwd {
+                    if libc::chdir(c_dir.as_ptr()) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
@@ -4464,25 +4700,54 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bound_user_privilege_drop_gate_and_shell_resolution_work() {
-        // Non-root processes never attempt setuid/initgroups even with boundUser set.
-        assert_eq!(should_drop_privileges_for_bound_user(false, Some("ai")), None);
-        assert_eq!(should_drop_privileges_for_bound_user(true, None), None);
-        assert_eq!(should_drop_privileges_for_bound_user(true, Some("")), None);
-        assert_eq!(should_drop_privileges_for_bound_user(true, Some("root")), None);
-        assert_eq!(should_drop_privileges_for_bound_user(true, Some("ai")), Some("ai"));
+        // Legacy None and explicit "root" keep root behavior; non-root processes never drop.
+        assert_eq!(
+            resolve_bound_user_for_spawn_with(false, Some("ai")).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_bound_user_for_spawn_with(false, Some("")).unwrap(),
+            None
+        );
+        assert_eq!(resolve_bound_user_for_spawn_with(true, None).unwrap(), None);
+        assert_eq!(
+            resolve_bound_user_for_spawn_with(true, Some("root")).unwrap(),
+            None
+        );
 
-        // Nonexistent bound user fails closed instead of falling back to root.
-        let missing = lookup_unix_user("imcodes_nonexistent_bound_user_999999");
-        assert!(missing.is_err());
-        assert_eq!(missing.unwrap_err().0, "spawn_failed");
+        // Explicit invalid/empty/nonexistent/uid-0 boundUser on root MUST fail closed with spawn_failed.
+        for bad in [
+            "",
+            "   ",
+            " ai",
+            "ai ",
+            "bad/user",
+            "user:0",
+            "user\0x",
+            "imcodes_nonexistent_bound_user_999999",
+        ] {
+            let err = resolve_bound_user_for_spawn_with(true, Some(bad)).unwrap_err();
+            assert_eq!(err.0, "spawn_failed", "expected spawn_failed for {bad:?}");
+        }
+        assert_eq!(
+            validate_non_root_target_uid("toor", 0).unwrap_err().0,
+            "spawn_failed"
+        );
 
-        // Resolve a real local user (e.g. current euid user) and verify shell resolution
-        // uses user's login_shell (or standard fallback) instead of parent SHELL.
+        // with_bound_user preserves explicit Some("") instead of erasing it to None.
+        assert_eq!(
+            MachineTerminalManager::with_bound_user(Some(String::new())).bound_user,
+            Some(String::new())
+        );
+
+        // Resolve shell & HOME/cwd handling across accessible, inaccessible, and missing home cases.
         let fake_target = UnixTargetUser {
             username: "ai".to_string(),
             uid: 1000,
             gid: 1000,
+            supplementary_gids: vec![1000, 27],
             home_dir: "/home/ai".to_string(),
+            effective_home: "/home/ai".to_string(),
             login_shell: "/bin/sh".to_string(),
         };
         let resolved_default = resolve_shell_spec_for_user("default", Some(&fake_target)).unwrap();
@@ -4493,7 +4758,9 @@ mod tests {
             username: "ai".to_string(),
             uid: 1000,
             gid: 1000,
+            supplementary_gids: vec![1000],
             home_dir: "/home/ai".to_string(),
+            effective_home: "/home/ai".to_string(),
             login_shell: "/nonexistent/custom/shell_xyz".to_string(),
         };
         let resolved_fallback =
@@ -4511,37 +4778,101 @@ mod tests {
             Some(&fake_missing_shell)
         );
 
-        let temp_home = std::env::temp_dir().join(format!(
+        use std::os::unix::fs::PermissionsExt;
+        let base_tmp = std::env::temp_dir().join(format!(
             "imcodes-bound-user-home-{}",
             std::process::id()
         ));
-        std::fs::create_dir_all(&temp_home).unwrap();
-        let temp_home_str = temp_home.to_string_lossy().into_owned();
-        let target_with_home = UnixTargetUser {
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let ok_home = base_tmp.join("ok-home");
+        let blocked_home = base_tmp.join("blocked-home");
+        let fallback_dir = base_tmp.join("safe-fallback");
+        std::fs::create_dir_all(&ok_home).unwrap();
+        std::fs::create_dir_all(&blocked_home).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+        std::fs::set_permissions(&base_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&ok_home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&blocked_home, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(&fallback_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ok_home_str = ok_home.to_string_lossy().into_owned();
+        let blocked_home_str = blocked_home.to_string_lossy().into_owned();
+        let fallback_str = fallback_dir.to_string_lossy().into_owned();
+
+        // Accessible home is chosen directly.
+        assert_eq!(
+            resolve_user_accessible_home_with(
+                &ok_home_str,
+                1000,
+                1000,
+                &[1000],
+                std::slice::from_ref(&fallback_dir),
+            )
+            .unwrap(),
+            ok_home_str
+        );
+        // Missing or inaccessible home falls back cleanly instead of inheriting root's HOME/cwd.
+        assert_eq!(
+            resolve_user_accessible_home_with(
+                "/nonexistent_imcodes_home_xyz",
+                1000,
+                1000,
+                &[1000],
+                std::slice::from_ref(&fallback_dir),
+            )
+            .unwrap(),
+            fallback_str
+        );
+        assert_eq!(
+            resolve_user_accessible_home_with(
+                "",
+                1000,
+                1000,
+                &[1000],
+                std::slice::from_ref(&fallback_dir),
+            )
+            .unwrap(),
+            fallback_str
+        );
+        assert_eq!(
+            resolve_user_accessible_home_with(
+                &blocked_home_str,
+                1000,
+                1000,
+                &[1000],
+                std::slice::from_ref(&fallback_dir),
+            )
+            .unwrap(),
+            fallback_str
+        );
+
+        let target_with_missing_home = UnixTargetUser {
             username: "ai".to_string(),
             uid: 1000,
             gid: 1000,
-            home_dir: temp_home_str.clone(),
+            supplementary_gids: vec![1000],
+            home_dir: "/nonexistent_imcodes_home_xyz".to_string(),
+            effective_home: fallback_str.clone(),
             login_shell: "/bin/bash".to_string(),
         };
+        let resolved_cwd = resolve_target_user_cwd(None, &target_with_missing_home).unwrap();
+        assert!(!resolved_cwd.is_empty());
+        assert_ne!(resolved_cwd, "/nonexistent_imcodes_home_xyz");
         assert_eq!(
-            effective_cwd_for_user(None, Some(&target_with_home)),
-            Some(temp_home_str.clone())
+            resolve_target_user_cwd(Some("/tmp".to_string()), &target_with_missing_home).unwrap(),
+            "/tmp"
         );
         assert_eq!(
-            effective_cwd_for_user(Some("/tmp".to_string()), Some(&target_with_home)),
-            Some("/tmp".to_string())
-        );
-        assert_eq!(
-            build_target_user_env(&target_with_home, "/bin/bash"),
-            vec![
-                ("HOME", temp_home_str.as_str()),
+            build_target_user_env(&target_with_missing_home, "/bin/bash"),
+            [
+                ("HOME", fallback_str.as_str()),
                 ("USER", "ai"),
                 ("LOGNAME", "ai"),
                 ("SHELL", "/bin/bash"),
             ]
         );
-        let _ = std::fs::remove_dir_all(&temp_home);
+        let _ = std::fs::set_permissions(&blocked_home, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 
     #[cfg(unix)]
@@ -4618,40 +4949,47 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn simulated_root_open_fails_closed_for_missing_user_and_resolves_valid_bound_user() {
-        // 1. Missing/invalid boundUser as root must fail closed with spawn_failed (never fall back to root).
-        let mut missing_mgr = MachineTerminalManager::with_bound_user(Some(
-            "imcodes_nonexistent_bound_user_999999".to_string(),
-        ));
-        missing_mgr.simulate_root = true;
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let (_auth_tx, auth_rx) = watch::channel(true);
-        let spawner_called = Arc::new(AtomicBool::new(false));
-        let spawner_called_ref = Arc::clone(&spawner_called);
-        missing_mgr
-            .open_with_spawner(
-                json!({
-                    "type": "machine.terminal.open",
-                    "terminalId": "missing-user-term",
-                    "cols": 80,
-                    "rows": 24,
-                }),
-                tx,
-                auth_rx,
-                Box::new(move |_, _, _, _| {
-                    spawner_called_ref.store(true, Ordering::SeqCst);
-                    Err(("spawn_failed", "should never be called".to_string()))
-                }),
-            )
+    async fn simulated_root_open_fails_closed_for_invalid_or_missing_user_and_resolves_valid_bound_user() {
+        // 1. Explicit invalid/empty/nonexistent boundUser as root must fail closed with spawn_failed.
+        for bad_user in [
+            "",
+            "   ",
+            "bad/user",
+            "imcodes_nonexistent_bound_user_999999",
+        ] {
+            let mut missing_mgr =
+                MachineTerminalManager::with_bound_user(Some(bad_user.to_string()));
+            missing_mgr.simulate_root = true;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_auth_tx, auth_rx) = watch::channel(true);
+            let spawner_called = Arc::new(AtomicBool::new(false));
+            let spawner_called_ref = Arc::clone(&spawner_called);
+            let tid = format!("bad-user-{}", bad_user.len());
+            missing_mgr
+                .open_with_spawner(
+                    json!({
+                        "type": "machine.terminal.open",
+                        "terminalId": tid,
+                        "cols": 80,
+                        "rows": 24,
+                    }),
+                    tx,
+                    auth_rx,
+                    Box::new(move |_, _, _, _| {
+                        spawner_called_ref.store(true, Ordering::SeqCst);
+                        Err(("spawn_failed", "should never be called".to_string()))
+                    }),
+                )
+                .await;
+            let err = recv_until(&mut rx, |m| {
+                m["type"] == "machine.terminal.error" && m["terminalId"] == tid
+            })
             .await;
-        let err = recv_until(&mut rx, |m| {
-            m["type"] == "machine.terminal.error" && m["terminalId"] == "missing-user-term"
-        })
-        .await;
-        assert_eq!(err["code"], "spawn_failed");
-        assert!(!spawner_called.load(Ordering::SeqCst));
+            assert_eq!(err["code"], "spawn_failed", "failed for {bad_user:?}");
+            assert!(!spawner_called.load(Ordering::SeqCst));
+        }
 
-        // 2. Valid non-root user resolved via getpwnam_r sets target_user, login shell, and home cwd.
+        // 2. Valid non-root user resolved via getpwnam_r + getgrouplist sets target_user, groups, and cwd.
         let current_euid = unsafe { libc::geteuid() };
         let pw_ptr = unsafe { libc::getpwuid(current_euid) };
         if !pw_ptr.is_null() {
@@ -4661,6 +4999,10 @@ mod tests {
                 .to_string();
             if username != "root" {
                 let expected = lookup_unix_user(&username).unwrap();
+                assert!(
+                    expected.supplementary_gids.contains(&expected.gid),
+                    "supplementary_gids must include primary gid"
+                );
                 let mut valid_mgr = MachineTerminalManager::with_bound_user(Some(username.clone()));
                 valid_mgr.simulate_root = true;
                 let (tx, mut rx) = mpsc::unbounded_channel();
@@ -4678,11 +5020,7 @@ mod tests {
                         auth_rx,
                         Box::new(move |spec, cwd, _, _| {
                             assert_eq!(spec.target_user.as_ref(), Some(&expected_clone));
-                            if !expected_clone.home_dir.is_empty()
-                                && Path::new(&expected_clone.home_dir).is_dir()
-                            {
-                                assert_eq!(cwd, Some(expected_clone.home_dir.as_str()));
-                            }
+                            assert_eq!(cwd, Some(expected_clone.effective_home.as_str()));
                             let (r_tx, r_rx) = mpsc::channel::<Vec<u8>>(1);
                             drop(r_tx);
                             struct ImmediateReader(mpsc::Receiver<Vec<u8>>);
@@ -4725,5 +5063,152 @@ mod tests {
                 assert_eq!(opened["type"], "machine.terminal.opened");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_pty_post_exec_chdir_and_privileged_bound_user_spawn_work() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base_tmp = std::env::temp_dir().join(format!(
+            "imcodes-pty-cwd-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base_tmp);
+        let ok_dir = base_tmp.join("ok");
+        let denied_dir = base_tmp.join("denied");
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        std::fs::create_dir_all(&denied_dir).unwrap();
+        std::fs::set_permissions(&base_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&ok_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&denied_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let shell = ShellSpec {
+            executable: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "pwd".to_string()],
+            label: "sh".to_string(),
+            env: Vec::new(),
+            target_user: None,
+        };
+
+        // Accessible cwd succeeds through pre_exec chdir.
+        let mut spawned =
+            platform_pty::spawn_inner(&shell, ok_dir.to_str(), 80, 24, true).unwrap();
+        let mut reader = spawned.reader.take().unwrap();
+        let mut waiter = spawned.waiter.take().unwrap();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            let exit = waiter.wait();
+            (String::from_utf8_lossy(&buf).into_owned(), exit)
+        })
+        .await
+        .unwrap();
+        assert_eq!(out.1.exit_code, Some(0));
+        let canonical_ok = std::fs::canonicalize(&ok_dir).unwrap();
+        assert!(
+            out.0.contains(&canonical_ok.to_string_lossy().into_owned())
+                || out.0.contains(&ok_dir.to_string_lossy().into_owned()),
+            "expected pwd output containing ok_dir, got {:?}",
+            out.0
+        );
+
+        // Inaccessible dir must fail closed inside pre_exec chdir on non-root processes.
+        if unsafe { libc::geteuid() } != 0 {
+            let err = platform_pty::spawn_inner(&shell, denied_dir.to_str(), 80, 24, true);
+            assert!(err.is_err());
+            assert_eq!(err.err().unwrap().0, "spawn_failed");
+        } else {
+            // If running in a privileged root test container, verify real root -> bound_user drop.
+            let candidate = ["nobody", "daemon"]
+                .into_iter()
+                .find_map(|u| lookup_unix_user(u).ok());
+            if let Some(target) = candidate {
+                let err = platform_pty::spawn(
+                    &ShellSpec {
+                        executable: "/bin/sh".to_string(),
+                        args: vec!["-c".to_string(), "id".to_string()],
+                        label: "sh".to_string(),
+                        env: Vec::new(),
+                        target_user: Some(target.clone()),
+                    },
+                    denied_dir.to_str(),
+                    80,
+                    24,
+                );
+                // 0o000 directory fails chdir after dropping to non-root uid.
+                assert!(err.is_err());
+                assert_eq!(err.err().unwrap().0, "spawn_failed");
+
+                let mgr = MachineTerminalManager::with_bound_user(Some(target.username.clone()));
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let (_auth_tx, auth_rx) = watch::channel(true);
+                mgr.dispatch(
+                    "machine.terminal.open",
+                    json!({
+                        "type": "machine.terminal.open",
+                        "terminalId": "priv-drop-e2e",
+                        "cols": 80,
+                        "rows": 24,
+                        "shell": "sh",
+                    }),
+                    tx.clone(),
+                    auth_rx.clone(),
+                )
+                .await;
+                let opened = recv_until(&mut rx, |m| {
+                    m["type"] == "machine.terminal.opened" && m["terminalId"] == "priv-drop-e2e"
+                })
+                .await;
+                assert_eq!(opened["type"], "machine.terminal.opened");
+
+                let cmd_str = "id -u; id -g; id -G; stat -c '%u:%g' \"$(tty)\"; printf '%s|%s\\n' \"$HOME\" \"$USER\"; exit 0\n";
+                let encoded = BASE64.encode(cmd_str.as_bytes());
+                mgr.dispatch(
+                    "machine.terminal.input",
+                    json!({
+                        "type": "machine.terminal.input",
+                        "terminalId": "priv-drop-e2e",
+                        "data": encoded,
+                    }),
+                    tx.clone(),
+                    auth_rx.clone(),
+                )
+                .await;
+
+                let mut collected = String::new();
+                let mut exit_code = None;
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while exit_code.is_none() {
+                    let msg = tokio::time::timeout_at(deadline, rx.recv())
+                        .await
+                        .expect("timed out waiting for priv-drop PTY exit")
+                        .expect("rx closed");
+                    if msg["type"] == "machine.terminal.output"
+                        && msg["terminalId"] == "priv-drop-e2e"
+                    {
+                        if let Some(d) = msg["data"].as_str() {
+                            if let Ok(raw) = BASE64.decode(d) {
+                                collected.push_str(&String::from_utf8_lossy(&raw));
+                            }
+                        }
+                    } else if msg["type"] == "machine.terminal.exit"
+                        && msg["terminalId"] == "priv-drop-e2e"
+                    {
+                        exit_code = msg["exitCode"].as_i64();
+                    }
+                }
+                assert_eq!(exit_code, Some(0), "output: {collected}");
+                assert!(collected.contains(&format!("{}", target.uid)), "output: {collected}");
+                assert!(collected.contains(&format!("{}:{}", target.uid, target.gid)), "output: {collected}");
+                assert!(
+                    collected.contains(&format!("{}|{}", target.effective_home, target.username)),
+                    "output: {collected}"
+                );
+            }
+        }
+
+        let _ = std::fs::set_permissions(&denied_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&base_tmp);
     }
 }
