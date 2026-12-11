@@ -1922,6 +1922,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [mobileServerMenuTab, setMobileServerMenuTab] = useState<MobileServerMenuTab>('servers');
   const [showMobileFileBrowser, setShowMobileFileBrowser] = useState(false);
   const [showCloudDocs, setShowCloudDocs] = useState(false);
+  const [cloudDocsPreviewActive, setCloudDocsPreviewActive] = useState(false);
   const [showTaskMode, setShowTaskMode] = useState(() =>
     readInitialTaskModeOpen({ isSharedRoute: Boolean(initialHashStateRef.current.sharedEntryId) }),
   );
@@ -2015,7 +2016,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   const [cloudDocsRequest, setCloudDocsRequest] = useState<{ docId: string; seq: number } | null>(null);
   const cloudDocsRequestSeqRef = useRef(0);
   useEffect(() => {
-    if (!showCloudDocs) setCloudDocsRequest(null);
+    if (!showCloudDocs) {
+      setCloudDocsRequest(null);
+      setCloudDocsPreviewActive(false);
+    }
   }, [showCloudDocs]);
   const [desktopCloudDocsMaximized, setDesktopCloudDocsMaximized] = useState(false);
   const [cloudDocsGeometryRequest, setCloudDocsGeometryRequest] = useState<{
@@ -19294,6 +19298,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           getMaximizeBounds={getDesktopMaximizeBounds}
           desktopLayoutCapable={desktopLayoutCapable}
           geometryRequest={cloudDocsGeometryRequest}
+          hideTitleBar={isMobile && cloudDocsPreviewActive}
         >
           <CloudDocsPanel
             docRequest={cloudDocsRequest}
@@ -19302,6 +19307,8 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             onRemoteDesktopClick={handleOpenRemoteDesktopRef}
             companionAccounts={companionAccounts}
             primaryAccount={auth && primaryAccountBadge ? { userId: auth.userId, badge: primaryAccountBadge } : null}
+            onPreviewActiveChange={setCloudDocsPreviewActive}
+            onCloseMobilePanel={isMobile ? () => setShowCloudDocs(false) : undefined}
           />
         </FloatingPanel>
       )}

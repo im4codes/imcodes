@@ -5450,6 +5450,7 @@ export interface OnlyOfficeConfigResponse {
   wopiAccessToken?: string;
   wopiAccessTokenTtl?: number;
   collaboraUrl?: string;
+  collaboraUiDefaults?: string;
   editorSessionKey?: string;
   editorSessionToken?: string;
   editorRoomId?: string;

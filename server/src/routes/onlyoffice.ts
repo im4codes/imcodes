@@ -73,6 +73,7 @@ export {
 };
 import { PayloadTooLargeError, readResponseBytesBounded, readStreamBytesBounded } from '../util/bounded-stream.js';
 import {
+  COLLABORA_MOBILE_UI_DEFAULTS,
   buildCollaboraEditorUrl,
   buildWopiServerFileId,
   convertViaCollabora,
@@ -1930,6 +1931,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
       wopiSrc,
       lang: c.req.query('lang') || 'en',
       mobile: isMobile,
+      mode: resolvedMode,
     });
 
     return c.json({
@@ -1949,6 +1951,7 @@ onlyofficeRoutes.get('/server/:id/onlyoffice/config', async (c): Promise<Respons
       wopiAccessToken,
       wopiAccessTokenTtl,
       collaboraUrl,
+      ...(isMobile ? { collaboraUiDefaults: COLLABORA_MOBILE_UI_DEFAULTS } : {}),
       editorSessionKey: fileId,
     });
   }

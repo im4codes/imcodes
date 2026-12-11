@@ -18,6 +18,8 @@ import { buildCloudDocBytesFromContent } from '../src/services/cloud-doc-content
 import type { CloudDocRow, RecentDocumentRow } from '../src/db/cloud-docs.js';
 import {
   clearCollaboraDiscoveryCache,
+  COLLABORA_MOBILE_UI_DEFAULTS,
+  buildCollaboraEditorUrl,
   getCollaboraDiscoveryActionUrl,
   parseCollaboraDiscoveryXml,
   resolveCollaboraUrls,
@@ -2399,6 +2401,148 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
       });
     } finally {
       __setLoadedEnterpriseServerPluginForTests(null);
+    }
+  });
+
+  it('builds mobile Collabora editor URLs with official ui_defaults & imcodes_mobile=1 while preserving read-only permissions', async () => {
+    const mobileEditUrl = new URL(buildCollaboraEditorUrl(
+      'https://im.example.com/collabora/browser/deadbeef/cool.html?permission=readonly',
+      { wopiSrc: 'https://im.example.com/api/wopi/files/cd_123', lang: 'zh-CN', mobile: true, mode: 'edit' },
+    ));
+    expect(mobileEditUrl.searchParams.has('ui')).toBe(false);
+    expect(mobileEditUrl.searchParams.get('ui_defaults')).toBe(COLLABORA_MOBILE_UI_DEFAULTS);
+    expect(mobileEditUrl.searchParams.get('imcodes_mobile')).toBe('1');
+    expect(mobileEditUrl.searchParams.get('permission')).toBeNull();
+    expect(mobileEditUrl.searchParams.get('lang')).toBe('zh-CN');
+
+    const mobileViewUrl = new URL(buildCollaboraEditorUrl(
+      'https://im.example.com/collabora/browser/deadbeef/cool.html',
+      { wopiSrc: 'https://im.example.com/api/wopi/files/cd_123', lang: 'en', mobile: true, mode: 'view' },
+    ));
+    expect(mobileViewUrl.searchParams.get('ui_defaults')).toBe(COLLABORA_MOBILE_UI_DEFAULTS);
+    expect(mobileViewUrl.searchParams.get('imcodes_mobile')).toBe('1');
+    expect(mobileViewUrl.searchParams.get('permission')).toBe('readonly');
+
+    const desktopEditUrl = new URL(buildCollaboraEditorUrl(
+      'https://im.example.com/collabora/browser/deadbeef/cool.html',
+      { wopiSrc: 'https://im.example.com/api/wopi/files/cd_123', lang: 'en', mobile: false, mode: 'edit' },
+    ));
+    expect(desktopEditUrl.searchParams.has('ui_defaults')).toBe(false);
+    expect(desktopEditUrl.searchParams.has('imcodes_mobile')).toBe(false);
+    expect(desktopEditUrl.searchParams.has('ui')).toBe(false);
+
+    // Real WOPI config + CheckFileInfo integration: editor gets writable mobile config; viewer stays strictly read-only
+    const { db, docs, cloudShares } = createWopiTestDb();
+    const tmpStorageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'imcodes-wopi-mobile-'));
+    try {
+      const storage = new LocalCloudDocStorage(tmpStorageDir);
+      const initWrite = await storage.write(
+        'owner-1/cd_mobile_v1',
+        await buildCloudDocBytesFromContent('.docx', 'Mobile doc body'),
+      );
+    docs.set('cd_mobile', {
+      id: 'cd_mobile',
+      user_id: 'owner-1',
+      folder_id: null,
+      name: 'Mobile.docx',
+      ext: '.docx',
+      mime_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      size_bytes: initWrite.sizeBytes,
+      content_sha256: initWrite.sha256,
+      storage_key: 'owner-1/cd_mobile_v1',
+      doc_version: 1,
+      ai_index_mode: 'auto',
+      ai_summary: null,
+      ai_summary_source: null,
+      created_at: 1000,
+      updated_at: 1000,
+      last_opened_at: null,
+    });
+    cloudShares.set('share-bob-ro', {
+      id: 'share-bob-ro',
+      target_kind: 'doc',
+      target_id: 'cd_mobile',
+      share_mode: 'user',
+      target_user_id: 'user-bob',
+      target_team_id: null,
+      role: 'viewer',
+      allow_download: false,
+      revoked_at: null,
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(UPSTREAM_DISCOVERY_XML, { status: 200 })));
+    const app = buildApp(makeEnv(db, tmpStorageDir), { cloudDocStorage: storage });
+
+    const ownerEditRes = await app.request('/api/cloud-docs/cd_mobile/onlyoffice/config?mode=edit&mobile=1&lang=zh-CN', {
+      headers: { Authorization: bearer('owner-1') },
+    });
+    expect(ownerEditRes.status).toBe(200);
+    const ownerCfg = await ownerEditRes.json() as {
+      mode: string;
+      collaboraUrl: string;
+      collaboraUiDefaults?: string;
+      wopiAccessToken: string;
+    };
+    expect(ownerCfg.mode).toBe('edit');
+    expect(ownerCfg.collaboraUiDefaults).toBe(COLLABORA_MOBILE_UI_DEFAULTS);
+    const parsedOwnerUrl = new URL(ownerCfg.collaboraUrl);
+    expect(parsedOwnerUrl.searchParams.get('ui_defaults')).toBe(COLLABORA_MOBILE_UI_DEFAULTS);
+    expect(parsedOwnerUrl.searchParams.get('imcodes_mobile')).toBe('1');
+    expect(parsedOwnerUrl.searchParams.get('permission')).toBeNull();
+
+    const ownerInfoRes = await app.request(
+      `/api/wopi/files/cd_cd_mobile?access_token=${encodeURIComponent(ownerCfg.wopiAccessToken)}`,
+    );
+    expect(ownerInfoRes.status).toBe(200);
+    expect(await ownerInfoRes.json()).toMatchObject({
+      UserCanWrite: true,
+      ReadOnly: false,
+      HideSaveOption: false,
+    });
+
+    // Read-only collaborator cannot bypass UserCanWrite=false or permission=readonly even when requesting mode=edit&mobile=1
+    const viewerRes = await app.request('/api/cloud-docs/cd_mobile/onlyoffice/config?mode=edit&mobile=1', {
+      headers: { Authorization: bearer('user-bob') },
+    });
+    expect(viewerRes.status).toBe(200);
+    const viewerCfg = await viewerRes.json() as {
+      mode: string;
+      collaboraUrl: string;
+      wopiAccessToken: string;
+    };
+    expect(viewerCfg.mode).toBe('view');
+    const parsedViewerUrl = new URL(viewerCfg.collaboraUrl);
+    expect(parsedViewerUrl.searchParams.get('permission')).toBe('readonly');
+    expect(parsedViewerUrl.searchParams.get('ui_defaults')).toBe(COLLABORA_MOBILE_UI_DEFAULTS);
+
+    const viewerInfoRes = await app.request(
+      `/api/wopi/files/cd_cd_mobile?access_token=${encodeURIComponent(viewerCfg.wopiAccessToken)}`,
+    );
+    expect(viewerInfoRes.status).toBe(200);
+    expect(await viewerInfoRes.json()).toMatchObject({
+      UserCanWrite: false,
+      ReadOnly: true,
+      HideSaveOption: true,
+      HideExportOption: true,
+      HidePrintOption: true,
+    });
+
+    // Server-file mobile Collabora config emits ui_defaults & imcodes_mobile=1 too
+    const srvRes = await app.request('/api/server/srv-1/onlyoffice/config?path=%2Ftmp%2Freport.docx&mode=edit&mobile=1', {
+      headers: { Authorization: bearer('owner-1') },
+    });
+    expect(srvRes.status).toBe(200);
+    const srvCfg = await srvRes.json() as {
+      collaboraUrl: string;
+      collaboraUiDefaults?: string;
+    };
+    expect(srvCfg.collaboraUiDefaults).toBe(COLLABORA_MOBILE_UI_DEFAULTS);
+    const parsedSrvUrl = new URL(srvCfg.collaboraUrl);
+    expect(parsedSrvUrl.searchParams.get('ui_defaults')).toBe(COLLABORA_MOBILE_UI_DEFAULTS);
+    expect(parsedSrvUrl.searchParams.get('imcodes_mobile')).toBe('1');
+    expect(parsedSrvUrl.searchParams.get('permission')).toBeNull();
+    } finally {
+      fs.rmSync(tmpStorageDir, { recursive: true, force: true });
     }
   });
 });

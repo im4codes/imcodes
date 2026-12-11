@@ -417,12 +417,16 @@ export function rewriteCollaboraActionUrl(
   return `${pub.origin}${finalPath}${search}`;
 }
 
+export const COLLABORA_MOBILE_UI_DEFAULTS =
+  'UIMode=compact;TextRuler=false;TextSidebar=false;SpreadsheetSidebar=false;PresentationSidebar=false;TextStatusbar=false;SpreadsheetStatusbar=false;PresentationStatusbar=false';
+
 export function buildCollaboraEditorUrl(
   actionUrl: string,
   params: {
     wopiSrc: string;
     lang?: string;
     mobile?: boolean;
+    mode?: 'view' | 'edit';
   },
 ): string {
   const url = new URL(actionUrl);
@@ -430,8 +434,15 @@ export function buildCollaboraEditorUrl(
   if (params.lang?.trim()) {
     url.searchParams.set('lang', params.lang.trim());
   }
+  if (params.mode === 'edit') {
+    url.searchParams.delete('permission');
+  } else if (params.mode === 'view' && !url.searchParams.has('permission')) {
+    url.searchParams.set('permission', 'readonly');
+  }
   if (params.mobile) {
-    url.searchParams.set('ui', 'compact');
+    url.searchParams.delete('ui');
+    url.searchParams.set('ui_defaults', COLLABORA_MOBILE_UI_DEFAULTS);
+    url.searchParams.set('imcodes_mobile', '1');
   }
   return url.toString();
 }

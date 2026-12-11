@@ -52,3 +52,61 @@
 .cool-annotation-watermark {
 	display: none !important;
 }
+
+/* 4. Mobile / narrow-viewport UX & tablet-compact layout overrides (<= 768px) */
+@media (max-width: 768px) {
+	/* Hide redundant back/close controls inside embedded iframe (IM.codes shell owns navigation) */
+	#toolbar-mobile-back,
+	#closebuttonwrapper,
+	#document-title-bar,
+	#document-titlebar,
+	#document-name-input {
+		display: none !important;
+	}
+
+	/* Keep tablet-compact top toolbar in a single horizontally scrollable row with comfortable hit targets */
+	#toolbar-wrapper,
+	nav.main-nav {
+		min-height: 36px !important;
+	}
+
+	#toolbar-up,
+	.main-nav .toolbar {
+		display: flex !important;
+		flex-wrap: nowrap !important;
+		align-items: center !important;
+		overflow-x: auto !important;
+		overflow-y: hidden !important;
+		-webkit-overflow-scrolling: touch;
+		scrollbar-width: none;
+		min-height: 36px !important;
+		padding: 2px 4px !important;
+	}
+
+	#toolbar-up::-webkit-scrollbar,
+	.main-nav .toolbar::-webkit-scrollbar {
+		display: none;
+	}
+
+	#toolbar-up .w2ui-tb-button,
+	#toolbar-up .unobutton {
+		min-width: 30px;
+		min-height: 30px;
+	}
+
+	/* Minimize dead surrounding canvas padding on narrow Writer/document viewports */
+	#document-container,
+	.leaflet-container {
+		padding: 0 !important;
+		margin: 0 !important;
+	}
+
+	/* Bottom formatting bar & mobile wizard safe-area clearance above virtual keyboard / Home Indicator */
+	#toolbar-down {
+		padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+	}
+
+	.ui-header.level-1.mobile-wizard {
+		min-height: 36px;
+	}
+}

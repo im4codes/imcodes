@@ -24,12 +24,42 @@ var brandProductURL = '';
 var brandProductFAQURL = '';
 
 (function() {
+	var isMobileRequested = false;
+	try {
+		var search = typeof window !== 'undefined' && window.location ? window.location.search : '';
+		if (search && typeof URLSearchParams === 'function') {
+			isMobileRequested = new URLSearchParams(search).get('imcodes_mobile') === '1';
+		}
+	} catch (e) {
+		// ignore
+	}
+
+	var isSmallScreenMobile = false;
+	try {
+		if (typeof window !== 'undefined' && window.mode && typeof window.mode.isSmallScreenDevice === 'function') {
+			isSmallScreenMobile = Boolean(window.mode.isSmallScreenDevice());
+		}
+		if (!isSmallScreenMobile && typeof window !== 'undefined' && window.L && window.L.Browser && window.L.Browser.mobile) {
+			var vw = window.innerWidth || (window.screen && window.screen.width) || 0;
+			if (vw > 0 && vw <= 768) {
+				isSmallScreenMobile = true;
+			}
+		}
+	} catch (e) {
+		// ignore
+	}
+
+	var shouldUseTabletCompact = isMobileRequested || isSmallScreenMobile;
+
 	// 1. Update initial-variables dataset in DOM if present
 	try {
 		var initVars = document.getElementById('initial-variables');
 		if (initVars && initVars.dataset) {
 			initVars.dataset.autoShowWelcome = 'false';
 			initVars.dataset.enableWelcomeMessage = 'false';
+			if (shouldUseTabletCompact) {
+				initVars.dataset.userInterfaceMode = 'classic';
+			}
 		}
 	} catch (e) {
 		// ignore
@@ -39,7 +69,26 @@ var brandProductFAQURL = '';
 	window.autoShowWelcome = false;
 	window.enableWelcomeMessage = false;
 
-	// 3. Viewport capture & restore bridge for seamless double-buffered reloads
+	// 3. On mobile/narrow viewports, override Collabora's phone-only crippled UI mode
+	//    between sync global.js and deferred bundle.js so Collabora boots in tablet+compact mode
+	//    while preserving L.Browser.mobile touch scrolling, caret selection, and visualViewport.
+	if (shouldUseTabletCompact && typeof window !== 'undefined') {
+		if (!window.mode || typeof window.mode !== 'object') {
+			window.mode = {};
+		}
+		window.mode.isSmallScreenDevice = function() { return false; };
+		window.mode.isTablet = function() { return true; };
+		window.mode.getDeviceFormFactor = function() { return 'tablet'; };
+		try {
+			if (document && document.documentElement && document.documentElement.classList) {
+				document.documentElement.classList.add('imcodes-collabora-mobile');
+			}
+		} catch (e) {
+			// ignore
+		}
+	}
+
+	// 4. Viewport capture & restore bridge for seamless double-buffered reloads
 	if (window.__imcodesViewportBridgeInstalled) return;
 	window.__imcodesViewportBridgeInstalled = true;
 

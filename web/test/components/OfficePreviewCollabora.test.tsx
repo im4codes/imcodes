@@ -2,7 +2,13 @@
  * @vitest-environment jsdom
  */
 import { cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -361,5 +367,306 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
 
     await prewarmOnlyOfficeComponents();
     expect(appendSpy).not.toHaveBeenCalled();
+  });
+
+  it('posts ui_defaults hidden input on mobile Collabora WOPI form, dispatches fit-width zoom & UIMode on Document_Loaded, and supports hideToolbarOnMobile', async () => {
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const origInnerWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 375 });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: (q: string) => ({
+        matches: q.includes('max-width: 768px'),
+        media: q,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+
+    try {
+      const configPayload = {
+        enabled: true,
+        engine: 'collabora',
+        role: 'editor',
+        allowDownload: true,
+        mode: 'edit',
+        publicUrl: 'https://im.example.com/collabora',
+        fileType: 'docx',
+        documentType: 'word',
+        wopiSrc: 'https://im.example.com/api/wopi/files/cd_mobile_doc',
+        wopiAccessToken: 'tok_mobile',
+        wopiAccessTokenTtl: Date.now() + 3600_000,
+        collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=test&imcodes_mobile=1',
+        collaboraUiDefaults: 'UIMode=compact;TextRuler=false;TextSidebar=false;',
+      };
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json(configPayload)));
+
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const controlsSpy = vi.fn();
+      const { getByTestId, queryByTestId, unmount } = render(
+        <OfficePreview
+          cloudDocId="cd_mobile_doc"
+          path="Mobile.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          initialMode="edit"
+          hideToolbarOnMobile
+          onEmbeddedControlsStateChange={controlsSpy}
+        />,
+      );
+
+      const iframe = await waitFor(() => getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+      const form = getByTestId('collabora-wopi-form') as HTMLFormElement;
+      const uiDefaultsInput = form.querySelector('input[name="ui_defaults"]') as HTMLInputElement;
+      expect(uiDefaultsInput).toBeTruthy();
+      expect(uiDefaultsInput.value).toBe('UIMode=compact;TextRuler=false;TextSidebar=false;');
+
+      // Toolbar suppressed on mobile when hosted inside unified CloudDocs header
+      expect(queryByTestId('onlyoffice-toolbar')).toBeNull();
+      await waitFor(() => expect(controlsSpy).toHaveBeenCalledWith(expect.objectContaining({
+        canEdit: true,
+        mode: 'edit',
+        engine: 'collabora',
+        isFullscreen: false,
+      })));
+
+      await waitFor(() => expect(submitSpy).toHaveBeenCalled());
+      const posted: Array<{ MessageId: string; Values?: Record<string, unknown> }> = [];
+      const fakeFrameWindow = {
+        postMessage: (msg: string) => {
+          posted.push(JSON.parse(msg));
+        },
+      } as unknown as Window;
+      Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeFrameWindow });
+
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'https://im.example.com',
+        source: fakeFrameWindow,
+        data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+      }));
+
+      expect(posted.map((m) => m.MessageId)).toEqual([
+        'Host_PostmessageReady',
+        'Action_ChangeUIMode',
+        'Send_UNO_Command',
+      ]);
+      expect(posted[1]?.Values).toEqual({ Mode: 'classic' });
+      expect(posted[2]?.Values).toEqual({
+        Command: '.uno:Zoom',
+        Args: {
+          'Zoom.Type': { type: 'short', value: 2 },
+          'Zoom.Value': { type: 'long', value: 100 },
+        },
+      });
+      unmount();
+
+      // Calc (.xlsx) on mobile does NOT auto-dispatch Writer Page-Width zoom
+      const xlsxConfig = {
+        ...configPayload,
+        fileType: 'xlsx',
+        documentType: 'cell',
+        mode: 'view',
+      };
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json(xlsxConfig)));
+      const calcView = render(
+        <OfficePreview
+          cloudDocId="cd_mobile_xlsx"
+          path="Sheet.xlsx"
+          mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        />,
+      );
+      const calcIframe = await waitFor(() => calcView.getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+      await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(2));
+      const calcPosted: Array<{ MessageId: string }> = [];
+      const calcFrameWin = {
+        postMessage: (msg: string) => { calcPosted.push(JSON.parse(msg)); },
+      } as unknown as Window;
+      Object.defineProperty(calcIframe, 'contentWindow', { configurable: true, value: calcFrameWin });
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'https://im.example.com',
+        source: calcFrameWin,
+        data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+      }));
+      expect(calcPosted.map((m) => m.MessageId)).toEqual(['Host_PostmessageReady']);
+      calcView.unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
+    }
+  });
+
+  it('overrides Collabora window.mode to tablet+compact in branding-custom.js on mobile without touching desktop, and keeps mobile CSS overrides valid', () => {
+    const brandingJs = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.js'), 'utf8');
+    const brandingCss = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.css'), 'utf8');
+
+    const runBrandingScript = (opts: { search: string; innerWidth: number; isSmallScreen: boolean; browserMobile: boolean }) => {
+      const initVars = { dataset: {} as Record<string, string> };
+      const addedClasses: string[] = [];
+      const origSmall = () => opts.isSmallScreen;
+      const origTablet = () => false;
+      const origFormFactor = () => (opts.isSmallScreen ? 'mobile' : 'desktop');
+      const win: Record<string, unknown> = {
+        location: { search: opts.search },
+        innerWidth: opts.innerWidth,
+        screen: { width: opts.innerWidth },
+        L: { Browser: { mobile: opts.browserMobile } },
+        mode: {
+          isSmallScreenDevice: origSmall,
+          isTablet: origTablet,
+          getDeviceFormFactor: origFormFactor,
+        },
+      };
+      const ctx = {
+        window: win,
+        URLSearchParams,
+        document: {
+          getElementById: (id: string) => (id === 'initial-variables' ? initVars : null),
+          documentElement: { classList: { add: (cls: string) => addedClasses.push(cls) } },
+        },
+      };
+      vm.runInNewContext(brandingJs, ctx);
+      return {
+        mode: win.mode as {
+          isSmallScreenDevice: () => boolean;
+          isTablet: () => boolean;
+          getDeviceFormFactor: () => string;
+        },
+        lBrowserMobile: (win.L as { Browser: { mobile: boolean } }).Browser.mobile,
+        dataset: initVars.dataset,
+        addedClasses,
+      };
+    };
+
+    // 1. Mobile phone (imcodes_mobile=1 + L.Browser.mobile=true + 390px) -> tablet+compact while preserving L.Browser.mobile
+    const mobileRes = runBrandingScript({
+      search: '?WOPISrc=test&imcodes_mobile=1',
+      innerWidth: 390,
+      isSmallScreen: true,
+      browserMobile: true,
+    });
+    expect(mobileRes.mode.isSmallScreenDevice()).toBe(false);
+    expect(mobileRes.mode.isTablet()).toBe(true);
+    expect(mobileRes.mode.getDeviceFormFactor()).toBe('tablet');
+    expect(mobileRes.lBrowserMobile).toBe(true);
+    expect(mobileRes.dataset.userInterfaceMode).toBe('classic');
+    expect(mobileRes.dataset.autoShowWelcome).toBe('false');
+    expect(mobileRes.addedClasses).toContain('imcodes-collabora-mobile');
+
+    // 2. Desktop (1440px, no imcodes_mobile) -> leaves desktop Collabora mode untouched
+    const desktopRes = runBrandingScript({
+      search: '?WOPISrc=test',
+      innerWidth: 1440,
+      isSmallScreen: false,
+      browserMobile: false,
+    });
+    expect(desktopRes.mode.isSmallScreenDevice()).toBe(false);
+    expect(desktopRes.mode.isTablet()).toBe(false);
+    expect(desktopRes.mode.getDeviceFormFactor()).toBe('desktop');
+    expect(desktopRes.dataset.userInterfaceMode).toBeUndefined();
+    expect(desktopRes.addedClasses).toEqual([]);
+
+    // 3. CSS mobile narrow-screen rules stay scoped inside @media (max-width: 768px)
+    const mobileCssIdx = brandingCss.indexOf('@media (max-width: 768px)');
+    expect(mobileCssIdx).toBeGreaterThan(-1);
+    const desktopCss = brandingCss.slice(0, mobileCssIdx);
+    const mobileCss = brandingCss.slice(mobileCssIdx);
+    expect(desktopCss).not.toContain('#toolbar-mobile-back');
+    expect(mobileCss).toContain('#toolbar-mobile-back');
+    expect(mobileCss).toContain('#toolbar-up');
+    expect(mobileCss).toContain('overflow-x: auto');
+    expect(mobileCss).toContain('#toolbar-down');
+  });
+
+  it('keeps read-only mobile Collabora strictly non-editable and restores fullscreen toolbar with safe-area padding when toggled', async () => {
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const origInnerWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 375 });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: (q: string) => ({
+        matches: q.includes('max-width: 768px'),
+        media: q,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+
+    try {
+      const roConfig = {
+        enabled: true,
+        engine: 'collabora',
+        role: 'viewer',
+        allowDownload: false,
+        mode: 'view',
+        publicUrl: 'https://im.example.com/collabora',
+        fileType: 'docx',
+        documentType: 'word',
+        wopiSrc: 'https://im.example.com/api/wopi/files/cd_ro_mobile',
+        wopiAccessToken: 'tok_ro',
+        wopiAccessTokenTtl: Date.now() + 3600_000,
+        collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+        collaboraUiDefaults: 'UIMode=compact;TextRuler=false;TextSidebar=false;',
+      };
+      const fetchSpy = vi.fn(async () => Response.json(roConfig));
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const controlsSpy = vi.fn();
+      const handleRef: { current: { toggleFullscreen: () => void; fallbackLocal: () => void } | null } = { current: null };
+
+      const { getByTestId, queryByTestId, unmount } = render(
+        <OfficePreview
+          cloudDocId="cd_ro_mobile"
+          path="SharedReadOnly.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          readOnly
+          hideToolbarOnMobile
+          onEmbeddedControlsStateChange={controlsSpy}
+          controlsHandleRef={handleRef}
+        />,
+      );
+
+      const iframe = await waitFor(() => getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+      await waitFor(() => expect(submitSpy).toHaveBeenCalled());
+      expect(String(fetchSpy.mock.calls[0]?.[0])).toContain('mode=view');
+      expect(String(fetchSpy.mock.calls[0]?.[0])).toContain('mobile=1');
+      await waitFor(() => expect(controlsSpy).toHaveBeenCalledWith(expect.objectContaining({
+        canEdit: false,
+        mode: 'view',
+        isFullscreen: false,
+      })));
+      expect(queryByTestId('onlyoffice-toolbar')).toBeNull();
+
+      const posted: Array<{ MessageId: string }> = [];
+      const fakeWin = { postMessage: (msg: string) => { posted.push(JSON.parse(msg)); } } as unknown as Window;
+      Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeWin });
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'https://im.example.com',
+        source: fakeWin,
+        data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
+      }));
+      expect(posted.map((m) => m.MessageId)).toEqual(['Host_PostmessageReady', 'Send_UNO_Command']);
+
+      // Entering fullscreen restores toolbar with safe-area clearance & exit button while still blocking edit/download
+      handleRef.current?.toggleFullscreen();
+      const toolbar = await waitFor(() => getByTestId('onlyoffice-toolbar'));
+      expect(toolbar).toBeTruthy();
+      expect(queryByTestId('onlyoffice-mode-edit')).toBeNull();
+      expect(queryByTestId('onlyoffice-download-link')).toBeNull();
+      const wrapper = getByTestId('onlyoffice-embedded-wrapper') as HTMLElement;
+      expect(wrapper.classList.contains('is-fullscreen')).toBe(true);
+      expect(wrapper.style.paddingTop).toContain('--sat');
+      expect(wrapper.style.paddingBottom).toContain('--sab');
+
+      fireEvent.click(getByTestId('onlyoffice-fullscreen-btn'));
+      await waitFor(() => expect(queryByTestId('onlyoffice-toolbar')).toBeNull());
+      unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
+    }
   });
 });

@@ -396,6 +396,8 @@ describe('FloatingPanel maximize integration', () => {
 
     const safeArea = document.querySelector('.floating-panel-safe-area') as HTMLElement;
     expect(safeArea).toBeTruthy();
+    expect(safeArea.style.height).toContain('--sat');
+    expect(safeArea.style.height).toContain('env(safe-area-inset-top, 0px)');
 
     const titlebar = document.querySelector('.floating-panel-titlebar') as HTMLElement;
     expect(titlebar).toBeTruthy();

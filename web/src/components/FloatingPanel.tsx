@@ -368,7 +368,7 @@ export function FloatingPanel({
           flexDirection: 'column',
         }}
       >
-        <div className="floating-panel-safe-area" style={{ height: 'env(safe-area-inset-top, 0px)', flexShrink: 0, background: '#12161c' }} />
+        <div className="floating-panel-safe-area" style={{ height: 'max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))', flexShrink: 0, background: '#12161c' }} />
         {!hideTitleBar && <div className="floating-panel-titlebar" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '3px 10px', minHeight: 28, background: '#181c22', borderBottom: '1px solid rgba(255, 255, 255, 0.12)', flexShrink: 0 }}>
           <span
             title={title}

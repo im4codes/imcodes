@@ -70,6 +70,7 @@ import {
 import { buildOnlyOfficeEditorPresentation, parseOnlyOfficeMobileParam } from '../../../shared/onlyoffice-service.js';
 import { isAnyOfficeEngineEnabled, resolveOfficeEngine } from '../../../shared/office-engine.js';
 import {
+  COLLABORA_MOBILE_UI_DEFAULTS,
   buildCollaboraEditorUrl,
   buildWopiCloudDocFileId,
   convertViaCollabora,
@@ -4164,6 +4165,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         wopiSrc,
         lang: c.req.query('lang') || 'en',
         mobile: isMobile,
+        mode: resolvedMode,
       });
 
       const collaboraL2Preflight = meta.fileType === 'xlsx' && effectiveCanWrite
@@ -4187,6 +4189,7 @@ export function createCloudDocsRoutes(storage: CloudDocStorage, hub: GlobalTaskH
         wopiAccessToken,
         wopiAccessTokenTtl,
         collaboraUrl,
+        ...(isMobile ? { collaboraUiDefaults: COLLABORA_MOBILE_UI_DEFAULTS } : {}),
         editorSessionKey: fileId,
         ...(editorSessionToken ? { editorSessionToken } : {}),
         ...(admittedRoomId ? { editorRoomId: admittedRoomId } : {}),

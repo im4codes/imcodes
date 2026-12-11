@@ -3237,4 +3237,14 @@ describe('styles.css regression contracts', () => {
     expect(quickPillRule).toContain('flex: 1 1 auto');
     expect(quickPillRule).toContain('min-width: 0');
   });
+
+  it('hides outer CloudDocs FloatingPanel titlebar during mobile preview and preserves safe-area clearance', () => {
+    const media768Blocks = extractBalancedAtRuleBlocks(cssWithoutComments, /@media\s*\(max-width:\s*768px\)/);
+    const mobileBlock = media768Blocks.find((block) => block.includes('.cloud-docs-preview-header.is-mobile-unified'));
+    expect(mobileBlock).toBeTruthy();
+    expect(mobileBlock).toContain('.floating-panel.is-mobile.cloud-docs-floating-panel:has(.cloud-docs-preview-header) > .floating-panel-titlebar');
+    expect(mobileBlock).toContain('display: none !important');
+    expect(mobileBlock).toContain('var(--sat, 0px)');
+    expect(mobileBlock).toContain('env(safe-area-inset-top, 0px)');
+  });
 });

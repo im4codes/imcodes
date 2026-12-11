@@ -33,6 +33,21 @@ export { loadOnlyOfficeScript };
 export { isMobileOnlyOfficeViewport };
 export { observeOnlyOfficeEditorHostGeometry, syncOnlyOfficeEditorHostGeometry };
 export const COLLABORA_LOAD_TIMEOUT_MS = 15_000;
+export const COLLABORA_MOBILE_UI_DEFAULTS =
+  'UIMode=compact;TextRuler=false;TextSidebar=false;SpreadsheetSidebar=false;PresentationSidebar=false;TextStatusbar=false;SpreadsheetStatusbar=false;PresentationStatusbar=false';
+
+export interface OfficePreviewEmbeddedControlsState {
+  canEdit: boolean;
+  mode: 'view' | 'edit';
+  engine?: OnlyOfficeConfigResponse['engine'];
+  canFallbackLocal: boolean;
+  isFullscreen: boolean;
+}
+
+export interface OfficePreviewControlsHandle {
+  toggleFullscreen: () => void;
+  fallbackLocal: () => void;
+}
 export const COLLABORA_RELOAD_UNMOUNT_WAIT_MS = 400;
 export const COLLABORA_VIEWPORT_CAPTURE_TIMEOUT_MS = 250;
 export const COLLABORA_VIEWPORT_RESTORE_TIMEOUT_MS = 400;
@@ -183,6 +198,16 @@ export interface OfficePreviewProps {
   readOnly?: boolean;
   /** Optional initial mode preference ('view' | 'edit'). */
   initialMode?: 'view' | 'edit';
+  /** Optional controlled mode ('view' | 'edit'); falls back to internal state when omitted. */
+  mode?: 'view' | 'edit';
+  /** Callback notified when mode changes from toolbar controls. */
+  onModeChange?: (mode: 'view' | 'edit') => void;
+  /** Suppress the embedded `.office-preview-toolbar` on mobile viewports when hosted in a unified parent header (unless fullscreen). */
+  hideToolbarOnMobile?: boolean;
+  /** Callback reporting active embedded toolbar state to a unified parent header. */
+  onEmbeddedControlsStateChange?: (state: OfficePreviewEmbeddedControlsState | null) => void;
+  /** Optional handle allowing a unified parent header to invoke fullscreen/local-preview actions. */
+  controlsHandleRef?: { current: OfficePreviewControlsHandle | null };
   /** Optional callback to open the document share dialog. */
   onOpenShare?: () => void;
   /** Fired once when an active ONLYOFFICE document finishes loading (`events.onDocumentReady`). */
@@ -746,7 +771,9 @@ function OnlyOfficeEditorSlot({
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const isCollabora = ooConfig.engine === 'collabora';
+  const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
+  const isCompactMobile = isMobileOnlyOfficeViewport();
 
   useEffect(() => {
     if (!liveOpHandlerRef || !isActive) return;
@@ -1139,6 +1166,16 @@ function OnlyOfficeEditorSlot({
       }
     };
 
+    let hostReadySent = false;
+    const sendHostPostmessageReady = (frameWindow: Window | null | undefined) => {
+      if (!frameWindow || hostReadySent) return;
+      hostReadySent = true;
+      frameWindow.postMessage(
+        JSON.stringify({ MessageId: 'Host_PostmessageReady', SendTime: Date.now(), Values: {} }),
+        targetOrigin,
+      );
+    };
+
     const failCollabora = (reason: string) => {
       if (disposed || editorGenerationRef.current !== generation || readyFired || failedBeforeReady) return;
       failedBeforeReady = true;
@@ -1260,6 +1297,52 @@ function OnlyOfficeEditorSlot({
         readyFiredRef.current = true;
         collaboraReadyRef.current = true;
         clearLoadTimer();
+        if (isMobileOnlyOfficeViewport()) {
+          try {
+            sendHostPostmessageReady(frameWin);
+            if (
+              modeRef.current === 'edit'
+              && resolvedDocumentType !== 'pdf'
+              && (resolvedFileType ?? '').toLowerCase() !== 'pdf'
+            ) {
+              frameWin.postMessage(
+                JSON.stringify({
+                  MessageId: 'Action_ChangeUIMode',
+                  SendTime: Date.now(),
+                  Values: { Mode: 'classic' },
+                }),
+                targetOrigin,
+              );
+            }
+            const lowerExt = (resolvedFileType ?? '').toLowerCase();
+            const isWordDocument =
+              resolvedDocumentType === 'word'
+              || lowerExt === 'docx'
+              || lowerExt === 'doc'
+              || lowerExt === 'odt'
+              || lowerExt === 'rtf'
+              || lowerExt === 'txt'
+              || lowerExt === 'md';
+            if (isWordDocument && !slot.viewportToRestore) {
+              frameWin.postMessage(
+                JSON.stringify({
+                  MessageId: 'Send_UNO_Command',
+                  SendTime: Date.now(),
+                  Values: {
+                    Command: '.uno:Zoom',
+                    Args: {
+                      'Zoom.Type': { type: 'short', value: 2 },
+                      'Zoom.Value': { type: 'long', value: 100 },
+                    },
+                  },
+                }),
+                targetOrigin,
+              );
+            }
+          } catch {
+            // Ignore cross-window errors on torn-down frames
+          }
+        }
         if (isActiveRef.current) {
           onEditorReadyRef.current?.();
           onOnlyOfficeOpenedRef.current?.({
@@ -1304,10 +1387,7 @@ function OnlyOfficeEditorSlot({
     const onIframeLoad = () => {
       if (disposed || editorGenerationRef.current !== generation || failedBeforeReady) return;
       try {
-        iframeEl?.contentWindow?.postMessage(
-          JSON.stringify({ MessageId: 'Host_PostmessageReady', SendTime: Date.now(), Values: {} }),
-          targetOrigin,
-        );
+        sendHostPostmessageReady(iframeEl?.contentWindow);
       } catch {
         // Ignore cross-window errors on torn-down frames
       }
@@ -1789,6 +1869,13 @@ function OnlyOfficeEditorSlot({
             {typeof ooConfig.wopiAccessTokenTtl === 'number' && (
               <input type="hidden" name="access_token_ttl" value={String(ooConfig.wopiAccessTokenTtl)} />
             )}
+            {(ooConfig.collaboraUiDefaults || isCompactMobile) && (
+              <input
+                type="hidden"
+                name="ui_defaults"
+                value={ooConfig.collaboraUiDefaults || COLLABORA_MOBILE_UI_DEFAULTS}
+              />
+            )}
           </form>
         </div>
       ) : (
@@ -1823,6 +1910,9 @@ function OnlyOfficeEmbeddedEditor({
   onKeepEditing,
   downloadUrl,
   onDownload,
+  hideToolbarOnMobile,
+  onEmbeddedControlsStateChange,
+  controlsHandleRef,
   captureViewportRef,
   onStagingReady,
   onStagingFailed,
@@ -1851,6 +1941,9 @@ function OnlyOfficeEmbeddedEditor({
   onKeepEditing?: () => void;
   downloadUrl?: string;
   onDownload?: () => void;
+  hideToolbarOnMobile?: boolean;
+  onEmbeddedControlsStateChange?: (state: OfficePreviewEmbeddedControlsState | null) => void;
+  controlsHandleRef?: { current: OfficePreviewControlsHandle | null };
   captureViewportRef?: { current: (() => Promise<EditorViewportSnapshot | null>) | null };
   onStagingReady?: (generation: number) => void;
   onStagingFailed?: (generation: number, reason: string) => void;
@@ -1862,6 +1955,14 @@ function OnlyOfficeEmbeddedEditor({
   const embeddedRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
   const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
+  const isCompactMobile = isMobileOnlyOfficeViewport();
+  const hasFallbackLocal = Boolean(onFallbackLocal);
+  const onEmbeddedControlsStateChangeRef = useRef(onEmbeddedControlsStateChange);
+  onEmbeddedControlsStateChangeRef.current = onEmbeddedControlsStateChange;
+  const onToggleFullscreenRef = useRef(onToggleFullscreen);
+  onToggleFullscreenRef.current = onToggleFullscreen;
+  const onFallbackLocalRef = useRef(onFallbackLocal);
+  onFallbackLocalRef.current = onFallbackLocal;
 
   useEffect(() => {
     return observeOnlyOfficeEditorHostGeometry(editorWrapRef.current, editorHostRef.current);
@@ -1875,6 +1976,31 @@ function OnlyOfficeEmbeddedEditor({
     ooConfig.role === 'editor'
     && resolvedDocumentType !== 'pdf'
     && resolvedFileType !== 'pdf';
+
+  useEffect(() => {
+    if (controlsHandleRef) {
+      controlsHandleRef.current = {
+        toggleFullscreen: () => onToggleFullscreenRef.current(),
+        fallbackLocal: () => onFallbackLocalRef.current?.(),
+      };
+    }
+    return () => {
+      if (controlsHandleRef) controlsHandleRef.current = null;
+    };
+  }, [controlsHandleRef]);
+
+  useEffect(() => {
+    onEmbeddedControlsStateChangeRef.current?.({
+      canEdit,
+      mode,
+      engine: ooConfig.engine,
+      canFallbackLocal: hasFallbackLocal,
+      isFullscreen,
+    });
+    return () => {
+      onEmbeddedControlsStateChangeRef.current?.(null);
+    };
+  }, [canEdit, mode, ooConfig.engine, hasFallbackLocal, isFullscreen]);
   const allowDownload = ooConfig.allowDownload;
   const effectiveDownloadUrl = downloadUrl || ooConfig.fileUrl || ooConfig.config?.document?.url;
   const modeViewLabel = t('office_preview.mode_view', 'Preview');
@@ -1885,7 +2011,7 @@ function OnlyOfficeEmbeddedEditor({
   const fullscreenLabel = isFullscreen
     ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
     : t('office_preview.fullscreen', 'Fullscreen');
-  const isCompactMobile = isMobileOnlyOfficeViewport();
+  const showToolbar = !(hideToolbarOnMobile && isCompactMobile && !isFullscreen);
 
   return (
     <div
@@ -1902,14 +2028,15 @@ function OnlyOfficeEmbeddedEditor({
         minHeight: isFullscreen ? 'var(--vvh, 100%)' : (isCompactMobile ? 0 : 480),
         overflow: 'hidden',
         boxSizing: isFullscreen ? 'border-box' : undefined,
-        paddingTop: isFullscreen ? 'env(safe-area-inset-top, 0px)' : undefined,
-        paddingBottom: isFullscreen ? 'env(safe-area-inset-bottom, 0px)' : undefined,
+        paddingTop: isFullscreen ? 'max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px))' : undefined,
+        paddingBottom: isFullscreen ? 'max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px))' : undefined,
         position: isFullscreen ? 'fixed' : 'relative',
         inset: isFullscreen ? 0 : undefined,
         zIndex: isFullscreen ? 9999 : undefined,
         background: '#080b10',
       }}
     >
+      {showToolbar && (
       <div
         className={`office-preview-toolbar${canEdit ? ' has-mode-toggle' : ''}`}
         data-testid="onlyoffice-toolbar"
@@ -2097,6 +2224,7 @@ function OnlyOfficeEmbeddedEditor({
           </button>
         </div>
       </div>
+      )}
       <div
         ref={editorWrapRef}
         className="office-preview-editor-wrap"
@@ -2233,6 +2361,11 @@ function OfficePreviewDocument({
   accountUserId,
   readOnly,
   initialMode,
+  mode: controlledMode,
+  onModeChange: onModeChangeProp,
+  hideToolbarOnMobile,
+  onEmbeddedControlsStateChange,
+  controlsHandleRef,
   onOpenShare,
   onOnlyOfficeOpened,
 }: OfficePreviewProps) {
@@ -2257,8 +2390,16 @@ function OfficePreviewDocument({
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(isMobileOnlyOfficeViewport);
   const effectiveInitialMode: 'view' | 'edit' = readOnly
     ? 'view'
-    : (initialMode ?? (isMobileViewport ? 'view' : 'edit'));
-  const [mode, setMode] = useState<'view' | 'edit'>(effectiveInitialMode);
+    : (controlledMode ?? initialMode ?? (isMobileViewport ? 'view' : 'edit'));
+  const [internalMode, setInternalMode] = useState<'view' | 'edit'>(effectiveInitialMode);
+  const mode: 'view' | 'edit' = readOnly
+    ? 'view'
+    : (controlledMode ?? internalMode);
+  const updateMode = useCallback((nextMode: 'view' | 'edit') => {
+    if (readOnly) return;
+    if (controlledMode === undefined) setInternalMode(nextMode);
+    onModeChangeProp?.(nextMode);
+  }, [readOnly, controlledMode, onModeChangeProp]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [externalUpdateBanner, setExternalUpdateBanner] = useState(false);
   const [reloadingCollabora, setReloadingCollabora] = useState(false);
@@ -3199,11 +3340,12 @@ function OfficePreviewDocument({
         activeSlot={activeSlot}
         stagingSlot={stagingSlot}
         mode={readOnly ? 'view' : ooState.config.mode}
-        onModeChange={(nextMode) => {
-          if (!readOnly) setMode(nextMode);
-        }}
+        onModeChange={updateMode}
         isFullscreen={isFullscreen}
         onToggleFullscreen={() => setIsFullscreen((f) => !f)}
+        hideToolbarOnMobile={hideToolbarOnMobile}
+        onEmbeddedControlsStateChange={onEmbeddedControlsStateChange}
+        controlsHandleRef={controlsHandleRef}
         onFallbackLocal={
           effectiveSrcUrl && canLocalPreview
             ? () => {

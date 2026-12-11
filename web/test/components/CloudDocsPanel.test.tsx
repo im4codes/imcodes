@@ -3758,4 +3758,217 @@ describe('CloudDocsPanel', () => {
       expect(updateCloudDocApiMock).toHaveBeenCalledWith('sdoc-direct', { folderId: 'sfld-a' });
     });
   });
+
+  it('merges CloudDocs preview header and OfficePreview toolbar on <=768px mobile without duplicate download buttons', async () => {
+    const origInnerWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+    const setViewport = (width: number) => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: (q: string) => ({
+          matches: q.includes('max-width: 768px') ? width <= 768 : false,
+          media: q,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        }),
+      });
+    };
+
+    try {
+      setViewport(375);
+      const ownedDoc: CloudDocItem = {
+        id: 'doc-mobile-merge',
+        userId: 'user-1',
+        folderId: null,
+        name: 'Merged.docx',
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 2048,
+        docVersion: 1,
+        aiIndexMode: 'auto',
+        aiSummary: null,
+        aiSummarySource: null,
+        createdAt: 100,
+        updatedAt: 100,
+        lastOpenedAt: null,
+      };
+      listCloudDocsApiMock.mockResolvedValue({
+        folders: [],
+        docs: [ownedDoc],
+        sharedFolders: [],
+        sharedDocs: [],
+      });
+      listRecentDocumentsApiMock.mockResolvedValue({ items: [] });
+
+      const onPreviewActiveChange = vi.fn();
+      const onCloseMobilePanel = vi.fn();
+      render(
+        <CloudDocsPanel
+          initialTab="my_docs"
+          onPreviewActiveChange={onPreviewActiveChange}
+          onCloseMobilePanel={onCloseMobilePanel}
+        />,
+      );
+
+      await waitFor(() => expect(screen.getByTestId('cloud-doc-row-doc-mobile-merge')).toBeTruthy());
+      expect(onPreviewActiveChange).toHaveBeenCalledWith(false);
+
+      fireEvent.click(screen.getByTestId('cloud-doc-row-doc-mobile-merge').querySelector('button.cloud-docs-row-main')!);
+      await screen.findByTestId('mock-office-preview');
+      expect(onPreviewActiveChange).toHaveBeenLastCalledWith(true);
+
+      const header = screen.getByTestId('cloud-docs-preview-header');
+      expect(header.classList.contains('is-mobile-unified')).toBe(true);
+
+      const lastProps = officePreviewPropsSpy.mock.calls.at(-1)?.[0] as {
+        hideToolbarOnMobile?: boolean;
+        mode?: 'view' | 'edit';
+        onEmbeddedControlsStateChange?: (state: unknown) => void;
+      };
+      expect(lastProps.hideToolbarOnMobile).toBe(true);
+      expect(lastProps.mode).toBe('view');
+
+      // Simulate OfficePreview reporting editable Collabora state
+      lastProps.onEmbeddedControlsStateChange?.({
+        canEdit: true,
+        mode: 'view',
+        engine: 'collabora',
+        canFallbackLocal: true,
+        isFullscreen: false,
+      });
+
+      const editBtn = await screen.findByTestId('cloud-docs-mobile-mode-edit');
+      fireEvent.click(editBtn);
+      await waitFor(() => {
+        const updatedProps = officePreviewPropsSpy.mock.calls.at(-1)?.[0] as { mode?: string };
+        expect(updatedProps.mode).toBe('edit');
+      });
+
+      // Download / Share / Quote live inside the single overflow menu on mobile (no inline duplicate buttons)
+      expect(screen.queryByTestId('cloud-docs-preview-download')).toBeNull();
+      fireEvent.click(screen.getByTestId('cloud-docs-preview-more-btn'));
+      expect(screen.getByTestId('cloud-docs-preview-more-menu')).toBeTruthy();
+      expect(screen.getAllByTestId('cloud-docs-preview-download')).toHaveLength(1);
+      expect(screen.getByTestId('cloud-docs-preview-share')).toBeTruthy();
+      expect(screen.getByTestId('cloud-docs-preview-local-fallback')).toBeTruthy();
+      expect(screen.getByTestId('cloud-docs-preview-fullscreen')).toBeTruthy();
+
+      fireEvent.click(screen.getByTestId('cloud-docs-preview-close'));
+      expect(onCloseMobilePanel).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
+    }
+  });
+
+  it('preserves read-only boundary on mobile and keeps desktop CloudDocs preview header untouched', async () => {
+    const origInnerWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+    const setViewport = (width: number) => {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: width });
+      Object.defineProperty(window, 'matchMedia', {
+        configurable: true,
+        writable: true,
+        value: (q: string) => ({
+          matches: q.includes('max-width: 768px') ? width <= 768 : false,
+          media: q,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        }),
+      });
+    };
+
+    try {
+      const roSharedDoc: SharedCloudDocItem = {
+        id: 'sdoc-ro-mobile',
+        userId: 'alice-1',
+        folderId: null,
+        name: 'ReadOnlySpec.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 1024,
+        docVersion: 1,
+        createdAt: 100,
+        updatedAt: 100,
+        role: 'viewer',
+        allowDownload: false,
+        ownerName: 'Alice',
+        ownerUsername: 'alice',
+        sharedVia: 'doc',
+        sharedTeamName: null,
+        folderName: null,
+      };
+      listCloudDocsApiMock.mockResolvedValue({
+        folders: [],
+        docs: [],
+        sharedFolders: [],
+        sharedDocs: [roSharedDoc],
+      });
+      listRecentDocumentsApiMock.mockResolvedValue({ items: [] });
+
+      // 1. Mobile read-only viewer -> unified header hides mode toggle & download
+      setViewport(375);
+      const mobileView = render(<CloudDocsPanel initialTab="shared" />);
+      await waitFor(() => expect(screen.getByTestId('shared-cloud-doc-row-sdoc-ro-mobile')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('shared-cloud-doc-row-sdoc-ro-mobile').querySelector('button.cloud-docs-row-main')!);
+      await screen.findByTestId('mock-office-preview');
+      const roProps = officePreviewPropsSpy.mock.calls.at(-1)?.[0] as {
+        readOnly?: boolean;
+        onEmbeddedControlsStateChange?: (state: unknown) => void;
+      };
+      expect(roProps.readOnly).toBe(true);
+      roProps.onEmbeddedControlsStateChange?.({
+        canEdit: false,
+        mode: 'view',
+        engine: 'collabora',
+        canFallbackLocal: true,
+        isFullscreen: false,
+      });
+      expect(screen.queryByTestId('cloud-docs-mobile-mode-edit')).toBeNull();
+      expect(screen.queryByTestId('cloud-docs-mobile-mode-view')).toBeNull();
+      fireEvent.click(screen.getByTestId('cloud-docs-preview-more-btn'));
+      expect(screen.queryByTestId('cloud-docs-preview-download')).toBeNull();
+      expect(screen.queryByTestId('cloud-docs-preview-share')).toBeNull();
+      mobileView.unmount();
+
+      // 2. Desktop (1280px) -> inline actions preserved and hideToolbarOnMobile=false
+      setViewport(1280);
+      const ownedDesktop: CloudDocItem = {
+        id: 'doc-desktop-check',
+        userId: 'user-1',
+        folderId: null,
+        name: 'Desktop.docx',
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 2048,
+        docVersion: 1,
+        aiIndexMode: 'auto',
+        aiSummary: null,
+        aiSummarySource: null,
+        createdAt: 100,
+        updatedAt: 100,
+        lastOpenedAt: null,
+      };
+      listCloudDocsApiMock.mockResolvedValue({
+        folders: [],
+        docs: [ownedDesktop],
+        sharedFolders: [],
+        sharedDocs: [],
+      });
+      render(<CloudDocsPanel initialTab="my_docs" />);
+      await waitFor(() => expect(screen.getByTestId('cloud-doc-row-doc-desktop-check')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('cloud-doc-row-doc-desktop-check').querySelector('button.cloud-docs-row-main')!);
+      await screen.findByTestId('mock-office-preview');
+      expect(screen.getByTestId('cloud-docs-preview-header').classList.contains('is-mobile-unified')).toBe(false);
+      expect(screen.getByTestId('cloud-docs-preview-download')).toBeTruthy();
+      expect(screen.getByTestId('cloud-docs-preview-share')).toBeTruthy();
+      expect(screen.queryByTestId('cloud-docs-preview-more-btn')).toBeNull();
+      const desktopProps = officePreviewPropsSpy.mock.calls.at(-1)?.[0] as { hideToolbarOnMobile?: boolean };
+      expect(desktopProps.hideToolbarOnMobile).toBe(false);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
+    }
+  });
 });

@@ -27222,7 +27222,7 @@ button.quick-agent-delegation-preset.active {
 
   .cloud-docs-preview-stage:has(> .office-preview-embedded:not(.is-fullscreen)) {
     overflow: hidden;
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-bottom: max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
     box-sizing: border-box;
   }
 
@@ -27318,6 +27318,73 @@ button.quick-agent-delegation-preset.active {
   }
 }
 
+@media (max-width: 768px) {
+  .floating-panel.is-mobile.cloud-docs-floating-panel:has(.cloud-docs-preview-header) > .floating-panel-titlebar {
+    display: none !important;
+  }
+
+  .floating-panel.is-mobile .floating-panel-safe-area {
+    height: max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) !important;
+  }
+
+  .cloud-docs-preview-header.is-mobile-unified {
+    overflow: visible;
+    position: relative;
+    z-index: 40;
+    min-height: 36px;
+    padding: 4px 8px;
+    gap: 6px;
+  }
+
+  .cloud-docs-mobile-mode-toggle {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 6px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .cloud-docs-mobile-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: #cbd5e1;
+    cursor: pointer;
+  }
+
+  .cloud-docs-mobile-mode-btn.is-active {
+    background: #3b82f6;
+    color: #fff;
+  }
+
+  .cloud-docs-preview-more-wrap {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .cloud-docs-preview-more-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 170px;
+    padding: 4px;
+    border-radius: 8px;
+    background: #181c22;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+}
+
 @media (max-width: 767px) {
   .cloud-docs-preview-header {
     padding: 2px 8px;
@@ -27385,7 +27452,7 @@ button.quick-agent-delegation-preset.active {
 
   .cloud-docs-preview-stage:has(> .office-preview-embedded:not(.is-fullscreen)) {
     overflow: hidden;
-    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-bottom: max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px));
     box-sizing: border-box;
   }
 
@@ -27482,6 +27549,73 @@ button.quick-agent-delegation-preset.active {
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 11px;
+  }
+}
+
+@media (max-width: 768px) {
+  .floating-panel.is-mobile.cloud-docs-floating-panel:has(.cloud-docs-preview-header) > .floating-panel-titlebar {
+    display: none !important;
+  }
+
+  .floating-panel.is-mobile .floating-panel-safe-area {
+    height: max(var(--sat, 0px), var(--safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) !important;
+  }
+
+  .cloud-docs-preview-header.is-mobile-unified {
+    overflow: visible;
+    position: relative;
+    z-index: 40;
+    min-height: 36px;
+    padding: 4px 8px;
+    gap: 6px;
+  }
+
+  .cloud-docs-mobile-mode-toggle {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 6px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .cloud-docs-mobile-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: #cbd5e1;
+    cursor: pointer;
+  }
+
+  .cloud-docs-mobile-mode-btn.is-active {
+    background: #3b82f6;
+    color: #fff;
+  }
+
+  .cloud-docs-preview-more-wrap {
+    position: relative;
+    flex-shrink: 0;
+  }
+
+  .cloud-docs-preview-more-menu {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 170px;
+    padding: 4px;
+    border-radius: 8px;
+    background: #181c22;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
   }
 }
 

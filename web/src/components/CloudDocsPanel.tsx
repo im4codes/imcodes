@@ -63,6 +63,7 @@ import { resolveEnterpriseAccountBadge } from '../enterprise/contract.js';
 import type { CloudDocQuoteTarget } from '../cloud-docs-reference.js';
 import { publishCloudDocQuote } from '../cloud-docs-window.js';
 import { CloudDocsMainChatFloat, type CloudDocsMainChatContext } from './CloudDocsMainChatFloat.js';
+import type { OfficePreviewControlsHandle, OfficePreviewEmbeddedControlsState } from './OfficePreview.js';
 
 const OfficePreview = lazy(() => import('./OfficePreview.js'));
 
@@ -75,6 +76,8 @@ export type CloudDocsTypeFilter = 'all' | 'word' | 'cell' | 'slide' | 'pdf';
 
 export interface CloudDocsPanelProps {
   onClose?: () => void;
+  onCloseMobilePanel?: () => void;
+  onPreviewActiveChange?: (active: boolean) => void;
   initialTab?: CloudDocsTab;
   standalone?: boolean;
   initialFolderId?: string | null;
@@ -307,6 +310,24 @@ function UploadIcon() {
   );
 }
 
+function PreviewEyeIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
+
+function EditDocIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 20h9" />
+      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
+    </svg>
+  );
+}
+
 function ShareIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -501,6 +522,8 @@ function resolveNextAiIndexMode(mode: CloudDocAiIndexMode, autoMatched: boolean)
 
 export function CloudDocsPanel({
   onClose,
+  onCloseMobilePanel,
+  onPreviewActiveChange,
   initialTab = 'recent',
   standalone = false,
   initialFolderId = null,
@@ -583,6 +606,18 @@ export function CloudDocsPanel({
   const [shareAllowDownload, setShareAllowDownload] = useState(true);
 
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => isMobileOnlyOfficeViewport());
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncViewport = () => setIsMobileViewport(isMobileOnlyOfficeViewport());
+    const mql = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 768px)') : null;
+    mql?.addEventListener?.('change', syncViewport);
+    window.addEventListener('resize', syncViewport);
+    return () => {
+      mql?.removeEventListener?.('change', syncViewport);
+      window.removeEventListener('resize', syncViewport);
+    };
+  }, []);
   const panelRootRef = useCloudDocsZoomGuardRef<HTMLDivElement>();
   const previewTargetKey = previewTarget
     ? (previewTarget.kind === 'cloud_doc'
@@ -594,6 +629,39 @@ export function CloudDocsPanel({
     () => (previewTargetReadOnly || isMobileOnlyOfficeViewport() ? 'view' : 'edit'),
     [previewTargetKey, previewTargetReadOnly],
   );
+  const [previewMode, setPreviewMode] = useState<'view' | 'edit'>(previewInitialMode);
+  const [officeControlsState, setOfficeControlsState] = useState<OfficePreviewEmbeddedControlsState | null>(null);
+  const officePreviewControlsRef = useRef<OfficePreviewControlsHandle | null>(null);
+  const [previewMoreMenuOpen, setPreviewMoreMenuOpen] = useState(false);
+  const previewMoreMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    setPreviewMode(previewInitialMode);
+    setOfficeControlsState(null);
+    setPreviewMoreMenuOpen(false);
+  }, [previewTargetKey, previewInitialMode]);
+  useEffect(() => {
+    onPreviewActiveChange?.(Boolean(!isAccountScopeTransitionPending && previewTarget));
+  }, [onPreviewActiveChange, isAccountScopeTransitionPending, previewTarget]);
+  useEffect(() => () => {
+    onPreviewActiveChange?.(false);
+  }, [onPreviewActiveChange]);
+  useEffect(() => {
+    if (!previewMoreMenuOpen || typeof document === 'undefined') return;
+    const handlePointerDown = (e: PointerEvent) => {
+      if (previewMoreMenuWrapRef.current && !previewMoreMenuWrapRef.current.contains(e.target as Node)) {
+        setPreviewMoreMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewMoreMenuOpen(false);
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [previewMoreMenuOpen]);
   const [previewTitleDraft, setPreviewTitleDraft] = useState('');
   const [previewTitleStatus, setPreviewTitleStatus] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [quoteNotice, setQuoteNotice] = useState<{ kind: 'ok' | 'warn'; text: string } | null>(null);
@@ -3195,10 +3263,21 @@ export function CloudDocsPanel({
     const targetName = previewTarget.kind === 'cloud_doc' ? previewTarget.name : previewTarget.title;
     const canRenameInPreview = previewTarget.kind === 'cloud_doc' && !previewTarget.readOnly && previewTarget.isOwner;
     const canShareInPreview = previewTarget.kind === 'cloud_doc' && previewTarget.isOwner;
+    const canDownloadInPreview = previewTarget.kind === 'cloud_doc' && previewTarget.allowDownload;
+    const hasPreviewOverflowActions = Boolean(
+      canShareInPreview
+      || canDownloadInPreview
+      || previewQuoteTarget
+      || officeControlsState?.canFallbackLocal
+      || officeControlsState,
+    );
 
     return (
       <div ref={panelRootRef} class={`cloud-docs-panel${standalone ? ' is-standalone' : ''}`} data-testid="cloud-docs-panel">
-        <div class="cloud-docs-preview-header" data-testid="cloud-docs-preview-header">
+        <div
+          class={`cloud-docs-preview-header${isMobileViewport ? ' is-mobile-unified' : ''}`}
+          data-testid="cloud-docs-preview-header"
+        >
           <button
             type="button"
             class="cloud-docs-btn"
@@ -3206,6 +3285,7 @@ export function CloudDocsPanel({
             aria-label={t('cloud_docs.actions.back_to_list', 'Back')}
             title={t('cloud_docs.actions.back_to_list', 'Back')}
             onClick={() => {
+              setPreviewMoreMenuOpen(false);
               openPreview(null);
               void refreshData();
             }}
@@ -3296,48 +3376,191 @@ export function CloudDocsPanel({
               )}
             </div>
           )}
-          <div class="cloud-docs-preview-actions">
-            {previewQuoteTarget && (
-              <button
-                type="button"
-                class="cloud-docs-btn"
-                data-testid="cloud-docs-preview-quote"
-                aria-label={t('cloud_docs.actions.quote', 'Quote')}
-                title={t('cloud_docs.actions.quote', 'Quote')}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => handleQuoteTarget(previewQuoteTarget)}
-              >
-                <QuoteIcon />
-                <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.quote', 'Quote')}</span>
-              </button>
-            )}
-            {canShareInPreview && (
-              <button
-                type="button"
-                class="cloud-docs-btn is-primary"
-                data-testid="cloud-docs-preview-share"
-                aria-label={t('cloud_docs.actions.share', 'Share')}
-                title={t('cloud_docs.actions.share', 'Share')}
-                onClick={() => void openShareDialog('doc', previewTarget.id, previewTarget.name)}
-              >
-                <ShareIcon />
-                <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.share', 'Share')}</span>
-              </button>
-            )}
-            {previewTarget.kind === 'cloud_doc' && previewTarget.allowDownload && (
-              <button
-                type="button"
-                class="cloud-docs-btn"
-                data-testid="cloud-docs-preview-download"
-                aria-label={t('cloud_docs.actions.download', 'Download')}
-                title={t('cloud_docs.actions.download', 'Download')}
-                onClick={() => void handleDownloadCloudDoc(previewTarget.id, previewTarget.name)}
-              >
-                <DownloadIcon />
-                <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.download', 'Download')}</span>
-              </button>
-            )}
-          </div>
+          {isMobileViewport ? (
+            <div class="cloud-docs-preview-actions is-mobile-unified">
+              {officeControlsState?.canEdit && (
+                <div class="cloud-docs-mobile-mode-toggle" role="group" aria-label={t('office_preview.mode_edit', 'Collaborate / Edit')}>
+                  <button
+                    type="button"
+                    class={`cloud-docs-mobile-mode-btn${previewMode === 'view' ? ' is-active' : ''}`}
+                    data-testid="cloud-docs-mobile-mode-view"
+                    aria-label={t('office_preview.mode_view', 'Preview')}
+                    title={t('office_preview.mode_view', 'Preview')}
+                    aria-pressed={previewMode === 'view'}
+                    onClick={() => setPreviewMode('view')}
+                  >
+                    <PreviewEyeIcon />
+                  </button>
+                  <button
+                    type="button"
+                    class={`cloud-docs-mobile-mode-btn${previewMode === 'edit' ? ' is-active' : ''}`}
+                    data-testid="cloud-docs-mobile-mode-edit"
+                    aria-label={t('office_preview.mode_edit', 'Collaborate / Edit')}
+                    title={t('office_preview.mode_edit', 'Collaborate / Edit')}
+                    aria-pressed={previewMode === 'edit'}
+                    onClick={() => setPreviewMode('edit')}
+                  >
+                    <EditDocIcon />
+                  </button>
+                </div>
+              )}
+              {hasPreviewOverflowActions && (
+                <div class="cloud-docs-preview-more-wrap" ref={previewMoreMenuWrapRef}>
+                  <button
+                    type="button"
+                    class="cloud-docs-btn"
+                    data-testid="cloud-docs-preview-more-btn"
+                    aria-label={t('cloud_docs.actions.more', 'More actions')}
+                    title={t('cloud_docs.actions.more', 'More actions')}
+                    aria-expanded={previewMoreMenuOpen}
+                    onClick={() => setPreviewMoreMenuOpen((open) => !open)}
+                  >
+                    <MoreVertIcon />
+                  </button>
+                  {previewMoreMenuOpen && (
+                    <div class="cloud-docs-preview-more-menu" data-testid="cloud-docs-preview-more-menu" role="menu">
+                      {canShareInPreview && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-share"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            void openShareDialog('doc', previewTarget.id, previewTarget.name);
+                          }}
+                        >
+                          <ShareIcon />
+                          <span>{t('cloud_docs.actions.share', 'Share')}</span>
+                        </button>
+                      )}
+                      {canDownloadInPreview && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-download"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            void handleDownloadCloudDoc(previewTarget.id, previewTarget.name);
+                          }}
+                        >
+                          <DownloadIcon />
+                          <span>{t('cloud_docs.actions.download', 'Download')}</span>
+                        </button>
+                      )}
+                      {previewQuoteTarget && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-quote"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            handleQuoteTarget(previewQuoteTarget);
+                          }}
+                        >
+                          <QuoteIcon />
+                          <span>{t('cloud_docs.actions.quote', 'Quote')}</span>
+                        </button>
+                      )}
+                      {officeControlsState?.canFallbackLocal && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-local-fallback"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            officePreviewControlsRef.current?.fallbackLocal();
+                          }}
+                        >
+                          <span>{t('office_preview.local_preview', 'Local Preview')}</span>
+                        </button>
+                      )}
+                      {officeControlsState && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          class="cloud-docs-popover-item"
+                          data-testid="cloud-docs-preview-fullscreen"
+                          onClick={() => {
+                            setPreviewMoreMenuOpen(false);
+                            officePreviewControlsRef.current?.toggleFullscreen();
+                          }}
+                        >
+                          <span>
+                            {officeControlsState.isFullscreen
+                              ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
+                              : t('office_preview.fullscreen', 'Fullscreen')}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+              {(onCloseMobilePanel || onClose) && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn"
+                  data-testid="cloud-docs-preview-close"
+                  aria-label={t('window.close', 'Close')}
+                  title={t('window.close', 'Close')}
+                  onClick={() => {
+                    setPreviewMoreMenuOpen(false);
+                    (onCloseMobilePanel ?? onClose)?.();
+                  }}
+                >
+                  <CloseIcon />
+                </button>
+              )}
+            </div>
+          ) : (
+            <div class="cloud-docs-preview-actions">
+              {previewQuoteTarget && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn"
+                  data-testid="cloud-docs-preview-quote"
+                  aria-label={t('cloud_docs.actions.quote', 'Quote')}
+                  title={t('cloud_docs.actions.quote', 'Quote')}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => handleQuoteTarget(previewQuoteTarget)}
+                >
+                  <QuoteIcon />
+                  <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.quote', 'Quote')}</span>
+                </button>
+              )}
+              {canShareInPreview && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn is-primary"
+                  data-testid="cloud-docs-preview-share"
+                  aria-label={t('cloud_docs.actions.share', 'Share')}
+                  title={t('cloud_docs.actions.share', 'Share')}
+                  onClick={() => void openShareDialog('doc', previewTarget.id, previewTarget.name)}
+                >
+                  <ShareIcon />
+                  <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.share', 'Share')}</span>
+                </button>
+              )}
+              {canDownloadInPreview && (
+                <button
+                  type="button"
+                  class="cloud-docs-btn"
+                  data-testid="cloud-docs-preview-download"
+                  aria-label={t('cloud_docs.actions.download', 'Download')}
+                  title={t('cloud_docs.actions.download', 'Download')}
+                  onClick={() => void handleDownloadCloudDoc(previewTarget.id, previewTarget.name)}
+                >
+                  <DownloadIcon />
+                  <span class="cloud-docs-preview-btn-label">{t('cloud_docs.actions.download', 'Download')}</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
         {!isAccountScopeTransitionPending && quoteNotice && (
           <div
@@ -3365,6 +3588,11 @@ export function CloudDocsPanel({
                 accountUserId={effectiveActiveAccountUserId}
                 readOnly={previewTarget.readOnly}
                 initialMode={previewInitialMode}
+                mode={previewMode}
+                onModeChange={setPreviewMode}
+                hideToolbarOnMobile={isMobileViewport}
+                onEmbeddedControlsStateChange={setOfficeControlsState}
+                controlsHandleRef={officePreviewControlsRef}
                 onOnlyOfficeOpened={handleOnlyOfficeOpened}
               />
             ) : (
@@ -3377,6 +3605,11 @@ export function CloudDocsPanel({
                 accountUserId={effectiveActiveAccountUserId}
                 readOnly={previewTarget.readOnly}
                 initialMode={previewInitialMode}
+                mode={previewMode}
+                onModeChange={setPreviewMode}
+                hideToolbarOnMobile={isMobileViewport}
+                onEmbeddedControlsStateChange={setOfficeControlsState}
+                controlsHandleRef={officePreviewControlsRef}
                 onOnlyOfficeOpened={handleOnlyOfficeOpened}
               />
             )}
