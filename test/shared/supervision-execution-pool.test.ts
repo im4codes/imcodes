@@ -874,6 +874,59 @@ describe('dynamic model tier classification & cross-SDK recommendations', () => 
       { provider: 'agy-sdk', model: 'gemini-pro-orchestrator-argon', tier: 'economy', source: 'user', updatedAt: 1 },
     ]);
     expect(learnedOverride.tiers.economy).toBe('gemini-pro-orchestrator-argon');
+
+    // Counterexample (Round 1 P0): automated/web/untrusted learned records MUST NOT re-admit orchestrator models into tiers, unknownModels, or presets even when no hydrogen-low exists
+    const webLearnedRecords: LearnedModelTierRecord[] = [
+      { provider: 'agy-sdk', model: 'gemini-pro-orchestrator-argon', tier: 'economy', source: 'web', updatedAt: 10 },
+      { provider: 'agy-sdk', model: 'gemini-pro-orchestrator-neon', tier: 'flagship', source: 'web_search', updatedAt: 10 },
+      { provider: 'agy-sdk', model: 'gemini-pro-orchestrator', tier: 'secondary', updatedAt: 10 },
+    ];
+    const noEcoWithWebLearned = classifySdkModelTiers(
+      'agy-sdk',
+      ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-pro-orchestrator-argon', 'gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator'],
+      webLearnedRecords,
+    );
+    expect(noEcoWithWebLearned.tiers).toEqual({
+      flagship: 'gemini-4-neon-high',
+      secondary: 'gemini-4-hydrogen-high',
+    });
+    expect(noEcoWithWebLearned.unknownModels).toEqual([]);
+
+    const recWithWebLearned = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'agy-sdk', providerFamily: 'google', model: 'gemini-4-neon-high' },
+      availableSdks: [
+        { provider: 'agy-sdk', providerFamily: 'google', loggedIn: true, ...noEcoWithWebLearned, source: 'live_catalog' },
+        { provider: 'codex-sdk', providerFamily: 'openai', loggedIn: true, ...codex, tiers: { flagship: 'gpt-6.2-astra', secondary: 'gpt-6.2-sol' }, unknownModels: [], source: 'live_catalog' },
+      ],
+      learnedKnowledge: webLearnedRecords,
+    });
+    expect(recWithWebLearned.unknownModels).toEqual([]);
+    for (const preset of recWithWebLearned.recommendedPresets) {
+      for (const entry of [...preset.primaryEntries, ...preset.economyEntries]) {
+        expect(entry.model).not.toContain('orchestrator');
+      }
+      expect(preset.economyEntries).toEqual([]);
+    }
+
+    // Even if a pre-built ExecutionPoolSdkSummary carries an orchestrator tier alongside source=web, buildExecutionPoolRecommendations strips it
+    const directRecStripped = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'agy-sdk', providerFamily: 'google', model: 'gemini-4-neon-high' },
+      availableSdks: [
+        {
+          provider: 'agy-sdk',
+          providerFamily: 'google',
+          loggedIn: true,
+          models: ['gemini-4-neon-high', 'gemini-4-hydrogen-high', 'gemini-pro-orchestrator-argon'],
+          tiers: { flagship: 'gemini-4-neon-high', secondary: 'gemini-4-hydrogen-high', economy: 'gemini-pro-orchestrator-argon' },
+          unknownModels: [],
+          source: 'live_catalog',
+        },
+      ],
+      learnedKnowledge: webLearnedRecords,
+    });
+    for (const preset of directRecStripped.recommendedPresets) {
+      expect(preset.economyEntries).toEqual([]);
+    }
   });
 
   it('prefers AGY/Claude as executor and Codex as auditor across all 5 subscription & Brain combinations', () => {

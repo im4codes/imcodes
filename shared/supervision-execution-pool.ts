@@ -1214,12 +1214,72 @@ function compareClassifiedCandidates(a: ClassifiedModelCandidate, b: ClassifiedM
   return a.index - b.index;
 }
 
+const USER_EXPLICIT_LEARNED_SOURCES = new Set(['user', 'user_override', 'manual', 'explicit']);
+
+function isExplicitUserLearnedOverride(record: LearnedModelTierRecord | undefined): boolean {
+  if (!record) return false;
+  const source = record.source?.trim().toLowerCase();
+  return Boolean(source && USER_EXPLICIT_LEARNED_SOURCES.has(source));
+}
+
+function buildProviderLearnedKnowledgeMap(
+  provider: string,
+  learnedKnowledge: readonly LearnedModelTierRecord[],
+): Map<string, LearnedModelTierRecord> {
+  const normalizedProvider = normalizeModelTierKnowledgeProvider(provider);
+  const learnedMap = new Map<string, LearnedModelTierRecord>();
+  for (const record of learnedKnowledge) {
+    const recProvider = normalizeModelTierKnowledgeProvider(record.provider);
+    if (recProvider !== normalizedProvider && record.provider.trim().toLowerCase() !== provider.trim().toLowerCase()) {
+      continue;
+    }
+    const key = record.model.trim().toLowerCase();
+    if (!key) continue;
+    const prev = learnedMap.get(key);
+    if (!prev || record.updatedAt >= prev.updatedAt) {
+      learnedMap.set(key, record);
+    }
+  }
+  return learnedMap;
+}
+
+function isPermittedWorkerTierModel(
+  model: string | undefined,
+  learnedMap: ReadonlyMap<string, LearnedModelTierRecord>,
+): model is string {
+  if (!model) return false;
+  if (!isExcludedNonWorkerModel(model)) return true;
+  return isExplicitUserLearnedOverride(learnedMap.get(model.trim().toLowerCase()));
+}
+
+function sanitizeSdkTiersForRecommendations(
+  sdk: ExecutionPoolSdkSummary,
+  learnedKnowledge: readonly LearnedModelTierRecord[],
+): ExecutionPoolSdkSummary {
+  const learnedMap = buildProviderLearnedKnowledgeMap(sdk.provider, learnedKnowledge);
+  const flagship = isPermittedWorkerTierModel(sdk.tiers.flagship, learnedMap) ? sdk.tiers.flagship : undefined;
+  const secondary = isPermittedWorkerTierModel(sdk.tiers.secondary, learnedMap) ? sdk.tiers.secondary : undefined;
+  const economy = isPermittedWorkerTierModel(sdk.tiers.economy, learnedMap) ? sdk.tiers.economy : undefined;
+  if (flagship === sdk.tiers.flagship && secondary === sdk.tiers.secondary && economy === sdk.tiers.economy) {
+    return sdk;
+  }
+  return {
+    ...sdk,
+    tiers: {
+      ...(flagship ? { flagship } : {}),
+      ...(secondary ? { secondary } : {}),
+      ...(economy ? { economy } : {}),
+    },
+  };
+}
+
 /**
  * Dynamically classify an SDK's live models into flagship / secondary / economy tiers
  * without hardcoding fixed model lists.
  *
  * Priority:
- * 1. `learnedKnowledge` entries (persisted from web research / user feedback)
+ * 1. `learnedKnowledge` entries (persisted from web research / user feedback; non-worker orchestrator
+ *    models require an explicit user override source and ignore automated web/legacy records)
  * 2. Generic version-aware family/tier heuristics (works for future versions like gpt-8-sol, claude-fable-6)
  * 3. Any model matching neither is returned verbatim in `unknownModels` (never dropped or guessed).
  */
@@ -1241,21 +1301,8 @@ export function classifySdkModelTiers(
     models.push(trimmed);
   }
 
-  const normalizedProvider = normalizeModelTierKnowledgeProvider(provider);
   const providerFamily = resolvePeerAuditProviderFamily({ agentType: provider, providerId: provider });
-  const learnedMap = new Map<string, LearnedModelTierRecord>();
-  for (const record of learnedKnowledge) {
-    const recProvider = normalizeModelTierKnowledgeProvider(record.provider);
-    if (recProvider !== normalizedProvider && record.provider.trim().toLowerCase() !== provider.trim().toLowerCase()) {
-      continue;
-    }
-    const key = record.model.trim().toLowerCase();
-    if (!key) continue;
-    const prev = learnedMap.get(key);
-    if (!prev || record.updatedAt >= prev.updatedAt) {
-      learnedMap.set(key, record);
-    }
-  }
+  const learnedMap = buildProviderLearnedKnowledgeMap(provider, learnedKnowledge);
 
   const buckets: Record<ModelTier, ClassifiedModelCandidate[]> = {
     flagship: [],
@@ -1272,7 +1319,7 @@ export function classifySdkModelTiers(
     const version = parseModelVersionParts(lower);
     const effortWeight = extractEffortWeight(lower);
 
-    if (learned) {
+    if (learned && (!isExcludedNonWorkerModel(model) || isExplicitUserLearnedOverride(learned))) {
       buckets[learned.tier].push({
         model,
         tier: learned.tier,
@@ -1416,8 +1463,9 @@ export function buildExecutionPoolRecommendations(input: {
   const brainFamily = input.currentBrain.providerFamily?.trim()
     || resolvePeerAuditProviderFamily({ agentType: input.currentBrain.provider, providerId: input.currentBrain.provider });
 
-  const loggedInSdks = input.availableSdks.filter((sdk) => sdk.loggedIn);
-  const brainSdk = input.availableSdks.find(
+  const sanitizedAvailableSdks = input.availableSdks.map((sdk) => sanitizeSdkTiersForRecommendations(sdk, learnedKnowledge));
+  const loggedInSdks = sanitizedAvailableSdks.filter((sdk) => sdk.loggedIn);
+  const brainSdk = sanitizedAvailableSdks.find(
     (sdk) => sdk.provider === input.currentBrain.provider || normalizeModelTierKnowledgeProvider(sdk.provider) === normalizedBrainProvider,
   ) ?? loggedInSdks.find((sdk) => sdk.providerFamily === brainFamily);
 
@@ -1576,7 +1624,7 @@ export function buildExecutionPoolRecommendations(input: {
       ...(input.currentBrain.model ? { model: input.currentBrain.model } : {}),
       isEconomy,
     },
-    availableSdks: [...input.availableSdks],
+    availableSdks: sanitizedAvailableSdks,
     unknownModels,
     needsModelResearch,
     recommendedPresets,
