@@ -1780,4 +1780,101 @@ describe('inline emStrong/del scan budget', () => {
     expect(container.textContent).toContain('1~5ms');
     expect(container.textContent).not.toContain('`');
   });
+
+  it('renders inline LaTeX \\(...\\) and $...$ via KaTeX without losing backslashes', () => {
+    const md = [
+      'Max float is \\(3.4\\times10^{38}\\) in IEEE-754.',
+      '',
+      '公式为$x=1$的值，以及 **结果 $y=2$**。',
+      '',
+      '| Item | Formula |',
+      '| --- | --- |',
+      '| Energy | $E = mc^2$ |',
+    ].join('\n');
+
+    const { container } = render(<ChatMarkdown text={md} />);
+    const katexEls = container.querySelectorAll('.chat-math-inline .katex');
+    expect(katexEls.length).toBe(4);
+    expect(container.querySelector('.katex-error')).toBeNull();
+    const firstHtmlText = container.querySelector('.chat-math-inline .katex-html')?.textContent ?? '';
+    expect(firstHtmlText).toContain('3.4');
+    expect(firstHtmlText).toContain('38');
+    expect(firstHtmlText).not.toContain('\\times');
+    expect(container.querySelector('strong .chat-math-inline .katex')).toBeTruthy();
+    expect(container.querySelector('td .chat-math-inline .katex')).toBeTruthy();
+  });
+
+  it('renders block LaTeX \\[...\\] and $$...$$ with display mode container', () => {
+    const md = [
+      'Inline intro before block:',
+      '$$',
+      '\\int_0^1 x^2 \\, dx = \\frac{1}{3}',
+      '$$',
+      '',
+      '\\[',
+      'a^2 + b^2 = c^2',
+      '\\]',
+      '',
+      '$$E = mc^2$$',
+    ].join('\n');
+
+    const { container } = render(<ChatMarkdown text={md} />);
+    const blockEls = container.querySelectorAll('.chat-math-block .katex-display');
+    expect(blockEls.length).toBe(3);
+    expect(container.textContent).toContain('Inline intro before block:');
+  });
+
+  it('does not treat currency values, escaped delimiters, or code spans/blocks as math', () => {
+    const md = [
+      'Price is $100 today, or between $5 and $10 (sum $5+$10).',
+      '',
+      'Discounted $100 and $x$ variable.',
+      '',
+      'Literal escaped \\\\(x\\\\) stays text.',
+      '',
+      'Escaped dollar \\$y\\$ stays text.',
+      '',
+      'Inline code `$x$` and `\\(y\\)` and `$$z$$` must remain code.',
+      '',
+      '```tex',
+      '$a + b$',
+      '\\(c + d\\)',
+      '$$e + f$$',
+      '\\[g + h\\]',
+      '```',
+    ].join('\n');
+
+    const { container } = render(<ChatMarkdown text={md} />);
+    // Only `$x$` on line 3 should render as math
+    const katexEls = container.querySelectorAll('.katex');
+    expect(katexEls.length).toBe(1);
+    expect(container.textContent).toContain('$100');
+    expect(container.textContent).toContain('$5 and $10');
+    expect(container.textContent).toContain('$5+$10');
+    expect(container.textContent).toContain('Literal escaped \\\\(x\\\\) stays text.');
+    expect(container.textContent).toContain('Escaped dollar \\$y\\$ stays text.');
+    const codes = Array.from(container.querySelectorAll('code')).map((el) => el.textContent);
+    expect(codes).toContain('$x$');
+    expect(codes).toContain('\\(y\\)');
+    expect(codes).toContain('$$z$$');
+    expect(container.querySelector('pre code')?.textContent).toContain('$$e + f$$');
+  });
+
+  it('handles streaming incomplete math, malformed LaTeX, and trust:false safely', () => {
+    const md = [
+      'Streaming partial: $\\frac{1}{',
+      '',
+      'Streaming block partial:',
+      '$$\\sum_{i=1}^{n}',
+      '',
+      'Malformed closed: $$\\frac{1}{$$',
+      '',
+      'Unsafe link: $\\href{javascript:alert(1)}{click}$',
+    ].join('\n');
+
+    const { container } = render(<ChatMarkdown text={md} />);
+    expect(container.textContent).toContain('Streaming partial:');
+    expect(container.querySelector('.katex-error')).toBeTruthy();
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull();
+  });
 });

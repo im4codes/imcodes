@@ -105,6 +105,9 @@ export default defineConfig(({ mode }) => ({
     outDir: 'dist',
     target: 'es2020',
     sourcemap: process.env.IMC_PERF_SOURCEMAP === '1',
+    // Keep font assets as separate `'self'` files instead of `data:` URIs so
+    // the strict `font-src 'self'` CSP never blocks small KaTeX fonts.
+    assetsInlineLimit: (filePath) => (/\.(?:woff2?|ttf|eot)(\?|$)/i.test(filePath) ? false : undefined),
     rollupOptions: {
       // Fixture harness entry is added ONLY for the dedicated fixtures build
       // (`vite build --mode fixtures`, see the `build:fixtures` npm script).

@@ -28,6 +28,7 @@ import { readMachineTerminalWindowParams } from './machine-terminal-window.js';
 import { hydrateStandaloneAuthFromStorage } from './standalone-auth.js';
 import { ensureRemoteDesktopAppManifestLink, installPwaInstallCapture } from './pwa-install.js';
 import './styles.css';
+import 'katex/dist/katex.min.css';
 import './components/global-task-mode-brief.css';
 import './i18n/index.js';
 // Bundled programmer webfonts (OFL 1.1). JetBrains Mono is the default;

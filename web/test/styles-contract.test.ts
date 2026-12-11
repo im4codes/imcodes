@@ -3185,4 +3185,15 @@ describe('styles.css regression contracts', () => {
     expect(androidExpandedCardMatch![1]).toContain('var(--safe-area-inset-bottom, 0px)');
     expect(androidExpandedCardMatch![1]).not.toContain('- 18px');
   });
+
+  it('gives KaTeX math blocks horizontal scrolling and keeps built CSS free of data:font URIs', () => {
+    const mathBlockRule = cssWithoutComments.match(/\.chat-math-block\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(mathBlockRule).toContain('white-space: normal');
+    expect(mathBlockRule).toContain('max-width: 100%');
+    expect(mathBlockRule).toContain('overflow-x: auto');
+    expect(cssWithoutComments).toMatch(/\.chat-math-inline\s*\{[^}]*white-space:\s*normal/);
+    if (builtCss) {
+      expect(builtCss).not.toMatch(/url\(\s*['"]?data:(?:font|application\/font|application\/x-font)/i);
+    }
+  });
 });

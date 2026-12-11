@@ -15780,6 +15780,11 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .chat-hr { border: none; border-top: 1px solid #334155; margin: 8px 0; }
 /* Paragraphs in chat rich text */
 .chat-rich-text p { margin: 4px 0; }
+/* KaTeX math formulas in chat */
+.chat-math-block { margin: 8px 0; overflow-x: auto; overflow-y: hidden; max-width: 100%; white-space: normal; -webkit-overflow-scrolling: touch; }
+.chat-math-block .katex-display { margin: 0.25em 0; overflow-x: auto; overflow-y: hidden; }
+.chat-math-inline { white-space: normal; max-width: 100%; }
+.chat-math-inline-display .katex-display { display: inline-block; margin: 0.2em 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; vertical-align: middle; }
 /* browse button next to inputs */
 .input-with-browse { display: flex; gap: 6px; }
 .input-with-browse .input, .input-with-browse input { flex: 1; min-width: 0; }

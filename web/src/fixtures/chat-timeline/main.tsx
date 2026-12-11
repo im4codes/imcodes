@@ -53,6 +53,7 @@
 import { render } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import '../../styles.css';
+import 'katex/dist/katex.min.css';
 import '../../i18n/index.js';
 import { SupervisionTaskConsoleView } from '../../components/SupervisionTaskConsole.js';
 import { createSupervisionTaskConsoleState, SUPERVISION_TASK_CONSOLE_PHASE, SUPERVISION_TASK_CONSOLE_SYNC_STATE } from '../../supervision-task-console-reducer.js';

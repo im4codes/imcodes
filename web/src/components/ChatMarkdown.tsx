@@ -11,6 +11,7 @@
 import { h } from 'preact';
 import { useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { Marked, Tokenizer, type Token, type Tokens } from 'marked';
+import katex from 'katex';
 import { useTranslation } from 'react-i18next';
 import {
   findChatFileReferencesInText,
@@ -544,6 +545,29 @@ function renderToken(
       return <span key={key}>{t.text}</span>;
     }
 
+    case 'mathBlock': {
+      const t = token as unknown as { text: string };
+      return (
+        <div
+          key={key}
+          class="chat-math-block"
+          dangerouslySetInnerHTML={{ __html: renderLatexToHtml(t.text, true) }}
+        />
+      );
+    }
+
+    case 'mathInline': {
+      const t = token as unknown as { text: string; displayMode?: boolean };
+      const isDisplay = Boolean(t.displayMode);
+      return (
+        <span
+          key={key}
+          class={isDisplay ? 'chat-math-inline chat-math-inline-display' : 'chat-math-inline'}
+          dangerouslySetInnerHTML={{ __html: renderLatexToHtml(t.text, isDisplay) }}
+        />
+      );
+    }
+
     default:
       // Fallback: render raw text
       return <span key={key}>{(token as any).raw ?? ''}</span>;
@@ -779,6 +803,26 @@ function protectCitationPipesInTableText(text: string): string {
     : protectCitationPipesInTableLine(text);
 }
 
+function renderLatexToHtml(expr: string, displayMode: boolean): string {
+  return katex.renderToString(expr, {
+    displayMode,
+    throwOnError: false,
+    strict: false,
+    trust: false,
+  });
+}
+
+const MATH_BLOCK_RE = /^ {0,3}(?:\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\])[ \t]*(?:\n+|$)/;
+const MATH_BLOCK_START_RE = /^ {0,3}(?:\$\$|\\\[)/gm;
+const MATH_INLINE_DISPLAY_DOLLAR_RE = /^\$\$([\s\S]+?)\$\$/;
+const MATH_INLINE_DISPLAY_BRACKET_RE = /^\\\[([\s\S]+?)\\\]/;
+const MATH_INLINE_PAREN_RE = /^\\\(([\s\S]+?)\\\)/;
+// Pandoc-style single-$ inline math guard: non-whitespace after opening $,
+// non-whitespace before closing $, no unescaped $ or newline inside, and
+// closing $ not followed by a digit or $ (prevents "$100" / "$5 and $10" / "$5+$10").
+const MATH_INLINE_DOLLAR_RE = /^\$(?!\s)((?:\\[^\n]|[^$\n\\])+?)(?<!\s)\$(?![\d$])/;
+const MATH_INLINE_START_RE = /\\[\(\[]|\$/;
+
 const chatMarkdownLexer = new Marked({
   breaks: true,
   gfm: true,
@@ -878,6 +922,94 @@ const chatMarkdownLexer = new Marked({
     },
   },
   extensions: [
+    {
+      name: 'mathBlock',
+      level: 'block',
+      start(src) {
+        MATH_BLOCK_START_RE.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = MATH_BLOCK_START_RE.exec(src)) !== null) {
+          const candidate = MATH_BLOCK_RE.exec(src.slice(match.index));
+          const expr = (candidate?.[1] ?? candidate?.[2] ?? '').trim();
+          if (candidate && expr.length > 0) {
+            return match.index;
+          }
+        }
+        return -1;
+      },
+      tokenizer(src) {
+        const match = MATH_BLOCK_RE.exec(src);
+        if (!match) return undefined;
+        const expr = (match[1] ?? match[2] ?? '').trim();
+        if (!expr) return undefined;
+        return {
+          type: 'mathBlock',
+          raw: match[0],
+          text: expr,
+        };
+      },
+    },
+    {
+      name: 'mathInline',
+      level: 'inline',
+      start(src) {
+        return src.search(MATH_INLINE_START_RE);
+      },
+      tokenizer(src) {
+        const displayDollar = MATH_INLINE_DISPLAY_DOLLAR_RE.exec(src);
+        if (displayDollar) {
+          const expr = displayDollar[1]!.trim();
+          if (expr) {
+            return {
+              type: 'mathInline',
+              raw: displayDollar[0],
+              text: expr,
+              displayMode: true,
+            };
+          }
+          return undefined;
+        }
+        const displayBracket = MATH_INLINE_DISPLAY_BRACKET_RE.exec(src);
+        if (displayBracket) {
+          const expr = displayBracket[1]!.trim();
+          if (expr) {
+            return {
+              type: 'mathInline',
+              raw: displayBracket[0],
+              text: expr,
+              displayMode: true,
+            };
+          }
+          return undefined;
+        }
+        const parenMatch = MATH_INLINE_PAREN_RE.exec(src);
+        if (parenMatch) {
+          const expr = parenMatch[1]!.trim();
+          if (expr) {
+            return {
+              type: 'mathInline',
+              raw: parenMatch[0],
+              text: expr,
+              displayMode: false,
+            };
+          }
+          return undefined;
+        }
+        const dollarMatch = MATH_INLINE_DOLLAR_RE.exec(src);
+        if (dollarMatch) {
+          const expr = dollarMatch[1]!.trim();
+          if (expr) {
+            return {
+              type: 'mathInline',
+              raw: dollarMatch[0],
+              text: expr,
+              displayMode: false,
+            };
+          }
+        }
+        return undefined;
+      },
+    },
     {
       name: 'remoteDesktopRef',
       level: 'inline',
