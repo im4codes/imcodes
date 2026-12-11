@@ -30260,6 +30260,25 @@ html.native-mac-desktop .remote-desktop-window-blocked {
   }
 }
 
+/* Android WebView: system navigation/gesture bars occupy the bottom safe-area inset
+   without iOS's 18px home-indicator slack, so preserve full bottom clearance across all
+   viewport widths and read Capacitor SystemBars --safe-area-inset-bottom as well as --sab/env. */
+html[data-native-platform="android"] .subcard-mobile-footer-status:not(.subcard-mobile-footer-status-inline) {
+  padding: 1px 8px calc(4px + max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-native-platform="android"] .subcard-bar-mobile-empty:not(.subcard-bar-mobile-inline-footer) .subcard-mobile-footer-status {
+  padding: 0 8px calc(4px + max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-native-platform="android"] .subcard-bar-mobile-inline-footer {
+  padding-bottom: calc(4px + max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
+html[data-native-platform="android"] .subcard-bar-mobile-expanded .subcard {
+  max-height: calc(var(--subcard-h, 250px) - 4px - max(var(--sab, 0px), var(--safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+}
+
 /* Chat typography follows the Aa chat preference, including event cards and
    portalled tool previews. Preview cards intentionally keep their compact
    inherited sizing. */

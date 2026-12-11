@@ -3143,4 +3143,40 @@ describe('styles.css regression contracts', () => {
     const defaultLogoRule = css.match(/\.login-brand-logo\s*\{([^}]*)\}/)?.[1] ?? '';
     expect(defaultLogoRule).not.toContain('245, 196, 81');
   });
+
+  it('gives Android mobile footer status full bottom safe-area clearance without iOS 18px subtraction or 15px inline cap', () => {
+    // Base / iOS rules remain unchanged
+    expect(cssWithoutComments).toMatch(/\.subcard-mobile-footer-status\s*\{[^}]*padding:\s*1px 8px max\(0px,\s*calc\(max\(var\(--sab,\s*0px\),\s*env\(safe-area-inset-bottom,\s*0px\)\)\s*-\s*18px\)\);/);
+    expect(cssWithoutComments).toMatch(/\.subcard-bar-mobile-inline-footer\s*\{[^}]*padding-bottom:\s*min\(15px,/);
+
+    // Android rules sit outside @media (max-width: 420px) and use full bottom safe-area clearance
+    const androidFooterMatch = cssWithoutComments.match(
+      /html\[data-native-platform="android"\]\s+\.subcard-mobile-footer-status:not\(\.subcard-mobile-footer-status-inline\)\s*\{([^}]*)\}/,
+    );
+    expect(androidFooterMatch).not.toBeNull();
+    expect(androidFooterMatch![1]).toContain('var(--safe-area-inset-bottom, 0px)');
+    expect(androidFooterMatch![1]).toContain('calc(4px + max(');
+    expect(androidFooterMatch![1]).not.toContain('- 18px');
+
+    const androidEmptyMatch = cssWithoutComments.match(
+      /html\[data-native-platform="android"\]\s+\.subcard-bar-mobile-empty:not\(\.subcard-bar-mobile-inline-footer\)\s+\.subcard-mobile-footer-status\s*\{([^}]*)\}/,
+    );
+    expect(androidEmptyMatch).not.toBeNull();
+    expect(androidEmptyMatch![1]).toContain('var(--safe-area-inset-bottom, 0px)');
+    expect(androidEmptyMatch![1]).not.toContain('- 18px');
+
+    const androidInlineMatch = cssWithoutComments.match(
+      /html\[data-native-platform="android"\]\s+\.subcard-bar-mobile-inline-footer\s*\{([^}]*)\}/,
+    );
+    expect(androidInlineMatch).not.toBeNull();
+    expect(androidInlineMatch![1]).toContain('var(--safe-area-inset-bottom, 0px)');
+    expect(androidInlineMatch![1]).not.toContain('min(15px');
+
+    const androidExpandedCardMatch = cssWithoutComments.match(
+      /html\[data-native-platform="android"\]\s+\.subcard-bar-mobile-expanded\s+\.subcard\s*\{([^}]*)\}/,
+    );
+    expect(androidExpandedCardMatch).not.toBeNull();
+    expect(androidExpandedCardMatch![1]).toContain('var(--safe-area-inset-bottom, 0px)');
+    expect(androidExpandedCardMatch![1]).not.toContain('- 18px');
+  });
 });

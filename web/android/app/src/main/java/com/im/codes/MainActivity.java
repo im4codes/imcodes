@@ -2,15 +2,8 @@ package com.im.codes;
 
 import android.content.Intent;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
-import android.view.View;
-import android.view.ViewGroup;
 import android.webkit.WebSettings;
-
-import androidx.core.graphics.Insets;
-import androidx.core.view.ViewCompat;
-import androidx.core.view.WindowInsetsCompat;
 
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.PluginHandle;
@@ -47,28 +40,9 @@ public class MainActivity extends BridgeActivity {
                 settings.setTextZoom(100);
             }
         }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM
-                && getBridge() != null && getBridge().getWebView() != null) {
-            View webViewParent = (View) getBridge().getWebView().getParent();
-            if (webViewParent != null) {
-                ViewCompat.setOnApplyWindowInsetsListener(webViewParent, (v, insets) -> {
-                    int bottom = 0;
-                    if (insets.isVisible(WindowInsetsCompat.Type.ime())) {
-                        Insets imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime());
-                        bottom = Math.max(0, imeInsets.bottom);
-                    }
-                    ViewGroup.LayoutParams rawLp = v.getLayoutParams();
-                    if (rawLp instanceof ViewGroup.MarginLayoutParams) {
-                        ViewGroup.MarginLayoutParams lp = (ViewGroup.MarginLayoutParams) rawLp;
-                        if (lp.bottomMargin != bottom) {
-                            lp.bottomMargin = bottom;
-                            v.setLayoutParams(lp);
-                        }
-                    }
-                    return ViewCompat.onApplyWindowInsets(v, insets);
-                });
-            }
-        }
+        // SystemBars (Capacitor 8) owns systemBars + IME bottom insets on DecorView across all
+        // API levels (and exposes --safe-area-inset-bottom / env() on WebView >= 140); avoid a
+        // secondary WebView-parent inset listener that would double-apply IME padding.
         ShareReceiverPlugin.handleShareIntent(this, getIntent());
         BackgroundPushPlugin.handleNotificationIntent(getIntent());
     }

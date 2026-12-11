@@ -1329,10 +1329,33 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
 
     const here = dirname(fileURLToPath(import.meta.url));
     const css = readFileSync(resolve(here, '../src/styles.css'), 'utf8');
-    const buildHtml = (opts: { sab: number; android: boolean; withFooter: boolean; expanded: boolean }) => {
+    const buildHtml = (opts: {
+      sab: number;
+      capSafeBottom?: number;
+      android: boolean;
+      withFooter: boolean;
+      expanded: boolean;
+      inlineFooter?: boolean;
+      emptyNonInline?: boolean;
+    }) => {
       const resolvedCss = css.replace(/env\(safe-area-inset-bottom,\s*0px\)/g, `${opts.sab}px`);
+      const capStyle = opts.capSafeBottom !== undefined ? `--safe-area-inset-bottom:${opts.capSafeBottom}px;` : '';
+      const barClasses = [
+        'subcard-bar',
+        'subcard-bar-mobile',
+        opts.expanded ? 'subcard-bar-mobile-expanded' : '',
+        opts.inlineFooter || opts.emptyNonInline ? 'subcard-bar-mobile-empty' : '',
+        opts.inlineFooter ? 'subcard-bar-mobile-inline-footer' : '',
+      ].filter(Boolean).join(' ');
+      const footerMarkup = opts.withFooter
+        ? `<div class="subcard-mobile-footer-status${opts.inlineFooter ? ' subcard-mobile-footer-status-inline' : ''}" data-testid="mobile-subsession-footer-status">
+            <span class="daemon-local-clock subcard-mobile-footer-clock">14:56:33</span>
+            <span class="badge badge-online">● Online</span>
+            <span class="subcard-mobile-footer-version">v20261211</span>
+          </div>`
+        : '';
       return `<!doctype html>
-        <html style="--sab:${opts.sab}px;"${opts.android ? ' data-native-platform="android"' : ''}>
+        <html style="--sab:${opts.sab}px;${capStyle}"${opts.android ? ' data-native-platform="android"' : ''}>
           <head>
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1341,8 +1364,12 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           <body style="margin:0;background:#080b10;color:#f1f4f7;">
             <div class="layout layout-mobile" data-non-developer-mode="true" style="width:100vw;height:100vh;display:flex;flex-direction:column;overflow:hidden;">
               <main class="main" style="flex:1;min-height:0;display:flex;flex-direction:column;justify-content:flex-end;overflow:hidden;">
-                <div class="subcard-bar subcard-bar-mobile${opts.expanded ? ' subcard-bar-mobile-expanded' : ''}">
-                  <div class="subcard-toolbar"><button type="button" class="subcard-toolbar-btn">▲</button></div>
+                <div class="${barClasses}">
+                  <div class="subcard-toolbar">
+                    <button type="button" class="subcard-toolbar-btn">▲</button>
+                    ${opts.inlineFooter ? footerMarkup : ''}
+                  </div>
+                  ${!opts.inlineFooter && !opts.emptyNonInline ? `
                   <div class="subsession-row-with-close">
                     <button type="button" class="subsession-close-all-strip">×</button>
                     ${opts.expanded
@@ -1357,13 +1384,9 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
                             <span class="share-state-indicator share-state-indicator-icon-only"><span class="share-state-icon">⇄</span></span>
                           </button>
                         </div>`}
-                  </div>
-                  ${opts.withFooter
-                    ? `<div class="subcard-mobile-footer-status" data-testid="mobile-subsession-footer-status">
-                        <span class="daemon-local-clock subcard-mobile-footer-clock">14:56:33</span>
-                        <span class="badge badge-online">● Online</span>
-                      </div>`
-                    : ''}
+                  </div>` : ''}
+                  ${opts.emptyNonInline ? '<div class="subcard-empty-state">No active sub-sessions</div>' : ''}
+                  ${!opts.inlineFooter ? footerMarkup : ''}
                 </div>
               </main>
             </div>
@@ -1379,51 +1402,106 @@ describe('Non-Developer Mode layout & sub-session geometry in real Chromium', ()
           { sab: 0, android: false, withFooter: true, expanded: false },
           { sab: 34, android: false, withFooter: true, expanded: false },
           { sab: 0, android: true, withFooter: true, expanded: false },
+          { sab: 24, android: true, withFooter: true, expanded: false },
+          { sab: 48, android: true, withFooter: true, expanded: false },
           { sab: 34, android: true, withFooter: true, expanded: false },
+          { sab: 0, capSafeBottom: 24, android: true, withFooter: true, expanded: false },
+          { sab: 24, android: true, withFooter: true, expanded: false, inlineFooter: true },
+          { sab: 48, android: true, withFooter: true, expanded: true, emptyNonInline: true },
+          { sab: 24, android: true, withFooter: true, expanded: true },
           { sab: 34, android: false, withFooter: true, expanded: true },
           { sab: 34, android: false, withFooter: false, expanded: false },
+          { sab: 24, android: true, withFooter: true, expanded: false, width: 440 },
         ]) {
+          await page.setViewportSize({ width: scenario.width ?? 390, height: 844 });
           await page.setContent(buildHtml(scenario));
-          const geom = await page.evaluate((expanded) => {
-            const row = document.querySelector('.subsession-row-with-close') as HTMLElement;
-            const subBar = expanded ? null : (document.querySelector('.subsession-bar') as HTMLElement);
+          const geom = await page.evaluate(({ expanded, inlineFooter, emptyNonInline }) => {
+            const row = document.querySelector('.subsession-row-with-close') as HTMLElement | null;
+            const subBar = expanded || inlineFooter || emptyNonInline ? null : (document.querySelector('.subsession-bar') as HTMLElement);
             const footer = document.querySelector('[data-testid="mobile-subsession-footer-status"]') as HTMLElement | null;
             const seqBadges = Array.from(document.querySelectorAll('.subsession-card-seq')).map((el) => el.getBoundingClientRect());
             const footerChildren = footer ? Array.from(footer.children).map((el) => el.getBoundingClientRect()) : [];
             const fr = footer?.getBoundingClientRect() ?? null;
             const sbr = subBar?.getBoundingClientRect() ?? null;
-            const rr = row.getBoundingClientRect();
+            const rr = row?.getBoundingClientRect() ?? null;
             const contentTop = footerChildren.length > 0 ? Math.min(...footerChildren.map((r) => r.top)) : null;
             const contentBottom = footerChildren.length > 0 ? Math.max(...footerChildren.map((r) => r.bottom)) : null;
             return {
               subBarMarginBottom: subBar ? getComputedStyle(subBar).marginBottom : null,
               subBarBottom: sbr?.bottom ?? null,
-              rowBottom: rr.bottom,
+              rowBottom: rr?.bottom ?? null,
               seqMaxBottom: seqBadges.length > 0 ? Math.max(...seqBadges.map((r) => r.bottom)) : null,
               footerTop: fr?.top ?? null,
               footerContentTop: contentTop,
               viewportBottomClearance: contentBottom !== null ? window.innerHeight - contentBottom : null,
             };
-          }, scenario.expanded);
+          }, { expanded: scenario.expanded, inlineFooter: !!scenario.inlineFooter, emptyNonInline: !!scenario.emptyNonInline });
 
-          const tag = `sab=${scenario.sab} android=${scenario.android} footer=${scenario.withFooter} expanded=${scenario.expanded}`;
-          if (scenario.withFooter && !scenario.expanded) {
+          const expectedSafeBottom = Math.max(scenario.sab, scenario.capSafeBottom ?? 0);
+          const tag = `sab=${scenario.sab} cap=${scenario.capSafeBottom ?? 0} w=${scenario.width ?? 390} android=${scenario.android} footer=${scenario.withFooter} expanded=${scenario.expanded} inline=${!!scenario.inlineFooter} empty=${!!scenario.emptyNonInline}`;
+          if (scenario.android && scenario.withFooter) {
+            expect(geom.viewportBottomClearance!, `${tag} Android full bottom safe clearance`).toBeGreaterThanOrEqual(expectedSafeBottom + 4 - 0.5);
+            // Legacy WebView (< 140) where DecorView already pads systemBars passes 0px to CSS: keep clearance compact without double-padding
+            if (expectedSafeBottom === 0) {
+              expect(geom.viewportBottomClearance!, `${tag} Android legacy WebView no double-padding`).toBeLessThanOrEqual(12);
+            }
+          }
+          if (scenario.withFooter && !scenario.expanded && !scenario.inlineFooter && !scenario.emptyNonInline) {
             expect(geom.subBarMarginBottom, tag).toBe('4px');
             const gap = geom.footerContentTop! - geom.subBarBottom!;
             expect(gap, `${tag} compact gap`).toBeGreaterThanOrEqual(2);
             expect(gap, `${tag} compact gap`).toBeLessThanOrEqual(10);
             expect(geom.seqMaxBottom!, `${tag} seq unclipped by subsession-bar`).toBeLessThanOrEqual(geom.subBarBottom! + 0.5);
             expect(geom.seqMaxBottom!, `${tag} seq above footer content`).toBeLessThanOrEqual(geom.footerContentTop!);
-            if (scenario.sab === 34) {
+            if (scenario.sab === 34 && !scenario.android) {
               expect(geom.viewportBottomClearance!, `${tag} home indicator clearance`).toBeGreaterThanOrEqual(16);
             }
-          } else if (scenario.withFooter && scenario.expanded) {
-            expect(geom.footerTop!, `${tag} footer below expanded cards`).toBeGreaterThanOrEqual(geom.rowBottom - 0.5);
-            expect(geom.viewportBottomClearance!, `${tag} expanded home indicator clearance`).toBeGreaterThanOrEqual(16);
-          } else {
+          } else if (scenario.withFooter && scenario.expanded && !scenario.emptyNonInline) {
+            expect(geom.footerTop!, `${tag} footer below expanded cards`).toBeGreaterThanOrEqual(geom.rowBottom! - 0.5);
+            if (!scenario.android) {
+              expect(geom.viewportBottomClearance!, `${tag} expanded home indicator clearance`).toBeGreaterThanOrEqual(16);
+            }
+          } else if (!scenario.withFooter) {
             expect(geom.subBarMarginBottom, `${tag} preserves safe-area when no footer`).toBe('38px');
           }
         }
+
+        // Keyboard open/close cycle on Android (Capacitor SystemBars zeros bottom systemBars inset while IME is open)
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page.setContent(buildHtml({ sab: 0, capSafeBottom: 24, android: true, withFooter: true, expanded: false }));
+        const readFooterClearance = async () => page.evaluate(() => {
+          const bar = document.querySelector('.subcard-bar') as HTMLElement;
+          const footer = document.querySelector('[data-testid="mobile-subsession-footer-status"]') as HTMLElement;
+          const children = Array.from(footer.children).map((el) => el.getBoundingClientRect());
+          const contentBottom = Math.max(...children.map((r) => r.bottom));
+          return {
+            barDisplay: getComputedStyle(bar).display,
+            clearance: window.innerHeight - contentBottom,
+          };
+        });
+        expect((await readFooterClearance()).clearance).toBeGreaterThanOrEqual(27.5);
+        // Simulate IME open while focused inside a subcard: SystemBars subtracts ime from systemBars -> 0px
+        await page.evaluate(() => {
+          document.documentElement.classList.add('kb-open', 'subcard-input-focused');
+          document.documentElement.style.setProperty('--safe-area-inset-bottom', '0px');
+        });
+        const kbOpenSubcard = await readFooterClearance();
+        expect(kbOpenSubcard.barDisplay).not.toBe('none');
+        expect(kbOpenSubcard.clearance).toBeGreaterThanOrEqual(3.5);
+        expect(kbOpenSubcard.clearance).toBeLessThanOrEqual(12);
+        // Main session IME open (.kb-open without subcard focus) hides .subcard-bar cleanly
+        await page.evaluate(() => {
+          document.documentElement.classList.remove('subcard-input-focused');
+        });
+        expect(await page.evaluate(() => getComputedStyle(document.querySelector('.subcard-bar')!).display)).toBe('none');
+        // Keyboard close restores full nav-bar clearance with no residual bottom margin
+        await page.evaluate(() => {
+          document.documentElement.classList.remove('kb-open');
+          document.documentElement.style.setProperty('--safe-area-inset-bottom', '24px');
+        });
+        const kbClosed = await readFooterClearance();
+        expect(kbClosed.barDisplay).not.toBe('none');
+        expect(kbClosed.clearance).toBeGreaterThanOrEqual(27.5);
       } finally {
         await page.close();
       }
