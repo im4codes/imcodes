@@ -6508,6 +6508,7 @@
   },
   "machine_terminal": {
     "title": "終端機",
+    "restore": "還原終端機（{{count}}）",
     "open": "終端機",
     "open_window": "在新視窗開啟",
     "shell_label": "Shell",

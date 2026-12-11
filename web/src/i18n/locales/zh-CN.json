@@ -6508,6 +6508,7 @@
   },
   "machine_terminal": {
     "title": "终端",
+    "restore": "恢复终端（{{count}}）",
     "open": "终端",
     "open_window": "独立窗口打开",
     "shell_label": "Shell",

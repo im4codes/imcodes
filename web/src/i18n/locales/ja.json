@@ -6508,6 +6508,7 @@
   },
   "machine_terminal": {
     "title": "ターミナル",
+    "restore": "ターミナルを復元（{{count}}）",
     "open": "ターミナル",
     "open_window": "別ウィンドウで開く",
     "shell_label": "Shell",

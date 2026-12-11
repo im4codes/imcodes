@@ -635,4 +635,30 @@ describe('FloatingPanel', () => {
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: origUA });
     }
   });
+
+  it('routes desktop minimize button to onMinimize when provided and preserves onClose fallback when omitted', () => {
+    const onCloseWithMinimize = vi.fn();
+    const onMinimize = vi.fn();
+    const first = render(
+      <FloatingPanel id="min-custom" title="Terminal" onClose={onCloseWithMinimize} onMinimize={onMinimize}>
+        <div>body</div>
+      </FloatingPanel>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'window.minimize' }));
+    expect(onMinimize).toHaveBeenCalledTimes(1);
+    expect(onCloseWithMinimize).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'window.close' }));
+    expect(onCloseWithMinimize).toHaveBeenCalledTimes(1);
+    first.unmount();
+
+    const onCloseFallback = vi.fn();
+    render(
+      <FloatingPanel id="min-fallback" title="Legacy" onClose={onCloseFallback}>
+        <div>legacy</div>
+      </FloatingPanel>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'window.minimize' }));
+    expect(onCloseFallback).toHaveBeenCalledTimes(1);
+  });
 });

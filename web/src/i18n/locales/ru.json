@@ -6508,6 +6508,7 @@
   },
   "machine_terminal": {
     "title": "Терминал",
+    "restore": "Восстановить терминал ({{count}})",
     "open": "Терминал",
     "open_window": "Открыть в окне",
     "shell_label": "Shell",

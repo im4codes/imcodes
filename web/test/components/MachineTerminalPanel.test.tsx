@@ -59,8 +59,19 @@ vi.mock('../../src/machine-terminal-window.js', async () => {
 });
 
 vi.mock('../../src/components/FloatingPanel.js', () => ({
-  FloatingPanel: ({ title, children, onClose }: { title: string; children: unknown; onClose: () => void }) => (
-    <div data-testid="floating-panel" data-title={title}>
+  FloatingPanel: ({
+    title,
+    children,
+    onClose,
+    onMinimize,
+  }: {
+    title: string;
+    children: unknown;
+    onClose: () => void;
+    onMinimize?: (e: MouseEvent) => void;
+  }) => (
+    <div class="floating-panel" data-testid="floating-panel" data-title={title}>
+      <button type="button" data-testid="floating-panel-minimize" onClick={onMinimize ?? onClose}>minimize</button>
       <button type="button" data-testid="floating-panel-close" onClick={onClose}>close</button>
       {children}
     </div>
@@ -107,6 +118,7 @@ vi.mock('../../src/components/TerminalView.js', async () => {
 });
 
 import { MachineTerminalPanel, type MachineTerminalTab } from '../../src/components/MachineTerminalPanel.js';
+import { RemoteDesktopMinimizedDock } from '../../src/components/RemoteDesktopMinimizedDock.js';
 import { MachineTerminalStandalone } from '../../src/components/MachineTerminalStandalone.js';
 import type { WsClient } from '../../src/ws-client.js';
 
@@ -570,5 +582,134 @@ describe('MachineTerminalPanel', () => {
     });
     await waitFor(() => expect(screen.getByTestId('machine-terminal-standalone')).toBeTruthy());
     expect(document.getElementById('splash')).toBeNull();
+  });
+
+  it('minimizes desktop terminal to a restorable dock chip while keeping PTY sessions alive and stacks alongside other minimized docks', async () => {
+    const anchor = document.createElement('div');
+    anchor.className = 'controlled-nodes-shortcut-group';
+    anchor.getBoundingClientRect = () => ({
+      x: 100,
+      y: 10,
+      left: 100,
+      top: 10,
+      right: 180,
+      bottom: 34,
+      width: 80,
+      height: 24,
+      toJSON: () => ({}),
+    });
+    document.body.appendChild(anchor);
+
+    const fakeWs = createFakeWs();
+    const wsFactory = () => fakeWs as unknown as WsClient;
+    const tabs: MachineTerminalTab[] = [
+      { tabId: 't-1', machine: makeMachine('srv-1', 'Alpha'), shell: 'default' },
+      { tabId: 't-2', machine: makeMachine('srv-2', 'Beta'), shell: 'default' },
+    ];
+    const onClosePanel = vi.fn();
+    const onMinimize = vi.fn();
+    const onRestore = vi.fn();
+    const onFocus = vi.fn();
+    const onSelectTab = vi.fn();
+    const onCloseTab = vi.fn();
+    const onChangeShell = vi.fn();
+
+    try {
+      const dummyOrigin = { current: null };
+      const view = render(
+        <>
+          <RemoteDesktopMinimizedDock
+            originRef={dummyOrigin}
+            label="Remote Desktop · 1"
+            onRestore={vi.fn()}
+          />
+          <MachineTerminalPanel
+            tabs={tabs}
+            activeTabId="t-1"
+            onSelectTab={onSelectTab}
+            onCloseTab={onCloseTab}
+            onChangeShell={onChangeShell}
+            onClosePanel={onClosePanel}
+            minimized={false}
+            onMinimize={onMinimize}
+            onRestore={onRestore}
+            onFocus={onFocus}
+            wsFactory={wsFactory}
+          />
+        </>,
+      );
+
+      await waitFor(() => expect(fakeWs.openMachineTerminal).toHaveBeenCalledTimes(2));
+
+      fireEvent.click(screen.getByTestId('floating-panel-minimize'));
+      expect(onMinimize).toHaveBeenCalledTimes(1);
+      expect(onClosePanel).not.toHaveBeenCalled();
+      expect(fakeWs.closeMachineTerminal).not.toHaveBeenCalled();
+
+      view.rerender(
+        <>
+          <RemoteDesktopMinimizedDock
+            originRef={dummyOrigin}
+            label="Remote Desktop · 1"
+            onRestore={vi.fn()}
+          />
+          <MachineTerminalPanel
+            tabs={tabs}
+            activeTabId="t-1"
+            onSelectTab={onSelectTab}
+            onCloseTab={onCloseTab}
+            onChangeShell={onChangeShell}
+            onClosePanel={onClosePanel}
+            minimized={true}
+            onMinimize={onMinimize}
+            onRestore={onRestore}
+            onFocus={onFocus}
+            wsFactory={wsFactory}
+          />
+        </>,
+      );
+
+      const shell = view.container.querySelector('.machine-terminal-floating-shell') as HTMLElement;
+      expect(shell).toBeTruthy();
+      expect(shell.style.display).toBe('none');
+      expect(shell.getAttribute('aria-hidden')).toBe('true');
+      expect(screen.getByTestId('machine-terminal-session-srv-1')).toBeTruthy();
+      expect(screen.getByTestId('machine-terminal-session-srv-2')).toBeTruthy();
+      expect(fakeWs.closeMachineTerminal).not.toHaveBeenCalled();
+
+      const docks = Array.from(document.querySelectorAll('.remote-desktop-minimized-dock')) as HTMLButtonElement[];
+      expect(docks).toHaveLength(2);
+      const terminalDock = screen.getByRole('button', { name: 'Restore terminal (2)' }) as HTMLButtonElement;
+      expect(terminalDock.textContent).toBe('Terminal · 2');
+      // Stacked below the remote-desktop dock chip (gap 5 + pitch 28 = 39 + 28 = 67px)
+      expect(parseFloat(docks[0]!.style.top)).toBe(39);
+      expect(parseFloat(terminalDock.style.top)).toBe(67);
+
+      fireEvent.click(terminalDock);
+      expect(onRestore).toHaveBeenCalledTimes(1);
+      expect(onFocus).toHaveBeenCalledTimes(1);
+
+      // Mobile layout ignores minimized flag so mobile overlay stays visible without desktop dock
+      mockIsMobile = true;
+      view.rerender(
+        <MachineTerminalPanel
+          tabs={tabs}
+          activeTabId="t-1"
+          onSelectTab={onSelectTab}
+          onCloseTab={onCloseTab}
+          onChangeShell={onChangeShell}
+          onClosePanel={onClosePanel}
+          minimized={true}
+          onMinimize={onMinimize}
+          onRestore={onRestore}
+          onFocus={onFocus}
+          wsFactory={wsFactory}
+        />,
+      );
+      expect(screen.getByTestId('machine-terminal-mobile-overlay')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Restore terminal (2)' })).toBeNull();
+    } finally {
+      anchor.remove();
+    }
   });
 });

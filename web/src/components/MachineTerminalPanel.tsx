@@ -18,6 +18,11 @@ import { openMachineTerminalWindow } from '../machine-terminal-window.js';
 import { isMobileDevice, subscribeDeviceLayoutChange } from '../mobile-device.js';
 import { WsClient } from '../ws-client.js';
 import { FloatingPanel } from './FloatingPanel.js';
+import {
+  rememberMinimizeOrigin,
+  RemoteDesktopMinimizedDock,
+  type RemoteDesktopMinimizeOrigin,
+} from './RemoteDesktopMinimizedDock.js';
 import { TerminalView, type TerminalTransport } from './TerminalView.js';
 
 export interface MachineTerminalTab {
@@ -634,6 +639,9 @@ export interface MachineTerminalPanelProps {
   onCloseTab: (tabId: string) => void;
   onChangeShell: (tabId: string, shell: MachineTerminalShell) => void;
   onClosePanel: () => void;
+  minimized?: boolean;
+  onMinimize?: () => void;
+  onRestore?: () => void;
   zIndex?: number;
   onFocus?: () => void;
   wsFactory?: (machine: MachineListItem) => WsClient;
@@ -646,12 +654,16 @@ export function MachineTerminalPanel({
   onCloseTab,
   onChangeShell,
   onClosePanel,
+  minimized = false,
+  onMinimize,
+  onRestore,
   zIndex = 5110,
   onFocus,
   wsFactory,
 }: MachineTerminalPanelProps) {
   const { t } = useTranslation();
   const [isMobile, setIsMobile] = useState(() => isMobileDevice());
+  const minimizeOriginRef = useRef<RemoteDesktopMinimizeOrigin | null>(null);
 
   useEffect(() => subscribeDeviceLayoutChange(() => {
     setIsMobile(isMobileDevice());
@@ -742,19 +754,49 @@ export function MachineTerminalPanel({
   }
 
   return (
-    <FloatingPanel
-      id="machine-terminal"
-      title={panelTitle}
-      onClose={onClosePanel}
-      defaultW={920}
-      defaultH={620}
-      minW={460}
-      minH={320}
-      zIndex={zIndex}
-      onFocus={onFocus}
-      enableMaximize
-    >
-      {body}
-    </FloatingPanel>
+    <>
+      <div
+        class="machine-terminal-floating-shell"
+        hidden={minimized}
+        aria-hidden={minimized ? 'true' : undefined}
+        inert={minimized || undefined}
+        style={minimized ? { display: 'none' } : undefined}
+      >
+        <FloatingPanel
+          id="machine-terminal"
+          title={panelTitle}
+          onMinimize={onMinimize
+            ? (event) => {
+                rememberMinimizeOrigin(minimizeOriginRef, event.currentTarget as Element | null);
+                onMinimize();
+              }
+            : undefined}
+          onClose={onClosePanel}
+          defaultW={920}
+          defaultH={620}
+          minW={460}
+          minH={320}
+          zIndex={zIndex}
+          onFocus={onFocus}
+          enableMaximize
+        >
+          {body}
+        </FloatingPanel>
+      </div>
+      {minimized && (
+        <RemoteDesktopMinimizedDock
+          originRef={minimizeOriginRef}
+          onRestore={() => {
+            onRestore?.();
+            onFocus?.();
+          }}
+          label={`${t('machine_terminal.title', { defaultValue: 'Terminal' })} · ${tabs.length}`}
+          ariaLabel={t('machine_terminal.restore', {
+            count: tabs.length,
+            defaultValue: 'Restore terminal ({{count}})',
+          })}
+        />
+      )}
+    </>
   );
 }

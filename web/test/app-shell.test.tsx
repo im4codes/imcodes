@@ -1719,9 +1719,12 @@ vi.mock('../src/components/RemoteDesktopWorkspace.js', () => ({
   ),
 }));
 vi.mock('../src/components/MachineTerminalPanel.js', () => ({
-  MachineTerminalPanel: ({ tabs, activeTabId, zIndex, onFocus, onCloseTab, onClosePanel }: any) => (
+  MachineTerminalPanel: ({ tabs, activeTabId, zIndex, minimized, onMinimize, onRestore, onFocus, onCloseTab, onClosePanel }: any) => (
     <div class="machine-terminal-panel" data-testid="machine-terminal-panel" style={{ zIndex }} onMouseDown={onFocus}>
       machine-terminal:{activeTabId ?? ''}:{tabs?.length ?? 0}
+      <span>machine-terminal-minimized:{String(Boolean(minimized))}</span>
+      <button onClick={onMinimize}>machine-terminal-minimize</button>
+      {minimized && <button onClick={onRestore}>machine-terminal-restore</button>}
       <button onClick={() => activeTabId && onCloseTab?.(activeTabId)}>machine-terminal-close-tab</button>
       <button onClick={onClosePanel}>machine-terminal-close</button>
     </div>
@@ -4072,6 +4075,27 @@ describe('App shell', () => {
     fireEvent.click(screen.getByText('controlled-nodes-terminal'));
     await waitFor(() => expect(terminalZ()).toBeGreaterThan(aiDeskZ()));
 
+    // Minimizing and restoring via dock callback preserves tabs, and openMachineTerminal clears minimized
+    expect(screen.getByText('machine-terminal-minimized:false')).toBeTruthy();
+    fireEvent.click(screen.getByText('machine-terminal-minimize'));
+    await waitFor(() => expect(screen.getByText('machine-terminal-minimized:true')).toBeTruthy());
+    fireEvent.click(screen.getByText('machine-terminal-restore'));
+    await waitFor(() => expect(screen.getByText('machine-terminal-minimized:false')).toBeTruthy());
+
+    fireEvent.click(screen.getByText('machine-terminal-minimize'));
+    await waitFor(() => expect(screen.getByText('machine-terminal-minimized:true')).toBeTruthy());
+    focusAiDesk();
+    await waitFor(() => expect(aiDeskZ()).toBeGreaterThan(terminalZ()));
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    await waitFor(() => {
+      expect(screen.getByText('machine-terminal-minimized:false')).toBeTruthy();
+      expect(terminalZ()).toBeGreaterThan(aiDeskZ());
+    });
+
+    // Minimizing then closing the last tab resets minimized state before next open
+    fireEvent.click(screen.getByText('machine-terminal-minimize'));
+    await waitFor(() => expect(screen.getByText('machine-terminal-minimized:true')).toBeTruthy());
+
     // Focus AI Desk above terminal, then close last tab: AI Desk rank must drop back from 7020 -> 7010 (entry removed)
     focusAiDesk();
     await waitFor(() => expect(aiDeskZ()).toBe(7020));
@@ -4081,9 +4105,14 @@ describe('App shell', () => {
       expect(aiDeskZ()).toBe(7010);
     });
 
-    // Re-open terminal, focus AI Desk above it, then close panel directly: AI Desk drops back from 7020 -> 7010
+    // Re-open terminal: minimized was reset to false; minimize again, focus AI Desk, then close panel directly -> resets minimized too
     fireEvent.click(screen.getByText('controlled-nodes-terminal'));
-    await waitFor(() => expect(terminalZ()).toBeGreaterThan(aiDeskZ()));
+    await waitFor(() => {
+      expect(screen.getByText('machine-terminal-minimized:false')).toBeTruthy();
+      expect(terminalZ()).toBeGreaterThan(aiDeskZ());
+    });
+    fireEvent.click(screen.getByText('machine-terminal-minimize'));
+    await waitFor(() => expect(screen.getByText('machine-terminal-minimized:true')).toBeTruthy());
     focusAiDesk();
     await waitFor(() => expect({ ai: aiDeskZ(), term: terminalZ() }).toEqual({ ai: 7020, term: 7010 }));
     fireEvent.click(screen.getByText('machine-terminal-close'));
@@ -4091,6 +4120,10 @@ describe('App shell', () => {
       expect(screen.queryByTestId('machine-terminal-panel')).toBeNull();
       expect(aiDeskZ()).toBe(7010);
     });
+    fireEvent.click(screen.getByText('controlled-nodes-terminal'));
+    await waitFor(() => expect(screen.getByText('machine-terminal-minimized:false')).toBeTruthy());
+    fireEvent.click(screen.getByText('machine-terminal-close'));
+    await waitFor(() => expect(screen.queryByTestId('machine-terminal-panel')).toBeNull());
     expect(terminalPanel).toBeTruthy();
   }, 20_000);
 

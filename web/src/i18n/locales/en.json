@@ -6508,6 +6508,7 @@
   },
   "machine_terminal": {
     "title": "Terminal",
+    "restore": "Restore terminal ({{count}})",
     "open": "Terminal",
     "open_window": "Open in window",
     "shell_label": "Shell",

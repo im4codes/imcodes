@@ -5833,6 +5833,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     tabs: MachineTerminalTab[];
     activeTabId: string | null;
   }>({ tabs: [], activeTabId: null });
+  const [machineTerminalMinimized, setMachineTerminalMinimized] = useState(false);
 
   const openMachineTerminal = useCallback((machine: MachineListItem) => {
     if (!canOpenMachineTerminal(machine)) return;
@@ -5850,6 +5851,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         activeTabId: tabId,
       };
     });
+    setMachineTerminalMinimized(false);
     ensureDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal, {
       kind: DESKTOP_WINDOW_KINDS.machineTerminal,
     }, { bringToFront: true });
@@ -7067,6 +7069,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
   useEffect(() => {
     if (machineTerminalState.tabs.length === 0) {
+      setMachineTerminalMinimized(false);
       removeDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal);
     }
   }, [machineTerminalState.tabs.length, removeDesktopWindow]);
@@ -19222,8 +19225,12 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
               ...s,
               tabs: s.tabs.map((t) => (t.tabId === tabId ? { ...t, shell } : t)),
             }))}
+            minimized={machineTerminalMinimized}
+            onMinimize={() => setMachineTerminalMinimized(true)}
+            onRestore={() => setMachineTerminalMinimized(false)}
             onClosePanel={() => {
               setMachineTerminalState({ tabs: [], activeTabId: null });
+              setMachineTerminalMinimized(false);
               removeDesktopWindow(DESKTOP_WINDOW_IDS.machineTerminal);
             }}
             zIndex={getDesktopWindowZIndex(DESKTOP_WINDOW_IDS.machineTerminal, isMobile ? 6530 : 5110)}

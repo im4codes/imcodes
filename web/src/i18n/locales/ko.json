@@ -6508,6 +6508,7 @@
   },
   "machine_terminal": {
     "title": "터미널",
+    "restore": "터미널 복원 ({{count}})",
     "open": "터미널",
     "open_window": "새 창에서 열기",
     "shell_label": "Shell",

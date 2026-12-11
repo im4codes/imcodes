@@ -26,6 +26,7 @@ interface Props {
   title: string;
   children: ComponentChildren;
   onClose: () => void;
+  onMinimize?: (event: MouseEvent) => void;
   zIndex?: number;
   onFocus?: () => void;
   onPin?: () => void;
@@ -173,6 +174,7 @@ export function FloatingPanel({
   title,
   children,
   onClose,
+  onMinimize,
   zIndex = 2000,
   onFocus,
   onPin,
@@ -524,7 +526,7 @@ export function FloatingPanel({
           />
         )}
         <button
-          onClick={onClose}
+          onClick={onMinimize ?? onClose}
           class="subsession-minimize-btn"
           title={t('window.minimize')}
           aria-label={t('window.minimize')}
