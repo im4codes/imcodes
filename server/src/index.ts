@@ -2,6 +2,7 @@ import { r2RelayConfig, r2RelayOrigin, startR2RelayCleanup } from './services/r2
 import { taskPairTitleAuthorityRoutes } from './routes/task-pair-title-authority.js';
 import { TASK_PAIR_TITLE_AUTHORITY_PATH } from '../../shared/task-pair-title-access.js';
 import { SERVER_HEALTH_PATH, type ServerHealthResponse } from '../../shared/daemon-upgrade.js';
+import { ANDROID_RELEASE_CHANNEL_HEADER } from '../../shared/client-downloads.js';
 import {
   MachineGroupInvalidationRuntime,
   machineGroupInvalidationReady,
@@ -812,6 +813,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
     },
     allowHeaders: ['Authorization', 'Content-Type', 'X-CSRF-Token', 'X-Platform', 'X-App-Version', 'X-Bundle-Version', CLIENT_CAPABILITIES_HEADER, CLIENT_TIMEZONE_HEADER, DEVICE_TIMEZONE_HEADER, EXPECTED_USER_ID_HEADER],
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    exposeHeaders: [ANDROID_RELEASE_CHANNEL_HEADER],
     credentials: true,
   });
   app.use('/api/*', corsMiddleware);

@@ -4,6 +4,7 @@ import { resolve, sep } from 'node:path';
 import { Hono, type Context } from 'hono';
 import type { Env, EnvConfig } from '../env.js';
 import {
+  ANDROID_RELEASE_CHANNEL_HEADER,
   CLIENT_DOWNLOAD_RESOLVE_MODES,
   CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM,
   CLIENT_DOWNLOAD_RESOLVE_QUERY_VALUE,
@@ -132,7 +133,7 @@ export function createDownloadsRoutes(
     const manifest = dir ? await loadReleaseArtifactsManifest(dir) : null;
     const serverChannel: ArtifactReleaseChannel = resolveArtifactChannel(manifest?.version);
     const channel: ArtifactReleaseChannel = channelQuery.channel ?? serverChannel;
-    c.header('X-IMCodes-Release-Channel', channel);
+    c.header(ANDROID_RELEASE_CHANNEL_HEADER, channel);
 
     const resolved = await fetchAndroidReleaseManifest(env, channel, channelQuery.channel);
     if (resolved.status === 'not_found') {

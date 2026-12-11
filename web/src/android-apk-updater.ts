@@ -1,5 +1,6 @@
 import {
   ANDROID_FLAVORS,
+  ANDROID_RELEASE_CHANNEL_HEADER,
   ANDROID_RELEASE_MANIFEST_PATH,
   CLIENT_DOWNLOAD_RESOLVE_MODES,
   CLIENT_DOWNLOAD_RESOLVE_QUERY_PARAM,
@@ -100,7 +101,10 @@ type GlobalCapacitorBridge = {
   isPluginAvailable?: (name: string) => boolean;
 };
 
-const MANIFEST_FETCH_TIMEOUT_MS = 10_000;
+// Server endpoint may spend up to 10s (R2_MANIFEST_FETCH_TIMEOUT_MS) waiting on
+// upstream before emitting 503 with fallbackManifestUrl; give server discovery headroom.
+const SERVER_MANIFEST_FETCH_TIMEOUT_MS = 15_000;
+const DIRECT_MANIFEST_FETCH_TIMEOUT_MS = 10_000;
 const RESOLVE_URL_TIMEOUT_MS = 8_000;
 const CHECK_THROTTLE_MS = 60 * 60 * 1000;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
@@ -463,7 +467,7 @@ function detectChannelFromServerManifest(
   manifest: AndroidReleaseManifestResponse,
 ): AndroidReleaseChannel | undefined {
   const headerChannel = typeof res.headers?.get === 'function'
-    ? normalizeReleaseChannel(res.headers.get('x-imcodes-release-channel')?.trim())
+    ? normalizeReleaseChannel(res.headers.get(ANDROID_RELEASE_CHANNEL_HEADER)?.trim())
     : undefined;
   if (headerChannel) return headerChannel;
   try {
@@ -481,7 +485,7 @@ async function fetchDirectFallbackManifest(
   channel: AndroidReleaseChannel | undefined,
 ): Promise<AndroidReleaseManifestResponse> {
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), MANIFEST_FETCH_TIMEOUT_MS) : null;
+  const timer = controller ? setTimeout(() => controller.abort(), DIRECT_MANIFEST_FETCH_TIMEOUT_MS) : null;
   try {
     const res = await fetch(fallbackUrl, {
       method: 'GET',
@@ -521,7 +525,7 @@ async function fetchManifestFromServer(
   }
 
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), MANIFEST_FETCH_TIMEOUT_MS) : null;
+  const timer = controller ? setTimeout(() => controller.abort(), SERVER_MANIFEST_FETCH_TIMEOUT_MS) : null;
   let fallbackUrl = '';
   let fallbackChannel: AndroidReleaseChannel | undefined;
   let serverStatus = 0;
@@ -539,7 +543,7 @@ async function fetchManifestFromServer(
     if (!res.ok) {
       if (res.status >= 500 && res.status < 600) {
         const headerChannel = typeof res.headers?.get === 'function'
-          ? normalizeReleaseChannel(res.headers.get('x-imcodes-release-channel')?.trim())
+          ? normalizeReleaseChannel(res.headers.get(ANDROID_RELEASE_CHANNEL_HEADER)?.trim())
           : undefined;
         fallbackChannel = headerChannel;
         try {

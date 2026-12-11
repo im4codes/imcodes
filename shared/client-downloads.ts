@@ -37,6 +37,7 @@ export const ANDROID_FLAVORS = {
 export type AndroidFlavor = (typeof ANDROID_FLAVORS)[keyof typeof ANDROID_FLAVORS];
 
 export const ANDROID_RELEASE_MANIFEST_PATH = '/api/downloads/android/manifest' as const;
+export const ANDROID_RELEASE_CHANNEL_HEADER = 'X-IMCodes-Release-Channel' as const;
 
 export interface AndroidReleaseVariant {
   sha256: string;

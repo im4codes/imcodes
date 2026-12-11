@@ -1022,5 +1022,41 @@ describe('two-channel R2 distribution, /api/downloads/latest, and Linux/macOS RD
     const notFoundRes = await app.request('/api/downloads/android/manifest?channel=dev');
     expect(notFoundRes.status).toBe(404);
     expect(await notFoundRes.json()).toEqual({ error: 'not_found' });
+
+    // Real buildApp exposes X-IMCodes-Release-Channel in CORS Access-Control-Expose-Headers for native Android WebView
+    process.env.IMCODES_NODE_EXE_DIR = dir;
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL = 'https://cdn.imcodes.example';
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX = 'releases';
+    const corsApp = buildApp({
+      DB: { queryOne: async () => null, execute: async () => ({ changes: 1 }) } as never,
+      JWT_SIGNING_KEY: 'test-signing-key-32-bytes-minimum',
+      BOT_ENCRYPTION_KEY: '0'.repeat(32),
+      SERVER_URL: 'https://app.im.codes',
+      ALLOWED_ORIGINS: '',
+      TRUSTED_PROXIES: '',
+      BIND_HOST: '127.0.0.1',
+      PORT: '3000',
+      NODE_ENV: 'test',
+      CONTROLLED_NODE_ARTIFACT_R2_BASE_URL: 'https://cdn.imcodes.example',
+      CONTROLLED_NODE_ARTIFACT_R2_PREFIX: 'releases',
+    } as never);
+    setR2ManifestFetchForTests(async () => new Response(JSON.stringify({
+      schemaVersion: 1,
+      tag: 'android-v1.9',
+      version: '1.9',
+      versionCode: 10,
+      updatedAt: '2026-12-11T00:00:00.000Z',
+      files: {
+        withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: withFcmHash, sizeBytes: 123456 },
+        withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: withoutFcmHash, sizeBytes: 234567 },
+      },
+    }), { status: 200 }));
+    const corsRes = await corsApp.request('/api/downloads/android/manifest?channel=master', {
+      headers: { Origin: 'https://localhost' },
+    });
+    expect(corsRes.status).toBe(200);
+    expect(corsRes.headers.get('access-control-allow-origin')).toBe('https://localhost');
+    expect(corsRes.headers.get('x-imcodes-release-channel')).toBe('master');
+    expect((corsRes.headers.get('access-control-expose-headers') ?? '').toLowerCase()).toContain('x-imcodes-release-channel');
   });
 });

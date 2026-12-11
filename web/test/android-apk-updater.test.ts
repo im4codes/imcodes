@@ -795,4 +795,106 @@ describe('android-apk-updater', () => {
     expect(explicitRes.availableVersion).toBe('1.7');
     expect(explicitUrls).toEqual(['https://dl.im.codes/master/android/latest.json']);
   });
+
+  it('survives full 10s server upstream R2 timeout with AbortSignal before falling back cleanly to 503 fallbackManifestUrl, and still aborts cleanly when exceeding server deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      setAndroidBridge(true);
+      setAndroidApkUpdaterPluginForTests({
+        getAppInfo: async () => ({
+          versionCode: 2,
+          versionName: '1.1',
+          flavor: 'withFcm',
+          packageName: 'com.im.codes',
+          canRequestPackageInstalls: true,
+        }),
+        downloadApk: vi.fn(),
+        cancelDownload: vi.fn(async () => ({ cancelled: false })),
+        installDownloadedApk: async () => ({ status: 'installer_launched' }),
+        addListener: async () => ({ remove: async () => {} }),
+      });
+
+      const observedUrls: string[] = [];
+      let serverDelayMs = 10_050;
+      vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        observedUrls.push(url);
+        return new Promise<Response>((resolve, reject) => {
+          const signal = init?.signal;
+          const onAbort = () => reject(new DOMException('The operation was aborted', 'AbortError'));
+          if (signal?.aborted) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener('abort', onAbort, { once: true });
+
+          if (url === 'https://srv.imcodes.example/api/downloads/android/manifest') {
+            setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve(new Response(JSON.stringify({
+                error: 'manifest_unavailable',
+                channel: 'dev',
+                fallbackManifestUrl: 'https://dl.im.codes/dev/android/latest.json',
+              }), { status: 503, headers: { 'content-type': 'application/json' } }));
+            }, serverDelayMs);
+            return;
+          }
+          if (url === 'https://dl.im.codes/dev/android/latest.json') {
+            setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve(new Response(JSON.stringify({
+                schemaVersion: 1,
+                tag: 'android-dev-v1.8',
+                version: '1.8',
+                versionCode: 10,
+                updatedAt: '2026-12-11T03:00:00Z',
+                files: {
+                  withFcm: { filename: 'imcodes-with-fcm-latest.apk', sha256: WITH_FCM_SHA, sizeBytes: 17_000 },
+                  withoutFcm: { filename: 'imcodes-without-fcm-latest.apk', sha256: WITHOUT_FCM_SHA, sizeBytes: 16_000 },
+                },
+              }), { status: 200 }));
+            }, 100);
+            return;
+          }
+          reject(new Error(`Unexpected URL ${url}`));
+        });
+      }));
+
+      // Cold install (`versionName: '1.1'`, empty localStorage): server responds at 10,050ms (> 10s R2 timeout).
+      // Client server deadline (15s) keeps the request alive so 503 fallbackManifestUrl still resolves to available!
+      const slowCheckPromise = checkForAndroidApkUpdates();
+      await vi.advanceTimersByTimeAsync(10_200);
+      const slowCheckResult = await slowCheckPromise;
+      expect(slowCheckResult.state).toBe('available');
+      expect(slowCheckResult.availableVersion).toBe('1.8');
+      expect(observedUrls).toEqual([
+        'https://srv.imcodes.example/api/downloads/android/manifest',
+        'https://dl.im.codes/dev/android/latest.json',
+      ]);
+
+      // Reset cache and simulate an unresponsive server exceeding even the 15s deadline -> bounded abort error
+      resetAndroidApkUpdaterForTests();
+      setAndroidApkUpdaterPluginForTests({
+        getAppInfo: async () => ({
+          versionCode: 2,
+          versionName: '1.1',
+          flavor: 'withFcm',
+          packageName: 'com.im.codes',
+          canRequestPackageInstalls: true,
+        }),
+        downloadApk: vi.fn(),
+        cancelDownload: vi.fn(async () => ({ cancelled: false })),
+        installDownloadedApk: async () => ({ status: 'installer_launched' }),
+        addListener: async () => ({ remove: async () => {} }),
+      });
+      serverDelayMs = 20_000;
+      const deadCheckPromise = checkForAndroidApkUpdates();
+      await vi.advanceTimersByTimeAsync(15_100);
+      const deadCheckResult = await deadCheckPromise;
+      expect(deadCheckResult.state).toBe('error');
+      expect(deadCheckResult.error).toContain('abort');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
