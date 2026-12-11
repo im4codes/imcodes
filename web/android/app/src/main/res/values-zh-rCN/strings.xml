@@ -3,6 +3,7 @@
     <string name="app_name">IM.codes爱码</string>
     <string name="title_activity_main">IM.codes爱码</string>
     <string name="bg_push_notification_title">IM.codes爱码</string>
+    <string name="bg_push_notification_text_auth_error">认证已过期 — 请重新登录</string>
     <string name="notification_action_approve_recommended">批准推荐</string>
     <string name="notification_action_reply">回复</string>
     <string name="notification_action_reply_hint">输入回复…</string>

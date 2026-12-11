@@ -6,7 +6,6 @@ import android.os.Bundle;
 import android.webkit.WebSettings;
 
 import com.getcapacitor.BridgeActivity;
-import com.getcapacitor.PluginHandle;
 import com.imcodes.speech.SpeechModelExtractor;
 import com.imcodes.speech.StreamingSpeechPlugin;
 
@@ -45,6 +44,7 @@ public class MainActivity extends BridgeActivity {
         // secondary WebView-parent inset listener that would double-apply IME padding.
         ShareReceiverPlugin.handleShareIntent(this, getIntent());
         BackgroundPushPlugin.handleNotificationIntent(getIntent());
+        handleAuthCallbackIntent(getIntent());
     }
 
     @Override
@@ -69,20 +69,12 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         // Forward deep link callbacks to AuthSessionPlugin
-        if (intent == null) {
-            return;
-        }
-        Uri uri = intent.getData();
-        if (uri == null || !"imcodes".equals(uri.getScheme()) || getBridge() == null) {
-            return;
-        }
-        PluginHandle pluginHandle = getBridge().getPlugin("AuthSession");
-        if (pluginHandle == null) {
-            return;
-        }
-        Object instance = pluginHandle.getInstance();
-        if (instance instanceof AuthSessionPlugin) {
-            ((AuthSessionPlugin) instance).handleCallback(uri);
+        handleAuthCallbackIntent(intent);
+    }
+
+    private void handleAuthCallbackIntent(Intent intent) {
+        if (AuthSessionPlugin.handleAuthCallbackIntent(this, getBridge(), intent)) {
+            intent.setData(null);
         }
     }
 

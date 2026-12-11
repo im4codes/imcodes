@@ -445,6 +445,105 @@ export function LoginPage({
     }
   };
 
+  const handleNativeAuthCallbackUrl = async (
+    callbackUrl: string,
+    targetServerUrl: string,
+    attempt: LoginAuthAttempt,
+  ) => {
+    const parsed = new URL(callbackUrl);
+    const cbError = parsed.searchParams.get('error');
+    if (cbError) {
+      if (cbError === AUTH_ERROR_CODES.ACCOUNT_PENDING) {
+        setError(t('login.account_pending'));
+      } else if (cbError === AUTH_ERROR_CODES.ACCOUNT_DISABLED) {
+        setError(t('login.account_disabled'));
+      } else {
+        setError(t(classifyPasskeyError(cbError, 'login.passkey_error')));
+      }
+      return;
+    }
+    const nonce = parsed.searchParams.get('nonce');
+    const key = parsed.searchParams.get('key');
+    const userId = parsed.searchParams.get('userId');
+    const keyId = parsed.searchParams.get('keyId');
+    // Try nonce exchange first (secure path), fall back to legacy direct key
+    let resolved = false;
+    let nonceExchangeFailed = false;
+    if (nonce) {
+      try {
+        const exchanged = await exchangeNonceWithRetry(targetServerUrl, nonce);
+        if (!attempt.isCurrent()) return;
+        await submitNativeCredentials({
+          serverUrl: targetServerUrl,
+          userId: exchanged.userId,
+          apiKey: exchanged.apiKey,
+          keyId: exchanged.keyId,
+        });
+        resolved = true;
+      } catch {
+        // Nonce exchange failed — fall through to legacy key path
+        nonceExchangeFailed = true;
+      }
+    }
+    if (!resolved && key && userId && keyId) {
+      if (!attempt.isCurrent()) return;
+      await submitNativeCredentials({
+        serverUrl: targetServerUrl,
+        userId,
+        apiKey: key,
+        keyId,
+      });
+      resolved = true;
+    }
+    if (!resolved) {
+      setError(t(nonceExchangeFailed || !nonce ? 'login.nonce_exchange_failed' : 'login.passkey_error'));
+    }
+  };
+
+  const coldCallbackOriginCheckedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isNative() || !serverUrl) return;
+    const serverCheck = validateNativePasskeyServerUrl(serverUrl);
+    if (!serverCheck.valid) return;
+    const normalizedOrigin = new URL(serverUrl).origin;
+    if (coldCallbackOriginCheckedRef.current === normalizedOrigin) return;
+    coldCallbackOriginCheckedRef.current = normalizedOrigin;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const AuthSession = (await import('../plugins/auth-session.js')).default;
+        if (typeof AuthSession.consumePendingCallback !== 'function') return;
+        const res = await AuthSession.consumePendingCallback({ host: 'auth' });
+        const pending = res?.callback ?? null;
+        if (cancelled || !pending?.url) return;
+        if (pending.serverOrigin && pending.serverOrigin !== normalizedOrigin) {
+          return;
+        }
+        const attempt = startAuthAttempt();
+        if (!attempt) return;
+        setLoading(true);
+        setError(null);
+        try {
+          await handleNativeAuthCallbackUrl(pending.url, serverUrl, attempt);
+        } catch (err: unknown) {
+          if (!attempt.isCurrent()) return;
+          if (!isNativeAuthSheetCancellation(err)) {
+            setError(t(classifyPasskeyError(err, 'login.passkey_error')));
+          }
+        } finally {
+          attempt.finish();
+          if (attempt.isCurrent()) setLoading(false);
+        }
+      } catch {
+        // Cold-launch recovery is best-effort and unavailable on iOS/web.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverUrl]);
+
   // Native: open ASWebAuthenticationSession → server page auto-triggers passkey →
   // redirect to imcodes://auth?key=...&userId=...&keyId=... → session auto-closes.
   // Works with ANY server domain — no hardcoding.
@@ -465,54 +564,7 @@ export function LoginPage({
       if (action) url += `&action=${action}`;
       const result = await AuthSession.start({ url, callbackScheme: 'imcodes', prefersEphemeral: false });
       if (!attempt.isCurrent()) return;
-      const parsed = new URL(result.url);
-      const cbError = parsed.searchParams.get('error');
-      if (cbError) {
-        if (cbError === AUTH_ERROR_CODES.ACCOUNT_PENDING) {
-          setError(t('login.account_pending'));
-        } else if (cbError === AUTH_ERROR_CODES.ACCOUNT_DISABLED) {
-          setError(t('login.account_disabled'));
-        } else {
-          setError(t(classifyPasskeyError(cbError, 'login.passkey_error')));
-        }
-        return;
-      }
-      const nonce = parsed.searchParams.get('nonce');
-      const key = parsed.searchParams.get('key');
-      const userId = parsed.searchParams.get('userId');
-      const keyId = parsed.searchParams.get('keyId');
-      // Try nonce exchange first (secure path), fall back to legacy direct key
-      let resolved = false;
-      let nonceExchangeFailed = false;
-      if (nonce) {
-        try {
-          const exchanged = await exchangeNonceWithRetry(targetServerUrl, nonce);
-          if (!attempt.isCurrent()) return;
-          await submitNativeCredentials({
-            serverUrl: targetServerUrl,
-            userId: exchanged.userId,
-            apiKey: exchanged.apiKey,
-            keyId: exchanged.keyId,
-          });
-          resolved = true;
-        } catch {
-          // Nonce exchange failed — fall through to legacy key path
-          nonceExchangeFailed = true;
-        }
-      }
-      if (!resolved && key && userId && keyId) {
-        if (!attempt.isCurrent()) return;
-        await submitNativeCredentials({
-          serverUrl: targetServerUrl,
-          userId,
-          apiKey: key,
-          keyId,
-        });
-        resolved = true;
-      }
-      if (!resolved) {
-        setError(t(nonceExchangeFailed || !nonce ? 'login.nonce_exchange_failed' : 'login.passkey_error'));
-      }
+      await handleNativeAuthCallbackUrl(result.url, targetServerUrl, attempt);
     } catch (err: unknown) {
       if (!attempt.isCurrent()) return;
       if (!isNativeAuthSheetCancellation(err)) {
