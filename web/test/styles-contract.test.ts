@@ -748,6 +748,12 @@ describe('styles.css regression contracts', () => {
     const windowRule = css.match(/\.subsession-window\s*\{[^}]*\}/);
     expect(windowRule).not.toBeNull();
     expect(windowRule![0]).toMatch(/border:\s*1px solid var\(--subsession-accent-color/);
+    expect(windowRule![0]).toMatch(/border-radius:\s*14px/);
+
+    const headerRule = css.match(/\.subsession-header\s*\{[^}]*\}/);
+    expect(headerRule).not.toBeNull();
+    expect(headerRule![0]).toMatch(/border-top-left-radius:\s*inherit/);
+    expect(headerRule![0]).toMatch(/border-top-right-radius:\s*inherit/);
 
     const maximizedWindowRule = css.match(/\.subsession-window-maximized\s*\{[^}]*\}/);
     expect(maximizedWindowRule).not.toBeNull();
