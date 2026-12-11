@@ -43,11 +43,13 @@ export interface CollaboraViewportSnapshot {
   kind: 'collabora';
   scrollTop: number;
   scrollLeft: number;
+  scrollHeight?: number;
   scrollRatioY?: number;
   scrollRatioX?: number;
   zoom?: number;
   zoomPercent?: number;
   pageIndex?: number;
+  pageCount?: number;
   sheetIndex?: number;
   sheetName?: string;
   cellRef?: string;
@@ -2304,6 +2306,7 @@ function OfficePreviewDocument({
   const stagingTimeoutRef = useRef<number | null>(null);
   const activeSessionRef = useRef<{ token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null>(null);
   const stagingSessionRef = useRef<{ token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null>(null);
+  const configRequestGenRef = useRef(0);
 
   const releaseTrackedSession = useCallback((
     session: { token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null,
@@ -2334,6 +2337,44 @@ function OfficePreviewDocument({
     }
     setStagingSlot(null);
   }, [releaseTrackedSession]);
+
+  const preserveDirtyEditWithUpdateBanner = useCallback((remote: LoadedDocRevision | null) => {
+    cancelBackgroundRefresh();
+    if (remote) {
+      pendingExternalRevisionRef.current = remote;
+    }
+    setExternalUpdateBanner(true);
+  }, [cancelBackgroundRefresh]);
+
+  const applyHardAuthDenial = useCallback((reasonMsg: string) => {
+    cancelBackgroundRefresh();
+    setActiveSlot(null);
+    const staleActive = activeSessionRef.current;
+    activeSessionRef.current = null;
+    releaseTrackedSession(staleActive, false);
+    setAuthDeniedError(reasonMsg || 'Access denied');
+    setOoState({ loading: false, config: null, forceLocal: false });
+  }, [cancelBackgroundRefresh, releaseTrackedSession]);
+
+  const applyHardPermissionDowngrade = useCallback(() => {
+    cancelBackgroundRefresh();
+    setActiveSlot(null);
+    const staleActive = activeSessionRef.current;
+    activeSessionRef.current = null;
+    releaseTrackedSession(staleActive, false);
+    editSyncStateRef.current = 'clean';
+    pendingExternalRevisionRef.current = null;
+    loadedRevisionRef.current = null;
+    liveEditorGenerationRef.current = undefined;
+    setExternalUpdateBanner(false);
+    setOoState({
+      loading: true,
+      config: null,
+      forceLocal: false,
+    });
+    setMode('view');
+    setOoRetryKey((k) => k + 1);
+  }, [cancelBackgroundRefresh, releaseTrackedSession]);
 
   const isAuthDeniedConfigError = useCallback((err: unknown): { denied: boolean; msg: string } => {
     const status = err instanceof ApiError ? err.status : 0;
@@ -2399,8 +2440,15 @@ function OfficePreviewDocument({
 
   const handleStagingFailed = useCallback((generation: number, _reason: string) => {
     if (generation !== bgRefreshGenRef.current) return;
+    const failedRevision = inflightRevisionRef.current
+      ?? stagingSlotRef.current?.targetRevision
+      ?? pendingExternalRevisionRef.current;
+    if (effectiveModeRef.current === 'edit' && editSyncStateRef.current !== 'clean') {
+      preserveDirtyEditWithUpdateBanner(failedRevision);
+      return;
+    }
     triggerReloadLatest();
-  }, [triggerReloadLatest]);
+  }, [preserveDirtyEditWithUpdateBanner, triggerReloadLatest]);
 
   const handleStagingReady = useCallback((generation: number) => {
     if (generation !== bgRefreshGenRef.current) return;
@@ -2411,17 +2459,7 @@ function OfficePreviewDocument({
       stagingTimeoutRef.current = null;
     }
     if (effectiveModeRef.current === 'edit' && editSyncStateRef.current !== 'clean') {
-      if (stagingSessionRef.current) {
-        const unused = stagingSessionRef.current;
-        stagingSessionRef.current = null;
-        releaseTrackedSession(unused, false);
-      }
-      inflightRevisionRef.current = null;
-      if (readyStaging.targetRevision) {
-        pendingExternalRevisionRef.current = readyStaging.targetRevision;
-      }
-      setStagingSlot(null);
-      setExternalUpdateBanner(true);
+      preserveDirtyEditWithUpdateBanner(readyStaging.targetRevision ?? null);
       return;
     }
 
@@ -2448,7 +2486,7 @@ function OfficePreviewDocument({
     if (previousActiveSession && previousActiveSession.token !== activeSessionRef.current?.token) {
       releaseTrackedSession(previousActiveSession, false);
     }
-  }, [releaseTrackedSession]);
+  }, [preserveDirtyEditWithUpdateBanner, releaseTrackedSession]);
 
   const triggerBackgroundRefresh = useCallback((remote: LoadedDocRevision) => {
     if (!hasRemoteTarget || authDeniedError || (!cloudDocId && !serverId)) {
@@ -2469,6 +2507,10 @@ function OfficePreviewDocument({
     void (async () => {
       const capturedViewport = await (captureViewportRef.current?.().catch(() => null) ?? Promise.resolve(null));
       if (controller.signal.aborted || gen !== bgRefreshGenRef.current) return;
+      if (effectiveModeRef.current === 'edit' && editSyncStateRef.current !== 'clean') {
+        preserveDirtyEditWithUpdateBanner(remote);
+        return;
+      }
 
       try {
         const res = cloudDocId
@@ -2481,11 +2523,22 @@ function OfficePreviewDocument({
               sessionName,
               mobile: isMobileViewport,
             });
-        const newSession = tracksEditor && res.editorSessionToken && (readOnly ? 'view' : res.mode) === 'edit'
+        const resolvedConfigMode = readOnly ? 'view' : res.mode;
+        const newSession = tracksEditor && res.editorSessionToken && resolvedConfigMode === 'edit'
           ? { token: res.editorSessionToken, engine: res.engine }
           : null;
         if (controller.signal.aborted || gen !== bgRefreshGenRef.current) {
           releaseTrackedSession(newSession, false);
+          return;
+        }
+        if (requestMode === 'edit' && resolvedConfigMode === 'view') {
+          releaseTrackedSession(newSession, false);
+          applyHardPermissionDowngrade();
+          return;
+        }
+        if (effectiveModeRef.current === 'edit' && editSyncStateRef.current !== 'clean') {
+          releaseTrackedSession(newSession, false);
+          preserveDirtyEditWithUpdateBanner(remote);
           return;
         }
         const resolvedUrl = res.fileUrl || res.config?.document?.url || '';
@@ -2500,16 +2553,12 @@ function OfficePreviewDocument({
           releaseTrackedSession(newSession, false);
           cancelBackgroundRefresh();
           setActiveSlot(null);
+          const staleActive = activeSessionRef.current;
+          activeSessionRef.current = null;
+          releaseTrackedSession(staleActive, false);
           loadedRevisionRef.current = remote;
           pendingExternalRevisionRef.current = null;
           setOoState({ loading: false, config: res, forceLocal: false });
-          return;
-        }
-        if (effectiveModeRef.current === 'edit' && editSyncStateRef.current !== 'clean') {
-          releaseTrackedSession(newSession, false);
-          inflightRevisionRef.current = null;
-          pendingExternalRevisionRef.current = remote;
-          setExternalUpdateBanner(true);
           return;
         }
 
@@ -2532,13 +2581,7 @@ function OfficePreviewDocument({
         if (controller.signal.aborted || gen !== bgRefreshGenRef.current) return;
         const { denied, msg } = isAuthDeniedConfigError(err);
         if (denied) {
-          cancelBackgroundRefresh();
-          setActiveSlot(null);
-          const staleActive = activeSessionRef.current;
-          activeSessionRef.current = null;
-          releaseTrackedSession(staleActive, false);
-          setAuthDeniedError(msg || 'Access denied');
-          setOoState({ loading: false, config: null, forceLocal: false });
+          applyHardAuthDenial(msg);
           return;
         }
         handleStagingFailed(gen, msg || 'Background preload failed');
@@ -2546,6 +2589,8 @@ function OfficePreviewDocument({
     })();
   }, [
     accountUserId,
+    applyHardAuthDenial,
+    applyHardPermissionDowngrade,
     authDeniedError,
     cancelBackgroundRefresh,
     cloudDocId,
@@ -2555,6 +2600,7 @@ function OfficePreviewDocument({
     isAuthDeniedConfigError,
     isMobileViewport,
     path,
+    preserveDirtyEditWithUpdateBanner,
     readOnly,
     releaseTrackedSession,
     serverId,
@@ -2615,8 +2661,12 @@ function OfficePreviewDocument({
       }
       return;
     }
-    setExternalUpdateBanner(true);
-  }, [currentEditorSessionKey, effectiveMode, triggerBackgroundRefresh, triggerReloadLatest]);
+    if (stagingSlotRef.current || bgRefreshAbortRef.current) {
+      preserveDirtyEditWithUpdateBanner(remote);
+    } else {
+      setExternalUpdateBanner(true);
+    }
+  }, [currentEditorSessionKey, effectiveMode, preserveDirtyEditWithUpdateBanner, triggerBackgroundRefresh, triggerReloadLatest]);
 
   const runDocStateCheck = useCallback(async (options?: {
     expectedEcho?: { originEditorSessionKey: string; contentSha256: string };
@@ -2711,29 +2761,14 @@ function OfficePreviewDocument({
         },
         (event) => {
           if (event.type === 'doc.closed' && event.code === 4003) {
-            cancelBackgroundRefresh();
-            setActiveSlot(null);
-            setAuthDeniedError(event.reason || 'Access denied');
+            applyHardAuthDenial(event.reason || 'Access denied');
             return;
           }
           if (event.type === GLOBAL_TASK_MODE_MSG.CLOUD_DOC_ACCESS_CHANGED) {
             if (!event.allowed) {
-              cancelBackgroundRefresh();
-              setActiveSlot(null);
-              setAuthDeniedError(event.reason || 'Access denied');
+              applyHardAuthDenial(event.reason || 'Access denied');
             } else if (event.reason === 'role_downgraded') {
-              cancelBackgroundRefresh();
-              setActiveSlot(null);
-              editSyncStateRef.current = 'clean';
-              liveEditorGenerationRef.current = undefined;
-              setExternalUpdateBanner(false);
-              setOoState({
-                loading: true,
-                config: null,
-                forceLocal: false,
-              });
-              setMode('view');
-              setOoRetryKey((k) => k + 1);
+              applyHardPermissionDowngrade();
             }
             return;
           }
@@ -2849,9 +2884,7 @@ function OfficePreviewDocument({
           ws = null;
           if (cancelled) return;
           if (ev.code === 4003) {
-            cancelBackgroundRefresh();
-            setActiveSlot(null);
-            setAuthDeniedError(ev.reason || 'Access denied');
+            applyHardAuthDenial(ev.reason || 'Access denied');
             return;
           }
           const delay = Math.min(30_000, 1000 * Math.pow(2, reconnectAttempt));
@@ -2864,9 +2897,7 @@ function OfficePreviewDocument({
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          cancelBackgroundRefresh();
-          setActiveSlot(null);
-          setAuthDeniedError(err.message || 'Access denied');
+          applyHardAuthDenial(err.message || 'Access denied');
           return;
         }
         if (err instanceof ApiError && err.status === 404) {
@@ -2912,6 +2943,8 @@ function OfficePreviewDocument({
     effectiveMode,
     scheduleDocStateCheck,
     applyRevisionUpdate,
+    applyHardAuthDenial,
+    applyHardPermissionDowngrade,
   ]);
 
   // Browser visibility / focus resync check
@@ -2945,6 +2978,7 @@ function OfficePreviewDocument({
 
   // 1. When `cloudDocId` or `serverId` is provided, query ONLYOFFICE config first
   useEffect(() => {
+    const requestGen = ++configRequestGenRef.current;
     cancelBackgroundRefresh();
     if (!hasRemoteTarget) {
       setActiveSlot(null);
@@ -2958,17 +2992,33 @@ function OfficePreviewDocument({
     }
 
     let cancelled = false;
+    let effectReleased = false;
+    let localPendingSession: { token: string; engine?: OnlyOfficeConfigResponse['engine'] } | null = null;
+    let ownedEffectActive = false;
     const tracksEditor = Boolean(cloudDocId && !readOnly && mode === 'edit');
-    const release = () => {
-      const current = activeSessionRef.current;
-      if (!current) return;
-      activeSessionRef.current = null;
-      releaseTrackedSession(current, true);
+    const isCurrentRequest = () => !cancelled && requestGen === configRequestGenRef.current;
+
+    const releaseOwnedSession = () => {
+      if (effectReleased) return;
+      effectReleased = true;
+      if (localPendingSession) {
+        const pending = localPendingSession;
+        localPendingSession = null;
+        if (activeSessionRef.current === pending) {
+          activeSessionRef.current = null;
+        }
+        releaseTrackedSession(pending, false);
+      }
+      if (ownedEffectActive && activeSessionRef.current) {
+        const current = activeSessionRef.current;
+        activeSessionRef.current = null;
+        releaseTrackedSession(current, true);
+      }
     };
     const onPageLeaving = () => {
       cancelled = true;
       cancelBackgroundRefresh();
-      release();
+      releaseOwnedSession();
     };
     const onPageShow = (event: PageTransitionEvent) => {
       if (event.persisted && cancelled) setOoRetryKey((key) => key + 1);
@@ -2997,13 +3047,21 @@ function OfficePreviewDocument({
 
     requestPromise
       .then(async (res) => {
-        if (tracksEditor && res.editorSessionToken) {
-          activeSessionRef.current = { token: res.editorSessionToken, engine: res.engine };
-        }
-        if (cancelled) {
-          release();
+        const resolvedConfigMode = readOnly ? 'view' : res.mode;
+        const usesEmbedded = res.enabled === true
+          && (res.engine === 'collabora'
+            ? Boolean(res.collaboraUrl && res.wopiAccessToken)
+            : Boolean(res.config));
+        const responseSession = tracksEditor && res.editorSessionToken
+          ? { token: res.editorSessionToken, engine: res.engine }
+          : null;
+
+        if (!isCurrentRequest()) {
+          releaseTrackedSession(responseSession, false);
           return;
         }
+        localPendingSession = responseSession;
+
         let resolvedUrl = res.fileUrl || res.config?.document?.url || '';
         if (!resolvedUrl && cloudDocId && res.enabled === false && res.allowDownload !== false && isLocallyPreviewableFormat(path, mimeType)) {
           try {
@@ -3016,8 +3074,8 @@ function OfficePreviewDocument({
             // Fall through with empty resolvedUrl -> bounded error if local preview lacks source
           }
         }
-        if (cancelled) {
-          release();
+        if (!isCurrentRequest()) {
+          releaseOwnedSession();
           return;
         }
         if (resolvedUrl) {
@@ -3025,12 +3083,17 @@ function OfficePreviewDocument({
         }
         pendingExternalRevisionRef.current = null;
         loadedRevisionRef.current = null;
-        const resolvedConfigMode = readOnly ? 'view' : res.mode;
-        const usesEmbedded = res.enabled === true
-          && (res.engine === 'collabora'
-            ? Boolean(res.collaboraUrl && res.wopiAccessToken)
-            : Boolean(res.config));
-        if (!usesEmbedded || resolvedConfigMode === 'view') release();
+        if (!usesEmbedded || resolvedConfigMode === 'view') {
+          if (localPendingSession) {
+            const unused = localPendingSession;
+            localPendingSession = null;
+            releaseTrackedSession(unused, false);
+          }
+        } else if (localPendingSession) {
+          activeSessionRef.current = localPendingSession;
+          localPendingSession = null;
+          ownedEffectActive = true;
+        }
         editSyncStateRef.current = resolvedConfigMode === 'view' || !usesEmbedded ? 'clean' : 'unknown';
         setExternalUpdateBanner(false);
         setActiveSlot(usesEmbedded ? { slotKey: ++slotKeyCounterRef.current, config: res } : null);
@@ -3041,7 +3104,7 @@ function OfficePreviewDocument({
         });
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (!isCurrentRequest()) return;
         const { denied, msg } = isAuthDeniedConfigError(err);
         if (denied) {
           setActiveSlot(null);
@@ -3074,7 +3137,7 @@ function OfficePreviewDocument({
         window.removeEventListener('beforeunload', onPageLeaving);
         window.removeEventListener('pageshow', onPageShow);
       }
-      release();
+      releaseOwnedSession();
     };
   }, [hasRemoteTarget, cloudDocId, serverId, path, mode, shareToken, deviceToken, sessionName, accountUserId, readOnly, ooState.forceLocal, ooRetryKey, isMobileViewport, cancelBackgroundRefresh, isAuthDeniedConfigError, releaseTrackedSession]);
 

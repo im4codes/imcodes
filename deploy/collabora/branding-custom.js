@@ -179,6 +179,7 @@ var brandProductFAQURL = '';
 		var scrollLeft = sc ? Math.max(0, Number(sc.scrollLeft) || 0) : 0;
 		var maxScrollTop = sc ? Math.max(0, (Number(sc.scrollHeight) || 0) - (Number(sc.clientHeight) || 0)) : 0;
 		var maxScrollLeft = sc ? Math.max(0, (Number(sc.scrollWidth) || 0) - (Number(sc.clientWidth) || 0)) : 0;
+		var scrollHeight = sc ? Math.max(0, Number(sc.scrollHeight) || 0) : 0;
 
 		var docLayer = getDocLayer();
 		var zoomInfo = captureCollaboraZoom(docLayer);
@@ -187,6 +188,7 @@ var brandProductFAQURL = '';
 			kind: 'collabora',
 			scrollTop: scrollTop,
 			scrollLeft: scrollLeft,
+			scrollHeight: scrollHeight,
 			scrollRatioY: maxScrollTop > 0 ? Math.max(0, Math.min(1, scrollTop / maxScrollTop)) : 0,
 			scrollRatioX: maxScrollLeft > 0 ? Math.max(0, Math.min(1, scrollLeft / maxScrollLeft)) : 0
 		};
@@ -200,7 +202,7 @@ var brandProductFAQURL = '';
 			if (docLayer && typeof docLayer._selectedPart === 'number' && isFinite(docLayer._selectedPart)) {
 				if (docType === 'presentation') {
 					snapshot.slideIndex = docLayer._selectedPart;
-				} else {
+				} else if (docType !== 'text') {
 					snapshot.sheetIndex = docLayer._selectedPart;
 					if (Array.isArray(docLayer._partNames) && typeof docLayer._partNames[docLayer._selectedPart] === 'string') {
 						snapshot.sheetName = docLayer._partNames[docLayer._selectedPart];
@@ -243,11 +245,13 @@ var brandProductFAQURL = '';
 
 		// Calc active cell ref from formula name box
 		try {
-			var addrInput = document.querySelector('#addressInput input, input#addressInput, #sc-inputbar input[aria-label]');
-			if (addrInput && typeof addrInput.value === 'string') {
-				var addr = addrInput.value.trim();
-				if (/^\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?$/i.test(addr)) {
-					snapshot.cellRef = addr;
+			if (docType !== 'text' && docType !== 'presentation') {
+				var addrInput = document.querySelector('#addressInput input, input#addressInput, #sc-inputbar input[aria-label]');
+				if (addrInput && typeof addrInput.value === 'string') {
+					var addr = addrInput.value.trim();
+					if (/^\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?$/i.test(addr)) {
+						snapshot.cellRef = addr;
+					}
 				}
 			}
 		} catch (e) {}
@@ -256,12 +260,19 @@ var brandProductFAQURL = '';
 		try {
 			if (docLayer && typeof docLayer._currentPage === 'number' && isFinite(docLayer._currentPage)) {
 				snapshot.pageIndex = docLayer._currentPage;
+				if (typeof docLayer._pages === 'number' && isFinite(docLayer._pages) && docLayer._pages > 0) {
+					snapshot.pageCount = docLayer._pages;
+				}
 			} else {
 				var pageStatusEl = document.getElementById('StatePageNumber') || document.getElementById('PageStatus');
 				var statusText = pageStatusEl && pageStatusEl.textContent ? pageStatusEl.textContent : '';
-				var pageMatch = statusText.match(/\b(\d+)\s*(?:\/|of)\s*\d+\b/i);
+				var pageMatch = statusText.match(/\b(\d+)\s*(?:\/|of)\s*(\d+)\b/i);
 				if (pageMatch && pageMatch[1]) {
 					snapshot.pageIndex = Math.max(0, parseInt(pageMatch[1], 10) - 1);
+					if (pageMatch[2]) {
+						var parsedCount = parseInt(pageMatch[2], 10);
+						if (isFinite(parsedCount) && parsedCount > 0) snapshot.pageCount = parsedCount;
+					}
 				}
 			}
 		} catch (e) {}
@@ -294,7 +305,8 @@ var brandProductFAQURL = '';
 	}
 
 	function restorePartAndCell(snapshot) {
-		if (!snapshot || typeof snapshot !== 'object') return;
+		var navResult = { pageNavigated: false, pageMovedScroll: false };
+		if (!snapshot || typeof snapshot !== 'object') return navResult;
 		var docLayer = getDocLayer();
 		var map = null;
 		try { map = window.app && window.app.map ? window.app.map : null; } catch (e) {}
@@ -347,7 +359,43 @@ var brandProductFAQURL = '';
 			}
 		} catch (e) {}
 
-		// 2. Restore Calc selected cell when safe and available
+		// 2. Restore Writer / PDF page anchor after zoom stabilization when available
+		try {
+			var isWriterCandidate = typeof snapshot.slideIndex !== 'number' && typeof snapshot.sheetIndex !== 'number' && typeof snapshot.sheetName !== 'string';
+			if (isWriterCandidate && typeof snapshot.pageIndex === 'number' && isFinite(snapshot.pageIndex) && snapshot.pageIndex >= 0) {
+				var targetPage = Math.max(0, Math.floor(snapshot.pageIndex));
+				if (docLayer && typeof docLayer._pages === 'number' && isFinite(docLayer._pages) && docLayer._pages > 0) {
+					targetPage = Math.min(Math.floor(docLayer._pages) - 1, targetPage);
+				}
+				var curPage = (docLayer && typeof docLayer._currentPage === 'number' && isFinite(docLayer._currentPage))
+					? docLayer._currentPage
+					: null;
+				if (targetPage > 0 || (curPage !== null && curPage !== targetPage)) {
+					var scBefore = getScrollContainer();
+					var topBefore = scBefore ? (Number(scBefore.scrollTop) || 0) : 0;
+					if (map && typeof map.goToPage === 'function') {
+						map.goToPage(targetPage);
+						navResult.pageNavigated = true;
+					} else if (docLayer && typeof docLayer.goToPage === 'function') {
+						docLayer.goToPage(targetPage);
+						navResult.pageNavigated = true;
+					} else if (map && typeof map.sendUnoCommand === 'function') {
+						map.sendUnoCommand('.uno:GotoPage', {
+							Page: { type: 'unsigned short', value: targetPage + 1 }
+						});
+						navResult.pageNavigated = true;
+					}
+					if (navResult.pageNavigated && scBefore) {
+						var topAfter = Number(scBefore.scrollTop) || 0;
+						if (topAfter !== topBefore) {
+							navResult.pageMovedScroll = true;
+						}
+					}
+				}
+			}
+		} catch (e) {}
+
+		// 3. Restore Calc selected cell when safe and available
 		try {
 			if (typeof snapshot.cellRef === 'string' && /^\$?[A-Z]{1,3}\$?\d+(?::\$?[A-Z]{1,3}\$?\d+)?$/i.test(snapshot.cellRef)) {
 				if (map && typeof map.sendUnoCommand === 'function') {
@@ -357,9 +405,14 @@ var brandProductFAQURL = '';
 				}
 			}
 		} catch (e) {}
+
+		return navResult;
 	}
 
-	function computeTargetOffset(wanted, ratio, maxScroll, zeroSizedDom) {
+	function computeTargetOffset(wanted, ratio, maxScroll, zeroSizedDom, preferRatio) {
+		if (preferRatio && typeof ratio === 'number' && isFinite(ratio) && ratio >= 0 && maxScroll > 0) {
+			return Math.round(Math.max(0, Math.min(1, ratio)) * maxScroll);
+		}
 		if (typeof wanted === 'number' && isFinite(wanted) && wanted >= 0) {
 			if (maxScroll > 0) return Math.min(maxScroll, wanted);
 			if (zeroSizedDom) return wanted;
@@ -371,7 +424,7 @@ var brandProductFAQURL = '';
 		return 0;
 	}
 
-	function applyScrollPosition(snapshot) {
+	function applyScrollPosition(snapshot, partNavResult) {
 		var sc = getScrollContainer();
 		if (!sc) return { applied: false, ready: true };
 		var sh = Number(sc.scrollHeight) || 0;
@@ -382,15 +435,40 @@ var brandProductFAQURL = '';
 		var maxLeft = Math.max(0, sw - cw);
 		var zeroSizedDom = sh === 0 && ch === 0 && sw === 0 && cw === 0;
 
-		var targetTop = computeTargetOffset(snapshot.scrollTop, snapshot.scrollRatioY, maxTop, zeroSizedDom);
-		var targetLeft = computeTargetOffset(snapshot.scrollLeft, snapshot.scrollRatioX, maxLeft, zeroSizedDom);
+		var isWriterRestore = typeof snapshot.slideIndex !== 'number'
+			&& typeof snapshot.sheetIndex !== 'number'
+			&& typeof snapshot.sheetName !== 'string'
+			&& typeof snapshot.cellRef !== 'string';
+		var heightChangedSignificant = isWriterRestore
+			&& typeof snapshot.scrollHeight === 'number'
+			&& isFinite(snapshot.scrollHeight)
+			&& snapshot.scrollHeight > 0
+			&& sh > 0
+			&& Math.abs(sh - snapshot.scrollHeight) / snapshot.scrollHeight > 0.15;
+
+		var hasPositiveScrollTop = typeof snapshot.scrollTop === 'number' && isFinite(snapshot.scrollTop) && snapshot.scrollTop > 0;
+		var hasPositiveRatioY = typeof snapshot.scrollRatioY === 'number' && isFinite(snapshot.scrollRatioY) && snapshot.scrollRatioY > 0;
+
+		var keepPageAnchoredTop = Boolean(
+			partNavResult && (
+				(partNavResult.pageMovedScroll && (heightChangedSignificant || !hasPositiveScrollTop))
+				|| (partNavResult.pageNavigated && !hasPositiveScrollTop && !hasPositiveRatioY)
+			)
+		);
+
+		var targetTop = keepPageAnchoredTop
+			? (Number(sc.scrollTop) || 0)
+			: computeTargetOffset(snapshot.scrollTop, snapshot.scrollRatioY, maxTop, zeroSizedDom, heightChangedSignificant);
+		var targetLeft = computeTargetOffset(snapshot.scrollLeft, snapshot.scrollRatioX, maxLeft, zeroSizedDom, false);
 
 		try {
 			if (typeof sc.scrollTo === 'function') {
 				sc.scrollTo({ top: targetTop, left: targetLeft, behavior: 'auto' });
 			}
 		} catch (e) {}
-		try { sc.scrollTop = targetTop; } catch (e) {}
+		if (!keepPageAnchoredTop) {
+			try { sc.scrollTop = targetTop; } catch (e) {}
+		}
 		try { sc.scrollLeft = targetLeft; } catch (e) {}
 		try {
 			if (typeof Event === 'function' && typeof sc.dispatchEvent === 'function') {
@@ -398,7 +476,7 @@ var brandProductFAQURL = '';
 			}
 		} catch (e) {}
 
-		var needsVerticalScroll = (typeof snapshot.scrollTop === 'number' && snapshot.scrollTop > 0) || (typeof snapshot.scrollRatioY === 'number' && snapshot.scrollRatioY > 0);
+		var needsVerticalScroll = !keepPageAnchoredTop && (hasPositiveScrollTop || hasPositiveRatioY);
 		var scrollableReady = zeroSizedDom || !needsVerticalScroll || maxTop > 0;
 		return { applied: true, ready: scrollableReady };
 	}
@@ -433,6 +511,7 @@ var brandProductFAQURL = '';
 				var targetSnap = msg.snapshot && typeof msg.snapshot === 'object' ? msg.snapshot : {};
 				var zoomChanged = applyZoomFirst(targetSnap);
 				var partRestored = false;
+				var partNavResult = null;
 				var attempts = 0;
 				var maxAttempts = zoomChanged ? 6 : 5;
 				var finishRestore = function(restored) {
@@ -446,11 +525,11 @@ var brandProductFAQURL = '';
 				};
 				var step = function() {
 					if (!partRestored) {
-						restorePartAndCell(targetSnap);
+						partNavResult = restorePartAndCell(targetSnap);
 						partRestored = true;
 					}
 					attempts += 1;
-					var res = applyScrollPosition(targetSnap);
+					var res = applyScrollPosition(targetSnap, partNavResult);
 					if ((res.ready && attempts >= 2) || attempts >= maxAttempts) {
 						finishRestore(res.applied);
 						return;

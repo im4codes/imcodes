@@ -836,6 +836,7 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
       kind: 'collabora',
       scrollTop: 720,
       scrollLeft: 45,
+      scrollHeight: 2000,
       scrollRatioY: 720 / 1500,
       scrollRatioX: 45 / 800,
       zoom: 14,
@@ -957,5 +958,361 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
     await waitFor(() => expect(postedReplies).toHaveLength(10));
     expect(currentZoom).toBe(15);
     expect(scEl.scrollTop).toBe(1000);
+
+    // 6. Writer non-first page anchor (pageIndex=4) restores AFTER zoom stabilization and is NOT clobbered when scrollHeight changes
+    let restoredWriterPage = -1;
+    (fakeApp.map as unknown as { goToPage?: (p: number) => void }).goToPage = (p: number) => {
+      callTrace.push(`goToPage:${p}`);
+      restoredWriterPage = p;
+      (fakeApp.map._docLayer as unknown as { _currentPage: number })._currentPage = p;
+      scEl.scrollTop = 2850; // target page anchor offset inside taller edited document
+    };
+    (fakeApp.map._docLayer as unknown as { _docType: string; _currentPage: number; _pages?: number })._docType = 'text';
+    (fakeApp.map._docLayer as unknown as { _docType: string; _currentPage: number; _pages?: number })._currentPage = 4;
+    (fakeApp.map._docLayer as unknown as { _docType: string; _currentPage: number; _pages?: number })._pages = 8;
+    currentZoom = 12;
+    currentScrollHeight = 2000; // maxTop = 1500
+    currentClientHeight = 500;
+    scEl.scrollTop = 1000; // scrollRatioY = 1000 / 1500 = 0.6667
+    scEl.scrollLeft = 20;
+    msgListeners[0]!({
+      origin: 'https://app.im.codes',
+      source: parentWin,
+      data: { type: 'imcodes_capture_viewport', requestId: 'cap_writer_paged' },
+    });
+    const writerPagedSnap = (postedReplies[10]!.data as { snapshot: Record<string, unknown> }).snapshot;
+    expect(writerPagedSnap.pageIndex).toBe(4);
+    expect(writerPagedSnap.pageCount).toBe(8);
+    expect(writerPagedSnap.scrollHeight).toBe(2000);
+    expect(writerPagedSnap.sheetIndex).toBeUndefined();
+
+    // Edited Writer doc grows to 5000px; staging starts at zoom=10, page=0, scrollTop=0
+    currentZoom = 10;
+    (fakeApp.map._docLayer as unknown as { _currentPage: number })._currentPage = 0;
+    currentScrollHeight = 5000;
+    scEl.scrollTop = 0;
+    scEl.scrollLeft = 0;
+    callTrace.length = 0;
+    msgListeners[0]!({
+      origin: 'https://app.im.codes',
+      source: parentWin,
+      data: { type: 'imcodes_restore_viewport', requestId: 'res_writer_paged', snapshot: writerPagedSnap },
+    });
+    await waitFor(() => expect(postedReplies).toHaveLength(12));
+    expect(callTrace[0]).toBe('setZoom:12');
+    expect(callTrace.indexOf('goToPage:4')).toBeGreaterThan(callTrace.indexOf('setZoom:12'));
+    expect(restoredWriterPage).toBe(4);
+    // goToPage positioned scrollTop to page 4 (2850); scrollHeight changed so stale 1000 MUST NOT overwrite it!
+    expect(scEl.scrollTop).toBe(2850);
+    expect(scEl.scrollLeft).toBe(20);
+
+    // 7. When goToPage is absent, fallback to .uno:GotoPage (1-based Page: 5) and scale scrollRatioY on height change
+    delete (fakeApp.map as unknown as { goToPage?: (p: number) => void }).goToPage;
+    currentZoom = 10;
+    currentScrollHeight = 5000; // maxTop = 4500; captured ratio = 1000 / 1500 -> ~3000
+    scEl.scrollTop = 0;
+    callTrace.length = 0;
+    msgListeners[0]!({
+      origin: 'https://app.im.codes',
+      source: parentWin,
+      data: { type: 'imcodes_restore_viewport', requestId: 'res_writer_uno', snapshot: writerPagedSnap },
+    });
+    await waitFor(() => expect(postedReplies).toHaveLength(13));
+    expect(callTrace[0]).toBe('setZoom:12');
+    const gotoIdx = callTrace.findIndex((c) => c.startsWith('uno:.uno:GotoPage:'));
+    expect(gotoIdx).toBeGreaterThan(callTrace.indexOf('setZoom:12'));
+    expect(callTrace[gotoIdx]).toContain('"value":5');
+    expect(scEl.scrollTop).toBe(3000);
+  });
+
+  it('preserves dirty edits created during background preload on staging failure, staging timeout, and non-embedded fallback config', async () => {
+    vi.useFakeTimers();
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+
+    // Case A: staging failure + staging timeout while dirty
+    mockFetchCloudDocOnlyOfficeConfig
+      .mockResolvedValueOnce(makeCollaboraConfig(1, 'edit'))
+      .mockResolvedValueOnce(makeCollaboraConfig(2, 'edit'))
+      .mockResolvedValueOnce(makeCollaboraConfig(3, 'edit'))
+      .mockResolvedValueOnce({
+        enabled: false,
+        engine: 'collabora',
+        mode: 'edit',
+        allowDownload: true,
+        canManageShare: false,
+        fileUrl: 'https://files.example.com/Budget.xlsx',
+      });
+    mockFetchCloudDocState.mockResolvedValue({ docVersion: 1, saveSeq: 0, contentSha256: 'sha-1' });
+
+    const { getByTestId, queryByTestId } = render(
+      <OfficePreview cloudDocId="cdoc_seamless" path="Budget.xlsx" initialMode="edit" />,
+    );
+
+    const activeIframe = await vi.waitFor(() => getByTestId('collabora-wopi-iframe') as HTMLIFrameElement);
+    await vi.waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(mockCloudDocSubHandlers.has('cdoc_seamless')).toBe(true));
+
+    const v1Win = {
+      postMessage: (data: unknown) => {
+        if (data && typeof data === 'object' && (data as { type?: string }).type === 'imcodes_capture_viewport') {
+          window.dispatchEvent(new MessageEvent('message', {
+            origin: 'https://app.im.codes',
+            source: v1Win as unknown as Window,
+            data: {
+              type: 'imcodes_viewport_snapshot',
+              requestId: (data as { requestId: string }).requestId,
+              snapshot: { kind: 'collabora', scrollTop: 100, scrollLeft: 0 },
+            },
+          }));
+        }
+      },
+    } as unknown as Window;
+    Object.defineProperty(activeIframe, 'contentWindow', { configurable: true, value: v1Win });
+
+    // Ready + clean
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://app.im.codes',
+      source: v1Win,
+      data: { MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } },
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://app.im.codes',
+      source: v1Win,
+      data: { MessageId: 'Doc_ModifiedStatus', Values: { Modified: false } },
+    }));
+    await vi.waitFor(() => expect(mockFetchCloudDocState).toHaveBeenCalledTimes(2));
+
+    // Start v2 staging while clean
+    mockFetchCloudDocState.mockResolvedValueOnce({ docVersion: 2, saveSeq: 0, contentSha256: 'sha-2' });
+    mockCloudDocSubHandlers.get('cdoc_seamless')!({
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
+      docId: 'cdoc_seamless',
+      docVersion: 2,
+      saveSeq: 0,
+      contentSha256: 'sha-2',
+      originEditorSessionKey: 'ai-agent',
+    });
+
+    const staging2 = await vi.waitFor(() => {
+      const el = queryByTestId('collabora-wopi-iframe-staging') as HTMLIFrameElement | null;
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    const v2Win = { postMessage: vi.fn() } as unknown as Window;
+    Object.defineProperty(staging2, 'contentWindow', { configurable: true, value: v2Win });
+
+    // User makes edits -> becomes dirty BEFORE staging2 fails!
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://app.im.codes',
+      source: v1Win,
+      data: { MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } },
+    }));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://app.im.codes',
+      source: v2Win,
+      data: { MessageId: 'App_LoadingStatus', Values: { Status: 'Failed' } },
+    }));
+
+    await vi.waitFor(() => expect(queryByTestId('office-preview-external-update-banner')).not.toBeNull());
+    // Active v1 editor MUST stay mounted untouched and NOT reload!
+    expect(getByTestId('collabora-wopi-iframe')).toBe(activeIframe);
+    expect(queryByTestId('collabora-wopi-iframe-staging')).toBeNull();
+    expect(submitSpy).toHaveBeenCalledTimes(2); // v1 + aborted v2 only, no hard reload v1!
+
+    // Dismiss banner & clean state -> test staging timeout while dirty
+    fireEvent.click(getByTestId('office-preview-keep-editing'));
+    expect(queryByTestId('office-preview-external-update-banner')).toBeNull();
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://app.im.codes',
+      source: v1Win,
+      data: { MessageId: 'Doc_ModifiedStatus', Values: { Modified: false } },
+    }));
+
+    mockFetchCloudDocState.mockResolvedValueOnce({ docVersion: 3, saveSeq: 0, contentSha256: 'sha-3' });
+    mockCloudDocSubHandlers.get('cdoc_seamless')!({
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
+      docId: 'cdoc_seamless',
+      docVersion: 3,
+      saveSeq: 0,
+      contentSha256: 'sha-3',
+      originEditorSessionKey: 'ai-agent',
+    });
+    await vi.waitFor(() => expect(queryByTestId('collabora-wopi-iframe-staging')).not.toBeNull());
+
+    // User becomes dirty again, then staging times out
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://app.im.codes',
+      source: v1Win,
+      data: { MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } },
+    }));
+    await vi.advanceTimersByTimeAsync(COLLABORA_LOAD_TIMEOUT_MS + 50);
+
+    expect(queryByTestId('office-preview-external-update-banner')).not.toBeNull();
+    expect(getByTestId('collabora-wopi-iframe')).toBe(activeIframe);
+    expect(queryByTestId('collabora-wopi-iframe-staging')).toBeNull();
+
+    // Case B: !usesEmbedded response while dirty (captured/fetched while dirty) also preserves active editor
+    fireEvent.click(getByTestId('office-preview-keep-editing'));
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://app.im.codes',
+      source: v1Win,
+      data: { MessageId: 'Doc_ModifiedStatus', Values: { Modified: false } },
+    }));
+    let resolveDelayedCapture: (() => void) | null = null;
+    v1Win.postMessage = (data: unknown) => {
+      if (data && typeof data === 'object' && (data as { type?: string }).type === 'imcodes_capture_viewport') {
+        resolveDelayedCapture = () => {
+          window.dispatchEvent(new MessageEvent('message', {
+            origin: 'https://app.im.codes',
+            source: v1Win,
+            data: {
+              type: 'imcodes_viewport_snapshot',
+              requestId: (data as { requestId: string }).requestId,
+              snapshot: { kind: 'collabora', scrollTop: 100, scrollLeft: 0 },
+            },
+          }));
+        };
+      }
+    };
+    mockFetchCloudDocState.mockResolvedValueOnce({ docVersion: 4, saveSeq: 0, contentSha256: 'sha-4' });
+    mockCloudDocSubHandlers.get('cdoc_seamless')!({
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
+      docId: 'cdoc_seamless',
+      docVersion: 4,
+      saveSeq: 0,
+      contentSha256: 'sha-4',
+      originEditorSessionKey: 'ai-agent',
+    });
+    await vi.waitFor(() => expect(resolveDelayedCapture).not.toBeNull());
+    // User turns dirty while capture/fetch finishes -> even non-embedded config MUST NOT wipe active editor
+    window.dispatchEvent(new MessageEvent('message', {
+      origin: 'https://app.im.codes',
+      source: v1Win,
+      data: { MessageId: 'Doc_ModifiedStatus', Values: { Modified: true } },
+    }));
+    resolveDelayedCapture!();
+    await vi.waitFor(() => expect(queryByTestId('office-preview-external-update-banner')).not.toBeNull());
+    expect(getByTestId('collabora-wopi-iframe')).toBe(activeIframe);
+  });
+
+  it('immediately tears down old edit editor BEFORE staging ready when background config refresh returns downgraded view mode', async () => {
+    const destroyMocks: Array<ReturnType<typeof vi.fn>> = [];
+    const docReadyHandlers: Array<() => void> = [];
+    (window as unknown as { DocsAPI?: unknown }).DocsAPI = {
+      DocEditor: vi.fn((_holderId: string, cfg: { events?: { onDocumentReady?: () => void } }) => {
+        const destroy = vi.fn();
+        destroyMocks.push(destroy);
+        if (cfg.events?.onDocumentReady) docReadyHandlers.push(cfg.events.onDocumentReady);
+        return { destroyEditor: destroy };
+      }),
+    };
+
+    mockFetchCloudDocOnlyOfficeConfig
+      .mockResolvedValueOnce({
+        enabled: true,
+        engine: 'onlyoffice',
+        role: 'editor',
+        mode: 'edit',
+        allowDownload: true,
+        canManageShare: false,
+        scriptUrl: 'https://app.im.codes/onlyoffice/web-apps/apps/api/documents/api.js',
+        documentServerUrl: 'https://oo.example.com',
+        editorSessionKey: 'k-edit',
+        editorSessionToken: 'tok-edit-1',
+        config: { documentType: 'cell', document: { key: 'k-1', url: 'https://f/1', title: 'B.xlsx', fileType: 'xlsx' }, editorConfig: { mode: 'edit', lang: 'en', user: { id: 'u1', name: 'Alice' } }, token: 'jwt-1' },
+      })
+      .mockResolvedValueOnce({
+        enabled: true,
+        engine: 'onlyoffice',
+        mode: 'view',
+        role: 'viewer',
+        allowDownload: true,
+        canManageShare: false,
+        scriptUrl: 'https://app.im.codes/onlyoffice/web-apps/apps/api/documents/api.js',
+        documentServerUrl: 'https://oo.example.com',
+        editorSessionKey: 'k-view-2',
+        config: { documentType: 'cell', document: { key: 'k-2', url: 'https://f/2', title: 'B.xlsx', fileType: 'xlsx' }, editorConfig: { mode: 'view', lang: 'en', user: { id: 'u1', name: 'Alice' } }, token: 'jwt-2' },
+      })
+      .mockResolvedValueOnce({
+        enabled: true,
+        engine: 'onlyoffice',
+        mode: 'view',
+        role: 'viewer',
+        allowDownload: true,
+        canManageShare: false,
+        scriptUrl: 'https://app.im.codes/onlyoffice/web-apps/apps/api/documents/api.js',
+        documentServerUrl: 'https://oo.example.com',
+        editorSessionKey: 'k-view-2',
+        config: { documentType: 'cell', document: { key: 'k-2', url: 'https://f/2', title: 'B.xlsx', fileType: 'xlsx' }, editorConfig: { mode: 'view', lang: 'en', user: { id: 'u1', name: 'Alice' } }, token: 'jwt-2' },
+      });
+    mockFetchCloudDocState.mockResolvedValue({ docVersion: 1, saveSeq: 0, contentSha256: 'sha-1' });
+
+    const { queryByTestId } = render(
+      <OfficePreview cloudDocId="cdoc_downgrade" mimeType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" path="B.xlsx" initialMode="edit" />,
+    );
+
+    await waitFor(() => expect(docReadyHandlers).toHaveLength(1));
+    docReadyHandlers[0]!();
+    await waitFor(() => expect(mockCloudDocSubHandlers.has('cdoc_downgrade')).toBe(true));
+
+    // Trigger external update -> config responds with mode='view'
+    mockFetchCloudDocState.mockResolvedValueOnce({ docVersion: 2, saveSeq: 0, contentSha256: 'sha-2' });
+    mockCloudDocSubHandlers.get('cdoc_downgrade')!({
+      type: GLOBAL_TASK_MODE_MSG.CLOUD_DOC_UPDATED,
+      docId: 'cdoc_downgrade',
+      docVersion: 2,
+      saveSeq: 0,
+      contentSha256: 'sha-2',
+      originEditorSessionKey: 'ai',
+    });
+
+    // BEFORE any staging onDocumentReady fires, old edit instance MUST already be torn down and its edit session released!
+    await waitFor(() => expect(destroyMocks[0]).toHaveBeenCalledTimes(1));
+    expect(mockReleaseCloudDocEditorSession).toHaveBeenCalledWith('cdoc_downgrade', 'tok-edit-1', false);
+    expect(document.querySelector('[id$="-staging"]')).toBeNull();
+    expect(queryByTestId('office-preview-external-update-banner')).toBeNull();
+    // Should reload cleanly in view mode
+    await waitFor(() => expect(mockFetchCloudDocOnlyOfficeConfig).toHaveBeenLastCalledWith('cdoc_downgrade', expect.objectContaining({ mode: 'view' })));
+  });
+
+  it('prevents out-of-order late config responses from clobbering newer editor session tokens and releases each token once', async () => {
+    const createDeferred = <T,>() => {
+      let resolve!: (val: T) => void;
+      const promise = new Promise<T>((r) => { resolve = r; });
+      return { promise, resolve };
+    };
+    const deferredA = createDeferred<ReturnType<typeof makeCollaboraConfig>>();
+    const deferredB = createDeferred<ReturnType<typeof makeCollaboraConfig>>();
+
+    vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    mockFetchCloudDocState.mockResolvedValue({ docVersion: 1, saveSeq: 0, contentSha256: 'sha-1' });
+    mockFetchCloudDocOnlyOfficeConfig.mockImplementation((docId: string) => {
+      if (docId === 'doc_a') return deferredA.promise;
+      return deferredB.promise;
+    });
+
+    const view = render(
+      <OfficePreview cloudDocId="doc_a" path="A.xlsx" initialMode="edit" />,
+    );
+    await waitFor(() => expect(mockFetchCloudDocOnlyOfficeConfig).toHaveBeenCalledWith('doc_a', expect.anything()));
+
+    // Switch to doc_b while doc_a config fetch is still pending
+    view.rerender(<OfficePreview cloudDocId="doc_b" path="B.xlsx" initialMode="edit" />);
+    await waitFor(() => expect(mockFetchCloudDocOnlyOfficeConfig).toHaveBeenCalledWith('doc_b', expect.anything()));
+
+    // B resolves FIRST
+    deferredB.resolve({ ...makeCollaboraConfig(1, 'edit'), editorSessionKey: 'cd_b', editorSessionToken: 'tok-b' });
+    await waitFor(() => expect(view.getByTestId('collabora-wopi-iframe')).not.toBeNull());
+    expect(mockReleaseCloudDocEditorSession).not.toHaveBeenCalled();
+
+    // Cancelled A resolves SECOND out-of-order -> must release tok-a once and NOT overwrite tok-b!
+    deferredA.resolve({ ...makeCollaboraConfig(1, 'edit'), editorSessionKey: 'cd_a', editorSessionToken: 'tok-a' });
+    await waitFor(() => expect(mockReleaseCloudDocEditorSession).toHaveBeenCalledTimes(1));
+    expect(mockReleaseCloudDocEditorSession).toHaveBeenCalledWith('doc_a', 'tok-a', false);
+
+    // Unmount B -> must still hold and release tok-b cleanly ONCE!
+    view.unmount();
+    expect(mockReleaseCloudDocEditorSession).toHaveBeenCalledTimes(2);
+    expect(mockReleaseCloudDocEditorSession).toHaveBeenNthCalledWith(2, 'doc_b', 'tok-b', false);
   });
 });
