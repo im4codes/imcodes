@@ -267,12 +267,14 @@ fn build_powershell_script(command: &str) -> String {
     )
 }
 
-#[allow(dead_code)]
-fn format_cmd_raw_arg(command: &str) -> String {
-    format!("\"{command}\"")
-}
+const WINDOWS_CMD_BOOTSTRAP_ENV: &str = "IMCODES_EDGE_CMD";
+const WINDOWS_CMD_BOOTSTRAP_RAW_ARG: &str =
+    r#"chcp.com 65001 >nul 2>&1 & cmd.exe /d /s /c "!IMCODES_EDGE_CMD!""#;
 
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
+    if command.contains('\0') {
+        return Err("invalid_command".to_string());
+    }
     let mut cmd = match shell {
         "bash" => {
             #[cfg(windows)]
@@ -336,8 +338,9 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
             #[cfg(windows)]
             {
                 let mut c = Command::new("cmd.exe");
-                c.args(["/d", "/s", "/c"]);
-                c.raw_arg(format_cmd_raw_arg(command));
+                c.args(["/d", "/v:on", "/c"]);
+                c.raw_arg(WINDOWS_CMD_BOOTSTRAP_RAW_ARG);
+                c.env(WINDOWS_CMD_BOOTSTRAP_ENV, command);
                 c.creation_flags(CREATE_NO_WINDOW);
                 c
             }
@@ -1795,10 +1798,12 @@ mod tests {
         let cmd_pos = ps.find("Write-Output \"hi\"").expect("user command");
         assert!(chcp_pos < reset_pos && reset_pos < cmd_pos);
 
-        assert_eq!(format_cmd_raw_arg("echo \"hello\""), "\"echo \"hello\"\"");
+        assert_eq!(WINDOWS_CMD_BOOTSTRAP_ENV, "IMCODES_EDGE_CMD");
+        assert!(WINDOWS_CMD_BOOTSTRAP_RAW_ARG.contains("chcp.com 65001 >nul 2>&1"));
+        assert!(WINDOWS_CMD_BOOTSTRAP_RAW_ARG.contains(r#"cmd.exe /d /s /c "!IMCODES_EDGE_CMD!""#));
         assert_eq!(
-            format_cmd_raw_arg("tasklist /FI \"STATUS eq RUNNING\" /NH 2>&1"),
-            "\"tasklist /FI \"STATUS eq RUNNING\" /NH 2>&1\""
+            build_shell_command(default_shell(), "echo ok\0bad", None).unwrap_err(),
+            "invalid_command"
         );
     }
 
@@ -1812,7 +1817,15 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert_eq!(cmd_args, vec!["/d", "/s", "/c", "\"echo \"hello\"\""]);
+        assert_eq!(cmd_args, vec!["/d", "/v:on", "/c", WINDOWS_CMD_BOOTSTRAP_RAW_ARG]);
+        assert!(std_cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new(WINDOWS_CMD_BOOTSTRAP_ENV)
+                && v == Some(std::ffi::OsStr::new("echo \"hello\""))
+        }));
+        assert_eq!(
+            build_shell_command("cmd", "echo bad\0cmd", None).unwrap_err(),
+            "invalid_command"
+        );
 
         let ps = build_shell_command("powershell", "exit 0", None).expect("ps command");
         let std_ps = ps.as_std();
@@ -2113,6 +2126,103 @@ mod tests {
             .as_str()
             .unwrap_or("")
             .contains("ps-quoted"));
+        worker.wait_until_idle_for_test().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_preserves_utf8_special_chars_empty_nul_and_kills_nested_tree() {
+        let worker = MachineExecWorker::new();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        async fn run_cmd(
+            worker: &MachineExecWorker,
+            auth_rx: &watch::Receiver<bool>,
+            corr_id: &str,
+            command: &str,
+            timeout_ms: u64,
+        ) -> Value {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            worker
+                .dispatch(
+                    json!({
+                        "type": "machine.exec",
+                        "correlationId": corr_id,
+                        "shell": "cmd",
+                        "command": command,
+                        "timeoutMs": timeout_ms
+                    }),
+                    tx,
+                    auth_rx.clone(),
+                )
+                .await;
+            while let Some(msg) = rx.recv().await {
+                if msg["type"] == "machine.exec_result" && msg["correlationId"] == corr_id {
+                    return msg;
+                }
+            }
+            panic!("missing exec_result for {corr_id}");
+        }
+
+        // 1. UTF-8 Chinese + `!` + `&` + `|` + `>` inside double quotes
+        let bang_res = run_cmd(
+            &worker,
+            &auth_rx,
+            "corr-win-bang-utf8",
+            "echo \"hello! & world |测试>\"",
+            15_000,
+        )
+        .await;
+        assert_eq!(bang_res["ok"], true, "bang_res={bang_res:?}");
+        assert_eq!(bang_res["exitCode"], 0);
+        assert!(
+            bang_res["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("\"hello! & world |测试>\""),
+            "stdout={:?}",
+            bang_res["stdout"]
+        );
+
+        // 2. `%VAR%` expansion + caret escaping + non-zero exit code
+        let env_res = run_cmd(
+            &worker,
+            &auth_rx,
+            "corr-win-env-caret",
+            "echo %SYSTEMDRIVE%^&echo caret-ok & exit /b 3",
+            15_000,
+        )
+        .await;
+        assert_eq!(env_res["ok"], true, "env_res={env_res:?}");
+        assert_eq!(env_res["exitCode"], 3);
+        let env_stdout = env_res["stdout"].as_str().unwrap_or("");
+        assert!(!env_stdout.contains("%SYSTEMDRIVE%"), "stdout={env_stdout:?}");
+        assert!(env_stdout.contains("caret-ok"), "stdout={env_stdout:?}");
+
+        // 3. Empty and whitespace-only commands exit cleanly without hanging or panicking
+        for (cid, empty_cmd) in [("corr-win-empty", ""), ("corr-win-ws", "   ")] {
+            let empty_res = run_cmd(&worker, &auth_rx, cid, empty_cmd, 15_000).await;
+            assert_eq!(empty_res["ok"], true, "empty_res={empty_res:?}");
+            assert_eq!(empty_res["exitCode"], 0);
+        }
+
+        // 4. Command with NUL byte returns clean invalid_command error without panic
+        let nul_res = run_cmd(&worker, &auth_rx, "corr-win-nul", "echo bad\0cmd", 15_000).await;
+        assert_eq!(nul_res["ok"], false, "nul_res={nul_res:?}");
+        assert_eq!(nul_res["error"], "invalid_command");
+
+        // 5. Timeout cleanly kills nested outer+inner cmd.exe + child tree
+        let to_res = run_cmd(
+            &worker,
+            &auth_rx,
+            "corr-win-nested-timeout",
+            "ping -n 15 127.0.0.1 >nul",
+            1_000,
+        )
+        .await;
+        assert_eq!(to_res["ok"], false, "to_res={to_res:?}");
+        assert_eq!(to_res["timedOut"], true);
+        assert_eq!(to_res["error"], "timeout");
         worker.wait_until_idle_for_test().await;
     }
 }
