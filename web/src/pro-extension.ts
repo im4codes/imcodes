@@ -797,7 +797,8 @@ async function runCachedNativeProSummary(
     if (slotOutcome !== 'acquired' || scope.disposed || slotPool.disposed || !entry.hasActiveSubscriber()) {
       if (slotOutcome === 'acquired') releaseTaskSummarySlot(slotPool);
       // Stale/aborted queued items never invoke native and never write cooldown so re-entering viewport stays immediate.
-      if (slotOutcome === 'rejected' && !scope.disposed) {
+      // High-priority callers that timed out waiting on an occupied slot also skip cooldown so they can retry once free.
+      if (slotOutcome === 'rejected' && priority !== 'high' && !scope.disposed) {
         setBoundedMapEntry(scope.cooldown, key, Date.now() + TASK_SUMMARY_FAILURE_COOLDOWN_MS, TASK_SUMMARY_CACHE_MAX);
       }
       return { summary: fallbackText, summarized: false };
@@ -818,7 +819,8 @@ async function runCachedNativeProSummary(
     });
     void nativeExecution.catch(() => undefined);
 
-    const remainingMs = Math.max(0, deadline - Date.now());
+    // Grant the acquired native execution its own full timeout budget so waiting on an earlier low-priority call never starves it.
+    const remainingMs = TASK_SUMMARY_TIMEOUT_MS;
     let uiTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const outcome = await Promise.race([

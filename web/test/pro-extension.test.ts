@@ -2911,5 +2911,49 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     await vi.waitFor(() => expect(summarizeTaskSummary.mock.calls.filter(([a]) => (a as { taskId: string }).taskId === 'tsk_abort_inflight_low')).toHaveLength(2));
     pendingByTask.get('tsk_abort_inflight_low')!({ summary: 'AI:Recovered', summarized: true });
     expect(await retryAfterInFlightAbort).toEqual({ summary: 'AI:Recovered', summarized: true });
+
+    // 4a. Waiting behind a slow in-flight low call (5s) does NOT truncate high-priority execution timeout budget (full 8s after slot grant).
+    const slowLow = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_slow_low', title: 'SL', rawText: 'Slow low text' },
+      { serial: true, priority: 'low' },
+    );
+    const highBehindSlow = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_high_behind_slow', title: 'HBS', rawText: 'High behind slow' },
+      { serial: true, priority: 'high' },
+    );
+    await vi.advanceTimersByTimeAsync(5000);
+    // Still unresolved: highBehindSlow has NOT overlapped into native (single-slot mutual exclusion).
+    expect(pendingByTask.has('tsk_high_behind_slow')).toBe(false);
+    pendingByTask.get('tsk_slow_low')!({ summary: 'AI:Slow low', summarized: true });
+    expect(await slowLow).toEqual({ summary: 'AI:Slow low', summarized: true });
+
+    // High immediately acquires slot and gets a fresh 8s execution budget (survives 5s more -> t=10s > initial 8s).
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_high_behind_slow')).toBe(true));
+    await vi.advanceTimersByTimeAsync(5000);
+    pendingByTask.get('tsk_high_behind_slow')!({ summary: 'AI:High full budget', summarized: true });
+    expect(await highBehindSlow).toEqual({ summary: 'AI:High full budget', summarized: true });
+
+    // 4b. If a hung low call forces a high waiter to reject at 8s, the high key is NOT cooled down for 30s.
+    const hungLow = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_hung_low', title: 'HL', rawText: 'Hung low text' },
+      { serial: true, priority: 'low' },
+    );
+    const rejectedHigh = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_rejected_high', title: 'RH', rawText: 'Rejected high text' },
+      { serial: true, priority: 'high' },
+    );
+    await vi.advanceTimersByTimeAsync(8000);
+    expect(await hungLow).toEqual({ summary: 'Hung low text', summarized: false });
+    expect(await rejectedHigh).toEqual({ summary: 'Rejected high text', summarized: false });
+    pendingByTask.get('tsk_hung_low')!({ summarized: false });
+    await Promise.resolve();
+    await Promise.resolve();
+    const retryRejectedHigh = summarizeTaskSummaryViaNativePro(
+      { taskId: 'tsk_rejected_high', title: 'RH', rawText: 'Rejected high text' },
+      { serial: true, priority: 'high' },
+    );
+    await vi.waitFor(() => expect(pendingByTask.has('tsk_rejected_high')).toBe(true));
+    pendingByTask.get('tsk_rejected_high')!({ summary: 'AI:High immediate retry', summarized: true });
+    expect(await retryRejectedHigh).toEqual({ summary: 'AI:High immediate retry', summarized: true });
   });
 });

@@ -2684,15 +2684,28 @@ describe('GlobalTaskModeView smart summaries', () => {
     await waitFor(() => expect(cardQueueByTask.get('tsk_t1')).toHaveLength(1));
     expect(cardQueueByTask.has('tsk_t2')).toBe(false);
 
-    // Preemption: active task updates to Step 2 while tsk_t1 is in flight!
+    // Preemption: active task updates to Step 2 while tsk_t1 is STILL pending (unresolved in native)!
     await act(async () => {
       globalTaskModeStore.setState({
         tasks: [makeActive('Step 2'), makeDone('tsk_t1', 700), makeDone('tsk_t2', 600)],
       });
     });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
 
-    // tsk_t1 settles with non-summarized while aborted -> MUST NOT start tsk_t2 and MUST NOT trigger cooldown on tsk_t1;
-    // instead updated active Step 2 runs immediately!
+    // BEFORE tsk_t1 settles: subsequent Stage 3 items (tsk_t2) are already blocked/cancelled, AND 1-slot mutual exclusion is preserved (no concurrent tsk_live Step 2 overlap).
+    expect(cardQueueByTask.has('tsk_t2')).toBe(false);
+    expect(cardQueueByTask.get('tsk_live')).toHaveLength(1);
+    expect(callOrder).toEqual([
+      'card:tsk_live:Step 1',
+      'overview:Step 1',
+      'card:tsk_t1:Summary tsk_t1',
+    ]);
+
+    // Once the single in-flight tsk_t1 settles with non-summarized while aborted -> MUST NOT start tsk_t2 and MUST NOT trigger cooldown on tsk_t1;
+    // instead updated active Step 2 takes the freed slot immediately!
     await act(async () => {
       cardQueueByTask.get('tsk_t1')![0]!({ summarized: false });
     });
