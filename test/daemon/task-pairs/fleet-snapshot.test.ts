@@ -1,11 +1,16 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
   GLOBAL_TASK_TERMINAL_WINDOW_MS,
 } from '../../../shared/global-task-mode.js';
 import { TASK_PAIR_NO_AUDITOR, type TaskPairState } from '../../../shared/task-pair.js';
-import { buildGlobalTaskFleetSnapshotPayload } from '../../../src/daemon/task-pairs/fleet-snapshot.js';
+import {
+  buildGlobalTaskFleetSnapshotPayload,
+  createGlobalTaskFleetSnapshotScheduler,
+  isActiveTaskPairProgressEvent,
+} from '../../../src/daemon/task-pairs/fleet-snapshot.js';
 import { setTaskPairStoreForTests, TaskPairStore } from '../../../src/daemon/task-pairs/store.js';
+import { timelineEmitter } from '../../../src/daemon/timeline-emitter.js';
 import { removeSession, upsertSession, type SessionRecord } from '../../../src/store/session-store.js';
 
 function makePairState(overrides: Partial<TaskPairState> & { taskId: string }): TaskPairState {
@@ -498,5 +503,210 @@ describe('buildGlobalTaskFleetSnapshotPayload', () => {
         tsk_cancelled_dep: 'Cancelled upstream (not done)',
       },
     });
+  });
+
+  it('extracts active participant progress after startedAt, isolates reused sub-sessions, falls back safely to tool.call, and preserves blocked/rework priority', () => {
+    const execReuse = 'deck_sub_reuse_exec';
+    const execTool = 'deck_sub_tool_exec';
+    const audLive = 'deck_sub_live_aud';
+    const now = Date.now();
+    try {
+      // Old task output on execReuse BEFORE new task startedAt must never leak.
+      timelineEmitter.emit(execReuse, 'assistant.text', {
+        text: 'Completed previous unrelated Task A cleanly.\n<!-- IMCODES_TASK DONE tsk_old -->',
+        streaming: false,
+      }, { ts: now - 60_000, eventId: 'evt-old-a' });
+
+      // Task B starts at now - 10_000 with only a marker-only STARTED line and a streaming fragment: must stay undefined!
+      timelineEmitter.emit(execReuse, 'assistant.text', {
+        text: '<!-- IMCODES_TASK STARTED tsk_reuse_wait -->',
+        streaming: false,
+      }, { ts: now - 9_000, eventId: 'evt-new-marker-only' });
+      timelineEmitter.emit(execReuse, 'assistant.text', {
+        text: 'Partial token',
+        streaming: true,
+      }, { ts: now - 8_000, eventId: 'evt-new-streaming' });
+
+      // Task C on execTool has only tool.call after startedAt (including path + sensitive token redaction).
+      timelineEmitter.emit(execTool, 'tool.call', {
+        tool: 'read_file',
+        input: { Path: '/home/alice/repo/src/daemon/task-pairs/fleet-snapshot.ts' },
+      }, { ts: now - 5_000, eventId: 'evt-tool-read' });
+      timelineEmitter.emit(execTool, 'tool.call', {
+        tool: 'run_command',
+        input: { CommandLine: 'curl -H "Authorization: Bearer sk-secret-1234567890" https://example.com' },
+      }, { ts: now - 4_000, eventId: 'evt-tool-secret' });
+
+      // Auditor on audLive emits clean progress text with fenced code and marker stripped.
+      timelineEmitter.emit(audLive, 'assistant.text', {
+        text: 'Verifying edge cases in live-activity projection:\n```ts\nconst x = 1;\n```\n<!-- IMCODES_TASK CHECK - box=audited items=1 -->',
+        streaming: false,
+      }, { ts: now - 3_000, eventId: 'evt-aud-text' });
+
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_reuse_wait',
+        executor: execReuse,
+        status: 'working',
+        startedAt: now - 10_000,
+        createdAt: now - 12_000,
+        updatedAt: now - 9_000,
+      }));
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_tool_fallback',
+        executor: execTool,
+        status: 'working',
+        startedAt: now - 10_000,
+        createdAt: now - 12_000,
+        updatedAt: now - 4_000,
+      }));
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_in_audit_live',
+        executor: execReuse,
+        auditor: audLive,
+        status: 'in_audit',
+        startedAt: now - 20_000,
+        createdAt: now - 25_000,
+        updatedAt: now - 3_000,
+      }));
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_rework_keeps_audit',
+        executor: audLive,
+        status: 'rework',
+        startedAt: now - 20_000,
+        lastVerdict: {
+          verb: 'REWORK',
+          counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+          judgement: 'consistent',
+          round: 1,
+          noticeText: 'Summary: Audit P0 takes priority over timeline.',
+        },
+        updatedAt: now - 2_000,
+      }));
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_paused_no_leak',
+        executor: audLive,
+        status: 'working',
+        scheduling: { epoch: 1, manual: true, dependsOn: [], since: now - 5_000, writer: 'brain' },
+        startedAt: now - 20_000,
+        updatedAt: now - 1_000,
+      }));
+
+      // Note: emit final execTool read_file AFTER secret so we verify both secret redaction & clean path summary
+      timelineEmitter.emit(execTool, 'tool.call', {
+        tool: 'edit_file',
+        input: { Path: '/home/alice/repo/shared/live-activity.ts' },
+      }, { ts: now - 1_000, eventId: 'evt-tool-edit' });
+
+      const frame = buildGlobalTaskFleetSnapshotPayload(now + 100);
+      expect(frame.pairs.find((p) => p.taskId === 'tsk_reuse_wait')?.liveSummary).toBeUndefined();
+      expect(frame.pairs.find((p) => p.taskId === 'tsk_tool_fallback')?.liveSummary).toBe('edit_file: shared/live-activity.ts');
+      expect(frame.pairs.find((p) => p.taskId === 'tsk_in_audit_live')?.liveSummary).toBe('Verifying edge cases in live-activity projection:');
+      expect(frame.pairs.find((p) => p.taskId === 'tsk_rework_keeps_audit')?.liveSummary).toBe('Audit P0 takes priority over timeline.');
+      expect(frame.pairs.find((p) => p.taskId === 'tsk_paused_no_leak')?.liveSummary).toBeUndefined();
+
+      // Verify secret-bearing tool.call falls back to tool name alone without leaking secret string.
+      store.savePair('proj', makePairState({
+        taskId: 'tsk_secret_only',
+        executor: 'deck_sub_secret_exec',
+        status: 'working',
+        startedAt: now - 10_000,
+        updatedAt: now - 500,
+      }));
+      timelineEmitter.emit('deck_sub_secret_exec', 'tool.call', {
+        tool: 'run_command',
+        input: { CommandLine: 'curl -H "Authorization: Bearer sk-secret-1234567890" https://example.com' },
+      }, { ts: now - 400, eventId: 'evt-secret-only' });
+      const frame2 = buildGlobalTaskFleetSnapshotPayload(now + 200);
+      const secretSummary = frame2.pairs.find((p) => p.taskId === 'tsk_secret_only')?.liveSummary;
+      expect(secretSummary).toBe('run_command');
+      expect(secretSummary).not.toContain('sk-secret');
+    } finally {
+      timelineEmitter.forgetSession(execReuse);
+      timelineEmitter.forgetSession(execTool);
+      timelineEmitter.forgetSession(audLive);
+      timelineEmitter.forgetSession('deck_sub_secret_exec');
+    }
+  });
+
+  it('throttles active progress fleet snapshot pushes, deduplicates identical frames, and filters active participant events', () => {
+    vi.useFakeTimers();
+    try {
+      const workingPair: StoredTaskPair = {
+        project: 'proj',
+        queueOrder: 1,
+        state: makePairState({ taskId: 'tsk_w', status: 'working', executor: 'deck_sub_exec', auditor: 'deck_sub_aud' }),
+        liveness: { progressExecutorAt: 0, progressAuditorAt: 0 },
+      };
+      const auditPair: StoredTaskPair = {
+        project: 'proj',
+        queueOrder: 2,
+        state: makePairState({ taskId: 'tsk_a', status: 'in_audit', executor: 'deck_sub_exec', auditor: 'deck_sub_aud' }),
+        liveness: { progressExecutorAt: 0, progressAuditorAt: 0 },
+      };
+
+      expect(isActiveTaskPairProgressEvent(workingPair, {
+        sessionId: 'deck_sub_exec',
+        type: 'tool.call',
+        payload: { tool: 'read_file' },
+      })).toBe(true);
+      expect(isActiveTaskPairProgressEvent(workingPair, {
+        sessionId: 'deck_sub_exec',
+        type: 'assistant.text',
+        payload: { text: 'streaming', streaming: true },
+      })).toBe(false);
+      expect(isActiveTaskPairProgressEvent(workingPair, {
+        sessionId: 'deck_sub_aud',
+        type: 'assistant.text',
+        payload: { text: 'auditor idle chatter', streaming: false },
+      })).toBe(false);
+      expect(isActiveTaskPairProgressEvent(auditPair, {
+        sessionId: 'deck_sub_aud',
+        type: 'assistant.text',
+        payload: { text: 'auditing now', streaming: false },
+      })).toBe(true);
+
+      let step = 0;
+      let duplicateNext = false;
+      const sent: Array<{ pairs: unknown[]; seq: number }> = [];
+      const scheduler = createGlobalTaskFleetSnapshotScheduler({
+        pairChangedDelayMs: 100,
+        activityMinIntervalMs: 3_000,
+        build: () => ({
+          type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
+          pairs: [{ taskId: `step-${duplicateNext ? step : ++step}` }] as any,
+        }),
+        send: (frame) => {
+          sent.push({ pairs: frame.pairs, seq: step });
+        },
+      });
+
+      scheduler.schedule('session_activity_changed');
+      vi.advanceTimersByTime(100);
+      expect(sent).toHaveLength(1);
+
+      // Burst inside 3s window waits for throttle interval; duplicate payload is skipped.
+      duplicateNext = true;
+      scheduler.schedule('session_activity_changed');
+      vi.advanceTimersByTime(500);
+      expect(sent).toHaveLength(1);
+      vi.advanceTimersByTime(2_600); // fires & skips duplicate; lastSentAt remains 100ms
+      expect(sent).toHaveLength(1);
+
+      // Next distinct activity after 3s elapsed sends on pairDelay; subsequent burst inside 3s is pulled forward by task_pair_changed.
+      duplicateNext = false;
+      scheduler.schedule('session_activity_changed');
+      vi.advanceTimersByTime(100);
+      expect(sent).toHaveLength(2);
+
+      scheduler.schedule('session_activity_changed');
+      vi.advanceTimersByTime(500);
+      expect(sent).toHaveLength(2);
+      scheduler.schedule('task_pair_changed');
+      vi.advanceTimersByTime(100);
+      expect(sent).toHaveLength(3);
+      scheduler.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

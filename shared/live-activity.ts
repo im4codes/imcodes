@@ -74,13 +74,15 @@ export const LIVE_ACTIVITY_STAGE_AUDITING = 'auditing' as const;
 export const LIVE_ACTIVITY_STAGE_REWORK = 'rework' as const;
 export const LIVE_ACTIVITY_STAGE_BLOCKED = 'blocked' as const;
 export const LIVE_ACTIVITY_STAGE_WAITING = 'waiting' as const;
+export const LIVE_ACTIVITY_STAGE_QUEUED = 'queued' as const;
 
 export type LiveActivityStage =
   | typeof LIVE_ACTIVITY_STAGE_WORKING
   | typeof LIVE_ACTIVITY_STAGE_AUDITING
   | typeof LIVE_ACTIVITY_STAGE_REWORK
   | typeof LIVE_ACTIVITY_STAGE_BLOCKED
-  | typeof LIVE_ACTIVITY_STAGE_WAITING;
+  | typeof LIVE_ACTIVITY_STAGE_WAITING
+  | typeof LIVE_ACTIVITY_STAGE_QUEUED;
 
 export const VALID_LIVE_ACTIVITY_STAGES = new Set<LiveActivityStage>([
   LIVE_ACTIVITY_STAGE_WORKING,
@@ -88,6 +90,7 @@ export const VALID_LIVE_ACTIVITY_STAGES = new Set<LiveActivityStage>([
   LIVE_ACTIVITY_STAGE_REWORK,
   LIVE_ACTIVITY_STAGE_BLOCKED,
   LIVE_ACTIVITY_STAGE_WAITING,
+  LIVE_ACTIVITY_STAGE_QUEUED,
 ]);
 
 export interface LiveActivityItem {
@@ -195,6 +198,11 @@ export interface LiveActivityActiveTaskLike {
   auditorModel?: string | null;
   auditor?: string | null;
   projectName?: string | null;
+  scheduling?: {
+    manual?: boolean;
+    dependsOn?: ReadonlyArray<string>;
+    hiddenDependencyCount?: number;
+  } | null;
 }
 
 export function cleanLiveActivityItemLabel(raw: string): string {
@@ -568,7 +576,7 @@ function resolveTaskAgentType(
 
 interface NormalizedTaskEntry {
   key: string;
-  priority: 1 | 2 | 3 | 4;
+  priority: 1 | 2 | 3 | 4 | 5;
   item: LiveActivityItem;
 }
 
@@ -576,7 +584,7 @@ export interface NormalizedLiveActivityTaskState {
   state: 'running' | 'waiting';
   stage: LiveActivityStage;
   isAbnormal: boolean;
-  priority: 1 | 2 | 3 | 4;
+  priority: 1 | 2 | 3 | 4 | 5;
 }
 
 /**
@@ -584,7 +592,7 @@ export interface NormalizedLiveActivityTaskState {
  * `state` (`running` | `waiting`) and `stage` enum shared with native Swift parsers.
  */
 export function normalizeLiveActivityTaskState(
-  task: Pick<LiveActivityActiveTaskLike, 'status' | 'flags' | 'needsAttention'>,
+  task: Pick<LiveActivityActiveTaskLike, 'status' | 'flags' | 'needsAttention' | 'scheduling'>,
 ): NormalizedLiveActivityTaskState {
   const status = (typeof task.status === 'string' ? task.status : '').trim().toLowerCase();
   const flags = Array.isArray(task.flags) ? task.flags : [];
@@ -608,8 +616,13 @@ export function normalizeLiveActivityTaskState(
   if (status === 'in_audit' || status === 'awaiting_audit') {
     return { state: 'running', stage: LIVE_ACTIVITY_STAGE_AUDITING, isAbnormal: false, priority: 3 };
   }
-  if (status === 'paused') {
-    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: false, priority: 4 };
+  const isQueuedOrPaused = status === 'queued'
+    || status === 'paused'
+    || Boolean(task.scheduling?.manual)
+    || (task.scheduling?.dependsOn?.length ?? 0) > 0
+    || (task.scheduling?.hiddenDependencyCount ?? 0) > 0;
+  if (isQueuedOrPaused) {
+    return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_QUEUED, isAbnormal: false, priority: 5 };
   }
   if (Boolean(task.needsAttention) || isGlobalTaskAttentionNeeded(status, flags)) {
     return { state: 'waiting', stage: LIVE_ACTIVITY_STAGE_WAITING, isAbnormal: false, priority: 2 };
@@ -649,9 +662,11 @@ function normalizeActiveTaskEntry(
   );
   const badgeCfg = getAgentBadgeConfig(agentType);
   const round = normalizeLiveActivityRound(task.round);
-  const startedAt = task.startedAt !== undefined
+  const startedAt = stage === LIVE_ACTIVITY_STAGE_QUEUED
     ? normalizeLiveActivityEpochMs(task.startedAt)
-    : normalizeLiveActivityEpochMs(task.createdAt);
+    : (task.startedAt !== undefined
+      ? normalizeLiveActivityEpochMs(task.startedAt)
+      : normalizeLiveActivityEpochMs(task.createdAt));
   const detail = cleanLiveActivityItemDetail(task.liveSummary)
     ?? cleanLiveActivityItemDetail(task.lastAudit?.summary);
 
@@ -833,7 +848,8 @@ export function buildLiveActivityProjection(
   const reworkTasks: NormalizedTaskEntry[] = [];
   const auditingTasks: NormalizedTaskEntry[] = [];
   const workingTasks: NormalizedTaskEntry[] = [];
-  const linkedTaskByBrainKey = new Map<string, { priority: 1 | 2 | 3 | 4; ts: number; progress: string }>();
+  const queuedTasks: NormalizedTaskEntry[] = [];
+  const linkedTaskByBrainKey = new Map<string, { priority: 1 | 2 | 3 | 4 | 5; ts: number; progress: string }>();
   for (const task of params.activeTasks ?? []) {
     const entry = normalizeActiveTaskEntry(
       task,
@@ -848,10 +864,11 @@ export function buildLiveActivityProjection(
     if (entry.priority === 1) blockedTasks.push(entry);
     else if (entry.priority === 2) reworkTasks.push(entry);
     else if (entry.priority === 3) auditingTasks.push(entry);
+    else if (entry.priority === 5) queuedTasks.push(entry);
     else workingTasks.push(entry);
 
     const brainSession = task.brainSession?.trim() || '';
-    if (brainSession) {
+    if (brainSession && entry.priority < 5) {
       const progress = formatLiveActivityTaskProgress(task, entry.item.stage ?? LIVE_ACTIVITY_STAGE_WORKING);
       if (progress) {
         const taskServerId = cleanLiveActivityItemId(task.serverId) ?? cleanLiveActivityItemId(selectedServerId) ?? '';
@@ -872,7 +889,7 @@ export function buildLiveActivityProjection(
     }
   }
   const hasTaskEnrichment =
-    blockedTasks.length + reworkTasks.length + auditingTasks.length + workingTasks.length > 0;
+    blockedTasks.length + reworkTasks.length + auditingTasks.length + workingTasks.length + queuedTasks.length > 0;
 
   const fullItems: LiveActivityItem[] = [];
   const seen = new Set<string>();
@@ -1071,8 +1088,12 @@ export function buildLiveActivityProjection(
     }
   }
 
+  pushTaskBucket(queuedTasks);
+
   const runningTaskCount = uniqueTaskEntries.filter((item) => item.state === 'running').length;
-  const waitingTaskCount = uniqueTaskEntries.filter((item) => item.state === 'waiting').length;
+  const waitingTaskCount = uniqueTaskEntries.filter(
+    (item) => item.state === 'waiting' && item.stage !== LIVE_ACTIVITY_STAGE_QUEUED,
+  ).length;
   const nonTerminalTaskCount = uniqueTaskEntries.length;
   const runningCount = Math.max(nonWaitingRunningSessionCount, runningTaskCount);
   const waitingCount = waitingTaskCount + waitingSessionCount;
@@ -1084,16 +1105,21 @@ export function buildLiveActivityProjection(
 
   let oldestActiveStartedAt: number | undefined;
   for (const item of fullItems) {
+    if (item.stage === LIVE_ACTIVITY_STAGE_QUEUED) continue;
     if (typeof item.startedAt === 'number' && Number.isFinite(item.startedAt) && item.startedAt > 0) {
       if (oldestActiveStartedAt === undefined || item.startedAt < oldestActiveStartedAt) {
         oldestActiveStartedAt = item.startedAt;
       }
     }
   }
-  const attentionItem = fullItems.find((item) => item.state === 'waiting' || item.isAbnormal);
+  const attentionItem = fullItems.find(
+    (item) => (item.state === 'waiting' && item.stage !== LIVE_ACTIVITY_STAGE_QUEUED) || item.isAbnormal,
+  );
   const attentionDetail =
     attentionItem?.detail
-    ?? fullItems.find((item) => (item.state === 'waiting' || item.isAbnormal) && Boolean(item.detail))?.detail
+    ?? fullItems.find(
+      (item) => ((item.state === 'waiting' && item.stage !== LIVE_ACTIVITY_STAGE_QUEUED) || item.isAbnormal) && Boolean(item.detail),
+    )?.detail
     ?? firstQuestionDetail;
   const urgentPrompt = firstQuestionDetail ?? firstPermissionDetail;
 

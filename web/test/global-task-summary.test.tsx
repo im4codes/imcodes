@@ -1232,7 +1232,7 @@ describe('GlobalTaskModeView smart summaries', () => {
         { id: 'tsk_scroll_3', state: 'running', stage: 'auditing', detail: 'Live 3', rawText: 'AI 3' },
         { id: 'tsk_scroll_4', state: 'waiting', stage: 'blocked', detail: 'Live 4', rawText: 'AI 4' },
         { id: 'tsk_scroll_5', state: 'waiting', stage: 'blocked', detail: 'Live 5', rawText: 'AI 5' },
-        { id: 'tsk_scroll_6', state: 'waiting', stage: 'waiting', detail: 'Live 6', rawText: 'AI 6' },
+        { id: 'tsk_scroll_6', state: 'waiting', stage: 'queued', detail: 'Live 6', rawText: 'AI 6' },
         { id: 'tsk_scroll_7', state: 'running', stage: 'working', detail: 'Live 7', rawText: 'AI 7' },
       ]);
 
@@ -2903,6 +2903,134 @@ describe('GlobalTaskModeView smart summaries', () => {
       'card:tsk_t1:Summary tsk_t1',
       'card:tsk_t2:Summary tsk_t2',
     ]);
+    view.unmount();
+  });
+
+  it('passes stage=queued with upstream dependency detail to liveOverviewItems while summarizing active working cards with Crown badge', async () => {
+    const overviewCalls: Array<Array<{
+      taskId?: string;
+      state: string;
+      stage?: string;
+      isAbnormal?: boolean;
+      detail?: string;
+      rawText?: string;
+    }>> = [];
+    const summarizeTaskSummary = vi.fn(async ({ taskId, rawText }: { taskId: string; rawText: string }) => ({
+      summary: `AI:${taskId}:${rawText}`,
+      summarized: true,
+    }));
+    const summarizeLiveOverview = vi.fn(async ({ items }: {
+      items: Array<{ taskId?: string; state: string; stage?: string; isAbnormal?: boolean; detail?: string; rawText?: string }>;
+    }) => {
+      overviewCalls.push(items);
+      return { summary: '1 working, 1 waiting on dependency', summarized: true };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      latestBrainTexts: {
+        [brainKey('srv-1', 'deck_cd_brain')]: {
+          serverId: 'srv-1',
+          sessionName: 'deck_cd_brain',
+          eventId: 'evt-brain-shared',
+          ts: 900,
+          text: 'Brain compiling on m3',
+        },
+      },
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_working_live',
+          title: 'Upstream auth fix',
+          status: 'working',
+          flags: [],
+          round: 1,
+          checklist: { total: 2, implemented: 1, audited: 0 },
+          liveSummary: 'Updating fleet snapshot extractor',
+          createdAt: 100,
+          updatedAt: 900,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_dep_queued',
+          title: 'Downstream deploy',
+          status: 'queued',
+          flags: [],
+          round: 0,
+          checklist: { total: 0, implemented: 0, audited: 0 },
+          scheduling: {
+            dependsOn: ['tsk_working_live'],
+            dependencyTitles: { tsk_working_live: 'Upstream auth fix' },
+          },
+          createdAt: 200,
+          updatedAt: 850,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await waitFor(() => expect(overviewCalls).toHaveLength(1));
+
+    // Active working card displays Crown AI summary from liveSummary
+    const workingCard = screen.getByTestId('task-mode-card-tsk_working_live');
+    expect(workingCard.querySelector('[data-testid="task-mode-live-ai-badge-tsk_working_live"]')).not.toBeNull();
+    expect(workingCard.textContent).toContain('AI:tsk_working_live:Updating fleet snapshot extractor');
+
+    // Queued dependency card does NOT fabricate an active liveSummary strip
+    const queuedCard = screen.getByTestId('task-mode-card-tsk_dep_queued');
+    expect(queuedCard.querySelector('.global-task-live-summary')).toBeNull();
+
+    // Live overview receives accurate stage='queued' + readable dependency detail
+    expect(overviewCalls[0]).toEqual([
+      expect.objectContaining({
+        taskId: 'tsk_working_live',
+        state: 'running',
+        stage: 'working',
+        isAbnormal: false,
+        detail: 'Updating fleet snapshot extractor',
+        rawText: 'AI:tsk_working_live:Updating fleet snapshot extractor',
+      }),
+      expect.objectContaining({
+        taskId: 'tsk_dep_queued',
+        state: 'waiting',
+        stage: 'queued',
+        isAbnormal: false,
+        detail: 'Waiting for: Upstream auth fix',
+        rawText: 'Waiting for: Upstream auth fix',
+      }),
+    ]);
+
     view.unmount();
   });
 });

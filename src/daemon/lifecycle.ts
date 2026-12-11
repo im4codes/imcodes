@@ -5,7 +5,12 @@ import { AGENT_AVAILABILITY_MSG } from '../../shared/agent-availability.js';
 import { CHAT_MESSAGE_ORIGINS, USER_MESSAGE_ORIGIN_FIELDS } from '../../shared/chat-message-origin.js';
 import { IMCODES_AUTOMATIC_COMPACTION_ENABLED } from '../../shared/automatic-compaction.js';
 import { taskPairService } from './task-pairs/service.js';
-import { buildGlobalTaskFleetSnapshotPayload } from './task-pairs/fleet-snapshot.js';
+import {
+  buildGlobalTaskFleetSnapshotPayload,
+  createGlobalTaskFleetSnapshotScheduler,
+  isActiveTaskPairProgressEvent,
+  type GlobalTaskFleetSnapshotScheduler,
+} from './task-pairs/fleet-snapshot.js';
 import { evaluatePairMainCheckoutGitWrite, mainCheckoutWriteRefusal } from './task-pairs/main-checkout-write-guard.js';
 import { evaluateParticipantToolAccess } from './participant-privacy-guard.js';
 import { setTransportToolExecutionEvaluator } from './transport-relay.js';
@@ -243,6 +248,7 @@ export function createServerLinkDisconnectSecurityHandler(deps: {
 }
 
 let supervisionConsole: SupervisionConsoleBinding | undefined;
+let fleetSnapshotScheduler: GlobalTaskFleetSnapshotScheduler | undefined;
 
 /** Exposed for diagnostics/tests; undefined until the link is bound. */
 export function getSupervisionConsoleBinding(): SupervisionConsoleBinding | undefined {
@@ -1895,7 +1901,16 @@ export async function startup(): Promise<DaemonContext> {
       publishBadges: () => taskPairAutomation.publishBadges(),
     });
     const schedulePairRefresh = pairRefresh.schedule;
-    getTaskPairStore().onPairSaved((project, taskId) => schedulePairRefresh(project, taskId, 'task_pair_changed'));
+    fleetSnapshotScheduler?.dispose();
+    fleetSnapshotScheduler = createGlobalTaskFleetSnapshotScheduler({
+      send: (frame) => {
+        serverLink.send(frame);
+      },
+    });
+    getTaskPairStore().onPairSaved((project, taskId) => {
+      schedulePairRefresh(project, taskId, 'task_pair_changed');
+      fleetSnapshotScheduler?.schedule('task_pair_changed');
+    });
     // State/tool events change live executorState/auditorState in the status
     // payload even when no pair row was saved. Resolve by participant so main
     // sessions and sub-sessions follow the same refresh path.
@@ -1906,8 +1921,15 @@ export async function startup(): Promise<DaemonContext> {
       taskPairAutomation.observeTimelineEvent(event);
       if (event.type !== 'session.state' && event.type !== 'assistant.thinking' && event.type !== 'assistant.text'
         && event.type !== 'tool.call' && event.type !== 'tool.result') return;
+      let hasActiveProgress = false;
       for (const pair of getTaskPairStore().pairsForSession(event.sessionId)) {
         schedulePairRefresh(pair.project, pair.state.taskId, 'session_activity_changed');
+        if (!hasActiveProgress && isActiveTaskPairProgressEvent(pair, event)) {
+          hasActiveProgress = true;
+        }
+      }
+      if (hasActiveProgress) {
+        fleetSnapshotScheduler?.schedule('session_activity_changed');
       }
     });
   } catch (err) {
@@ -2495,6 +2517,8 @@ async function performShutdown(exitCode: number): Promise<void> {
   // real chance to land before exit -- bounded, so a stalled send or a
   // wedged git call can never hang shutdown itself.
   try {
+    fleetSnapshotScheduler?.dispose();
+    fleetSnapshotScheduler = undefined;
     taskPairAutomation.stop();
     const pairsDrainStart = Date.now();
     const pendingAtStart = taskPairService.pendingCount;

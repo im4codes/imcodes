@@ -3265,4 +3265,97 @@ describe('summarizeTaskSummaryViaNativePro', () => {
     expect(calls).not.toContain('tsk_queued_B');
     expect(getCachedNativeProTaskSummary(argsB)).toBeNull();
   });
+
+  it('classifies queued, paused, and dependency-waiting tasks as stage=queued without counting them as running, waiting, or abnormal', async () => {
+    const {
+      LIVE_ACTIVITY_STAGE_QUEUED,
+      VALID_LIVE_ACTIVITY_STAGES,
+      normalizeLiveActivityStage,
+      normalizeLiveActivityTaskState,
+      sanitizeLiveActivityItem,
+    } = await import('../../shared/live-activity.js');
+
+    expect(LIVE_ACTIVITY_STAGE_QUEUED).toBe('queued');
+    expect(VALID_LIVE_ACTIVITY_STAGES.has('queued')).toBe(true);
+    expect(normalizeLiveActivityStage('queued')).toBe('queued');
+    expect(sanitizeLiveActivityItem({ label: 'Dep', state: 'waiting', stage: 'queued' })).toMatchObject({
+      label: 'Dep',
+      state: 'waiting',
+      stage: 'queued',
+    });
+
+    const queuedCases = [
+      { status: 'queued', flags: [], needsAttention: false },
+      { status: 'queued', flags: ['waiting_for_capacity'], needsAttention: true },
+      { status: 'queued', flags: [], needsAttention: false, scheduling: { dependsOn: ['tsk_up'] } },
+      { status: 'working', flags: [], needsAttention: false, scheduling: { dependsOn: ['tsk_up'] } },
+      { status: 'working', flags: [], needsAttention: false, scheduling: { hiddenDependencyCount: 2 } },
+      { status: 'paused', flags: [], needsAttention: false },
+      { status: 'working', flags: [], needsAttention: false, scheduling: { manual: true } },
+    ];
+    for (const tc of queuedCases) {
+      expect(normalizeLiveActivityTaskState(tc)).toEqual({
+        state: 'waiting',
+        stage: 'queued',
+        isAbnormal: false,
+        priority: 5,
+      });
+    }
+
+    // Real blockers still escalate ahead of queued/paused checks.
+    expect(
+      normalizeLiveActivityTaskState({ status: 'queued', flags: ['needs_input'], needsAttention: true }),
+    ).toEqual({
+      state: 'waiting',
+      stage: 'blocked',
+      isAbnormal: true,
+      priority: 1,
+    });
+
+    const projection = buildLiveActivityProjection({
+      selectedServerId: 'srv-a',
+      visibleMainSessions: [],
+      subSessions: [],
+      runningMain: [],
+      runningSubs: [],
+      pendingQuestions: [],
+      activeTasks: [
+        {
+          serverId: 'srv-a',
+          taskId: 'tsk_dep_wait',
+          title: 'Deploy after auth',
+          status: 'queued',
+          createdAt: 1_000,
+          scheduling: { dependsOn: ['tsk_work'] },
+        },
+        {
+          serverId: 'srv-a',
+          taskId: 'tsk_paused_manual',
+          title: 'Paused migration',
+          status: 'paused',
+          createdAt: 2_000,
+          scheduling: { manual: true },
+        },
+        {
+          serverId: 'srv-a',
+          taskId: 'tsk_work',
+          title: 'Upstream auth fix',
+          status: 'working',
+          startedAt: 50_000,
+          createdAt: 40_000,
+        },
+      ],
+    }, { includeKey: true });
+
+    expect(projection.runningCount).toBe(1);
+    expect(projection.waitingCount).toBe(0);
+    expect(projection.totalCount).toBe(3);
+    expect(projection.attentionItem).toBeUndefined();
+    expect(projection.oldestActiveStartedAt).toBe(50_000);
+    expect(projection.activeItems.map((i) => ({ id: i.taskId, state: i.state, stage: i.stage, abnormal: i.isAbnormal }))).toEqual([
+      { id: 'tsk_work', state: 'running', stage: 'working', abnormal: undefined },
+      { id: 'tsk_dep_wait', state: 'waiting', stage: 'queued', abnormal: undefined },
+      { id: 'tsk_paused_manual', state: 'waiting', stage: 'queued', abnormal: undefined },
+    ]);
+  });
 });

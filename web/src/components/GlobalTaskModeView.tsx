@@ -17,6 +17,7 @@ import {
   type GlobalTaskWindowStats,
 } from '@shared/global-task-mode.js';
 import {
+  LIVE_ACTIVITY_STAGE_QUEUED,
   normalizeLiveActivityTaskState,
 } from '@shared/live-activity.js';
 import {
@@ -604,7 +605,12 @@ function enrichLiveOverviewItemsWithCardSummaries(
   return baseItems.map((item) => {
     const task = item.key ? tasksByKey.get(item.key) : undefined;
     if (!task) return item;
-    const attributed = attributedBrainEvents.get(taskKey(task.serverId, task.taskId));
+    if (item.stage === LIVE_ACTIVITY_STAGE_QUEUED && !task.liveSummary?.trim() && !task.lastAudit?.summary?.trim()) {
+      return item;
+    }
+    const attributed = item.stage === LIVE_ACTIVITY_STAGE_QUEUED
+      ? undefined
+      : attributedBrainEvents.get(taskKey(task.serverId, task.taskId));
     const primaryArgs = resolveTaskPrimarySummaryArgs(task, locale, attributed);
     if (!primaryArgs) return item;
     const fp = buildTaskSummaryFingerprint(primaryArgs);
@@ -615,6 +621,48 @@ function enrichLiveOverviewItemsWithCardSummaries(
       rawText: aiText.trim(),
     };
   });
+}
+
+interface ResolvedTaskSchedulingDisplay {
+  pendingDepTitlesText: string;
+  doneDepTitlesText: string;
+  waitNote: string;
+}
+
+function resolveTaskSchedulingDisplay(
+  task: GlobalTaskSummaryRow,
+  tasksByServer: {
+    byServer: ReadonlyMap<string, ReadonlyMap<string, GlobalTaskSummaryRow>>;
+    titlesByServer: ReadonlyMap<string, ReadonlyMap<string, string>>;
+  },
+): ResolvedTaskSchedulingDisplay {
+  const waitScheduling = !task.isTerminal ? task.scheduling : undefined;
+  const depIds = waitScheduling?.dependsOn ?? [];
+  const serverTasks = tasksByServer.byServer.get(task.serverId);
+  const serverTitles = tasksByServer.titlesByServer.get(task.serverId);
+  const completedDepSet = new Set(waitScheduling?.completedDepIds ?? []);
+  const pendingDepIds: string[] = [];
+  const doneDepIds: string[] = [];
+  for (const depId of depIds) {
+    const depTask = serverTasks?.get(depId);
+    // Authoritative same-server row takes precedence; fall back to completedDepIds when aged out of snapshot window.
+    // Only Brain-accepted 'done' satisfies a dependency (never 'passed' or 'cancelled').
+    const isDone = depTask ? depTask.status === 'done' : completedDepSet.has(depId);
+    if (isDone) {
+      doneDepIds.push(depId);
+    } else {
+      pendingDepIds.push(depId);
+    }
+  }
+  return {
+    pendingDepTitlesText: pendingDepIds.length > 0
+      ? formatTaskPairDependencyTasks(pendingDepIds, serverTitles, waitScheduling?.dependencyTitles)
+      : '',
+    doneDepTitlesText: doneDepIds.length > 0
+      ? formatTaskPairDependencyTasks(doneDepIds, serverTitles, waitScheduling?.dependencyTitles)
+      : '',
+    waitNote: waitScheduling?.note?.trim() ?? '',
+  };
 }
 
 function pickActiveFirstKeys(
@@ -1779,13 +1827,67 @@ export function GlobalTaskModeView({
     [mutedProjectSet, mutedSet, state.latestBrainTexts, state.tasks],
   );
 
+  const tasksByServer = useMemo(() => {
+    const byServer = new Map<string, Map<string, GlobalTaskSummaryRow>>();
+    const titlesByServer = new Map<string, Map<string, string>>();
+    for (const task of state.tasks) {
+      let serverTasks = byServer.get(task.serverId);
+      if (!serverTasks) {
+        serverTasks = new Map<string, GlobalTaskSummaryRow>();
+        byServer.set(task.serverId, serverTasks);
+      }
+      serverTasks.set(task.taskId, task);
+
+      let serverTitles = titlesByServer.get(task.serverId);
+      if (!serverTitles) {
+        serverTitles = new Map<string, string>();
+        titlesByServer.set(task.serverId, serverTitles);
+      }
+      collectTaskPairTitles([task], serverTitles);
+    }
+    return { byServer, titlesByServer };
+  }, [state.tasks]);
+
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const liveOverviewItems = useMemo<NativeProLiveOverviewItemInput[]>(() => {
     if (!proUnlocked || firstScreenOverviewActiveTasks.length === 0) return [];
+    const tr = tRef.current;
     return firstScreenOverviewActiveTasks.map((task) => {
       const normalized = normalizeLiveActivityTaskState(task);
       const latestBrain = attributedBrainEvents.get(taskKey(task.serverId, task.taskId));
-      const detail = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '';
-      const rawText = detail || latestBrain?.text?.trim() || '';
+      let detail: string;
+      let rawText: string;
+      if (normalized.stage === LIVE_ACTIVITY_STAGE_QUEUED) {
+        const sched = resolveTaskSchedulingDisplay(task, tasksByServer);
+        const waitParts: string[] = [];
+        if (sched.pendingDepTitlesText) {
+          waitParts.push(tr('taskPair.waiting_for_tasks', { tasks: sched.pendingDepTitlesText }));
+        }
+        if (sched.waitNote) {
+          waitParts.push(sched.waitNote);
+        }
+        const existingDetail = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '';
+        if (waitParts.length === 0 && existingDetail) {
+          detail = existingDetail;
+        } else {
+          if (waitParts.length === 0) {
+            if (task.scheduling?.manual || task.status === 'paused') {
+              waitParts.push(tr('taskPair.status.paused'));
+            } else if ((task.scheduling?.hiddenDependencyCount ?? 0) > 0) {
+              waitParts.push(tr('taskPair.status.waiting_dependencies'));
+            } else {
+              waitParts.push(tr('taskPair.status.queued'));
+            }
+          }
+          detail = waitParts.join(' · ');
+        }
+        rawText = detail;
+      } else {
+        detail = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '';
+        rawText = detail || latestBrain?.text?.trim() || '';
+      }
       return {
         key: taskKey(task.serverId, task.taskId),
         taskId: task.taskId,
@@ -1801,7 +1903,7 @@ export function GlobalTaskModeView({
         rawText,
       };
     });
-  }, [attributedBrainEvents, firstScreenOverviewActiveTasks, proUnlocked]);
+  }, [attributedBrainEvents, firstScreenOverviewActiveTasks, locale, proUnlocked, tasksByServer]);
 
   const liveOverviewKey = useMemo(
     () => (liveOverviewItems.length > 0 ? buildLiveOverviewFingerprint(liveOverviewItems, locale) : ''),
@@ -2063,27 +2165,6 @@ export function GlobalTaskModeView({
     summaryViewportMeasured,
     terminalSummaryRequests,
   ]);
-
-  const tasksByServer = useMemo(() => {
-    const byServer = new Map<string, Map<string, GlobalTaskSummaryRow>>();
-    const titlesByServer = new Map<string, Map<string, string>>();
-    for (const task of state.tasks) {
-      let serverTasks = byServer.get(task.serverId);
-      if (!serverTasks) {
-        serverTasks = new Map<string, GlobalTaskSummaryRow>();
-        byServer.set(task.serverId, serverTasks);
-      }
-      serverTasks.set(task.taskId, task);
-
-      let serverTitles = titlesByServer.get(task.serverId);
-      if (!serverTitles) {
-        serverTitles = new Map<string, string>();
-        titlesByServer.set(task.serverId, serverTitles);
-      }
-      collectTaskPairTitles([task], serverTitles);
-    }
-    return { byServer, titlesByServer };
-  }, [state.tasks]);
 
   const hasLiveTimingTask = useMemo(
     () => activeTasks.some((task) => {
@@ -2616,31 +2697,7 @@ export function GlobalTaskModeView({
     const taskBrainLabel = resolveTaskBrainLabel(task);
     const modelDisplay = formatTaskCardModels(task.executorModel, task.auditorModel, task.auditor);
     const { executorDisplay, auditorDisplay } = resolveTaskDisplayLabels(task);
-    const waitScheduling = !task.isTerminal ? task.scheduling : undefined;
-    const depIds = waitScheduling?.dependsOn ?? [];
-    const serverTasks = tasksByServer.byServer.get(task.serverId);
-    const serverTitles = tasksByServer.titlesByServer.get(task.serverId);
-    const completedDepSet = new Set(waitScheduling?.completedDepIds ?? []);
-    const pendingDepIds: string[] = [];
-    const doneDepIds: string[] = [];
-    for (const depId of depIds) {
-      const depTask = serverTasks?.get(depId);
-      // Authoritative same-server row takes precedence; fall back to completedDepIds when aged out of snapshot window.
-      // Only Brain-accepted 'done' satisfies a dependency (never 'passed' or 'cancelled').
-      const isDone = depTask ? depTask.status === 'done' : completedDepSet.has(depId);
-      if (isDone) {
-        doneDepIds.push(depId);
-      } else {
-        pendingDepIds.push(depId);
-      }
-    }
-    const pendingDepTitlesText = pendingDepIds.length > 0
-      ? formatTaskPairDependencyTasks(pendingDepIds, serverTitles, waitScheduling?.dependencyTitles)
-      : '';
-    const doneDepTitlesText = doneDepIds.length > 0
-      ? formatTaskPairDependencyTasks(doneDepIds, serverTitles, waitScheduling?.dependencyTitles)
-      : '';
-    const waitNote = waitScheduling?.note?.trim() ?? '';
+    const { pendingDepTitlesText, doneDepTitlesText, waitNote } = resolveTaskSchedulingDisplay(task, tasksByServer);
 
     const replySnapshot: TaskModeTargetSnapshot = {
       serverId: task.serverId,

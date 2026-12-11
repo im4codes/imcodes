@@ -1,21 +1,162 @@
-import {
-  GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
-  GLOBAL_TASK_RECENT_FINISHED_LIMIT,
-  GLOBAL_TASK_TERMINAL_WINDOW_MS,
-  isGlobalTaskTerminalStatus,
-  isNoAuditorSentinel,
-  normalizeGlobalTaskSchedulingSummary,
-  type GlobalTaskFleetSnapshotFrame,
-  type GlobalTaskFleetSnapshotPair,
-} from '../../../shared/global-task-mode.js';
+import { isGlobalTaskTerminalStatus, isNoAuditorSentinel, normalizeGlobalTaskSchedulingSummary, GLOBAL_TASK_FLEET_SNAPSHOT_MSG, GLOBAL_TASK_RECENT_FINISHED_LIMIT, GLOBAL_TASK_TERMINAL_WINDOW_MS, type GlobalTaskFleetSnapshotFrame, type GlobalTaskFleetSnapshotPair } from '../../../shared/global-task-mode.js';
 import { buildGlobalTaskAuditSummary } from '../../../shared/task-pair-brief.js';
 import { buildDependencyCompletedIds, buildDependencyTitleRecord } from '../../../shared/task-pair-display.js';
-import { projectPairScheduling } from '../../../shared/task-pair-suspension.js';
-import { isAppliedVerdict, TASK_PAIR_NO_AUDITOR } from '../../../shared/task-pair.js';
+import { isTaskPairSuspended, projectPairScheduling } from '../../../shared/task-pair-suspension.js';
+import { isAppliedVerdict, stripTaskPairMarkersForDisplay, TASK_PAIR_NO_AUDITOR, type TaskPairState } from '../../../shared/task-pair.js';
 import { isInternalSessionDisplayValue } from '../../../shared/session-display.js';
 import { taskPairChecklistCounts } from '../../../shared/task-pair-checklist.js';
+import { isIncognitoSessionName } from '../../../shared/session-incognito-context.js';
+import { isIncognitoSession } from '../../../shared/session-incognito-types.js';
 import { getSession } from '../../store/session-store.js';
+import { timelineEmitter } from '../timeline-emitter.js';
+import { timelineStore } from '../timeline-store.js';
+import type { TimelineEvent } from '../timeline-event.js';
 import { getTaskPairStore, type StoredTaskPair } from './store.js';
+
+const LIVE_SUMMARY_MAX_CHARS = 240;
+const TIMELINE_TAIL_LIMIT = 20;
+const TOOL_TARGET_MAX_CHARS = 80;
+const DEFAULT_FLEET_PAIR_CHANGE_DEBOUNCE_MS = 300;
+const DEFAULT_FLEET_ACTIVITY_THROTTLE_MS = 3_000;
+
+const SENSITIVE_TOOL_VALUE_RE = /(?:bearer\s+\S+|sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{10,}|(?:password|passwd|secret|token|api[_-]?key|authorization)\s*[:=]\s*\S+)/i;
+const ABS_PATH_RE = /(?:\/(?:Users|home|tmp|var|etc|opt|srv|root)\/[^\s,;'"`]+|[A-Za-z]:\\[^\s,;'"`]+)/g;
+
+function cleanParticipantAssistantText(raw: string): string | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const stripped = stripTaskPairMarkersForDisplay(raw)
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/```[^\n]*/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return undefined;
+  return stripped.slice(0, LIVE_SUMMARY_MAX_CHARS);
+}
+
+function shortenPathForSummary(rawPath: string): string {
+  const parts = rawPath.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return parts.join('/') || rawPath;
+  return parts.slice(-2).join('/');
+}
+
+function sanitizeToolTarget(raw: string): string | undefined {
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (!compact) return undefined;
+  if (SENSITIVE_TOOL_VALUE_RE.test(compact)) return undefined;
+  const pathShortened = compact.replace(ABS_PATH_RE, (match) => shortenPathForSummary(match));
+  if (pathShortened.length <= TOOL_TARGET_MAX_CHARS) return pathShortened;
+  return `${pathShortened.slice(0, TOOL_TARGET_MAX_CHARS - 1).trimEnd()}…`;
+}
+
+function pickToolInputCandidate(input: unknown): string | undefined {
+  if (typeof input === 'string') return input;
+  if (!input || typeof input !== 'object') return undefined;
+  const rec = input as Record<string, unknown>;
+  for (const key of [
+    'toolSummary',
+    'summary',
+    'description',
+    'Path',
+    'path',
+    'file_path',
+    'target_file',
+    'CommandLine',
+    'command',
+    'cmd',
+    'query',
+    'pattern',
+    'url',
+    'Action',
+    'action',
+  ]) {
+    const val = rec[key];
+    if (typeof val === 'string' && val.trim()) return val;
+  }
+  return undefined;
+}
+
+function formatParticipantToolCall(payload: Record<string, unknown>): string | undefined {
+  const tool = typeof payload.tool === 'string' ? payload.tool.trim() : '';
+  if (!tool) return undefined;
+  const rawCandidate = (typeof payload.summary === 'string' && payload.summary.trim() ? payload.summary : undefined)
+    ?? (typeof payload.detail === 'string' && payload.detail.trim()
+      ? payload.detail
+      : pickToolInputCandidate(payload.detail))
+    ?? pickToolInputCandidate(payload.input);
+  const target = rawCandidate ? sanitizeToolTarget(rawCandidate) : undefined;
+  const text = target ? `${tool}: ${target}` : tool;
+  return text.slice(0, LIVE_SUMMARY_MAX_CHARS);
+}
+
+function readRecentParticipantEvents(sessionName: string, minTs: number): TimelineEvent[] {
+  if (isIncognitoSessionName(sessionName) || isIncognitoSession(getSession(sessionName))) {
+    return [];
+  }
+  const buffered = timelineEmitter.getBufferedEvents(sessionName).slice(-TIMELINE_TAIL_LIMIT);
+  let disk: TimelineEvent[] = [];
+  if (buffered.length < TIMELINE_TAIL_LIMIT) {
+    try {
+      disk = timelineStore.read(sessionName, {
+        afterTs: minTs > 0 ? minTs - 1 : undefined,
+        limit: TIMELINE_TAIL_LIMIT,
+      });
+    } catch {
+      disk = [];
+    }
+  }
+  const byKey = new Map<string, TimelineEvent>();
+  for (const event of [...disk, ...buffered]) {
+    if (!event || event.hidden === true || isIncognitoSession(event.payload)) continue;
+    if (typeof event.ts !== 'number' || !Number.isFinite(event.ts) || event.ts < minTs) continue;
+    const key = event.eventId || `${event.epoch}:${event.seq}:${event.ts}`;
+    byKey.set(key, event);
+  }
+  const merged = Array.from(byKey.values());
+  merged.sort((a, b) => (a.ts - b.ts) || (a.seq - b.seq));
+  return merged.slice(-TIMELINE_TAIL_LIMIT);
+}
+
+/**
+ * Extract the latest non-marker progress text or tool summary from the active participant
+ * strictly after the current task started, keeping reused sub-session history isolated.
+ */
+function extractActiveParticipantProgress(
+  state: TaskPairState,
+  startedAt: number | undefined,
+): string | undefined {
+  if (state.status !== 'working' && state.status !== 'rework' && state.status !== 'in_audit') {
+    return undefined;
+  }
+  if (isTaskPairSuspended({ status: state.status, scheduling: state.scheduling })) {
+    return undefined;
+  }
+  const participant = state.status === 'in_audit' ? state.auditor : state.executor;
+  if (!participant || isNoAuditorSentinel(participant)) return undefined;
+  const minTs = startedAt
+    ?? (typeof state.createdAt === 'number' && Number.isFinite(state.createdAt) && state.createdAt > 0
+      ? state.createdAt
+      : 0);
+  const events = readRecentParticipantEvents(participant, minTs);
+  if (events.length === 0) return undefined;
+
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]!;
+    if (event.type !== 'assistant.text') continue;
+    if (event.payload?.streaming === true) continue;
+    const raw = typeof event.payload?.text === 'string' ? event.payload.text : '';
+    const cleaned = cleanParticipantAssistantText(raw);
+    if (cleaned) return cleaned;
+  }
+
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i]!;
+    if (event.type !== 'tool.call') continue;
+    const summary = formatParticipantToolCall(event.payload ?? {});
+    if (summary) return summary;
+  }
+
+  return undefined;
+}
 
 function sessionLabel(sessionName: string | undefined): string | undefined {
   if (!sessionName || sessionName === TASK_PAIR_NO_AUDITOR) return undefined;
@@ -50,14 +191,15 @@ export function toGlobalTaskFleetSnapshotPair(stored: StoredTaskPair): GlobalTas
   const appliedNoticeText = state.lastVerdict && isAppliedVerdict(state.lastVerdict.judgement)
     ? state.lastVerdict.noticeText?.trim()
     : undefined;
-  // Keep independent blockedNote; fall back to compact applied audit summary for legacy clients while avoiding dumping unapplied/raw noticeText.
-  const liveSummary = state.blockedNote?.trim()
-    || lastAudit?.summary
-    || appliedNoticeText
-    || undefined;
   const startedAt = typeof state.startedAt === 'number' && Number.isFinite(state.startedAt) && state.startedAt > 0
     ? state.startedAt
     : undefined;
+  // Keep independent blockedNote and applied audit summary priority above live participant progress.
+  const liveSummary = state.blockedNote?.trim()
+    || lastAudit?.summary
+    || appliedNoticeText
+    || extractActiveParticipantProgress(state, startedAt)
+    || undefined;
   const rawEndedAt = state.workspace?.endedAt;
   const endedAt = typeof rawEndedAt === 'number' && Number.isFinite(rawEndedAt) && rawEndedAt > 0
     ? rawEndedAt
@@ -120,5 +262,100 @@ export function buildGlobalTaskFleetSnapshotPayload(now: number = Date.now()): G
   return {
     type: GLOBAL_TASK_FLEET_SNAPSHOT_MSG,
     pairs,
+  };
+}
+
+export type GlobalTaskFleetRefreshReason = 'task_pair_changed' | 'session_activity_changed';
+
+export interface GlobalTaskFleetSnapshotScheduler {
+  schedule(reason: GlobalTaskFleetRefreshReason): void;
+  dispose(): void;
+}
+
+/**
+ * Check whether an incoming timeline event comes from the currently active non-suspended
+ * participant (`executor` during working/rework, `auditor` during in_audit) of `stored`.
+ */
+export function isActiveTaskPairProgressEvent(
+  stored: StoredTaskPair,
+  event: Pick<TimelineEvent, 'sessionId' | 'type' | 'payload' | 'hidden'>,
+): boolean {
+  if (event.hidden === true) return false;
+  if (event.type === 'assistant.text') {
+    if (event.payload?.streaming === true) return false;
+  } else if (event.type !== 'tool.call') {
+    return false;
+  }
+  const { state } = stored;
+  if (state.status !== 'working' && state.status !== 'rework' && state.status !== 'in_audit') return false;
+  if (isTaskPairSuspended({ status: state.status, scheduling: state.scheduling })) return false;
+  const activeParticipant = state.status === 'in_audit' ? state.auditor : state.executor;
+  return Boolean(activeParticipant && !isNoAuditorSentinel(activeParticipant) && activeParticipant === event.sessionId);
+}
+
+/**
+ * Coalesced and throttled emitter for `task_pair.fleet_snapshot` so active task progress
+ * reaches Global Task Mode promptly without flooding WS on rapid tool/text bursts.
+ */
+export function createGlobalTaskFleetSnapshotScheduler(deps: {
+  send: (frame: GlobalTaskFleetSnapshotFrame) => void;
+  build?: () => GlobalTaskFleetSnapshotFrame;
+  pairChangedDelayMs?: number;
+  activityMinIntervalMs?: number;
+  now?: () => number;
+}): GlobalTaskFleetSnapshotScheduler {
+  const pairDelay = deps.pairChangedDelayMs ?? DEFAULT_FLEET_PAIR_CHANGE_DEBOUNCE_MS;
+  const activityInterval = deps.activityMinIntervalMs ?? DEFAULT_FLEET_ACTIVITY_THROTTLE_MS;
+  const nowFn = deps.now ?? (() => Date.now());
+  const buildFn = deps.build ?? (() => buildGlobalTaskFleetSnapshotPayload(nowFn()));
+
+  let timer: NodeJS.Timeout | undefined;
+  let scheduledAt = Infinity;
+  let lastSentAt = 0;
+  let lastSerialized = '';
+  let disposed = false;
+
+  const flush = () => {
+    timer = undefined;
+    scheduledAt = Infinity;
+    if (disposed) return;
+    let frame: GlobalTaskFleetSnapshotFrame;
+    try {
+      frame = buildFn();
+    } catch {
+      return;
+    }
+    const serialized = JSON.stringify(frame);
+    if (serialized === lastSerialized) return;
+    try {
+      deps.send(frame);
+      lastSerialized = serialized;
+      lastSentAt = nowFn();
+    } catch {
+      // Transport disconnected or temporarily unavailable; allow future retry.
+    }
+  };
+
+  return {
+    schedule(reason) {
+      if (disposed) return;
+      const now = nowFn();
+      const targetAt = reason === 'task_pair_changed'
+        ? now + pairDelay
+        : Math.max(now + pairDelay, lastSentAt > 0 ? lastSentAt + activityInterval : now + pairDelay);
+      if (timer && targetAt >= scheduledAt) return;
+      if (timer) clearTimeout(timer);
+      scheduledAt = targetAt;
+      timer = setTimeout(flush, Math.max(0, targetAt - now));
+      timer.unref?.();
+    },
+    dispose() {
+      disposed = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      scheduledAt = Infinity;
+    },
   };
 }
