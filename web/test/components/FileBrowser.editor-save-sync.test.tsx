@@ -218,7 +218,11 @@ describe('FileBrowser + FileEditor in-flight save sync', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('fileBrowser.preview'));
     });
-    expect(confirmSpy).toHaveBeenCalledWith('fileBrowser.unsavedChanges');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('fb-confirm-dialog').textContent).toContain('fileBrowser.unsavedChanges');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('fb-confirm-cancel'));
+    });
 
     // Second save sends v2 with updated mtime 2000; simulate conflict and test "Keep mine" with in-flight v3 edit
     await act(async () => {
@@ -255,7 +259,11 @@ describe('FileBrowser + FileEditor in-flight save sync', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('fileBrowser.preview'));
     });
-    expect(confirmSpy).toHaveBeenCalledWith('fileBrowser.unsavedChanges');
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('fb-confirm-dialog').textContent).toContain('fileBrowser.unsavedChanges');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('fb-confirm-cancel'));
+    });
 
     await act(async () => {
       fireEvent.click(saveBtnAfterForceAck);
