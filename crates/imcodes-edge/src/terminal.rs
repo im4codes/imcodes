@@ -6659,6 +6659,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base_tmp);
     }
 
+    // The fixtures exercise the real platform PTY, not a substitute spawner.
+    fn resumable_shell() -> &'static str {
+        if cfg!(windows) {
+            "powershell"
+        } else {
+            "sh"
+        }
+    }
+
+    fn resumable_command(unix: &str, windows: &str) -> String {
+        if cfg!(windows) {
+            format!("{windows}\r")
+        } else {
+            format!("{unix}\n")
+        }
+    }
+
+    async fn recv_resumable_opened(
+        ctrl_rx: &mut mpsc::UnboundedReceiver<Value>,
+        pty_rx: &mut mpsc::UnboundedReceiver<MeteredTerminalFrame>,
+        terminal_id: &str,
+        request_id: &str,
+    ) -> Value {
+        let reply = recv_metered_until(ctrl_rx, pty_rx, |m| {
+            m["terminalId"] == terminal_id
+                && m["requestId"] == request_id
+                && (m["type"] == "machine.terminal.opened" || m["type"] == "machine.terminal.error")
+        })
+        .await;
+        assert_eq!(reply["type"], "machine.terminal.opened", "terminal open failed: {reply}");
+        reply
+    }
+
+    // Wait for actual detached output (never a command echo) instead of assuming
+    // how quickly a platform shell and its PTY render a command.
+    async fn wait_detached_output(
+        mgr: &MachineTerminalManager,
+        terminal_id: &str,
+        marker: &str,
+        alternate: bool,
+    ) {
+        let handle = match mgr.sessions.lock().await.get(terminal_id).cloned() {
+            Some(SessionSlot::Active(handle)) => handle,
+            _ => panic!("expected active resumable session {terminal_id}"),
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                {
+                    let state = handle.state.lock().unwrap();
+                    let bytes: Vec<u8> = state.replay_chunks.iter()
+                        .flat_map(|chunk| chunk.raw.iter().copied())
+                        .collect();
+                    if String::from_utf8_lossy(&bytes).contains(marker)
+                        && (!alternate || state.screen.is_alternate_screen()) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("expected detached output {marker} for {terminal_id}"));
+    }
+
+    // The Windows shell may echo more text than sh. Keep the replay snapshot
+    // deliverable at zero congestion, and saturate the same total limit below
+    // to exercise the actual backpressure failure rather than an oversized frame.
+    fn resumable_pressure_limits() -> (usize, usize) {
+        if cfg!(windows) { (16 * 1024, 32 * 1024) } else { (512, 1024) }
+    }
+
     #[tokio::test]
     async fn resumable_pty_survives_detach_double_disconnect_and_recovers_delta_tui_and_tombstone() {
         let mgr = MachineTerminalManager::with_replay_limits(
@@ -6675,35 +6744,46 @@ mod tests {
         mgr.on_ws_authenticated(ctrl1_tx.clone(), pty1_tx.clone(), ws_buf1, auth1_rx.clone())
             .await;
 
-        let tmp_cwd = std::env::temp_dir().join(format!("imcodes_reattach_cwd_{}", uuid::Uuid::new_v4()));
+        let tmp_cwd = std::env::temp_dir().join(format!("imcodes reattach cwd {}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_cwd).unwrap();
         let tmp_cwd_canon = std::fs::canonicalize(&tmp_cwd).unwrap();
+        let canonical_text = tmp_cwd_canon.to_string_lossy();
+        // Win32 canonicalize uses a verbatim prefix, unlike Get-Location.
+        let expected_cwd = if cfg!(windows) {
+            canonical_text.strip_prefix(r"\\?\").unwrap_or(&canonical_text)
+        } else {
+            &canonical_text
+        };
+        let cols = if cfg!(windows) { 400 } else { 80 };
 
         mgr.dispatch(
             "machine.terminal.open",
             json!({
                 "type": "machine.terminal.open",
                 "terminalId": "res-1",
-                "cols": 80,
+                "cols": cols,
                 "rows": 24,
-                "shell": "sh",
+                "shell": resumable_shell(),
                 "resumable": true,
                 "ownerId": "usr-alice",
+                "requestId": "open-res-1",
             }),
             ctrl1_tx.clone(),
             auth1_rx.clone(),
         )
         .await;
 
-        let opened = recv_metered_until(&mut ctrl1_rx, &mut pty1_rx, |m| {
-            m["type"] == "machine.terminal.opened" && m["terminalId"] == "res-1"
-        })
-        .await;
+        let opened = recv_resumable_opened(&mut ctrl1_rx, &mut pty1_rx, "res-1", "open-res-1").await;
         assert_eq!(opened["resumable"], true);
         let initial_pid = opened["pid"].as_u64().unwrap();
 
         // Capture shell PID & change cwd
-        let cmd1 = format!("cd '{}'\nprintf 'PRE:%s:%s\\n' \"$$\" \"$(pwd)\"\n", tmp_cwd_canon.display());
+        let unix_path = expected_cwd.replace('\'', "'\\''");
+        let ps_path = expected_cwd.replace('\'', "''");
+        let cmd1 = resumable_command(
+            &format!("cd '{unix_path}'; printf 'PRE:%s:%s\\n' \"$$\" \"$(pwd)\""),
+            &format!("Set-Location -LiteralPath '{ps_path}'; [Console]::WriteLine(('PRE:' + $PID + ':' + (Get-Location).Path))"),
+        );
         mgr.dispatch(
             "machine.terminal.input",
             json!({
@@ -6719,7 +6799,7 @@ mod tests {
         let mut max_seq = 0u64;
         let mut live_text = String::new();
         tokio::time::timeout(Duration::from_secs(3), async {
-            while !live_text.contains(&format!("PRE:{initial_pid}:{}", tmp_cwd_canon.display())) {
+            while !live_text.contains(&format!("PRE:{initial_pid}:{}", expected_cwd)) {
                 let frame = pty1_rx.recv().await.unwrap().payload;
                 if frame["type"] == "machine.terminal.output" {
                     let s = frame["seq"].as_u64().unwrap();
@@ -6740,7 +6820,10 @@ mod tests {
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "res-1",
-                "data": BASE64.encode(b"(sleep 0.15; printf 'DETACH1_BG_OK\\n') &\n"),
+                "data": BASE64.encode(resumable_command(
+                    "(sleep 0.15; printf '%s%s\\n' DETACH1_ BG_OK) &",
+                    "Start-Sleep -Milliseconds 150; [Console]::WriteLine(('DETACH1_' + 'BG_OK'))",
+                )),
             }),
             ctrl1_tx.clone(),
             auth1_rx.clone(),
@@ -6752,7 +6835,7 @@ mod tests {
         assert_eq!(mgr.active_count().await, 1);
 
         // Wait for background child output while detached
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        wait_detached_output(&mgr, "res-1", "DETACH1_BG_OK", false).await;
 
         // Pre-auth connect must NOT emit any frames before on_ws_authenticated
         let (ctrl2_tx, mut ctrl2_rx) = mpsc::unbounded_channel();
@@ -6777,7 +6860,7 @@ mod tests {
                 "type": "machine.terminal.attach",
                 "terminalId": "res-1",
                 "ownerId": "usr-bob",
-                "cols": 80,
+                "cols": cols,
                 "rows": 24,
                 "afterSeq": max_seq,
                 "requestId": "att-bad",
@@ -6796,7 +6879,7 @@ mod tests {
                 "type": "machine.terminal.attach",
                 "terminalId": "res-1",
                 "ownerId": "usr-alice",
-                "cols": 80,
+                "cols": cols,
                 "rows": 24,
                 "afterSeq": max_seq,
                 "requestId": "att-1",
@@ -6805,10 +6888,7 @@ mod tests {
             auth2_rx.clone(),
         )
         .await;
-        let att1 = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
-            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-1"
-        })
-        .await;
+        let att1 = recv_resumable_opened(&mut ctrl2_rx, &mut pty2_rx, "res-1", "att-1").await;
         assert_eq!(att1["resumed"], true);
         assert_eq!(att1["replayMode"], "delta");
 
@@ -6839,7 +6919,10 @@ mod tests {
         .await;
 
         // Emit > 16 KiB replay cap + alternate screen TUI draw while detached
-        let flood_tui = b"i=0; while [ $i -lt 400 ]; do printf 'LINE-%04d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[?1049h\\033[2J\\033[4;8HTUI_SURVIVED_REATTACH'\n";
+        let flood_tui = resumable_command(
+            "i=0; while [ $i -lt 400 ]; do printf 'LINE-%04d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[?1049h\\033[2J\\033[4;8H%s%s' TUI_SURVIVED_ REATTACH",
+            "$e=[string][char]27; for ($i=0; $i -lt 400; $i++) {[Console]::WriteLine(('LINE-{0:D4}-0123456789abcdefghijklmnopqrstuvwxyz0123456789' -f $i))}; [Console]::Write(\"$e[?1049h$e[2J$e[4;8H\"); [Console]::Write(('TUI_SURVIVED_' + 'REATTACH'))",
+        );
         mgr.dispatch(
             "machine.terminal.input",
             json!({
@@ -6853,7 +6936,7 @@ mod tests {
         .await;
 
         // Wait until TUI finished drawing while detached
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        wait_detached_output(&mgr, "res-1", "TUI_SURVIVED_REATTACH", true).await;
         assert!(
             mgr.total_replay_bytes() <= 32 * 1024,
             "replay bytes must remain strictly bounded ({})",
@@ -6867,7 +6950,7 @@ mod tests {
                 "type": "machine.terminal.attach",
                 "terminalId": "res-1",
                 "ownerId": "usr-alice",
-                "cols": 80,
+                "cols": cols,
                 "rows": 24,
                 "afterSeq": max_seq,
                 "requestId": "att-2",
@@ -6876,10 +6959,7 @@ mod tests {
             auth2_rx.clone(),
         )
         .await;
-        let att2 = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
-            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-2"
-        })
-        .await;
+        let att2 = recv_resumable_opened(&mut ctrl2_rx, &mut pty2_rx, "res-1", "att-2").await;
         assert_eq!(att2["replayMode"], "snapshot");
         let snap_seq = att2["snapshotSeq"].as_u64().unwrap();
 
@@ -6899,7 +6979,10 @@ mod tests {
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "res-1",
-                "data": BASE64.encode(format!("printf '\\033[?1049lPOST:%s:%s\\n' \"$$\" \"$(pwd)\"\n").as_bytes()),
+                "data": BASE64.encode(resumable_command(
+                    "printf '\\033[?1049lPOST:%s:%s\\n' \"$$\" \"$(pwd)\"",
+                    "[Console]::Write(([string][char]27 + '[?1049l')); [Console]::WriteLine(('POST:' + $PID + ':' + (Get-Location).Path))",
+                )),
             }),
             ctrl2_tx.clone(),
             auth2_rx.clone(),
@@ -6907,7 +6990,7 @@ mod tests {
         .await;
         let mut post_text = String::new();
         tokio::time::timeout(Duration::from_secs(3), async {
-            while !post_text.contains(&format!("POST:{initial_pid}:{}", tmp_cwd_canon.display())) {
+            while !post_text.contains(&format!("POST:{initial_pid}:{}", expected_cwd)) {
                 let frame = pty2_rx.recv().await.unwrap().payload;
                 if frame["type"] == "machine.terminal.output" {
                     let s = frame["seq"].as_u64().unwrap();
@@ -6929,7 +7012,7 @@ mod tests {
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "res-1",
-                "data": BASE64.encode(b"exit 7\n"),
+                "data": BASE64.encode(resumable_command("exit 7", "exit 7")),
             }),
             ctrl2_tx.clone(),
             auth2_rx.clone(),
@@ -6957,7 +7040,7 @@ mod tests {
                 "type": "machine.terminal.attach",
                 "terminalId": "res-1",
                 "ownerId": "usr-alice",
-                "cols": 80,
+                "cols": cols,
                 "rows": 24,
                 "afterSeq": max_seq,
                 "requestId": "att-exit",
@@ -6979,7 +7062,7 @@ mod tests {
                 "type": "machine.terminal.attach",
                 "terminalId": "res-1",
                 "ownerId": "usr-alice",
-                "cols": 80,
+                "cols": cols,
                 "rows": 24,
                 "afterSeq": max_seq,
                 "requestId": "att-gone",
@@ -6996,9 +7079,10 @@ mod tests {
 
     #[tokio::test]
     async fn resumable_pty_replay_backpressure_detaches_without_killing_pty() {
+        let (session_limit, total_limit) = resumable_pressure_limits();
         let mgr = MachineTerminalManager::with_replay_limits(
-            512,
-            1024,
+            session_limit,
+            total_limit,
             Duration::from_millis(120),
             16 * 1024,
             32 * 1024,
@@ -7017,7 +7101,7 @@ mod tests {
                 "terminalId": "res-bp",
                 "cols": 80,
                 "rows": 24,
-                "shell": "sh",
+                "shell": resumable_shell(),
                 "resumable": true,
                 "ownerId": "usr-bob",
                 "requestId": "open-bp",
@@ -7026,10 +7110,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let opened = recv_metered_until(&mut ctrl_rx, &mut pty_rx, |m| {
-            m["type"] == "machine.terminal.opened" && m["requestId"] == "open-bp"
-        })
-        .await;
+        let opened = recv_resumable_opened(&mut ctrl_rx, &mut pty_rx, "res-bp", "open-bp").await;
         let pid = opened["pid"].as_u64().unwrap();
 
         mgr.detach_transport("browser_detached").await;
@@ -7038,18 +7119,18 @@ mod tests {
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "res-bp",
-                "data": BASE64.encode(b"printf 'BP_LINE_A_0123456789abcdefghijklmnopqrstuvwxyz\\n'\n"),
+                "data": BASE64.encode(resumable_command("printf '%s%s\\n' BP_LINE_A_ 0123456789abcdefghijklmnopqrstuvwxyz", "[Console]::WriteLine(('BP_LINE_A_' + '0123456789abcdefghijklmnopqrstuvwxyz'))")),
             }),
             ctrl_tx.clone(),
             auth_rx.clone(),
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        wait_detached_output(&mgr, "res-bp", "BP_LINE_A_0123456789", false).await;
 
         // Re-auth with congested ws_buffered_bytes so metered replay hits Backpressure
         let (ctrl2_tx, mut ctrl2_rx) = mpsc::unbounded_channel();
         let (pty2_tx, mut pty2_rx) = mpsc::unbounded_channel();
-        let ws_buf2 = Arc::new(AtomicUsize::new(900));
+        let ws_buf2 = Arc::new(AtomicUsize::new(total_limit - 1));
         mgr.on_ws_authenticated(ctrl2_tx.clone(), pty2_tx.clone(), Arc::clone(&ws_buf2), auth_rx.clone())
             .await;
         mgr.dispatch(
@@ -7097,10 +7178,7 @@ mod tests {
             auth_rx.clone(),
         )
         .await;
-        let ok_open = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
-            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-bp-ok"
-        })
-        .await;
+        let ok_open = recv_resumable_opened(&mut ctrl2_rx, &mut pty2_rx, "res-bp", "att-bp-ok").await;
         assert_eq!(ok_open["replayMode"], "snapshot");
         let snap = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
             m["type"] == "machine.terminal.snapshot"
@@ -7116,7 +7194,7 @@ mod tests {
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "res-bp",
-                "data": BASE64.encode(b"printf 'AFTER_BP=%s\\n' \"$$\"\n"),
+                "data": BASE64.encode(resumable_command("printf 'AFTER_BP=%s\\n' \"$$\"", "[Console]::WriteLine(('AFTER_BP=' + $PID))")),
             }),
             ctrl2_tx.clone(),
             auth_rx.clone(),
@@ -7143,9 +7221,10 @@ mod tests {
     async fn resumable_pty_superseding_attach_ignores_stale_replay_worker_cleanup() {
         // Use a long backpressure timeout so epoch 1's replay worker blocks inside reserve_or_wait
         // until woken/cancelled by epoch 2 attach, then let epoch 1 unwind AFTER epoch 2 is live.
+        let (session_limit, total_limit) = resumable_pressure_limits();
         let mgr = MachineTerminalManager::with_replay_limits(
-            512,
-            1024,
+            session_limit,
+            total_limit,
             Duration::from_millis(600),
             16 * 1024,
             32 * 1024,
@@ -7164,7 +7243,7 @@ mod tests {
                 "terminalId": "res-sup",
                 "cols": 80,
                 "rows": 24,
-                "shell": "sh",
+                "shell": resumable_shell(),
                 "resumable": true,
                 "ownerId": "usr-sup",
                 "requestId": "open-sup",
@@ -7173,10 +7252,7 @@ mod tests {
             auth1_rx.clone(),
         )
         .await;
-        let opened = recv_metered_until(&mut ctrl1_rx, &mut pty1_rx, |m| {
-            m["type"] == "machine.terminal.opened" && m["requestId"] == "open-sup"
-        })
-        .await;
+        let opened = recv_resumable_opened(&mut ctrl1_rx, &mut pty1_rx, "res-sup", "open-sup").await;
         let pid = opened["pid"].as_u64().unwrap();
 
         mgr.detach_transport("browser_detached").await;
@@ -7185,13 +7261,13 @@ mod tests {
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "res-sup",
-                "data": BASE64.encode(b"printf 'SUP_PRE_OUTPUT_0123456789\\n'\n"),
+                "data": BASE64.encode(resumable_command("printf '%s%s\\n' SUP_PRE_ OUTPUT_0123456789", "[Console]::WriteLine(('SUP_PRE_' + 'OUTPUT_0123456789'))")),
             }),
             ctrl1_tx.clone(),
             auth1_rx.clone(),
         )
         .await;
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        wait_detached_output(&mgr, "res-sup", "SUP_PRE_OUTPUT_0123456789", false).await;
 
         // Grab handle directly so we can inspect attached_flag and next_seq deterministically
         let handle = match mgr.sessions.lock().await.get("res-sup").cloned() {
@@ -7201,7 +7277,7 @@ mod tests {
         let cur_seq = { handle.state.lock().unwrap().next_seq };
 
         // Epoch 1 attach starts on re-authenticated congested transport so replay worker blocks in reserve_or_wait
-        ws_buf1.store(900, Ordering::Release);
+        ws_buf1.store(total_limit - 1, Ordering::Release);
         mgr.on_ws_authenticated(ctrl1_tx.clone(), pty1_tx.clone(), Arc::clone(&ws_buf1), auth1_rx.clone())
             .await;
         mgr.dispatch(
@@ -7220,10 +7296,7 @@ mod tests {
             auth1_rx.clone(),
         )
         .await;
-        let att1_open = recv_metered_until(&mut ctrl1_rx, &mut pty1_rx, |m| {
-            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-epoch-1"
-        })
-        .await;
+        let att1_open = recv_resumable_opened(&mut ctrl1_rx, &mut pty1_rx, "res-sup", "att-epoch-1").await;
         assert_eq!(att1_open["attachEpoch"], 2);
         // Yield briefly so epoch 1 spawn_blocking enters reserve_or_wait
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -7251,10 +7324,7 @@ mod tests {
             auth2_rx.clone(),
         )
         .await;
-        let att2_open = recv_metered_until(&mut ctrl2_rx, &mut pty2_rx, |m| {
-            m["type"] == "machine.terminal.opened" && m["requestId"] == "att-epoch-2"
-        })
-        .await;
+        let att2_open = recv_resumable_opened(&mut ctrl2_rx, &mut pty2_rx, "res-sup", "att-epoch-2").await;
         assert_eq!(att2_open["attachEpoch"], 3);
 
         // Give superseded epoch 1 replay worker time to observe cancellation and exit
@@ -7276,7 +7346,7 @@ mod tests {
             json!({
                 "type": "machine.terminal.input",
                 "terminalId": "res-sup",
-                "data": BASE64.encode(b"printf 'LIVE_AFTER_SUPERSEDE=%s\\n' \"$$\"\n"),
+                "data": BASE64.encode(resumable_command("printf 'LIVE_AFTER_SUPERSEDE=%s\\n' \"$$\"", "[Console]::WriteLine(('LIVE_AFTER_SUPERSEDE=' + $PID))")),
             }),
             ctrl2_tx.clone(),
             auth2_rx.clone(),
