@@ -5889,7 +5889,8 @@
     "collabora_frame_title": "Editor de documentos Collabora",
     "external_update_banner": "Actualizado externamente",
     "reload_latest": "Recargar la última versión",
-    "keep_editing": "Seguir editando"
+    "keep_editing": "Seguir editando",
+    "empty_sheet": "Esta hoja de cálculo está vacía"
   },
   "doc_share": {
     "share_btn": "Compartir",

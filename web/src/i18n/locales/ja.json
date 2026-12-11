@@ -5889,7 +5889,8 @@
     "collabora_frame_title": "Collabora ドキュメントエディター",
     "external_update_banner": "ドキュメントが外部で更新されました",
     "reload_latest": "最新版を再読み込み",
-    "keep_editing": "編集を続ける"
+    "keep_editing": "編集を続ける",
+    "empty_sheet": "このスプレッドシートは空です"
   },
   "doc_share": {
     "share_btn": "共有",

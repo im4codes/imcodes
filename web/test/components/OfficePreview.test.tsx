@@ -60,10 +60,13 @@ vi.mock('pdfjs-dist', () => ({
 // The real SheetJS escapes cell text, but the npm package is frozen at 0.18.5
 // (fixes ship only on the SheetJS CDN), so the component must not depend on it.
 // This mock returns markup verbatim to assert OUR sanitization does the work.
-const xlsxApi = vi.hoisted(() => ({ html: '' }));
+const xlsxApi = vi.hoisted(() => ({
+  html: '',
+  workbook: null as null | { SheetNames: string[]; Sheets: Record<string, unknown> },
+}));
 
 vi.mock('xlsx', () => ({
-  read: () => ({ SheetNames: ['Sheet1'], Sheets: { Sheet1: {} } }),
+  read: () => xlsxApi.workbook ?? { SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': 'A1:B2' } } },
   utils: { sheet_to_html: () => xlsxApi.html },
 }));
 
@@ -226,7 +229,10 @@ describe('OfficePreview PDF worker setup', () => {
 describe('OfficePreview — XLSX sanitization', () => {
   const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-  afterEach(() => { cleanup(); });
+  afterEach(() => {
+    xlsxApi.workbook = null;
+    cleanup();
+  });
 
   it('strips scripts and event handlers from spreadsheet-derived markup', async () => {
     installFetchStub();
@@ -251,6 +257,23 @@ describe('OfficePreview — XLSX sanitization', () => {
 
     await waitFor(() => expect(container.textContent).toContain('hello'));
     expect(container.textContent).toContain('42');
+  });
+
+  it.each([
+    ['zero sheets', { SheetNames: [], Sheets: {} }],
+    ['missing sheet object', { SheetNames: ['Sheet1'], Sheets: {} }],
+    ['whitespace !ref', { SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': '   ' } } }],
+    ['malformed !ref', { SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': ':B2' } } }],
+  ] as const)('renders empty placeholder instead of throwing on %s', async (_label, wb) => {
+    installFetchStub();
+    xlsxApi.workbook = wb;
+    xlsxApi.html = '<table><tr><td>should-not-render</td></tr></table>';
+    const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+    const { container, getByTestId } = render(<OfficePreview srcUrl="https://example.test/empty" mimeType={XLSX_MIME} path="/tmp/empty.xlsx" />);
+
+    await waitFor(() => expect(getByTestId('xlsx-preview-empty').textContent).toBe('This spreadsheet is empty'));
+    expect(container.textContent).not.toContain('XLSX preview failed');
+    expect(container.textContent).not.toContain('should-not-render');
   });
 });
 

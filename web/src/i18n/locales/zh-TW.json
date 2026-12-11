@@ -5889,7 +5889,8 @@
     "collabora_frame_title": "Collabora 文件編輯器",
     "external_update_banner": "文件已在外部更新",
     "reload_latest": "重新載入最新版本",
-    "keep_editing": "繼續編輯"
+    "keep_editing": "繼續編輯",
+    "empty_sheet": "目前試算表為空"
   },
   "doc_share": {
     "share_btn": "共用權限",

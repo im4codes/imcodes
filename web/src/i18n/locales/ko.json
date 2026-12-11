@@ -5889,7 +5889,8 @@
     "collabora_frame_title": "Collabora 문서 편집기",
     "external_update_banner": "문서가 외부에서 업데이트되었습니다",
     "reload_latest": "최신 버전 다시 불러오기",
-    "keep_editing": "계속 편집"
+    "keep_editing": "계속 편집",
+    "empty_sheet": "이 스프레드시트가 비어 있습니다"
   },
   "doc_share": {
     "share_btn": "공유",

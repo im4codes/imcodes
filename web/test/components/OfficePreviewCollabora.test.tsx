@@ -21,7 +21,7 @@ vi.mock('pdfjs-dist', () => ({
 }));
 
 vi.mock('xlsx', () => ({
-  read: () => ({ SheetNames: ['Sheet1'], Sheets: { Sheet1: {} } }),
+  read: () => ({ SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': 'A1:B2' } } }),
   utils: { sheet_to_html: () => '' },
 }));
 

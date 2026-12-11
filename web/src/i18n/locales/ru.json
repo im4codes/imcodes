@@ -5889,7 +5889,8 @@
     "collabora_frame_title": "Редактор документов Collabora",
     "external_update_banner": "Документ обновлён извне",
     "reload_latest": "Загрузить последнюю версию",
-    "keep_editing": "Продолжить редактирование"
+    "keep_editing": "Продолжить редактирование",
+    "empty_sheet": "Эта таблица пуста"
   },
   "doc_share": {
     "share_btn": "Доступ",

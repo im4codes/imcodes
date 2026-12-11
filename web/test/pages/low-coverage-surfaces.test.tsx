@@ -190,7 +190,7 @@ beforeEach(() => {
   voiceApi.onAudioLevel.mockClear();
   voiceApi.startListening.mockClear();
   voiceApi.stopListening.mockClear();
-  xlsxApi.read.mockReturnValue({ SheetNames: ['Sheet1'], Sheets: { Sheet1: {} } });
+  xlsxApi.read.mockReturnValue({ SheetNames: ['Sheet1'], Sheets: { Sheet1: { '!ref': 'A1:B2' } } });
   xlsxApi.sheetToHtml.mockReturnValue('<table><tr><td>Total</td></tr></table>');
 });
 

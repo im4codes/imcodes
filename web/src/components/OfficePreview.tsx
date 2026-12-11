@@ -399,12 +399,47 @@ function DocxPreview({ data }: { data: ArrayBuffer }) {
   );
 }
 
+const XLSX_REF_RE = /^\$?[A-Z]{1,3}\$?[1-9]\d*(?::\$?[A-Z]{1,3}\$?[1-9]\d*)?$/i;
+
+function isValidXlsxSheetRef(ref: unknown): ref is string {
+  return typeof ref === 'string' && XLSX_REF_RE.test(ref.trim());
+}
+
+function hasXlsxSheetCellData(sheet: Record<string, unknown>): boolean {
+  if (Array.isArray(sheet)) {
+    return sheet.some((row) => Array.isArray(row) && row.some((cell) => cell != null));
+  }
+  return Object.keys(sheet).some((key) => !key.startsWith('!'));
+}
+
+function pickPreviewableXlsxSheet(
+  wb: { SheetNames?: unknown; Sheets?: Record<string, unknown> } | null | undefined,
+): Record<string, unknown> | null {
+  if (!wb || !Array.isArray(wb.SheetNames) || wb.SheetNames.length === 0 || !wb.Sheets) return null;
+  let firstValidRefSheet: Record<string, unknown> | null = null;
+  for (const name of wb.SheetNames) {
+    if (typeof name !== 'string') continue;
+    const candidate = wb.Sheets[name];
+    if (!candidate || typeof candidate !== 'object') continue;
+    const sheet = candidate as Record<string, unknown>;
+    if (!isValidXlsxSheetRef(sheet['!ref'])) continue;
+    if (hasXlsxSheetCellData(sheet)) return sheet;
+    if (!firstValidRefSheet) firstValidRefSheet = sheet;
+  }
+  return firstValidRefSheet;
+}
+
 function XlsxPreview({ data }: { data: ArrayBuffer }) {
+  const { t } = useTranslation();
   const [html, setHtml] = useState<string | null>(null);
+  const [isEmpty, setIsEmpty] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
+    setHtml(null);
+    setIsEmpty(false);
+    setError(null);
     (async () => {
       try {
         const [XLSX, { default: DOMPurify }] = await Promise.all([
@@ -412,8 +447,11 @@ function XlsxPreview({ data }: { data: ArrayBuffer }) {
           import('dompurify'),
         ]);
         const wb = XLSX.read(data, { type: 'array' });
-        const sheet = wb.Sheets[wb.SheetNames[0]];
-        if (!sheet) { setError('Empty workbook'); return; }
+        const sheet = pickPreviewableXlsxSheet(wb);
+        if (!sheet) {
+          if (!cancelled) setIsEmpty(true);
+          return;
+        }
         // `sheet_to_html` builds markup out of attacker-controlled cell text and
         // the result is injected with dangerouslySetInnerHTML below, so it is a
         // direct XSS sink for any spreadsheet a user opens. The npm `xlsx`
@@ -423,7 +461,13 @@ function XlsxPreview({ data }: { data: ArrayBuffer }) {
           XLSX.utils.sheet_to_html(sheet, { editable: false }),
           { USE_PROFILES: { html: true } },
         );
-        if (!cancelled) setHtml(tableHtml);
+        if (!cancelled) {
+          if (!tableHtml.trim()) {
+            setIsEmpty(true);
+          } else {
+            setHtml(tableHtml);
+          }
+        }
       } catch (e) {
         if (!cancelled) setError(`XLSX preview failed: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -432,7 +476,24 @@ function XlsxPreview({ data }: { data: ArrayBuffer }) {
   }, [data]);
 
   if (error) return <div style={{ color: '#f87171', padding: 12 }}>{error}</div>;
-  if (!html) return <div style={{ padding: 12, color: '#64748b' }}>Loading...</div>;
+  if (isEmpty) {
+    return (
+      <div
+        data-testid="xlsx-preview-empty"
+        style={{
+          padding: 24,
+          textAlign: 'center',
+          color: '#64748b',
+          background: '#fff',
+          borderRadius: 4,
+          fontSize: 13,
+        }}
+      >
+        {t('office_preview.empty_sheet', 'This spreadsheet is empty')}
+      </div>
+    );
+  }
+  if (html === null) return <div style={{ padding: 12, color: '#64748b' }}>Loading...</div>;
   return (
     <div
       style={{ overflow: 'auto', padding: '8px', background: '#fff', color: '#000', borderRadius: 4, fontSize: 12 }}

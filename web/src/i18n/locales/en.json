@@ -5889,7 +5889,8 @@
     "collabora_frame_title": "Collabora Document Editor",
     "external_update_banner": "Updated externally",
     "reload_latest": "Reload Latest",
-    "keep_editing": "Keep Editing"
+    "keep_editing": "Keep Editing",
+    "empty_sheet": "This spreadsheet is empty"
   },
   "doc_share": {
     "share_btn": "Share",

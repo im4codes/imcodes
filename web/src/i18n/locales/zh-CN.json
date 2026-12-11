@@ -5889,7 +5889,8 @@
     "collabora_frame_title": "Collabora 文档编辑器",
     "external_update_banner": "文档已在外部更新",
     "reload_latest": "重新加载最新版本",
-    "keep_editing": "继续编辑"
+    "keep_editing": "继续编辑",
+    "empty_sheet": "当前表格为空"
   },
   "doc_share": {
     "share_btn": "共享权限",
