@@ -848,6 +848,74 @@ describe('ChatView', () => {
     }
   });
 
+  it('defers ChatView resumeGeneration rerender until after foreground paint and cancels if re-hidden', async () => {
+    const rafCallbacks: FrameRequestCallback[] = [];
+    const prevRaf = window.requestAnimationFrame;
+    const prevCancelRaf = window.cancelAnimationFrame;
+    const prevVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+    const makeEvents = (count: number) => Array.from({ length: count }, (_, index) => ({
+      eventId: `defer-${index}`,
+      type: 'user.message',
+      ts: 1_700_000_000_000 + index,
+      payload: { text: `defer-msg-${index}` },
+    }));
+
+    const { container } = render(
+      <ChatView events={makeEvents(30) as any} loading={false} sessionId="deck_resume_defer" />,
+    );
+    const scrollEl = container.querySelector('.chat-view') as HTMLDivElement;
+    let scrollTopValue = 0;
+    let scrollHeightValue = 2_000;
+    Object.defineProperty(scrollEl, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTopValue,
+      set: (value) => { scrollTopValue = value; },
+    });
+    Object.defineProperty(scrollEl, 'scrollHeight', { configurable: true, get: () => scrollHeightValue });
+    Object.defineProperty(scrollEl, 'clientHeight', { configurable: true, value: 320 });
+    await waitFor(() => expect(scrollTopValue).toBe(2_000));
+
+    try {
+      vi.useFakeTimers();
+      window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      }) as typeof window.requestAnimationFrame;
+      window.cancelAnimationFrame = vi.fn();
+
+      // Hide -> shrink content -> return visible: scrollTop must NOT mutate synchronously on visibilitychange before first paint
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+
+      scrollHeightValue = 1_200;
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(scrollTopValue).toBe(2_000);
+
+      // Re-hide before paint fires -> pending resume is cancelled cleanly
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(200);
+      expect(scrollTopValue).toBe(2_000);
+
+      // Return visible again (after coalesce window) and allow fallback paint completion -> scroll reconciles
+      await vi.advanceTimersByTimeAsync(2_000);
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(scrollTopValue).toBe(2_000);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
+      });
+      expect(scrollTopValue).toBe(1_200);
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = prevRaf;
+      window.cancelAnimationFrame = prevCancelRaf;
+      if (prevVisibility) Object.defineProperty(document, 'visibilityState', prevVisibility);
+      else delete (document as { visibilityState?: string }).visibilityState;
+    }
+  });
+
   it('shows the loading placeholder only when nothing is cached yet', () => {
     render(
       <ChatView

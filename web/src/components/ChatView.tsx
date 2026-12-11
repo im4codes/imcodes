@@ -8,6 +8,7 @@ import {
   type SdkAgentsAutoOpenState,
 } from '../timeline/sdk-agents-panel-stability.js';
 import { isHoverPreviewSuppressed, onHoverPreviewSuppressed } from '../hover-preview-gate.js';
+import { scheduleAfterForegroundPaint } from '../app-resume-refresh.js';
 import { itemKeysUnchanged, snapshotItemKeys, type ItemKeySnapshot } from './chat-view-item-keys.js';
 import { HISTORY_GAP_MARKER_KEY, insertHistoryGapMarker, placeHistoryGapMarker } from './chat-history-gap.js';
 import {
@@ -2986,8 +2987,11 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
   useEffect(() => {
     if (!enabled) return undefined;
     let lastResumeAt = 0;
+    let cancelPendingResume = () => {};
     const capture = () => {
       if (document.visibilityState !== 'hidden') return;
+      cancelPendingResume();
+      cancelPendingResume = () => {};
       resumeSnapshotRef.current = {
         scrollTop: scrollTopRef.current,
         atBottom: wasAtBottomRef.current,
@@ -3009,12 +3013,17 @@ function VirtualizedViewItems({ items, contentRevision, scrollRef, enabled, reve
           atBottom: wasAtBottomRef.current,
         };
       }
-      setResumeGeneration((generation) => generation + 1);
+      cancelPendingResume();
+      cancelPendingResume = scheduleAfterForegroundPaint(() => {
+        cancelPendingResume = () => {};
+        setResumeGeneration((generation) => generation + 1);
+      });
     };
     document.addEventListener('visibilitychange', capture);
     document.addEventListener('visibilitychange', resume);
     window.addEventListener('pageshow', resume);
     return () => {
+      cancelPendingResume();
       document.removeEventListener('visibilitychange', capture);
       document.removeEventListener('visibilitychange', resume);
       window.removeEventListener('pageshow', resume);

@@ -706,7 +706,11 @@ import {
   writeServerSession,
   writeSharedServerSession,
 } from './server-tab-state.js';
-import { installNativeAppResumeRefresh, scheduleDeferredResumeTask } from './app-resume-refresh.js';
+import {
+  installNativeAppResumeRefresh,
+  scheduleAfterForegroundPaint,
+  scheduleDeferredResumeTask,
+} from './app-resume-refresh.js';
 import { resumeDirectFileTransfers } from './direct-file-transfer.js';
 import { isImeComposingKeyEvent } from './ime-keyboard.js';
 import { markServerDaemonActivity, markServerOffline, SERVER_HEARTBEAT_TOUCH_MIN_INTERVAL_MS, touchServerHeartbeat } from './server-online-state.js';
@@ -3790,15 +3794,27 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
   // reconnect+foreground double-fire and rapid desktop tab switches.
   useEffect(() => {
     let lastSyncAt = 0;
+    let cancelPending = () => {};
     const onVisibleSyncSessions = () => {
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible') {
+        cancelPending();
+        cancelPending = () => {};
+        return;
+      }
       const now = Date.now();
       if (now - lastSyncAt < 1500) return;
-      lastSyncAt = now;
-      wsRef.current?.requestSessionList();
+      cancelPending();
+      cancelPending = scheduleAfterForegroundPaint(() => {
+        cancelPending = () => {};
+        lastSyncAt = Date.now();
+        wsRef.current?.requestSessionList();
+      });
     };
     document.addEventListener('visibilitychange', onVisibleSyncSessions);
-    return () => document.removeEventListener('visibilitychange', onVisibleSyncSessions);
+    return () => {
+      cancelPending();
+      document.removeEventListener('visibilitychange', onVisibleSyncSessions);
+    };
   }, []);
 
   useEffect(() => {
@@ -11971,19 +11987,28 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (refreshTimeline) requestActiveTimelineRefresh({ resetCooldowns: true });
       return true;
     };
+    let cancelPendingTimelineRefresh = () => {};
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
+        cancelPendingTimelineRefresh();
+        cancelPendingTimelineRefresh = () => {};
         hiddenSinceAt = Date.now();
         return;
       }
       resumeDirectFileTransfers(ws, selectedServerId);
       const wasLongHidden = hiddenSinceAt > 0 && Date.now() - hiddenSinceAt > DISCUSSION_RECONCILE_HIDDEN_MS;
       hiddenSinceAt = 0;
-      const dispatched = handleResume(wasLongHidden, wasLongHidden);
-      // Short-hide (alt-tab etc.) still needs a timeline catch-up — the bare
-      // dispatch passes through the 15s success-only backfill cooldown, so
-      // alt-tab churn is absorbed but a real gap > 15s gets one HTTP backfill.
-      if (dispatched && !wasLongHidden) dispatchActiveTimelineRefresh();
+      const dispatched = handleResume(wasLongHidden, false);
+      // Defer heavy timeline backfill / re-render until after WebKit commits
+      // the foreground paint frame while keeping WS reconnect immediate.
+      cancelPendingTimelineRefresh();
+      if (wasLongHidden || dispatched) {
+        cancelPendingTimelineRefresh = scheduleAfterForegroundPaint(() => {
+          cancelPendingTimelineRefresh = () => {};
+          if (wasLongHidden) requestActiveTimelineRefresh({ resetCooldowns: true });
+          else dispatchActiveTimelineRefresh();
+        });
+      }
     };
     document.addEventListener('visibilitychange', onVisibility);
     // Desktop "messages stuck before leaving" P0 fix: a foreground tab whose
@@ -12032,6 +12057,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
     return () => {
       effectDisposed = true;
+      cancelPendingTimelineRefresh();
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('pageshow', onPageShow);

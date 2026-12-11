@@ -29,7 +29,12 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     private var observedWindowId: ObjectIdentifier?
     private var lastKeyboardScreenFrame: CGRect?
     private var lastMacBottomInsetPt: Double = 0
-    // #080d16 (--chrome-bg) — prevents light/black host flashes during macOS Space transitions.
+    private var resumeSnapshotState = ResumeSnapshotBridgeState()
+    private var resumeSnapshotCoverView: ResumeSnapshotCoverView?
+    private var resumeSnapshotTimeoutWorkItem: DispatchWorkItem?
+    private static let resumeSnapshotTimeoutSeconds: TimeInterval = 1.2
+    private static let resumeSnapshotFadeOutSeconds: TimeInterval = 0.08
+    // #080d16 (--chrome-bg) — prevents light/black host flashes during transitions on both iPhone and Mac.
     private static let macHostBackgroundColor = UIColor(red: 8.0 / 255.0, green: 13.0 / 255.0, blue: 22.0 / 255.0, alpha: 1.0)
 
     override init() {
@@ -44,6 +49,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
         windowBoundsObservation?.invalidate()
         webViewScrollOffsetObservation?.invalidate()
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        resumeSnapshotCoverView?.releaseSnapshotBacking()
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
@@ -246,6 +253,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     func handleSceneDidEnterBackground() {
+        self.captureResumeSnapshotIfNeeded()
         // Routine app switching only triggers lightweight background trimming so returning
         // to the foreground keeps active/recent chats warm instead of wiping caches.
         guard let vc = window?.rootViewController as? CAPBridgeViewController,
@@ -289,24 +297,22 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         WatchBridge.shared.activate()
 
         self.configureMacHostAppearance()
-        self.registerLocalPluginsIfNeeded()
+        let isMacDesktop = Self.currentMacHostFlags().isMacDesktop
+        self.registerLocalPluginsIfNeeded(refreshHostSignalIfConfigured: isMacDesktop)
         self.ensureNotificationCenterDelegate()
         self.configureProLifecycleCallbacks()
         #if canImport(IMCodesProKit)
         IMCodesProLifecycle.shared.didBecomeActive(window: window)
         #endif
         ShareReceiverPlugin.shared.drainInboxFilesIfNeeded()
+        self.scheduleResumeSnapshotDismissalOnFirstPaint()
 
         DispatchQueue.main.async {
             self.configureMacHostAppearance()
-            self.registerLocalPluginsIfNeeded()
             self.ensureNotificationCenterDelegate()
             ShareReceiverPlugin.shared.flushToWebView()
+            self.resetBadgeOnServer()
         }
-
-        // Notify server to reset badge counter
-        self.resetBadgeOnServer()
-        ShareReceiverPlugin.shared.flushToWebView()
     }
 
     func handleSceneGeometryDidUpdate(window sceneWindow: UIWindow? = nil) {
@@ -314,6 +320,18 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
             attachSceneWindow(sceneWindow)
         }
         self.configureMacHostAppearance()
+        if let cover = self.resumeSnapshotCoverView {
+            let currentSize = self.currentBridgeWebView()?.bounds.size ?? self.window?.bounds.size ?? .zero
+            if ResumeSnapshotBridgePolicy.shouldClearOnGeometryChange(
+                coverWidth: Double(cover.bounds.width),
+                coverHeight: Double(cover.bounds.height),
+                currentWidth: Double(currentSize.width),
+                currentHeight: Double(currentSize.height),
+                isMacDesktop: Self.currentMacHostFlags().isMacDesktop
+            ) {
+                self.clearResumeSnapshotCover(reason: .geometryChange)
+            }
+        }
         self.recomputeAndPublishMacBottomInset()
         if let webView = self.currentBridgeWebView() {
             self.refreshMacHostSignal(webView)
@@ -338,6 +356,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     private func handleMemoryWarning() {
+        self.clearResumeSnapshotCover(reason: .memoryWarning)
         URLCache.shared.removeAllCachedResponses()
         WKWebsiteDataStore.default().removeData(
             ofTypes: [WKWebsiteDataTypeMemoryCache],
@@ -416,7 +435,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         completionHandler()
     }
 
-    private func registerLocalPluginsIfNeeded() {
+    private func registerLocalPluginsIfNeeded(refreshHostSignalIfConfigured: Bool = true) {
         guard let vc = window?.rootViewController as? CAPBridgeViewController,
               let bridge = vc.bridge else {
             return
@@ -447,9 +466,13 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         if let webView = bridge.webView {
             let webViewId = ObjectIdentifier(webView)
             if configuredWebViewId != webViewId {
+                self.clearResumeSnapshotCover(reason: .webViewChanged)
                 configureInputChrome(webView)
                 configuredWebViewId = webViewId
-            } else {
+            } else if ResumeSnapshotBridgePolicy.shouldInjectHostSignalOnBecomeActive(
+                isMacDesktop: Self.currentMacHostFlags().isMacDesktop,
+                alreadyConfiguredForCurrentWebView: !refreshHostSignalIfConfigured
+            ) {
                 refreshMacHostSignal(webView)
             }
             ensureWebContentNavigationProxy(for: webView)
@@ -466,7 +489,15 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         } else {
             existingDelegate = webView.navigationDelegate
         }
-        let proxy = WebContentNavigationProxy(wrapping: existingDelegate, tracker: webContentCrashTracker)
+        let proxy = WebContentNavigationProxy(
+            wrapping: existingDelegate,
+            tracker: webContentCrashTracker,
+            onProcessTerminated: { [weak self] in
+                DispatchQueue.main.async {
+                    self?.clearResumeSnapshotCover(reason: .webProcessTerminated)
+                }
+            }
+        )
         webContentNavigationProxy = proxy
         webView.navigationDelegate = proxy
     }
@@ -532,7 +563,6 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
 
     private func configureMacHostAppearance(webView: WKWebView? = nil) {
-        guard #available(iOS 14.0, *), ProcessInfo.processInfo.isiOSAppOnMac else { return }
         let bg = Self.macHostBackgroundColor
         window?.backgroundColor = bg
         if let rootVC = window?.rootViewController {
@@ -546,6 +576,142 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
                 targetWebView.underPageBackgroundColor = bg
             }
         }
+    }
+
+    private func captureResumeSnapshotIfNeeded() {
+        let isMacDesktop = Self.currentMacHostFlags().isMacDesktop
+        guard let vc = window?.rootViewController as? CAPBridgeViewController,
+              let webView = vc.bridge?.webView else {
+            clearResumeSnapshotCover(reason: .webViewChanged)
+            return
+        }
+        let bounds = webView.bounds
+        let webViewKey = ObjectIdentifier(webView).hashValue
+        guard let captureResult = resumeSnapshotState.beginOrRetainCapture(
+            webViewKey: webViewKey,
+            width: Double(bounds.width),
+            height: Double(bounds.height),
+            isMacDesktop: isMacDesktop
+        ) else {
+            clearResumeSnapshotCover(reason: isMacDesktop ? .macHost : .geometryChange)
+            return
+        }
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        resumeSnapshotTimeoutWorkItem = nil
+
+        if captureResult.reuseExisting, let existingCover = resumeSnapshotCoverView {
+            existingCover.layer.removeAllAnimations()
+            existingCover.alpha = 1.0
+            if existingCover.superview !== vc.view {
+                vc.view.insertSubview(existingCover, aboveSubview: webView)
+            }
+            return
+        }
+
+        removeCoverViewImmediately()
+
+        let screenScale = Double(vc.view.window?.screen.scale ?? UIScreen.main.scale)
+        let cappedScale = CGFloat(ResumeSnapshotBridgePolicy.cappedSnapshotScale(screenScale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = cappedScale
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(bounds: bounds, format: format)
+        let snapshot = renderer.image { _ in
+            webView.drawHierarchy(in: bounds, afterScreenUpdates: false)
+        }
+        guard let cgImage = snapshot.cgImage else {
+            _ = resumeSnapshotState.forceClear(reason: .geometryChange)
+            return
+        }
+
+        // Convert frame into vc.view coordinates and place immediately above webView inside
+        // rootViewController.view so window-level Pro Privacy Lock stays above this cover,
+        // and use zero UIImageView subviews so Pro launch splash lookup never replaces it with SplashPro.
+        let coverFrame = webView.superview === vc.view
+            ? webView.frame
+            : webView.convert(bounds, to: vc.view)
+        let coverView = ResumeSnapshotCoverView(frame: coverFrame, cgImage: cgImage, scale: cappedScale)
+        vc.view.insertSubview(coverView, aboveSubview: webView)
+        resumeSnapshotCoverView = coverView
+    }
+
+    private func scheduleResumeSnapshotDismissalOnFirstPaint() {
+        guard resumeSnapshotState.hasActiveCover, resumeSnapshotCoverView != nil else { return }
+        let generation = resumeSnapshotState.activeGeneration
+
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            self?.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .timeout, animated: true)
+        }
+        resumeSnapshotTimeoutWorkItem = timeoutItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.resumeSnapshotTimeoutSeconds, execute: timeoutItem)
+
+        guard let webView = currentBridgeWebView() else {
+            dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .webViewChanged, animated: false)
+            return
+        }
+
+        if #available(iOS 14.0, *) {
+            webView.callAsyncJavaScript(
+                "return await new Promise(function(resolve){ requestAnimationFrame(function(){ requestAnimationFrame(function(){ resolve(true); }); }); });",
+                arguments: [:],
+                in: nil,
+                in: .page
+            ) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .painted, animated: true)
+                }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                self?.dismissResumeSnapshotCoverIfCurrent(generation: generation, reason: .painted, animated: true)
+            }
+        }
+    }
+
+    private func dismissResumeSnapshotCoverIfCurrent(
+        generation: UInt64,
+        reason: ResumeSnapshotClearReason,
+        animated: Bool
+    ) {
+        guard resumeSnapshotState.dismissIfCurrent(generation: generation, reason: reason) else { return }
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        resumeSnapshotTimeoutWorkItem = nil
+        guard let coverView = resumeSnapshotCoverView else { return }
+        if !animated {
+            removeCoverViewImmediately()
+            return
+        }
+        UIView.animate(
+            withDuration: Self.resumeSnapshotFadeOutSeconds,
+            delay: 0,
+            options: [.beginFromCurrentState, .allowUserInteraction],
+            animations: {
+                coverView.alpha = 0
+            },
+            completion: { [weak self, weak coverView] _ in
+                coverView?.releaseSnapshotBacking()
+                coverView?.removeFromSuperview()
+                if self?.resumeSnapshotCoverView === coverView {
+                    self?.resumeSnapshotCoverView = nil
+                }
+            }
+        )
+    }
+
+    private func clearResumeSnapshotCover(reason: ResumeSnapshotClearReason) {
+        _ = resumeSnapshotState.forceClear(reason: reason)
+        resumeSnapshotTimeoutWorkItem?.cancel()
+        resumeSnapshotTimeoutWorkItem = nil
+        removeCoverViewImmediately()
+    }
+
+    private func removeCoverViewImmediately() {
+        guard let coverView = resumeSnapshotCoverView else { return }
+        coverView.layer.removeAllAnimations()
+        coverView.releaseSnapshotBacking()
+        coverView.removeFromSuperview()
+        resumeSnapshotCoverView = nil
     }
 
     /// Removes the leading/trailing shortcuts-bar button groups -- the
@@ -1074,6 +1240,116 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         super.pressesCancelled(presses, with: event)
     }
 
+    enum ResumeSnapshotClearReason: String, Equatable {
+        case painted
+        case timeout
+        case memoryWarning
+        case geometryChange
+        case webProcessTerminated
+        case webViewChanged
+        case macHost
+    }
+
+    struct ResumeSnapshotBridgePolicy {
+        static func shouldCaptureSnapshot(isMacDesktop: Bool, width: Double, height: Double) -> Bool {
+            !isMacDesktop && width.isFinite && height.isFinite && width > 1 && height > 1
+        }
+
+        static func cappedSnapshotScale(_ screenScale: Double) -> Double {
+            min(max(screenScale.isFinite ? screenScale : 1.0, 1.0), 2.0)
+        }
+
+        static func shouldInjectHostSignalOnBecomeActive(
+            isMacDesktop: Bool,
+            alreadyConfiguredForCurrentWebView: Bool
+        ) -> Bool {
+            isMacDesktop || !alreadyConfiguredForCurrentWebView
+        }
+
+        static func shouldClearOnGeometryChange(
+            coverWidth: Double,
+            coverHeight: Double,
+            currentWidth: Double,
+            currentHeight: Double,
+            isMacDesktop: Bool
+        ) -> Bool {
+            isMacDesktop || abs(coverWidth - currentWidth) > 0.5 || abs(coverHeight - currentHeight) > 0.5
+        }
+    }
+
+    final class ResumeSnapshotBridgeState {
+        private(set) var activeGeneration: UInt64 = 0
+        private(set) var hasActiveCover: Bool = false
+        private(set) var activeWebViewKey: Int?
+        private(set) var activeWidth: Double = 0
+        private(set) var activeHeight: Double = 0
+        private(set) var lastClearReason: ResumeSnapshotClearReason?
+
+        func beginOrRetainCapture(
+            webViewKey: Int,
+            width: Double,
+            height: Double,
+            isMacDesktop: Bool
+        ) -> (generation: UInt64, reuseExisting: Bool)? {
+            guard ResumeSnapshotBridgePolicy.shouldCaptureSnapshot(
+                isMacDesktop: isMacDesktop,
+                width: width,
+                height: height
+            ) else {
+                _ = forceClear(reason: isMacDesktop ? .macHost : .geometryChange)
+                return nil
+            }
+            if hasActiveCover,
+               activeWebViewKey == webViewKey,
+               !ResumeSnapshotBridgePolicy.shouldClearOnGeometryChange(
+                   coverWidth: activeWidth,
+                   coverHeight: activeHeight,
+                   currentWidth: width,
+                   currentHeight: height,
+                   isMacDesktop: false
+               ) {
+                activeGeneration &+= 1
+                return (generation: activeGeneration, reuseExisting: true)
+            }
+            activeGeneration &+= 1
+            hasActiveCover = true
+            activeWebViewKey = webViewKey
+            activeWidth = width
+            activeHeight = height
+            lastClearReason = nil
+            return (generation: activeGeneration, reuseExisting: false)
+        }
+
+        func isCurrent(generation: UInt64) -> Bool {
+            hasActiveCover && generation == activeGeneration
+        }
+
+        func dismissIfCurrent(
+            generation: UInt64,
+            reason: ResumeSnapshotClearReason = .painted
+        ) -> Bool {
+            guard isCurrent(generation: generation) else { return false }
+            hasActiveCover = false
+            activeWebViewKey = nil
+            activeWidth = 0
+            activeHeight = 0
+            lastClearReason = reason
+            return true
+        }
+
+        @discardableResult
+        func forceClear(reason: ResumeSnapshotClearReason) -> Bool {
+            let hadCover = hasActiveCover
+            activeGeneration &+= 1
+            hasActiveCover = false
+            activeWebViewKey = nil
+            activeWidth = 0
+            activeHeight = 0
+            lastClearReason = reason
+            return hadCover
+        }
+    }
+
     final class WebContentTerminationTracker {
         private var timestamps: [TimeInterval] = []
         private let windowSeconds: TimeInterval
@@ -1091,13 +1367,43 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
     }
 
+    private final class ResumeSnapshotCoverView: UIView {
+        init(frame: CGRect, cgImage: CGImage, scale: CGFloat) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            isOpaque = true
+            backgroundColor = AppDelegate.macHostBackgroundColor
+            autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            clipsToBounds = true
+            layer.contents = cgImage
+            layer.contentsScale = scale
+            layer.contentsGravity = .resizeAspectFill
+            layer.masksToBounds = true
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        func releaseSnapshotBacking() {
+            layer.contents = nil
+        }
+    }
+
     private final class WebContentNavigationProxy: NSObject, WKNavigationDelegate {
         weak var wrappedDelegate: WKNavigationDelegate?
         private let tracker: WebContentTerminationTracker
+        private let onProcessTerminated: (() -> Void)?
 
-        init(wrapping delegate: WKNavigationDelegate?, tracker: WebContentTerminationTracker) {
+        init(
+            wrapping delegate: WKNavigationDelegate?,
+            tracker: WebContentTerminationTracker,
+            onProcessTerminated: (() -> Void)? = nil
+        ) {
             self.wrappedDelegate = delegate
             self.tracker = tracker
+            self.onProcessTerminated = onProcessTerminated
             super.init()
         }
 
@@ -1119,6 +1425,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            onProcessTerminated?()
             WKWebsiteDataStore.default().removeData(
                 ofTypes: [WKWebsiteDataTypeMemoryCache],
                 modifiedSince: .distantPast
