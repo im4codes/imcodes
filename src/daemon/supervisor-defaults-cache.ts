@@ -38,6 +38,7 @@ import { loadCredentials } from '../bind/bind-flow.js';
 import { suppressSqliteExperimentalWarning } from '../util/suppress-sqlite-warning.js';
 import {
   normalizeSupervisorDefaultConfig,
+  parseSupervisorDefaultConfig,
   type SessionSupervisionSnapshot,
   type SupervisorDefaultConfig,
 } from '../../shared/supervision-config.js';
@@ -140,6 +141,38 @@ function rejectScopeRefusal(response: Response): void {
   if (response.status === 401 || response.status === 403) {
     throw new SupervisorDefaultsAuthorityError(`supervision defaults access refused (HTTP ${response.status})`);
   }
+}
+
+/**
+ * Apply effective defaults pushed directly by the server over the authenticated
+ * WS channel. Used on connect/reconnect and after web/API saves so shared hosts
+ * with CLI control disabled (where daemon-initiated REST GET is forbidden) still
+ * receive authorized device-override and account-level updates immediately.
+ */
+export function applyPushedSupervisorDefaults(rawDefaults: unknown): boolean {
+  if (pendingUpdates > 0) return false;
+  let next: SupervisorDefaultConfig;
+  if (rawDefaults === null) {
+    next = normalizeSupervisorDefaultConfig(null);
+  } else {
+    const parsed = parseSupervisorDefaultConfig(rawDefaults);
+    if (!parsed) return false;
+    next = normalizeSupervisorDefaultConfig(parsed);
+  }
+  ++cacheRequestVersion;
+  if (JSON.stringify(next) !== JSON.stringify(cachedSupervisorDefaults)) {
+    logger.info({
+      backend: next.backend,
+      model: next.model,
+      backupConfigured: !!next.backupBackend,
+      customInstructionsLength: next.customInstructions?.length ?? 0,
+    }, 'supervisor-defaults-cache: defaults pushed by server');
+    persistCachedSupervisorDefaultsToDisk(next);
+  }
+  cachedSupervisorDefaults = next;
+  lastFetchedAt = Date.now();
+  fetchFailing = false;
+  return true;
 }
 
 /** Exported for tests and for the WS-reconnect hook. */

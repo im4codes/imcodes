@@ -1580,9 +1580,18 @@ describe('session-mgmt persistence routes', () => {
     // The daemon's own poll would notice this within five seconds regardless,
     // but manual task dispatch right after a fresh save must not race that
     // window -- the save pushes an immediate refresh over the existing WS link.
-    expect(sendToDaemonMock).toHaveBeenCalledWith(JSON.stringify({
+    expect(sendToDaemonMock).toHaveBeenCalledTimes(1);
+    const pushedFrame = JSON.parse(String(sendToDaemonMock.mock.calls[0]?.[0])) as {
+      type: string;
+      defaults: { backend: string; model: string };
+    };
+    expect(pushedFrame).toMatchObject({
       type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
-    }));
+      defaults: {
+        backend: 'claude-code-sdk',
+        model: 'MiniMax-M2.7',
+      },
+    });
   });
 
   it('allows owner to enable, update, and disable per-server override without mutating account defaults', async () => {

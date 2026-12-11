@@ -364,6 +364,11 @@ import {
 import { sessionIdentitySessionKey } from '../../../shared/session-identity.js';
 import { normalizeSessionIdentityContent, sessionIdentityContentLength } from '../../../shared/session-identity.js';
 import {
+  buildSupervisorDefaultsChangedFrame,
+  readEffectiveServerSupervisionDefaults,
+  withOwnerSupervisionPrefsLock,
+} from '../util/supervision-defaults-sync.js';
+import {
   MEMORY_MANAGEMENT_CONTEXT_FIELD,
   type AuthenticatedMemoryManagementContext,
   type MemoryManagementBoundProject,
@@ -7183,6 +7188,17 @@ export class WsBridge {
               this.sendMemoryFeatureConfigApply(memoryFeatureFlags);
             } catch (err) {
               logger.warn({ err, serverId: this.serverId }, 'failed to push global memory feature config on daemon auth');
+            }
+          })());
+          postAuthTasks.push((async () => {
+            try {
+              await withOwnerSupervisionPrefsLock(authUserId, async () => {
+                const resolution = await readEffectiveServerSupervisionDefaults(db, authUserId, this.serverId);
+                if (!isCurrentAuthConnection()) return;
+                this.sendToDaemon(buildSupervisorDefaultsChangedFrame(resolution.defaults));
+              });
+            } catch (err) {
+              logger.warn({ err, serverId: this.serverId }, 'failed to push supervision defaults on daemon auth');
             }
           })());
           // USER-scope identity content lives on the server; push it now

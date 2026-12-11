@@ -745,4 +745,123 @@ describe('POST supervision/auto-resolve routes', () => {
       expect.any(String),
     );
   });
+
+  it('re-reads scope after delayed probe when owner enables device override mid-probe and avoids polluting account defaults', async () => {
+    const prefs = new Map<string, string>();
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+    mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+      prefs.set(key, value);
+    });
+
+    let resolveProbe!: (value: Record<string, unknown>) => void;
+    sendMachineConfigRequestMock.mockImplementationOnce(
+      () => new Promise<Record<string, unknown>>((resolve) => { resolveProbe = resolve; }),
+    );
+    const app = buildApp();
+
+    // Start auto-resolve while account defaults are unconfigured and override is OFF.
+    const pendingAutoResolve = app.request('/api/server/srv-1/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+    });
+    await vi.waitFor(() => expect(sendMachineConfigRequestMock).toHaveBeenCalledTimes(1));
+
+    // While the probe is waiting, the owner enables device override and saves configured pools.
+    const overrideDefaults = makeConfiguredDefaults();
+    overrideDefaults.model = 'opus';
+    const overrideRes = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ deviceOverrideEnabled: true, scope: 'device', defaults: overrideDefaults }),
+    });
+    expect(overrideRes.status).toBe(200);
+
+    // Delayed probe resolves with old defaults: must honor the freshly enabled configured override
+    // and MUST NOT write account-level defaults or overwrite the saved override.
+    const probeDefaults = makeConfiguredDefaults();
+    probeDefaults.model = 'haiku';
+    resolveProbe({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-delayed-1',
+      ok: true,
+      defaults: probeDefaults,
+    });
+
+    const autoRes = await pendingAutoResolve;
+    expect(autoRes.status).toBe(200);
+    await expect(autoRes.json()).resolves.toMatchObject({
+      ok: true,
+      autoConfigured: false,
+      defaults: expect.objectContaining({ model: 'opus' }),
+    });
+    expect(prefs.has(SUPERVISION_USER_DEFAULT_PREF_KEY)).toBe(false);
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({
+      enabled: true,
+      defaults: { model: 'opus' },
+    });
+  });
+
+  it('re-reads scope after delayed probe when owner disables device override mid-probe and does not re-enable it', async () => {
+    const prefs = new Map<string, string>();
+    // Initially device override is enabled with unconfigured pools (`legacy_unconfigured`),
+    // while account defaults are also unconfigured.
+    prefs.set('supervision.server_override:srv-1', JSON.stringify({
+      enabled: true,
+      defaults: {
+        backend: 'codex-sdk',
+        model: 'gpt-5.4',
+        executionPools: {
+          state: 'legacy_unconfigured',
+          primaryDevelopmentPool: { configs: [] },
+          economyTaskPool: { configs: [] },
+        },
+      },
+    }));
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+    mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+      prefs.set(key, value);
+    });
+
+    let resolveProbe!: (value: Record<string, unknown>) => void;
+    sendMachineConfigRequestMock.mockImplementationOnce(
+      () => new Promise<Record<string, unknown>>((resolve) => { resolveProbe = resolve; }),
+    );
+    const app = buildApp();
+
+    const pendingAutoResolve = app.request('/api/server/srv-1/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+    });
+    await vi.waitFor(() => expect(sendMachineConfigRequestMock).toHaveBeenCalledTimes(1));
+
+    // Owner disables device override while probe is pending.
+    const disableRes = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ deviceOverrideEnabled: false, scope: 'account' }),
+    });
+    expect(disableRes.status).toBe(200);
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
+
+    // Delayed probe returns: must write to current effective scope (account defaults),
+    // NOT flip supervision.server_override:srv-1 back to enabled: true!
+    resolveProbe({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-delayed-2',
+      ok: true,
+      defaults: makeConfiguredDefaults(),
+    });
+
+    const autoRes = await pendingAutoResolve;
+    expect(autoRes.status).toBe(200);
+    await expect(autoRes.json()).resolves.toMatchObject({
+      ok: true,
+      autoConfigured: true,
+      defaults: expect.objectContaining({ model: 'sonnet' }),
+    });
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
+    expect(JSON.parse(prefs.get(SUPERVISION_USER_DEFAULT_PREF_KEY)!)).toMatchObject({ model: 'sonnet' });
+  });
 });

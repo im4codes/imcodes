@@ -273,7 +273,7 @@ import { refreshCodexQuotaMetadataForSessions } from './codex-quota-refresh.js';
 import { fetchCodexResetCredits, consumeCodexResetCredit } from '../agent/codex-reset-credits.js';
 import { setAgyBankedResetsOptIn, listAgyBankedResets, claimAgyBankedReset } from '../agent/agy-banked-resets.js';
 import { supervisionAutomation } from './supervision-automation.js';
-import { refreshSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
+import { applyPushedSupervisorDefaults, refreshSupervisorDefaultsCache } from './supervisor-defaults-cache.js';
 import { syncSessionIdentitiesForCommand } from './session-identity-sync.js';
 import { getProcessSessionSendMutex as getMutex, runWithProcessSessionSendLock } from './process-send-lock.js';
 import { persistExplicitSessionIdentity } from './session-identity-resolver.js';
@@ -2973,9 +2973,10 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       void handleServerDelete();
       break;
     case DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED:
-      // Best-effort, same as the periodic poll this preempts: a fetch
-      // failure here just leaves the existing cache in place until the
-      // next scheduled refresh.
+      if (Object.prototype.hasOwnProperty.call(cmd, 'defaults') && applyPushedSupervisorDefaults(cmd.defaults)) {
+        break;
+      }
+      // Best-effort fallback for legacy bare notifications or busy/invalid pushes.
       void refreshSupervisorDefaultsCache().catch((err) => {
         logger.debug({ err }, 'supervisor defaults changed push: refresh failed');
       });

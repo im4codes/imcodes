@@ -15,12 +15,21 @@ import { buildSupervisionExecutionCapabilityId, SUPERVISION_EXECUTION_POOL_ROLES
 import { listTaskPairCandidates, roleEligibleProvisionConfig } from '../../src/daemon/task-pairs/pool.js';
 import type { SessionRecord } from '../../src/store/session-store.js';
 import {
+  applyPushedSupervisorDefaults,
   refreshSupervisorDefaultsCache, updateSupervisorDefaultsCache, getCachedSupervisorDefaults,
+  overlayCachedExecutionPools,
   __resetSupervisorDefaultsCacheForTests, __setCachedSupervisorDefaultsForTests,
   __reloadSupervisorDefaultsCacheFromDiskForTests,
 } from '../../src/daemon/supervisor-defaults-cache.js';
 
-const boundary = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), creds: vi.fn(), failSave: false }));
+const boundary = vi.hoisted(() => ({
+  get: vi.fn(),
+  set: vi.fn(),
+  creds: vi.fn(),
+  failSave: false,
+  sharedHostCliDisabled: false,
+  onSendToDaemon: null as ((payload: string) => void) | null,
+}));
 vi.mock('../../src/bind/bind-flow.js', () => ({ loadCredentials: boundary.creds }));
 // Only external identities/DB transport are substituted. Both HTTP handlers,
 // their normalization and the complete daemon/cache/MCP/picker are production.
@@ -30,13 +39,30 @@ vi.mock('../../server/src/security/authorization.js', async (original) => ({
   },
 }));
 vi.mock('../../server/src/security/daemon-auth.js', () => ({
-  authenticateDaemonServer: async (_c: unknown, id: string) => ({ ok: true, auth: { userId: id === 'other-server' ? 'other-owner' : 'pool-owner' } }),
+  authenticateDaemonServer: async (_c: unknown, id: string) => ({ ok: true, auth: { serverId: id, userId: id === 'other-server' ? 'other-owner' : 'pool-owner' } }),
   daemonAuthFailure: () => { throw new Error('unexpected auth failure'); },
+}));
+vi.mock('../../server/src/security/daemon-scope.js', async (original) => ({
+  ...await original<object>(),
+  isSharedOrContributedServer: async () => boundary.sharedHostCliDisabled,
+}));
+vi.mock('../../server/src/share/host-cli-control.js', async (original) => ({
+  ...await original<object>(),
+  isHostCliControlEnabled: async () => !boundary.sharedHostCliDisabled,
 }));
 vi.mock('../../server/src/routes/share-http-auth.js', async (original) => ({
   ...await original<object>(), resolveHttpShareAccessForCoveredSession: async () => ({ actor: { kind: 'share', effectiveActorRole: 'participant' } }),
 }));
-vi.mock('../../server/src/ws/bridge.js', () => ({ WsBridge: { get: () => ({ sendToDaemon: () => undefined }) } }));
+vi.mock('../../server/src/ws/bridge.js', () => ({
+  WsBridge: {
+    get: () => ({
+      sendToDaemon: (payload: string) => {
+        boundary.onSendToDaemon?.(payload);
+        return true;
+      },
+    }),
+  },
+}));
 vi.mock('../../server/src/db/queries.js', async (original) => ({
   ...await original<object>(),
   getServerById: async (_db: unknown, id: string) => ({ id, user_id: id === 'other-server' ? 'other-owner' : 'pool-owner' }),
@@ -92,7 +118,12 @@ function provePicking(role: 'executor' | 'auditor' | 'both') {
     expect(!!roleEligibleProvisionConfig({ brain, role: pickRole, pool: 'primary' }, deps)).toBe(allowed);
   }
 }
-afterEach(() => { __resetSupervisorDefaultsCacheForTests(); vi.unstubAllGlobals(); });
+afterEach(() => {
+  boundary.sharedHostCliDisabled = false;
+  boundary.onSendToDaemon = null;
+  __resetSupervisorDefaultsCacheForTests();
+  vi.unstubAllGlobals();
+});
 describe('owner preference HTTP → SQLite mirror → MCP → automatic pool selection', () => {
   it('preserves every role through both save paths, restart and scopes without read-side writes', async () => {
     const { app, sql, mcp } = await stack();
@@ -174,6 +205,72 @@ describe('owner preference HTTP → SQLite mirror → MCP → automatic pool sel
       });
       await refreshSupervisorDefaultsCache();
       await expect(mcp.execution_pool_get()).resolves.toMatchObject({ entries: [{ role: 'both' }] });
+    } finally { sql.close(); }
+  });
+
+  it('syncs participant device override to shared-host daemon runtime when CLI control is disabled without weakening daemon REST auth', async () => {
+    const { app, sql } = await stack();
+    try {
+      const accountConfig = defaults('both');
+      const overrideConfig = defaults('executor');
+      await boundary.set({}, 'pool-owner', SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(accountConfig));
+      // Pre-populate daemon cache with the previously synced account pool before CLI control is off / host is shared.
+      __setCachedSupervisorDefaultsForTests(accountConfig);
+      expect(overlayCachedExecutionPools({ executionPools: undefined as any }).executionPools).toEqual(accountConfig.executionPools);
+
+      boundary.sharedHostCliDisabled = true;
+
+      // Permission regression check: daemon-initiated REST GET/PUT without shared-machine authority stays 403.
+      const deniedGet = await app.request(`/api/server/${serverId}/supervision/user-defaults/daemon`);
+      expect(deniedGet.status).toBe(403);
+      await expect(deniedGet.json()).resolves.toMatchObject({ reason: 'shared_host_daemon_authority_required' });
+      const deniedPut = await app.request(`/api/server/${serverId}/supervision/user-defaults/daemon`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ defaults: overrideConfig }),
+      });
+      expect(deniedPut.status).toBe(403);
+
+      // Periodic daemon GET refresh fails closed (403) and keeps existing cached account pool.
+      await refreshSupervisorDefaultsCache();
+      provePicking('both');
+
+      // Wire trusted server->daemon WS frame into daemon command handler's defaults cache sink.
+      const pushedFrames: Array<{ type: string; defaults?: unknown }> = [];
+      boundary.onSendToDaemon = (raw) => {
+        const parsed = JSON.parse(raw) as { type: string; defaults?: unknown };
+        pushedFrames.push(parsed);
+        if (parsed.type === 'supervisor_defaults.changed' && Object.prototype.hasOwnProperty.call(parsed, 'defaults')) {
+          applyPushedSupervisorDefaults(parsed.defaults);
+        }
+      };
+
+      // Share participant saves a device-level override from the authorized web session endpoint.
+      const saveOverride = await app.request(endpoint, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ defaults: overrideConfig, deviceOverrideEnabled: true, scope: 'device' }),
+      });
+      expect(saveOverride.status).toBe(200);
+      expect(pushedFrames).toHaveLength(1);
+      expect(pushedFrames[0]?.type).toBe('supervisor_defaults.changed');
+
+      // Daemon runtime pool selection updates immediately to executor-only (even across 403 poll ticks and across projects on this host).
+      await refreshSupervisorDefaultsCache();
+      provePicking('executor');
+      const otherProjectSnapshot = overlayCachedExecutionPools({
+        executionPools: accountConfig.executionPools,
+      });
+      expect(otherProjectSnapshot.executionPools).toEqual(overrideConfig.executionPools);
+
+      // Other machines owned by the same user retain the original account-level config.
+      const secondServerRes = await app.request(endpoint.replace(serverId, 'second-owner-server'));
+      expect(secondServerRes.status).toBe(200);
+      await expect(secondServerRes.json()).resolves.toMatchObject({
+        deviceOverrideEnabled: false,
+        effectiveScope: 'account',
+        defaults: { executionPools: accountConfig.executionPools },
+      });
     } finally { sql.close(); }
   });
 

@@ -13,6 +13,7 @@ const {
   __reloadSupervisorDefaultsCacheFromDiskForTests,
   __resetSupervisorDefaultsCacheForTests,
   __setCachedSupervisorDefaultsForTests,
+  applyPushedSupervisorDefaults,
   getCachedSupervisorDefaults,
   getSupervisorDefaultsCacheAgeMs,
   overlayCachedExecutionPools,
@@ -417,6 +418,57 @@ describe('supervisor defaults cache', () => {
       });
       expect(refreshCalls).toEqual(['trg_stale_defaults']);
       expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+    });
+
+    it('applies pushed server defaults immediately to memory and disk cache and invalidates stale in-flight polls', async () => {
+      let resolveOldPoll!: (value: unknown) => void;
+      const oldPollPromise = new Promise((r) => { resolveOldPoll = r; });
+      const fetchMock = vi.fn().mockReturnValueOnce(oldPollPromise);
+      vi.stubGlobal('fetch', fetchMock);
+
+      const poll = refreshSupervisorDefaultsCache();
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+
+      const pushed = normalizeSupervisorDefaultConfig({
+        backend: 'codex-sdk',
+        model: 'gpt-6-luna',
+        executionPools: {
+          state: 'configured',
+          primaryDevelopmentPool: {
+            configs: [{
+              capabilityId: buildSupervisionExecutionCapabilityId({
+                agentType: 'codex-sdk',
+                providerFamily: 'openai',
+                runtimeType: 'transport',
+                model: 'gpt-6-luna',
+              }),
+              agentType: 'codex-sdk',
+              providerFamily: 'openai',
+              runtimeType: 'transport',
+              model: 'gpt-6-luna',
+              role: 'executor',
+            }],
+          },
+          economyTaskPool: { configs: [] },
+        },
+      });
+      expect(applyPushedSupervisorDefaults(pushed)).toBe(true);
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // Stale in-flight HTTP GET finishes later and must NOT roll back the pushed defaults.
+      resolveOldPoll({ ok: true, json: async () => ({ defaults: { backend: 'claude-code-sdk', model: 'sonnet' } }) });
+      await poll;
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // Disk cache persisted the pushed defaults as well.
+      __setCachedSupervisorDefaultsForTests(null);
+      __reloadSupervisorDefaultsCacheFromDiskForTests();
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // Pushing null clears configured execution pools back to legacy_unconfigured.
+      expect(applyPushedSupervisorDefaults(null)).toBe(true);
+      expect(getCachedSupervisorDefaults()?.executionPools.state).toBe('legacy_unconfigured');
+      expect(applyPushedSupervisorDefaults('invalid')).toBe(false);
     });
   });
 });

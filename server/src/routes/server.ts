@@ -123,6 +123,11 @@ import {
   supervisorServerOverridePrefKey,
 } from '../../../shared/supervision-config.js';
 import {
+  pushAccountSupervisorDefaultsToOtherOwnerDaemons,
+  pushSupervisorDefaultsToServer,
+  withOwnerSupervisionPrefsLock,
+} from '../util/supervision-defaults-sync.js';
+import {
   REPO_CALLBACK_PREF_KEYS,
   normalizeRepoCallbackGlobalPrefs,
   normalizeRepoCallbackServerPrefs,
@@ -1637,24 +1642,36 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
   const defaults = normalizeSupervisorDefaultConfig(parsed);
   const overrideKey = supervisorServerOverridePrefKey(serverId);
-  const existingOverride = parseSupervisorServerOverrideJson(
-    await getUserPref(c.env.DB, authed.auth.userId, overrideKey),
-  );
-  if (existingOverride?.enabled) {
-    await setUserPref(
-      c.env.DB,
-      authed.auth.userId,
-      overrideKey,
-      JSON.stringify({ enabled: true, defaults }),
+  await withOwnerSupervisionPrefsLock(authed.auth.userId, async () => {
+    const existingOverride = parseSupervisorServerOverrideJson(
+      await getUserPref(c.env.DB, authed.auth.userId, overrideKey),
     );
-  } else {
-    await setUserPref(c.env.DB, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
-  }
-  try {
-    WsBridge.get(serverId).sendToDaemon(JSON.stringify({ type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED }));
-  } catch (err) {
-    logger.debug({ serverId, err }, 'daemon supervisor defaults push failed');
-  }
+    if (existingOverride?.enabled) {
+      await setUserPref(
+        c.env.DB,
+        authed.auth.userId,
+        overrideKey,
+        JSON.stringify({ enabled: true, defaults }),
+      );
+      pushSupervisorDefaultsToServer(
+        (payload) => WsBridge.get(serverId).sendToDaemon(payload),
+        serverId,
+        defaults,
+      );
+    } else {
+      await setUserPref(c.env.DB, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
+      pushSupervisorDefaultsToServer(
+        (payload) => WsBridge.get(serverId).sendToDaemon(payload),
+        serverId,
+        defaults,
+      );
+      await pushAccountSupervisorDefaultsToOtherOwnerDaemons(c.env.DB, authed.auth.userId, {
+        accountDefaults: defaults,
+        excludeServerId: serverId,
+        findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      });
+    }
+  });
   return c.json({ ok: true, defaults });
 });
 

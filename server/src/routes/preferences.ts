@@ -4,6 +4,15 @@ import { getUserPref, setUserPref, deleteUserPref } from '../db/queries.js';
 import { requireAuth } from '../security/authorization.js';
 import { TTS_USER_CONFIG_PREF_KEY } from '../../../shared/tts-config.js';
 import { VOICE_HOTWORDS_PREF_KEY } from '../../../shared/voice-hotwords.js';
+import {
+  parseSupervisorDefaultsJson,
+  SUPERVISION_USER_DEFAULT_PREF_KEY,
+} from '../../../shared/supervision-config.js';
+import { WsBridge } from '../ws/bridge.js';
+import {
+  pushAccountSupervisorDefaultsToOtherOwnerDaemons,
+  withOwnerSupervisionPrefsLock,
+} from '../util/supervision-defaults-sync.js';
 
 export const preferencesRoutes = new Hono<{ Bindings: Env; Variables: { userId: string } }>();
 
@@ -50,6 +59,17 @@ preferencesRoutes.put('/:key', async (c) => {
     return c.json({ error: 'value_too_large' }, 400);
   }
 
+  if (key === SUPERVISION_USER_DEFAULT_PREF_KEY) {
+    await withOwnerSupervisionPrefsLock(userId, async () => {
+      await setUserPref(c.env.DB, userId, key, serialized);
+      await pushAccountSupervisorDefaultsToOtherOwnerDaemons(c.env.DB, userId, {
+        accountDefaults: parseSupervisorDefaultsJson(serialized),
+        findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      });
+    });
+    return c.json({ ok: true });
+  }
+
   await setUserPref(c.env.DB, userId, key, serialized);
   return c.json({ ok: true });
 });
@@ -60,6 +80,17 @@ preferencesRoutes.delete('/:key', async (c) => {
   const key = c.req.param('key')!;
   if (!KEY_RE.test(key)) return c.json({ error: 'invalid_key' }, 400);
   if (isReservedPrefKey(key)) return c.json({ error: 'reserved_key' }, 403);
+
+  if (key === SUPERVISION_USER_DEFAULT_PREF_KEY) {
+    await withOwnerSupervisionPrefsLock(userId, async () => {
+      await deleteUserPref(c.env.DB, userId, key);
+      await pushAccountSupervisorDefaultsToOtherOwnerDaemons(c.env.DB, userId, {
+        accountDefaults: null,
+        findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      });
+    });
+    return c.json({ ok: true });
+  }
 
   await deleteUserPref(c.env.DB, userId, key);
   return c.json({ ok: true });
