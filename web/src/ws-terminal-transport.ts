@@ -11,6 +11,8 @@ export function createWsTerminalTransport(
     sendInput: (data) => { ws.sendInput(sessionName, data); },
     sendResize: (cols, rows) => { ws.sendResize(sessionName, cols, rows); },
     onRawOutput: (handler) => ws.onTerminalRaw(sessionName, handler),
+    onRawReplay: (handler) => ws.onTerminalRawReplay?.(sessionName, handler) ?? (() => {}),
+    requestSnapshot: () => { ws.sendSnapshotRequest(sessionName); },
     ...(onStreamTruncated ? { onStreamTruncated } : {}),
   };
 }

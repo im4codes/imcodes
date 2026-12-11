@@ -31,7 +31,7 @@ import type { TerminalDiff, TerminalHistory } from '../shared/transport/terminal
 import { TERMINAL_MAX_COLS, TERMINAL_MAX_ROWS } from '../shared/transport/terminal.js';
 import { TERMINAL_RAW_HANDOFF_MAX_BYTES } from '../../shared/terminal-limits.js';
 import { TERMINAL_CONTROL, TERMINAL_STREAM_RESET_REASON } from '../../shared/terminal-protocol.js';
-import { rustPtyHost, usesRustPty } from './rust-pty-host.js';
+import { getLiveSessionTerminalBackend } from './rust-pty-host.js';
 
 const IDLE_THRESHOLD_MS = 5_000; // 5s without raw bytes → idle (Stop hook fires immediately; this is fallback)
 const MAX_RAW_BUFFER = TERMINAL_RAW_HANDOFF_MAX_BYTES;
@@ -321,7 +321,7 @@ export class TerminalStreamer {
     // Transport or Rust PTY sessions don't have a tmux pane — every tmux op fails noisily.
     // Return a no-op unsubscribe without registering the subscriber so that
     // `bootstrapSubscriber` (snapshot + pipe-pane start) never runs for them.
-    if (isTransportSessionName(sessionName) || rustPtyHost.hasSession(sessionName) || usesRustPty(getSession(sessionName)?.agentType)) {
+    if (isTransportSessionName(sessionName) || getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
       logger.debug({ sessionName }, 'Terminal streamer subscribe skipped for non-tmux session');
       return () => { /* no-op */ };
     }
@@ -715,7 +715,7 @@ export class TerminalStreamer {
    */
   requestSnapshot(sessionName: string): void {
     // Transport or Rust PTY sessions have no tmux pane — snapshot requests are no-ops.
-    if (isTransportSessionName(sessionName) || rustPtyHost.hasSession(sessionName) || usesRustPty(getSession(sessionName)?.agentType)) return;
+    if (isTransportSessionName(sessionName) || getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') return;
     const subs = this.subscribers.get(sessionName);
     if (!subs || subs.size === 0) return;
 
@@ -954,7 +954,7 @@ export class TerminalStreamer {
     if (!subs || subs.size === 0) return;
     // Transport or Rust PTY sessions don't have a pane to rebind — skip rather than
     // trigger the "paneId not available" error on every relaunch.
-    if (isTransportSessionName(sessionName) || rustPtyHost.hasSession(sessionName) || usesRustPty(getSession(sessionName)?.agentType)) return;
+    if (isTransportSessionName(sessionName) || getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') return;
     // A restarted pane has a new raw stream and cursor state. Tell every
     // browser to discard the old xterm buffer before the replacement snapshot
     // and raw replay arrive; otherwise post-restart bytes can be attached to a

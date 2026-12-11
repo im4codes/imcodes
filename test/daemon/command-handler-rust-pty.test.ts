@@ -181,14 +181,27 @@ rl.on('line', (line) => {
 
     handleWebCommand({ type: 'terminal.subscribe', session: 'deck_sub_sh1', raw: true }, serverLink as any);
     handleWebCommand({ type: 'terminal.subscribe', session: 'deck_sub_sc1', raw: true }, serverLink as any);
-    handleWebCommand({ type: 'terminal.snapshot_request', sessionName: 'deck_sub_sh1' }, serverLink as any);
+
+    // P0 #2: terminal.subscribe does NOT replay BOOT onto shared 0x01 binary stream
+    await new Promise((r) => setTimeout(r, 30));
+    expect(decodeRawFrames(binaryFrames).some((f) => f.sessionName === 'deck_sub_sh1' && f.payload.includes('BOOT:deck_sub_sh1'))).toBe(false);
+
+    // Unicast replay happens via terminal.snapshot_request -> terminal.raw_replay with requestId
+    handleWebCommand({ type: 'terminal.snapshot_request', sessionName: 'deck_sub_sh1', requestId: 'req-replay-1' }, serverLink as any);
+    const replayCall = serverLink.send.mock.calls.find(
+      (call) => (call[0] as { type?: string })?.type === 'terminal.raw_replay',
+    )?.[0] as { type: string; sessionName: string; data: string; requestId?: string } | undefined;
+    expect(replayCall).toBeDefined();
+    expect(replayCall?.sessionName).toBe('deck_sub_sh1');
+    expect(replayCall?.requestId).toBe('req-replay-1');
+    expect(Buffer.from(replayCall?.data ?? '', 'base64').toString('utf8')).toContain('BOOT:deck_sub_sh1');
+
     handleWebCommand({ type: 'session.resize', sessionName: 'deck_sub_sh1', cols: 101, rows: 35 }, serverLink as any);
     handleWebCommand({ type: 'session.input', sessionName: 'deck_sub_sc1', data: 'echo script-ok\n' }, serverLink as any);
     stopSessionNow('deck_sub_sc1'); // must send \x03 via RustPtyHost
 
     await vi.waitFor(() => {
       const decoded = decodeRawFrames(binaryFrames);
-      expect(decoded.some((f) => f.sessionName === 'deck_sub_sh1' && f.payload.includes('BOOT:deck_sub_sh1'))).toBe(true);
       expect(decoded.some((f) => f.sessionName === 'deck_sub_sh1' && f.payload.includes('SZ:100x35'))).toBe(true);
       expect(decoded.some((f) => f.sessionName === 'deck_sub_sc1' && f.payload.includes('echo script-ok'))).toBe(true);
       expect(decoded.some((f) => f.sessionName === 'deck_sub_sc1' && f.payload.includes('\x03'))).toBe(true);
@@ -203,10 +216,28 @@ rl.on('line', (line) => {
     handleWebCommand({ type: 'session.resize', sessionName: 'deck_proj_w1', cols: 90, rows: 25 }, serverLink as any);
     expect(resizeSessionMock).toHaveBeenCalledWith('deck_proj_w1', 89, 25);
 
+    // P0 #1: Surviving legacy tmux shell session (terminalBackend: 'tmux' or undefined, not in rustPtyHost)
+    // stays on tmux across input, resize, subscribe, and snapshot_request even while RustPtyHost is available!
+    getSessionMock.mockImplementation((name: string) => {
+      if (name === 'deck_legacy_sh') return { name, agentType: 'shell', terminalBackend: 'tmux', projectName: 'proj', role: 'w1', projectDir: dir, state: 'idle', restarts: 0, restartTimestamps: [], createdAt: 1, updatedAt: 1 };
+      return undefined;
+    });
+    handleWebCommand({ type: 'terminal.subscribe', session: 'deck_legacy_sh', raw: true }, serverLink as any);
+    handleWebCommand({ type: 'terminal.snapshot_request', sessionName: 'deck_legacy_sh', requestId: 'req-legacy' }, serverLink as any);
+    handleWebCommand({ type: 'session.resize', sessionName: 'deck_legacy_sh', cols: 88, rows: 24 }, serverLink as any);
+    handleWebCommand({ type: 'session.input', sessionName: 'deck_legacy_sh', data: 'pwd\n' }, serverLink as any);
+    expect(streamerSubscribeMock).toHaveBeenCalledWith(expect.objectContaining({ sessionName: 'deck_legacy_sh' }));
+    expect(streamerRequestSnapshotMock).toHaveBeenCalledWith('deck_legacy_sh');
+    await vi.waitFor(() => {
+      expect(resizeSessionMock).toHaveBeenCalledWith('deck_legacy_sh', 87, 24);
+      expect(sendRawInputMock).toHaveBeenCalledWith('deck_legacy_sh', 'pwd\n');
+    });
+
     // killSessionProcesses must not call tmux getPanePids for Rust PTY session
     await expect(killSessionProcesses('deck_sub_sh1')).resolves.toBeUndefined();
 
     handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_sub_sh1' }, serverLink as any);
     handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_sub_sc1' }, serverLink as any);
+    handleWebCommand({ type: 'terminal.unsubscribe', session: 'deck_legacy_sh' }, serverLink as any);
   });
 });

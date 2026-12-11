@@ -4183,4 +4183,42 @@ describe('WsClient', () => {
       }
     });
   });
+
+  it('delivers decoded terminal.raw_replay bytes to matching session listeners', async () => {
+    const client = await connectClient();
+    const received: string[] = [];
+    const emptyCalls: number[] = [];
+    const unsub = client.onTerminalRawReplay('deck_shell_1', (bytes) => {
+      emptyCalls.push(bytes.byteLength);
+      received.push(new TextDecoder().decode(bytes));
+    });
+
+    lastWs!.emit('message', {
+      data: JSON.stringify({
+        type: 'terminal.raw_replay',
+        sessionName: 'deck_shell_1',
+        data: btoa('HELLO_REPLAY\r\n'),
+        requestId: 'req-1',
+      }),
+    });
+    lastWs!.emit('message', {
+      data: JSON.stringify({
+        type: 'terminal.raw_replay',
+        sessionName: 'deck_shell_other',
+        data: btoa('WRONG_SESSION'),
+      }),
+    });
+    lastWs!.emit('message', {
+      data: JSON.stringify({
+        type: 'terminal.raw_replay',
+        sessionName: 'deck_shell_1',
+        data: '',
+      }),
+    });
+
+    expect(received).toEqual(['HELLO_REPLAY\r\n', '']);
+    expect(emptyCalls).toEqual([14, 0]);
+    unsub();
+    client.disconnect();
+  });
 });

@@ -3424,6 +3424,13 @@ export class WsBridge {
    * session → browser → queue
    */
   private terminalQueues = new Map<string, Map<WebSocket, TerminalForwardQueue>>();
+  /** Pending unicast terminal.raw_replay requests mapped by bridge-allocated requestId. */
+  private pendingTerminalReplayRequests = new Map<string, {
+    socket: WebSocket;
+    sessionName: string;
+    clientRequestId?: string;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   // ── Command ack reliability (see shared/ack-protocol.ts) ────────────────
   /** commandId → inflight state; sticky-pod makes this authoritative per daemon. */
@@ -6511,6 +6518,10 @@ export class WsBridge {
       // generation's request waiters before swapping `daemonWs`; otherwise the
       // old socket's identity-guarded close handler cannot see or drain them.
       this.rejectAllPendingFileTransfers('daemon_disconnected');
+      for (const pending of this.pendingTerminalReplayRequests.values()) {
+        clearTimeout(pending.timer);
+      }
+      this.pendingTerminalReplayRequests.clear();
       defaultPortForwardRouter.onDaemonDisconnected(this.serverId, replacedGeneration);
       revokeAllTurnAuthorityGrantsForServer(this.serverId);
       const oldWs = this.daemonWs;
@@ -8021,6 +8032,10 @@ export class WsBridge {
         this.hasActiveMainSessionSnapshot = false;
         this.clearAutoUpgradeRetryTimer();
         this.rejectAllPendingFileTransfers('daemon_disconnected');
+      for (const pending of this.pendingTerminalReplayRequests.values()) {
+        clearTimeout(pending.timer);
+      }
+      this.pendingTerminalReplayRequests.clear();
         this.rejectAllPendingMemorySourcesRequests('daemon_disconnected');
         this.rejectAllPendingHttpTimelineRequests('daemon_disconnected');
         this.rejectAllPendingOpenSpecAutoDeliverRequests('daemon_offline');
@@ -8961,6 +8976,41 @@ export class WsBridge {
       } else if (msg.type === 'terminal.unsubscribe' && typeof msg.session === 'string') {
         this.removeBrowserSessionSubscription(ws, msg.session);
         return; // forwarding handled inside (only on 1→0)
+      }
+
+      if (msg.type === 'terminal.snapshot_request' && typeof msg.sessionName === 'string') {
+        const sessionName = msg.sessionName;
+        if (shareState && !shareStateCoversSession(shareState, sessionName)) {
+          return;
+        }
+        const clientRequestId = typeof msg.requestId === 'string' && msg.requestId.trim()
+          ? msg.requestId.trim()
+          : undefined;
+        void this.verifySessionOwnershipWithSubSessionRetry(sessionName).then((allowed) => {
+          if (!allowed) {
+            logger.warn({ serverId: this.serverId, sessionName }, 'terminal.snapshot_request: session not owned by this server — rejected');
+            return;
+          }
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const shareNow = this.browserShareStates.get(ws);
+          if (shareNow && !shareStateCoversSession(shareNow, sessionName)) return;
+          const bridgeRequestId = `trr_${randomHex(12)}`;
+          const timer = setTimeout(() => {
+            this.pendingTerminalReplayRequests.delete(bridgeRequestId);
+          }, 15_000);
+          this.pendingTerminalReplayRequests.set(bridgeRequestId, {
+            socket: ws,
+            sessionName,
+            ...(clientRequestId ? { clientRequestId } : {}),
+            timer,
+          });
+          this.sendToDaemon(JSON.stringify({
+            ...msg,
+            sessionName,
+            requestId: bridgeRequestId,
+          }));
+        });
+        return;
       }
 
       // Track transport (chat) subscriptions for session-scoped transport event delivery
@@ -11436,6 +11486,27 @@ export class WsBridge {
       return;
     }
 
+    if (type === 'terminal.raw_replay') {
+      const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+      const sessionName = typeof msg.sessionName === 'string' ? msg.sessionName : '';
+      if (!requestId || !sessionName) return;
+      const pending = this.pendingTerminalReplayRequests.get(requestId);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      this.pendingTerminalReplayRequests.delete(requestId);
+      if (pending.sessionName !== sessionName) return;
+      if (pending.socket.readyState !== WebSocket.OPEN) return;
+      const payload = JSON.stringify({
+        type: 'terminal.raw_replay',
+        sessionName,
+        data: typeof msg.data === 'string' ? msg.data : '',
+        ...(pending.clientRequestId ? { requestId: pending.clientRequestId } : {}),
+      });
+      if (!this.canShareSocketReceiveSession(pending.socket, sessionName, payload)) return;
+      safeSend(pending.socket, payload);
+      return;
+    }
+
     if (isTransportQueueEventType(type)) {
       if (!isValidTransportQueueWireEvent(msg)) {
         logger.warn({ serverId: this.serverId, type }, 'invalid transport queue wire event rejected');
@@ -13520,6 +13591,11 @@ export class WsBridge {
       if (pending.socket !== ws) continue;
       clearTimeout(pending.timer);
       this.pendingRepoRequests.delete(requestId);
+    }
+    for (const [requestId, pending] of this.pendingTerminalReplayRequests) {
+      if (pending.socket !== ws) continue;
+      clearTimeout(pending.timer);
+      this.pendingTerminalReplayRequests.delete(requestId);
     }
     this.peerAuditRouter.dropSocket(ws);
     this.commandAckOrigins.dropSocket(ws);
@@ -16022,6 +16098,10 @@ export class WsBridge {
       // Production WebSocket close is asynchronous. Drain request waiters and clear daemon socket identity
       // before closing tunnel sessions so abort paths never re-enter kickDaemon on send errors.
       this.rejectAllPendingFileTransfers('daemon_disconnected');
+      for (const pending of this.pendingTerminalReplayRequests.values()) {
+        clearTimeout(pending.timer);
+      }
+      this.pendingTerminalReplayRequests.clear();
       this.daemonWs = null;
       this.authenticated = false;
       this.taskPairEngineEnvDisabled = false;
@@ -20433,6 +20513,10 @@ export class WsBridge {
     this.clearPendingIdlePushes();
     this.closeAllTcpTunnels(1001, 'bridge_disposed');
     this.clearPendingDaemonTunnelAbortsForGeneration();
+    for (const pending of this.pendingTerminalReplayRequests.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingTerminalReplayRequests.clear();
     this.tcpTunnelLimitsOverride = null;
     this.resetHeartbeatDbPersistenceState(null);
     this.lastCapabilityHeartbeatRefreshAt = 0;

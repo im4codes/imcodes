@@ -367,6 +367,7 @@ export const SHARE_SCOPED_DAEMON_MESSAGE_POLICY = new Map<string, DaemonMessageP
   }],
   ['terminal.diff', { target: terminalDiffTarget }],
   ['terminal_update', { target: terminalUpdateTarget }],
+  ['terminal.raw_replay', { target: sessionNameFieldTarget }],
   ['terminal.stream_reset', { target: sessionFieldTarget }],
   ['session.event', { target: sessionFieldTarget }],
   ['session_event', { target: sessionFieldTarget }],

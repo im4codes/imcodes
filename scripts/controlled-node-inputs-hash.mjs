@@ -66,6 +66,7 @@ export const CONTROLLED_NODE_INPUT_FILES = Object.freeze([
   'scripts/controlled-node-abi.mjs',
   'scripts/controlled-node-image-bundle.mjs',
   'scripts/copy-computer-use-helper.mjs',
+  'scripts/copy-edge-helper.mjs',
   'scripts/copy-worker-bootstraps.mjs',
   'scripts/daemon-runtime-artifacts.mjs',
   'scripts/desktop-installer-shared.mjs',

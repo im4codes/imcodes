@@ -76,7 +76,7 @@ import { BACKEND, sendKeys, sendKeysDelayedEnter, sendRawInput, resizeSession, s
 import { listSessions, getSession, upsertSession, removeSession, type SessionRecord } from '../store/session-store.js';
 import { routeMessage, type InboundMessage, type RouterContext } from '../router/message-router.js';
 import { terminalStreamer, type StreamSubscriber } from './terminal-streamer.js';
-import { rustPtyHost, usesRustPty } from './rust-pty-host.js';
+import { getLiveSessionTerminalBackend, rustPtyHost } from './rust-pty-host.js';
 import { terminalInputNeedsSessionMutex } from './terminal-input.js';
 import type { ServerLink } from './server-link.js';
 import { getAuthenticatedCapabilityOwner } from '../capability/capability-authorization.js';
@@ -2801,7 +2801,7 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       }, () => handleUnsubscribe(cmd));
       break;
     case 'terminal.snapshot_request':
-      handleSnapshotRequest(cmd);
+      handleSnapshotRequest(cmd, serverLink);
       break;
     case TIMELINE_MESSAGES.REPLAY_REQUEST:
       void traceCommandAsync(cmd, 'web_command.timeline_replay', () => handleTimelineReplay(cmd, serverLink));
@@ -4962,7 +4962,7 @@ export async function prepareProcessSessionPrivateWriter(sessionName: string): P
 
 async function sendShellAwareCommand(sessionName: string, text: string, agentType: string, verbatim?: boolean): Promise<void> {
   const isShellLike = agentType === 'shell' || agentType === 'script';
-  if (isShellLike && rustPtyHost.hasSession(sessionName)) {
+  if (isShellLike && getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
     const payload = (text.endsWith('\n') || text.endsWith('\r')) ? text : `${text}\r`;
     rustPtyHost.sendInput(sessionName, payload);
     return;
@@ -8047,7 +8047,7 @@ async function handleInputBound(cmd: Record<string, unknown>, serverLink: Server
     return;
   }
 
-  if (rustPtyHost.hasSession(sessionName) || usesRustPty(getSession(sessionName)?.agentType)) {
+  if (getLiveSessionTerminalBackend(sessionName, getSession(sessionName)) === 'rust-pty') {
     const stageStartedAt = Date.now();
     terminalStageTrace('browser_input_received', sessionName, stageStartedAt);
     try {
@@ -8154,7 +8154,7 @@ async function handleResize(cmd: Record<string, unknown>): Promise<void> {
   if (!sessionName || !cols || !rows) return;
   const record = getSession(sessionName);
   if (record?.runtimeType === 'transport') return;
-  if (rustPtyHost.hasSession(sessionName) || usesRustPty(record?.agentType)) {
+  if (getLiveSessionTerminalBackend(sessionName, record) === 'rust-pty') {
     rustPtyHost.resizeSession(sessionName, Math.max(cols - 1, 40), Math.max(rows, 10));
     return;
   }
@@ -8272,7 +8272,7 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
     }
   };
 
-  if (isShellLike && (rustPtyHost.hasSession(session) || usesRustPty(record?.agentType))) {
+  if (isShellLike && getLiveSessionTerminalBackend(session, record) === 'rust-pty') {
     const existing = activeSubscriptions.get(session);
     const dummySubscriber: StreamSubscriber = {
       sessionName: session,
@@ -8283,8 +8283,7 @@ function handleSubscribe(cmd: Record<string, unknown>, serverLink: ServerLink): 
         activeSubscriptions.delete(session);
       },
     };
-    const unsubPty = rustPtyHost.subscribe(session, pushRawChunk, { replay: true });
-    flushRawBatch();
+    const unsubPty = rustPtyHost.subscribe(session, pushRawChunk, { replay: false });
     activeSubscriptions.set(session, {
       subscriber: dummySubscriber,
       unsubscribe: () => {
@@ -8410,12 +8409,27 @@ function handleUnsubscribe(cmd: Record<string, unknown>): void {
   }
 }
 
-function handleSnapshotRequest(cmd: Record<string, unknown>): void {
+function handleSnapshotRequest(cmd: Record<string, unknown>, serverLink: ServerLink): void {
   const sessionName = cmd.sessionName as string | undefined;
   if (!sessionName) return;
   const record = getSession(sessionName);
   if (record?.runtimeType === 'transport') return;
-  if (rustPtyHost.hasSession(sessionName) || usesRustPty(record?.agentType)) return;
+  if (getLiveSessionTerminalBackend(sessionName, record) === 'rust-pty') {
+    const requestId = typeof cmd.requestId === 'string' && cmd.requestId.trim() ? cmd.requestId.trim() : undefined;
+    const replay = rustPtyHost.getReplay(sessionName);
+    try {
+      serverLink.send({
+        type: 'terminal.raw_replay',
+        sessionName,
+        data: replay.toString('base64'),
+        ...(requestId ? { requestId } : {}),
+      });
+    } catch {
+      // not connected
+    }
+    logger.debug({ sessionName, requestId, bytes: replay.length }, 'Rust PTY raw replay sent via web');
+    return;
+  }
   terminalStreamer.requestSnapshot(sessionName);
   logger.debug({ sessionName }, 'Snapshot requested via web');
 }

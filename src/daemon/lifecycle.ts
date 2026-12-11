@@ -2683,9 +2683,9 @@ export async function checkSessionHealth(s: SessionRecord, probe: TmuxHealthProb
   // the retention reap instead of resurrecting the worker.
   if (isExecutionClone(s)) {
     if (s.runtimeType === 'transport' || isTransportAgent(s.agentType)) return;
-  const { rustPtyHost, usesRustPty } = await import('./rust-pty-host.js');
+  const { getLiveSessionTerminalBackend, rustPtyHost } = await import('./rust-pty-host.js');
   const usingDefaultProbe = probe.exists === sessionExists && probe.paneAlive === isPaneAlive;
-  if (usingDefaultProbe && usesRustPty(s.agentType)) {
+  if (usingDefaultProbe && getLiveSessionTerminalBackend(s.name, s) === 'rust-pty') {
     const alive = rustPtyHost.isAlive(s.name);
     if (!alive) {
       if (isExecutionClone(s)) {
@@ -2713,9 +2713,9 @@ export async function checkSessionHealth(s: SessionRecord, probe: TmuxHealthProb
   // the runtimeType field existed (or written by an older daemon) don't
   // fall through and trigger a tmux restart loop on transport sessions.
   if (s.runtimeType === 'transport' || isTransportAgent(s.agentType)) return;
-  const { rustPtyHost, usesRustPty } = await import('./rust-pty-host.js');
+  const { getLiveSessionTerminalBackend, rustPtyHost } = await import('./rust-pty-host.js');
   const usingDefaultProbe = probe.exists === sessionExists && probe.paneAlive === isPaneAlive;
-  if (usingDefaultProbe && usesRustPty(s.agentType)) {
+  if (usingDefaultProbe && getLiveSessionTerminalBackend(s.name, s) === 'rust-pty') {
     const alive = rustPtyHost.isAlive(s.name);
     if (!alive) {
       if (isExecutionClone(s)) {

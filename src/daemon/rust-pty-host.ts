@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,11 +7,13 @@ import {
   isShellLikeAgentType,
   resolveShellBin,
 } from '../agent/shell-history.js';
+import type { SessionRecord } from '../store/session-store.js';
 import { imcodesStatePath } from '../util/imcodes-state-dir.js';
 import logger from '../util/logger.js';
 
 export const RUST_PTY_REPLAY_MAX_BYTES = 128 * 1024;
 export const RUST_PTY_DEFAULT_MAX_SESSIONS = 64;
+export const RUST_PTY_STDIN_HIGH_WATER_BYTES = 512 * 1024;
 const RUST_PTY_OPEN_TIMEOUT_MS = 10_000;
 const RUST_PTY_CLOSE_WAIT_MS = 2_500;
 const RUST_PTY_STOP_KILL_TIMEOUT_MS = 2_000;
@@ -21,6 +23,9 @@ const RUST_PTY_MAX_ROWS = 200;
 const RUST_PTY_CRASH_WINDOW_MS = 10_000;
 const RUST_PTY_MAX_CRASH_RESTARTS = 3;
 const RUST_PTY_CRASH_RESTART_DELAY_MS = 200;
+const RUST_PTY_MAX_ID_LEN = 128;
+const RUST_PTY_CONTROL_RESERVE_BYTES = 64 * 1024;
+const RUST_PTY_PROBE_TIMEOUT_MS = 2_500;
 
 export interface PtyLaunchSpec {
   shell?: string;
@@ -56,6 +61,9 @@ export interface RustPtyHostOptions {
   maxSessions?: number;
   replayMaxBytes?: number;
   disableAutoResolve?: boolean;
+  closeWaitMs?: number;
+  maxPendingStdinBytes?: number;
+  probeBinary?: (binPath: string) => boolean;
 }
 
 interface PendingOpen {
@@ -67,11 +75,14 @@ interface PendingOpen {
 
 interface PendingClose {
   resolve: () => void;
+  reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
 interface PtySessionState {
   sessionName: string;
+  ptyId: string;
+  generation: number;
   alive: boolean;
   opening: boolean;
   closing: boolean;
@@ -86,6 +97,36 @@ interface PtySessionState {
     cwd?: string;
     env?: Record<string, string>;
   };
+}
+
+interface PendingStdinChunk {
+  line: string;
+  bytes: number;
+}
+
+const binaryProbeCache = new Map<string, boolean>();
+
+/**
+ * Map current OS + architecture to the packaged helper subdirectory under `dist/edge-helper/`.
+ */
+export function getEdgeHelperPlatformKey(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string | null {
+  if (platform === 'linux') {
+    if (arch === 'x64') return 'linux-x64';
+    if (arch === 'arm64') return 'linux-arm64';
+    return null;
+  }
+  if (platform === 'darwin') {
+    if (arch === 'arm64' || arch === 'x64') return 'darwin-universal';
+    return null;
+  }
+  if (platform === 'win32') {
+    if (arch === 'x64') return 'win32-x64';
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -145,19 +186,62 @@ function isExecutableFile(filePath: string): boolean {
   }
 }
 
+function defaultProbeBinarySupportsPtyHost(binPath: string): boolean {
+  if (/\.(mjs|cjs|js)$/i.test(binPath)) return true;
+  let cacheKey: string | null = null;
+  try {
+    const st = statSync(binPath);
+    cacheKey = `${binPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+    const cached = binaryProbeCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+  } catch {
+    return false;
+  }
+
+  let supported = false;
+  try {
+    const out = execFileSync(binPath, ['--help'], {
+      encoding: 'utf8',
+      timeout: RUST_PTY_PROBE_TIMEOUT_MS,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    supported = typeof out === 'string' && out.includes('--pty-host');
+  } catch (err) {
+    const maybeOut = err && typeof err === 'object' ? (err as { stdout?: unknown; stderr?: unknown }) : null;
+    const combined = `${typeof maybeOut?.stdout === 'string' ? maybeOut.stdout : ''}\n${typeof maybeOut?.stderr === 'string' ? maybeOut.stderr : ''}`;
+    supported = combined.includes('--pty-host');
+  }
+
+  if (cacheKey) {
+    if (binaryProbeCache.size >= 64) binaryProbeCache.clear();
+    binaryProbeCache.set(cacheKey, supported);
+  }
+  return supported;
+}
+
 function clampDim(value: number | undefined, min: number, max: number, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
-function resolveBinaryFromEnvOrDisk(): string | null {
+function supportsPtyHost(
+  filePath: string,
+  customProbe?: (binPath: string) => boolean,
+): boolean {
+  if (!isExecutableFile(filePath)) return false;
+  if (customProbe) return customProbe(filePath);
+  return defaultProbeBinarySupportsPtyHost(filePath);
+}
+
+function resolveBinaryFromEnvOrDisk(customProbe?: (binPath: string) => boolean): string | null {
   const backendPref = process.env.IMCODES_SHELL_BACKEND?.trim().toLowerCase();
   if (backendPref === 'tmux') return null;
 
   const explicitBin = process.env.IMCODES_EDGE_BIN?.trim();
   if (explicitBin) {
     const resolved = resolve(explicitBin);
-    return isExecutableFile(resolved) ? resolved : null;
+    return supportsPtyHost(resolved, customProbe) ? resolved : null;
   }
 
   // Keep existing Vitest unit tests that mock tmux.js on their tmux mock path unless
@@ -168,15 +252,29 @@ function resolveBinaryFromEnvOrDisk(): string | null {
 
   const binName = process.platform === 'win32' ? 'imcodes-edge.exe' : 'imcodes-edge';
   const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
+  const platformKey = getEdgeHelperPlatformKey();
+  const candidates: string[] = [];
+
+  if (platformKey) {
+    // Compiled layout: dist/src/daemon/rust-pty-host.js -> dist/edge-helper/<platformKey>/<bin>
+    candidates.push(
+      resolve(moduleDir, '../../edge-helper', platformKey, binName),
+      resolve(moduleDir, '../../dist/edge-helper', platformKey, binName),
+      resolve(moduleDir, '../edge-helper', platformKey, binName),
+    );
+  }
+
+  candidates.push(
     resolve(moduleDir, '../../crates/imcodes-edge/target/release', binName),
     resolve(moduleDir, '../../crates/imcodes-edge/target/debug', binName),
+    resolve(moduleDir, '../../../crates/imcodes-edge/target/release', binName),
+    resolve(moduleDir, '../../../crates/imcodes-edge/target/debug', binName),
     resolve(moduleDir, '../../target/release', binName),
     resolve(moduleDir, '../../target/debug', binName),
     resolve(moduleDir, '../../bin', binName),
     resolve(moduleDir, '../bin', binName),
     imcodesStatePath('bin', binName),
-  ];
+  );
 
   if (process.platform === 'win32') {
     const programData = process.env.ProgramData?.trim() || 'C:\\ProgramData';
@@ -193,8 +291,11 @@ function resolveBinaryFromEnvOrDisk(): string | null {
     if (trimmed) candidates.push(join(trimmed, binName));
   }
 
+  const seen = new Set<string>();
   for (const candidate of candidates) {
-    if (isExecutableFile(candidate)) return candidate;
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (supportsPtyHost(candidate, customProbe)) return candidate;
   }
   return null;
 }
@@ -208,22 +309,33 @@ export class RustPtyHost {
   private readonly disableAutoResolve: boolean;
   private readonly maxSessions: number;
   private readonly replayMaxBytes: number;
+  private readonly closeWaitMs: number;
+  private readonly maxPendingStdinBytes: number;
+  private readonly probeBinary?: (binPath: string) => boolean;
 
   private child: ChildProcessWithoutNullStreams | null = null;
   private stdoutRemainder = '';
   private shuttingDown = false;
   private nextRequestSeq = 1;
+  private nextGenerationSeq = 1;
   private crashTimestamps: number[] = [];
   private autoRestartTimer: ReturnType<typeof setTimeout> | null = null;
 
+  private pendingStdinChunks: PendingStdinChunk[] = [];
+  private pendingStdinBytes = 0;
+  private stdinDraining = false;
+  private drainListenerChild: ChildProcessWithoutNullStreams | null = null;
+
   private sessions = new Map<string, PtySessionState>();
+  private ptyIdToSession = new Map<string, PtySessionState>();
+  private closingBySession = new Map<string, Set<string>>();
   private replays = new Map<string, BoundedReplayBuffer>();
   private sessionListeners = new Map<string, {
     dataSubs: Set<(data: Buffer) => void>;
     exitSubs: Set<(info: PtySessionExitInfo) => void>;
   }>();
   private pendingOpens = new Map<string, PendingOpen>();
-  private pendingCloses = new Map<string, PendingClose>();
+  private pendingCloses = new Map<string, PendingClose[]>();
   private globalExitListeners = new Set<(info: PtySessionExitInfo) => void>();
 
   constructor(options: RustPtyHostOptions = {}) {
@@ -231,15 +343,18 @@ export class RustPtyHost {
     this.disableAutoResolve = Boolean(options.disableAutoResolve);
     this.maxSessions = options.maxSessions ?? RUST_PTY_DEFAULT_MAX_SESSIONS;
     this.replayMaxBytes = options.replayMaxBytes ?? RUST_PTY_REPLAY_MAX_BYTES;
+    this.closeWaitMs = options.closeWaitMs ?? RUST_PTY_CLOSE_WAIT_MS;
+    this.maxPendingStdinBytes = Math.max(1024, options.maxPendingStdinBytes ?? RUST_PTY_STDIN_HIGH_WATER_BYTES);
+    this.probeBinary = options.probeBinary;
   }
 
   resolveBinary(): string | null {
     if (this.explicitBinaryPath !== undefined) {
       if (!this.explicitBinaryPath) return null;
-      return isExecutableFile(this.explicitBinaryPath) ? this.explicitBinaryPath : null;
+      return supportsPtyHost(this.explicitBinaryPath, this.probeBinary) ? this.explicitBinaryPath : null;
     }
     if (this.disableAutoResolve) return null;
-    return resolveBinaryFromEnvOrDisk();
+    return resolveBinaryFromEnvOrDisk(this.probeBinary);
   }
 
   isAvailable(): boolean {
@@ -250,7 +365,7 @@ export class RustPtyHost {
   }
 
   hasSession(sessionName: string): boolean {
-    return this.sessions.has(sessionName);
+    return this.sessions.has(sessionName) || this.closingBySession.has(sessionName);
   }
 
   isAlive(sessionName: string): boolean {
@@ -268,6 +383,10 @@ export class RustPtyHost {
 
   getSessionPid(sessionName: string): number | undefined {
     return this.sessions.get(sessionName)?.pid;
+  }
+
+  getSessionPtyId(sessionName: string): string | undefined {
+    return this.sessions.get(sessionName)?.ptyId;
   }
 
   getSessionDimensions(sessionName: string): { cols: number; rows: number } | null {
@@ -329,8 +448,11 @@ export class RustPtyHost {
   }
 
   async openSession(sessionName: string, spec: PtyLaunchSpec = {}): Promise<PtySessionMeta> {
-    if (this.sessions.has(sessionName)) {
+    if (this.sessions.has(sessionName) || this.closingBySession.has(sessionName)) {
       await this.closeSession(sessionName, 'reopen');
+    }
+    if (this.closingBySession.has(sessionName)) {
+      throw new Error(`RustPtyHost previous PTY for ${sessionName} is still closing`);
     }
 
     this.ensureStarted();
@@ -348,8 +470,11 @@ export class RustPtyHost {
     replay.clear();
     this.replays.set(sessionName, replay);
 
+    const { ptyId, generation } = this.mintPtyId(sessionName);
     const state: PtySessionState = {
       sessionName,
+      ptyId,
+      generation,
       alive: false,
       opening: true,
       closing: false,
@@ -365,27 +490,29 @@ export class RustPtyHost {
       },
     };
     this.sessions.set(sessionName, state);
+    this.ptyIdToSession.set(ptyId, state);
 
     const requestId = `open-${this.nextRequestSeq++}`;
     return await new Promise<PtySessionMeta>((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
-        this.pendingOpens.delete(sessionName);
+        this.pendingOpens.delete(ptyId);
+        this.markClosing(state);
         if (this.sessions.get(sessionName) === state) {
           this.sessions.delete(sessionName);
         }
         try {
           this.writeFrame({
             type: 'machine.terminal.close',
-            terminalId: sessionName,
+            terminalId: ptyId,
             reason: 'open_timeout',
-          });
+          }, { bypassInputCap: true });
         } catch {
-          // ignore
+          // closingBySession remains armed until exit or host shutdown
         }
         rejectPromise(new Error(`RustPtyHost open timed out for ${sessionName}`));
       }, RUST_PTY_OPEN_TIMEOUT_MS);
 
-      this.pendingOpens.set(sessionName, {
+      this.pendingOpens.set(ptyId, {
         resolve: resolvePromise,
         reject: rejectPromise,
         timer,
@@ -395,7 +522,7 @@ export class RustPtyHost {
       try {
         this.writeFrame({
           type: 'machine.terminal.open',
-          terminalId: sessionName,
+          terminalId: ptyId,
           requestId,
           cols,
           rows,
@@ -403,10 +530,11 @@ export class RustPtyHost {
           args,
           ...(cwd ? { cwd } : {}),
           ...(env && Object.keys(env).length > 0 ? { env } : {}),
-        });
+        }, { bypassInputCap: true });
       } catch (err) {
         clearTimeout(timer);
-        this.pendingOpens.delete(sessionName);
+        this.pendingOpens.delete(ptyId);
+        this.ptyIdToSession.delete(ptyId);
         if (this.sessions.get(sessionName) === state) {
           this.sessions.delete(sessionName);
         }
@@ -427,7 +555,7 @@ export class RustPtyHost {
       const chunk = buf.subarray(offset, offset + RUST_PTY_INPUT_CHUNK_BYTES);
       this.writeFrame({
         type: 'machine.terminal.input',
-        terminalId: sessionName,
+        terminalId: state.ptyId,
         data: chunk.toString('base64'),
       });
     }
@@ -443,62 +571,39 @@ export class RustPtyHost {
     if (!state.alive || !this.child) return;
     this.writeFrame({
       type: 'machine.terminal.resize',
-      terminalId: sessionName,
+      terminalId: state.ptyId,
       cols: boundedCols,
       rows: boundedRows,
-    });
+    }, { bypassInputCap: true });
   }
 
   async closeSession(sessionName: string, reason = 'closed'): Promise<void> {
-    const state = this.sessions.get(sessionName);
-    if (!state) {
+    const targetStates: PtySessionState[] = [];
+    const activeState = this.sessions.get(sessionName);
+    if (activeState) targetStates.push(activeState);
+
+    const closingIds = this.closingBySession.get(sessionName);
+    if (closingIds) {
+      for (const ptyId of closingIds) {
+        const closingState = this.ptyIdToSession.get(ptyId);
+        if (closingState && !targetStates.includes(closingState)) {
+          targetStates.push(closingState);
+        }
+      }
+    }
+
+    if (targetStates.length === 0) {
       this.replays.delete(sessionName);
       return;
     }
 
-    state.closing = true;
-    const pendingOpen = this.pendingOpens.get(sessionName);
-    if (pendingOpen) {
-      clearTimeout(pendingOpen.timer);
-      this.pendingOpens.delete(sessionName);
-      pendingOpen.reject(new Error(`Session ${sessionName} closed before opening completed`));
+    for (const state of targetStates) {
+      await this.closeSingleGeneration(state, reason);
     }
 
-    if (this.child && state.alive) {
-      await new Promise<void>((resolveWait) => {
-        const timer = setTimeout(() => {
-          this.pendingCloses.delete(sessionName);
-          resolveWait();
-        }, RUST_PTY_CLOSE_WAIT_MS);
-        this.pendingCloses.set(sessionName, { resolve: resolveWait, timer });
-        try {
-          this.writeFrame({
-            type: 'machine.terminal.close',
-            terminalId: sessionName,
-            reason,
-          });
-        } catch {
-          clearTimeout(timer);
-          this.pendingCloses.delete(sessionName);
-          resolveWait();
-        }
-      });
-    } else if (this.child && state.opening) {
-      try {
-        this.writeFrame({
-          type: 'machine.terminal.close',
-          terminalId: sessionName,
-          reason,
-        });
-      } catch {
-        // ignore
-      }
+    if (!this.sessions.has(sessionName) && !this.closingBySession.has(sessionName)) {
+      this.replays.delete(sessionName);
     }
-
-    if (this.sessions.get(sessionName) === state) {
-      this.sessions.delete(sessionName);
-    }
-    this.replays.delete(sessionName);
   }
 
   async shutdownAll(): Promise<void> {
@@ -508,16 +613,16 @@ export class RustPtyHost {
       this.autoRestartTimer = null;
     }
 
-    for (const [sessionName, pending] of this.pendingOpens) {
+    for (const [ptyId, pending] of this.pendingOpens) {
       clearTimeout(pending.timer);
-      pending.reject(new Error(`RustPtyHost shutting down while opening ${sessionName}`));
+      const state = this.ptyIdToSession.get(ptyId);
+      pending.reject(new Error(`RustPtyHost shutting down while opening ${state?.sessionName ?? ptyId}`));
     }
     this.pendingOpens.clear();
 
     const child = this.child;
     if (!child) {
-      this.sessions.clear();
-      this.replays.clear();
+      this.clearAllStateAfterChildStop();
       this.shuttingDown = false;
       return;
     }
@@ -552,15 +657,132 @@ export class RustPtyHost {
     });
 
     this.child = null;
+    this.clearAllStateAfterChildStop();
+    this.shuttingDown = false;
+  }
+
+  private async closeSingleGeneration(state: PtySessionState, reason: string): Promise<void> {
+    this.markClosing(state);
+
+    const pendingOpen = this.pendingOpens.get(state.ptyId);
+    if (pendingOpen) {
+      clearTimeout(pendingOpen.timer);
+      this.pendingOpens.delete(state.ptyId);
+      pendingOpen.reject(new Error(`Session ${state.sessionName} closed before opening completed`));
+    }
+
+    if (!this.child) {
+      this.cleanupPtyState(state);
+      return;
+    }
+
+    await new Promise<void>((resolveWait, rejectWait) => {
+      let settled = false;
+      const cleanupWaiter = (entry: PendingClose): void => {
+        const list = this.pendingCloses.get(state.ptyId);
+        if (!list) return;
+        const idx = list.indexOf(entry);
+        if (idx >= 0) list.splice(idx, 1);
+        if (list.length === 0) this.pendingCloses.delete(state.ptyId);
+      };
+
+      const entry: PendingClose = {
+        resolve: () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(entry.timer);
+          resolveWait();
+        },
+        reject: (err: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(entry.timer);
+          rejectWait(err);
+        },
+        timer: setTimeout(() => {
+          cleanupWaiter(entry);
+          if (!settled) {
+            settled = true;
+            rejectWait(new Error(`RustPtyHost close timed out for ${state.sessionName}`));
+          }
+        }, this.closeWaitMs),
+      };
+
+      const existing = this.pendingCloses.get(state.ptyId) ?? [];
+      existing.push(entry);
+      this.pendingCloses.set(state.ptyId, existing);
+
+      try {
+        this.writeFrame({
+          type: 'machine.terminal.close',
+          terminalId: state.ptyId,
+          reason,
+        }, { bypassInputCap: true });
+      } catch (err) {
+        clearTimeout(entry.timer);
+        cleanupWaiter(entry);
+        if (!settled) {
+          settled = true;
+          rejectWait(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    });
+  }
+
+  private mintPtyId(sessionName: string): { ptyId: string; generation: number } {
+    const generation = this.nextGenerationSeq++;
+    const suffix = `__g${generation}`;
+    const sanitized = sessionName.replace(/[^A-Za-z0-9._:-]/g, '_');
+    const maxPrefix = Math.max(1, RUST_PTY_MAX_ID_LEN - suffix.length);
+    const prefix = sanitized.slice(0, maxPrefix) || 'pty';
+    return { ptyId: `${prefix}${suffix}`, generation };
+  }
+
+  private markClosing(state: PtySessionState): void {
+    state.closing = true;
+    state.alive = false;
+    state.opening = false;
+    let set = this.closingBySession.get(state.sessionName);
+    if (!set) {
+      set = new Set();
+      this.closingBySession.set(state.sessionName, set);
+    }
+    set.add(state.ptyId);
+  }
+
+  private cleanupPtyState(state: PtySessionState): void {
+    state.alive = false;
+    state.opening = false;
+    this.ptyIdToSession.delete(state.ptyId);
+    const closingSet = this.closingBySession.get(state.sessionName);
+    if (closingSet) {
+      closingSet.delete(state.ptyId);
+      if (closingSet.size === 0) {
+        this.closingBySession.delete(state.sessionName);
+      }
+    }
+    if (this.sessions.get(state.sessionName) === state) {
+      this.sessions.delete(state.sessionName);
+    }
+  }
+
+  private clearAllStateAfterChildStop(): void {
     this.stdoutRemainder = '';
-    for (const pending of this.pendingCloses.values()) {
-      clearTimeout(pending.timer);
-      pending.resolve();
+    this.pendingStdinChunks = [];
+    this.pendingStdinBytes = 0;
+    this.stdinDraining = false;
+    this.drainListenerChild = null;
+    for (const waiters of this.pendingCloses.values()) {
+      for (const pending of waiters) {
+        clearTimeout(pending.timer);
+        pending.resolve();
+      }
     }
     this.pendingCloses.clear();
     this.sessions.clear();
+    this.ptyIdToSession.clear();
+    this.closingBySession.clear();
     this.replays.clear();
-    this.shuttingDown = false;
   }
 
   private ensureStarted(): void {
@@ -582,6 +804,10 @@ export class RustPtyHost {
     });
     this.child = child;
     this.stdoutRemainder = '';
+    this.pendingStdinChunks = [];
+    this.pendingStdinBytes = 0;
+    this.stdinDraining = false;
+    this.drainListenerChild = null;
 
     child.stdout.on('data', (chunk: Buffer) => {
       if (this.child !== child) return;
@@ -602,16 +828,68 @@ export class RustPtyHost {
       if (this.child !== child) return;
       this.child = null;
       this.stdoutRemainder = '';
+      this.pendingStdinChunks = [];
+      this.pendingStdinBytes = 0;
+      this.stdinDraining = false;
+      this.drainListenerChild = null;
       this.handleChildExit(code, signal);
     });
   }
 
-  private writeFrame(payload: Record<string, unknown>): void {
+  private writeFrame(payload: Record<string, unknown>, options?: { bypassInputCap?: boolean }): void {
     const child = this.child;
-    if (!child || child.exitCode !== null || child.stdin.destroyed) {
+    if (!child || child.exitCode !== null || child.stdin.destroyed || child.stdin.writableEnded) {
       throw new Error('RustPtyHost child process is not running');
     }
-    child.stdin.write(`${JSON.stringify(payload)}\n`);
+
+    const line = `${JSON.stringify(payload)}\n`;
+    const bytes = Buffer.byteLength(line, 'utf8');
+    const limit = options?.bypassInputCap
+      ? this.maxPendingStdinBytes + RUST_PTY_CONTROL_RESERVE_BYTES
+      : this.maxPendingStdinBytes;
+
+    if (this.pendingStdinBytes + bytes > limit) {
+      throw new Error('RustPtyHost stdin backpressure queue overflow');
+    }
+
+    if (this.stdinDraining || this.pendingStdinChunks.length > 0) {
+      this.pendingStdinChunks.push({ line, bytes });
+      this.pendingStdinBytes += bytes;
+      this.attachStdinDrainListener(child);
+      return;
+    }
+
+    const ok = child.stdin.write(line);
+    if (!ok) {
+      this.stdinDraining = true;
+      this.attachStdinDrainListener(child);
+    }
+  }
+
+  private attachStdinDrainListener(child: ChildProcessWithoutNullStreams): void {
+    if (this.drainListenerChild === child) return;
+    this.drainListenerChild = child;
+    child.stdin.on('drain', () => {
+      if (this.child !== child) return;
+      this.flushPendingStdin(child);
+    });
+  }
+
+  private flushPendingStdin(child: ChildProcessWithoutNullStreams): void {
+    if (this.child !== child || child.exitCode !== null || child.stdin.destroyed || child.stdin.writableEnded) {
+      return;
+    }
+
+    while (this.pendingStdinChunks.length > 0) {
+      const next = this.pendingStdinChunks.shift()!;
+      this.pendingStdinBytes = Math.max(0, this.pendingStdinBytes - next.bytes);
+      const ok = child.stdin.write(next.line);
+      if (!ok) {
+        this.stdinDraining = true;
+        return;
+      }
+    }
+    this.stdinDraining = false;
   }
 
   private handleStdoutChunk(chunk: Buffer): void {
@@ -634,28 +912,31 @@ export class RustPtyHost {
 
   private handleMessage(msg: Record<string, unknown>): void {
     const type = typeof msg.type === 'string' ? msg.type : '';
-    const terminalId = typeof msg.terminalId === 'string' ? msg.terminalId : '';
-    if (!terminalId) return;
+    const ptyId = typeof msg.terminalId === 'string' ? msg.terminalId : '';
+    if (!ptyId) return;
+
+    const state = this.ptyIdToSession.get(ptyId);
 
     if (type === 'machine.terminal.opened') {
-      const state = this.sessions.get(terminalId);
-      if (state) {
-        state.opening = false;
-        state.alive = true;
-        if (typeof msg.pid === 'number') state.pid = msg.pid;
-        if (typeof msg.shell === 'string' && msg.shell) state.shell = msg.shell;
+      if (!state || state.closing || this.sessions.get(state.sessionName) !== state) {
+        return;
       }
-      const pending = this.pendingOpens.get(terminalId);
+      state.opening = false;
+      state.alive = true;
+      if (typeof msg.pid === 'number') state.pid = msg.pid;
+      if (typeof msg.shell === 'string' && msg.shell) state.shell = msg.shell;
+
+      const pending = this.pendingOpens.get(ptyId);
       if (pending) {
         clearTimeout(pending.timer);
-        this.pendingOpens.delete(terminalId);
+        this.pendingOpens.delete(ptyId);
         pending.resolve({
-          sessionName: terminalId,
+          sessionName: state.sessionName,
           pid: typeof msg.pid === 'number' ? msg.pid : undefined,
-          shell: typeof msg.shell === 'string' ? msg.shell : (state?.shell ?? 'shell'),
-          cols: typeof msg.cols === 'number' ? msg.cols : (state?.cols ?? 80),
-          rows: typeof msg.rows === 'number' ? msg.rows : (state?.rows ?? 24),
-          cwd: state?.cwd,
+          shell: typeof msg.shell === 'string' ? msg.shell : state.shell,
+          cols: typeof msg.cols === 'number' ? msg.cols : state.cols,
+          rows: typeof msg.rows === 'number' ? msg.rows : state.rows,
+          cwd: state.cwd,
           alive: true,
         });
       }
@@ -663,65 +944,65 @@ export class RustPtyHost {
     }
 
     if (type === 'machine.terminal.output') {
+      if (!state || state.closing || this.sessions.get(state.sessionName) !== state) {
+        return;
+      }
       const b64 = typeof msg.data === 'string' ? msg.data : '';
       if (!b64) return;
       const raw = Buffer.from(b64, 'base64');
       if (raw.length === 0) return;
 
-      let replay = this.replays.get(terminalId);
+      let replay = this.replays.get(state.sessionName);
       if (!replay) {
         replay = new BoundedReplayBuffer(this.replayMaxBytes);
-        this.replays.set(terminalId, replay);
+        this.replays.set(state.sessionName, replay);
       }
       replay.push(raw);
 
-      const state = this.sessions.get(terminalId);
-      if (state?.closing) return;
-      const listeners = this.sessionListeners.get(terminalId);
+      const listeners = this.sessionListeners.get(state.sessionName);
       if (!listeners) return;
       for (const listener of [...listeners.dataSubs]) {
         try {
           listener(raw);
         } catch (err) {
-          logger.warn({ terminalId, err }, 'RustPtyHost output listener error');
+          logger.warn({ sessionName: state.sessionName, err }, 'RustPtyHost output listener error');
         }
       }
       return;
     }
 
     if (type === 'machine.terminal.exit') {
-      const state = this.sessions.get(terminalId);
+      if (!state) return;
       const exitInfo: PtySessionExitInfo = {
-        sessionName: terminalId,
+        sessionName: state.sessionName,
         ...(typeof msg.exitCode === 'number' ? { exitCode: msg.exitCode } : {}),
         ...(typeof msg.signal === 'string' ? { signal: msg.signal } : {}),
         ...(typeof msg.reason === 'string' ? { reason: msg.reason } : {}),
       };
 
-      const pendingOpen = this.pendingOpens.get(terminalId);
+      const pendingOpen = this.pendingOpens.get(ptyId);
       if (pendingOpen) {
         clearTimeout(pendingOpen.timer);
-        this.pendingOpens.delete(terminalId);
-        pendingOpen.reject(new Error(`Session ${terminalId} exited during open`));
+        this.pendingOpens.delete(ptyId);
+        pendingOpen.reject(new Error(`Session ${state.sessionName} exited during open`));
       }
 
-      const pendingClose = this.pendingCloses.get(terminalId);
-      if (pendingClose) {
-        clearTimeout(pendingClose.timer);
-        this.pendingCloses.delete(terminalId);
-        pendingClose.resolve();
-      }
-
-      if (state) {
-        state.alive = false;
-        state.opening = false;
-        const wasClosing = state.closing;
-        this.sessions.delete(terminalId);
-        if (!wasClosing) {
-          this.notifyExit(state, exitInfo);
-        } else {
-          this.replays.delete(terminalId);
+      const waiters = this.pendingCloses.get(ptyId);
+      if (waiters) {
+        this.pendingCloses.delete(ptyId);
+        for (const pendingClose of waiters) {
+          pendingClose.resolve();
         }
+      }
+
+      const wasClosing = state.closing;
+      const wasActiveGeneration = this.sessions.get(state.sessionName) === state;
+      this.cleanupPtyState(state);
+
+      if (!wasClosing && wasActiveGeneration) {
+        this.notifyExit(state, exitInfo);
+      } else if (wasClosing && !this.sessions.has(state.sessionName) && !this.closingBySession.has(state.sessionName)) {
+        this.replays.delete(state.sessionName);
       }
       return;
     }
@@ -729,28 +1010,49 @@ export class RustPtyHost {
     if (type === 'machine.terminal.error') {
       const code = typeof msg.code === 'string' ? msg.code : 'pty_error';
       const errMsg = typeof msg.message === 'string' ? msg.message : code;
-      const pending = this.pendingOpens.get(terminalId);
+      if (!state) return;
+
+      const pending = this.pendingOpens.get(ptyId);
       if (pending) {
         clearTimeout(pending.timer);
-        this.pendingOpens.delete(terminalId);
-        this.sessions.delete(terminalId);
+        this.pendingOpens.delete(ptyId);
+        this.cleanupPtyState(state);
         pending.reject(new Error(`${code}: ${errMsg}`));
         return;
       }
-      logger.warn({ terminalId, code, message: errMsg }, 'RustPtyHost terminal error');
+
+      if (state.closing && (code === 'not_found' || (state.opening && !state.alive))) {
+        const waiters = this.pendingCloses.get(ptyId);
+        if (waiters) {
+          this.pendingCloses.delete(ptyId);
+          for (const pendingClose of waiters) {
+            pendingClose.resolve();
+          }
+        }
+        this.cleanupPtyState(state);
+        if (!this.sessions.has(state.sessionName) && !this.closingBySession.has(state.sessionName)) {
+          this.replays.delete(state.sessionName);
+        }
+        return;
+      }
+
+      logger.warn({ sessionName: state.sessionName, ptyId, code, message: errMsg }, 'RustPtyHost terminal error');
     }
   }
 
   private handleChildExit(code: number | null, signal: NodeJS.Signals | null): void {
-    for (const [sessionName, pending] of this.pendingOpens) {
+    for (const [ptyId, pending] of this.pendingOpens) {
       clearTimeout(pending.timer);
-      pending.reject(new Error(`imcodes-edge --pty-host exited while opening ${sessionName}`));
+      const state = this.ptyIdToSession.get(ptyId);
+      pending.reject(new Error(`imcodes-edge --pty-host exited while opening ${state?.sessionName ?? ptyId}`));
     }
     this.pendingOpens.clear();
 
-    for (const [, pending] of this.pendingCloses) {
-      clearTimeout(pending.timer);
-      pending.resolve();
+    for (const waiters of this.pendingCloses.values()) {
+      for (const pending of waiters) {
+        clearTimeout(pending.timer);
+        pending.resolve();
+      }
     }
     this.pendingCloses.clear();
 
@@ -761,6 +1063,8 @@ export class RustPtyHost {
       if (!state.closing) crashedSessions.push(state);
     }
     this.sessions.clear();
+    this.ptyIdToSession.clear();
+    this.closingBySession.clear();
 
     if (this.shuttingDown || crashedSessions.length === 0) return;
 
@@ -790,10 +1094,19 @@ export class RustPtyHost {
     // Re-register crashed sessions into sessions map while scheduling auto-restart so
     // existing data/exit listeners and replay buffers survive seamlessly across host restart.
     const toReopen: PtySessionState[] = [];
-    for (const state of crashedSessions) {
-      state.opening = true;
-      this.sessions.set(state.sessionName, state);
-      toReopen.push(state);
+    for (const prevState of crashedSessions) {
+      const { ptyId, generation } = this.mintPtyId(prevState.sessionName);
+      const nextState: PtySessionState = {
+        ...prevState,
+        ptyId,
+        generation,
+        opening: true,
+        alive: false,
+        closing: false,
+      };
+      this.sessions.set(nextState.sessionName, nextState);
+      this.ptyIdToSession.set(ptyId, nextState);
+      toReopen.push(nextState);
     }
 
     if (this.autoRestartTimer) clearTimeout(this.autoRestartTimer);
@@ -805,9 +1118,7 @@ export class RustPtyHost {
       } catch (err) {
         logger.error({ err }, 'RustPtyHost failed to respawn after crash');
         for (const state of toReopen) {
-          if (this.sessions.get(state.sessionName) === state) {
-            this.sessions.delete(state.sessionName);
-          }
+          this.cleanupPtyState(state);
           this.notifyExit(state, {
             sessionName: state.sessionName,
             reason: 'pty_host_respawn_failed',
@@ -821,9 +1132,19 @@ export class RustPtyHost {
         if (this.sessions.get(state.sessionName) !== state || state.closing) continue;
         const requestId = `reopen-${this.nextRequestSeq++}`;
         const timer = setTimeout(() => {
-          this.pendingOpens.delete(state.sessionName);
+          this.pendingOpens.delete(state.ptyId);
+          this.markClosing(state);
           if (this.sessions.get(state.sessionName) === state) {
             this.sessions.delete(state.sessionName);
+          }
+          try {
+            this.writeFrame({
+              type: 'machine.terminal.close',
+              terminalId: state.ptyId,
+              reason: 'pty_host_reopen_timeout',
+            }, { bypassInputCap: true });
+          } catch {
+            // ignore
           }
           this.notifyExit(state, {
             sessionName: state.sessionName,
@@ -831,14 +1152,12 @@ export class RustPtyHost {
             hostCrash: true,
           });
         }, RUST_PTY_OPEN_TIMEOUT_MS);
-        this.pendingOpens.set(state.sessionName, {
+        this.pendingOpens.set(state.ptyId, {
           requestId,
           timer,
           resolve: () => {},
           reject: () => {
-            if (this.sessions.get(state.sessionName) === state) {
-              this.sessions.delete(state.sessionName);
-            }
+            this.cleanupPtyState(state);
             this.notifyExit(state, {
               sessionName: state.sessionName,
               reason: 'pty_host_reopen_failed',
@@ -849,7 +1168,7 @@ export class RustPtyHost {
         try {
           this.writeFrame({
             type: 'machine.terminal.open',
-            terminalId: state.sessionName,
+            terminalId: state.ptyId,
             requestId,
             cols: state.cols,
             rows: state.rows,
@@ -859,13 +1178,11 @@ export class RustPtyHost {
             ...(state.launchSpec.env && Object.keys(state.launchSpec.env).length > 0
               ? { env: state.launchSpec.env }
               : {}),
-          });
+          }, { bypassInputCap: true });
         } catch {
           clearTimeout(timer);
-          this.pendingOpens.delete(state.sessionName);
-          if (this.sessions.get(state.sessionName) === state) {
-            this.sessions.delete(state.sessionName);
-          }
+          this.pendingOpens.delete(state.ptyId);
+          this.cleanupPtyState(state);
           this.notifyExit(state, {
             sessionName: state.sessionName,
             reason: 'pty_host_reopen_write_failed',
@@ -899,6 +1216,27 @@ export class RustPtyHost {
 
 export const rustPtyHost = new RustPtyHost();
 
+/**
+ * Resolve the preferred terminal backend for newly launched `shell` / `script` sessions.
+ */
+export function resolvePreferredShellBackend(): 'rust-pty' | 'tmux' {
+  return rustPtyHost.isAvailable() ? 'rust-pty' : 'tmux';
+}
+
+/**
+ * Determine which terminal backend currently owns a live session.
+ * Existing/upgraded sessions without `terminalBackend: 'rust-pty'` and not registered in
+ * `rustPtyHost` stay on `'tmux'` so daemon upgrades never split-brain surviving tmux sessions.
+ */
+export function getLiveSessionTerminalBackend(
+  sessionName: string,
+  record?: Pick<SessionRecord, 'terminalBackend'> | null,
+): 'rust-pty' | 'tmux' {
+  if (rustPtyHost.hasSession(sessionName)) return 'rust-pty';
+  if (record?.terminalBackend === 'rust-pty') return 'rust-pty';
+  return 'tmux';
+}
+
 export function usesRustPty(agentType?: string | null): boolean {
-  return isShellLikeAgentType(agentType) && rustPtyHost.isAvailable();
+  return isShellLikeAgentType(agentType) && resolvePreferredShellBackend() === 'rust-pty';
 }

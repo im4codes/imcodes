@@ -55,7 +55,7 @@ import { deliverProcessInitialContext } from './process-initial-context.js';
 import { identityPromptHash } from '../util/identity-prompt-hash.js';
 import type { TaskPairCreatedSessionMetadata } from '../../shared/task-pair.js';
 import { IMCODES_SESSION_LABEL_ENV } from '../../shared/imcodes-send.js';
-import { rustPtyHost, usesRustPty } from './rust-pty-host.js';
+import { getLiveSessionTerminalBackend, resolvePreferredShellBackend, rustPtyHost } from './rust-pty-host.js';
 
 export interface SubSessionRecord {
   id: string;
@@ -402,7 +402,8 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
   });
 
   const isShellLike = isShellLikeAgentType(agentType);
-  const useRustPty = usesRustPty(agentType);
+  const shellBackend: 'rust-pty' | 'tmux' = isShellLike ? resolvePreferredShellBackend() : 'tmux';
+  const useRustPty = shellBackend === 'rust-pty';
   const releaseRecovery = (!sub.fresh && !isShellLike)
     ? claimProcessRestartContinuationRecovery(sessionName, resourceRuntimeEpoch)
     : undefined;
@@ -543,6 +544,7 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       // created above. Preserve the logical identity but install a new epoch.
       runtimeEpoch: resourceRuntimeEpoch,
       paneId,
+      ...(isShellLike ? { terminalBackend: shellBackend } : {}),
       projectDir: sub.cwd ?? '', label: sub.label ?? undefined,
       ccSessionId: sub.ccSessionId ?? undefined,
       codexSessionId: sub.codexSessionId ?? undefined,
@@ -583,9 +585,10 @@ export async function startSubSession(sub: SubSessionRecord): Promise<void> {
       restarts: 0, restartTimestamps: [], createdAt: storedBeforeLaunch?.createdAt ?? Date.now(), updatedAt: Date.now()
     });
     try {
-      await registerTmuxSessionResource(record);
+      if (!useRustPty) await registerTmuxSessionResource(record);
     } catch (error) {
-      await killSession(sessionName).catch(() => {});
+      if (useRustPty) await rustPtyHost.closeSession(sessionName, 'resource_register_failed').catch(() => {});
+      else await killSession(sessionName).catch(() => {});
       throw error;
     }
     upsertSession(record);
@@ -682,7 +685,7 @@ export async function stopSubSession(
       const runtime = getTransportRuntime(sessionName);
       if (runtime) throw new Error('transport runtime still active');
       if (rustPtyHost.hasSession(sessionName)) throw new Error('rust pty sub-session still active');
-      if (record.runtimeType !== 'transport' && !usesRustPty(record.agentType) && await sessionExists(sessionName)) {
+      if (record.runtimeType !== 'transport' && getLiveSessionTerminalBackend(sessionName, record) !== 'rust-pty' && await sessionExists(sessionName)) {
         throw new Error('session still exists after kill');
       }
     },
@@ -896,8 +899,17 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
       }
       continue;
     }
-    const useRustPty = usesRustPty(sub.type);
-    const exists = useRustPty ? rustPtyHost.isAlive(sessionName) : await sessionExists(sessionName);
+    const isShellSub = isShellLikeAgentType(sub.type);
+    let liveBackend: 'rust-pty' | 'tmux' = 'tmux';
+    let exists = false;
+    if (isShellSub && (existing?.terminalBackend === 'rust-pty' || rustPtyHost.hasSession(sessionName))) {
+      liveBackend = 'rust-pty';
+      exists = rustPtyHost.isAlive(sessionName);
+    } else {
+      exists = await sessionExists(sessionName);
+      liveBackend = exists ? 'tmux' : (isShellSub ? resolvePreferredShellBackend() : 'tmux');
+    }
+    const useRustPty = liveBackend === 'rust-pty';
     if (!exists) {
       if (existing && (existing.state === 'error' || isIncognitoSession(existing))) {
         continue;
@@ -1006,6 +1018,7 @@ export async function rebuildSubSessions(subSessions: SubSessionRecord[]): Promi
         ...(rebuildCcPreset ? { ccPreset: rebuildCcPreset } : {}),
         ...(sub.description ?? stored?.description ? { description: sub.description ?? stored?.description ?? undefined } : {}),
         ...(stored?.userCreated ? { userCreated: stored.userCreated } : {}),
+        ...(isShellSub ? { terminalBackend: liveBackend } : {}),
         ...(stored?.startupMemoryInjected ? { startupMemoryInjected: true } : {}),
         ...(stored?.cloudSkillDocsStartupDelivered ? {
           cloudSkillDocsStartupDelivered: true,

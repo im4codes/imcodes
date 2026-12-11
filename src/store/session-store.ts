@@ -179,6 +179,9 @@ export interface SessionRecord extends SessionContextBootstrapState, SessionInco
   /** Opaque backend-specific terminal pane handle (tmux: "%42", WezTerm: numeric pane_id).
    *  Recorded at session creation. Used for pipe-pane streaming (tmux) and name→pane mapping (WezTerm). */
   paneId?: string;
+  /** Terminal backend that owns this session's live PTY (`tmux` or `rust-pty`).
+   *  Recorded at launch so surviving tmux sessions keep using tmux across daemon upgrades. */
+  terminalBackend?: 'tmux' | 'rust-pty';
   /** CC session UUID used with --session-id / --resume for deterministic JSONL path. */
   ccSessionId?: string;
   /** Codex session UUID extracted from rollout filename, used for `codex resume <UUID>`. */

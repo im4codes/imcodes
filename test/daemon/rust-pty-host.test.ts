@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -185,8 +185,12 @@ describe('RustPtyHost with --pty-host transport', () => {
     const unsub0 = host.subscribe(sessionNames[0]!, (d) => chunks0.push(d.toString('utf8')), { replay: true });
     const unsub11 = host.subscribe(sessionNames[11]!, (d) => chunks11.push(d.toString('utf8')), { replay: true });
 
-    expect(chunks0.join('')).toContain(`OPEN:${sessionNames[0]}:${sessionNames[0]}`);
-    expect(chunks11.join('')).toContain(`OPEN:${sessionNames[11]}:${sessionNames[11]}`);
+    expect(chunks0.join('')).toContain(`OPEN:${sessionNames[0]}__g`);
+    expect(chunks0.join('')).toContain(`:${sessionNames[0]}\n`);
+    expect(chunks11.join('')).toContain(`OPEN:${sessionNames[11]}__g`);
+    expect(chunks11.join('')).toContain(`:${sessionNames[11]}\n`);
+    const firstPtyId = host.getSessionPtyId(sessionNames[0]!);
+    expect(firstPtyId).toMatch(new RegExp(`^${sessionNames[0]}__g\\d+$`));
 
     // Input > 16 KB must be chunked without losing bytes or leaking across sessions
     const bigPayload = 'x'.repeat(20_000) + '\n';
@@ -194,19 +198,20 @@ describe('RustPtyHost with --pty-host transport', () => {
     host.resizeSession(sessionNames[11]!, 120, 40);
 
     await vi.waitFor(() => {
-      const stripped = chunks0.join('').replaceAll(`ECHO:${sessionNames[0]}:`, '');
+      const stripped = chunks0.join('').replace(new RegExp(`ECHO:${sessionNames[0]}__g\\d+:`, 'g'), '');
       expect(stripped).toContain('x'.repeat(20_000));
       expect(chunks11.join('')).toContain('RESIZE:120x40');
     });
     expect(chunks11.join('')).not.toContain('x'.repeat(100));
 
-    // Simulate unexpected --pty-host crash -> auto-restart + reopen existing sessions cleanly
+    // Simulate unexpected --pty-host crash -> auto-restart + reopen with fresh generation ptyId
     host.sendInput(sessionNames[0]!, '__CRASH_HOST__');
     await vi.waitFor(() => {
-      expect(chunks0.join('').match(new RegExp(`OPEN:${sessionNames[0]}`, 'g'))?.length ?? 0).toBeGreaterThanOrEqual(2);
+      expect(chunks0.join('').match(new RegExp(`OPEN:${sessionNames[0]}__g\\d+:`, 'g'))?.length ?? 0).toBeGreaterThanOrEqual(2);
     }, { timeout: 5_000 });
     expect(host.isAlive(sessionNames[0]!)).toBe(true);
     expect(host.isAlive(sessionNames[11]!)).toBe(true);
+    expect(host.getSessionPtyId(sessionNames[0]!)).not.toBe(firstPtyId);
 
     unsub0();
     unsub11();
@@ -286,4 +291,169 @@ describe('RustPtyHost with --pty-host transport', () => {
       expect(host.listSessions()).toHaveLength(9);
     },
   );
+
+  it('rejects executables whose --help probe lacks --pty-host (P0 #1 capability probe)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rust-pty-probe-'));
+    tempDirs.push(dir);
+    const oldBin = join(dir, 'legacy-imcodes-edge');
+    writeFileSync(oldBin, '#!/bin/sh\necho "imcodes-edge 0.0.1 legacy help without pty host"\n', 'utf8');
+    chmodSync(oldBin, 0o755);
+
+    const legacyHost = new RustPtyHost({ binaryPath: oldBin, disableAutoResolve: true });
+    expect(legacyHost.resolveBinary()).toBeNull();
+    expect(legacyHost.isAvailable()).toBe(false);
+
+    const validBin = join(dir, 'modern-imcodes-edge');
+    writeFileSync(validBin, '#!/bin/sh\necho "  imcodes-edge --pty-host [--max-sessions N]"\n', 'utf8');
+    chmodSync(validBin, 0o755);
+
+    const modernHost = new RustPtyHost({ binaryPath: validBin, disableAutoResolve: true });
+    expect(modernHost.resolveBinary()).toBe(validBin);
+    expect(modernHost.isAvailable()).toBe(true);
+  });
+
+  it('bounds Node stdin backpressure queue and drains queued input without losing control frames (P0 #3)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rust-pty-stdin-bp-'));
+    tempDirs.push(dir);
+    const fakeBin = createFakePtyHostScript(dir);
+    const host = new RustPtyHost({
+      binaryPath: fakeBin,
+      disableAutoResolve: true,
+      maxPendingStdinBytes: 2048,
+    });
+    hosts.push(host);
+
+    await host.openSession('deck_bp_1', { agentType: 'shell', shell: '/bin/sh', cwd: dir });
+    const received: string[] = [];
+    const unsub = host.subscribe('deck_bp_1', (d) => received.push(d.toString('utf8')));
+
+    // Force writable backpressure by overriding child.stdin.write temporarily to return false
+    const internalChild = (host as unknown as {
+      child: { stdin: { write: (chunk: string) => boolean; emit: (ev: string) => boolean } };
+    }).child;
+    const origWrite = internalChild.stdin.write.bind(internalChild.stdin);
+    const heldWrites: string[] = [];
+    internalChild.stdin.write = ((chunk: string) => {
+      heldWrites.push(chunk);
+      return false;
+    }) as typeof internalChild.stdin.write;
+
+    host.sendInput('deck_bp_1', 'first-line\n');
+    host.sendInput('deck_bp_1', 'second-line\n');
+    expect(() => host.sendInput('deck_bp_1', 'x'.repeat(2500))).toThrow(/backpressure queue overflow/);
+
+    // Restore normal write and emit drain -> queued second-line must flush in order
+    internalChild.stdin.write = origWrite;
+    for (const chunk of heldWrites) origWrite(chunk);
+    internalChild.stdin.emit('drain');
+
+    await vi.waitFor(() => {
+      const joined = received.join('');
+      expect(joined).toContain('first-line');
+      expect(joined).toContain('second-line');
+      expect(joined.indexOf('first-line')).toBeLessThan(joined.indexOf('second-line'));
+    });
+
+    unsub();
+    await host.closeSession('deck_bp_1', 'bp_done');
+  });
+
+  it('prevents open/close collision on timeout and isolates late stale-generation frames (P0 #4)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rust-pty-lifecycle-'));
+    tempDirs.push(dir);
+    const trickyBin = join(dir, 'tricky-pty-host.mjs');
+    writeFileSync(
+      trickyBin,
+      `import * as readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const emit = (v) => process.stdout.write(JSON.stringify(v) + '\\n');
+let delayedCloseId = null;
+rl.on('line', (line) => {
+  const cmd = JSON.parse(line);
+  if (cmd.type === 'machine.terminal.open') {
+    if (cmd.env?.HOLD_OPEN === '1') {
+      // Hold opening without sending opened yet; emit exit only after close arrives
+      return;
+    }
+    emit({ type: 'machine.terminal.opened', terminalId: cmd.terminalId, requestId: cmd.requestId, pid: 7001, shell: 'sh', cols: cmd.cols, rows: cmd.rows });
+    emit({ type: 'machine.terminal.output', terminalId: cmd.terminalId, data: Buffer.from('GEN:' + cmd.terminalId + '\\n').toString('base64') });
+    return;
+  }
+  if (cmd.type === 'machine.terminal.input') {
+    const raw = Buffer.from(cmd.data, 'base64').toString('utf8');
+    if (raw.includes('DELAY_EXIT') && delayedCloseId) {
+      const oldId = delayedCloseId;
+      delayedCloseId = null;
+      // First fire late stale opened/output/exit on oldId before confirming close
+      emit({ type: 'machine.terminal.opened', terminalId: oldId, pid: 9999, shell: 'sh', cols: 80, rows: 24 });
+      emit({ type: 'machine.terminal.output', terminalId: oldId, data: Buffer.from('STALE_LEAK').toString('base64') });
+      emit({ type: 'machine.terminal.exit', terminalId: oldId, reason: 'late_exit' });
+    }
+    return;
+  }
+  if (cmd.type === 'machine.terminal.close') {
+    if (cmd.reason === 'slow_close_test' || delayedCloseId === cmd.terminalId) {
+      if (!delayedCloseId) {
+        delayedCloseId = cmd.terminalId;
+        setTimeout(() => {
+          if (delayedCloseId === cmd.terminalId) {
+            delayedCloseId = null;
+            emit({ type: 'machine.terminal.opened', terminalId: cmd.terminalId, pid: 7001, shell: 'sh', cols: 80, rows: 24 });
+            emit({ type: 'machine.terminal.output', terminalId: cmd.terminalId, data: Buffer.from('STALE_LEAK').toString('base64') });
+            emit({ type: 'machine.terminal.exit', terminalId: cmd.terminalId, reason: 'slow_done' });
+          }
+        }, 150);
+      }
+      return;
+    }
+    emit({ type: 'machine.terminal.exit', terminalId: cmd.terminalId, reason: cmd.reason || 'cancelled_during_open' });
+  }
+});`,
+      'utf8',
+    );
+
+    const host = new RustPtyHost({ binaryPath: trickyBin, disableAutoResolve: true, closeWaitMs: 50 });
+    hosts.push(host);
+
+    // 1. Cancel while Opening: waits for cancelled_during_open exit, then reopens cleanly on new ptyId
+    const openPending = host.openSession('deck_race', { shell: '/bin/sh', env: { HOLD_OPEN: '1' } });
+    const closeRace = host.closeSession('deck_race', 'cancel_open');
+    await expect(openPending).rejects.toThrow(/closed before opening completed/);
+    await expect(closeRace).resolves.toBeUndefined();
+    expect(host.hasSession('deck_race')).toBe(false);
+
+    const meta1 = await host.openSession('deck_race', { shell: '/bin/sh' });
+    expect(meta1.alive).toBe(true);
+    const gen1Id = host.getSessionPtyId('deck_race')!;
+    expect(gen1Id).toMatch(/^deck_race__g\d+$/);
+
+    // 2. Slow close timeout: closeSession rejects, premature openSession refuses,
+    // and once late exit arrives the next openSession gets a fresh generation ptyId without leaking stale data.
+    await expect(host.closeSession('deck_race', 'slow_close_test')).rejects.toThrow(/close timed out/);
+    expect(host.hasSession('deck_race')).toBe(true);
+    expect(host.isAlive('deck_race')).toBe(false);
+    await expect(host.openSession('deck_race', { shell: '/bin/sh' })).rejects.toThrow(/close timed out|still closing/);
+
+    // Wait for delayed exit (150ms timer in trickyBin)
+    await vi.waitFor(() => {
+      expect(host.hasSession('deck_race')).toBe(false);
+    }, { timeout: 2_000 });
+
+    const chunks: string[] = [];
+    const exits: string[] = [];
+    const unsub = host.subscribe('deck_race', (d) => chunks.push(d.toString('utf8')), {
+      onExit: (info) => exits.push(info.reason ?? 'exit'),
+    });
+    const meta2 = await host.openSession('deck_race', { shell: '/bin/sh' });
+    expect(meta2.alive).toBe(true);
+    const gen2Id = host.getSessionPtyId('deck_race')!;
+    expect(gen2Id).not.toBe(gen1Id);
+
+    await vi.waitFor(() => {
+      expect(chunks.join('')).toContain(`GEN:${gen2Id}`);
+    });
+    expect(chunks.join('')).not.toContain('STALE_LEAK');
+    expect(exits).toHaveLength(0);
+    unsub();
+  });
 });

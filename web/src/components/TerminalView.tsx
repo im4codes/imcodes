@@ -19,6 +19,7 @@ export interface TerminalTransport {
   sendInput: (data: string) => void;
   sendResize: (cols: number, rows: number) => void;
   onRawOutput: (handler: (data: Uint8Array) => void) => () => void;
+  onRawReplay?: (handler: (data: Uint8Array) => void) => () => void;
   requestSnapshot?: () => void;
   onReady?: (dims: { cols: number; rows: number }) => void;
   /** Invoked when a direct stream without snapshot recovery had to drop queued bytes. */
@@ -141,7 +142,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
   // old bytes seconds after the live screen has changed. We recover by asking
   // the daemon for a fresh full-frame snapshot instead of dropping an
   // arbitrary middle of an ANSI stream.
-  type TerminalWrite = { data: Uint8Array | string; bytes: number; fullFrame?: boolean; raw?: boolean };
+  type TerminalWrite = { data: Uint8Array | string; bytes: number; fullFrame?: boolean; raw?: boolean; reset?: boolean };
   const terminalWriteQueueRef = useRef<TerminalWrite[]>([]);
   const terminalWriteQueuedBytesRef = useRef(0);
   const terminalWriteInFlightRef = useRef(false);
@@ -297,8 +298,13 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     terminalWriteQueuedBytesRef.current = Math.max(0, terminalWriteQueuedBytesRef.current - item.bytes);
     terminalWriteInFlightRef.current = true;
     if (item.raw) lastRawWriteAtRef.current = Date.now();
+    if (item.reset) {
+      term.reset();
+      linesRef.current = [];
+    }
     const writeGen = writeGenerationRef.current;
-    term.write(item.data, () => {
+    const payload = typeof item.data !== 'string' && item.data.byteLength === 0 ? '' : item.data;
+    term.write(payload, () => {
       if (writeGen !== writeGenerationRef.current || termRef.current !== term) return;
       // Snap to bottom after each PTY write. CC redraws its UI from cursor-home
       // (\x1b[H) which makes xterm follow the cursor to the top; snapping here
@@ -309,7 +315,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     });
   }, []);
 
-  const writeTerminal = useCallback((data: Uint8Array | string, fullFrame = false, raw = false) => {
+  const writeTerminal = useCallback((data: Uint8Array | string, fullFrame = false, raw = false, reset = false) => {
     if (!activeRef.current || !termRef.current) return;
     if (!fullFrame && (rawResyncPendingRef.current || streamTruncatedRef.current)) return;
     const bytes = typeof data === 'string' ? data.length : data.byteLength;
@@ -355,7 +361,7 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
       // after this point.
       lastRawWriteAtRef.current = 0;
     }
-    terminalWriteQueueRef.current.push({ data, bytes, fullFrame, raw });
+    terminalWriteQueueRef.current.push({ data, bytes, fullFrame, raw, reset });
     terminalWriteQueuedBytesRef.current += bytes;
     drainTerminalWriteQueue();
   }, [beginResync, clearRawFlushTimer, clearResyncWatchdog, drainTerminalWriteQueue]);
@@ -866,17 +872,27 @@ export function TerminalView({ sessionName, ws, connected, transport, active = t
     const unsub = transport
       ? transport.onRawOutput(guardedRawWrite)
       : ws!.onTerminalRaw(sessionName, guardedRawWrite);
+    const unsubReplay = transport?.onRawReplay
+      ? transport.onRawReplay((data) => {
+          if (!activeRef.current || generation !== rawSubscriptionGenerationRef.current) return;
+          writeTerminal(data, true, true, true);
+        })
+      : ws?.onTerminalRawReplay?.(sessionName, (data) => {
+          if (!activeRef.current || generation !== rawSubscriptionGenerationRef.current) return;
+          writeTerminal(data, true, true, true);
+        });
     return () => {
       unsub();
+      unsubReplay?.();
       if (rawSubscriptionGenerationRef.current === generation) rawSubscriptionGenerationRef.current++;
       streamTruncatedRef.current = false;
       discardPendingRaw();
     };
-  }, [active, discardPendingRaw, enqueueRawWrite, ws, sessionName, transport]);
+  }, [active, discardPendingRaw, enqueueRawWrite, writeTerminal, ws, sessionName, transport]);
 
   // Handle terminal.stream_reset — reset xterm state so stale ANSI doesn't corrupt (Task 5.4)
   useEffect(() => {
-    if (transport || !ws || !active) return;
+    if (!ws || !active || typeof ws.onMessage !== 'function') return;
     const generation = ++controlSubscriptionGenerationRef.current;
     const unsub = ws.onMessage((msg) => {
       if (generation !== controlSubscriptionGenerationRef.current || !activeRef.current) return;

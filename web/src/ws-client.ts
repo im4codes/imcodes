@@ -124,6 +124,7 @@ function sessionIdForServerMessage(msg: ServerMessage): string | null {
     || msg.type === TIMELINE_MESSAGES.DETAIL) return msg.sessionName ?? null;
   if (msg.type === 'terminal.diff') return msg.diff.sessionName;
   if (msg.type === 'terminal.history') return msg.sessionName;
+  if (msg.type === 'terminal.raw_replay') return msg.sessionName;
   if (msg.type === 'terminal.stream_reset') return msg.session;
   if (msg.type === 'session.event' || msg.type === 'session.idle' || msg.type === 'session.notification' || msg.type === 'session.tool') return msg.session;
   if (msg.type === MSG_COMMAND_ACK || msg.type === MSG_COMMAND_FAILED) return msg.session;
@@ -206,6 +207,7 @@ export type ServerMessage =
   | ControlledNodeWorkerRefreshStatusMessage
   | { type: 'terminal.diff'; diff: TerminalDiff }
   | { type: 'terminal.history'; sessionName: string; content: string }
+  | { type: 'terminal.raw_replay'; sessionName: string; data: string; requestId?: string }
   | { type: typeof TERMINAL_CONTROL.STREAM_RESET; session: string; reason: string }
   | { type: typeof TERMINAL_CONTROL.RECOVERY_EXHAUSTED; session: string; reason: string }
   | { type: 'session.event'; event: string; session: string; state: string; reason?: SessionEventReason }
@@ -695,6 +697,8 @@ export class WsClient {
 
   /** Per-session callbacks for raw PTY binary frames. Supports multiple subscribers per session. */
   private _terminalRawHandlers = new Map<string, Set<(data: Uint8Array) => void>>();
+  /** Per-session callbacks for unicast raw PTY replay payloads (`terminal.raw_replay`). */
+  private _terminalRawReplayHandlers = new Map<string, Set<(data: Uint8Array) => void>>();
 
   /** Effective terminal subscription mode per session. Replayed on browser reconnect. */
   private terminalSubscriptions = new Map<string, boolean>();
@@ -837,6 +841,23 @@ export class WsClient {
       if (set) {
         set.delete(fn);
         if (set.size === 0) this._terminalRawHandlers.delete(sessionName);
+      }
+    };
+  }
+
+  /** Register a per-session callback for unicast raw PTY replay frames. Returns an unsubscribe function. */
+  onTerminalRawReplay(sessionName: string, fn: (data: Uint8Array) => void): () => void {
+    let handlers = this._terminalRawReplayHandlers.get(sessionName);
+    if (!handlers) {
+      handlers = new Set();
+      this._terminalRawReplayHandlers.set(sessionName, handlers);
+    }
+    handlers.add(fn);
+    return () => {
+      const set = this._terminalRawReplayHandlers.get(sessionName);
+      if (set) {
+        set.delete(fn);
+        if (set.size === 0) this._terminalRawReplayHandlers.delete(sessionName);
       }
     };
   }
@@ -2801,6 +2822,38 @@ export class WsClient {
         if (msg.type === TERMINAL_CONTROL.STREAM_RESET) {
           this.handleStreamReset(msg.session);
           this.dispatch(msg); // Let TerminalView know to reset terminal state
+          return;
+        }
+        if (msg.type === 'terminal.raw_replay') {
+          this.bumpDaemonLastSeenIfFromDaemon(msg);
+          const sessionName = typeof (msg as { sessionName?: unknown }).sessionName === 'string'
+            ? (msg as { sessionName: string }).sessionName
+            : '';
+          const b64 = typeof (msg as { data?: unknown }).data === 'string'
+            ? (msg as { data: string }).data
+            : '';
+          if (sessionName) {
+            let bytes = new Uint8Array(0);
+            if (b64) {
+              try {
+                const bin = atob(b64);
+                bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+              } catch {
+                bytes = new Uint8Array(0);
+              }
+            }
+            const handlers = this._terminalRawReplayHandlers.get(sessionName);
+            if (handlers) {
+              for (const handler of [...handlers]) {
+                try {
+                  handler(bytes);
+                } catch {
+                  // ignore handler errors
+                }
+              }
+            }
+          }
+          this.dispatch(msg);
           return;
         }
         // Audit fix (e940d73f-a8e / N4) — bump daemon-liveness clock

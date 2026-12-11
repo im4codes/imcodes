@@ -14,6 +14,7 @@ pub const MACHINE_TERMINAL_CAPABILITY: &str = "machine.terminal.v1";
 pub const MAX_CONCURRENT_TERMINALS: usize = 8;
 pub const PTY_HOST_DEFAULT_MAX_TERMINALS: usize = 64;
 pub const PTY_HOST_MAX_TERMINALS_CAP: usize = 512;
+const PTY_HOST_CMD_QUEUE_CAPACITY: usize = 256;
 const PTY_HOST_MAX_ID_LEN: usize = 256;
 const PTY_HOST_MAX_ARGS: usize = 64;
 const PTY_HOST_MAX_ARG_BYTES: usize = 4_096;
@@ -257,11 +258,22 @@ impl MachineTerminalManager {
         let clamped = max_sessions.clamp(1, PTY_HOST_MAX_TERMINALS_CAP);
         let total_limit = TERMINAL_OUTPUT_MAX_BUFFERED_BYTES_TOTAL
             .max(clamped.saturating_mul(256 * 1024));
-        let mut mgr = Self::with_limits(
+        Self::with_pty_host_limits(
+            clamped,
             TERMINAL_OUTPUT_MAX_BUFFERED_BYTES_PER_SESSION,
             total_limit,
             TERMINAL_BACKPRESSURE_WAIT_TIMEOUT,
-        );
+        )
+    }
+
+    pub fn with_pty_host_limits(
+        max_sessions: usize,
+        session_limit: usize,
+        total_limit: usize,
+        backpressure_timeout: Duration,
+    ) -> Self {
+        let clamped = max_sessions.clamp(1, PTY_HOST_MAX_TERMINALS_CAP);
+        let mut mgr = Self::with_limits(session_limit, total_limit, backpressure_timeout);
         mgr.max_sessions = clamped;
         mgr.allow_custom_launch = true;
         mgr
@@ -747,10 +759,23 @@ impl MachineTerminalManager {
             };
 
             if *cancel_open_rx.borrow() || !*auth_rx.borrow() {
+                let send_cancel_exit = manager.allow_custom_launch && *cancel_open_rx.borrow() && *auth_rx.borrow();
                 if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
                     *slot = SessionSlot::Closing;
                 }
                 let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
+                if send_cancel_exit {
+                    let exit_frame = json!({
+                        "type": "machine.terminal.exit",
+                        "terminalId": tid,
+                        "reason": "cancelled_during_open",
+                    });
+                    if let Some(ref pty_tx) = metered_sink {
+                        let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
+                    } else {
+                        let _ = outbound_tx.send(exit_frame);
+                    }
+                }
                 manager.sessions.lock().await.remove(&tid);
                 manager.tasks.lock().await.remove(&tid);
                 return;
@@ -767,11 +792,24 @@ impl MachineTerminalManager {
             {
                 let mut map = manager.sessions.lock().await;
                 if *cancel_open_rx.borrow() || !*auth_rx.borrow() || !map.contains_key(&tid) {
+                    let send_cancel_exit = manager.allow_custom_launch && *cancel_open_rx.borrow() && *auth_rx.borrow();
                     if let Some(slot) = map.get_mut(&tid) {
                         *slot = SessionSlot::Closing;
                     }
                     drop(map);
                     let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
+                    if send_cancel_exit {
+                        let exit_frame = json!({
+                            "type": "machine.terminal.exit",
+                            "terminalId": tid,
+                            "reason": "cancelled_during_open",
+                        });
+                        if let Some(ref pty_tx) = metered_sink {
+                            let _ = pty_tx.send(MeteredTerminalFrame::control(exit_frame));
+                        } else {
+                            let _ = outbound_tx.send(exit_frame);
+                        }
+                    }
                     manager.sessions.lock().await.remove(&tid);
                     manager.tasks.lock().await.remove(&tid);
                     return;
@@ -2658,12 +2696,22 @@ mod platform_pty {
 
 use platform_pty::{spawn as spawn_pty_session, PtyResizer};
 
-pub async fn run_pty_host_channel(
-    mut cmd_rx: mpsc::UnboundedReceiver<String>,
-    outbound_tx: mpsc::UnboundedSender<Value>,
-    max_sessions: usize,
+pub async fn run_pty_host_metered_channel(
+    manager: MachineTerminalManager,
+    mut cmd_rx: mpsc::Receiver<String>,
+    frame_tx: mpsc::UnboundedSender<MeteredTerminalFrame>,
+    outbound_buffered: Arc<AtomicUsize>,
 ) {
-    let manager = MachineTerminalManager::for_pty_host(max_sessions);
+    manager.bind_metered_sink(frame_tx.clone(), outbound_buffered);
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Value>();
+    let frame_tx_ctrl = frame_tx.clone();
+    let ctrl_fwd = tokio::spawn(async move {
+        while let Some(v) = ctrl_rx.recv().await {
+            if frame_tx_ctrl.send(MeteredTerminalFrame::control(v)).is_err() {
+                break;
+            }
+        }
+    });
     let (_auth_tx, auth_rx) = watch::channel(true);
 
     while let Some(raw_line) = cmd_rx.recv().await {
@@ -2675,7 +2723,7 @@ pub async fn run_pty_host_channel(
             Ok(v) => v,
             Err(_) => {
                 send_error(
-                    &outbound_tx,
+                    &ctrl_tx,
                     &auth_rx,
                     None,
                     None,
@@ -2692,7 +2740,7 @@ pub async fn run_pty_host_channel(
             .map(String::from);
         let Some(msg_type) = cmd.get("type").and_then(|v| v.as_str()).map(String::from) else {
             send_error(
-                &outbound_tx,
+                &ctrl_tx,
                 &auth_rx,
                 None,
                 req_id.as_deref(),
@@ -2706,21 +2754,58 @@ pub async fn run_pty_host_channel(
             if let Some(req) = req_id {
                 pong["requestId"] = json!(req);
             }
-            let _ = outbound_tx.send(pong);
+            let _ = ctrl_tx.send(pong);
             continue;
         }
         manager
-            .dispatch(&msg_type, cmd, outbound_tx.clone(), auth_rx.clone())
+            .dispatch(&msg_type, cmd, ctrl_tx.clone(), auth_rx.clone())
             .await;
     }
 
     let _ = manager.close_all("pty_host_eof").await;
-    drop(outbound_tx);
+    manager.clear_metered_sink();
+    drop(ctrl_tx);
+    let _ = ctrl_fwd.await;
+    drop(frame_tx);
+}
+
+#[cfg(test)]
+pub async fn run_pty_host_channel(
+    cmd_rx: mpsc::UnboundedReceiver<String>,
+    outbound_tx: mpsc::UnboundedSender<Value>,
+    max_sessions: usize,
+) {
+    let (bounded_tx, bounded_rx) = mpsc::channel::<String>(PTY_HOST_CMD_QUEUE_CAPACITY);
+    let fwd_cmd = tokio::spawn(async move {
+        let mut rx = cmd_rx;
+        while let Some(line) = rx.recv().await {
+            if bounded_tx.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
+    let fwd_out = tokio::spawn(async move {
+        while let Some(frame) = frame_rx.recv().await {
+            if outbound_tx.send(frame.payload).is_err() {
+                break;
+            }
+        }
+    });
+    let manager = MachineTerminalManager::for_pty_host(max_sessions);
+    let outbound_buffered = Arc::new(AtomicUsize::new(0));
+    run_pty_host_metered_channel(manager, bounded_rx, frame_tx, outbound_buffered).await;
+    let _ = fwd_cmd.await;
+    let _ = fwd_out.await;
 }
 
 pub async fn run_pty_host_stdio(max_sessions: usize) {
-    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<String>();
-    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<Value>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<String>(PTY_HOST_CMD_QUEUE_CAPACITY);
+    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
+    let manager = MachineTerminalManager::for_pty_host(max_sessions);
+    let manager_writer = manager.clone();
+    let outbound_buffered = Arc::new(AtomicUsize::new(0));
+    let outbound_buffered_writer = Arc::clone(&outbound_buffered);
 
     let _stdin_thread = std::thread::Builder::new()
         .name("imcodes-pty-host-stdin".to_string())
@@ -2734,7 +2819,7 @@ pub async fn run_pty_host_stdio(max_sessions: usize) {
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
                     Ok(_) => {
-                        if cmd_tx.send(std::mem::take(&mut line)).is_err() {
+                        if cmd_tx.blocking_send(std::mem::take(&mut line)).is_err() {
                             break;
                         }
                     }
@@ -2746,28 +2831,47 @@ pub async fn run_pty_host_stdio(max_sessions: usize) {
     let writer_handle = tokio::task::spawn_blocking(move || {
         let stdout = std::io::stdout();
         let mut out = std::io::BufWriter::new(stdout.lock());
-        while let Some(first) = outbound_rx.blocking_recv() {
-            if serde_json::to_writer(&mut out, &first).is_err()
-                || out.write_all(b"\n").is_err()
-            {
-                break;
+        while let Some(first) = frame_rx.blocking_recv() {
+            // Keep OutputPermits in `batch` alive across write_all + flush so
+            // TerminalOutboundGate bounds bytes until stdout actually flushes.
+            let mut batch = vec![first];
+            while let Ok(next) = frame_rx.try_recv() {
+                batch.push(next);
             }
-            while let Ok(next) = outbound_rx.try_recv() {
-                if serde_json::to_writer(&mut out, &next).is_err()
-                    || out.write_all(b"\n").is_err()
-                {
-                    let _ = out.flush();
-                    return;
+            let mut total_bytes = 0usize;
+            let mut write_ok = true;
+            for frame in &batch {
+                match serde_json::to_vec(&frame.payload) {
+                    Ok(encoded) => {
+                        total_bytes = total_bytes.saturating_add(encoded.len() + 1);
+                        outbound_buffered_writer.store(total_bytes, Ordering::Release);
+                        if out.write_all(&encoded).is_err() || out.write_all(b"\n").is_err() {
+                            write_ok = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        write_ok = false;
+                        break;
+                    }
                 }
             }
-            if out.flush().is_err() {
+            if write_ok && out.flush().is_err() {
+                write_ok = false;
+            }
+            outbound_buffered_writer.store(0, Ordering::Release);
+            drop(batch);
+            manager_writer.notify_ws_flushed();
+            if !write_ok {
                 break;
             }
         }
         let _ = out.flush();
+        outbound_buffered_writer.store(0, Ordering::Release);
+        manager_writer.notify_ws_flushed();
     });
 
-    run_pty_host_channel(cmd_rx, outbound_tx, max_sessions).await;
+    run_pty_host_metered_channel(manager, cmd_rx, frame_tx, outbound_buffered).await;
     let _ = writer_handle.await;
 }
 
@@ -3953,5 +4057,147 @@ mod tests {
 
         drop(cmd_tx);
         task.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_host_metered_backpressure_bounds_slow_consumer_while_keeping_other_session_controllable() {
+        let manager = MachineTerminalManager::with_pty_host_limits(
+            16,
+            2048,
+            4096,
+            Duration::from_millis(250),
+        );
+        let (cmd_tx, cmd_rx) = mpsc::channel(PTY_HOST_CMD_QUEUE_CAPACITY);
+        let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<MeteredTerminalFrame>();
+        let buffered = Arc::new(AtomicUsize::new(0));
+
+        let host_task = tokio::spawn(run_pty_host_metered_channel(
+            manager.clone(),
+            cmd_rx,
+            frame_tx,
+            Arc::clone(&buffered),
+        ));
+
+        // Open flood session A and idle control session B
+        cmd_tx
+            .send(
+                json!({
+                    "type": "machine.terminal.open",
+                    "terminalId": "flood-a",
+                    "requestId": "oa",
+                    "cols": 80,
+                    "rows": 24,
+                    "shell": "/bin/sh",
+                    "args": ["-i"],
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        cmd_tx
+            .send(
+                json!({
+                    "type": "machine.terminal.open",
+                    "terminalId": "ctrl-b",
+                    "requestId": "ob",
+                    "cols": 80,
+                    "rows": 24,
+                    "shell": "/bin/sh",
+                    "args": ["-i"],
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        let mut opened_a = false;
+        let mut opened_b = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(opened_a && opened_b) {
+            let frame = tokio::time::timeout_at(deadline, frame_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if frame.payload["type"] == "machine.terminal.opened" {
+                if frame.payload["terminalId"] == "flood-a" {
+                    opened_a = true;
+                } else if frame.payload["terminalId"] == "ctrl-b" {
+                    opened_b = true;
+                }
+            }
+        }
+
+        // Trigger a sustained burst in flood-a without draining frame_rx quickly
+        let cmd = "i=0; while [ $i -lt 500 ]; do printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n'; i=$((i+1)); done\n";
+        cmd_tx
+            .send(
+                json!({
+                    "type": "machine.terminal.input",
+                    "terminalId": "flood-a",
+                    "data": BASE64.encode(cmd.as_bytes()),
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        // Pause draining briefly (> backpressure wait timeout) while permits remain held!
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        // Session B can still be resized and closed cleanly even while flood-a hits backpressure
+        cmd_tx
+            .send(
+                json!({
+                    "type": "machine.terminal.resize",
+                    "terminalId": "ctrl-b",
+                    "cols": 100,
+                    "rows": 30,
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+        cmd_tx
+            .send(
+                json!({
+                    "type": "machine.terminal.close",
+                    "terminalId": "ctrl-b",
+                    "reason": "ctrl_close",
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+
+        let mut saw_a_backpressure = false;
+        let mut saw_b_exit = false;
+        let mut buffered_frames_for_a = 0usize;
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(saw_a_backpressure && saw_b_exit) {
+            let frame = tokio::time::timeout_at(drain_deadline, frame_rx.recv())
+                .await
+                .expect("timed out waiting for backpressure error and ctrl-b exit")
+                .expect("frame_rx closed");
+            if frame.payload["type"] == "machine.terminal.output" && frame.payload["terminalId"] == "flood-a" {
+                buffered_frames_for_a += 1;
+            } else if frame.payload["type"] == "machine.terminal.error"
+                && frame.payload["terminalId"] == "flood-a"
+                && frame.payload["code"] == "output_backpressure"
+            {
+                saw_a_backpressure = true;
+            } else if frame.payload["type"] == "machine.terminal.exit"
+                && frame.payload["terminalId"] == "ctrl-b"
+            {
+                saw_b_exit = true;
+            }
+        }
+        assert!(saw_a_backpressure);
+        assert!(saw_b_exit);
+        // Output for flood-a was bounded by session_limit (2048 bytes) instead of queuing all 500 lines
+        assert!(buffered_frames_for_a <= 8, "expected bounded output frames, got {buffered_frames_for_a}");
+
+        drop(cmd_tx);
+        host_task.await.unwrap();
     }
 }

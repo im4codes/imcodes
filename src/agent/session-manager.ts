@@ -160,7 +160,7 @@ import { registerMasterCompaction } from '../daemon/master-compaction-registry.j
 import type { DaemonTransportQueuesSnapshot } from '../util/daemon-status.js';
 import { imcodesStateDirEnv } from '../util/imcodes-state-dir.js';
 import { cleanupShellHistoryFile, isShellLikeAgentType, shellHistoryEnv } from './shell-history.js';
-import { rustPtyHost, usesRustPty } from '../daemon/rust-pty-host.js';
+import { getLiveSessionTerminalBackend, resolvePreferredShellBackend, rustPtyHost } from '../daemon/rust-pty-host.js';
 import { extractSessionSupervisionSnapshot } from '../../shared/supervision-config.js';
 import { beginCrossVendorHandoffState, isCrossVendorHandoffLaunchCurrent, normalizeCrossVendorHandoffConfig, type CrossVendorHandoffCutoff } from '../../shared/cross-vendor-handoff.js';
 import { buildCrossVendorHandoffPack, resolveCrossVendorHandoffPack, shouldCreateCrossVendorHandoff } from '../daemon/cross-vendor-handoff.js';
@@ -536,7 +536,9 @@ export async function stopProject(
           return;
         }
         if (rustPtyHost.hasSession(record.name)) throw new Error('rust pty session still exists after close');
-        if (!usesRustPty(record.agentType) && await sessionExists(record.name)) throw new Error('session still exists after kill');
+        if (getLiveSessionTerminalBackend(record.name, record) !== 'rust-pty' && await sessionExists(record.name)) {
+          throw new Error('session still exists after kill');
+        }
       },
       cleanupResources: async () => {
         const result = await releaseSessionResources(record);
@@ -705,7 +707,7 @@ export async function initOnStartup(): Promise<void> {
     const activeProcessOwners: SessionRecord[] = [];
     for (const record of storeSessions()) {
       if (record.runtimeType === RUNTIME_TYPES.TRANSPORT) continue;
-      const alive = usesRustPty(record.agentType)
+      const alive = getLiveSessionTerminalBackend(record.name, record) === 'rust-pty'
         ? rustPtyHost.isAlive(record.name)
         : await sessionExists(record.name);
       if (alive) activeProcessOwners.push(record);
@@ -927,11 +929,19 @@ export async function restoreFromStore(): Promise<void> {
       }
     }
 
-    const useRustPty = usesRustPty(s.agentType);
-    const isLiveSession = useRustPty ? rustPtyHost.isAlive(s.name) : live.includes(s.name);
+    const storedBackend = s.terminalBackend;
+    const isShellLike = isShellLikeAgentType(s.agentType);
+    const liveBackend = (storedBackend === 'rust-pty' || rustPtyHost.hasSession(s.name))
+      ? 'rust-pty'
+      : 'tmux';
+    const isLiveSession = liveBackend === 'rust-pty' ? rustPtyHost.isAlive(s.name) : live.includes(s.name);
     const paneAlive = isLiveSession
-      ? (useRustPty ? rustPtyHost.isAlive(s.name) : await isPaneAlive(s.name))
+      ? (liveBackend === 'rust-pty' ? rustPtyHost.isAlive(s.name) : await isPaneAlive(s.name))
       : false;
+    if (isLiveSession && liveBackend === 'tmux' && isShellLike && storedBackend === undefined) {
+      hydrated = { ...hydrated, terminalBackend: 'tmux' };
+      upsertSession(hydrated);
+    }
     logger.debug({ session: s.name, agentType: s.agentType, isLive: isLiveSession, paneAlive, ccSessionId: s.ccSessionId ?? null, watching: isWatching(s.name) }, 'restoreFromStore: processing main session');
 
     // Durable cwd errors are intentionally not auto-retried. They remain
@@ -1048,6 +1058,7 @@ export async function restoreFromStore(): Promise<void> {
       createdAt: Date.now(),
       updatedAt: Date.now(),
       ...(paneId ? { paneId } : {}),
+      ...(agentType === 'shell' || agentType === 'script' ? { terminalBackend: 'tmux' as const } : {}),
       ...(ccSessionId ? { ccSessionId } : {}),
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
     };
@@ -1110,7 +1121,7 @@ export async function restartSession(record: SessionRecord): Promise<boolean> {
   };
   upsertSession(updated);
 
-  if (usesRustPty(effectiveRecord.agentType) && rustPtyHost.hasSession(effectiveRecord.name)) {
+  if (rustPtyHost.hasSession(effectiveRecord.name)) {
     await rustPtyHost.closeSession(effectiveRecord.name, 'restart').catch(() => {});
   }
   try {
@@ -1214,7 +1225,10 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
 
   const hookCredential = mintHookCredential();
   const isShellLike = isShellLikeAgentType(effectiveRecord.agentType);
-  const useRustPty = usesRustPty(effectiveRecord.agentType);
+  const liveBackend = isShellLike
+    ? getLiveSessionTerminalBackend(record.name, effectiveRecord)
+    : 'tmux';
+  const useRustPty = liveBackend === 'rust-pty';
   const resourceSessionInstanceId = record.sessionInstanceId?.trim() || randomUUID();
   const resourceRuntimeEpoch = randomUUID();
   const mergedEnv: Record<string, string> = {
@@ -1252,6 +1266,7 @@ export async function respawnSession(record: SessionRecord): Promise<boolean> {
       sessionInstanceId: resourceSessionInstanceId,
       runtimeEpoch: resourceRuntimeEpoch,
       hookCredential,
+      ...(isShellLike ? { terminalBackend: 'rust-pty' as const } : {}),
       updatedAt: now,
     };
     upsertSession(updated);
@@ -6375,9 +6390,24 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
     await setupOpenCodePlugin(projectDir, name).catch((e) => logger.warn({ err: e }, 'OpenCode plugin setup failed'));
   }
 
-  const useRustPty = usesRustPty(agentType);
-  const exists = useRustPty ? rustPtyHost.isAlive(name) : await sessionExists(name);
   const storedBeforeLaunch = getSession(name);
+  const isShellAgent = isShellLikeAgentType(agentType);
+  let useRustPty = false;
+  let exists = false;
+  if (isShellAgent && (storedBeforeLaunch?.terminalBackend === 'rust-pty' || rustPtyHost.hasSession(name))) {
+    exists = rustPtyHost.isAlive(name);
+    useRustPty = exists ? true : resolvePreferredShellBackend() === 'rust-pty';
+  } else {
+    const tmuxAlive = await sessionExists(name);
+    if (tmuxAlive) {
+      exists = true;
+      useRustPty = false;
+    } else {
+      exists = false;
+      useRustPty = isShellAgent && resolvePreferredShellBackend() === 'rust-pty';
+    }
+  }
+  const activeBackend: 'rust-pty' | 'tmux' = useRustPty ? 'rust-pty' : 'tmux';
   const pendingHandoffOnRestart = !fresh && !isShellLikeAgentType(agentType) ? storedBeforeLaunch?.crossVendorHandoff?.pending : undefined;
   const resourceSessionInstanceId = storedBeforeLaunch?.sessionInstanceId ?? randomUUID();
   const resourceRuntimeEpoch = !exists ? randomUUID() : storedBeforeLaunch?.runtimeEpoch ?? randomUUID();
@@ -6589,6 +6619,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       createdAt: existing?.createdAt ?? Date.now(),
       updatedAt: Date.now(),
       paneId,
+      ...(isShellAgent ? { terminalBackend: activeBackend } : {}),
       ...(ccSessionId ? { ccSessionId } : {}),
       ...(codexSessionId ? { codexSessionId } : {}),
       ...(opencodeSessionId ? { opencodeSessionId } : {}),
@@ -6624,9 +6655,12 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       ...(launchedNativeAgentFence ? { nativeAgentLaunchFence: launchedNativeAgentFence } : {}),
     };
     try {
-      await registerTmuxSessionResource(record);
+      if (!useRustPty) await registerTmuxSessionResource(record);
     } catch (error) {
-      if (!exists) await killSession(name).catch(() => {});
+      if (!exists) {
+        if (useRustPty) await rustPtyHost.closeSession(name, 'resource_register_failed').catch(() => {});
+        else await killSession(name).catch(() => {});
+      }
       throw error;
     }
     upsertSession(markSessionLaunchIdentity(record));
@@ -6640,6 +6674,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
         runtimeEpoch: resourceRuntimeEpoch,
         ...(hookCredential ? { hookCredential } : {}),
         ...(paneId ? { paneId } : {}),
+        ...(isShellAgent ? { terminalBackend: activeBackend } : {}),
         ...(ccSessionId ? { ccSessionId } : {}),
         ...(codexSessionId ? { codexSessionId } : {}),
         ...(opencodeSessionId ? { opencodeSessionId } : {}),
@@ -6661,7 +6696,7 @@ export async function launchSession(opts: LaunchOpts): Promise<void> {
       };
       upsertSession(merged);
       const persistedRecord = getSession(name);
-      if (persistedRecord) await registerTmuxSessionResource(persistedRecord);
+      if (persistedRecord && !useRustPty) await registerTmuxSessionResource(persistedRecord);
       emitSessionPersist(merged, name);
     }
   }
