@@ -876,6 +876,108 @@ describe('dynamic model tier classification & cross-SDK recommendations', () => 
     expect(learnedOverride.tiers.economy).toBe('gemini-pro-orchestrator-argon');
   });
 
+  it('prefers AGY/Claude as executor and Codex as auditor across all 5 subscription & Brain combinations', () => {
+    const agyClassified = classifySdkModelTiers('agy-sdk', [
+      'gemini-4-neon-high',
+      'gemini-4-hydrogen-high',
+      'gemini-4-hydrogen-low',
+    ]);
+    const codexClassified = classifySdkModelTiers('codex-sdk', [
+      'gpt-6.2-astra',
+      'gpt-6.2-sol',
+      'gpt-6.1-terra',
+    ]);
+    const claudeClassified = classifySdkModelTiers('claude-code-sdk', [
+      'opus',
+      'sonnet',
+      'haiku',
+    ]);
+
+    const agySdk: ExecutionPoolSdkSummary = { provider: 'agy-sdk', providerFamily: 'google', loggedIn: true, ...agyClassified, source: 'live_catalog' };
+    const codexSdk: ExecutionPoolSdkSummary = { provider: 'codex-sdk', providerFamily: 'openai', loggedIn: true, ...codexClassified, source: 'live_catalog' };
+    const claudeSdk: ExecutionPoolSdkSummary = { provider: 'claude-code-sdk', providerFamily: 'anthropic', loggedIn: true, ...claudeClassified, source: 'live_catalog' };
+
+    // 1. Brain=agy-sdk + logged in agy-sdk & codex-sdk -> Executor agy-sdk/gemini-4-hydrogen-high, Auditor codex-sdk/gpt-6.2-sol, Economy agy-sdk/gemini-4-hydrogen-low
+    const case1 = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'agy-sdk', providerFamily: 'google', model: 'gemini-4-neon-high' },
+      availableSdks: [agySdk, codexSdk],
+    });
+    expect(case1.recommendedPresets[0]).toMatchObject({
+      id: 'balanced_cross_vendor',
+      primaryEntries: [
+        { provider: 'agy-sdk', model: 'gemini-4-hydrogen-high', role: 'executor', enabled: true },
+        { provider: 'codex-sdk', model: 'gpt-6.2-sol', role: 'auditor', enabled: true },
+      ],
+      economyEntries: [
+        { provider: 'agy-sdk', model: 'gemini-4-hydrogen-low', role: 'both', enabled: true },
+      ],
+    });
+
+    // 2. Brain=codex-sdk + logged in codex-sdk & agy-sdk -> Executor MUST still be agy-sdk/gemini-4-hydrogen-high, Auditor codex-sdk/gpt-6.2-sol
+    const case2 = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'codex-sdk', providerFamily: 'openai', model: 'gpt-6.2-astra' },
+      availableSdks: [codexSdk, agySdk],
+    });
+    expect(case2.currentBrain.provider).toBe('codex-sdk');
+    expect(case2.recommendedPresets[0]).toMatchObject({
+      id: 'balanced_cross_vendor',
+      primaryEntries: [
+        { provider: 'agy-sdk', model: 'gemini-4-hydrogen-high', role: 'executor', enabled: true },
+        { provider: 'codex-sdk', model: 'gpt-6.2-sol', role: 'auditor', enabled: true },
+      ],
+      economyEntries: [
+        { provider: 'agy-sdk', model: 'gemini-4-hydrogen-low', role: 'both', enabled: true },
+      ],
+    });
+
+    // 3. Brain=codex-sdk + logged in codex-sdk & claude-code-sdk -> Executor MUST be claude-code-sdk/sonnet, Auditor codex-sdk/gpt-6.2-sol
+    const case3 = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'codex-sdk', providerFamily: 'openai', model: 'gpt-6.2-astra' },
+      availableSdks: [codexSdk, claudeSdk],
+    });
+    expect(case3.recommendedPresets[0]).toMatchObject({
+      id: 'balanced_cross_vendor',
+      primaryEntries: [
+        { provider: 'claude-code-sdk', model: 'sonnet', role: 'executor', enabled: true },
+        { provider: 'codex-sdk', model: 'gpt-6.2-sol', role: 'auditor', enabled: true },
+      ],
+      economyEntries: [
+        { provider: 'claude-code-sdk', model: 'haiku', role: 'both', enabled: true },
+      ],
+    });
+
+    // 4. Brain=claude-code-sdk + logged in claude-code-sdk & agy-sdk & codex-sdk -> Executor claude-code-sdk/sonnet (matches Brain among preferred executors), Auditor codex-sdk/gpt-6.2-sol (preferred auditor over agy-sdk)
+    const case4 = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'claude-code-sdk', providerFamily: 'anthropic', model: 'opus' },
+      availableSdks: [claudeSdk, agySdk, codexSdk],
+    });
+    expect(case4.recommendedPresets[0]).toMatchObject({
+      id: 'balanced_cross_vendor',
+      primaryEntries: [
+        { provider: 'claude-code-sdk', model: 'sonnet', role: 'executor', enabled: true },
+        { provider: 'codex-sdk', model: 'gpt-6.2-sol', role: 'auditor', enabled: true },
+      ],
+      economyEntries: [
+        { provider: 'claude-code-sdk', model: 'haiku', role: 'both', enabled: true },
+      ],
+    });
+
+    // 5. Only codex-sdk logged in (no agy / claude subscription) -> Executor + Auditor both codex-sdk/gpt-6.2-sol, Economy gpt-6.1-terra
+    const case5 = buildExecutionPoolRecommendations({
+      currentBrain: { provider: 'codex-sdk', providerFamily: 'openai', model: 'gpt-6.2-astra' },
+      availableSdks: [codexSdk],
+    });
+    expect(case5.recommendedPresets[0]).toMatchObject({
+      id: 'same_vendor_balanced',
+      primaryEntries: [
+        { provider: 'codex-sdk', model: 'gpt-6.2-sol', role: 'both', enabled: true },
+      ],
+      economyEntries: [
+        { provider: 'codex-sdk', model: 'gpt-6.1-terra', role: 'both', enabled: true },
+      ],
+    });
+  });
+
   it('never guesses or drops completely unknown model names and applies learned knowledge once updated', () => {
     const unknownCatalog = ['claude-aurora-7', 'gpt-7-quasar', 'nova-x1'];
     const before = classifySdkModelTiers('claude-code-sdk', [...unknownCatalog, 'sonnet', 'haiku']);

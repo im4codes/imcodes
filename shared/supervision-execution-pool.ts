@@ -1372,9 +1372,34 @@ function sdkPreferenceScore(sdk: ExecutionPoolSdkSummary): number {
   return score;
 }
 
+function isPreferredExecutorSdk(sdk: Pick<ExecutionPoolSdkSummary, 'provider' | 'providerFamily'>): boolean {
+  return sdk.provider === AGY_SDK_PROVIDER_ID
+    || sdk.providerFamily === 'google'
+    || isClaudeCodeFamily(sdk.provider)
+    || sdk.providerFamily === 'anthropic';
+}
+
+function isPreferredAuditorSdk(sdk: Pick<ExecutionPoolSdkSummary, 'provider' | 'providerFamily'>): boolean {
+  return sdk.provider === 'codex-sdk'
+    || isCodexFamily(sdk.provider)
+    || sdk.providerFamily === 'openai';
+}
+
+function matchesBrainSdk(
+  sdk: ExecutionPoolSdkSummary,
+  brainProvider: string,
+  normalizedBrainProvider: string,
+  brainFamily: string,
+): boolean {
+  return sdk.provider === brainProvider
+    || normalizeModelTierKnowledgeProvider(sdk.provider) === normalizedBrainProvider
+    || sdk.providerFamily === brainFamily;
+}
+
 /**
  * Build execution pool preset recommendations from the current Brain SDK and all locally logged-in SDKs.
- * Recommends cross-vendor audit when >= 2 provider families are logged in, and automatically degrades
+ * Prefers AGY / Claude as Executor and Codex as cross-vendor Auditor (falling back to Codex as Executor
+ * only when neither AGY nor Claude is logged in with a primary-capable model), and automatically degrades
  * to same-vendor audit when only 1 SDK family is available.
  */
 export function buildExecutionPoolRecommendations(input: {
@@ -1396,7 +1421,7 @@ export function buildExecutionPoolRecommendations(input: {
     (sdk) => sdk.provider === input.currentBrain.provider || normalizeModelTierKnowledgeProvider(sdk.provider) === normalizedBrainProvider,
   ) ?? loggedInSdks.find((sdk) => sdk.providerFamily === brainFamily);
 
-  const primarySdk: ExecutionPoolSdkSummary = brainSdk ?? {
+  const currentBrainSummary: ExecutionPoolSdkSummary = brainSdk ?? {
     provider: input.currentBrain.provider,
     providerFamily: brainFamily,
     loggedIn: true,
@@ -1408,26 +1433,47 @@ export function buildExecutionPoolRecommendations(input: {
 
   const unknownModels: Array<{ provider: string; model: string }> = [];
   for (const sdk of input.availableSdks) {
-    if (!sdk.loggedIn && sdk.provider !== primarySdk.provider) continue;
+    if (!sdk.loggedIn && sdk.provider !== currentBrainSummary.provider) continue;
     for (const model of sdk.unknownModels) {
       unknownModels.push({ provider: sdk.provider, model });
     }
   }
   const needsModelResearch = unknownModels.length > 0;
 
-  const isEconomy = isModelEconomyTier(primarySdk.provider, input.currentBrain.model, primarySdk, learnedKnowledge);
-  const recommendedBrainModel = primarySdk.tiers.flagship ?? primarySdk.tiers.secondary;
+  const isEconomy = isModelEconomyTier(currentBrainSummary.provider, input.currentBrain.model, currentBrainSummary, learnedKnowledge);
+  const recommendedBrainModel = currentBrainSummary.tiers.flagship ?? currentBrainSummary.tiers.secondary;
   const brainModelHint = isEconomy && recommendedBrainModel && recommendedBrainModel !== input.currentBrain.model
     ? `Current Brain model (${input.currentBrain.model}) is economy-tier; consider switching Brain to ${recommendedBrainModel} for stronger planning and supervision.`
     : undefined;
 
+  const executorCandidates = loggedInSdks
+    .filter((sdk) => Boolean(sdk.tiers.secondary || sdk.tiers.flagship))
+    .sort((a, b) => {
+      const aPreferred = isPreferredExecutorSdk(a) ? 1 : 0;
+      const bPreferred = isPreferredExecutorSdk(b) ? 1 : 0;
+      if (aPreferred !== bPreferred) return bPreferred - aPreferred;
+      const aBrain = matchesBrainSdk(a, input.currentBrain.provider, normalizedBrainProvider, brainFamily) ? 1 : 0;
+      const bBrain = matchesBrainSdk(b, input.currentBrain.provider, normalizedBrainProvider, brainFamily) ? 1 : 0;
+      if (aBrain !== bBrain) return bBrain - aBrain;
+      return sdkPreferenceScore(b) - sdkPreferenceScore(a);
+    });
+  const primarySdk: ExecutionPoolSdkSummary = executorCandidates[0] ?? currentBrainSummary;
+
   const crossVendorCandidates = loggedInSdks
     .filter((sdk) => sdk.providerFamily !== primarySdk.providerFamily && Boolean(sdk.tiers.secondary || sdk.tiers.flagship))
-    .sort((a, b) => sdkPreferenceScore(b) - sdkPreferenceScore(a));
+    .sort((a, b) => {
+      const aPreferred = isPreferredAuditorSdk(a) ? 1 : 0;
+      const bPreferred = isPreferredAuditorSdk(b) ? 1 : 0;
+      if (aPreferred !== bPreferred) return bPreferred - aPreferred;
+      return sdkPreferenceScore(b) - sdkPreferenceScore(a);
+    });
 
   const primaryExecModel = primarySdk.tiers.secondary ?? primarySdk.tiers.flagship;
   const primaryFlagModel = primarySdk.tiers.flagship ?? primarySdk.tiers.secondary;
-  const economySdk = primarySdk.tiers.economy ? primarySdk : crossVendorCandidates.find((sdk) => Boolean(sdk.tiers.economy));
+  const economySdk = primarySdk.tiers.economy
+    ? primarySdk
+    : crossVendorCandidates.find((sdk) => Boolean(sdk.tiers.economy))
+      ?? (currentBrainSummary.tiers.economy ? currentBrainSummary : undefined);
   const economyEntries: ExecutionPoolRecommendationPresetEntry[] = economySdk?.tiers.economy
     ? [{ provider: economySdk.provider, model: economySdk.tiers.economy, role: 'both', enabled: true }]
     : [];
