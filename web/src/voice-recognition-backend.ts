@@ -72,6 +72,8 @@ export interface NativeSystemTts {
 
 export type NativePermissionStatus = {
   speechRecognition?: 'granted' | 'denied' | 'prompt' | 'prompt-with-rationale';
+  prompted?: boolean;
+  permissionPromptMs?: number;
 };
 
 export interface NativeRawPcmStartOptions {
@@ -81,8 +83,8 @@ export interface NativeRawPcmStartOptions {
 export interface NativeRawPcmCapture {
   checkPermissions?: () => Promise<NativePermissionStatus>;
   requestPermissions?: () => Promise<NativePermissionStatus>;
-  startRawPcmCapture: (options?: NativeRawPcmStartOptions) => Promise<{ owner?: number; captureToken?: string } | void>;
-  startRawPcmCaptureWithoutPrompt?: (options?: NativeRawPcmStartOptions) => Promise<{ owner?: number; captureToken?: string } | void>;
+  startRawPcmCapture: (options?: NativeRawPcmStartOptions) => Promise<{ owner?: number; captureToken?: string; permissionPromptMs?: number } | void>;
+  startRawPcmCaptureWithoutPrompt?: (options?: NativeRawPcmStartOptions) => Promise<{ owner?: number; captureToken?: string; permissionPromptMs?: number } | void>;
   stopRawPcmCapture: () => Promise<void>;
   addListener: (
     eventName: typeof STREAMING_SPEECH_RAW_PCM_EVENT,

@@ -378,6 +378,7 @@ function createPcAppSpeechRecognition(bridge: PcAppBridge): Omit<NativeSpeechRec
 interface CaptureOwner {
   id: number;
   retired: boolean;
+  latencyAttemptToken?: symbol;
   hotwords?: CompiledVoiceHotwords;
   scope?: VoiceHotwordsScopeSnapshot;
   hasAudioLevel?: boolean;
@@ -552,18 +553,30 @@ export interface VoiceStartupLatencyEntry {
   releaseGapMs: number | null;
 }
 
-const MAX_VOICE_LATENCY_RECORDS = 16;
-let _voiceLatencySeq = 0;
-let _lastVoiceCaptureReleasedAtMs: number | null = null;
-const _voiceStartupLatencyHistory: VoiceStartupLatencyEntry[] = [];
-let _activeVoiceLatencyAttempt: {
+interface VoiceLatencyAttempt {
+  token: symbol;
   pressAtMs: number;
   excludedPromptMs: number;
   hadPermissionPrompt: boolean;
+  promptExclusionApplied: boolean;
+  pendingPromptCount: number;
+  awaitingRemotePromptSettlement: boolean;
+  pendingFirstFrame: { backend: string; atMs: number } | null;
   recorded: boolean;
+  released: boolean;
   releaseGapMs: number | null;
   kind: 'first' | 'after_release';
-} | null = null;
+}
+
+const MAX_VOICE_LATENCY_RECORDS = 16;
+const MAX_ACTIVE_LATENCY_ATTEMPTS = 32;
+let _voiceLatencySeq = 0;
+let _lastVoiceCaptureReleasedAtMs: number | null = null;
+const _voiceStartupLatencyHistory: VoiceStartupLatencyEntry[] = [];
+const _voiceLatencyAttempts = new Map<symbol, VoiceLatencyAttempt>();
+let _primedLatencyAttemptToken: symbol | null = null;
+let _currentGestureLatencyToken: symbol | null = null;
+let _pendingRemoteStopAttemptToken: symbol | null = null;
 
 function nowMonotonicMs(): number {
   const perf = typeof globalThis !== 'undefined' ? (globalThis as { performance?: { now?: () => number } }).performance : undefined;
@@ -579,49 +592,113 @@ function publishVoiceStartupLatencySnapshot(): void {
   } catch { /* ignore read-only globals */ }
 }
 
-/** Mark the user-press timestamp on the JS monotonic clock (`performance.now()`) for startup-to-first-frame measurement. */
-export function markVoicePressTimestamp(nowMs = nowMonotonicMs()): void {
-  _activeVoiceLatencyAttempt = {
+function createVoiceLatencyAttempt(nowMs = nowMonotonicMs()): VoiceLatencyAttempt {
+  const token = Symbol('voice-latency-attempt');
+  const attempt: VoiceLatencyAttempt = {
+    token,
     pressAtMs: nowMs,
     excludedPromptMs: 0,
     hadPermissionPrompt: false,
+    promptExclusionApplied: false,
+    pendingPromptCount: 0,
+    awaitingRemotePromptSettlement: false,
+    pendingFirstFrame: null,
     recorded: false,
+    released: false,
     releaseGapMs: _lastVoiceCaptureReleasedAtMs !== null
       ? Math.max(0, Math.round((nowMs - _lastVoiceCaptureReleasedAtMs) * 100) / 100)
       : null,
     kind: _lastVoiceCaptureReleasedAtMs === null ? 'first' : 'after_release',
   };
+  _voiceLatencyAttempts.set(token, attempt);
+  if (_voiceLatencyAttempts.size > MAX_ACTIVE_LATENCY_ATTEMPTS) {
+    const oldestKey = _voiceLatencyAttempts.keys().next().value;
+    if (oldestKey !== undefined && oldestKey !== token) {
+      _voiceLatencyAttempts.delete(oldestKey);
+    }
+  }
+  return attempt;
 }
 
-function ensureVoicePressTimestampArmed(): void {
-  if (!_activeVoiceLatencyAttempt || _activeVoiceLatencyAttempt.recorded) {
-    markVoicePressTimestamp();
+/** Mark the user-press timestamp on the JS monotonic clock (`performance.now()`) for startup-to-first-frame measurement. */
+export function markVoicePressTimestamp(
+  nowMsOrOptions?: number | { nowMs?: number; keepIfPrimed?: boolean },
+): symbol {
+  const keepIfPrimed = typeof nowMsOrOptions === 'object' && nowMsOrOptions !== null
+    ? nowMsOrOptions.keepIfPrimed === true
+    : false;
+  const nowMs = typeof nowMsOrOptions === 'number'
+    ? nowMsOrOptions
+    : (nowMsOrOptions?.nowMs ?? nowMonotonicMs());
+  if (keepIfPrimed) {
+    const existingToken = _primedLatencyAttemptToken ?? _currentGestureLatencyToken;
+    const existing = existingToken ? _voiceLatencyAttempts.get(existingToken) : undefined;
+    if (existing && !existing.released) {
+      return existing.token;
+    }
+  }
+  const attempt = createVoiceLatencyAttempt(nowMs);
+  _currentGestureLatencyToken = attempt.token;
+  return attempt.token;
+}
+
+function claimLatencyAttemptTokenForPrime(): symbol {
+  const existingToken = _primedLatencyAttemptToken ?? _currentGestureLatencyToken;
+  const existing = existingToken ? _voiceLatencyAttempts.get(existingToken) : undefined;
+  if (existing && !existing.released) {
+    return existing.token;
+  }
+  const attempt = createVoiceLatencyAttempt();
+  _currentGestureLatencyToken = attempt.token;
+  return attempt.token;
+}
+
+function claimLatencyAttemptTokenForStart(): symbol {
+  const primedToken = _primedLatencyAttemptToken;
+  if (primedToken) {
+    _primedLatencyAttemptToken = null;
+    const primedAttempt = _voiceLatencyAttempts.get(primedToken);
+    if (primedAttempt && !primedAttempt.released) {
+      if (_currentGestureLatencyToken === primedToken) {
+        _currentGestureLatencyToken = null;
+      }
+      return primedToken;
+    }
+  }
+  const gestureToken = _currentGestureLatencyToken;
+  if (gestureToken) {
+    _currentGestureLatencyToken = null;
+    const gestureAttempt = _voiceLatencyAttempts.get(gestureToken);
+    if (gestureAttempt && !gestureAttempt.released) {
+      return gestureToken;
+    }
+  }
+  return createVoiceLatencyAttempt().token;
+}
+
+function cancelVoiceLatencyAttempt(attemptToken: symbol | undefined): void {
+  if (!attemptToken) return;
+  if (_primedLatencyAttemptToken === attemptToken) {
+    _primedLatencyAttemptToken = null;
+  }
+  if (_currentGestureLatencyToken === attemptToken) {
+    _currentGestureLatencyToken = null;
+  }
+  const attempt = _voiceLatencyAttempts.get(attemptToken);
+  if (attempt && !attempt.recorded) {
+    attempt.released = true;
+    _voiceLatencyAttempts.delete(attemptToken);
   }
 }
 
-function clearUnrecordedVoiceLatencyAttempt(): void {
-  if (_activeVoiceLatencyAttempt && !_activeVoiceLatencyAttempt.recorded) {
-    _activeVoiceLatencyAttempt = null;
-  }
-}
-
-function addVoiceStartupPromptExclusionMs(durationMs: number): void {
-  if (!_activeVoiceLatencyAttempt || _activeVoiceLatencyAttempt.recorded) return;
-  if (Number.isFinite(durationMs) && durationMs > 0) {
-    _activeVoiceLatencyAttempt.hadPermissionPrompt = true;
-    _activeVoiceLatencyAttempt.excludedPromptMs += durationMs;
-  }
-}
-
-function noteVoiceFirstValidAudioFrame(backend: string, extraPromptMs = 0): void {
-  const attempt = _activeVoiceLatencyAttempt;
-  if (!attempt || attempt.recorded) return;
+function finalizeVoiceLatencyAttempt(
+  attempt: VoiceLatencyAttempt,
+  backend: string,
+  firstFrameAtMs: number,
+): void {
+  if (attempt.recorded || attempt.released) return;
   attempt.recorded = true;
-  const firstFrameAtMs = nowMonotonicMs();
-  if (Number.isFinite(extraPromptMs) && extraPromptMs > 0) {
-    attempt.hadPermissionPrompt = true;
-    attempt.excludedPromptMs += extraPromptMs;
-  }
+  attempt.pendingFirstFrame = null;
   const startupMs = Math.max(0, Math.round((firstFrameAtMs - attempt.pressAtMs - attempt.excludedPromptMs) * 100) / 100);
   const entry: VoiceStartupLatencyEntry = {
     seq: ++_voiceLatencySeq,
@@ -644,9 +721,110 @@ function noteVoiceFirstValidAudioFrame(backend: string, extraPromptMs = 0): void
   );
 }
 
-function markVoiceCaptureReleasedNow(nowMs = nowMonotonicMs()): void {
+function beginVoicePermissionPromptCheck(attemptToken: symbol | undefined): void {
+  if (!attemptToken) return;
+  const attempt = _voiceLatencyAttempts.get(attemptToken);
+  if (!attempt || attempt.released || attempt.recorded) return;
+  attempt.pendingPromptCount += 1;
+}
+
+function settleVoicePermissionPromptCheck(
+  attemptToken: symbol | undefined,
+  durationMs: number,
+  didActualPrompt: boolean,
+): void {
+  if (!attemptToken) return;
+  const attempt = _voiceLatencyAttempts.get(attemptToken);
+  if (!attempt || attempt.released) return;
+  if (attempt.pendingPromptCount > 0) {
+    attempt.pendingPromptCount -= 1;
+  }
+  if (!attempt.recorded && didActualPrompt && Number.isFinite(durationMs) && durationMs > 0) {
+    attempt.hadPermissionPrompt = true;
+    if (!attempt.promptExclusionApplied) {
+      attempt.excludedPromptMs += durationMs;
+      attempt.promptExclusionApplied = true;
+    }
+  }
+  if (
+    !attempt.recorded
+    && !attempt.awaitingRemotePromptSettlement
+    && attempt.pendingPromptCount === 0
+    && attempt.pendingFirstFrame !== null
+  ) {
+    finalizeVoiceLatencyAttempt(attempt, attempt.pendingFirstFrame.backend, attempt.pendingFirstFrame.atMs);
+  }
+}
+
+function settleRemoteVoicePermissionPrompt(
+  attemptToken: symbol | undefined,
+  permissionPromptMs: number,
+): void {
+  if (!attemptToken) return;
+  const attempt = _voiceLatencyAttempts.get(attemptToken);
+  if (!attempt || attempt.released) return;
+  attempt.awaitingRemotePromptSettlement = false;
+  if (!attempt.recorded && Number.isFinite(permissionPromptMs) && permissionPromptMs > 0) {
+    attempt.hadPermissionPrompt = true;
+    if (!attempt.promptExclusionApplied) {
+      attempt.excludedPromptMs += permissionPromptMs;
+      attempt.promptExclusionApplied = true;
+    }
+  }
+  if (
+    !attempt.recorded
+    && attempt.pendingPromptCount === 0
+    && attempt.pendingFirstFrame !== null
+  ) {
+    finalizeVoiceLatencyAttempt(attempt, attempt.pendingFirstFrame.backend, attempt.pendingFirstFrame.atMs);
+  }
+}
+
+function noteVoiceFirstValidAudioFrame(
+  attemptToken: symbol | undefined,
+  backend: string,
+  info?: { extraPromptMs?: number; permissionPromptPending?: boolean },
+): void {
+  if (!attemptToken) return;
+  const attempt = _voiceLatencyAttempts.get(attemptToken);
+  if (!attempt || attempt.recorded || attempt.released) return;
+  const atMs = nowMonotonicMs();
+  const extraPromptMs = info?.extraPromptMs ?? 0;
+  if (Number.isFinite(extraPromptMs) && extraPromptMs > 0) {
+    attempt.hadPermissionPrompt = true;
+    if (!attempt.promptExclusionApplied) {
+      attempt.excludedPromptMs += extraPromptMs;
+      attempt.promptExclusionApplied = true;
+    }
+  }
+  if (info?.permissionPromptPending) {
+    attempt.awaitingRemotePromptSettlement = true;
+  }
+  if (attempt.pendingPromptCount > 0 || attempt.awaitingRemotePromptSettlement) {
+    if (!attempt.pendingFirstFrame) {
+      attempt.pendingFirstFrame = { backend, atMs };
+    }
+    return;
+  }
+  finalizeVoiceLatencyAttempt(attempt, backend, atMs);
+}
+
+function markVoiceCaptureReleasedForToken(
+  attemptToken: symbol | undefined,
+  nowMs = nowMonotonicMs(),
+): void {
+  if (!attemptToken) return;
+  const attempt = _voiceLatencyAttempts.get(attemptToken);
+  if (!attempt || attempt.released) return;
+  attempt.released = true;
+  _voiceLatencyAttempts.delete(attemptToken);
+  if (_primedLatencyAttemptToken === attemptToken) {
+    _primedLatencyAttemptToken = null;
+  }
+  if (_currentGestureLatencyToken === attemptToken) {
+    _currentGestureLatencyToken = null;
+  }
   _lastVoiceCaptureReleasedAtMs = nowMs;
-  clearUnrecordedVoiceLatencyAttempt();
 }
 
 export function getVoiceStartupLatencyHistory(): VoiceStartupLatencyEntry[] {
@@ -657,7 +835,10 @@ export function clearVoiceStartupLatencyHistory(): void {
   _voiceStartupLatencyHistory.length = 0;
   _voiceLatencySeq = 0;
   _lastVoiceCaptureReleasedAtMs = null;
-  _activeVoiceLatencyAttempt = null;
+  _voiceLatencyAttempts.clear();
+  _primedLatencyAttemptToken = null;
+  _currentGestureLatencyToken = null;
+  _pendingRemoteStopAttemptToken = null;
   publishVoiceStartupLatencySnapshot();
 }
 
@@ -981,6 +1162,7 @@ function recordPrimedOutcome(params: {
 interface EagerRemoteStartState {
   intent: number;
   scope: VoiceHotwordsScopeSnapshot;
+  latencyAttemptToken?: symbol;
   aborted: boolean;
   releasedToSend: boolean;
   captureStarted: boolean;
@@ -1077,6 +1259,7 @@ function cancelPendingEagerRemoteStart(eager: EagerRemoteStartState, abortEager:
   if (_pendingRemoteStart === eager) {
     _pendingRemoteStart = null;
   }
+  cancelVoiceLatencyAttempt(eager.latencyAttemptToken);
   cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
   if (eager.listeningNotified) {
     eager.listeningNotified = false;
@@ -1363,10 +1546,12 @@ function createCaptureOwner(
   onError?: (error: string) => void,
   hotwords?: CompiledVoiceHotwords,
   scope: VoiceHotwordsScopeSnapshot = getVoiceHotwordsScopeSnapshot(),
+  latencyAttemptToken?: symbol,
 ): CaptureOwner {
   return {
     id: ++_ownerSeq,
     retired: false,
+    ...(latencyAttemptToken ? { latencyAttemptToken } : {}),
     ...(hotwords ? { hotwords } : {}),
     scope,
     onResult,
@@ -1858,7 +2043,7 @@ async function attachSessionListeners(
         const backend = session.isPcApp
           ? 'local_pc_model'
           : (recognition === getPlatformFallbackSpeechRecognition() ? 'local_system' : 'local_builtin');
-        noteVoiceFirstValidAudioFrame(backend);
+        noteVoiceFirstValidAudioFrame(session.owner.latencyAttemptToken, backend);
       }
       recordOwnerAudioLevel(session.owner, level);
       _onLevel?.(level);
@@ -2397,8 +2582,10 @@ export async function ensureNativeMicPermissionForHold(): Promise<{ granted: boo
     if (typeof bridge.requestPermissions !== 'function') {
       return { granted: true, prompted: false };
     }
+    const permAttemptToken = _primedLatencyAttemptToken ?? _currentGestureLatencyToken ?? undefined;
     const promptStartMs = nowMonotonicMs();
-    let perms: NativePermissionStatus;
+    beginVoicePermissionPromptCheck(permAttemptToken);
+    let perms: NativePermissionStatus = {};
     try {
       perms = await withTimeout(
         bridge.requestPermissions(),
@@ -2406,7 +2593,14 @@ export async function ensureNativeMicPermissionForHold(): Promise<{ granted: boo
         'Permission request timed out',
       );
     } finally {
-      addVoiceStartupPromptExclusionMs(nowMonotonicMs() - promptStartMs);
+      const promptDurationMs =
+        typeof perms?.permissionPromptMs === 'number' && Number.isFinite(perms.permissionPromptMs) && perms.permissionPromptMs > 0
+          ? perms.permissionPromptMs
+          : Math.max(0, nowMonotonicMs() - promptStartMs);
+      const didPrompt = typeof bridge.checkPermissions === 'function'
+        ? perms?.prompted !== false
+        : (perms?.prompted === true || (typeof perms?.permissionPromptMs === 'number' && perms.permissionPromptMs > 0));
+      settleVoicePermissionPromptCheck(permAttemptToken, promptDurationMs, didPrompt);
     }
     const granted = perms?.speechRecognition === 'granted';
     if (granted) {
@@ -2609,8 +2803,10 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         }));
         const listenerPromise = attachSessionListeners(recognition, session, () => listenersArmed);
         listenerPromise.catch(() => {});
+        const permAttemptToken = session.owner.latencyAttemptToken;
         const promptStartMs = nowMonotonicMs();
-        let perms: NativePermissionStatus;
+        beginVoicePermissionPromptCheck(permAttemptToken);
+        let perms: NativePermissionStatus = {};
         try {
           perms = await withTimeout(
             recognition.requestPermissions(),
@@ -2618,7 +2814,16 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
             'Speech permission timed out',
           );
         } finally {
-          addVoiceStartupPromptExclusionMs(nowMonotonicMs() - promptStartMs);
+          const elapsedMs = Math.max(0, nowMonotonicMs() - promptStartMs);
+          const didPrompt =
+            perms?.prompted === true
+            || (typeof perms?.permissionPromptMs === 'number' && perms.permissionPromptMs > 0)
+            || (perms?.prompted !== false && elapsedMs >= 250);
+          const promptDurationMs =
+            typeof perms?.permissionPromptMs === 'number' && Number.isFinite(perms.permissionPromptMs) && perms.permissionPromptMs > 0
+              ? perms.permissionPromptMs
+              : elapsedMs;
+          settleVoicePermissionPromptCheck(permAttemptToken, promptDurationMs, didPrompt);
         }
         if (!isSessionStarting()) {
           session.retired = true;
@@ -2652,13 +2857,28 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
         let keepPrimaryListeners = true;
         const listenerPromise = attachSessionListeners(recognition, session, () => keepPrimaryListeners && listenersArmed);
         listenerPromise.catch(() => {});
+        const permAttemptToken = session.owner.latencyAttemptToken;
         const promptStartMs = nowMonotonicMs();
+        beginVoicePermissionPromptCheck(permAttemptToken);
+        let resolvedPerms: NativePermissionStatus = {};
         const permPromise = Promise.resolve(withTimeout(
           recognition.requestPermissions(),
           NATIVE_PERMISSION_TIMEOUT_MS,
           'Speech permission timed out',
-        )).finally(() => {
-          addVoiceStartupPromptExclusionMs(nowMonotonicMs() - promptStartMs);
+        )).then((permsRes) => {
+          resolvedPerms = permsRes;
+          return permsRes;
+        }).finally(() => {
+          const elapsedMs = Math.max(0, nowMonotonicMs() - promptStartMs);
+          const didPrompt =
+            resolvedPerms?.prompted === true
+            || (typeof resolvedPerms?.permissionPromptMs === 'number' && resolvedPerms.permissionPromptMs > 0)
+            || (resolvedPerms?.prompted !== false && elapsedMs >= 250);
+          const promptDurationMs =
+            typeof resolvedPerms?.permissionPromptMs === 'number' && Number.isFinite(resolvedPerms.permissionPromptMs) && resolvedPerms.permissionPromptMs > 0
+              ? resolvedPerms.permissionPromptMs
+              : elapsedMs;
+          settleVoicePermissionPromptCheck(permAttemptToken, promptDurationMs, didPrompt);
         });
         const [perms, available] = await Promise.all([
           permPromise,
@@ -2777,8 +2997,11 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
           if (session.primed) {
             throw new SilentSpeculativeAbortError();
           }
+          const permAttemptToken = session.owner.latencyAttemptToken;
+          const hasCheckPermissions = typeof (target as NativeSpeechRecognition & { checkPermissions?: () => Promise<NativePermissionStatus> }).checkPermissions === 'function';
           const promptStartMs = nowMonotonicMs();
-          let perms: NativePermissionStatus;
+          beginVoicePermissionPromptCheck(permAttemptToken);
+          let perms: NativePermissionStatus = {};
           try {
             perms = await withTimeout(
               target.requestPermissions(),
@@ -2786,7 +3009,14 @@ async function startListeningInternal(session: NativeSession): Promise<boolean> 
               'Speech permission timed out',
             );
           } finally {
-            addVoiceStartupPromptExclusionMs(nowMonotonicMs() - promptStartMs);
+            const promptDurationMs =
+              typeof perms?.permissionPromptMs === 'number' && Number.isFinite(perms.permissionPromptMs) && perms.permissionPromptMs > 0
+                ? perms.permissionPromptMs
+                : Math.max(0, nowMonotonicMs() - promptStartMs);
+            const didPrompt = hasCheckPermissions
+              ? perms?.prompted !== false
+              : (perms?.prompted === true || (typeof perms?.permissionPromptMs === 'number' && perms.permissionPromptMs > 0));
+            settleVoicePermissionPromptCheck(permAttemptToken, promptDurationMs, didPrompt);
           }
           if (!isSessionStarting()) {
             throw new SilentSpeculativeAbortError();
@@ -3176,7 +3406,7 @@ async function startWebLevelMeter(generation: number): Promise<void> {
       const rms = Math.sqrt(sum / data.length);
       const level = Math.min(1, rms * 3);
       if (level > 0) {
-        noteVoiceFirstValidAudioFrame('local_web');
+        noteVoiceFirstValidAudioFrame(_webSession?.generation === generation ? _webSession.owner.latencyAttemptToken : undefined, 'local_web');
       }
       if (_webSession?.generation === generation) {
         recordOwnerAudioLevel(_webSession.owner, level);
@@ -3497,6 +3727,7 @@ export function primeWebGesture(options?: {
   deferAudioPause?: boolean;
   projectKey?: VoiceHotwordProjectInput;
   interruptPendingStop?: boolean;
+  latencyAttemptToken?: symbol;
 }): boolean {
   if (isNative() || !isAvailable() || !getWebSpeechCtor()) return false;
   if (_webSession && _webSession.primed && !_webSession.retired && !_webSession.ended) {
@@ -3505,7 +3736,7 @@ export function primeWebGesture(options?: {
   forceAbortPreviousForFreshStart({ preservePrimed: true });
   const noop = () => {};
   const { compiledHotwords, context } = captureHotwordsSessionContext(options);
-  const primedOwner = createCaptureOwner(noop, noop, noop, compiledHotwords);
+  const primedOwner = createCaptureOwner(noop, noop, noop, compiledHotwords, context.scope, options?.latencyAttemptToken);
   claimActiveOwner(primedOwner);
   return startWebListening(primedOwner, {
     primed: true,
@@ -3542,7 +3773,11 @@ function isActivePlaybackToPreserveOnPrime(): boolean {
   return getTtsState().status === 'speaking';
 }
 
-function primeNativeGesture(options?: { deferAudioPause?: boolean; projectKey?: VoiceHotwordProjectInput }): boolean {
+function primeNativeGesture(options?: {
+  deferAudioPause?: boolean;
+  projectKey?: VoiceHotwordProjectInput;
+  latencyAttemptToken?: symbol;
+}): boolean {
   if (!isNative() || !isAvailable()) return false;
   if (_nativeSession && _nativeSession.primed && !_nativeSession.retired && !_nativeSession.aborted) {
     return true;
@@ -3568,7 +3803,7 @@ function primeNativeGesture(options?: { deferAudioPause?: boolean; projectKey?: 
   _primedOutcome = null;
   const noop = () => {};
   const { compiledHotwords, context } = captureHotwordsSessionContext(options);
-  const primedOwner = createCaptureOwner(noop, noop, noop, compiledHotwords, context.scope);
+  const primedOwner = createCaptureOwner(noop, noop, noop, compiledHotwords, context.scope, options?.latencyAttemptToken);
   claimActiveOwner(primedOwner);
   const generation = ++_generation;
   const session: NativeSession = {
@@ -3757,10 +3992,11 @@ export function primeVoiceGesture(options?: {
   interruptPendingStop?: boolean;
 }): boolean {
   if (!isAvailable()) return false;
-  ensureVoicePressTimestampArmed();
+  const attemptToken = claimLatencyAttemptTokenForPrime();
   const deferAudioPause = options?.deferAudioPause === true;
   const preservePlayback = deferAudioPause && isActivePlaybackToPreserveOnPrime();
   forceAbortPreviousForFreshStart({ preservePrimed: true });
+  let started = false;
   if (hasOnlinePrimaryRemoteProvider()) {
     const canStartRemotePrimeNow = (preserving: boolean): boolean => {
       if (preserving) return hasGrantedWebAudioCapture();
@@ -3769,29 +4005,49 @@ export function primeVoiceGesture(options?: {
     const buildRemotePrimeOpts = (preserving: boolean) => ({
       ...(preserving ? { captureMode: 'web_only' as const } : {}),
       ...(deferAudioPause ? { shouldPreservePlaybackOnPrime: isActivePlaybackToPreserveOnPrime } : {}),
-      onValidAudioFrame: (info: { backend: 'remote_native_raw_pcm' | 'remote_web_audio'; permissionPromptMs?: number }) => {
-        noteVoiceFirstValidAudioFrame(info.backend, info.permissionPromptMs ?? 0);
+      onValidAudioFrame: (info: {
+        backend: 'remote_native_raw_pcm' | 'remote_web_audio';
+        permissionPromptMs?: number;
+        permissionPromptPending?: boolean;
+      }) => {
+        noteVoiceFirstValidAudioFrame(attemptToken, info.backend, {
+          extraPromptMs: info.permissionPromptMs ?? 0,
+          permissionPromptPending: info.permissionPromptPending,
+        });
+      },
+      onPermissionPromptSettled: (info: {
+        backend: 'remote_native_raw_pcm' | 'remote_web_audio';
+        permissionPromptMs: number;
+      }) => {
+        settleRemoteVoicePermissionPrompt(attemptToken, info.permissionPromptMs);
       },
     });
     if (!canStartRemotePrimeNow(preservePlayback)) {
       return false;
     }
     cancelPendingDeferredRemotePrime();
-    return primeRemoteVoiceCapture(buildRemotePrimeOpts(preservePlayback));
-  }
-  if (isPcAppNativeSpeech()) return false;
-  if (isNative()) {
+    started = primeRemoteVoiceCapture(buildRemotePrimeOpts(preservePlayback));
+  } else if (isPcAppNativeSpeech()) {
+    return false;
+  } else if (isNative()) {
     if (preservePlayback) {
       return false;
     }
-    return primeNativeGesture(options);
+    started = primeNativeGesture({ ...options, latencyAttemptToken: attemptToken });
+  } else {
+    started = primeWebGesture({ ...options, latencyAttemptToken: attemptToken });
   }
-  return primeWebGesture(options);
+  if (started) {
+    _primedLatencyAttemptToken = attemptToken;
+  } else if (_primedLatencyAttemptToken === attemptToken) {
+    _primedLatencyAttemptToken = null;
+  }
+  return started;
 }
 
 /** Silently abort an un-adopted Web, native, or remote gesture prime (e.g. short tap / scroll). */
 export function cancelVoiceGesturePrime(): void {
-  clearUnrecordedVoiceLatencyAttempt();
+  cancelVoiceLatencyAttempt(_primedLatencyAttemptToken ?? _currentGestureLatencyToken ?? undefined);
   cancelPendingDeferredRemotePrime();
   cancelRemoteVoiceCapturePrime();
   if (isNative()) {
@@ -4063,7 +4319,7 @@ function beginNativeSessionAbort(
         abortTimer = null;
       }
       if (session && _nativeSession === session) _nativeSession = null;
-      markVoiceCaptureReleasedNow();
+      markVoiceCaptureReleasedForToken(session?.owner.latencyAttemptToken);
     }
   })();
 
@@ -4149,7 +4405,7 @@ function stopWebListening(abort = false): Promise<void> {
     try { rec.abort?.(); } catch {
       try { rec.stop?.(); } catch { /* already ended */ }
     }
-    markVoiceCaptureReleasedNow();
+    markVoiceCaptureReleasedForToken(owner?.latencyAttemptToken);
     return Promise.resolve();
   }
   // Do not restart listening or start the level meter if capture starts while draining,
@@ -4167,7 +4423,7 @@ function stopWebListening(abort = false): Promise<void> {
       finished = true;
       clearTimeout(timer);
       if (_webDrainCancel === cancelDrain) _webDrainCancel = null;
-      markVoiceCaptureReleasedNow();
+      markVoiceCaptureReleasedForToken(owner?.latencyAttemptToken);
       finalizeWebSessionOutcome(session, reason, abort);
       resolve();
     };
@@ -4215,17 +4471,18 @@ function beginPendingRemoteStop(
   const work = (async () => {
     if (handle.micReleased) {
       void handle.micReleased.then(() => {
-        markVoiceCaptureReleasedNow();
+        markVoiceCaptureReleasedForToken(owner.latencyAttemptToken);
       });
     }
     await handle.stop(abort);
     if (abort) {
       await waitForAbortMicRelease();
     }
-    markVoiceCaptureReleasedNow();
+    markVoiceCaptureReleasedForToken(owner.latencyAttemptToken);
     if (!abortedStop && owner.pendingPreReadyWait) await owner.pendingPreReadyWait;
     if (!abortedStop && owner.pendingFallback) await owner.pendingFallback.promise;
   })();
+  _pendingRemoteStopAttemptToken = owner.latencyAttemptToken ?? null;
   let stopping!: Promise<void>;
   stopping = (abort
     ? withTimeout(work, NATIVE_ABORT_DRAIN_MS, 'Remote voice abort timed out').catch(() => {})
@@ -4241,6 +4498,7 @@ function beginPendingRemoteStop(
       if (_pendingRemoteStop === stopping) {
         _pendingRemoteStop = null;
         _pendingRemoteStopAbort = null;
+        _pendingRemoteStopAttemptToken = null;
       }
     });
   _pendingRemoteStop = stopping;
@@ -4279,7 +4537,7 @@ export async function startListening(
   }
 
   _lastError = null;
-  ensureVoicePressTimestampArmed();
+  const attemptToken = claimLatencyAttemptTokenForStart();
   const startIntent = ++_intentSeq;
   _latestStartIntent = startIntent;
   forceAbortPreviousForFreshStart({ preservePrimed: true });
@@ -4338,6 +4596,7 @@ export async function startListening(
         }
         setRemoteVoiceFallbackNotice(route.reason);
         if (!isLocalAvailable()) {
+          cancelVoiceLatencyAttempt(attemptToken);
           if (_intentSeq === startIntent) setActiveVoiceService(null);
           const msg = route.reason;
           _lastError = msg;
@@ -4360,12 +4619,14 @@ export async function startListening(
           undefined,
           undefined,
           startFreshEpoch,
+          attemptToken,
         );
       }
       const initialPcm = entryPrimeToken
         ? await drainRemoteVoiceCapturePrimePcm(entryPrimeToken)
         : new Int16Array(0);
       if (isStartIntentSuperseded(startIntent, startFreshEpoch, sessionCtx.scope)) {
+        cancelVoiceLatencyAttempt(attemptToken);
         if (
           startIntent === _latestStartIntent
           && startFreshEpoch === _freshStartEpoch
@@ -4395,6 +4656,7 @@ export async function startListening(
         undefined,
         undefined,
         startFreshEpoch,
+        attemptToken,
       );
     }
 
@@ -4414,6 +4676,7 @@ export async function startListening(
     const eager: EagerRemoteStartState = {
       intent: startIntent,
       scope: sessionCtx.scope,
+      latencyAttemptToken: attemptToken,
       aborted: false,
       releasedToSend: false,
       captureStarted: false,
@@ -4468,7 +4731,13 @@ export async function startListening(
           _onLevel?.(lvl);
         },
         onValidAudioFrame: (info) => {
-          noteVoiceFirstValidAudioFrame(info.backend, info.permissionPromptMs ?? 0);
+          noteVoiceFirstValidAudioFrame(attemptToken, info.backend, {
+            extraPromptMs: info.permissionPromptMs ?? 0,
+            permissionPromptPending: info.permissionPromptPending,
+          });
+        },
+        onPermissionPromptSettled: (info) => {
+          settleRemoteVoicePermissionPrompt(attemptToken, info.permissionPromptMs);
         },
         onError: (reason, isPermissionDenied) => {
           if (eager.aborted) return;
@@ -4495,6 +4764,7 @@ export async function startListening(
       });
     const finalizeAbortedEagerBeforeRoute = (): false => {
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+      cancelVoiceLatencyAttempt(eager.latencyAttemptToken);
       cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
       if (eager.listeningNotified) {
         eager.listeningNotified = false;
@@ -4567,6 +4837,7 @@ export async function startListening(
         : null;
     if (fatalPrimeBeforeRoute) {
       if (_pendingRemoteStart === eager) _pendingRemoteStart = null;
+      cancelVoiceLatencyAttempt(eager.latencyAttemptToken);
       cancelRemoteVoiceCapturePrime(eager.primeOwnerToken);
       if (eager.listeningNotified) {
         eager.listeningNotified = false;
@@ -4593,7 +4864,7 @@ export async function startListening(
 
     if (route.route === 'remote') {
       setActiveVoiceService(buildRemoteActiveService(route.provider));
-      const owner = createCaptureOwner(onResult, onListeningChange, onError, compiledHotwords, sessionCtx.scope);
+      const owner = createCaptureOwner(onResult, onListeningChange, onError, compiledHotwords, sessionCtx.scope, attemptToken);
       let resolvePreReadyWait!: () => void;
       owner.pendingPreReadyWait = new Promise<void>((res) => {
         resolvePreReadyWait = res;
@@ -4685,6 +4956,7 @@ export async function startListening(
               }
             : undefined,
           startFreshEpoch,
+          owner.latencyAttemptToken,
         ));
         const handoff = {
           promise: Promise.race([work, cancelled]),
@@ -4785,7 +5057,13 @@ export async function startListening(
             }
           },
           onValidAudioFrame: (info) => {
-            noteVoiceFirstValidAudioFrame(info.backend, info.permissionPromptMs ?? 0);
+            noteVoiceFirstValidAudioFrame(attemptToken, info.backend, {
+              extraPromptMs: info.permissionPromptMs ?? 0,
+              permissionPromptPending: info.permissionPromptPending,
+            });
+          },
+          onPermissionPromptSettled: (info) => {
+            settleRemoteVoicePermissionPrompt(attemptToken, info.permissionPromptMs);
           },
           onCaptureStarted: (handle) => {
             if (_pendingRemoteAbort === abortCtrl) {
@@ -5074,6 +5352,7 @@ export async function startListening(
         undefined,
         undefined,
         startFreshEpoch,
+        attemptToken,
       );
     }
 
@@ -5197,6 +5476,7 @@ export async function startListening(
       undefined,
       undefined,
       startFreshEpoch,
+      attemptToken,
     );
   }
 
@@ -5220,6 +5500,7 @@ export async function startListening(
     undefined,
     undefined,
     startFreshEpoch,
+    attemptToken,
   );
 }
 
@@ -5316,6 +5597,7 @@ async function startLocalListening(
     onLocalOwnerAttached?: () => void;
   },
   freshEpoch = _freshStartEpoch,
+  attemptToken = claimLatencyAttemptTokenForStart(),
 ): Promise<boolean> {
   if (handoffSignal?.aborted) return false;
   const effectiveScope = sessionCtx?.scope ?? getVoiceHotwordsScopeSnapshot();
@@ -5381,7 +5663,7 @@ async function startLocalListening(
         return false;
       }
     }
-    const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope);
+    const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope, attemptToken);
     if (preFallbackText) {
       owner.preFallbackText = preFallbackText;
       owner.fallbackReason = fallbackReason;
@@ -5394,6 +5676,9 @@ async function startLocalListening(
     if (_webSession && _webSession.primed && !_webSession.retired && !_webSession.ended && _webSession.generation === _generation) {
       const session = _webSession;
       session.primed = false;
+      if (session.owner.latencyAttemptToken) {
+        owner.latencyAttemptToken = session.owner.latencyAttemptToken;
+      }
       session.owner = owner;
       syncTtsVoiceSuppression();
       if (session.deferAudioPause) {
@@ -5491,7 +5776,7 @@ async function startLocalListening(
     return false;
   }
 
-  const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope);
+  const owner = createCaptureOwner(onResult, onListeningChange, onError, hotwords, effectiveScope, attemptToken);
   if (preFallbackText) {
     owner.preFallbackText = preFallbackText;
     owner.fallbackReason = fallbackReason;
@@ -5511,6 +5796,9 @@ async function startLocalListening(
 
   if (adoptable) {
     adoptable.primed = false;
+    if (adoptable.owner.latencyAttemptToken) {
+      owner.latencyAttemptToken = adoptable.owner.latencyAttemptToken;
+    }
     adoptable.owner = owner;
     syncTtsVoiceSuppression();
     adoptable.isFallback = Boolean(adoptable.isFallback || isFallback);
@@ -5624,7 +5912,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
       finishRemoteVoiceCapturePrime(activePendingRemote.primeOwnerToken),
       activePendingRemote.activeHandle?.stopCapture?.() ?? Promise.resolve(),
     ]);
-    markVoiceCaptureReleasedNow();
+    markVoiceCaptureReleasedForToken(activePendingRemote.latencyAttemptToken);
     if (!_activeRemoteSession) {
       await donePromise;
       return;
@@ -5646,6 +5934,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
   }
 
   if (_pendingRemoteAbort) {
+    const releaseToken = activePendingRemote?.latencyAttemptToken ?? _activeOwner?.latencyAttemptToken;
     const ctrl = _pendingRemoteAbort;
     _pendingRemoteAbort = null;
     _generation++;
@@ -5656,7 +5945,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
       activePendingRemote?.activeHandle?.stop(true) ?? Promise.resolve(),
       awaitPendingRemoteNativeMicRelease().catch(() => {}),
     ]);
-    markVoiceCaptureReleasedNow();
+    markVoiceCaptureReleasedForToken(releaseToken);
     return;
   }
   if (_activeRemoteSession) {
@@ -5672,12 +5961,13 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     return;
   }
   if (_pendingRemoteStop) {
+    const releaseToken = _pendingRemoteStopAttemptToken ?? _activeOwner?.latencyAttemptToken;
     if (abort) {
       _pendingRemoteStopAbort?.();
     }
     await _pendingRemoteStop;
     await awaitPendingRemoteNativeMicRelease().catch(() => {});
-    markVoiceCaptureReleasedNow();
+    markVoiceCaptureReleasedForToken(releaseToken);
     return;
   }
   if (
@@ -5692,7 +5982,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
       activePendingRemote.activeHandle?.stop(true) ?? Promise.resolve(),
       awaitPendingRemoteNativeMicRelease().catch(() => {}),
     ]);
-    markVoiceCaptureReleasedNow();
+    markVoiceCaptureReleasedForToken(activePendingRemote.latencyAttemptToken);
     return;
   }
 
@@ -5903,7 +6193,7 @@ export async function stopListening(options?: StopListeningOptions): Promise<voi
     await stopPromise;
   } finally {
     clearPendingStopIfCurrent(stopPromise);
-    markVoiceCaptureReleasedNow();
+    markVoiceCaptureReleasedForToken(session?.owner.latencyAttemptToken ?? owner?.latencyAttemptToken);
   }
 }
 

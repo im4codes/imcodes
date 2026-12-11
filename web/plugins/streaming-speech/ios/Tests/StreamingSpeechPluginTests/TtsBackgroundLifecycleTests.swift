@@ -628,4 +628,91 @@ final class TtsBackgroundLifecycleTests: XCTestCase {
         XCTAssertEqual(second?.releaseGapMs ?? -1, 200.0, accuracy: 0.01)
         XCTAssertEqual(metrics.snapshotRecords().count, 2)
     }
+
+    func testAudioCaptureTeardownPolicyProtectsTtsDuringAsrDecoderDrainAndIsolatesOwners() {
+        // ASR stop() #1 already released hardware (activeMainOwner -> 0 -> sessionOwner = .tts when TTS started),
+        // even though coordinator.hasActiveCapture is still true while ASR final decoder worker drains.
+        // Repeated stop() passes capturedAsrOwner=0 -> MUST NOT deactivate active TTS.
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+                capturedAsrOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false
+            )
+        )
+        // Stale ASR owner 1 cannot tear down newer ASR owner 2 or raw PCM owner 3.
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+                capturedAsrOwner: 1,
+                sessionOwner: .asr(2),
+                activeAsrTapOwner: 2,
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false
+            )
+        )
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+                capturedAsrOwner: 1,
+                sessionOwner: .rawPcm(3),
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 3,
+                isRawPcmCaptureActive: true,
+                hasPendingRawPcmStart: false
+            )
+        )
+        // Matching active ASR owner DOES stop & deactivate audio hardware immediately.
+        XCTAssertTrue(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+                capturedAsrOwner: 2,
+                sessionOwner: .asr(2),
+                activeAsrTapOwner: 2,
+                activeRawPcmTapOwner: nil,
+                isRawPcmCaptureActive: false,
+                hasPendingRawPcmStart: false
+            )
+        )
+        // Idle RawPCM stop(owner=0) MUST NOT disturb active TTS or ASR, and only stops when sessionOwner == .none & idle.
+        XCTAssertFalse(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 0,
+                sessionOwner: .tts,
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: nil,
+                hasPendingRawPcmStart: false
+            )
+        )
+        XCTAssertTrue(
+            AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+                capturedRawPcmOwner: 4,
+                sessionOwner: .rawPcm(4),
+                activeAsrTapOwner: nil,
+                activeRawPcmTapOwner: 4,
+                hasPendingRawPcmStart: false
+            )
+        )
+    }
+
+    func testVoiceCaptureStartupMetricsIsolatesEpochsAgainstStaleReleaseAndCancel() {
+        let metrics = VoiceCaptureStartupMetrics()
+        metrics.beginAttempt(epoch: 1, now: 10.0)
+        metrics.beginAttempt(epoch: 2, now: 20.0)
+
+        // Stale epoch 1 callbacks arriving after epoch 2 started MUST be ignored.
+        metrics.excludePermissionPrompt(durationSeconds: 3.0, epoch: 1)
+        XCTAssertNil(metrics.noteTapSamples([0.5], backend: "asr", epoch: 1, now: 20.01))
+        metrics.markCaptureReleased(epoch: 1, now: 20.02)
+        metrics.cancelAttempt(epoch: 1)
+
+        // Epoch 2 remains active and records cleanly with zero contamination from epoch 1.
+        let rec = metrics.noteTapSamples([0.2, -0.2], backend: "raw_pcm", epoch: 2, now: 20.05)
+        XCTAssertEqual(rec?.seq, 1)
+        XCTAssertEqual(rec?.backend, "raw_pcm")
+        XCTAssertEqual(rec?.hadPermissionPrompt, false)
+        XCTAssertEqual(rec?.excludedPromptMs ?? -1, 0.0, accuracy: 0.01)
+        XCTAssertEqual(rec?.startupMs ?? -1, 50.0, accuracy: 0.01)
+    }
 }

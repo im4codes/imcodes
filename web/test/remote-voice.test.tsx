@@ -9547,4 +9547,245 @@ describe('Phase 2 Shared Remote Voice Recognition', () => {
       vi.useRealTimers();
     }
   });
+
+  it('counterexample (Round 1 P0 #1 & #3): tears down hanging pending native prime immediately without awaiting start, awaits cancelUnstartedPrime before micReleased, deduplicates prime-to-adopt latency, reconciles frame-before-Ack prompt, and prevents stale drain from clobbering newer press', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-11T10:35:00.000Z'));
+    VoiceInput.clearVoiceStartupLatencyHistory();
+    const prevStartRaw = streamingBridge.startRawPcmCapture;
+    const prevStopRaw = streamingBridge.stopRawPcmCapture;
+    const prevStartWithoutPrompt = streamingBridge.startRawPcmCaptureWithoutPrompt;
+    try {
+      const fakeAudio = setupFakeWebAudio({ sampleRate: 16_000 });
+      vi.stubGlobal('Capacitor', {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      });
+      resetRemoteVoiceClientForTesting({
+        primaryDeviceId: 'm3-raw',
+        fetchedAt: Date.now(),
+        providers: [{
+          deviceId: 'm3-raw',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+      apiMocks.fetchRemoteVoiceProviders.mockResolvedValue({
+        providers: [{
+          deviceId: 'm3-raw',
+          displayName: 'M3',
+          model: 'qwen3-1.7b',
+          modelLabel: 'Qwen3-ASR 1.7B',
+          ready: true,
+          busy: false,
+          shareScope: 'account',
+          providerKind: 'pc_app',
+          isOwnDevice: true,
+        }],
+      });
+
+      // A: Hanging unadopted native prime -> finishRemoteVoiceCapturePrime calls stopRawPcmCapture immediately
+      // without waiting 10s on micPromise, and late start resolution never falls back to web audio.
+      markNativeRawPcmPermissionKnownGranted(true);
+      let resolveHangingPrime1!: (v: unknown) => void;
+      let stopCalls = 0;
+      const startHanging1 = vi.fn(() => new Promise((res) => { resolveHangingPrime1 = res; }));
+      const stopImmediate = vi.fn(async () => { stopCalls += 1; });
+      streamingBridge.startRawPcmCapture = startHanging1;
+      streamingBridge.stopRawPcmCapture = stopImmediate;
+      expect(primeRemoteVoiceCapture({ allowPrompt: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(startHanging1).toHaveBeenCalledTimes(1);
+
+      let finish1Done = false;
+      const finish1P = finishRemoteVoiceCapturePrime().then(() => { finish1Done = true; });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(stopCalls).toBe(1);
+      expect(finish1Done).toBe(true);
+      resolveHangingPrime1({ owner: 1 });
+      await finish1P;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stopCalls).toBe(1);
+      expect(fakeAudio.getUserMedia).not.toHaveBeenCalled();
+
+      // B: Hanging adopted native prime -> stop(false) calls stopRawPcmCapture immediately without waiting on start,
+      // and cancelUnstartedPrime awaits deferred stopRawPcmCapture before settling micReleased.
+      let resolveStop2!: () => void;
+      let resolveHangingStart2!: (v: unknown) => void;
+      const stopDeferred2 = vi.fn(() => new Promise<void>((res) => { resolveStop2 = res; }));
+      const startHanging2 = vi.fn(() => new Promise((res) => { resolveHangingStart2 = res; }));
+      streamingBridge.startRawPcmCapture = startHanging2;
+      streamingBridge.stopRawPcmCapture = stopDeferred2;
+      FakeWebSocket.instances.length = 0;
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementation(() => new Promise(() => {}));
+
+      const primeToken2 = Symbol('prime-b');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: primeToken2 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(startHanging2).toHaveBeenCalledTimes(1);
+
+      let handle2: any = null;
+      const session2P = startRemoteVoiceSession({
+        targetDeviceId: 'm3-raw',
+        primeOwnerToken: primeToken2,
+        readyTimeoutMs: 5_000,
+        onResult: vi.fn(),
+        onSessionCreated: (h) => { handle2 = h; },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handle2).not.toBeNull();
+
+      let mic2Released = false;
+      void handle2.micReleased?.then(() => { mic2Released = true; });
+      const stop2P = handle2.stopCapture();
+      await vi.advanceTimersByTimeAsync(10);
+      // stopRawPcmCapture dispatched immediately despite hanging startRawPcmCapture, AND micReleased waits on stopRawPcmCapture!
+      expect(stopDeferred2).toHaveBeenCalledTimes(1);
+      expect(mic2Released).toBe(false);
+      resolveStop2();
+      await stop2P;
+      expect(mic2Released).toBe(true);
+      await handle2.stop(true);
+      resolveHangingStart2({ owner: 2 });
+      await session2P;
+
+      // Also test activePrimeRef (audio arrived while startRawPcmCapture is still hanging) -> stopCapture tears down immediately!
+      let resolveStop3!: () => void;
+      let resolveHangingStart3!: (v: unknown) => void;
+      let tok3: string | undefined;
+      const stopDeferred3 = vi.fn(() => new Promise<void>((res) => { resolveStop3 = res; }));
+      const startHanging3 = vi.fn((opts?: { captureToken?: string }) => {
+        tok3 = opts?.captureToken;
+        return new Promise((res) => { resolveHangingStart3 = res; });
+      });
+      streamingBridge.startRawPcmCapture = startHanging3;
+      streamingBridge.stopRawPcmCapture = stopDeferred3;
+      const primeToken3 = Symbol('prime-c');
+      expect(primeRemoteVoiceCapture({ allowPrompt: true, ownerToken: primeToken3 })).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([30, -30])),
+        level: 0.2,
+        owner: 3,
+        captureToken: tok3,
+      });
+      let handle3: any = null;
+      const session3P = startRemoteVoiceSession({
+        targetDeviceId: 'm3-raw',
+        primeOwnerToken: primeToken3,
+        readyTimeoutMs: 5_000,
+        onResult: vi.fn(),
+        onSessionCreated: (h) => { handle3 = h; },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      const stop3P = handle3.stopCapture();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(stopDeferred3).toHaveBeenCalledTimes(1);
+      resolveStop3();
+      await stop3P;
+      await handle3.stop(true);
+      resolveHangingStart3({ owner: 3 });
+      await session3P;
+
+      // C: P0 #3 Prime -> adopt preserves original pointerdown pressAtMs + single latency entry even if frame arrives before adopt,
+      // handles non-zero frame before startRawPcmCapture ACK (excluding prompt), and stale drain NEVER clobbers newer press.
+      markNativeRawPcmPermissionKnownGranted(false);
+      let resolveStartAck!: (v: unknown) => void;
+      let tokC: string | undefined;
+      let stopC = 0;
+      streamingBridge.startRawPcmCapture = vi.fn((opts?: { captureToken?: string }) => {
+        tokC = opts?.captureToken;
+        return new Promise((res) => { resolveStartAck = res; });
+      });
+      streamingBridge.stopRawPcmCapture = vi.fn(async () => { stopC += 1; });
+      apiMocks.fetchRemoteVoiceWsTicket.mockImplementation(() => new Promise(() => {}));
+
+      VoiceInput.markVoicePressTimestamp();
+      expect(VoiceInput.primeVoiceGesture()).toBe(false); // permission not known granted on pointerdown -> no prompt
+      await vi.advanceTimersByTimeAsync(50);
+      const startCP = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(20);
+      // Prompt took 1200ms, user tapped Allow, first frame fired BEFORE startRawPcmCapture ACK resolved!
+      await vi.advanceTimersByTimeAsync(1_200);
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([80, -80])),
+        level: 0.3,
+        owner: 4,
+        captureToken: tokC,
+      });
+      expect(VoiceInput.getVoiceStartupLatencyHistory()).toEqual([]);
+      resolveStartAck({ owner: 4, captureToken: tokC, permissionPromptMs: 1_200 });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // Additional frame arrives after ACK -> still only 1 entry recorded with 1200ms prompt excluded!
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([90, -90])),
+        level: 0.4,
+        owner: 4,
+        captureToken: tokC,
+      });
+      const histC = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(histC).toHaveLength(1);
+      expect(histC[0]!.hadPermissionPrompt).toBe(true);
+      expect(histC[0]!.excludedPromptMs).toBe(1_200);
+      expect(histC[0]!.startupMs).toBeGreaterThanOrEqual(65);
+      expect(histC[0]!.startupMs).toBeLessThan(120);
+
+      // Start deferred drain on C while immediately pressing D -> stale C drain completing MUST NOT wipe D!
+      let resolveSlowStopC!: () => void;
+      streamingBridge.stopRawPcmCapture = vi.fn(() => new Promise<void>((res) => { resolveSlowStopC = res; }));
+      const stopCP = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(10);
+
+      // New press D begins BEFORE C's stopRawPcmCapture resolves!
+      let tokD: string | undefined;
+      streamingBridge.startRawPcmCapture = vi.fn(async (opts?: { captureToken?: string }) => {
+        tokD = opts?.captureToken;
+        return { owner: 5, captureToken: tokD };
+      });
+      streamingBridge.stopRawPcmCapture = vi.fn(async () => {});
+      VoiceInput.markVoicePressTimestamp();
+      const startDP = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(20);
+      // Old C drain finishes late right now!
+      resolveSlowStopC();
+      await stopCP;
+      await startCP;
+
+      // D emits first valid frame at +35ms -> D MUST still record cleanly!
+      await vi.advanceTimersByTimeAsync(35);
+      streamingBridge.listeners.rawPcmChunk?.({
+        pcmBase64: encodeInt16PcmToBase64(new Int16Array([120, -120])),
+        level: 0.5,
+        owner: 5,
+        captureToken: tokD,
+      });
+      const histD = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(histD).toHaveLength(2);
+      expect(histD[1]!.backend).toBe('remote_native_raw_pcm');
+      expect(histD[1]!.hadPermissionPrompt).toBe(false);
+      await VoiceInput.stopListening({ abort: true });
+      await startDP;
+    } finally {
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      cancelRemoteVoiceCapturePrime();
+      clearPendingRemoteNativeMicRelease();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      resetRemoteVoiceClientForTesting();
+      if (prevStartRaw === undefined) delete (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture;
+      else (streamingBridge as { startRawPcmCapture?: unknown }).startRawPcmCapture = prevStartRaw;
+      if (prevStopRaw === undefined) delete (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture;
+      else (streamingBridge as { stopRawPcmCapture?: unknown }).stopRawPcmCapture = prevStopRaw;
+      if (prevStartWithoutPrompt === undefined) delete (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt;
+      else (streamingBridge as { startRawPcmCaptureWithoutPrompt?: unknown }).startRawPcmCaptureWithoutPrompt = prevStartWithoutPrompt;
+      vi.useRealTimers();
+    }
+  });
 });

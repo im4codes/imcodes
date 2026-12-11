@@ -216,11 +216,47 @@ let firstRec = startupMetrics.noteTapSamples([0, 0.01, -0.02], backend: "raw_pcm
 require(firstRec?.seq == 1 && firstRec?.kind == .first, "first valid non-zero frame must record .first")
 require(abs((firstRec?.startupMs ?? 0) - 100.0) < 0.01, "permission prompt duration must be excluded")
 require(startupMetrics.noteTapSamples([0.05], backend: "raw_pcm", now: 102.70) == nil, "subsequent frames in same recording must short-circuit")
-startupMetrics.markCaptureReleased(now: 105.0)
-startupMetrics.beginAttempt(now: 105.25)
-let secondRec = startupMetrics.noteTapSamples([0.02], backend: "raw_pcm", now: 105.33)
+startupMetrics.markCaptureReleased(epoch: 1, now: 105.0)
+startupMetrics.beginAttempt(epoch: 2, now: 105.25)
+startupMetrics.markCaptureReleased(epoch: 1, now: 105.30) // stale epoch 1 release must NOT clear epoch 2
+startupMetrics.cancelAttempt(epoch: 1) // stale epoch 1 cancel must NOT clear epoch 2
+let secondRec = startupMetrics.noteTapSamples([0.02], backend: "raw_pcm", epoch: 2, now: 105.33)
 require(secondRec?.seq == 2 && secondRec?.kind == .afterRelease, "post-release capture must record .afterRelease")
 require(abs((secondRec?.releaseGapMs ?? 0) - 250.0) < 0.01, "releaseGapMs must track gap from prior full release")
+
+// 9. AudioCaptureTeardownPolicy distinguishes active audio ownership from draining decoder sessions.
+require(
+    !AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+        capturedAsrOwner: 0,
+        sessionOwner: .tts,
+        activeAsrTapOwner: nil,
+        activeRawPcmTapOwner: nil,
+        isRawPcmCaptureActive: false,
+        hasPendingRawPcmStart: false
+    ),
+    "repeated ASR stop while decoder drains must not tear down active TTS"
+)
+require(
+    AudioCaptureTeardownPolicy.shouldStopCaptureAudioForAsr(
+        capturedAsrOwner: 2,
+        sessionOwner: .asr(2),
+        activeAsrTapOwner: 2,
+        activeRawPcmTapOwner: nil,
+        isRawPcmCaptureActive: false,
+        hasPendingRawPcmStart: false
+    ),
+    "matching ASR hardware owner must tear down immediately"
+)
+require(
+    !AudioCaptureTeardownPolicy.shouldStopCaptureAudioForRawPcm(
+        capturedRawPcmOwner: 0,
+        sessionOwner: .tts,
+        activeAsrTapOwner: nil,
+        activeRawPcmTapOwner: nil,
+        hasPendingRawPcmStart: false
+    ),
+    "idle raw PCM stop must not tear down active TTS"
+)
 
 print("IOS_BACKGROUND_TTS_SWIFT:PASS")
 `,

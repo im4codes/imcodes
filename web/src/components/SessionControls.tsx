@@ -9772,7 +9772,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     setInlineVoiceLevel(0);
     setVoiceModelLoading(false);
     setInlineVoicePermissionTarget(null);
-    readVoiceInputMethod<() => void>('markVoicePressTimestamp')?.();
+    readVoiceInputMethod<(opts?: { keepIfPrimed?: boolean }) => void>('markVoicePressTimestamp')?.({ keepIfPrimed: true });
     primeVoiceInputGesture({
       deferAudioPause: false,
       projectKey: resolvedVoiceHotwordProjectKey,
@@ -11173,7 +11173,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     applyComposerVoiceTouchLock(divRef.current, true);
     try { divRef.current?.blur(); } catch { /* ignore */ }
     try { window.getSelection()?.removeAllRanges(); } catch { /* ignore */ }
-    readVoiceInputMethod<() => void>('markVoicePressTimestamp')?.();
+    readVoiceInputMethod<(opts?: { keepIfPrimed?: boolean }) => void>('markVoicePressTimestamp')?.({ keepIfPrimed: true });
     triggerVoiceHoldHaptic('medium', 20);
 
     // Defer setPointerCapture until hold actually activates so normal taps and scrolling stay interference-free.

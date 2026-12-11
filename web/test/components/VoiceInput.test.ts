@@ -5077,4 +5077,73 @@ describe('Web Mobile final drain', () => {
       (globalThis as any).Capacitor = origCap;
     }
   });
+
+  it('counterexample (Round 1 P0 #3): avoids false prompt exclusion when already granted, preserves pressAtMs across prime keepIfPrimed, and prevents stale drain from clearing a newer press', async () => {
+    const origCap = (globalThis as any).Capacitor;
+    try {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-11T10:40:00.000Z'));
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      (globalThis as any).Capacitor = {
+        getPlatform: () => 'ios',
+        isNativePlatform: () => true,
+        isPluginAvailable: (name: string) => name === 'StreamingSpeech',
+      };
+      VoiceInput.setVoiceRecognitionEngine('builtin');
+      streamingApi.available.mockResolvedValue({ available: true });
+      streamingApi.checkPermissions.mockResolvedValue({ speechRecognition: 'granted' });
+      streamingApi.requestPermissions.mockResolvedValue({ speechRecognition: 'granted', prompted: false });
+      streamingApi.start.mockResolvedValue({});
+      streamingApi.stop.mockResolvedValue(undefined);
+
+      // 1. Cold first press when OS already granted permission: checkPermissions/requestPermissions resolves with prompted=false -> hadPermissionPrompt=false!
+      VoiceInput.markVoicePressTimestamp();
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      await vi.advanceTimersByTimeAsync(25);
+      listeners.audioLevel?.({ level: 0.3 });
+      const coldHistory = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(coldHistory).toHaveLength(1);
+      expect(coldHistory[0]!.hadPermissionPrompt).toBe(false);
+      expect(coldHistory[0]!.excludedPromptMs).toBe(0);
+      await VoiceInput.stopListening();
+
+      // 2. Composer hold prime at t0 -> markVoicePressTimestamp({ keepIfPrimed: true }) at t0+140 -> startListening keeps t0!
+      await vi.advanceTimersByTimeAsync(100);
+      await VoiceInput.prewarm({ requestPermission: false, forceRefresh: true });
+      VoiceInput.markVoicePressTimestamp();
+      expect(VoiceInput.primeVoiceGesture({ deferAudioPause: true })).toBe(true);
+      await vi.advanceTimersByTimeAsync(140);
+      VoiceInput.markVoicePressTimestamp({ keepIfPrimed: true });
+      await expect(VoiceInput.startListening(vi.fn())).resolves.toBe(true);
+      await vi.advanceTimersByTimeAsync(20);
+      listeners.audioLevel?.({ level: 0.4 });
+      const primeHistory = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(primeHistory).toHaveLength(2);
+      expect(primeHistory[1]!.startupMs).toBeGreaterThanOrEqual(155);
+
+      // 3. Slow stop on Session 2 finishes AFTER Session 3 already pressed -> Session 3 must still record cleanly!
+      const slowStop2 = deferred<void>();
+      streamingApi.stop.mockImplementationOnce(() => slowStop2.promise);
+      const stop2P = VoiceInput.stopListening({ abort: false });
+      await vi.advanceTimersByTimeAsync(5);
+
+      VoiceInput.markVoicePressTimestamp();
+      const start3P = VoiceInput.startListening(vi.fn());
+      await vi.advanceTimersByTimeAsync(1);
+      slowStop2.resolve();
+      await stop2P;
+      await expect(start3P).resolves.toBe(true);
+      await vi.advanceTimersByTimeAsync(30);
+      listeners.audioLevel?.({ level: 0.5 });
+      const finalHistory = VoiceInput.getVoiceStartupLatencyHistory();
+      expect(finalHistory).toHaveLength(3);
+      expect(finalHistory[2]!.backend).toBe('local_builtin');
+    } finally {
+      vi.useRealTimers();
+      VoiceInput.clearVoiceStartupLatencyHistory();
+      await VoiceInput.stopListening({ abort: true }).catch(() => {});
+      vi.restoreAllMocks();
+      (globalThis as any).Capacitor = origCap;
+    }
+  });
 });
