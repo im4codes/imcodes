@@ -686,7 +686,13 @@ import {
   shouldResetSelectedServer,
   shouldShowInitialConnectingGate,
 } from './server-selection.js';
-import { clearServerTabState, readLastRememberedServerId, readServerSession, writeServerSession } from './server-tab-state.js';
+import {
+  clearServerTabState,
+  readLastRememberedServerId,
+  readServerSession,
+  sharedServerSessionMemoryKey,
+  writeServerSession,
+} from './server-tab-state.js';
 import { installNativeAppResumeRefresh, scheduleDeferredResumeTask } from './app-resume-refresh.js';
 import { resumeDirectFileTransfers } from './direct-file-transfer.js';
 import { isImeComposingKeyEvent } from './ime-keyboard.js';
@@ -7267,14 +7273,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       sessionSnapshotServerRef.current = selectedServerId;
       return;
     }
-    if (!selectedServerId || selectedShareTarget || sharedHashRestorePending) return;
+    if (!selectedServerId || sharedHashRestorePending) return;
+    if (selectedShareTarget && selectedShareTarget.kind !== 'server') return;
     if (!activeSession || rememberIntentRef.current !== activeSession) return;
     const isIncogActive = isIncognitoMainSessionName(selectedServerId, activeSession);
     if (isIncogActive) {
       incognitoActiveSessionByServerRef.current.set(selectedServerId, activeSession);
       return;
     }
-    writeServerSession(selectedServerId, activeSession);
+    const targetStorageServerId = selectedShareTarget?.kind === 'server'
+      ? sharedServerSessionMemoryKey(selectedServerId)
+      : selectedServerId;
+    writeServerSession(targetStorageServerId, activeSession);
   }, [activeSession, isIncognitoMainSessionName, selectedServerId, selectedShareTarget, sharedHashRestorePending]);
 
   /**
@@ -8540,9 +8550,26 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       for (const subSession of opened.subSessions) {
         if (subSession.activeDispatchId) openedDispatchIds.set(subSession.sessionName, subSession.activeDispatchId);
       }
-      if (opened.server.id !== selectedServerIdRef.current) {
+      const leavingServerId = selectedServerIdRef.current;
+      if (opened.server.id !== leavingServerId) {
+        const currentSession = activeSessionRef.current;
+        if (leavingServerId && currentSession && rememberIntentRef.current === currentSession) {
+          const isCurrentIncog = isIncognitoTimelineSession(leavingServerId, currentSession)
+            || sessionsRef.current.some((s) => s.name === currentSession && s.incognito === true)
+            || (incognitoMainSessionsByServerRef.current.get(leavingServerId)?.some((s) => s.name === currentSession) ?? false);
+          if (isCurrentIncog) {
+            incognitoActiveSessionByServerRef.current.set(leavingServerId, currentSession);
+          } else if (!selectedShareTarget) {
+            writeServerSession(leavingServerId, currentSession);
+          } else if (selectedShareTarget.kind === 'server') {
+            writeServerSession(sharedServerSessionMemoryKey(leavingServerId), currentSession);
+          }
+        }
         resetServerScopedOverlaysAndTargets();
-        setOpenSubIds(new Set());
+        openSubPersistenceSessionRef.current = null;
+        openSubPersistenceServerRef.current = null;
+        openSubIdsRef.current = new Set();
+        setOpenSubIdsRaw(new Set());
         setRetainedOpenSubIds(new Set());
         setMaximizedSubIds(new Set());
         chatScrollFnsRef.current.clear();
@@ -8616,6 +8643,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
 
       const openedTarget = opened.target;
       const preferredSessionName = preferredSession;
+      const rememberedSharedSession = openedTarget.kind === 'server'
+        && !preferredSessionName
+        && !options?.openSubSessionId
+        ? readServerSession(sharedServerSessionMemoryKey(opened.server.id))
+        : null;
       const activeFromTarget = preferredSessionName
         && mappedSessions.some((session) => session.name === preferredSessionName)
         ? preferredSessionName
@@ -8628,7 +8660,10 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
                 ? parentName
                 : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
             })()
-          : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
+          : rememberedSharedSession
+            && mappedSessions.some((session) => session.name === rememberedSharedSession && isNavigableMainSession(session))
+            ? rememberedSharedSession
+            : (mappedSessions.find(isNavigableMainSession)?.name ?? null);
       safeCriticalLocalStorageSetItem('rcc_server', opened.server.id, { preferredServerId: opened.server.id });
       safeCriticalLocalStorageSetItem('rcc_server_name', opened.server.name, { preferredServerId: opened.server.id });
       if (activeFromTarget) {
@@ -8636,9 +8671,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       } else {
         localStorage.removeItem('rcc_session');
       }
-      // A shared target is not a choice of the owner's own tab on any of their
-      // servers: never remember it, and never let it block a later restore.
-      setActiveSession(activeFromTarget, { keepSubWindows: true, remember: false });
+      // Scoped `main`/`subsession` entries never use or mutate tab memory;
+      // full `server`-kind shared entries restore their own `shared:<serverId>`
+      // tab + per-tab sub-session windows without touching the owner's key.
+      const shouldRestoreSharedSubWindows = openedTarget.kind === 'server' && !options?.openSubSessionId;
+      setActiveSession(activeFromTarget, { keepSubWindows: !shouldRestoreSharedSubWindows, remember: false });
       if (openedTarget.kind === 'subsession') {
         const subIdToOpen = openedTarget.subSessionId;
         if (options?.openSubSessionLayout === 'maximized' && !isMobileRef.current) {
@@ -12718,14 +12755,18 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
     // what was remembered before, never erase or replace it.
     const prevServer = selectedServerIdRef.current ?? localStorage.getItem('rcc_server');
     const currentSession = activeSessionRef.current;
-    if (prevServer && prevServer !== serverId && !selectedShareTarget && currentSession) {
+    if (prevServer && prevServer !== serverId && currentSession) {
       const isCurrentIncog = isIncognitoTimelineSession(prevServer, currentSession)
         || sessionsRef.current.some((s) => s.name === currentSession && s.incognito === true)
         || (incognitoMainSessionsByServerRef.current.get(prevServer)?.some((s) => s.name === currentSession) ?? false);
       if (isCurrentIncog) {
         incognitoActiveSessionByServerRef.current.set(prevServer, currentSession);
       } else if (rememberIntentRef.current === currentSession) {
-        writeServerSession(prevServer, currentSession);
+        if (!selectedShareTarget) {
+          writeServerSession(prevServer, currentSession);
+        } else if (selectedShareTarget.kind === 'server') {
+          writeServerSession(sharedServerSessionMemoryKey(prevServer), currentSession);
+        }
       }
     }
 
@@ -14494,7 +14535,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (isCurrentIncog) {
         incognitoActiveSessionByServerRef.current.set(prevServer, currentSession);
       } else if (rememberIntentRef.current === currentSession) {
-        writeServerSession(prevServer, currentSession);
+        if (!selectedShareTarget) {
+          writeServerSession(prevServer, currentSession);
+        } else if (selectedShareTarget.kind === 'server') {
+          writeServerSession(sharedServerSessionMemoryKey(prevServer), currentSession);
+        }
       }
     }
     resetServerScopedOverlaysAndTargets();

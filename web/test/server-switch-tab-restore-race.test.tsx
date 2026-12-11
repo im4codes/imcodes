@@ -3,7 +3,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
-import { readServerSession, writeServerSession } from '../src/server-tab-state.js';
+import { readServerSession, sharedServerSessionMemoryKey, writeServerSession } from '../src/server-tab-state.js';
 import { writeCachedServerSessions } from '../src/session-list-cache.js';
 
 const {
@@ -13,6 +13,7 @@ const {
   fetchCompanionTokensMock,
   listControllableMachinesMock,
   discoverSharedEntriesMock,
+  openSharedEntryMock,
   listManagedSharesForServerMock,
   listP2pRunsMock,
   getUserPrefMock,
@@ -28,6 +29,7 @@ const {
   fetchCompanionTokensMock: vi.fn(),
   listControllableMachinesMock: vi.fn(),
   discoverSharedEntriesMock: vi.fn(),
+  openSharedEntryMock: vi.fn(),
   listManagedSharesForServerMock: vi.fn(),
   listP2pRunsMock: vi.fn(),
   getUserPrefMock: vi.fn(),
@@ -81,6 +83,7 @@ vi.mock('../src/api.js', async () => {
     getUserPref: (...args: unknown[]) => getUserPrefMock(...args),
     saveUserPref: (...args: unknown[]) => saveUserPrefMock(...args),
     discoverSharedEntries: (...args: unknown[]) => discoverSharedEntriesMock(...args),
+    openSharedEntry: (...args: unknown[]) => openSharedEntryMock(...args),
     fetchAuthAccounts: (...args: unknown[]) => fetchAuthAccountsMock(...args),
     fetchCompanionTokens: (...args: unknown[]) => fetchCompanionTokensMock(...args),
     listControllableMachines: (...args: unknown[]) => listControllableMachinesMock(...args),
@@ -248,9 +251,19 @@ vi.mock('../src/components/SessionTabs.js', () => ({
 vi.mock('../src/components/SubSessionBar.js', () => ({
   SUBSESSION_BAR_COLLAPSED_STORAGE_KEY: 'subsession_bar_collapsed',
   SUBSESSION_BAR_COLLAPSED_MIGRATION_KEY: 'rcc_subcard_collapsed_default_v2',
-  SubSessionBar: () => null,
+  SubSessionBar: ({ subSessions, onOpen }: any) => (
+    <div data-testid="sub-bar-stub">
+      {(subSessions ?? []).map((s: any) => (
+        <button key={s.id} type="button" data-testid={`sub-pick-${s.id}`} onClick={() => onOpen?.(s.id)}>
+          {s.id}
+        </button>
+      ))}
+    </div>
+  ),
 }));
-vi.mock('../src/components/SubSessionWindow.js', () => ({ SubSessionWindow: () => null }));
+vi.mock('../src/components/SubSessionWindow.js', () => ({
+  SubSessionWindow: ({ sub }: any) => <div data-testid={`subwin-${sub.id}`} />,
+}));
 vi.mock('../src/components/StartSubSessionDialog.js', () => ({ StartSubSessionDialog: () => null }));
 vi.mock('../src/components/NewSessionDialog.js', () => ({ NewSessionDialog: () => null }));
 vi.mock('../src/components/ShareSessionDialog.js', () => ({ ShareSessionDialog: () => null }));
@@ -339,6 +352,7 @@ describe('Server switch tab restoration race', () => {
     fetchCompanionTokensMock.mockResolvedValue(undefined);
     listControllableMachinesMock.mockResolvedValue([]);
     discoverSharedEntriesMock.mockResolvedValue([]);
+    openSharedEntryMock.mockReset();
     listManagedSharesForServerMock.mockResolvedValue([]);
     listP2pRunsMock.mockResolvedValue([]);
     getUserPrefMock.mockResolvedValue(null);
@@ -1049,5 +1063,290 @@ describe('Server switch tab restoration race', () => {
       expect(view.queryByTestId('pane-srv-a-deck_a_target')?.getAttribute('data-active')).toBe('true');
     });
     expect(readServerSession('srv-a')).toBe('deck_a_target');
+  }, 15_000);
+
+  it('remembers and restores the last deliberately opened tab and open sub-windows on a server-kind shared server across server switches', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_own_1');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+
+    const sharedServerEntry = {
+      id: 'share-srv-pub',
+      grantKind: 'server',
+      serverId: 'vm-124-pub',
+      serverName: 'vm-124-pub',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      targetLabel: 'vm-124-pub',
+      role: 'participant',
+      effectiveRole: 'participant',
+      coverage: { kind: 'server', effectiveRole: 'participant', shareIds: ['share-srv-pub'] },
+      status: 'active',
+    };
+
+    discoverSharedEntriesMock.mockResolvedValue([sharedServerEntry]);
+    openSharedEntryMock.mockResolvedValue({
+      server: { id: 'vm-124-pub', name: 'vm-124-pub', status: 'online', lastHeartbeatAt: Date.now() },
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      coverage: { kind: 'server', effectiveRole: 'participant' },
+      sessions: [
+        { sessionName: 'deck_shared_1', title: 'SharedOne', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_2', title: 'SharedTwo', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        { sessionName: 'deck_shared_3', title: 'SharedThree', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+      ],
+      subSessions: [
+        {
+          subSessionId: 'sub_shared_2',
+          sessionName: 'deck_sub_sub_shared_2',
+          parentSessionName: 'deck_shared_2',
+          type: 'codex-sdk',
+          state: 'idle',
+          label: 'SubTwo',
+        },
+      ],
+    });
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+          ],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({
+          sessions: [restRow('deck_own_1', 'OwnOne'), restRow('deck_own_2', 'OwnTwo')],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    const wsA = await waitForLatestWs(1);
+    await act(async () => {
+      wsA.connected = true;
+      wsA.emit({
+        type: 'session_list',
+        sessions: [wsRow('deck_own_1', { project: 'OwnOne' }), wsRow('deck_own_2', { project: 'OwnTwo' })],
+      });
+    });
+
+    // Deliberately pick deck_own_2 on owned srv-a.
+    fireEvent.click(view.getByTestId('tab-pick-deck_own_2'));
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_own_2')?.getAttribute('data-active')).toBe('true');
+      expect(readServerSession('srv-a')).toBe('deck_own_2');
+    });
+
+    // Switch to shared server vm-124-pub.
+    const sharedServerBtn = await waitFor(() => {
+      const btn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+        (b.getAttribute('title') ?? '').includes('vm-124-pub') || (b.textContent ?? '').includes('vm-124-pub'),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(sharedServerBtn);
+
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_1')?.getAttribute('data-active')).toBe('true');
+    });
+    // Initial auto-selection on the shared server does not invent a deliberate choice yet.
+    expect(readServerSession(sharedServerSessionMemoryKey('vm-124-pub'))).toBeNull();
+    expect(readServerSession('srv-a')).toBe('deck_own_2');
+
+    // Deliberately pick deck_shared_2 and open its sub-session window sub_shared_2.
+    fireEvent.click(view.getByTestId('tab-pick-deck_shared_2'));
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_2')?.getAttribute('data-active')).toBe('true');
+      expect(readServerSession(sharedServerSessionMemoryKey('vm-124-pub'))).toBe('deck_shared_2');
+    });
+    fireEvent.click(view.getByTestId('sub-pick-sub_shared_2'));
+    await waitFor(() => {
+      expect(view.queryByTestId('subwin-sub_shared_2')).not.toBeNull();
+    });
+    expect(readServerSession('vm-124-pub')).toBeNull();
+
+    // Switch back to owned srv-a: preserves both srv-a's deck_own_2 and shared vm-124-pub's tab + sub-window state.
+    const ownedServerBtn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+      (b.getAttribute('title') ?? '').includes('Server A') || (b.textContent ?? '').includes('Server A'),
+    )!;
+    fireEvent.click(ownedServerBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-a-deck_own_2')?.getAttribute('data-active')).toBe('true');
+      expect(view.queryByTestId('subwin-sub_shared_2')).toBeNull();
+    });
+    expect(readServerSession('srv-a')).toBe('deck_own_2');
+    expect(readServerSession(sharedServerSessionMemoryKey('vm-124-pub'))).toBe('deck_shared_2');
+    expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_shared_2') ?? '[]')).toEqual(['sub_shared_2']);
+
+    // Switch back to shared server vm-124-pub: must restore deck_shared_2 AND subwin-sub_shared_2!
+    const sharedServerBtnAgain = Array.from(view.container.querySelectorAll('button')).find((b) =>
+      (b.getAttribute('title') ?? '').includes('vm-124-pub') || (b.textContent ?? '').includes('vm-124-pub'),
+    )!;
+    fireEvent.click(sharedServerBtnAgain);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_2')?.getAttribute('data-active')).toBe('true');
+      expect(view.queryByTestId('subwin-sub_shared_2')).not.toBeNull();
+    });
+    expect(readServerSession('srv-a')).toBe('deck_own_2');
+    expect(readServerSession('vm-124-pub')).toBeNull();
+  }, 15_000);
+
+  it('keeps scoped main/subsession shares isolated from shared:<serverId> and falls back cleanly when remembered shared tab is missing', async () => {
+    history.replaceState(null, '', '/#/srv-a/deck_own_1');
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
+    localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-main-share', 'deck_owner_preserved');
+    writeServerSession(sharedServerSessionMemoryKey('vm-124-pub'), 'deck_shared_revoked');
+
+    const mainScopedEntry = {
+      id: 'share-main-only',
+      grantKind: 'main',
+      serverId: 'srv-main-share',
+      serverName: 'Scoped Main Host',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      target: { kind: 'main', serverId: 'srv-main-share', sessionName: 'deck_scoped_main' },
+      targetLabel: 'Scoped Main',
+      role: 'participant',
+      effectiveRole: 'participant',
+      coverage: { kind: 'main', effectiveRole: 'participant', shareIds: ['share-main-only'] },
+      status: 'active',
+    };
+    const subScopedEntry = {
+      id: 'share-sub-only',
+      grantKind: 'subsession',
+      serverId: 'srv-sub-share',
+      serverName: 'Scoped Sub Host',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      target: { kind: 'subsession', serverId: 'srv-sub-share', subSessionId: 'sub_scoped_1' },
+      targetLabel: 'Scoped Sub',
+      role: 'participant',
+      effectiveRole: 'participant',
+      coverage: { kind: 'subsession', effectiveRole: 'participant', shareIds: ['share-sub-only'] },
+      status: 'active',
+    };
+    const sharedServerEntry = {
+      id: 'share-srv-pub',
+      grantKind: 'server',
+      serverId: 'vm-124-pub',
+      serverName: 'vm-124-pub',
+      serverStatus: 'online',
+      lastHeartbeatAt: Date.now(),
+      target: { kind: 'server', serverId: 'vm-124-pub' },
+      targetLabel: 'vm-124-pub',
+      role: 'participant',
+      effectiveRole: 'participant',
+      coverage: { kind: 'server', effectiveRole: 'participant', shareIds: ['share-srv-pub'] },
+      status: 'active',
+    };
+
+    discoverSharedEntriesMock.mockResolvedValue([mainScopedEntry, subScopedEntry, sharedServerEntry]);
+    openSharedEntryMock.mockImplementation(async (target: any) => {
+      if (target?.kind === 'main') {
+        return {
+          server: { id: 'srv-main-share', name: 'Scoped Main Host', status: 'online', lastHeartbeatAt: Date.now() },
+          target,
+          coverage: { kind: 'main', effectiveRole: 'participant' },
+          sessions: [
+            { sessionName: 'deck_scoped_main', title: 'ScopedMain', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+          ],
+          subSessions: [],
+        };
+      }
+      if (target?.kind === 'subsession') {
+        return {
+          server: { id: 'srv-sub-share', name: 'Scoped Sub Host', status: 'online', lastHeartbeatAt: Date.now() },
+          target,
+          coverage: { kind: 'subsession', effectiveRole: 'participant' },
+          sessions: [
+            { sessionName: 'deck_parent_container', title: 'Parent', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+          ],
+          subSessions: [
+            {
+              subSessionId: 'sub_scoped_1',
+              sessionName: 'deck_sub_sub_scoped_1',
+              parentSessionName: 'deck_parent_container',
+              type: 'codex-sdk',
+              state: 'idle',
+              label: 'ScopedSub',
+            },
+          ],
+        };
+      }
+      return {
+        server: { id: 'vm-124-pub', name: 'vm-124-pub', status: 'online', lastHeartbeatAt: Date.now() },
+        target: { kind: 'server', serverId: 'vm-124-pub' },
+        coverage: { kind: 'server', effectiveRole: 'participant' },
+        sessions: [
+          { sessionName: 'deck_shared_first', title: 'First', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+          { sessionName: 'deck_shared_other', title: 'Other', state: 'idle', agentType: 'codex-sdk', supervisionMode: null },
+        ],
+        subSessions: [],
+      };
+    });
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path === '/api/server') {
+        return Promise.resolve({
+          servers: [{ id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 }],
+        });
+      }
+      if (path === '/api/server/srv-a/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_own_1', 'OwnOne')] });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App } = await import('../src/app.js');
+    const view = render(<App />);
+    const wsA = await waitForLatestWs(1);
+    await act(async () => {
+      wsA.connected = true;
+      wsA.emit({ type: 'session_list', sessions: [wsRow('deck_own_1', { project: 'OwnOne' })] });
+    });
+
+    // Open main-scoped share -> must never touch shared:srv-main-share or owned srv-main-share.
+    const mainBtn = await waitFor(() => {
+      const btn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+        (b.getAttribute('title') ?? '').includes('Scoped Main Host') || (b.textContent ?? '').includes('Scoped Main Host'),
+      );
+      expect(btn).toBeTruthy();
+      return btn!;
+    });
+    fireEvent.click(mainBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-srv-main-share-deck_scoped_main')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession(sharedServerSessionMemoryKey('srv-main-share'))).toBeNull();
+    expect(readServerSession('srv-main-share')).toBe('deck_owner_preserved');
+
+    // Open subsession-scoped share -> must never touch shared:srv-sub-share or owned srv-sub-share.
+    const subBtn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+      (b.getAttribute('title') ?? '').includes('Scoped Sub Host') || (b.textContent ?? '').includes('Scoped Sub Host'),
+    )!;
+    fireEvent.click(subBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('subwin-sub_scoped_1')).not.toBeNull();
+    });
+    expect(readServerSession(sharedServerSessionMemoryKey('srv-sub-share'))).toBeNull();
+    expect(readServerSession('srv-sub-share')).toBeNull();
+
+    // Open server-kind shared server whose remembered tab ('deck_shared_revoked') is gone -> falls back to deck_shared_first without clobbering memory.
+    const pubBtn = Array.from(view.container.querySelectorAll('button')).find((b) =>
+      (b.getAttribute('title') ?? '').includes('vm-124-pub') || (b.textContent ?? '').includes('vm-124-pub'),
+    )!;
+    fireEvent.click(pubBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_first')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(readServerSession(sharedServerSessionMemoryKey('vm-124-pub'))).toBe('deck_shared_revoked');
   }, 15_000);
 });

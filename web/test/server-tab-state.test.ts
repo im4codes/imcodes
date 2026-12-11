@@ -6,6 +6,7 @@ import {
   readLastRememberedServerId,
   readServerSession,
   serverSessionStorageKey,
+  sharedServerSessionMemoryKey,
   writeServerSession,
 } from '../src/server-tab-state.js';
 import { TIMELINE_SNAPSHOT_STORAGE_PREFIX } from '../src/local-storage-quota.js';
@@ -230,5 +231,21 @@ describe('server tab state', () => {
     writeServerSession('a%2Fb', null, iso);
     expect(readServerSession('a%2Fb', iso)).toBeNull();
     expect(readServerSession('a/b', iso)).toBe('tab_slash');
+  });
+
+  it('keeps shared:<serverId> keys disjoint from owned serverId keys', () => {
+    const storage = new MemoryStorage();
+    const sharedKey = sharedServerSessionMemoryKey('vm-124-pub');
+    expect(sharedKey).toBe('shared:vm-124-pub');
+    expect(serverSessionStorageKey(sharedKey)).not.toBe(serverSessionStorageKey('vm-124-pub'));
+
+    writeServerSession('vm-124-pub', 'deck_owner_tab', storage);
+    writeServerSession(sharedKey, 'deck_shared_tab', storage);
+    expect(readServerSession('vm-124-pub', storage)).toBe('deck_owner_tab');
+    expect(readServerSession(sharedKey, storage)).toBe('deck_shared_tab');
+
+    writeServerSession(sharedKey, null, storage);
+    expect(readServerSession(sharedKey, storage)).toBeNull();
+    expect(readServerSession('vm-124-pub', storage)).toBe('deck_owner_tab');
   });
 });

@@ -71,6 +71,12 @@ export function serverSessionStorageKey(serverId: string): string {
   return `rcc_session_${encodeURIComponent(serverId)}`;
 }
 
+export const SHARED_SERVER_SESSION_KEY_PREFIX = 'shared:' as const;
+
+export function sharedServerSessionMemoryKey(serverId: string): string {
+  return `${SHARED_SERVER_SESSION_KEY_PREFIX}${serverId}`;
+}
+
 function isSafeUnencodedLegacyKey(serverId: string, encodedKey: string, legacyKey: string): boolean {
   if (legacyKey === encodedKey) return false;
   try {
