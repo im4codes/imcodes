@@ -6698,7 +6698,7 @@ mod tests {
         mgr: &MachineTerminalManager,
         terminal_id: &str,
         marker: &str,
-        alternate: bool,
+        tui: bool,
     ) {
         let handle = match mgr.sessions.lock().await.get(terminal_id).cloned() {
             Some(SessionSlot::Active(handle)) => handle,
@@ -6708,17 +6708,36 @@ mod tests {
             loop {
                 {
                     let state = handle.state.lock().unwrap();
-                    let bytes: Vec<u8> = state.replay_chunks.iter()
-                        .flat_map(|chunk| chunk.raw.iter().copied())
-                        .collect();
-                    if String::from_utf8_lossy(&bytes).contains(marker)
-                        && (!alternate || state.screen.is_alternate_screen()) {
+                    let ready = if tui {
+                        // The old ConPTY in Server 2022 projects console buffer
+                        // changes onto the visible stream rather than exposing
+                        // every alternate-buffer transition. Verify the actual
+                        // TUI cell coordinates, not an unobservable mode bit.
+                        state.replay_trimmed
+                            && state.screen.visible_line_text(3)
+                                .starts_with(&format!("       {marker}"))
+                            && (cfg!(windows) || state.screen.is_alternate_screen())
+                    } else {
+                        let bytes: Vec<u8> = state.replay_chunks.iter()
+                            .flat_map(|chunk| chunk.raw.iter().copied())
+                            .collect();
+                        String::from_utf8_lossy(&bytes).contains(marker)
+                    };
+                    if ready {
                         break;
                     }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        }).await.unwrap_or_else(|_| panic!("expected detached output {marker} for {terminal_id}"));
+        }).await.unwrap_or_else(|_| {
+            let state = handle.state.lock().unwrap();
+            panic!(
+                "expected detached output {marker} for {terminal_id}; replay_trimmed={}, alternate={}, row4={:?}",
+                state.replay_trimmed,
+                state.screen.is_alternate_screen(),
+                state.screen.visible_line_text(3),
+            );
+        });
     }
 
     // The Windows shell may echo more text than sh. Keep the replay snapshot
@@ -6987,10 +7006,13 @@ mod tests {
         )
         .await;
 
-        // Emit > 16 KiB replay cap + alternate screen TUI draw while detached
+        // Emit > 16 KiB replay cap, then draw the TUI at row 4, column 8.
+        // Unix receives an alternate-screen switch; Server 2022 ConPTY presents
+        // a projected screen (see microsoft/terminal#381 and #12561). Use the
+        // native console drawing operations on Windows to test that projection.
         let flood_tui = resumable_command(
             "i=0; while [ $i -lt 400 ]; do printf 'LINE-%04d-0123456789abcdefghijklmnopqrstuvwxyz0123456789\\n' $i; i=$((i+1)); done; printf '\\033[?1049h\\033[2J\\033[4;8H%s%s' TUI_SURVIVED_ REATTACH",
-            "$e=[string][char]27; for ($i=0; $i -lt 400; $i++) {[Console]::WriteLine(('LINE-{0:D4}-0123456789abcdefghijklmnopqrstuvwxyz0123456789' -f $i))}; [Console]::Write(\"$e[?1049h$e[2J$e[4;8H\"); [Console]::Write(('TUI_SURVIVED_' + 'REATTACH'))",
+            "for ($i=0; $i -lt 400; $i++) {[Console]::WriteLine(('LINE-{0:D4}-0123456789abcdefghijklmnopqrstuvwxyz0123456789' -f $i)); if (($i % 20) -eq 19) {Start-Sleep -Milliseconds 25}}; [Console]::Clear(); [Console]::SetCursorPosition(7,3); [Console]::Write(('TUI_SURVIVED_' + 'REATTACH'))",
         );
         mgr.dispatch(
             "machine.terminal.input",
@@ -7034,11 +7056,25 @@ mod tests {
 
         let snap_bytes = recv_resumable_snapshot(&mut ctrl2_rx, &mut pty2_rx, "res-1", snap_seq).await;
         let snap_str = String::from_utf8_lossy(&snap_bytes);
-        assert!(snap_str.contains("\x1b[?1049h"), "snapshot must preserve alt-screen mode");
+        if !cfg!(windows) {
+            assert!(snap_str.contains("\x1b[?1049h"), "snapshot must preserve alt-screen mode");
+        }
         assert!(snap_str.contains("TUI_SURVIVED_REATTACH"), "snapshot must recover TUI text");
+        // Decode the actual snapshot into a fresh screen, as a reconnecting
+        // client would. Looking for text anywhere in scrollback is insufficient.
+        let mut restored = TerminalScreen::new(cols, 24);
+        restored.process(&snap_bytes);
+        assert!(
+            restored.visible_line_text(3).starts_with("       TUI_SURVIVED_REATTACH"),
+            "snapshot must recover TUI text at row 4, column 8: {:?}",
+            restored.visible_line_text(3),
+        );
+        if !cfg!(windows) {
+            assert!(restored.is_alternate_screen(), "restored screen must be alternate");
+        }
         max_seq = snap_seq;
 
-        // Exit alt-screen and check same shell PID & cwd & detach exit tombstone
+        // Leave TUI and check same shell PID & cwd & detach exit tombstone
         mgr.dispatch(
             "machine.terminal.input",
             json!({
@@ -7046,7 +7082,7 @@ mod tests {
                 "terminalId": "res-1",
                 "data": BASE64.encode(resumable_command(
                     "printf '\\033[?1049lPOST:%s:%s\\n' \"$$\" \"$(pwd)\"",
-                    "[Console]::Write(([string][char]27 + '[?1049l')); [Console]::WriteLine(('POST:' + $PID + ':' + (Get-Location).Path))",
+                    "[Console]::Clear(); [Console]::WriteLine(('POST:' + $PID + ':' + (Get-Location).Path))",
                 )),
             }),
             ctrl2_tx.clone(),
