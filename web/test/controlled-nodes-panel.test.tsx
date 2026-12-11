@@ -2956,24 +2956,30 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     const search = container.querySelector('.controlled-nodes-search-input') as HTMLInputElement;
     expect(search).not.toBeNull();
 
-    // Online-only toggle filters out offline Beta Mac.
+    // Online-only toggle filters out offline Beta Mac while keeping pill counts invariant.
     const filterButtons = Array.from(container.querySelectorAll('.controlled-nodes-filter-pill')) as HTMLButtonElement[];
+    const pillCounts = () => filterButtons.map((btn) => btn.querySelector('.controlled-nodes-filter-pill-count')?.textContent);
+    expect(pillCounts()).toEqual(['2', '1']);
     fireEvent.click(filterButtons[1]!);
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
     expect(container.textContent).toContain('Alpha Windows');
     expect(container.textContent).not.toContain('Beta Mac');
+    expect(pillCounts()).toEqual(['2', '1']);
 
     // Switch back to All, search by Node ID, then clear with × and test empty-search state.
     fireEvent.click(filterButtons[0]!);
     fireEvent.input(search, { target: { value: '2000000002' } });
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
     expect(container.textContent).toContain('Beta Mac');
+    expect(pillCounts()).toEqual(['1', '0']);
 
     fireEvent.click(container.querySelector('.controlled-nodes-search-clear')!);
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(2);
+    expect(pillCounts()).toEqual(['2', '1']);
 
     fireEvent.input(search, { target: { value: 'non-existent-host' } });
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(0);
+    expect(pillCounts()).toEqual(['0', '0']);
     expect(container.querySelector('.controlled-nodes-empty-filtered')?.textContent).toContain('controlled_nodes.no_matching_machines');
   });
 
@@ -4669,6 +4675,9 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     fireEvent.input(search, { target: { value: 'gamma' } });
     expect(container.querySelectorAll('.controlled-nodes-machine-row')).toHaveLength(1);
     expect(container.querySelector('[data-testid="controlled-node-other-group-srv-beta"]')).not.toBeNull();
+    expect(
+      Array.from(container.querySelectorAll('.controlled-nodes-filter-pill .controlled-nodes-filter-pill-count')).map((el) => el.textContent),
+    ).toEqual(['1', '1']);
 
     // Clear query returns strictly to Ops Team (Alpha Ops only, no badge).
     fireEvent.click(container.querySelector('.controlled-nodes-search-clear')!);
@@ -4676,6 +4685,12 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(container.textContent).toContain('Alpha Ops');
     expect(container.textContent).not.toContain('Alpha Lab');
     expect(container.querySelector('[data-testid="controlled-node-other-group-srv-ops"]')).toBeNull();
+
+    // Switch to All group tab -> panel filter pills reflect all 3 online machines across groups
+    fireEvent.click(container.querySelector('[data-testid="controlled-nodes-group-all"]')!);
+    expect(
+      Array.from(container.querySelectorAll('.controlled-nodes-filter-pill .controlled-nodes-filter-pill-count')).map((el) => el.textContent),
+    ).toEqual(['3', '3']);
   });
 
   it('toggles Linux x64 between Headless and Remote Desktop editions independently across download, link, command, revoke, and stale links', async () => {

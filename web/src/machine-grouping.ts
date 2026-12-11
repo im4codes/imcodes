@@ -153,6 +153,28 @@ export function searchMachinesAcrossGroups(
   return [...inGroup, ...outOfGroup];
 }
 
+export interface MachineStatusCounts {
+  online: number;
+  offline: number;
+  all: number;
+}
+
+/** Count online, offline, and total machines within a pre-status-filtered search result set. */
+export function countScopedMachineStatuses(
+  entries: readonly GroupedMachineSearchResult[],
+): MachineStatusCounts {
+  let online = 0;
+  for (const { machine } of entries) {
+    if (machine.online) online += 1;
+  }
+  const all = entries.length;
+  return {
+    online,
+    offline: all - online,
+    all,
+  };
+}
+
 export function formatOtherGroupBadge(
   groupLabels: readonly string[],
   t: (key: string, options?: Record<string, unknown>) => string,

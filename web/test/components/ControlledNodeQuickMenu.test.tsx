@@ -756,32 +756,47 @@ describe('ControlledNodeQuickMenu status filter', () => {
     const offlineBtn = screen.getByTestId('controlled-node-quick-status-offline');
     const allBtn = screen.getByTestId('controlled-node-quick-status-all');
     const countBadge = () => menu.querySelector('.controlled-node-quick-count')?.textContent;
+    const statusPillCounts = () => ({
+      online: onlineBtn.querySelector('.controlled-nodes-filter-pill-count')?.textContent,
+      offline: offlineBtn.querySelector('.controlled-nodes-filter-pill-count')?.textContent,
+      all: allBtn.querySelector('.controlled-nodes-filter-pill-count')?.textContent,
+    });
 
-    // Defaults to Online inside default group (Direct)
+    // Defaults to Online inside default group (Direct); pill counts reflect full Direct group scope
     expect(onlineBtn.getAttribute('aria-pressed')).toBe('true');
     expect(offlineBtn.getAttribute('aria-pressed')).toBe('false');
     expect(allBtn.getAttribute('aria-pressed')).toBe('false');
     expect(countBadge()).toBe('1');
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
     expect(screen.getByText('Online Direct')).toBeTruthy();
     expect(screen.queryByText('Offline Direct')).toBeNull();
 
-    // Switch to Offline (still scoped to Direct group)
+    // Switch to Offline (still scoped to Direct group): pill counts stay invariant across status tabs
     fireEvent.click(offlineBtn);
     await waitFor(() => expect(countBadge()).toBe('1'));
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
     expect(offlineBtn.getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByText('Offline Direct')).toBeTruthy();
     expect(screen.queryByText('Online Direct')).toBeNull();
 
-    // Search across groups while in Offline filter
+    // Search across groups while in Offline filter: pill counts update to matched scope
     const searchInput = screen.getByRole('searchbox', { name: 'controlled_nodes.search_placeholder' });
     fireEvent.input(searchInput, { target: { value: 'Ops' } });
     await waitFor(() => expect(countBadge()).toBe('1'));
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
     expect(screen.getByText('Offline Ops')).toBeTruthy();
     expect(screen.queryByText('Online Ops')).toBeNull();
 
-    // Switch to All while searching "Ops" -> shows both Online Ops and Offline Ops
+    // Search with zero matches -> all three pills show 0 cleanly
+    fireEvent.input(searchInput, { target: { value: 'no-such-node' } });
+    await waitFor(() => expect(countBadge()).toBe('0'));
+    expect(statusPillCounts()).toEqual({ online: '0', offline: '0', all: '0' });
+
+    // Restore Ops search and switch to All -> shows both Online Ops and Offline Ops, counts stay 1/1/2
+    fireEvent.input(searchInput, { target: { value: 'Ops' } });
     fireEvent.click(allBtn);
     await waitFor(() => expect(countBadge()).toBe('2'));
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
     expect(screen.getByText('Online Ops')).toBeTruthy();
     expect(screen.getByText('Offline Ops')).toBeTruthy();
 
@@ -789,8 +804,14 @@ describe('ControlledNodeQuickMenu status filter', () => {
     fireEvent.input(searchInput, { target: { value: '' } });
     fireEvent.click(document.querySelector('[data-testid="controlled-node-quick-group-t-ops"]') as HTMLButtonElement);
     await waitFor(() => expect(countBadge()).toBe('2'));
+    expect(statusPillCounts()).toEqual({ online: '1', offline: '1', all: '2' });
     expect(screen.getByText('Online Ops')).toBeTruthy();
     expect(screen.getByText('Offline Ops')).toBeTruthy();
+
+    // Switch to All group tab -> pill counts aggregate across Direct + Ops (2 online + 2 offline = 4 all)
+    fireEvent.click(document.querySelector('[data-testid="controlled-node-quick-group-all"]') as HTMLButtonElement);
+    await waitFor(() => expect(countBadge()).toBe('4'));
+    expect(statusPillCounts()).toEqual({ online: '2', offline: '2', all: '4' });
 
     // Close and reopen -> resets statusFilter back to default Online
     fireEvent.keyDown(document, { key: 'Escape' });
@@ -800,6 +821,36 @@ describe('ControlledNodeQuickMenu status filter', () => {
     expect(screen.getByTestId('controlled-node-quick-status-online').getAttribute('aria-pressed')).toBe('true');
     expect(screen.getByText('Online Ops')).toBeTruthy();
     expect(screen.queryByText('Offline Ops')).toBeNull();
+  });
+
+  it('shows 0/0/0 status counts on empty machine list and all-online / all-offline boundaries', async () => {
+    machines = [];
+    render(<ControlledNodeQuickMenu onOpenRemoteDesktop={() => {}} />);
+
+    const trigger = screen.getByRole('button', { name: 'controlled_nodes.machines_title' });
+    fireEvent.click(trigger);
+    await screen.findByRole('menu');
+
+    const pillCount = (status: 'online' | 'offline' | 'all') =>
+      screen.getByTestId(`controlled-node-quick-status-${status}`)
+        .querySelector('.controlled-nodes-filter-pill-count')?.textContent;
+
+    expect(pillCount('online')).toBe('0');
+    expect(pillCount('offline')).toBe('0');
+    expect(pillCount('all')).toBe('0');
+
+    // All online: offline count is 0 while online == all
+    machines = [
+      node({ serverId: 'on-1', displayName: 'Online One', online: true }),
+      node({ serverId: 'on-2', displayName: 'Online Two', online: true }),
+    ];
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    fireEvent.click(trigger);
+    await screen.findByRole('menu');
+    expect(pillCount('online')).toBe('2');
+    expect(pillCount('offline')).toBe('0');
+    expect(pillCount('all')).toBe('2');
   });
 
   it('shows empty filter state when all machines are offline, reveals them on Offline/All, and keeps Arrow/Escape navigation working', async () => {
@@ -816,8 +867,9 @@ describe('ControlledNodeQuickMenu status filter', () => {
     // Empty under default Online filter without hiding status pills
     expect(menu.querySelector('.controlled-node-quick-count')?.textContent).toBe('0');
     expect(menu.querySelector('.controlled-node-quick-state')?.textContent).toBe('controlled_nodes.no_matching_machines');
-    expect(screen.getByTestId('controlled-node-quick-status-offline')).toBeTruthy();
-    expect(screen.getByTestId('controlled-node-quick-status-all')).toBeTruthy();
+    expect(screen.getByTestId('controlled-node-quick-status-online').querySelector('.controlled-nodes-filter-pill-count')?.textContent).toBe('0');
+    expect(screen.getByTestId('controlled-node-quick-status-offline').querySelector('.controlled-nodes-filter-pill-count')?.textContent).toBe('2');
+    expect(screen.getByTestId('controlled-node-quick-status-all').querySelector('.controlled-nodes-filter-pill-count')?.textContent).toBe('2');
 
     // Switching to Offline reveals both machines
     fireEvent.click(screen.getByTestId('controlled-node-quick-status-offline'));

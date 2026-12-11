@@ -109,6 +109,7 @@ import { RemoteDesktopReadiness } from './RemoteDesktopReadiness.js';
 import { RemoteDesktopGlyphIcon } from './DaemonRemoteDesktopControl.js';
 import { TeamManagementPanel } from './TeamManagementPanel.js';
 import {
+  countScopedMachineStatuses,
   formatOtherGroupBadge,
   formatTeamApiError,
   machineGroupsOf,
@@ -1587,27 +1588,29 @@ export function ControlledNodesPanel({
   const machineGroup = resolveMachineGroup(rememberedMachineGroup, machines);
   const visibleMachines = machinesInGroup(machines, machineGroup);
   const trimmedSearchQuery = searchQuery.trim();
-  const filteredMachines = useMemo(() => {
+  const scopedMachines = useMemo(() => {
     const filterPanelMachines = (list: readonly MachineListItem[], q: string): MachineListItem[] =>
-      list.filter((machine) => (
-        (!onlineOnly || machine.online)
-        && matchesMachineQuery(machine, q, [
-          machine.os,
-          machine.daemonVersion,
-          ...(machine.teamNames ?? []),
-        ])
-      ));
-    const grouped = searchMachinesAcrossGroups(
+      list.filter((machine) => matchesMachineQuery(machine, q, [
+        machine.os,
+        machine.daemonVersion,
+        ...(machine.teamNames ?? []),
+      ]));
+    return searchMachinesAcrossGroups(
       machines,
       machineGroup,
       searchQuery,
       filterPanelMachines,
       t('controlled_nodes.group_direct'),
     );
-    return trimmedSearchQuery.length === 0 && onlineOnly
-      ? grouped.filter((entry) => entry.machine.online)
-      : grouped;
-  }, [machineGroup, machines, onlineOnly, searchQuery, t, trimmedSearchQuery.length]);
+  }, [machineGroup, machines, searchQuery, t]);
+  const panelStatusCounts = useMemo(
+    () => countScopedMachineStatuses(scopedMachines),
+    [scopedMachines],
+  );
+  const filteredMachines = useMemo(
+    () => (onlineOnly ? scopedMachines.filter((entry) => entry.machine.online) : scopedMachines),
+    [onlineOnly, scopedMachines],
+  );
   const hasActiveFilter = trimmedSearchQuery.length > 0 || onlineOnly;
   const serverUpgradeSnapshots = useMemo(() => {
     const out: Record<string, { status?: string | null; updatedAt?: number | null }> = {};
@@ -2171,13 +2174,19 @@ export function ControlledNodesPanel({
                 class={`controlled-nodes-filter-pill${!onlineOnly ? ' is-active' : ''}`}
                 aria-pressed={!onlineOnly}
                 onClick={() => setOnlineOnly(false)}
-              >{t('controlled_nodes.filter_all')}</button>
+              >
+                <span class="controlled-nodes-filter-pill-label">{t('controlled_nodes.filter_all')}</span>
+                <span class="controlled-nodes-filter-pill-count">{panelStatusCounts.all}</span>
+              </button>
               <button
                 type="button"
                 class={`controlled-nodes-filter-pill${onlineOnly ? ' is-active' : ''}`}
                 aria-pressed={onlineOnly}
                 onClick={() => setOnlineOnly(true)}
-              >{t('controlled_nodes.filter_online')}</button>
+              >
+                <span class="controlled-nodes-filter-pill-label">{t('controlled_nodes.filter_online')}</span>
+                <span class="controlled-nodes-filter-pill-count">{panelStatusCounts.online}</span>
+              </button>
             </div>
           </div>
         )}

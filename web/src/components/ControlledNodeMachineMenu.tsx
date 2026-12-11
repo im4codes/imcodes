@@ -11,6 +11,7 @@ import {
   resolveMachineTerminalDisabledReason,
 } from '../controlled-node-terminal.js';
 import {
+  countScopedMachineStatuses,
   formatOtherGroupBadge,
   machineGroupsOf,
   resolveMachineGroup,
@@ -116,13 +117,15 @@ function MachineMenuBody({
   const groups = machineGroupsOf(machines);
   const group = resolveMachineGroup(rememberedGroup, machines);
   const trimmedSearch = searchQuery.trim();
-  const visible = searchMachinesAcrossGroups(
+  const scopedMatches = searchMachinesAcrossGroups(
     machines,
     group,
     searchQuery,
     filterMachines,
     t('controlled_nodes.group_direct'),
-  ).filter(({ machine }) => (
+  );
+  const statusCounts = countScopedMachineStatuses(scopedMatches);
+  const visible = scopedMatches.filter(({ machine }) => (
     statusFilter === 'online'
       ? machine.online
       : statusFilter === 'offline'
@@ -267,10 +270,10 @@ function MachineMenuBody({
         aria-label={t('controlled_nodes.filter_online')}
       >
         {([
-          ['online', 'controlled_nodes.online'],
-          ['offline', 'controlled_nodes.offline'],
-          ['all', 'controlled_nodes.filter_all'],
-        ] as const).map(([value, labelKey]) => (
+          ['online', 'controlled_nodes.online', statusCounts.online],
+          ['offline', 'controlled_nodes.offline', statusCounts.offline],
+          ['all', 'controlled_nodes.filter_all', statusCounts.all],
+        ] as const).map(([value, labelKey, count]) => (
           <button
             key={value}
             type="button"
@@ -278,7 +281,10 @@ function MachineMenuBody({
             class={`controlled-nodes-filter-pill${statusFilter === value ? ' is-active' : ''}`}
             aria-pressed={statusFilter === value}
             onClick={() => setStatusFilter(value)}
-          >{t(labelKey)}</button>
+          >
+            <span class="controlled-nodes-filter-pill-label">{t(labelKey)}</span>
+            <span class="controlled-nodes-filter-pill-count">{count}</span>
+          </button>
         ))}
       </div>
       {notice && <div class="controlled-node-quick-notice" role="status">{notice}</div>}

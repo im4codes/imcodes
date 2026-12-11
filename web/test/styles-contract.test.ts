@@ -3220,4 +3220,21 @@ describe('styles.css regression contracts', () => {
     expect(mobileCloseRules).toContain('margin-left: auto');
     expect(mobileCloseRules).toContain('flex-shrink: 0');
   });
+
+  it('styles controlled-nodes filter pills and count badges for narrow single-line alignment and contrast', () => {
+    const pillRule = cssWithoutComments.match(/\.controlled-nodes-filter-pill\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(pillRule).toContain('display: inline-flex');
+    expect(pillRule).toContain('white-space: nowrap');
+
+    const labelRule = cssWithoutComments.match(/\.controlled-nodes-filter-pill-label\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(labelRule).toContain('text-overflow: ellipsis');
+
+    const countRule = cssWithoutComments.match(/\.controlled-nodes-filter-pill-count\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(countRule).toContain('flex-shrink: 0');
+    expect(countRule).toContain('font-variant-numeric: tabular-nums');
+
+    const quickPillRule = cssWithoutComments.match(/\.controlled-node-quick-status-filter \.controlled-nodes-filter-pill\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(quickPillRule).toContain('flex: 1 1 0');
+    expect(quickPillRule).toContain('min-width: 0');
+  });
 });

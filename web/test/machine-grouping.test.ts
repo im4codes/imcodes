@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   MACHINE_GROUP_ALL,
   MACHINE_GROUP_DIRECT,
+  countScopedMachineStatuses,
   formatOtherGroupBadge,
   isMachineInSelectedGroup,
   machineGroupTabs,
@@ -310,5 +311,22 @@ describe('searchMachinesAcrossGroups', () => {
     expect(formatOtherGroupBadge(['Direct'], t)).toBe('Direct');
     expect(formatOtherGroupBadge([], t)).toBe('controlled_nodes.other_group_badge');
     expect(formatOtherGroupBadge(['   '], t)).toBe('controlled_nodes.other_group_badge');
+  });
+
+  it('countScopedMachineStatuses counts online/offline/all identically for custom filter subsets and empty lists', () => {
+    const rdOn = machine({ serverId: 'rd-on', displayName: 'RD On', online: true, capabilities: ['remote_desktop.v1'] });
+    const rdOff = machine({ serverId: 'rd-off', displayName: 'RD Off', online: false, capabilities: ['remote_desktop.v1'] });
+    const termOn = machine({ serverId: 'term-on', displayName: 'Term On', online: true, capabilities: ['machine.terminal.v1'] });
+
+    const rdOnlyFilter = (list: readonly MachineListItem[], q: string) =>
+      list.filter((m) => (m.capabilities ?? []).includes('remote_desktop.v1') && m.displayName.toLowerCase().includes(q.trim().toLowerCase()));
+
+    const rdMatches = searchMachinesAcrossGroups([rdOn, rdOff, termOn], MACHINE_GROUP_ALL, 'on', rdOnlyFilter, 'Direct');
+    expect(countScopedMachineStatuses(rdMatches)).toEqual({ online: 1, offline: 0, all: 1 });
+
+    const rdAll = searchMachinesAcrossGroups([rdOn, rdOff, termOn], MACHINE_GROUP_ALL, 'rd', rdOnlyFilter, 'Direct');
+    expect(countScopedMachineStatuses(rdAll)).toEqual({ online: 1, offline: 1, all: 2 });
+
+    expect(countScopedMachineStatuses([])).toEqual({ online: 0, offline: 0, all: 0 });
   });
 });

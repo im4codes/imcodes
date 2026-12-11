@@ -7904,6 +7904,10 @@ html.pro-unlocked .login-brand-logo {
 }
 
 .controlled-nodes-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   min-height: 26px;
   padding: 3px 10px;
   border: 1px solid transparent;
@@ -7911,6 +7915,7 @@ html.pro-unlocked .login-brand-logo {
   background: transparent;
   color: #94a3b8;
   font: 600 11px/1.2 var(--imcodes-app-font-family);
+  white-space: nowrap;
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
@@ -7923,6 +7928,37 @@ html.pro-unlocked .login-brand-logo {
   border-color: rgba(34, 211, 238, 0.36);
   background: rgba(8, 145, 178, 0.22);
   color: #cffafe;
+}
+
+.controlled-nodes-filter-pill-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.controlled-nodes-filter-pill-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  font: 600 10px/1.2 var(--imcodes-app-font-family);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  pointer-events: none;
+}
+
+.controlled-nodes-filter-pill:hover .controlled-nodes-filter-pill-count {
+  color: #f1f5f9;
+}
+
+.controlled-nodes-filter-pill.is-active .controlled-nodes-filter-pill-count {
+  background: rgba(34, 211, 238, 0.22);
+  color: #ecfeff;
 }
 
 .controlled-nodes-team-header {
@@ -8854,11 +8890,13 @@ html.pro-unlocked .login-brand-logo {
   .controlled-nodes-online-filter {
     flex: 0 0 auto;
     width: auto;
+    max-width: 100%;
   }
   .controlled-nodes-filter-pill {
     flex: 0 0 auto;
+    gap: 4px;
     min-height: 26px;
-    padding: 4px 9px;
+    padding: 4px 7px;
     font-size: 11px;
     white-space: nowrap;
   }
@@ -14303,7 +14341,7 @@ html.imcodes-window-dragging iframe { pointer-events: none !important; }
 .controlled-node-quick-search-clear:hover,
 .controlled-node-quick-search-clear:focus-visible { background: rgba(148,163,184,0.32); color: #f8fafc; outline: none; }
 .controlled-node-quick-status-filter { display: flex; width: 100%; box-sizing: border-box; margin: 0 0 6px; }
-.controlled-node-quick-status-filter .controlled-nodes-filter-pill { flex: 1 1 0; min-width: 0; min-height: 24px; padding: 2px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; text-align: center; }
+.controlled-node-quick-status-filter .controlled-nodes-filter-pill { display: inline-flex; align-items: center; justify-content: center; gap: 4px; flex: 1 1 0; min-width: 0; min-height: 24px; padding: 2px 6px; overflow: hidden; white-space: nowrap; font-size: 11px; text-align: center; }
 .controlled-node-quick-list { display: flex; flex-direction: column; gap: 5px; margin: 0; padding: 0; list-style: none; }
 .controlled-node-quick-item { display: flex; align-items: stretch; gap: 5px; }
 .controlled-node-quick-item > .controlled-node-quick-row { flex: 1 1 auto; min-width: 0; width: auto; }
