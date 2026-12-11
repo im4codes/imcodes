@@ -9,9 +9,11 @@ import {
   SUPERVISION_USER_DEFAULT_PREF_KEY,
 } from '../../../shared/supervision-config.js';
 import { WsBridge } from '../ws/bridge.js';
+import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
 import {
-  pushAccountSupervisorDefaultsToOtherOwnerDaemons,
-  withOwnerSupervisionPrefsLock,
+  allocateSupervisionDefaultsRevision,
+  dispatchSupervisionDefaultsPush,
+  withOwnerSupervisionPrefsTransaction,
 } from '../util/supervision-defaults-sync.js';
 
 export const preferencesRoutes = new Hono<{ Bindings: Env; Variables: { userId: string } }>();
@@ -60,12 +62,17 @@ preferencesRoutes.put('/:key', async (c) => {
   }
 
   if (key === SUPERVISION_USER_DEFAULT_PREF_KEY) {
-    await withOwnerSupervisionPrefsLock(userId, async () => {
-      await setUserPref(c.env.DB, userId, key, serialized);
-      await pushAccountSupervisorDefaultsToOtherOwnerDaemons(c.env.DB, userId, {
-        accountDefaults: parseSupervisorDefaultsJson(serialized),
-        findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
-      });
+    const accountDefaults = parseSupervisorDefaultsJson(serialized);
+    const revision = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+      await setUserPref(tx, userId, key, serialized);
+      return allocateSupervisionDefaultsRevision(tx, userId, key);
+    });
+    await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
+      accountDefaults,
+      accountChanged: true,
+      revision,
+      findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      rebalancer: daemonPodRebalancer,
     });
     return c.json({ ok: true });
   }
@@ -82,12 +89,16 @@ preferencesRoutes.delete('/:key', async (c) => {
   if (isReservedPrefKey(key)) return c.json({ error: 'reserved_key' }, 403);
 
   if (key === SUPERVISION_USER_DEFAULT_PREF_KEY) {
-    await withOwnerSupervisionPrefsLock(userId, async () => {
-      await deleteUserPref(c.env.DB, userId, key);
-      await pushAccountSupervisorDefaultsToOtherOwnerDaemons(c.env.DB, userId, {
-        accountDefaults: null,
-        findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
-      });
+    const revision = await withOwnerSupervisionPrefsTransaction(c.env.DB, userId, async (tx) => {
+      await deleteUserPref(tx, userId, key);
+      return allocateSupervisionDefaultsRevision(tx, userId);
+    });
+    await dispatchSupervisionDefaultsPush(c.env.DB, userId, {
+      accountDefaults: null,
+      accountChanged: true,
+      revision,
+      findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      rebalancer: daemonPodRebalancer,
     });
     return c.json({ ok: true });
   }

@@ -470,5 +470,81 @@ describe('supervisor defaults cache', () => {
       expect(getCachedSupervisorDefaults()?.executionPools.state).toBe('legacy_unconfigured');
       expect(applyPushedSupervisorDefaults('invalid')).toBe(false);
     });
+
+    it('buffers newer WS pushes arriving during pending HTTP PUT and rejects older revision polls or pushes', async () => {
+      let releasePut!: (res: unknown) => void;
+      const putPromise = new Promise((resolve) => { releasePut = resolve; });
+      const fetchMock = vi.fn().mockReturnValueOnce(putPromise);
+      vi.stubGlobal('fetch', fetchMock);
+
+      const updatePromise = updateSupervisorDefaultsCache(
+        normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'sonnet' }),
+      );
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+
+      // Newer WS push (revision 200) arrives while HTTP PUT (revision 150) is still in flight.
+      expect(
+        applyPushedSupervisorDefaults(
+          normalizeSupervisorDefaultConfig({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
+          200,
+        ),
+      ).toBe(true);
+
+      // Even an older push (revision 180) must NOT overwrite the higher buffered revision 200.
+      expect(
+        applyPushedSupervisorDefaults(
+          normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'haiku' }),
+          180,
+        ),
+      ).toBe(true);
+
+      // HTTP PUT resolves with older revision 150 -> buffered revision 200 MUST win.
+      releasePut({
+        ok: true,
+        json: async () => ({
+          defaults: { backend: 'claude-code-sdk', model: 'sonnet' },
+          revision: 150,
+        }),
+      });
+      const updated = await updatePromise;
+      expect(updated).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // Stale push (revision 190 < 200) and stale HTTP GET (revision 195 < 200) must not roll back revision 200.
+      expect(
+        applyPushedSupervisorDefaults(
+          normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'opus' }),
+          190,
+        ),
+      ).toBe(true);
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          defaults: { backend: 'claude-code-sdk', model: 'opus' },
+          revision: 195,
+        }),
+      });
+      await refreshSupervisorDefaultsCache();
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'codex-sdk', model: 'gpt-6-luna' });
+
+      // If an HTTP PUT fails after a newer WS push arrived mid-flight, finally commits the deferred push.
+      let releaseFailedPut!: (err: Error) => void;
+      fetchMock.mockReturnValueOnce(new Promise((_, reject) => { releaseFailedPut = reject; }));
+      const failedUpdate = updateSupervisorDefaultsCache(
+        normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'sonnet' }),
+      );
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3));
+      expect(
+        applyPushedSupervisorDefaults(
+          normalizeSupervisorDefaultConfig({ backend: 'claude-code-sdk', model: 'opus' }),
+          250,
+        ),
+      ).toBe(true);
+      releaseFailedPut(new Error('network timeout'));
+      await expect(failedUpdate).resolves.toBeNull();
+      expect(getCachedSupervisorDefaults()).toMatchObject({ backend: 'claude-code-sdk', model: 'opus' });
+    });
   });
 });

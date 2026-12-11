@@ -129,6 +129,31 @@ let refreshRequestVersion = 0;
 let lastAppliedRefresh = 0;
 let pendingUpdates = 0;
 let updateQueue: Promise<void> = Promise.resolve();
+let lastAppliedRevision: number | null = null;
+let deferredPushedDefaults: { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null = null;
+let pushedDefaultsSeq = 0;
+
+function parseRevision(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+}
+
+function commitCachedSupervisorDefaults(next: SupervisorDefaultConfig, revision: number | null): void {
+  if (JSON.stringify(next) !== JSON.stringify(cachedSupervisorDefaults)) {
+    logger.info({
+      backend: next.backend,
+      model: next.model,
+      backupConfigured: !!next.backupBackend,
+      customInstructionsLength: next.customInstructions?.length ?? 0,
+    }, 'supervisor-defaults-cache: defaults changed');
+    persistCachedSupervisorDefaultsToDisk(next);
+  }
+  cachedSupervisorDefaults = next;
+  lastFetchedAt = Date.now();
+  fetchFailing = false;
+  if (revision !== null && (lastAppliedRevision === null || revision >= lastAppliedRevision)) {
+    lastAppliedRevision = revision;
+  }
+}
 
 interface SupervisorDefaultsRequestOptions {
   loadSharedMachineAuthority?: () => Promise<string | null>;
@@ -149,8 +174,7 @@ function rejectScopeRefusal(response: Response): void {
  * with CLI control disabled (where daemon-initiated REST GET is forbidden) still
  * receive authorized device-override and account-level updates immediately.
  */
-export function applyPushedSupervisorDefaults(rawDefaults: unknown): boolean {
-  if (pendingUpdates > 0) return false;
+export function applyPushedSupervisorDefaults(rawDefaults: unknown, rawRevision?: unknown): boolean {
   let next: SupervisorDefaultConfig;
   if (rawDefaults === null) {
     next = normalizeSupervisorDefaultConfig(null);
@@ -159,19 +183,24 @@ export function applyPushedSupervisorDefaults(rawDefaults: unknown): boolean {
     if (!parsed) return false;
     next = normalizeSupervisorDefaultConfig(parsed);
   }
-  ++cacheRequestVersion;
-  if (JSON.stringify(next) !== JSON.stringify(cachedSupervisorDefaults)) {
-    logger.info({
-      backend: next.backend,
-      model: next.model,
-      backupConfigured: !!next.backupBackend,
-      customInstructionsLength: next.customInstructions?.length ?? 0,
-    }, 'supervisor-defaults-cache: defaults pushed by server');
-    persistCachedSupervisorDefaultsToDisk(next);
+  const revision = parseRevision(rawRevision);
+  if (revision !== null && lastAppliedRevision !== null && revision < lastAppliedRevision) {
+    return true;
   }
-  cachedSupervisorDefaults = next;
-  lastFetchedAt = Date.now();
-  fetchFailing = false;
+  ++cacheRequestVersion;
+  if (pendingUpdates > 0) {
+    const currentDeferredRev = deferredPushedDefaults?.revision ?? null;
+    if (
+      !deferredPushedDefaults
+      || revision === null
+      || currentDeferredRev === null
+      || revision >= currentDeferredRev
+    ) {
+      deferredPushedDefaults = { defaults: next, revision, seq: ++pushedDefaultsSeq };
+    }
+    return true;
+  }
+  commitCachedSupervisorDefaults(next, revision);
   return true;
 }
 
@@ -213,25 +242,16 @@ export async function refreshSupervisorDefaultsCache(options: SupervisorDefaults
       fetchFailing = true;
       return;
     }
-    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };
+    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown };
     if (!current()) return;
-    const next = normalizeSupervisorDefaultConfig(body?.defaults ?? null);
-    if (JSON.stringify(next) !== JSON.stringify(cachedSupervisorDefaults)) {
-      logger.info({
-        backend: next.backend,
-        model: next.model,
-        backupConfigured: !!next.backupBackend,
-        customInstructionsLength: next.customInstructions?.length ?? 0,
-      }, 'supervisor-defaults-cache: defaults changed');
-      // PostgreSQL remains the source of truth; this just mirrors the new
-      // authoritative value locally so the next restart/upgrade does not
-      // have to wait on a round trip to see it.
-      persistCachedSupervisorDefaultsToDisk(next);
+    const responseRevision = parseRevision(body?.revision);
+    if (responseRevision !== null && lastAppliedRevision !== null && responseRevision < lastAppliedRevision) {
+      return;
     }
-    cachedSupervisorDefaults = next;
+    const next = normalizeSupervisorDefaultConfig(body?.defaults ?? null);
+    commitCachedSupervisorDefaults(next, responseRevision);
     lastAppliedRefresh = request;
-    lastFetchedAt = Date.now();
-    fetchFailing = false;
+    return;
   } catch (err) {
     if (err instanceof DaemonSharedMachineAuthorityError) {
       throw new SupervisorDefaultsAuthorityError('could not verify shared-machine authority for supervision defaults', { cause: err.cause });
@@ -298,6 +318,7 @@ export async function updateSupervisorDefaultsCache(
     const latestAuthority = typeof update === 'function'
       ? await resolveDaemonSharedMachineAuthority(options.loadSharedMachineAuthority)
       : currentAuthority;
+    const seqBeforePut = pushedDefaultsSeq;
     const response = await withSharedMachineAuthorityRetry(
       {
         initialAuthority: latestAuthority,
@@ -323,11 +344,24 @@ export async function updateSupervisorDefaultsCache(
     );
     rejectScopeRefusal(response);
     if (!response.ok) return null;
-    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null };
+    const body = await response.json() as { defaults?: Partial<SupervisorDefaultConfig> | null; revision?: unknown };
     const next = normalizeSupervisorDefaultConfig(body.defaults ?? value);
-    cachedSupervisorDefaults = next;
-    lastFetchedAt = Date.now();
-    persistCachedSupervisorDefaultsToDisk(next);
+    const putRev = parseRevision(body.revision);
+    const deferred = deferredPushedDefaults as { defaults: SupervisorDefaultConfig; revision: number | null; seq: number } | null;
+    const deferredWins = Boolean(
+      deferred
+      && (
+        (deferred.revision !== null && putRev !== null && deferred.revision > putRev)
+        || (putRev === null && deferred.seq > seqBeforePut && JSON.stringify(deferred.defaults) !== JSON.stringify(next))
+      ),
+    );
+    if (deferredWins && deferred) {
+      deferredPushedDefaults = null;
+      commitCachedSupervisorDefaults(deferred.defaults, deferred.revision);
+      return deferred.defaults;
+    }
+    deferredPushedDefaults = null;
+    commitCachedSupervisorDefaults(next, putRev);
     return next;
   } catch (err) {
     if (err instanceof DaemonSharedMachineAuthorityError) {
@@ -339,6 +373,13 @@ export async function updateSupervisorDefaultsCache(
   } finally {
     pendingUpdates--;
     ++cacheRequestVersion;
+    if (pendingUpdates === 0 && deferredPushedDefaults) {
+      const deferred = deferredPushedDefaults;
+      deferredPushedDefaults = null;
+      if (deferred.revision === null || lastAppliedRevision === null || deferred.revision >= lastAppliedRevision) {
+        commitCachedSupervisorDefaults(deferred.defaults, deferred.revision);
+      }
+    }
     release();
   }
 }
@@ -421,6 +462,9 @@ export function __resetSupervisorDefaultsCacheForTests(): void {
   fetchFailing = false;
   ++cacheRequestVersion;
   pendingUpdates = 0;
+  lastAppliedRevision = null;
+  deferredPushedDefaults = null;
+  pushedDefaultsSeq = 0;
   try {
     db?.prepare('DELETE FROM supervisor_defaults_cache').run();
   } catch {

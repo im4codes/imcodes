@@ -43,10 +43,9 @@ import {
 } from '../../../shared/worker-session-snapshot.js';
 import { evaluateSharedCommandRateLimit } from '../share/share-rate-limit.js';
 import {
-  pushAccountSupervisorDefaultsToOtherOwnerDaemons,
-  pushSupervisorDefaultsToServer,
-  readEffectiveServerSupervisionDefaults,
-  withOwnerSupervisionPrefsLock,
+  allocateSupervisionDefaultsRevision,
+  dispatchSupervisionDefaultsPush,
+  withOwnerSupervisionPrefsTransaction,
 } from '../util/supervision-defaults-sync.js';
 import { getPodIdentity } from '../util/pod-identity.js';
 import { getSessionRuntimeType, isSessionAgentType } from '../../../shared/agent-types.js';
@@ -715,12 +714,13 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
   }
 
   const overrideKey = supervisorServerOverridePrefKey(serverId);
-  const outcome = await withOwnerSupervisionPrefsLock(resolved.ownerUserId, async () => {
-    const rawAccount = await getUserPref(c.env.DB, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
-    const rawOverride = await getUserPref(c.env.DB, resolved.ownerUserId, overrideKey);
+  const outcome = await withOwnerSupervisionPrefsTransaction(c.env.DB, resolved.ownerUserId, async (tx) => {
+    const rawAccount = await getUserPref(tx, resolved.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+    const rawOverride = await getUserPref(tx, resolved.ownerUserId, overrideKey);
     let accountDefaults = parseSupervisorDefaultsJson(rawAccount);
     let serverOverride = parseSupervisorServerOverrideJson(rawOverride);
     let accountChanged = false;
+    let writtenKey: string | undefined;
 
     const shouldEnableOverride = body.deviceOverrideEnabled === true
       || scope === 'device'
@@ -732,23 +732,25 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
       const defaults = normalizeSupervisorDefaultConfig(parsed);
       serverOverride = { enabled: true, defaults };
       await setUserPref(
-        c.env.DB,
+        tx,
         resolved.ownerUserId,
         overrideKey,
         JSON.stringify(serverOverride),
       );
+      writtenKey = overrideKey;
     } else if (body.deviceOverrideEnabled === false) {
       if (hasExplicitDefaults) {
         const parsed = parseSupervisorDefaultConfig(body.defaults);
         if (!parsed) return { ok: false as const, response: c.json({ error: 'invalid_supervision_defaults' }, 400) };
         accountDefaults = normalizeSupervisorDefaultConfig(parsed);
         await setUserPref(
-          c.env.DB,
+          tx,
           resolved.ownerUserId,
           SUPERVISION_USER_DEFAULT_PREF_KEY,
           JSON.stringify(accountDefaults),
         );
         accountChanged = true;
+        writtenKey = SUPERVISION_USER_DEFAULT_PREF_KEY;
       }
       if (rawOverride != null) {
         serverOverride = {
@@ -756,43 +758,44 @@ sessionMgmtRoutes.put('/:id/sessions/:name/supervision/defaults', async (c) => {
           defaults: serverOverride?.defaults ?? null,
         };
         await setUserPref(
-          c.env.DB,
+          tx,
           resolved.ownerUserId,
           overrideKey,
           JSON.stringify(serverOverride),
         );
+        writtenKey ??= overrideKey;
       }
     } else {
       const parsed = parseSupervisorDefaultConfig(body.defaults);
       if (!parsed) return { ok: false as const, response: c.json({ error: 'invalid_supervision_defaults' }, 400) };
       accountDefaults = normalizeSupervisorDefaultConfig(parsed);
       await setUserPref(
-        c.env.DB,
+        tx,
         resolved.ownerUserId,
         SUPERVISION_USER_DEFAULT_PREF_KEY,
         JSON.stringify(accountDefaults),
       );
       accountChanged = true;
+      writtenKey = SUPERVISION_USER_DEFAULT_PREF_KEY;
     }
 
     const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
-    // Push the resolved effective defaults over the authenticated WS channel so
-    // shared hosts with CLI control disabled update immediately without a GET round trip.
-    pushSupervisorDefaultsToServer(
-      (payload) => WsBridge.get(serverId).sendToDaemon(payload),
-      serverId,
-      resolution.defaults,
-    );
-    if (accountChanged) {
-      await pushAccountSupervisorDefaultsToOtherOwnerDaemons(c.env.DB, resolved.ownerUserId, {
-        accountDefaults,
-        excludeServerId: serverId,
-        findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
-      });
-    }
-    return { ok: true as const, resolution };
+    const revision = await allocateSupervisionDefaultsRevision(tx, resolved.ownerUserId, writtenKey);
+    return { ok: true as const, resolution, accountDefaults, accountChanged, revision };
   });
   if (!outcome.ok) return outcome.response;
+  // Push committed state over the authenticated WS/PG NOTIFY channels so
+  // shared hosts and remote pods update immediately without stale queue replay.
+  await dispatchSupervisionDefaultsPush(c.env.DB, resolved.ownerUserId, {
+    sourceServerId: serverId,
+    sourceDefaults: outcome.resolution.defaults,
+    accountDefaults: outcome.accountDefaults,
+    accountChanged: outcome.accountChanged,
+    revision: outcome.revision,
+    findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+    fallbackSend: (id, payload) => WsBridge.get(id).sendToDaemon(payload),
+    rebalancer: daemonPodRebalancer,
+  });
   return c.json({
     ok: true,
     ...outcome.resolution,
@@ -820,7 +823,13 @@ async function resolveAndPersistOwnerSupervisionDefaults(
     };
   }
   const overrideKey = supervisorServerOverridePrefKey(params.serverId);
-  const existingResolution = await readEffectiveServerSupervisionDefaults(c.env.DB, params.ownerUserId, params.serverId);
+  const preAccountRaw = await getUserPref(c.env.DB, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+  const preOverrideRaw = await getUserPref(c.env.DB, params.ownerUserId, overrideKey);
+  const preOverride = parseSupervisorServerOverrideJson(preOverrideRaw);
+  const existingResolution = resolveEffectiveSupervisorDefaults(
+    parseSupervisorDefaultsJson(preAccountRaw),
+    preOverride,
+  );
   const existingDefaults = existingResolution.defaults;
   if (existingDefaults) {
     const existingGate = evaluateAutomaticSupervisionEnablement({
@@ -876,15 +885,15 @@ async function resolveAndPersistOwnerSupervisionDefaults(
     };
   }
 
-  return withOwnerSupervisionPrefsLock(params.ownerUserId, async () => {
-    // Re-read after the async daemon probe: a concurrent override toggle or
-    // manual pool save may have altered the effective scope or already
-    // configured valid pools while the probe was in flight.
-    const latestResolution = await readEffectiveServerSupervisionDefaults(
-      c.env.DB,
-      params.ownerUserId,
-      params.serverId,
-    );
+  const txOutcome = await withOwnerSupervisionPrefsTransaction(c.env.DB, params.ownerUserId, async (tx) => {
+    // Re-read inside the owner DB transaction after the async daemon probe:
+    // concurrent override toggles or manual saves across pods must not be
+    // overwritten or reversed by the older probe result.
+    const latestAccountRaw = await getUserPref(tx, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+    const latestOverrideRaw = await getUserPref(tx, params.ownerUserId, overrideKey);
+    const latestAccountDefaults = parseSupervisorDefaultsJson(latestAccountRaw);
+    const latestOverride = parseSupervisorServerOverrideJson(latestOverrideRaw);
+    const latestResolution = resolveEffectiveSupervisorDefaults(latestAccountDefaults, latestOverride);
     const latestDefaults = latestResolution.defaults;
     if (latestDefaults) {
       const latestGate = evaluateAutomaticSupervisionEnablement({
@@ -892,8 +901,20 @@ async function resolveAndPersistOwnerSupervisionDefaults(
         executionPools: latestDefaults.executionPools,
       });
       if (latestGate.ok) {
-        return { ok: true as const, defaults: latestDefaults, autoConfigured: false };
+        return { ok: true as const, defaults: latestDefaults, autoConfigured: false, wrote: false as const };
       }
+    }
+
+    const overrideDisabledDuringProbe = !latestResolution.deviceOverrideEnabled
+      && (preOverride?.enabled === true
+        || (latestOverrideRaw !== preOverrideRaw && latestOverride?.enabled === false));
+    if (params.preferServerOverride && overrideDisabledDuringProbe) {
+      return {
+        ok: false as const,
+        status: 409 as const,
+        error: 'supervision_scope_changed',
+        message: 'Device override was disabled while auto-resolving supervision defaults.',
+      };
     }
 
     const mergedDefaults = normalizeSupervisorDefaultConfig({
@@ -907,36 +928,53 @@ async function resolveAndPersistOwnerSupervisionDefaults(
     });
     if (latestResolution.deviceOverrideEnabled || params.preferServerOverride) {
       await setUserPref(
-        c.env.DB,
+        tx,
         params.ownerUserId,
         overrideKey,
         JSON.stringify({ enabled: true, defaults: mergedDefaults }),
       );
-      pushSupervisorDefaultsToServer(
-        (payload) => WsBridge.get(params.serverId).sendToDaemon(payload),
-        params.serverId,
-        mergedDefaults,
-      );
-    } else {
-      await setUserPref(
-        c.env.DB,
-        params.ownerUserId,
-        SUPERVISION_USER_DEFAULT_PREF_KEY,
-        JSON.stringify(mergedDefaults),
-      );
-      pushSupervisorDefaultsToServer(
-        (payload) => WsBridge.get(params.serverId).sendToDaemon(payload),
-        params.serverId,
-        mergedDefaults,
-      );
-      await pushAccountSupervisorDefaultsToOtherOwnerDaemons(c.env.DB, params.ownerUserId, {
-        accountDefaults: mergedDefaults,
-        excludeServerId: params.serverId,
-        findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
-      });
+      const revision = await allocateSupervisionDefaultsRevision(tx, params.ownerUserId, overrideKey);
+      return {
+        ok: true as const,
+        defaults: mergedDefaults,
+        autoConfigured: true,
+        wrote: true as const,
+        accountChanged: false,
+        accountDefaults: latestAccountDefaults,
+        revision,
+      };
     }
-    return { ok: true as const, defaults: mergedDefaults, autoConfigured: true };
+    await setUserPref(
+      tx,
+      params.ownerUserId,
+      SUPERVISION_USER_DEFAULT_PREF_KEY,
+      JSON.stringify(mergedDefaults),
+    );
+    const revision = await allocateSupervisionDefaultsRevision(tx, params.ownerUserId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+    return {
+      ok: true as const,
+      defaults: mergedDefaults,
+      autoConfigured: true,
+      wrote: true as const,
+      accountChanged: true,
+      accountDefaults: mergedDefaults,
+      revision,
+    };
   });
+  if (!txOutcome.ok) return txOutcome;
+  if (txOutcome.wrote) {
+    await dispatchSupervisionDefaultsPush(c.env.DB, params.ownerUserId, {
+      sourceServerId: params.serverId,
+      sourceDefaults: txOutcome.defaults,
+      accountDefaults: txOutcome.accountDefaults,
+      accountChanged: txOutcome.accountChanged,
+      revision: txOutcome.revision,
+      findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+      fallbackSend: (id, payload) => WsBridge.get(id).sendToDaemon(payload),
+      rebalancer: daemonPodRebalancer,
+    });
+  }
+  return { ok: true as const, defaults: txOutcome.defaults, autoConfigured: txOutcome.autoConfigured };
 }
 
 /**

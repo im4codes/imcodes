@@ -117,15 +117,14 @@ import {
   SUPERVISION_USER_DEFAULT_PREF_KEY,
   normalizeSupervisorDefaultConfig,
   parseSupervisorDefaultConfig,
-  parseSupervisorDefaultsJson,
   parseSupervisorServerOverrideJson,
-  resolveEffectiveSupervisorDefaults,
   supervisorServerOverridePrefKey,
 } from '../../../shared/supervision-config.js';
 import {
-  pushAccountSupervisorDefaultsToOtherOwnerDaemons,
-  pushSupervisorDefaultsToServer,
-  withOwnerSupervisionPrefsLock,
+  allocateSupervisionDefaultsRevision,
+  dispatchSupervisionDefaultsPush,
+  readEffectiveServerSupervisionDefaults,
+  withOwnerSupervisionPrefsTransaction,
 } from '../util/supervision-defaults-sync.js';
 import {
   REPO_CALLBACK_PREF_KEYS,
@@ -1623,12 +1622,13 @@ serverRoutes.get('/:id/supervision/user-defaults/daemon', async (c) => {
   const denied = await checkDaemonSelfAccess(c, authed.auth, { blockSharedHost: true, denyParticipant: true });
   if (denied) return denied;
   const serverRow = authed.auth;
-  const rawAccount = await getUserPref(c.env.DB, serverRow.userId, SUPERVISION_USER_DEFAULT_PREF_KEY);
-  const rawOverride = await getUserPref(c.env.DB, serverRow.userId, supervisorServerOverridePrefKey(serverId));
-  const accountDefaults = parseSupervisorDefaultsJson(rawAccount);
-  const serverOverride = parseSupervisorServerOverrideJson(rawOverride);
-  const resolution = resolveEffectiveSupervisorDefaults(accountDefaults, serverOverride);
-  return c.json({ defaults: resolution.defaults });
+  const resolution = await withOwnerSupervisionPrefsTransaction(c.env.DB, serverRow.userId, (tx) => (
+    readEffectiveServerSupervisionDefaults(tx, serverRow.userId, serverId)
+  ));
+  return c.json({
+    defaults: resolution.defaults,
+    ...(resolution.revision !== undefined ? { revision: resolution.revision } : {}),
+  });
 });
 
 serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
@@ -1642,37 +1642,35 @@ serverRoutes.put('/:id/supervision/user-defaults/daemon', async (c) => {
   if (!parsed) return c.json({ error: 'invalid_supervision_defaults' }, 400);
   const defaults = normalizeSupervisorDefaultConfig(parsed);
   const overrideKey = supervisorServerOverridePrefKey(serverId);
-  await withOwnerSupervisionPrefsLock(authed.auth.userId, async () => {
+  const committed = await withOwnerSupervisionPrefsTransaction(c.env.DB, authed.auth.userId, async (tx) => {
     const existingOverride = parseSupervisorServerOverrideJson(
-      await getUserPref(c.env.DB, authed.auth.userId, overrideKey),
+      await getUserPref(tx, authed.auth.userId, overrideKey),
     );
     if (existingOverride?.enabled) {
       await setUserPref(
-        c.env.DB,
+        tx,
         authed.auth.userId,
         overrideKey,
         JSON.stringify({ enabled: true, defaults }),
       );
-      pushSupervisorDefaultsToServer(
-        (payload) => WsBridge.get(serverId).sendToDaemon(payload),
-        serverId,
-        defaults,
-      );
-    } else {
-      await setUserPref(c.env.DB, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
-      pushSupervisorDefaultsToServer(
-        (payload) => WsBridge.get(serverId).sendToDaemon(payload),
-        serverId,
-        defaults,
-      );
-      await pushAccountSupervisorDefaultsToOtherOwnerDaemons(c.env.DB, authed.auth.userId, {
-        accountDefaults: defaults,
-        excludeServerId: serverId,
-        findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
-      });
+      const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId, overrideKey);
+      return { accountChanged: false, revision };
     }
+    await setUserPref(tx, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify(defaults));
+    const revision = await allocateSupervisionDefaultsRevision(tx, authed.auth.userId, SUPERVISION_USER_DEFAULT_PREF_KEY);
+    return { accountChanged: true, revision };
   });
-  return c.json({ ok: true, defaults });
+  await dispatchSupervisionDefaultsPush(c.env.DB, authed.auth.userId, {
+    sourceServerId: serverId,
+    sourceDefaults: defaults,
+    accountDefaults: defaults,
+    accountChanged: committed.accountChanged,
+    revision: committed.revision,
+    findBridge: typeof WsBridge.find === 'function' ? (id) => WsBridge.find(id) : undefined,
+    fallbackSend: (id, payload) => WsBridge.get(id).sendToDaemon(payload),
+    rebalancer: daemonPodRebalancer,
+  });
+  return c.json({ ok: true, defaults, revision: committed.revision });
 });
 
 /**

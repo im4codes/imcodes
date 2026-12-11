@@ -5135,6 +5135,19 @@ describe('WsBridge', () => {
       expect(browserWs.sentStrings.some((s) => s.includes('server_only_command') && s.includes('r1'))).toBe(true);
     });
 
+    it('rejects browser forged supervisor_defaults.changed commands', async () => {
+      const { daemonWs, browserWs } = await setupBridge();
+      browserWs.emit('message', JSON.stringify({
+        type: 'supervisor_defaults.changed',
+        defaults: { backend: 'codex-sdk', model: 'gpt-6-luna' },
+        requestId: 'r-sup-1',
+      }));
+      await flushAsync();
+
+      expect(daemonWs.sentStrings.some((s) => s.includes('supervisor_defaults.changed'))).toBe(false);
+      expect(browserWs.sentStrings.some((s) => s.includes('server_only_command') && s.includes('r-sup-1'))).toBe(true);
+    });
+
     it('rejects browser raw server.delete commands', async () => {
       const { daemonWs, browserWs } = await setupBridge();
       browserWs.emit('message', JSON.stringify({ type: 'server.delete', requestId: 'r2' }));

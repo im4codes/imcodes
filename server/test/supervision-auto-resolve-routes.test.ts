@@ -864,4 +864,64 @@ describe('POST supervision/auto-resolve routes', () => {
     expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
     expect(JSON.parse(prefs.get(SUPERVISION_USER_DEFAULT_PREF_KEY)!)).toMatchObject({ model: 'sonnet' });
   });
+
+  it('fails closed with 409 when a share participant probe started with override enabled and owner disables it mid-probe', async () => {
+    const prefs = new Map<string, string>();
+    prefs.set('supervision.server_override:srv-1', JSON.stringify({
+      enabled: true,
+      defaults: {
+        backend: 'codex-sdk',
+        model: 'gpt-5.4',
+        executionPools: {
+          state: 'legacy_unconfigured',
+          primaryDevelopmentPool: { configs: [] },
+          economyTaskPool: { configs: [] },
+        },
+      },
+    }));
+    mockGetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string) => prefs.get(key) ?? null);
+    mockSetUserPref.mockImplementation(async (_db: unknown, _userId: string, key: string, value: string) => {
+      prefs.set(key, value);
+    });
+
+    let resolveProbe!: (value: Record<string, unknown>) => void;
+    sendMachineConfigRequestMock.mockImplementationOnce(
+      () => new Promise<Record<string, unknown>>((resolve) => { resolveProbe = resolve; }),
+    );
+    mockResolveHttpShareAccess.mockResolvedValue({
+      actor: { kind: 'share', effectiveActorRole: 'participant' },
+    });
+    const app = buildApp();
+
+    const pendingAutoResolve = app.request('/api/server/srv-1/supervision/auto-resolve', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ agentType: 'claude-code-sdk' }),
+    });
+    await vi.waitFor(() => expect(sendMachineConfigRequestMock).toHaveBeenCalledTimes(1));
+
+    // Owner disables override mid-probe (from another session/account request).
+    mockResolveHttpShareAccess.mockResolvedValueOnce({ actor: { kind: 'owner', effectiveActorRole: 'owner' } });
+    const disableRes = await app.request('/api/server/srv-1/sessions/deck_app_brain/supervision/defaults', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ deviceOverrideEnabled: false, scope: 'account' }),
+    });
+    expect(disableRes.status).toBe(200);
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
+
+    resolveProbe({
+      type: SUPERVISION_AUTO_RESOLVE_MSG.RESPONSE,
+      requestId: 'req-share-race',
+      ok: true,
+      defaults: makeConfiguredDefaults(),
+    });
+
+    const autoRes = await pendingAutoResolve;
+    expect(autoRes.status).toBe(409);
+    await expect(autoRes.json()).resolves.toMatchObject({ error: 'supervision_scope_changed' });
+    // Must neither re-enable device override nor mutate the owner's account defaults.
+    expect(JSON.parse(prefs.get('supervision.server_override:srv-1')!)).toMatchObject({ enabled: false });
+    expect(prefs.has(SUPERVISION_USER_DEFAULT_PREF_KEY)).toBe(false);
+  });
 });

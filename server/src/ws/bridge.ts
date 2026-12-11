@@ -366,7 +366,7 @@ import { normalizeSessionIdentityContent, sessionIdentityContentLength } from '.
 import {
   buildSupervisorDefaultsChangedFrame,
   readEffectiveServerSupervisionDefaults,
-  withOwnerSupervisionPrefsLock,
+  withOwnerSupervisionPrefsTransaction,
 } from '../util/supervision-defaults-sync.js';
 import {
   MEMORY_MANAGEMENT_CONTEXT_FIELD,
@@ -7192,11 +7192,11 @@ export class WsBridge {
           })());
           postAuthTasks.push((async () => {
             try {
-              await withOwnerSupervisionPrefsLock(authUserId, async () => {
-                const resolution = await readEffectiveServerSupervisionDefaults(db, authUserId, this.serverId);
-                if (!isCurrentAuthConnection()) return;
-                this.sendToDaemon(buildSupervisorDefaultsChangedFrame(resolution.defaults));
-              });
+              const resolution = await withOwnerSupervisionPrefsTransaction(db, authUserId, async (tx) => (
+                readEffectiveServerSupervisionDefaults(tx, authUserId, this.serverId)
+              ));
+              if (!isCurrentAuthConnection()) return;
+              this.sendToDaemon(buildSupervisorDefaultsChangedFrame(resolution.defaults, resolution.revision));
             } catch (err) {
               logger.warn({ err, serverId: this.serverId }, 'failed to push supervision defaults on daemon auth');
             }
@@ -7342,7 +7342,8 @@ export class WsBridge {
             if (parsed.type === DAEMON_COMMAND_TYPES.COMPUTER_USE) continue;
             if (parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_LIST_CANDIDATES
               || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
-              || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_CANCEL) continue;
+              || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_CANCEL
+              || parsed.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED) continue;
             if (parsed.type === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE) {
               this.requestDaemonUpgrade({
                 targetVersion: (parsed as { targetVersion?: unknown }).targetVersion,
@@ -16589,6 +16590,9 @@ export class WsBridge {
         return false;
       }
     } else {
+      if (parsedType === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED) {
+        return false;
+      }
       if (this.db) {
         daemonPodRebalancer.requestDaemonRebalance(this.serverId, this.db);
       }
@@ -17519,9 +17523,11 @@ export class WsBridge {
   }
 
   private isBrowserForbiddenDaemonCommandType(type: string): boolean {
-    // Agent-skills, agent-MCP, and capability requests change what runs on the machine; they
-    // come only from the owner-checked routes, never straight from a browser.
+    // Agent-skills, agent-MCP, capability, and authoritative server-pushed supervision
+    // config commands alter daemon runtime state or policy; they originate only from
+    // authenticated server routes/sync, never straight from a browser socket.
     return type === DAEMON_COMMAND_TYPES.SERVER_DELETE
+      || type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED
       || type.startsWith('daemon.')
       || type.startsWith('capability.')
       || type.startsWith(AGENT_SKILLS_MESSAGE_PREFIX)

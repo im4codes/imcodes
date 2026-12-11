@@ -8,7 +8,16 @@ import {
   SUPERVISION_USER_DEFAULT_PREF_KEY,
   supervisorServerOverridePrefKey,
 } from '../../shared/supervision-config.js';
-import { pushAccountSupervisorDefaultsToOtherOwnerDaemons } from '../src/util/supervision-defaults-sync.js';
+import {
+  __resetSupervisionDefaultsSyncForTests,
+  dispatchSupervisionDefaultsPush,
+  pushAccountSupervisorDefaultsToOtherOwnerDaemons,
+  withOwnerSupervisionPrefsTransaction,
+} from '../src/util/supervision-defaults-sync.js';
+import {
+  DaemonPodRebalancer,
+  SUPERVISION_DEFAULTS_NOTIFY_CHANNEL,
+} from '../src/ws/daemon-pod-rebalance.js';
 
 class MockWs extends EventEmitter {
   sent: Array<string | Buffer> = [];
@@ -47,7 +56,10 @@ async function flush() {
 }
 
 describe('supervision defaults server->daemon WS sync for shared hosts and multi-server owners', () => {
-  beforeEach(() => { WsBridge.getAll().clear(); });
+  beforeEach(() => {
+    WsBridge.getAll().clear();
+    __resetSupervisionDefaultsSyncForTests();
+  });
   afterEach(() => { WsBridge.getAll().clear(); vi.restoreAllMocks(); });
 
   it('pushes effective device-override defaults on daemon WS auth even when CLI control is disabled on a shared host', async () => {
@@ -80,7 +92,7 @@ describe('supervision defaults server->daemon WS sync for shared hosts and multi
       query: async () => [],
       execute: async () => ({ changes: 1 }),
       exec: async () => {},
-      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({}),
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(db),
       close: () => {},
     } as unknown as import('../src/db/client.js').Database;
 
@@ -137,7 +149,7 @@ describe('supervision defaults server->daemon WS sync for shared hosts and multi
       },
       execute: async () => ({ changes: 1 }),
       exec: async () => {},
-      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({}),
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(db),
       close: () => {},
     } as unknown as import('../src/db/client.js').Database;
 
@@ -191,7 +203,7 @@ describe('supervision defaults server->daemon WS sync for shared hosts and multi
         return { changes: 1 };
       },
       exec: async () => {},
-      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn({}),
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(db),
       close: () => {},
     } as unknown as import('../src/db/client.js').Database;
 
@@ -225,5 +237,181 @@ describe('supervision defaults server->daemon WS sync for shared hosts and multi
     const delPush = d1.sentJson().find((msg) => msg.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED);
     expect(delPush).toBeDefined();
     expect(delPush?.defaults).toBeNull();
+  });
+
+  it('fans out account changes to remote-pod daemons via PG NOTIFY and preserves device overrides', async () => {
+    const remoteInherited = 'srv-remote-inherited';
+    const remoteOverridden = 'srv-remote-overridden';
+    const prefs = new Map<string, string>([
+      [SUPERVISION_USER_DEFAULT_PREF_KEY, JSON.stringify({ backend: 'codex-sdk', model: 'gpt-6-luna' })],
+      [supervisorServerOverridePrefKey(remoteOverridden), JSON.stringify({
+        enabled: true,
+        defaults: { backend: 'claude-code-sdk', model: 'opus' },
+      })],
+    ]);
+
+    const notifications: Array<{ channel: string; payload: string }> = [];
+    const remoteDb = {
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('token_hash')) {
+          return { token_hash: 'valid-hash', owner_status: 'active', user_id: 'owner-1', node_role: 'full' };
+        }
+        if (/SELECT user_id\b[\s\S]*FROM servers\s+WHERE id = \$1/.test(sql)) {
+          return { user_id: 'owner-1', owner_status: 'active', actor_status: 'active' };
+        }
+        if (sql.includes('pg_advisory_xact_lock')) return {};
+        if (sql.includes('COALESCE(MAX(updated_at), 0)')) return { max_ts: 4200 };
+        if (sql.includes('FROM user_preferences')) {
+          const val = prefs.get(String(params[1]));
+          return val !== undefined ? { value: val } : null;
+        }
+        return null;
+      },
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('pg_notify') && params[0] === SUPERVISION_DEFAULTS_NOTIFY_CHANNEL) {
+          notifications.push({ channel: String(params[0]), payload: String(params[1]) });
+          return [];
+        }
+        return sql.includes('FROM servers')
+          ? [
+              { id: 'srv-local-source', user_id: 'owner-1', node_role: 'full' },
+              { id: remoteInherited, user_id: 'owner-1', node_role: 'full' },
+              { id: remoteOverridden, user_id: 'owner-1', node_role: 'full' },
+            ]
+          : [];
+      },
+      execute: async () => ({ changes: 1 }),
+      exec: async () => {},
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(remoteDb),
+      close: () => {},
+    } as unknown as import('../src/db/client.js').Database;
+
+    // Pod B holds remoteInherited + remoteOverridden daemons.
+    const bRemoteInherited = WsBridge.get(remoteInherited);
+    const bRemoteOverridden = WsBridge.get(remoteOverridden);
+    const dRemoteInherited = new MockWs();
+    const dRemoteOverridden = new MockWs();
+    bRemoteInherited.handleDaemonConnection(dRemoteInherited as never, remoteDb, {} as never);
+    dRemoteInherited.emit('message', JSON.stringify({ type: 'auth', serverId: remoteInherited, token: 'token' }));
+    bRemoteOverridden.handleDaemonConnection(dRemoteOverridden as never, remoteDb, {} as never);
+    dRemoteOverridden.emit('message', JSON.stringify({ type: 'auth', serverId: remoteOverridden, token: 'token' }));
+    await flush();
+    dRemoteInherited.sent = [];
+    dRemoteOverridden.sent = [];
+
+    // Pod A has no local connections for the remote servers; dispatch publishes PG NOTIFY.
+    const podARebalancer = new DaemonPodRebalancer({ podId: () => 'pod-a' });
+    vi.spyOn(podARebalancer, 'isPgListening').mockReturnValue(true);
+    await dispatchSupervisionDefaultsPush(remoteDb, 'owner-1', {
+      accountDefaults: normalizeSupervisorDefaultConfig({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
+      accountChanged: true,
+      revision: 4200,
+      findBridge: () => undefined,
+      rebalancer: podARebalancer,
+    });
+
+    expect(notifications).toHaveLength(1);
+    expect(notifications[0]?.channel).toBe(SUPERVISION_DEFAULTS_NOTIFY_CHANNEL);
+
+    // Pod B handles PG NOTIFY payload, re-reads DB, pushes to remoteInherited, skips remoteOverridden.
+    const podBRebalancer = new DaemonPodRebalancer({
+      podId: () => 'pod-b',
+      findBridge: (id) => WsBridge.find(id),
+    });
+    (podBRebalancer as unknown as { fullDb: unknown }).fullDb = remoteDb;
+    await podBRebalancer.handleSupervisionDefaultsPayload(notifications[0]!.payload);
+
+    const inheritedPushed = dRemoteInherited.sentJson().find((msg) => msg.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED);
+    const overriddenPushed = dRemoteOverridden.sentJson().find((msg) => msg.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED);
+    expect(inheritedPushed).toMatchObject({
+      type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
+      defaults: expect.objectContaining({ backend: 'codex-sdk', model: 'gpt-6-luna' }),
+      revision: 4200,
+    });
+    expect(overriddenPushed).toBeUndefined();
+  });
+
+  it('never enqueues or replays stale SUPERVISOR_DEFAULTS_CHANGED while daemon is offline, and pushes latest DB state on reconnect', async () => {
+    const serverId = 'srv-offline-push';
+    let accountModel = 'sonnet';
+    const db = {
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('token_hash')) {
+          return { token_hash: 'valid-hash', owner_status: 'active', user_id: 'owner-1', node_role: 'full' };
+        }
+        if (/SELECT user_id\b[\s\S]*FROM servers\s+WHERE id = \$1/.test(sql)) {
+          return { user_id: 'owner-1', owner_status: 'active', actor_status: 'active' };
+        }
+        if (sql.includes('COALESCE(MAX(updated_at), 0)')) return { max_ts: 9001 };
+        if (sql.includes('FROM user_preferences') && params[1] === SUPERVISION_USER_DEFAULT_PREF_KEY) {
+          return { value: JSON.stringify({ backend: 'claude-code-sdk', model: accountModel }) };
+        }
+        return null;
+      },
+      query: async () => [],
+      execute: async () => ({ changes: 1 }),
+      exec: async () => {},
+      transaction: async <T>(fn: (tx: unknown) => Promise<T>) => fn(db),
+      close: () => {},
+    } as unknown as import('../src/db/client.js').Database;
+
+    const bridge = WsBridge.get(serverId);
+    // Offline sendToDaemon must drop SUPERVISOR_DEFAULTS_CHANGED (never queue it).
+    expect(bridge.sendToDaemon(JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
+      defaults: { backend: 'claude-code-sdk', model: 'stale-queued-model' },
+      revision: 1,
+    }))).toBe(false);
+    expect((bridge as unknown as { queue: string[] }).queue).toHaveLength(0);
+
+    // Even if a legacy queued entry existed, reconnect replay skips it and postAuthTasks sends DB's latest defaults.
+    (bridge as unknown as { queue: string[] }).queue.push(JSON.stringify({
+      type: DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED,
+      defaults: { backend: 'claude-code-sdk', model: 'legacy-stale-queued' },
+      revision: 2,
+    }));
+    accountModel = 'opus';
+
+    const daemon = new MockWs();
+    bridge.handleDaemonConnection(daemon as never, db, {} as never);
+    daemon.emit('message', JSON.stringify({ type: 'auth', serverId, token: 'token' }));
+    await flush();
+
+    const pushed = daemon.sentJson().filter((msg) => msg.type === DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED);
+    expect(pushed).toHaveLength(1);
+    expect(pushed[0]).toMatchObject({
+      defaults: expect.objectContaining({ model: 'opus' }),
+      revision: 9001,
+    });
+  });
+
+  it('serializes owner supervision transactions with pg_advisory_xact_lock', async () => {
+    const lockQueries: string[] = [];
+    const activeTxSteps: string[] = [];
+    const db = {
+      queryOne: async (sql: string) => {
+        if (sql.includes('pg_advisory_xact_lock')) lockQueries.push(sql);
+        if (sql.includes('token_hash')) {
+          return { token_hash: 'valid-hash', owner_status: 'active', user_id: 'owner-1', node_role: 'full' };
+        }
+        return null;
+      },
+      transaction: async <T>(fn: (tx: typeof db) => Promise<T>) => fn(db),
+    } as unknown as import('../src/db/client.js').Database;
+
+    await Promise.all([
+      withOwnerSupervisionPrefsTransaction(db, 'owner-1', async () => {
+        activeTxSteps.push('tx1:start');
+        await new Promise((r) => setTimeout(r, 15));
+        activeTxSteps.push('tx1:end');
+      }),
+      withOwnerSupervisionPrefsTransaction(db, 'owner-1', async () => {
+        activeTxSteps.push('tx2:start');
+        activeTxSteps.push('tx2:end');
+      }),
+    ]);
+
+    expect(lockQueries).toHaveLength(2);
+    expect(activeTxSteps).toEqual(['tx1:start', 'tx1:end', 'tx2:start', 'tx2:end']);
   });
 });

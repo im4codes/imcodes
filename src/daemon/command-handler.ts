@@ -2973,7 +2973,10 @@ function dispatchWebCommand(cmd: Record<string, unknown>, serverLink: ServerLink
       void handleServerDelete();
       break;
     case DAEMON_COMMAND_TYPES.SUPERVISOR_DEFAULTS_CHANGED:
-      if (Object.prototype.hasOwnProperty.call(cmd, 'defaults') && applyPushedSupervisorDefaults(cmd.defaults)) {
+      if (
+        Object.prototype.hasOwnProperty.call(cmd, 'defaults')
+        && applyPushedSupervisorDefaults(cmd.defaults, cmd.revision)
+      ) {
         break;
       }
       // Best-effort fallback for legacy bare notifications or busy/invalid pushes.
