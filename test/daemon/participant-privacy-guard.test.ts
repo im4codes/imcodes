@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
@@ -580,14 +580,21 @@ describe('participant-privacy-guard', () => {
         delete process.env.IMCODES_HOME;
         const homeUploads = path.join(fakeHome, '.imcodes', 'uploads');
         await mkdir(homeUploads, { recursive: true });
-        expect(await resolveCanonicalUploadStorageRoot({ homeDir: fakeHome })).toBe(path.resolve(homeUploads));
+        const canonicalHomeUploads = path.resolve(await realpath(homeUploads));
+        expect(await resolveCanonicalUploadStorageRoot({ homeDir: fakeHome })).toBe(canonicalHomeUploads);
 
         const scopedStateDir = path.join(rootDir, 'scoped-imcodes-home');
         const scopedUploads = path.join(scopedStateDir, 'uploads');
         await mkdir(scopedUploads, { recursive: true });
+        const canonicalScopedUploads = path.resolve(await realpath(scopedUploads));
         process.env.IMCODES_HOME = scopedStateDir;
-        expect(await resolveCanonicalUploadStorageRoot()).toBe(path.resolve(scopedUploads));
-        expect(await resolveCanonicalUploadStorageRoot({ homeDir: fakeHome })).toBe(path.resolve(homeUploads));
+        expect(await resolveCanonicalUploadStorageRoot()).toBe(canonicalScopedUploads);
+        expect(await resolveCanonicalUploadStorageRoot({ homeDir: fakeHome })).toBe(canonicalHomeUploads);
+
+        // Symlinked TMPDIR / /var -> /private/var parent alias must resolve to the same canonical upload root.
+        const aliasHome = path.join(rootDir, 'alias-home');
+        await symlink(fakeHome, aliasHome);
+        expect(await resolveCanonicalUploadStorageRoot({ homeDir: aliasHome })).toBe(canonicalHomeUploads);
       } finally {
         if (prevImcodesHome === undefined) delete process.env.IMCODES_HOME;
         else process.env.IMCODES_HOME = prevImcodesHome;
