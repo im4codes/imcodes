@@ -5364,89 +5364,92 @@ export class TransportSessionRuntime implements SessionRuntime {
     this._skipIdleSilenceWaitOnRetry = false;
     const pendingCloseSid = this._pendingCloseOldSessionId;
     this._pendingCloseOldSessionId = null;
-    if (this._providerSessionId || pendingCloseSid) {
-      const sidToClose = this._providerSessionId ?? pendingCloseSid!;
-      if (options.detachProviderSession && this.provider.detachSession) {
-        await this.provider.detachSession(sidToClose);
-      } else {
-        await this.provider.endSession(sidToClose);
-      }
-      this._providerSessionId = null;
-    }
-    if (this._activeTurn) {
-      this._activeTurn.reject({ code: 'CANCELLED', message: 'Session killed', recoverable: false });
-    }
-    this.rollbackActiveSummarySyncReservation();
-    this._sending = false;
-    this._activeTurn = null;
-    this.settleActiveDispatchHandoffs(this._activeDispatchEntries, {
-      providerStarted: this._activeDispatchProviderStarted,
-      providerAccepted: this._activeDispatchProviderAccepted,
-      sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
-      reason: 'session_killed',
-    });
-    this._activeDispatchEntries = [];
-    this.closeOpenTools('cancelled', 'user_cancelled');
-    this.clearStalePendingCancelFallbackTimer();
-    this._activeDispatchCancelled = false;
-    this._activeDispatchProviderStarted = false;
-    this._activeDispatchProviderAccepted = false;
-    this._compactionObservedDispatch = null;
-    this._activeDispatchId = null;
-    this._activeDispatchStartedAt = 0;
-    this._unacknowledgedActiveAppends = [];
-    clearPreEvaluatedParticipantToolDecisions(this.sessionKey);
-    this._activeDispatchStaleRecoveryStarted = false;
-    this._locallyCancelledDispatchIds.clear();
-    this._externalCancelIssuedDispatchIds.clear();
-    this._confirmingStopDispatchIds.clear();
-    this.clearLateStopConfirmations();
-    this._unconfirmedProviderStop = false;
-    this._locallyCancelledActivityGenerations.clear();
-    this._currentActivityGenerationLocallyCancelled = false;
-    this.clearInferredCompactionObservation();
-    this._externalCompletionSettlementsToIgnore = 0;
-    this._externalCompletionGraceCancelsToIgnore = 0;
-    this._externalCompletionGraceCancelDispatchId = null;
-    this._cancelledProviderErrorsToIgnore = 0;
-    this.clearRecoverableRetryTimer();
-    this.cancelCapacityRetry(false);
-    this.clearPendingAuthorityRetryTimer();
-    this._pendingAuthorityRetryAttempts.clear();
-    this._recoverableDispatchRetries = 0;
-    this._recoverableRetryEntryIds = [];
-    if (this._pendingMessages.length > 0) {
-      if (options.preserveTransportQueue) {
-        logger.info(
-          { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
-          'transport runtime kill cleared local pending messages after preserving queue authority',
-        );
-      } else {
-        logger.warn(
-          { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
-          'transport runtime kill cleared pending messages',
-        );
-        try {
-          const resetSnapshot = getTransportQueueStore().reset(this.sessionKey, 'user_clear');
-          timelineEmitter.emit(this.sessionKey, 'transport.queue.reset', {
-            type: 'transport.queue.reset',
-            sessionName: this.sessionKey,
-            queueEpoch: resetSnapshot.queueEpoch || 'ephemeral',
-            queueAuthorityId: resetSnapshot.queueAuthorityId || 'ephemeral',
-            pendingMessageVersion: resetSnapshot.pendingMessageVersion ?? this._pendingVersion,
-            resetReason: 'user_clear',
-          }, { source: 'daemon', confidence: 'high' });
-        } catch (err) {
-          logger.warn({ err, sessionKey: this.sessionKey }, 'transport queue sqlite reset failed during runtime kill');
+    try {
+      if (this._providerSessionId || pendingCloseSid) {
+        const sidToClose = this._providerSessionId ?? pendingCloseSid!;
+        if (options.detachProviderSession && this.provider.detachSession) {
+          await this.provider.detachSession(sidToClose);
+        } else {
+          await this.provider.endSession(sidToClose);
         }
       }
-      this._pendingVersion++;
+    } finally {
+      this._providerSessionId = null;
+      if (this._activeTurn) {
+        this._activeTurn.reject({ code: 'CANCELLED', message: 'Session killed', recoverable: false });
+      }
+      this.rollbackActiveSummarySyncReservation();
+      this._sending = false;
+      this._activeTurn = null;
+      this.settleActiveDispatchHandoffs(this._activeDispatchEntries, {
+        providerStarted: this._activeDispatchProviderStarted,
+        providerAccepted: this._activeDispatchProviderAccepted,
+        sideEffectEvidence: this._activeDispatchHasSideEffectEvidence,
+        reason: 'session_killed',
+      });
+      this._activeDispatchEntries = [];
+      this.closeOpenTools('cancelled', 'user_cancelled');
+      this.clearStalePendingCancelFallbackTimer();
+      this._activeDispatchCancelled = false;
+      this._activeDispatchProviderStarted = false;
+      this._activeDispatchProviderAccepted = false;
+      this._compactionObservedDispatch = null;
+      this._activeDispatchId = null;
+      this._activeDispatchStartedAt = 0;
+      this._unacknowledgedActiveAppends = [];
+      clearPreEvaluatedParticipantToolDecisions(this.sessionKey);
+      this._activeDispatchStaleRecoveryStarted = false;
+      this._locallyCancelledDispatchIds.clear();
+      this._externalCancelIssuedDispatchIds.clear();
+      this._confirmingStopDispatchIds.clear();
+      this.clearLateStopConfirmations();
+      this._unconfirmedProviderStop = false;
+      this._locallyCancelledActivityGenerations.clear();
+      this._currentActivityGenerationLocallyCancelled = false;
+      this.clearInferredCompactionObservation();
+      this._externalCompletionSettlementsToIgnore = 0;
+      this._externalCompletionGraceCancelsToIgnore = 0;
+      this._externalCompletionGraceCancelDispatchId = null;
+      this._cancelledProviderErrorsToIgnore = 0;
+      this.clearRecoverableRetryTimer();
+      this.cancelCapacityRetry(false);
+      this.clearPendingAuthorityRetryTimer();
+      this._pendingAuthorityRetryAttempts.clear();
+      this._recoverableDispatchRetries = 0;
+      this._recoverableRetryEntryIds = [];
+      if (this._pendingMessages.length > 0) {
+        if (options.preserveTransportQueue) {
+          logger.info(
+            { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
+            'transport runtime kill cleared local pending messages after preserving queue authority',
+          );
+        } else {
+          logger.warn(
+            { sessionKey: this.sessionKey, pendingCount: this._pendingMessages.length },
+            'transport runtime kill cleared pending messages',
+          );
+          try {
+            const resetSnapshot = getTransportQueueStore().reset(this.sessionKey, 'user_clear');
+            timelineEmitter.emit(this.sessionKey, 'transport.queue.reset', {
+              type: 'transport.queue.reset',
+              sessionName: this.sessionKey,
+              queueEpoch: resetSnapshot.queueEpoch || 'ephemeral',
+              queueAuthorityId: resetSnapshot.queueAuthorityId || 'ephemeral',
+              pendingMessageVersion: resetSnapshot.pendingMessageVersion ?? this._pendingVersion,
+              resetReason: 'user_clear',
+            }, { source: 'daemon', confidence: 'high' });
+          } catch (err) {
+            logger.warn({ err, sessionKey: this.sessionKey }, 'transport queue sqlite reset failed during runtime kill');
+          }
+        }
+        this._pendingVersion++;
+      }
+      this._pendingMessages = [];
+      this.setStatus('idle');
+      // Per-session memory injection history is daemon-scoped to this session;
+      // a kill ends that scope. clear() is called on session.clear separately.
+      clearRecentInjectionHistory(this.sessionKey);
     }
-    this._pendingMessages = [];
-    this.setStatus('idle');
-    // Per-session memory injection history is daemon-scoped to this session;
-    // a kill ends that scope. clear() is called on session.clear separately.
-    clearRecentInjectionHistory(this.sessionKey);
   }
 
   getHistory(): AgentMessage[] { return [...this._history]; }

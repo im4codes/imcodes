@@ -1812,6 +1812,13 @@ export async function cancelP2pRun(runId: string, serverLink: ServerLink | null,
   const targets = new Set(run.activeTargetSessions);
   if (run.currentTargetSession) targets.add(run.currentTargetSession);
   for (const target of targets) {
+    const runtime = getTransportRuntime(target);
+    if (runtime) {
+      try {
+        await runtime.cancel();
+      } catch { /* ignore */ }
+      continue;
+    }
     try {
       const { sendKey } = await import('../agent/tmux.js');
       await sendKey(target, 'C-c');
