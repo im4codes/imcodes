@@ -690,8 +690,9 @@ import {
   clearServerTabState,
   readLastRememberedServerId,
   readServerSession,
-  sharedServerSessionMemoryKey,
+  readSharedServerSession,
   writeServerSession,
+  writeSharedServerSession,
 } from './server-tab-state.js';
 import { installNativeAppResumeRefresh, scheduleDeferredResumeTask } from './app-resume-refresh.js';
 import { resumeDirectFileTransfers } from './direct-file-transfer.js';
@@ -7281,10 +7282,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       incognitoActiveSessionByServerRef.current.set(selectedServerId, activeSession);
       return;
     }
-    const targetStorageServerId = selectedShareTarget?.kind === 'server'
-      ? sharedServerSessionMemoryKey(selectedServerId)
-      : selectedServerId;
-    writeServerSession(targetStorageServerId, activeSession);
+    if (selectedShareTarget?.kind === 'server') {
+      writeSharedServerSession(selectedServerId, activeSession);
+    } else {
+      writeServerSession(selectedServerId, activeSession);
+    }
   }, [activeSession, isIncognitoMainSessionName, selectedServerId, selectedShareTarget, sharedHashRestorePending]);
 
   /**
@@ -8559,10 +8561,13 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
             || (incognitoMainSessionsByServerRef.current.get(leavingServerId)?.some((s) => s.name === currentSession) ?? false);
           if (isCurrentIncog) {
             incognitoActiveSessionByServerRef.current.set(leavingServerId, currentSession);
-          } else if (!selectedShareTarget) {
-            writeServerSession(leavingServerId, currentSession);
-          } else if (selectedShareTarget.kind === 'server') {
-            writeServerSession(sharedServerSessionMemoryKey(leavingServerId), currentSession);
+          } else {
+            const outgoingShareTarget = selectedShareTargetRef.current;
+            if (!outgoingShareTarget) {
+              writeServerSession(leavingServerId, currentSession);
+            } else if (outgoingShareTarget.kind === 'server') {
+              writeSharedServerSession(leavingServerId, currentSession);
+            }
           }
         }
         resetServerScopedOverlaysAndTargets();
@@ -8646,7 +8651,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const rememberedSharedSession = openedTarget.kind === 'server'
         && !preferredSessionName
         && !options?.openSubSessionId
-        ? readServerSession(sharedServerSessionMemoryKey(opened.server.id))
+        ? readSharedServerSession(opened.server.id)
         : null;
       const activeFromTarget = preferredSessionName
         && mappedSessions.some((session) => session.name === preferredSessionName)
@@ -12080,6 +12085,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       for (const k of Object.keys(localStorage)) {
         if (
           k.startsWith('rcc_session_')
+          || k.startsWith('rcc_shared_session_')
           || k.startsWith('rcc_open_subs_')
           || k.startsWith('rcc_sub_max_')
           || k.startsWith('rcc_sub_desktop_')
@@ -12762,10 +12768,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (isCurrentIncog) {
         incognitoActiveSessionByServerRef.current.set(prevServer, currentSession);
       } else if (rememberIntentRef.current === currentSession) {
-        if (!selectedShareTarget) {
+        const outgoingShareTarget = selectedShareTargetRef.current;
+        if (!outgoingShareTarget) {
           writeServerSession(prevServer, currentSession);
-        } else if (selectedShareTarget.kind === 'server') {
-          writeServerSession(sharedServerSessionMemoryKey(prevServer), currentSession);
+        } else if (outgoingShareTarget.kind === 'server') {
+          writeSharedServerSession(prevServer, currentSession);
         }
       }
     }
@@ -14535,10 +14542,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       if (isCurrentIncog) {
         incognitoActiveSessionByServerRef.current.set(prevServer, currentSession);
       } else if (rememberIntentRef.current === currentSession) {
-        if (!selectedShareTarget) {
+        const outgoingShareTarget = selectedShareTargetNavRef.current;
+        if (!outgoingShareTarget) {
           writeServerSession(prevServer, currentSession);
-        } else if (selectedShareTarget.kind === 'server') {
-          writeServerSession(sharedServerSessionMemoryKey(prevServer), currentSession);
+        } else if (outgoingShareTarget.kind === 'server') {
+          writeSharedServerSession(prevServer, currentSession);
         }
       }
     }

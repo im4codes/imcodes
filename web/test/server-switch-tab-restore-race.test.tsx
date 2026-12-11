@@ -3,7 +3,13 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/preact';
-import { readServerSession, sharedServerSessionMemoryKey, writeServerSession } from '../src/server-tab-state.js';
+import {
+  readLastRememberedServerId,
+  readServerSession,
+  readSharedServerSession,
+  writeServerSession,
+  writeSharedServerSession,
+} from '../src/server-tab-state.js';
 import { writeCachedServerSessions } from '../src/session-list-cache.js';
 
 const {
@@ -1156,15 +1162,18 @@ describe('Server switch tab restoration race', () => {
       expect(view.queryByTestId('pane-vm-124-pub-deck_shared_1')?.getAttribute('data-active')).toBe('true');
     });
     // Initial auto-selection on the shared server does not invent a deliberate choice yet.
-    expect(readServerSession(sharedServerSessionMemoryKey('vm-124-pub'))).toBeNull();
+    expect(readSharedServerSession('vm-124-pub')).toBeNull();
     expect(readServerSession('srv-a')).toBe('deck_own_2');
+    expect(readLastRememberedServerId()).toBe('srv-a');
 
     // Deliberately pick deck_shared_2 and open its sub-session window sub_shared_2.
     fireEvent.click(view.getByTestId('tab-pick-deck_shared_2'));
     await waitFor(() => {
       expect(view.queryByTestId('pane-vm-124-pub-deck_shared_2')?.getAttribute('data-active')).toBe('true');
-      expect(readServerSession(sharedServerSessionMemoryKey('vm-124-pub'))).toBe('deck_shared_2');
+      expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_2');
     });
+    // Deliberate selection on a shared server MUST NOT pollute owned readLastRememberedServerId().
+    expect(readLastRememberedServerId()).toBe('srv-a');
     fireEvent.click(view.getByTestId('sub-pick-sub_shared_2'));
     await waitFor(() => {
       expect(view.queryByTestId('subwin-sub_shared_2')).not.toBeNull();
@@ -1181,7 +1190,7 @@ describe('Server switch tab restoration race', () => {
       expect(view.queryByTestId('subwin-sub_shared_2')).toBeNull();
     });
     expect(readServerSession('srv-a')).toBe('deck_own_2');
-    expect(readServerSession(sharedServerSessionMemoryKey('vm-124-pub'))).toBe('deck_shared_2');
+    expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_2');
     expect(JSON.parse(localStorage.getItem('rcc_open_subs_deck_shared_2') ?? '[]')).toEqual(['sub_shared_2']);
 
     // Switch back to shared server vm-124-pub: must restore deck_shared_2 AND subwin-sub_shared_2!
@@ -1195,14 +1204,30 @@ describe('Server switch tab restoration race', () => {
     });
     expect(readServerSession('srv-a')).toBe('deck_own_2');
     expect(readServerSession('vm-124-pub')).toBeNull();
+    expect(readLastRememberedServerId()).toBe('srv-a');
+
+    // Return to Dashboard via Home button (`handleBackToDashboard` uses selectedShareTargetNavRef):
+    // must keep shared vm-124-pub remembered as deck_shared_2 and NOT pollute owned srv-a / readLastRememberedServerId().
+    const homeBtn = view.container.querySelector('button[title="common.home"], button[title="Home"]') as HTMLButtonElement;
+    expect(homeBtn).not.toBeNull();
+    fireEvent.click(homeBtn);
+    await waitFor(() => {
+      expect(view.queryByTestId('pane-vm-124-pub-deck_shared_2')).toBeNull();
+    });
+    expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_2');
+    expect(readServerSession('vm-124-pub')).toBeNull();
+    expect(readLastRememberedServerId()).toBe('srv-a');
   }, 15_000);
 
-  it('keeps scoped main/subsession shares isolated from shared:<serverId> and falls back cleanly when remembered shared tab is missing', async () => {
+  it('keeps scoped main/subsession shares isolated from full-share and owned memory (including same serverId) and keeps owned auto-entry MRU unpolluted', async () => {
     history.replaceState(null, '', '/#/srv-a/deck_own_1');
     localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://localhost' }));
     localStorage.setItem('rcc_server', 'srv-a');
+    writeServerSession('srv-a', 'deck_own_a');
+    writeServerSession('srv-b', 'deck_own_b');
     writeServerSession('srv-main-share', 'deck_owner_preserved');
-    writeServerSession(sharedServerSessionMemoryKey('vm-124-pub'), 'deck_shared_revoked');
+    writeSharedServerSession('srv-main-share', 'deck_full_share_preserved');
+    writeSharedServerSession('vm-124-pub', 'deck_shared_revoked');
 
     const mainScopedEntry = {
       id: 'share-main-only',
@@ -1293,14 +1318,29 @@ describe('Server switch tab restoration race', () => {
     });
     apiFetchMock.mockImplementation((path: string) => {
       if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
-      if (path.startsWith('/api/watch/sessions')) return Promise.resolve({ sessions: [] });
+      if (path.startsWith('/api/watch/sessions')) {
+        const serverId = new URL(path, 'http://x').searchParams.get('serverId');
+        return Promise.resolve({
+          sessions: serverId === 'srv-b'
+            ? [{ serverId: 'srv-b', sessionName: 'deck_own_b', previewUpdatedAt: Date.now() }]
+            : serverId === 'srv-a'
+              ? [{ serverId: 'srv-a', sessionName: 'deck_own_a', previewUpdatedAt: Date.now() - 86_400_000 }]
+              : [],
+        });
+      }
       if (path === '/api/server') {
         return Promise.resolve({
-          servers: [{ id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 }],
+          servers: [
+            { id: 'srv-a', name: 'Server A', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 1 },
+            { id: 'srv-b', name: 'Server B', status: 'online', lastHeartbeatAt: Date.now(), createdAt: 2 },
+          ],
         });
       }
       if (path === '/api/server/srv-a/sessions') {
-        return Promise.resolve({ sessions: [restRow('deck_own_1', 'OwnOne')] });
+        return Promise.resolve({ sessions: [restRow('deck_own_a', 'OwnA')] });
+      }
+      if (path === '/api/server/srv-b/sessions') {
+        return Promise.resolve({ sessions: [restRow('deck_own_b', 'OwnB')] });
       }
       return Promise.resolve({});
     });
@@ -1310,10 +1350,13 @@ describe('Server switch tab restoration race', () => {
     const wsA = await waitForLatestWs(1);
     await act(async () => {
       wsA.connected = true;
-      wsA.emit({ type: 'session_list', sessions: [wsRow('deck_own_1', { project: 'OwnOne' })] });
+      wsA.emit({ type: 'session_list', sessions: [wsRow('deck_own_a', { project: 'OwnA' })] });
     });
 
-    // Open main-scoped share -> must never touch shared:srv-main-share or owned srv-main-share.
+    // Owned srv-a was remembered BEFORE switching to scoped/shared servers; keep srv-a at head of owned MRU.
+    writeServerSession('srv-a', 'deck_own_a');
+
+    // Open main-scoped share -> must never touch full-share OR owned memory for srv-main-share.
     const mainBtn = await waitFor(() => {
       const btn = Array.from(view.container.querySelectorAll('button')).find((b) =>
         (b.getAttribute('title') ?? '').includes('Scoped Main Host') || (b.textContent ?? '').includes('Scoped Main Host'),
@@ -1325,10 +1368,10 @@ describe('Server switch tab restoration race', () => {
     await waitFor(() => {
       expect(view.queryByTestId('pane-srv-main-share-deck_scoped_main')?.getAttribute('data-active')).toBe('true');
     });
-    expect(readServerSession(sharedServerSessionMemoryKey('srv-main-share'))).toBeNull();
+    expect(readSharedServerSession('srv-main-share')).toBe('deck_full_share_preserved');
     expect(readServerSession('srv-main-share')).toBe('deck_owner_preserved');
 
-    // Open subsession-scoped share -> must never touch shared:srv-sub-share or owned srv-sub-share.
+    // Open subsession-scoped share -> must never touch shared or owned memory for srv-sub-share.
     const subBtn = Array.from(view.container.querySelectorAll('button')).find((b) =>
       (b.getAttribute('title') ?? '').includes('Scoped Sub Host') || (b.textContent ?? '').includes('Scoped Sub Host'),
     )!;
@@ -1336,7 +1379,7 @@ describe('Server switch tab restoration race', () => {
     await waitFor(() => {
       expect(view.queryByTestId('subwin-sub_scoped_1')).not.toBeNull();
     });
-    expect(readServerSession(sharedServerSessionMemoryKey('srv-sub-share'))).toBeNull();
+    expect(readSharedServerSession('srv-sub-share')).toBeNull();
     expect(readServerSession('srv-sub-share')).toBeNull();
 
     // Open server-kind shared server whose remembered tab ('deck_shared_revoked') is gone -> falls back to deck_shared_first without clobbering memory.
@@ -1347,6 +1390,26 @@ describe('Server switch tab restoration race', () => {
     await waitFor(() => {
       expect(view.queryByTestId('pane-vm-124-pub-deck_shared_first')?.getAttribute('data-active')).toBe('true');
     });
-    expect(readServerSession(sharedServerSessionMemoryKey('vm-124-pub'))).toBe('deck_shared_revoked');
+    expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_revoked');
+
+    // Deliberately pick deck_shared_other on vm-124-pub, then verify owned auto-entry (with no rcc_server) still picks srv-a, NOT srv-b or vm-124-pub.
+    fireEvent.click(view.getByTestId('tab-pick-deck_shared_other'));
+    await waitFor(() => {
+      expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_other');
+    });
+    expect(readLastRememberedServerId()).toBe('srv-a');
+
+    view.unmount();
+    cleanup();
+    sessionStorage.clear();
+    history.replaceState(null, '', '/');
+    localStorage.removeItem('rcc_server');
+    localStorage.removeItem('rcc_session');
+    const viewAuto = render(<App />);
+    await waitFor(() => {
+      expect(viewAuto.queryByTestId('pane-srv-a-deck_own_a')?.getAttribute('data-active')).toBe('true');
+    });
+    expect(localStorage.getItem('rcc_server')).toBe('srv-a');
+    expect(readSharedServerSession('vm-124-pub')).toBe('deck_shared_other');
   }, 15_000);
 });

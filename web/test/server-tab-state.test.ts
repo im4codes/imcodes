@@ -2,12 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_REMEMBERED_SERVER_SESSIONS,
   SERVER_SESSION_INDEX_STORAGE_KEY,
+  SHARED_SERVER_SESSION_INDEX_STORAGE_KEY,
   clearServerTabState,
   readLastRememberedServerId,
+  readLastRememberedSharedServerId,
   readServerSession,
+  readSharedServerSession,
   serverSessionStorageKey,
-  sharedServerSessionMemoryKey,
+  sharedServerSessionStorageKey,
   writeServerSession,
+  writeSharedServerSession,
 } from '../src/server-tab-state.js';
 import { TIMELINE_SNAPSHOT_STORAGE_PREFIX } from '../src/local-storage-quota.js';
 
@@ -233,19 +237,83 @@ describe('server tab state', () => {
     expect(readServerSession('a/b', iso)).toBe('tab_slash');
   });
 
-  it('keeps shared:<serverId> keys disjoint from owned serverId keys', () => {
+  it('isolates shared server snapshots and MRU index from owned servers, literal shared:<id>, quota eviction, and clearServerTabState', () => {
     const storage = new MemoryStorage();
-    const sharedKey = sharedServerSessionMemoryKey('vm-124-pub');
-    expect(sharedKey).toBe('shared:vm-124-pub');
-    expect(serverSessionStorageKey(sharedKey)).not.toBe(serverSessionStorageKey('vm-124-pub'));
+    expect(sharedServerSessionStorageKey('vm-124-pub')).toBe('rcc_shared_session_vm-124-pub');
+    expect(sharedServerSessionStorageKey('vm-124-pub')).not.toBe(serverSessionStorageKey('vm-124-pub'));
+    expect(sharedServerSessionStorageKey('vm-124-pub')).not.toBe(serverSessionStorageKey('shared:vm-124-pub'));
 
-    writeServerSession('vm-124-pub', 'deck_owner_tab', storage);
-    writeServerSession(sharedKey, 'deck_shared_tab', storage);
-    expect(readServerSession('vm-124-pub', storage)).toBe('deck_owner_tab');
-    expect(readServerSession(sharedKey, storage)).toBe('deck_shared_tab');
+    // Counterexample 1: owned A -> shared B must NEVER pollute owned readLastRememberedServerId()!
+    writeServerSession('srv-a', 'deck_owned_a', storage);
+    writeSharedServerSession('vm-124-pub', 'deck_shared_b', storage);
+    expect(readLastRememberedServerId(storage)).toBe('srv-a');
+    expect(readLastRememberedSharedServerId(storage)).toBe('vm-124-pub');
 
-    writeServerSession(sharedKey, null, storage);
-    expect(readServerSession(sharedKey, storage)).toBeNull();
-    expect(readServerSession('vm-124-pub', storage)).toBe('deck_owner_tab');
+    // Counterexample 2: shared B vs literal owned 'shared:B' and owned 'B' never collide.
+    writeServerSession('vm-124-pub', 'deck_owner_b', storage);
+    writeServerSession('shared:vm-124-pub', 'deck_literal_owned_prefixed', storage);
+    expect(readServerSession('vm-124-pub', storage)).toBe('deck_owner_b');
+    expect(readServerSession('shared:vm-124-pub', storage)).toBe('deck_literal_owned_prefixed');
+    expect(readSharedServerSession('vm-124-pub', storage)).toBe('deck_shared_b');
+
+    // Forgetting shared B never touches owned B or literal owned 'shared:B'.
+    writeSharedServerSession('vm-124-pub', null, storage);
+    expect(readSharedServerSession('vm-124-pub', storage)).toBeNull();
+    expect(readLastRememberedSharedServerId(storage)).toBeNull();
+    expect(readServerSession('vm-124-pub', storage)).toBe('deck_owner_b');
+    expect(readServerSession('shared:vm-124-pub', storage)).toBe('deck_literal_owned_prefixed');
+    expect(readLastRememberedServerId(storage)).toBe('shared:vm-124-pub');
+
+    // Shared eviction past MAX_REMEMBERED_SERVER_SESSIONS only evicts shared keys, never owned keys.
+    const total = MAX_REMEMBERED_SERVER_SESSIONS + 5;
+    for (let i = 0; i < total; i += 1) writeSharedServerSession(`shr-${i}`, `deck_shr_${i}`, storage);
+    expect(readSharedServerSession('shr-0', storage)).toBeNull();
+    expect(readSharedServerSession(`shr-${total - 1}`, storage)).toBe(`deck_shr_${total - 1}`);
+    expect(JSON.parse(storage.getItem(SHARED_SERVER_SESSION_INDEX_STORAGE_KEY)!)).toHaveLength(MAX_REMEMBERED_SERVER_SESSIONS);
+    expect(readServerSession('srv-a', storage)).toBe('deck_owned_a');
+    expect(readServerSession('shared:vm-124-pub', storage)).toBe('deck_literal_owned_prefixed');
+
+    // Quota fallback isolates owned vs shared scopes (including literal 'shared:srv-a'), and clearServerTabState clears both.
+    storage.throwOn = new Set(['set']);
+    writeServerSession('shared:shr-hot', 'owned_fallback_tab', storage);
+    writeSharedServerSession('shr-hot', 'shared_fallback_tab', storage);
+    expect(readServerSession('shared:shr-hot', storage)).toBe('owned_fallback_tab');
+    expect(readSharedServerSession('shr-hot', storage)).toBe('shared_fallback_tab');
+    expect(readLastRememberedServerId(storage)).toBe('shared:shr-hot');
+    expect(readLastRememberedSharedServerId(storage)).toBe('shr-hot');
+
+    storage.throwOn = new Set();
+    clearServerTabState(storage);
+    expect(readServerSession('srv-a', storage)).toBeNull();
+    expect(readServerSession('shared:shr-hot', storage)).toBeNull();
+    expect(readSharedServerSession('shr-hot', storage)).toBeNull();
+    expect(readLastRememberedServerId(storage)).toBeNull();
+    expect(readLastRememberedSharedServerId(storage)).toBeNull();
+    expect(storage.keys()).toEqual([]);
+  });
+
+  it('passes raw serverId as preferredServerId during quota reclaim for shared servers', () => {
+    class QuotaStorage extends MemoryStorage {
+      maxTotalLength = Number.POSITIVE_INFINITY;
+      override setItem(key: string, value: string): void {
+        const prev = this.getItem(key)?.length ?? 0;
+        const total = this.keys().reduce((sum, k) => sum + (this.getItem(k)?.length ?? 0), 0);
+        if (total - prev + value.length > this.maxTotalLength) {
+          throw new DOMException('quota', 'QuotaExceededError');
+        }
+        super.setItem(key, value);
+      }
+    }
+    const storage = new QuotaStorage();
+    storage.setItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-other:old`, JSON.stringify([{ ts: 1, text: 'x'.repeat(120) }]));
+    storage.setItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}vm-124-pub:tab`, JSON.stringify([{ ts: 5, text: 'keep' }]));
+    storage.setItem(sharedServerSessionStorageKey('vm-124-pub'), 'tab1');
+    storage.setItem(SHARED_SERVER_SESSION_INDEX_STORAGE_KEY, JSON.stringify(['vm-124-pub']));
+    storage.maxTotalLength = storage.keys().reduce((sum, k) => sum + (storage.getItem(k)?.length ?? 0), 0);
+
+    writeSharedServerSession('vm-124-pub', 'deck_shared_hotwave_brain', storage);
+    expect(readSharedServerSession('vm-124-pub', storage)).toBe('deck_shared_hotwave_brain');
+    expect(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}srv-other:old`)).toBeNull();
+    expect(storage.getItem(`${TIMELINE_SNAPSHOT_STORAGE_PREFIX}vm-124-pub:tab`)).not.toBeNull();
   });
 });
