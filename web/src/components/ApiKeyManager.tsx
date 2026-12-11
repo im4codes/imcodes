@@ -1,22 +1,51 @@
 import { useEffect, useState } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import {
+  API_KEY_SCOPE_BIND_ONLY,
+  buildDaemonBindCommands,
+  normalizeApiKeyScope,
+  type ApiKeyScope,
+  type DaemonBindCommands,
+} from '@shared/api-key-bind.js';
 import { apiFetch, getApiBaseUrl } from '../api.js';
 
 export const API_KEYS_PAGE_SIZE = 6;
 
 export type ApiKeyStatusFilter = 'all' | 'active' | 'revoked';
 
-interface KeyInfo {
+export interface ApiKeyInfo {
   id: string;
   label: string | null;
   createdAt: number;
   revokedAt: number | null;
+  scope?: ApiKeyScope;
+  canCopyBindCommand?: boolean;
 }
 
 interface Props {
-  keys: KeyInfo[];
+  keys: ApiKeyInfo[];
   onKeysChanged: () => void;
   pageSize?: number;
+}
+
+type CopyTarget =
+  | 'key'
+  | 'bind_url'
+  | 'bind_command'
+  | 'install_bind_unix'
+  | 'install_bind_win'
+  | 'revealed_unix'
+  | 'revealed_win'
+  | 'revealed_bind';
+
+async function writeClipboardText(text: string): Promise<boolean> {
+  try {
+    if (!navigator.clipboard?.writeText) return false;
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 interface RevokeTarget {
@@ -107,12 +136,22 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
   const [newLabel, setNewLabel] = useState('');
   const [newKey, setNewKey] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
-  const [copiedTarget, setCopiedTarget] = useState<'key' | 'bind_url' | 'bind_command' | null>(null);
+  const [copiedTarget, setCopiedTarget] = useState<CopyTarget | null>(null);
+  const [bannerCopyFallback, setBannerCopyFallback] = useState(false);
   const [revokeTarget, setRevokeTarget] = useState<RevokeTarget | null>(null);
   const [revokeError, setRevokeError] = useState<string | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState<ApiKeyStatusFilter>('all');
   const [page, setPage] = useState(1);
+  const [loadingBindKeyId, setLoadingBindKeyId] = useState<string | null>(null);
+  const [copiedRowKeyId, setCopiedRowKeyId] = useState<string | null>(null);
+  const [rowCopyError, setRowCopyError] = useState<string | null>(null);
+  const [revealedBind, setRevealedBind] = useState<{
+    keyId: string;
+    label: string | null;
+    commands: DaemonBindCommands;
+    clipboardFallback: boolean;
+  } | null>(null);
 
   const effectivePageSize = Math.max(1, pageSize);
   const activeCount = keys.filter((k) => !k.revokedAt).length;
@@ -135,14 +174,17 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
   }, [totalPages]);
 
   const bindUrl = newKey ? `${getApiBaseUrl()}/bind/${newKey}` : '';
-  const bindCommand = bindUrl ? `imcodes bind ${bindUrl}` : '';
+  const commands = bindUrl ? buildDaemonBindCommands(bindUrl) : null;
 
   const handleGenerate = async () => {
     setGenerating(true);
     setGenError(null);
     setCopiedTarget(null);
+    setBannerCopyFallback(false);
     try {
-      const body = newLabel.trim() ? { label: newLabel.trim() } : {};
+      const body = newLabel.trim()
+        ? { label: newLabel.trim(), scope: API_KEY_SCOPE_BIND_ONLY }
+        : { scope: API_KEY_SCOPE_BIND_ONLY };
       const res = await apiFetch<{ id: string; apiKey: string }>('/api/auth/user/me/keys', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -166,6 +208,7 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
     setRevokeError(null);
     try {
       await apiFetch(`/api/auth/user/me/keys/${revokeTarget.id}`, { method: 'DELETE' });
+      if (revealedBind?.keyId === revokeTarget.id) setRevealedBind(null);
       setRevokeTarget(null);
       onKeysChanged();
     } catch (err) {
@@ -174,11 +217,47 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
     }
   };
 
-  const handleCopy = (target: 'key' | 'bind_url' | 'bind_command', text: string) => {
+  const handleCopy = (target: CopyTarget, text: string) => {
     if (!text) return;
-    navigator.clipboard.writeText(text);
-    setCopiedTarget(target);
-    setTimeout(() => setCopiedTarget((prev) => (prev === target ? null : prev)), 2000);
+    void writeClipboardText(text).then((ok) => {
+      if (ok) {
+        setBannerCopyFallback(false);
+        setCopiedTarget(target);
+        setTimeout(() => setCopiedTarget((prev) => (prev === target ? null : prev)), 2000);
+      } else {
+        setBannerCopyFallback(true);
+      }
+    });
+  };
+
+  const handleCopyExistingBindCommand = async (key: ApiKeyInfo) => {
+    setLoadingBindKeyId(key.id);
+    setRowCopyError(null);
+    try {
+      const res = await apiFetch<{ id: string; apiKey: string; bindUrl?: string }>(
+        `/api/auth/user/me/keys/${encodeURIComponent(key.id)}/bind-credential`,
+      );
+      const base = getApiBaseUrl();
+      const resolvedUrl = base ? `${base}/bind/${res.apiKey}` : (res.bindUrl ?? '');
+      const nextCommands = buildDaemonBindCommands(resolvedUrl);
+      const ok = await writeClipboardText(nextCommands.unixInstallBind);
+      setRevealedBind({
+        keyId: key.id,
+        label: key.label,
+        commands: nextCommands,
+        clipboardFallback: !ok,
+      });
+      if (ok) {
+        setCopiedRowKeyId(key.id);
+        setTimeout(() => setCopiedRowKeyId((prev) => (prev === key.id ? null : prev)), 2000);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('Failed to retrieve bind credential:', err);
+      setRowCopyError(t('api_key.copy_bind_error', { detail: msg }));
+    } finally {
+      setLoadingBindKeyId((prev) => (prev === key.id ? null : prev));
+    }
   };
 
   const handleFilterChange = (nextFilter: ApiKeyStatusFilter) => {
@@ -210,10 +289,50 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
           </div>
         </div>
 
-        {newKey && (
+        {newKey && commands && (
           <div class="api-key-banner">
             <div class="api-key-banner-title">{t('api_key.save_once')}</div>
+            <div class="api-key-banner-hint">{t('api_key.bind_only_hint')}</div>
+            {bannerCopyFallback && (
+              <div class="api-key-banner-hint" style={{ color: '#fbbf24' }}>{t('api_key.clipboard_fallback_hint')}</div>
+            )}
             <div class="api-key-banner-grid">
+              <div>
+                <div class="api-key-banner-label">{t('api_key.unix_install_bind_command')}</div>
+                <div class="api-key-banner-row">
+                  <code class="api-key-banner-code">{commands.unixInstallBind}</code>
+                  <button type="button" class="btn btn-primary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('install_bind_unix', commands.unixInstallBind)}>
+                    {copiedTarget === 'install_bind_unix' ? t('api_key.copied') : t('api_key.copy_install_bind_unix')}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div class="api-key-banner-label">{t('api_key.win_install_bind_command')}</div>
+                <div class="api-key-banner-row">
+                  <code class="api-key-banner-code">{commands.windowsInstallBind}</code>
+                  <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('install_bind_win', commands.windowsInstallBind)}>
+                    {copiedTarget === 'install_bind_win' ? t('api_key.copied') : t('api_key.copy_install_bind_win')}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div class="api-key-banner-label">{t('api_key.bind_command')}</div>
+                <div class="api-key-banner-row">
+                  <code class="api-key-banner-code">{commands.bindOnly}</code>
+                  <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('bind_command', commands.bindOnly)}>
+                    {copiedTarget === 'bind_command' ? t('api_key.copied') : t('api_key.copy_bind_command')}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div class="api-key-banner-label">{t('api_key.bind_url')}</div>
+                <div class="api-key-banner-row">
+                  <code class="api-key-banner-code">{commands.bindUrl}</code>
+                  <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('bind_url', commands.bindUrl)}>
+                    {copiedTarget === 'bind_url' ? t('api_key.copied') : t('api_key.copy')}
+                  </button>
+                </div>
+              </div>
               <div>
                 <div class="api-key-banner-label">{t('api_key.raw_key')}</div>
                 <div class="api-key-banner-row">
@@ -223,23 +342,8 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
                   </button>
                 </div>
               </div>
-              <div>
-                <div class="api-key-banner-label">{t('api_key.bind_url')}</div>
-                <div class="api-key-banner-row">
-                  <code class="api-key-banner-code">{bindUrl}</code>
-                  <button type="button" class="btn btn-secondary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('bind_url', bindUrl)}>
-                    {copiedTarget === 'bind_url' ? t('api_key.copied') : t('api_key.copy')}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <div class="api-key-banner-label">{t('api_key.bind_command')}</div>
-                <div class="api-key-banner-row">
-                  <code class="api-key-banner-code">{bindCommand}</code>
-                  <button type="button" class="btn btn-primary" style={{ whiteSpace: 'nowrap' }} onClick={() => handleCopy('bind_command', bindCommand)}>
-                    {copiedTarget === 'bind_command' ? t('api_key.copied') : t('api_key.copy_bind_command')}
-                  </button>
-                </div>
+              <div class="api-key-banner-hint">
+                {t('api_key.install_npm_fallback')}: <code>{commands.npmFallback}</code>
               </div>
             </div>
             <button type="button" class="btn btn-secondary" style={{ marginTop: 10, fontSize: 12 }} onClick={() => setNewKey(null)}>
@@ -295,6 +399,58 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
               )}
             </div>
 
+            {rowCopyError && (
+              <div class="dashboard-error" style={{ marginTop: 8 }}>{rowCopyError}</div>
+            )}
+
+            {revealedBind && (
+              <div class="api-key-revealed-panel" role="region" aria-label={t('api_key.install_bind_panel_title')}>
+                <div class="api-key-revealed-header">
+                  <span class="api-key-banner-title" style={{ marginBottom: 0 }}>
+                    {t('api_key.install_bind_panel_title')}: {revealedBind.label || t('api_key.no_label')}
+                  </span>
+                  <button type="button" class="btn btn-secondary" style={{ fontSize: 11 }} onClick={() => setRevealedBind(null)}>
+                    {t('api_key.dismiss')}
+                  </button>
+                </div>
+                {revealedBind.clipboardFallback && (
+                  <div class="api-key-banner-hint" style={{ color: '#fbbf24' }}>{t('api_key.clipboard_fallback_hint')}</div>
+                )}
+                <div class="api-key-banner-grid">
+                  <div>
+                    <div class="api-key-banner-label">{t('api_key.unix_install_bind_command')}</div>
+                    <div class="api-key-banner-row">
+                      <code class="api-key-banner-code">{revealedBind.commands.unixInstallBind}</code>
+                      <button type="button" class="btn btn-primary" style={{ fontSize: 11, whiteSpace: 'nowrap' }} onClick={() => handleCopy('revealed_unix', revealedBind.commands.unixInstallBind)}>
+                        {copiedTarget === 'revealed_unix' ? t('api_key.copied') : t('api_key.copy_install_bind_unix')}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <div class="api-key-banner-label">{t('api_key.win_install_bind_command')}</div>
+                    <div class="api-key-banner-row">
+                      <code class="api-key-banner-code">{revealedBind.commands.windowsInstallBind}</code>
+                      <button type="button" class="btn btn-secondary" style={{ fontSize: 11, whiteSpace: 'nowrap' }} onClick={() => handleCopy('revealed_win', revealedBind.commands.windowsInstallBind)}>
+                        {copiedTarget === 'revealed_win' ? t('api_key.copied') : t('api_key.copy_install_bind_win')}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <div class="api-key-banner-label">{t('api_key.bind_command')}</div>
+                    <div class="api-key-banner-row">
+                      <code class="api-key-banner-code">{revealedBind.commands.bindOnly}</code>
+                      <button type="button" class="btn btn-secondary" style={{ fontSize: 11, whiteSpace: 'nowrap' }} onClick={() => handleCopy('revealed_bind', revealedBind.commands.bindOnly)}>
+                        {copiedTarget === 'revealed_bind' ? t('api_key.copied') : t('api_key.copy_bind_command')}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="api-key-banner-hint">
+                    {t('api_key.install_npm_fallback')}: <code>{revealedBind.commands.npmFallback}</code>
+                  </div>
+                </div>
+              </div>
+            )}
+
             {filteredKeys.length === 0 ? (
               <div class="dashboard-empty">{t('api_key.empty_filtered')}</div>
             ) : (
@@ -309,9 +465,18 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
                     </tr>
                   </thead>
                   <tbody>
-                    {pageItems.map((k) => (
+                    {pageItems.map((k) => {
+                      const keyScope = normalizeApiKeyScope(k.scope);
+                      return (
                       <tr key={k.id} class="api-key-row">
-                        <td class="api-key-cell-label">{k.label || t('api_key.no_label')}</td>
+                        <td class="api-key-cell-label">
+                          <span>{k.label || t('api_key.no_label')}</span>
+                          {k.scope && (
+                            <span class={`api-key-scope ${keyScope === API_KEY_SCOPE_BIND_ONLY ? 'is-bind-only' : 'is-full'}`}>
+                              {keyScope === API_KEY_SCOPE_BIND_ONLY ? t('api_key.scope_bind_only') : t('api_key.scope_full')}
+                            </span>
+                          )}
+                        </td>
                         <td class="api-key-cell-created">{new Date(k.createdAt).toLocaleDateString()}</td>
                         <td class="api-key-cell-status">
                           <span class={`api-key-status ${k.revokedAt ? 'is-revoked' : 'is-active'}`}>
@@ -320,18 +485,36 @@ export function ApiKeyManager({ keys, onKeysChanged, pageSize = API_KEYS_PAGE_SI
                         </td>
                         <td class="api-key-cell-actions">
                           {!k.revokedAt && (
-                            <button
-                              type="button"
-                              class="btn btn-secondary"
-                              style={{ fontSize: 11, color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.32)' }}
-                              onClick={() => { setRevokeError(null); setRevokeTarget({ id: k.id, label: k.label }); }}
-                            >
-                              {t('api_key.revoke')}
-                            </button>
+                            <div class="api-key-row-actions-group">
+                              {k.canCopyBindCommand && (
+                                <button
+                                  type="button"
+                                  class="btn btn-secondary"
+                                  style={{ fontSize: 11 }}
+                                  disabled={loadingBindKeyId === k.id}
+                                  onClick={() => { void handleCopyExistingBindCommand(k); }}
+                                >
+                                  {copiedRowKeyId === k.id
+                                    ? t('api_key.copied')
+                                    : loadingBindKeyId === k.id
+                                      ? t('api_key.loading_bind_command')
+                                      : t('api_key.copy_install_bind')}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                class="btn btn-secondary"
+                                style={{ fontSize: 11, color: '#f87171', borderColor: 'rgba(248, 113, 113, 0.32)' }}
+                                onClick={() => { setRevokeError(null); setRevokeTarget({ id: k.id, label: k.label }); }}
+                              >
+                                {t('api_key.revoke')}
+                              </button>
+                            </div>
                           )}
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
 

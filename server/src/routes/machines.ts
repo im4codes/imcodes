@@ -412,7 +412,7 @@ export async function listControlledMachines(
 }
 
 // GET /api/machines — owned + actively shared controlled machines with DB-backed presence.
-machinesRoutes.get('/', requireAuth(), async (c) => {
+machinesRoutes.get('/', requireAuth({ allowBindOnlyKey: true }), async (c) => {
   let userId = c.get('userId' as never) as string;
   let delegatedActorUserId: string | undefined;
   let sourceServerId: string | undefined;
@@ -577,7 +577,7 @@ machinesRoutes.post('/:serverId/remark', requireAuth(), async (c) => {
 // POST /api/machines/:serverId/upgrade — explicit retry for a controlled node.
 // Automatic convergence is server-owned; this route is the bounded manual
 // escape hatch after a terminal install failure or a deferred safety gate.
-machinesRoutes.post('/:serverId/upgrade', requireAuth(), async (c) => {
+machinesRoutes.post('/:serverId/upgrade', requireAuth({ allowBindOnlyKey: true }), async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('serverId') ?? '';
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
@@ -775,7 +775,7 @@ machinesRoutes.post('/desk-binding', requireAuth(), async (c) => {
 // desk-binding, it chooses a relationship rather than acting on the device, so
 // it lives outside the `/:serverId/` operator namespace and admits only the
 // owner of both rows.
-machinesRoutes.post(MACHINE_HOST_LINK_ROUTE, requireAuth(), async (c) => {
+machinesRoutes.post(MACHINE_HOST_LINK_ROUTE, requireAuth({ allowBindOnlyKey: true }), async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.query('serverId')?.trim();
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);
@@ -1035,7 +1035,7 @@ machinesRoutes.post('/:serverId/remote-desktop-permissions', requireAuth(), asyn
 });
 
 // POST /api/machines/:serverId/remote-desktop-worker — operator quick repair.
-machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth(), async (c) => {
+machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth({ allowBindOnlyKey: true }), async (c) => {
   const userId = c.get('userId' as never) as string;
   const serverId = c.req.param('serverId');
   if (!serverId) return c.json({ error: 'invalid_body' }, 400);

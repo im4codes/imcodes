@@ -1698,7 +1698,20 @@
     "revoke_dialog_warning_daemons": "実行中のデーモン（独自のサーバートークンを使用）は切断されず、現在のブラウザセッションも終了しません。",
     "revoke_dialog_continue": "続行",
     "revoke_dialog_confirm_prompt": "確認のためキー名を入力してください:",
-    "revoke_dialog_confirm_btn": "キーを失効"
+    "revoke_dialog_confirm_btn": "キーを失効",
+    "unix_install_bind_command": "インストール＆バインド（Linux / macOS）",
+    "copy_install_bind_unix": "Linux/macOS をコピー",
+    "win_install_bind_command": "インストール＆バインド（Windows PowerShell）",
+    "copy_install_bind_win": "Windows をコピー",
+    "install_npm_fallback": "npm による代替インストール",
+    "bind_only_hint": "新しいデバイスのバインド専用キーです（セッション・チャット・ファイル・アカウント設定にはアクセスできません）。失効するまで下の一覧からいつでもインストール＋バインドコマンドをコピーできます。",
+    "scope_bind_only": "バインド専用",
+    "scope_full": "アカウントキー",
+    "copy_install_bind": "インストール+バインドをコピー",
+    "loading_bind_command": "読み込み中...",
+    "install_bind_panel_title": "インストール＆バインドコマンド",
+    "clipboard_fallback_hint": "ブラウザによりクリップボードへの書き込みがブロックされました。下のコマンドを手動でコピーしてください。",
+    "copy_bind_error": "バインドコマンドの取得に失敗しました（{{detail}}）。"
   },
   "getting_started": {
     "step1_pending": "ステップ1: APIキーを生成する",

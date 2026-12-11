@@ -160,6 +160,7 @@ export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_DONE = 'task_pair_done';
 export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED = 'task_pair_paused';
 export const PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT = 'task_pair_audit';
 export const PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP = 'remote_desktop';
+export const PUSH_NOTIFICATION_TYPE_DEVICE_BIND = 'device_bind';
 export const PUSH_NOTIFICATION_TYPE_SUBSESSION = 'subsession';
 export const PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION = 'live_activity_subsession';
 
@@ -171,6 +172,7 @@ export type PushNotificationType =
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
   | typeof PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
   | typeof PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
+  | typeof PUSH_NOTIFICATION_TYPE_DEVICE_BIND
   | typeof PUSH_NOTIFICATION_TYPE_SUBSESSION
   | typeof PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION;
 
@@ -218,6 +220,7 @@ export function isSubSessionPushEvent(payload: {
     || payload.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_PAUSED
     || payload.type === PUSH_NOTIFICATION_TYPE_TASK_PAIR_AUDIT
     || payload.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
+    || payload.type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND
   ) {
     return false;
   }
@@ -227,9 +230,18 @@ export function isSubSessionPushEvent(payload: {
 
 export interface PushTypeFilterPayload {
   type?: PushNotificationType | string | null;
+  mandatory?: boolean | null;
   data?: Record<string, string> | null;
   session?: string | null;
   eventType?: string | null;
+}
+
+/** True when a push payload is a non-dismissible mandatory security alert. */
+export function isMandatorySecurityPush(payload: {
+  type?: PushNotificationType | string | null;
+  mandatory?: boolean | null;
+}): boolean {
+  return payload.mandatory === true || payload.type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND;
 }
 
 /** Evaluate whether `allowedTypes` permits dispatching `payload` (type + sub-session opt-in). */
@@ -237,6 +249,7 @@ export function isPushTypeAllowedForPayload(
   allowedTypes: readonly string[],
   payload: PushTypeFilterPayload,
 ): boolean {
+  if (isMandatorySecurityPush(payload)) return true;
   if (payload.type && !allowedTypes.includes(payload.type)) return false;
   if (isSubSessionPushEvent(payload) && !allowedTypes.includes(PUSH_NOTIFICATION_TYPE_SUBSESSION)) {
     return false;
@@ -278,8 +291,13 @@ export const APNS_MAX_PAYLOAD_BYTES = 4096;
 export const PUSH_REPLY_ACTION_JWT_TYPE = 'ask-reply-action' as const;
 
 /** High-priority security alerts that must bypass per-server mute allowlists. */
-export function shouldBypassServerPushMute(type?: PushNotificationType | null): boolean {
-  return type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP;
+export function shouldBypassServerPushMute(
+  type?: PushNotificationType | string | null,
+  mandatory?: boolean | null,
+): boolean {
+  return mandatory === true
+    || type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP
+    || type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND;
 }
 
 /**

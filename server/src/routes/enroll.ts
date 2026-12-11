@@ -31,6 +31,7 @@ import {
 } from '../services/controlled-node-artifact-distribution.js';
 import { randomHex, sha256Hex, encryptBotConfig, decryptBotConfig } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
+import { notifyDeviceBind } from '../services/device-bind-notification.js';
 import { requireAuth } from '../security/authorization.js';
 import logger from '../util/logger.js';
 import { AUTH_IDENTITY_ERRORS } from '../../../shared/auth-identity.js';
@@ -376,7 +377,7 @@ export function createEnrollRoutes(
   enrollRoutes.use('/v2/node-artifact', compressArtifactDownload);
   enrollRoutes.use(CONTROLLED_NODE_INSTALL_EXECUTABLE_SUBPATH, compressArtifactDownload);
 
-enrollRoutes.post('/v2/ticket', requireAuth(), async (c) => {
+enrollRoutes.post('/v2/ticket', requireAuth({ allowBindOnlyKey: true }), async (c) => {
   const originCheck = checkOrigin(c);
   if (!originCheck.ok) return c.json({ error: originCheck.reason }, 403);
 
@@ -3013,6 +3014,15 @@ enrollRoutes.post('/v2/redeem', async (c) => {
       os, arch, installId,
     },
   }, c.env.DB).catch(() => {});
+  if (result.kind === 'created') {
+    await notifyDeviceBind(c.env.DB, c.env, {
+      userId: result.userId,
+      serverId: result.serverId,
+      deviceName: result.displayName,
+      source: 'controlled_node',
+      clientIp: ip,
+    });
+  }
   return c.json({
     serverId: result.serverId,
     nodeId: result.nodeId,
@@ -3234,6 +3244,16 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
       hostServerId: result.hostServerId,
     },
   }, c.env.DB);
+  if (result.kind === 'created') {
+    await notifyDeviceBind(c.env.DB, c.env, {
+      userId,
+      serverId: result.serverId,
+      deviceName: result.displayName,
+      source: 'controlled_node',
+      keyId,
+      clientIp: ip,
+    });
+  }
 
   return c.json({
     ok: true as const,

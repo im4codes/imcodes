@@ -1698,7 +1698,20 @@
     "revoke_dialog_warning_daemons": "No desconectará los daemons en ejecución (usan sus propios tokens de servidor) ni cerrará tu sesión actual en el navegador.",
     "revoke_dialog_continue": "Continuar",
     "revoke_dialog_confirm_prompt": "Escribe el nombre de la clave para confirmar:",
-    "revoke_dialog_confirm_btn": "Revocar clave"
+    "revoke_dialog_confirm_btn": "Revocar clave",
+    "unix_install_bind_command": "Instalar y vincular (Linux / macOS)",
+    "copy_install_bind_unix": "Copiar Linux/macOS",
+    "win_install_bind_command": "Instalar y vincular (Windows PowerShell)",
+    "copy_install_bind_win": "Copiar Windows",
+    "install_npm_fallback": "Instalación alternativa con npm",
+    "bind_only_hint": "Limitada estrictamente a vincular nuevos dispositivos: no puede acceder a sesiones, chats, archivos ni ajustes de cuenta. Puedes copiar su comando de instalación y vinculación en cualquier momento desde la lista inferior.",
+    "scope_bind_only": "Solo vincular",
+    "scope_full": "Clave de cuenta",
+    "copy_install_bind": "Copiar instalar + vincular",
+    "loading_bind_command": "Cargando...",
+    "install_bind_panel_title": "Comandos de instalación y vinculación",
+    "clipboard_fallback_hint": "El navegador bloqueó el portapapeles; copia el comando manualmente abajo.",
+    "copy_bind_error": "No se pudo cargar el comando de vinculación ({{detail}})."
   },
   "getting_started": {
     "step1_pending": "Paso 1: Genera una clave API",

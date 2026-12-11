@@ -224,8 +224,8 @@ async function accountSessionRemainsCurrent(
   if (session.id.startsWith(API_KEY_ACCOUNT_SESSION_PREFIX)) {
     const apiKeyId = session.id.slice(API_KEY_ACCOUNT_SESSION_PREFIX.length);
     if (!apiKeyId) return false;
-    const row = await db.queryOne<{ id: string }>(
-      `SELECT api_key.id
+    const row = await db.queryOne<{ id: string; scope?: string | null }>(
+      `SELECT api_key.id, api_key.scope
          FROM api_keys AS api_key
          JOIN users AS account ON account.id = api_key.user_id
         WHERE api_key.id = $1 AND api_key.user_id = $2
@@ -236,7 +236,7 @@ async function accountSessionRemainsCurrent(
         FOR UPDATE OF api_key`,
       [apiKeyId, session.userId, now],
     );
-    return row != null;
+    return row != null && row.scope !== 'bind_only';
   }
   const row = await db.queryOne<{ id: string }>(
     `SELECT account.id

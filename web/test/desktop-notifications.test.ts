@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
+  PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
   PUSH_NOTIFICATION_TYPE_SESSION_ERROR,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
@@ -286,6 +287,21 @@ describe('desktop-notifications', () => {
         serverId: 'srv-1',
         session: 'deck_sub_worker1',
         ts: 4,
+      }),
+    ).toBe(true);
+  });
+
+  it('always allows mandatory device_bind security notifications even when all types and servers are disabled', () => {
+    setLocalPushNotificationPreferences([]);
+    setLocalPushEnabledServers([]);
+    expect(
+      shouldShowDesktopNotification({
+        eventId: 'evt-bind-sec-1',
+        title: 'New Device Bound',
+        body: 'MacBook bound',
+        notificationType: PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
+        serverId: 'srv-muted',
+        ts: 10,
       }),
     ).toBe(true);
   });

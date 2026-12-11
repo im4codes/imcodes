@@ -1,16 +1,11 @@
 import { useState, useEffect, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
+import { API_KEY_SCOPE_BIND_ONLY, buildDaemonBindCommands } from '@shared/api-key-bind.js';
 import { apiFetch } from '../api.js';
-
-interface KeyInfo {
-  id: string;
-  label: string | null;
-  createdAt: number;
-  revokedAt: number | null;
-}
+import type { ApiKeyInfo } from './ApiKeyManager.js';
 
 interface Props {
-  keys: KeyInfo[];
+  keys: ApiKeyInfo[];
   onKeyCreated: () => void;
   onDeviceAppeared: () => void;
 }
@@ -20,7 +15,7 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
   const existingKey = keys.find((k) => !k.revokedAt);
   const [apiKey, setApiKey] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [copiedTarget, setCopiedTarget] = useState<'unix' | 'win' | null>(null);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const hasBindUrl = !!(apiKey || existingKey);
@@ -42,7 +37,7 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
     try {
       const res = await apiFetch<{ apiKey: string }>('/api/auth/user/me/keys', {
         method: 'POST',
-        body: JSON.stringify({ label: 'first-key' }),
+        body: JSON.stringify({ label: 'first-key', scope: API_KEY_SCOPE_BIND_ONLY }),
       });
       setApiKey(res.apiKey);
       onKeyCreated();
@@ -53,10 +48,11 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
     }
   };
 
-  const handleCopy = (text: string) => {
-    navigator.clipboard.writeText(text);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+  const handleCopy = (target: 'unix' | 'win', text: string) => {
+    void Promise.resolve(navigator.clipboard?.writeText(text)).then(() => {
+      setCopiedTarget(target);
+      setTimeout(() => setCopiedTarget((prev) => (prev === target ? null : prev)), 2000);
+    }).catch(() => {});
   };
 
   // Use the server URL (not window.location.origin which is https://localhost on native)
@@ -72,9 +68,8 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
     : existingKey
       ? `${serverUrl}/bind/<your-api-key>`
       : '';
-  const fullCmd = bindUrl
-    ? `curl -fsSL https://im.codes/install.sh | bash && imcodes bind ${bindUrl}`
-    : '';
+  const commands = bindUrl ? buildDaemonBindCommands(bindUrl) : null;
+  const fullCmd = commands ? commands.unixInstallBind : '';
 
   return (
     <div style={{ border: '1px solid #334155', borderRadius: 12, padding: 24, marginBottom: 24 }}>
@@ -105,14 +100,23 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
             <pre style={{ margin: 0, color: '#e2e8f0', fontSize: 13, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
               {fullCmd}
             </pre>
-            {apiKey && (
-              <button
-                class="btn btn-secondary"
-                style={{ marginTop: 10, fontSize: 11 }}
-                onClick={() => handleCopy(fullCmd)}
-              >
-                {copied ? t('api_key.copied') : t('api_key.copy')}
-              </button>
+            {apiKey && commands && (
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
+                <button
+                  class="btn btn-secondary"
+                  style={{ fontSize: 11 }}
+                  onClick={() => handleCopy('unix', fullCmd)}
+                >
+                  {copiedTarget === 'unix' ? t('api_key.copied') : t('api_key.copy')}
+                </button>
+                <button
+                  class="btn btn-secondary"
+                  style={{ fontSize: 11 }}
+                  onClick={() => handleCopy('win', commands.windowsInstallBind)}
+                >
+                  {copiedTarget === 'win' ? t('api_key.copied') : t('api_key.copy_install_bind_win')}
+                </button>
+              </div>
             )}
             <div style={{ marginTop: 12, fontSize: 12, color: '#64748b' }}>
               Installs imcodes and binds this machine to your account.

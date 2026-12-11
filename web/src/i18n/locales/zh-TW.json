@@ -1698,7 +1698,20 @@
     "revoke_dialog_warning_daemons": "這不會中斷執行中的常駐程式（它們使用獨立的伺服器權杖），也不會結束目前的瀏覽器工作階段。",
     "revoke_dialog_continue": "繼續",
     "revoke_dialog_confirm_prompt": "請輸入金鑰名稱以確認：",
-    "revoke_dialog_confirm_btn": "確認撤銷"
+    "revoke_dialog_confirm_btn": "確認撤銷",
+    "unix_install_bind_command": "安裝並綁定（Linux / macOS）",
+    "copy_install_bind_unix": "複製 Linux/macOS 命令",
+    "win_install_bind_command": "安裝並綁定（Windows PowerShell）",
+    "copy_install_bind_win": "複製 Windows 命令",
+    "install_npm_fallback": "備用 npm 安裝方式",
+    "bind_only_hint": "此金鑰僅限用於綁定新裝置，無法存取工作階段、聊天、檔案或帳號設定；未撤銷前可隨時在下方列表一鍵複製安裝+綁定命令。",
+    "scope_bind_only": "僅限綁定",
+    "scope_full": "帳號憑證",
+    "copy_install_bind": "複製安裝+綁定",
+    "loading_bind_command": "取得中...",
+    "install_bind_panel_title": "安裝與綁定命令",
+    "clipboard_fallback_hint": "瀏覽器封鎖了自動寫入剪貼簿，請直接複製下方命令。",
+    "copy_bind_error": "取得綁定命令失敗（{{detail}}）。"
   },
   "getting_started": {
     "step1_pending": "步驟 1：生成 API 金鑰",

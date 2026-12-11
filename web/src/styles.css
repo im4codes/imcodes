@@ -25449,6 +25449,26 @@ button.quick-agent-delegation-preset.active {
   font-size: 14px;
   margin-bottom: 10px;
 }
+.api-key-banner-hint {
+  color: #94a3b8;
+  font-size: 12px;
+  line-height: 1.5;
+  margin-bottom: 10px;
+}
+.api-key-revealed-panel {
+  background: rgba(56, 189, 248, 0.06);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 10px;
+  padding: 14px;
+  margin-bottom: 12px;
+}
+.api-key-revealed-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
 .api-key-banner-grid {
   display: grid;
   gap: 10px;
@@ -25572,6 +25592,33 @@ button.quick-agent-delegation-preset.active {
 .api-key-cell-actions {
   text-align: right;
   white-space: nowrap;
+}
+.api-key-row-actions-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.api-key-scope {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+.api-key-scope.is-bind-only {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+.api-key-scope.is-full {
+  color: #94a3b8;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.26);
 }
 .api-key-status {
   display: inline-flex;

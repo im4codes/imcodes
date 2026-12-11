@@ -1698,7 +1698,20 @@
     "revoke_dialog_warning_daemons": "Запущенные демоны не отключатся (они используют собственные токены сервера), а текущая сессия в браузере сохранится.",
     "revoke_dialog_continue": "Продолжить",
     "revoke_dialog_confirm_prompt": "Введите имя ключа для подтверждения:",
-    "revoke_dialog_confirm_btn": "Отозвать ключ"
+    "revoke_dialog_confirm_btn": "Отозвать ключ",
+    "unix_install_bind_command": "Установка и привязка (Linux / macOS)",
+    "copy_install_bind_unix": "Копировать Linux/macOS",
+    "win_install_bind_command": "Установка и привязка (Windows PowerShell)",
+    "copy_install_bind_win": "Копировать Windows",
+    "install_npm_fallback": "Альтернативная установка через npm",
+    "bind_only_hint": "Ключ ограничен только привязкой новых устройств и не даёт доступа к сессиям, чатам, файлам или настройкам аккаунта. Команду установки и привязки можно скопировать в любой момент из списка ниже.",
+    "scope_bind_only": "Только привязка",
+    "scope_full": "Ключ аккаунта",
+    "copy_install_bind": "Копировать установку+привязку",
+    "loading_bind_command": "Загрузка...",
+    "install_bind_panel_title": "Команды установки и привязки",
+    "clipboard_fallback_hint": "Браузер заблокировал запись в буфер обмена — скопируйте команду вручную ниже.",
+    "copy_bind_error": "Не удалось загрузить команду привязки ({{detail}})."
   },
   "getting_started": {
     "step1_pending": "Шаг 1: Сгенерируйте API-ключ",

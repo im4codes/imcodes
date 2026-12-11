@@ -20,6 +20,7 @@ import { randomHex, sha256Hex, signJwt, verifyJwt, hashPassword, verifyPassword 
 import { checkAuthLockout, rateLimiter, recordAuthFailure } from '../security/lockout.js';
 import {
   authFailureResponse,
+  BIND_ONLY_KEY_SCOPE_REFUSAL,
   COMPANION_CREDENTIAL_REFUSAL,
   CREDENTIAL_KIND_REFUSAL,
   DOC_COLLABORATOR_SCOPE_REFUSAL,
@@ -29,6 +30,8 @@ import {
   resolveServerWebSocketAccess,
   type ResolveAuthOptions,
 } from '../security/authorization.js';
+import { API_KEY_SCOPE_BIND_ONLY, isApiKeyScope, normalizeApiKeyScope } from '../../../shared/api-key-bind.js';
+import { decryptBindOnlyApiKey, encryptBindOnlyApiKey } from '../security/api-key-bind-secret.js';
 import { isAccountSessionJwt } from '../security/account-session-jwt.js';
 import {
   buildDesktopSetupCallbackRedirectUrl,
@@ -141,12 +144,15 @@ async function resolveAccountAuth(
   // disabled or pending user holds no identity here either. Daemon server-tokens and short-lived companion credentials never manage accounts or keys.
   const h = c as unknown as Parameters<typeof resolveAuthOutcome>[0] & Pick<import('hono').Context, 'json'>;
   const resolution = await resolveAuthOutcome(h, options);
-  if (resolution.identityChanged) {
+  if (resolution.identityChanged || resolution.bindOnlyKeyDenied) {
     return { ok: false, response: authFailureResponse(h, resolution) };
   }
   const auth = resolution.auth;
   if (!auth || auth.serverId || auth.credentialKind === 'daemon') {
     return { ok: false, response: h.json({ error: 'unauthorized' }, 401) };
+  }
+  if (auth.credentialKind === 'api_key' && auth.apiKeyScope === API_KEY_SCOPE_BIND_ONLY) {
+    return { ok: false, response: h.json({ error: 'forbidden', reason: BIND_ONLY_KEY_SCOPE_REFUSAL }, 403) };
   }
   if (auth.credentialKind === 'companion' || auth.companionParentUserId) {
     return { ok: false, response: h.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403) };
@@ -338,8 +344,8 @@ authRoutes.post('/register', async (c) => {
 // GET /api/auth/user/me — get authenticated user (cookie, Bearer API key or JWT)
 // NOTE: must be registered before /user/:id to avoid Hono matching id='me'
 authRoutes.get('/user/me', async (c) => {
-  const resolution = await resolveAuthOutcome(c);
-  if (resolution.identityChanged) return authFailureResponse(c, resolution);
+  const resolution = await resolveAuthOutcome(c, { allowBindOnlyKey: true });
+  if (resolution.identityChanged || resolution.bindOnlyKeyDenied) return authFailureResponse(c, resolution);
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) return c.json({ error: 'unauthorized' }, 401);
   const user = await getUserById(c.env.DB, userId);
@@ -440,21 +446,35 @@ authRoutes.post('/user/me/keys', async (c) => {
 
   const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
   const label = typeof body.label === 'string' ? body.label : null;
+  if (body.scope !== undefined && !isApiKeyScope(body.scope)) {
+    return c.json({ error: 'invalid_scope' }, 400);
+  }
+  const scope = normalizeApiKeyScope(body.scope);
 
   const rawKey = `deck_${randomHex(32)}`;
   const keyHash = sha256Hex(rawKey);
   const keyId = randomHex(16);
   const now = Date.now();
+  const encryptedKey = scope === API_KEY_SCOPE_BIND_ONLY
+    ? encryptBindOnlyApiKey(rawKey, userId, keyId, c.env)
+    : null;
 
   await c.env.DB.execute(
-    'INSERT INTO api_keys (id, user_id, key_hash, label, created_at) VALUES ($1, $2, $3, $4, $5)',
-    [keyId, userId, keyHash, label, now],
+    'INSERT INTO api_keys (id, user_id, key_hash, label, created_at, scope, encrypted_key) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+    [keyId, userId, keyHash, label, now, scope, encryptedKey],
   );
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
-  await logAuthAudit(c, { userId, action: 'auth.create_key', ip }, c.env.DB);
+  await logAuthAudit(c, { userId, action: 'auth.create_key', ip, details: { scope } }, c.env.DB);
 
-  return c.json({ id: keyId, apiKey: rawKey, label, createdAt: now }, 201);
+  return c.json({
+    id: keyId,
+    apiKey: rawKey,
+    label,
+    createdAt: now,
+    scope,
+    canCopyBindCommand: scope === API_KEY_SCOPE_BIND_ONLY && encryptedKey !== null,
+  }, 201);
 });
 
 // GET /api/auth/user/me/keys — list all API keys for the authenticated user (no raw key)
@@ -463,26 +483,78 @@ authRoutes.get('/user/me/keys', async (c) => {
   if (!authed.ok) return authed.response;
   const userId = authed.userId;
 
-  const results = await c.env.DB.query<{ id: string; label: string | null; created_at: number; revoked_at: number | null }>(
-    'SELECT id, label, created_at, revoked_at FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC',
+  const results = await c.env.DB.query<{
+    id: string;
+    label: string | null;
+    created_at: number;
+    revoked_at: number | null;
+    scope?: string | null;
+    has_encrypted_key?: boolean | number | null;
+  }>(
+    'SELECT id, label, created_at, revoked_at, scope, (encrypted_key IS NOT NULL) AS has_encrypted_key FROM api_keys WHERE user_id = $1 ORDER BY created_at DESC',
     [userId],
   );
 
-  const keys = results.map((r) => ({
-    id: r.id,
-    label: r.label,
-    createdAt: r.created_at,
-    revokedAt: r.revoked_at,
-  }));
+  const keys = results.map((r) => {
+    const scope = normalizeApiKeyScope(r.scope);
+    const hasEncryptedKey = Boolean(r.has_encrypted_key);
+    return {
+      id: r.id,
+      label: r.label,
+      createdAt: r.created_at,
+      revokedAt: r.revoked_at,
+      scope,
+      canCopyBindCommand: scope === API_KEY_SCOPE_BIND_ONLY && r.revoked_at == null && hasEncryptedKey,
+    };
+  });
 
   return c.json({ keys });
+});
+
+// GET /api/auth/user/me/keys/:keyId/bind-credential — decrypt bind-only API key on demand for install+bind copy
+authRoutes.get('/user/me/keys/:keyId/bind-credential', async (c) => {
+  const authed = await resolveAccountAuth(c);
+  if (!authed.ok) return authed.response;
+  const userId = authed.userId;
+  const keyId = c.req.param('keyId');
+  if (!keyId) return c.json({ error: 'not_found' }, 404);
+
+  const row = await c.env.DB.queryOne<{
+    id: string;
+    scope?: string | null;
+    encrypted_key?: string | null;
+    revoked_at: number | null;
+    grace_expires_at?: number | null;
+  }>(
+    'SELECT id, scope, encrypted_key, revoked_at, grace_expires_at FROM api_keys WHERE id = $1 AND user_id = $2',
+    [keyId, userId],
+  );
+  if (!row) return c.json({ error: 'not_found' }, 404);
+  if (row.revoked_at !== null || (row.grace_expires_at != null && row.grace_expires_at <= Date.now())) {
+    return c.json({ error: 'key_revoked' }, 403);
+  }
+  if (normalizeApiKeyScope(row.scope) !== API_KEY_SCOPE_BIND_ONLY || !row.encrypted_key) {
+    return c.json({ error: 'bind_credential_unavailable' }, 403);
+  }
+  const apiKey = decryptBindOnlyApiKey(row.encrypted_key, userId, row.id, c.env);
+  if (!apiKey) {
+    return c.json({ error: 'decryption_failed' }, 500);
+  }
+  const rawServerUrl = typeof c.env.SERVER_URL === 'string' ? c.env.SERVER_URL.trim() : '';
+  const baseUrl = (rawServerUrl || new URL(c.req.url).origin).replace(/\/+$/, '');
+  c.header('Cache-Control', 'no-store');
+  return c.json({
+    id: row.id,
+    apiKey,
+    bindUrl: `${baseUrl}/bind/${apiKey}`,
+  });
 });
 
 // DELETE /api/auth/user/me/keys/:keyId — revoke a specific API key
 authRoutes.delete('/user/me/keys/:keyId', async (c) => {
   const keyId = c.req.param('keyId');
   const resolution = await resolveAuthOutcome(c);
-  if (resolution.identityChanged) return authFailureResponse(c, resolution);
+  if (resolution.identityChanged || resolution.bindOnlyKeyDenied) return authFailureResponse(c, resolution);
   if (resolution.auth?.credentialKind === 'companion' || resolution.auth?.companionParentUserId) {
     return c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403);
   }
@@ -565,7 +637,7 @@ const wsTicketSchema = z.object({ serverId: z.string() });
 
 authRoutes.post('/ws-ticket', async (c) => {
   const resolution = await resolveAuthOutcome(c);
-  if (resolution.identityChanged) return authFailureResponse(c, resolution);
+  if (resolution.identityChanged || resolution.bindOnlyKeyDenied) return authFailureResponse(c, resolution);
   const userId = resolution.auth && !resolution.auth.serverId ? resolution.auth.userId : null;
   if (!userId) return c.json({ error: 'unauthorized' }, 401);
 
@@ -1889,6 +1961,7 @@ authRoutes.post('/logout', async (c) => {
   const targetUserId = parsedBody.success ? parsedBody.data?.userId : undefined;
   const allowChangedClientIdentity = Boolean(logoutAll || targetUserId);
   const authResolution = await resolveAuthOutcome(c, { allowChangedClientIdentity });
+  if (authResolution.bindOnlyKeyDenied) return authFailureResponse(c, authResolution);
   if (!allowChangedClientIdentity && authResolution.identityChanged) {
     return authFailureResponse(c, authResolution);
   }
@@ -2069,6 +2142,7 @@ authRoutes.get('/accounts', async (c) => {
   const db = c.env.DB;
   const isSecure = isSecureCookieRequest(c);
   const activeRes = await resolveAuthOutcome(c, { allowChangedClientIdentity: true });
+  if (activeRes.bindOnlyKeyDenied) return authFailureResponse(c, activeRes);
   if (activeRes.auth?.credentialKind === 'companion' || activeRes.auth?.companionParentUserId) {
     return c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403);
   }
@@ -2314,6 +2388,7 @@ const switchAccountSchema = z.object({
 // POST /api/auth/switch-account — atomically switch active browser account via HttpOnly rcc_accounts slot
 authRoutes.post('/switch-account', async (c) => {
   const bearerRes = await resolveAuthOutcome(c, { allowChangedClientIdentity: true });
+  if (bearerRes.bindOnlyKeyDenied) return authFailureResponse(c, bearerRes);
   if (bearerRes.auth?.credentialKind === 'companion' || bearerRes.auth?.companionParentUserId) {
     return c.json({ error: 'forbidden', reason: COMPANION_CREDENTIAL_REFUSAL }, 403);
   }

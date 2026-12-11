@@ -3,6 +3,7 @@ import type { Env } from '../env.js';
 import { randomHex, sha256Hex } from '../security/crypto.js';
 import { createServer, getServerById, updateServerToken, withTransaction } from '../db/queries.js';
 import { logAudit } from '../security/audit.js';
+import { notifyDeviceBind } from '../services/device-bind-notification.js';
 import { requireAuth } from '../security/authorization.js';
 import { rateLimiter } from '../security/lockout.js';
 import { activeUserExistsSql } from '../security/user-status.js';
@@ -62,12 +63,19 @@ bindRoutes.post('/confirm', async (c) => {
   if (!pending) return c.json({ error: 'invalid_code' }, 404);
 
   await logAudit({ userId: pending.user_id, action: 'bind.confirm', ip, details: { serverId } }, c.env.DB);
+  await notifyDeviceBind(c.env.DB, c.env, {
+    userId: pending.user_id,
+    serverId,
+    deviceName: pending.server_name,
+    source: 'daemon_confirm',
+    clientIp: ip,
+  });
 
   return c.json({ serverId, token: rawToken });
 });
 
 // POST /api/bind/direct — single-step bind for web-authenticated users (API key already in hand)
-bindRoutes.post('/direct', requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true }), async (c) => {
+bindRoutes.post('/direct', requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true, allowBindOnlyKey: true }), async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = z.object({ serverName: z.string().min(1).max(64) }).safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
@@ -84,13 +92,21 @@ bindRoutes.post('/direct', requireAuth({ refuseDaemonCredential: true, refuseCom
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAudit({ userId, action: 'bind.direct', ip, details: { serverId } }, c.env.DB);
+  await notifyDeviceBind(c.env.DB, c.env, {
+    userId,
+    serverId,
+    deviceName: serverName,
+    source: 'daemon_bind',
+    keyId,
+    clientIp: ip,
+  });
 
   return c.json({ serverId, token: rawToken, serverName }, 201);
 });
 
 // POST /api/bind/rebind — replace token for an existing server (--force re-bind)
 // Authenticated via Bearer API key (same as /direct). Requires serverId to match the caller's user.
-bindRoutes.post('/rebind', requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true }), async (c) => {
+bindRoutes.post('/rebind', requireAuth({ refuseDaemonCredential: true, refuseCompanionCredential: true, allowBindOnlyKey: true }), async (c) => {
   const body = await c.req.json().catch(() => null);
   const parsed = z.object({ serverId: z.string(), serverName: z.string().min(1).max(64) }).safeParse(body);
   if (!parsed.success) return c.json({ error: 'invalid_body' }, 400);
@@ -110,6 +126,14 @@ bindRoutes.post('/rebind', requireAuth({ refuseDaemonCredential: true, refuseCom
 
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   await logAudit({ userId, action: 'bind.rebind', ip, details: { serverId } }, c.env.DB);
+  await notifyDeviceBind(c.env.DB, c.env, {
+    userId,
+    serverId,
+    deviceName: serverName,
+    source: 'daemon_rebind',
+    keyId,
+    clientIp: ip,
+  });
 
   return c.json({ token: rawToken });
 });

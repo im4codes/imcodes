@@ -1698,7 +1698,20 @@
     "revoke_dialog_warning_daemons": "此操作不会断开正在运行的守护进程（它们使用独立的服务器令牌），也不会结束当前浏览器会话。",
     "revoke_dialog_continue": "继续",
     "revoke_dialog_confirm_prompt": "请输入密钥名称以确认：",
-    "revoke_dialog_confirm_btn": "确认吊销"
+    "revoke_dialog_confirm_btn": "确认吊销",
+    "unix_install_bind_command": "安装并绑定（Linux / macOS）",
+    "copy_install_bind_unix": "复制 Linux/macOS 命令",
+    "win_install_bind_command": "安装并绑定（Windows PowerShell）",
+    "copy_install_bind_win": "复制 Windows 命令",
+    "install_npm_fallback": "备用 npm 安装方式",
+    "bind_only_hint": "该密钥仅限用于绑定新设备，无法访问会话、聊天、文件或账号设置；未吊销前可随时在下方列表中一键复制安装+绑定命令。",
+    "scope_bind_only": "仅限绑定",
+    "scope_full": "账号凭证",
+    "copy_install_bind": "复制安装+绑定",
+    "loading_bind_command": "获取中...",
+    "install_bind_panel_title": "安装与绑定命令",
+    "clipboard_fallback_hint": "浏览器阻止了自动写入剪贴板，请直接复制下方命令。",
+    "copy_bind_error": "获取绑定命令失败（{{detail}}）。"
   },
   "getting_started": {
     "step1_pending": "步骤 1：生成 API Key",

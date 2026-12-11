@@ -1698,7 +1698,20 @@
     "revoke_dialog_warning_daemons": "It will not disconnect running daemons (they use their own server tokens) or end your current browser session.",
     "revoke_dialog_continue": "Continue",
     "revoke_dialog_confirm_prompt": "Type the key name to confirm:",
-    "revoke_dialog_confirm_btn": "Revoke Key"
+    "revoke_dialog_confirm_btn": "Revoke Key",
+    "unix_install_bind_command": "Install & bind (Linux / macOS)",
+    "copy_install_bind_unix": "Copy Linux/macOS",
+    "win_install_bind_command": "Install & bind (Windows PowerShell)",
+    "copy_install_bind_win": "Copy Windows",
+    "install_npm_fallback": "Fallback install via npm",
+    "bind_only_hint": "Scoped strictly to binding new devices — cannot access sessions, chats, files, or account settings. You can copy its install + bind command anytime from the list below.",
+    "scope_bind_only": "Bind only",
+    "scope_full": "Account key",
+    "copy_install_bind": "Copy install + bind",
+    "loading_bind_command": "Loading...",
+    "install_bind_panel_title": "Install & bind commands",
+    "clipboard_fallback_hint": "Clipboard write was blocked by the browser — please copy manually below.",
+    "copy_bind_error": "Failed to load bind command ({{detail}})."
   },
   "getting_started": {
     "step1_pending": "Step 1: Generate an API Key",

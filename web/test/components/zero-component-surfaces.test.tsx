@@ -261,9 +261,15 @@ describe('previously uncovered component surfaces', () => {
     render(<GettingStarted keys={[]} onKeyCreated={onKeyCreated} onDeviceAppeared={vi.fn()} />);
     fireEvent.click(screen.getByText('api_key.generate'));
     await waitFor(() => expect(onKeyCreated).toHaveBeenCalled());
+    expect(apiFetchMock).toHaveBeenCalledWith('/api/auth/user/me/keys', {
+      method: 'POST',
+      body: JSON.stringify({ label: 'first-key', scope: 'bind_only' }),
+    });
     fireEvent.click(await screen.findByText('api_key.copy'));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('curl -fsSL https://im.codes/install.sh | bash && imcodes bind'));
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('key-1'));
+    fireEvent.click(screen.getByText('api_key.copy_install_bind_win'));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expect.stringContaining('irm https://im.codes/install.ps1 | iex; imcodes bind'));
     expect(document.body.textContent).toContain('npm install -g imcodes');
     cleanup();
 

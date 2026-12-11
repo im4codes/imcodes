@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'preact/hooks';
 import { useTranslation } from 'react-i18next';
-import { ApiKeyManager } from '../components/ApiKeyManager.js';
+import { ApiKeyManager, type ApiKeyInfo } from '../components/ApiKeyManager.js';
 import { ServerList, type ServerCliControlViewState } from '../components/ServerList.js';
 import { GettingStarted } from '../components/GettingStarted.js';
 import { LanguageSwitcher } from '../components/LanguageSwitcher.js';
@@ -63,13 +63,6 @@ interface ServerInfo {
   accountBadge?: string;
 }
 
-interface KeyInfo {
-  id: string;
-  label: string | null;
-  createdAt: number;
-  revokedAt: number | null;
-}
-
 const TAB_ORDER: DashboardTab[] = ['devices', 'keys', 'account'];
 
 export function DashboardPage({
@@ -98,7 +91,7 @@ export function DashboardPage({
   const showDashboardProBtn = resolvedNativeProSupported || resolvedProUnlocked;
   const [servers, setServers] = useState<ServerInfo[]>(externalServers ?? []);
   const [cliControlStateByServer, setCliControlStateByServer] = useState<Record<string, ServerCliControlViewState>>({});
-  const [keys, setKeys] = useState<KeyInfo[]>([]);
+  const [keys, setKeys] = useState<ApiKeyInfo[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<DashboardTab>('devices');
   const [visitedTabs, setVisitedTabs] = useState<Set<DashboardTab>>(() => new Set(['devices']));
@@ -149,7 +142,7 @@ export function DashboardPage({
     try {
       const [serverRes, keyRes] = await Promise.all([
         apiFetch<{ servers: ServerInfo[] }>('/api/server'),
-        apiFetch<{ keys: KeyInfo[] }>('/api/auth/user/me/keys'),
+        apiFetch<{ keys: ApiKeyInfo[] }>('/api/auth/user/me/keys'),
       ]);
       const preservedCompanions = (externalServers ?? []).filter(
         (s) => Boolean(s.accountUserId) && !serverRes.servers.some((p) => p.id === s.id),

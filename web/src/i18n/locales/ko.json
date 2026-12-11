@@ -1698,7 +1698,20 @@
     "revoke_dialog_warning_daemons": "실행 중인 데몬은 자체 서버 토큰을 사용하므로 연결이 끊기지 않으며, 현재 브라우저 세션도 유지됩니다.",
     "revoke_dialog_continue": "계속",
     "revoke_dialog_confirm_prompt": "확인을 위해 키 이름을 입력하세요:",
-    "revoke_dialog_confirm_btn": "키 폐기"
+    "revoke_dialog_confirm_btn": "키 폐기",
+    "unix_install_bind_command": "설치 및 바인딩 (Linux / macOS)",
+    "copy_install_bind_unix": "Linux/macOS 복사",
+    "win_install_bind_command": "설치 및 바인딩 (Windows PowerShell)",
+    "copy_install_bind_win": "Windows 복사",
+    "install_npm_fallback": "대체 npm 설치",
+    "bind_only_hint": "새 기기 바인딩 전용 키입니다(세션, 채팅, 파일, 계정 설정에는 접근할 수 없습니다). 폐기 전까지 아래 목록에서 언제든 설치+바인딩 명령을 복사할 수 있습니다.",
+    "scope_bind_only": "바인딩 전용",
+    "scope_full": "계정 키",
+    "copy_install_bind": "설치+바인딩 복사",
+    "loading_bind_command": "불러오는 중...",
+    "install_bind_panel_title": "설치 및 바인딩 명령",
+    "clipboard_fallback_hint": "브라우저가 클립보드 쓰기를 차단했습니다. 아래 명령을 직접 복사해 주세요.",
+    "copy_bind_error": "바인딩 명령을 불러오지 못했습니다 ({{detail}})."
   },
   "getting_started": {
     "step1_pending": "1단계: API 키 생성",

@@ -29,6 +29,7 @@ import { verifyCompanionAuthorization } from './companion-ws.js';
 import { evaluateUserAccess, loadUserAccess } from './user-status.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
 import { AUTH_ERROR_CODES, type AuthErrorCode } from '../../../shared/auth-error-codes.js';
+import { API_KEY_SCOPE_BIND_ONLY, normalizeApiKeyScope, type ApiKeyScope } from '../../../shared/api-key-bind.js';
 import { enforceDaemonTokenRoute } from './daemon-token-policy.js';
 import {
   isEffectiveTeamMembershipPluginActive,
@@ -49,6 +50,8 @@ export interface AuthContext {
   sva?: number;
   /** Set when the credential is a restricted document-only collaborator session. */
   scope?: 'doc_collaborator';
+  /** Set when authenticated via an API key (`'full'` or `'bind_only'`). */
+  apiKeyScope?: ApiKeyScope;
   /** Set when the credential is a daemon server-token; the machine's node role. */
   nodeRole?: NodeRole;
   /** Set when the credential is a daemon server-token; its server id. */
@@ -74,16 +77,24 @@ export interface ResolveAuthOptions {
    * multi-account discovery, switch, login, registration, and explicit slot/all logout endpoints.
    */
   allowChangedClientIdentity?: boolean;
+  /**
+   * Allow a restricted `bind_only` API key (`api_keys.scope = 'bind_only'`) to resolve here.
+   * Defaults to false so bind-only keys are fail-closed on all non-bind routes.
+   */
+  allowBindOnlyKey?: boolean;
 }
 
 export type AuthResolution =
-  | { auth: AuthContext; denied?: undefined; identityChanged?: undefined; passwordMustChangeAuth?: undefined }
-  | { auth: null; denied?: AuthErrorCode; identityChanged?: boolean; passwordMustChangeAuth?: AuthContext };
+  | { auth: AuthContext; denied?: undefined; identityChanged?: undefined; bindOnlyKeyDenied?: undefined; passwordMustChangeAuth?: undefined }
+  | { auth: null; denied?: AuthErrorCode; identityChanged?: boolean; bindOnlyKeyDenied?: boolean; passwordMustChangeAuth?: AuthContext };
 
 /** The response a middleware sends for a refused resolution. */
 export function authFailureResponse(c: Pick<Context, 'json'>, resolution: AuthResolution): Response {
   if (resolution.identityChanged) {
     return c.json({ error: AUTH_IDENTITY_ERRORS.CHANGED }, 409);
+  }
+  if (resolution.bindOnlyKeyDenied) {
+    return c.json({ error: 'forbidden', reason: BIND_ONLY_KEY_SCOPE_REFUSAL }, 403);
   }
   return resolution.denied
     ? c.json({ error: resolution.denied }, 403)
@@ -187,6 +198,18 @@ function applyChangedClientIdentity(
   return resolution;
 }
 
+function applyResolutionOptions(
+  c: Pick<Context<{ Bindings: Env }>, 'req'>,
+  resolution: AuthResolution,
+  options?: ResolveAuthOptions,
+): AuthResolution {
+  const afterIdentity = applyChangedClientIdentity(c, resolution, options);
+  if (!options?.allowBindOnlyKey && afterIdentity.auth?.credentialKind === 'api_key' && afterIdentity.auth.apiKeyScope === API_KEY_SCOPE_BIND_ONLY) {
+    return { auth: null, bindOnlyKeyDenied: true };
+  }
+  return afterIdentity;
+}
+
 export async function resolveAuthOutcome(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
   options?: ResolveAuthOptions,
@@ -212,11 +235,11 @@ export async function resolveAuthOutcome(
     && cached.db === db
     && cached.signingKey === signingKey
   ) {
-    return applyChangedClientIdentity(c, await cached.promise, options);
+    return applyResolutionOptions(c, await cached.promise, options);
   }
 
-  // Cache only credential resolution, never the identity-mismatch check, so an
-  // opt-out pre-middleware never poisons or masks downstream enforcement.
+  // Cache only credential resolution, never the identity-mismatch / bind-only checks, so an
+  // opt-out or permissive pre-middleware never poisons or masks downstream enforcement.
   const promise = computeAuthOutcome(c);
   authOutcomeRequestCache.set(cacheKey, {
     cookieHeader,
@@ -228,14 +251,14 @@ export async function resolveAuthOutcome(
     signingKey,
     promise,
   });
-  return applyChangedClientIdentity(c, await promise, options);
+  return applyResolutionOptions(c, await promise, options);
 }
 
 export async function resolveAuthOutcomeFresh(
   c: Pick<Context<{ Bindings: Env }>, 'req' | 'env'>,
   options?: ResolveAuthOptions,
 ): Promise<AuthResolution> {
-  return applyChangedClientIdentity(c, await computeAuthOutcome(c), options);
+  return applyResolutionOptions(c, await computeAuthOutcome(c), options);
 }
 
 export async function resolveAuth(
@@ -381,9 +404,9 @@ async function computeBearerOutcome(
     const keyHash = sha256Hex(token);
     const now = Date.now();
     const row = await c.env.DB.queryOne<{
-      id: string; user_id: string; user_status: string | null; password_must_change?: boolean | null; sessions_valid_after?: string | number | null;
+      id: string; user_id: string; scope?: string | null; user_status: string | null; password_must_change?: boolean | null; sessions_valid_after?: string | number | null;
     }>(
-      `SELECT id, user_id,
+      `SELECT id, user_id, scope,
               (SELECT u.status FROM users u WHERE u.id = api_keys.user_id) AS user_status,
               (SELECT u.password_must_change FROM users u WHERE u.id = api_keys.user_id) AS password_must_change,
               (SELECT u.sessions_valid_after FROM users u WHERE u.id = api_keys.user_id) AS sessions_valid_after
@@ -399,6 +422,7 @@ async function computeBearerOutcome(
       userId: row.user_id,
       role: 'member',
       credentialKind: 'api_key',
+      apiKeyScope: normalizeApiKeyScope(row.scope),
       keyId: row.id,
       sva: Number(row.sessions_valid_after ?? 0) || 0,
     }; // API keys default to member
@@ -480,6 +504,7 @@ export const DAEMON_CREDENTIAL_REFUSAL = 'daemon_credential_not_accepted';
 export const COMPANION_CREDENTIAL_REFUSAL = 'companion_credential_not_accepted';
 export const CREDENTIAL_KIND_REFUSAL = 'credential_kind_not_accepted';
 export const DOC_COLLABORATOR_SCOPE_REFUSAL = 'doc_collaborator_scope_restricted';
+export const BIND_ONLY_KEY_SCOPE_REFUSAL = 'bind_only_key_scope';
 
 export interface RequireAuthOptions {
   /**
@@ -504,6 +529,11 @@ export interface RequireAuthOptions {
    */
   allowDocCollaborator?: boolean;
   /**
+   * Allow a restricted `bind_only` API key (`api_keys.scope = 'bind_only'`) to access this route.
+   * Defaults to false so bind-only keys can reach only device-binding / local node setup endpoints.
+   */
+  allowBindOnlyKey?: boolean;
+  /**
    * Allow a user with `password_must_change = true` to access this route even when not on the global auth allowlist.
    */
   allowPasswordMustChange?: boolean;
@@ -517,9 +547,15 @@ async function resolveMiddlewareAuth(
   c: Context<{ Bindings: Env }>,
   options: RequireAuthOptions,
 ): Promise<{ ok: true; auth: AuthContext } | { ok: false; response: Response }> {
-  const resolution = await resolveAuthOutcome(c, { allowChangedClientIdentity: options.allowChangedClientIdentity });
+  const resolution = await resolveAuthOutcome(c, {
+    allowChangedClientIdentity: options.allowChangedClientIdentity,
+    allowBindOnlyKey: options.allowBindOnlyKey,
+  });
   const auth = resolution.auth ?? (options.allowPasswordMustChange ? (resolution.passwordMustChangeAuth ?? null) : null);
   if (!auth) return { ok: false, response: authFailureResponse(c, resolution) };
+  if (!options.allowBindOnlyKey && auth.credentialKind === 'api_key' && auth.apiKeyScope === API_KEY_SCOPE_BIND_ONLY) {
+    return { ok: false, response: c.json({ error: 'forbidden', reason: BIND_ONLY_KEY_SCOPE_REFUSAL }, 403) };
+  }
   if (options.refuseDaemonCredential && (auth.serverId || auth.credentialKind === 'daemon')) {
     return { ok: false, response: c.json({ error: 'forbidden', reason: DAEMON_CREDENTIAL_REFUSAL }, 403) };
   }
@@ -547,6 +583,7 @@ function applyAuthContextVars(c: Context<{ Bindings: Env }>, auth: AuthContext):
   if (auth.issuedAt !== undefined) c.set('authIssuedAt' as never, auth.issuedAt);
   if (auth.sva !== undefined) c.set('authSessionsValidAfter' as never, auth.sva);
   if (auth.scope) c.set('authScope' as never, auth.scope);
+  if (auth.apiKeyScope) c.set('apiKeyScope' as never, auth.apiKeyScope);
   if (auth.keyId) c.set('keyId' as never, auth.keyId);
   if (auth.nodeRole) c.set('nodeRole' as never, auth.nodeRole);
   if (auth.serverId) c.set('authServerId' as never, auth.serverId);

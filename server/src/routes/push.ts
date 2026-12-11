@@ -33,6 +33,7 @@ import {
   LIVE_ACTIVITY_TOKEN_KIND_UPDATE,
   PUSH_NOTIFICATION_TYPE_LIVE_ACTIVITY_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP,
+  PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
   PUSH_NOTIFICATION_TYPE_SUBSESSION,
   PUSH_NOTIFICATION_TYPE_WAITING_INPUT,
   PUSH_PLATFORM_IOS,
@@ -43,6 +44,7 @@ import {
   DEFAULT_PUSH_NOTIFICATION_TYPES,
   LIVE_ACTIVITY_ATTRIBUTES_TYPE,
   isLiveActivityTokenKind,
+  isMandatorySecurityPush,
   isPushPlatform,
   isPushNotificationType,
   isPushTypeAllowedForPayload,
@@ -247,14 +249,14 @@ async function checkPushStreamApiKeyState(
   if (!isUserStatusActive(access.status)) {
     return { ok: false, status: 403, error: userStatusDenialCode(access.status) };
   }
-  const row = await db.queryOne<{ id: string }>(
-    `SELECT id FROM api_keys
+  const row = await db.queryOne<{ id: string; scope?: string | null }>(
+    `SELECT id, scope FROM api_keys
       WHERE id = $1 AND user_id = $2
         AND revoked_at IS NULL
         AND (grace_expires_at IS NULL OR grace_expires_at > $3)`,
     [keyId, userId, Date.now()],
   );
-  if (!row) {
+  if (!row || row.scope === 'bind_only') {
     return { ok: false, status: 401, error: 'unauthorized' };
   }
   return { ok: true, sessionEpoch: access.sessionsValidAfter };
@@ -946,6 +948,7 @@ pushRoutes.post('/relay', async (c) => {
     badge?: number;
     data?: Record<string, string>;
     type?: string;
+    mandatory?: boolean;
     bundleId?: string;
     liveActivityPayload?: LiveActivityApnsPayload;
   }>().catch(() => null);
@@ -1018,7 +1021,9 @@ pushRoutes.post('/relay', async (c) => {
   }
 
   try {
-    const relayType = isPushNotificationType(body.type) ? body.type : undefined;
+    const relayType = isPushNotificationType(body.type)
+      ? body.type
+      : (body.type === PUSH_NOTIFICATION_TYPE_DEVICE_BIND ? PUSH_NOTIFICATION_TYPE_DEVICE_BIND : undefined);
     const relayPayload: PushPayload = {
       userId: '',
       title: body.title,
@@ -1026,6 +1031,7 @@ pushRoutes.post('/relay', async (c) => {
       badge: body.badge,
       data: body.data,
       type: relayType,
+      mandatory: body.mandatory === true || relayType === PUSH_NOTIFICATION_TYPE_DEVICE_BIND,
     };
     if (body.platform === PUSH_PLATFORM_IOS && hasApns) {
       await sendApns(body.token, relayPayload, c.env);
@@ -1058,6 +1064,8 @@ export interface PushPayload {
   badge?: number;
   data?: Record<string, string>;
   type?: PushNotificationType;
+  /** Mandatory security alerts bypass all user notification type and server-mute preferences. */
+  mandatory?: boolean;
   serverId?: string;
   eventId?: string;
   suppressMobilePush?: boolean;
@@ -1216,7 +1224,8 @@ export async function dispatchPush(
     tokens[0]?.notification_types,
   );
 
-  const globalAllowed = isPushTypeAllowedForPayload(effectiveGlobalTypes, payload);
+  const mandatory = isMandatorySecurityPush(payload);
+  const globalAllowed = mandatory || isPushTypeAllowedForPayload(effectiveGlobalTypes, payload);
   const matchingTokens = globalAllowed ? tokens : [];
   const desktopAllowed = globalAllowed;
   const streamAllowed = globalAllowed;
@@ -1233,7 +1242,7 @@ export async function dispatchPush(
 
   if (!wantsDesktop && !wantsTokenMobile && !wantsStreamMobile && !wantsLiveActivity) return;
 
-  if (targetServerId && !shouldBypassServerPushMute(payload.type)) {
+  if (!mandatory && targetServerId && !shouldBypassServerPushMute(payload.type, payload.mandatory)) {
     if (Array.isArray(rawEnabledServerIds)) {
       if (!isPushEnabledForServer(rawEnabledServerIds, targetServerId, [])) return;
     } else {
@@ -1294,7 +1303,7 @@ export async function dispatchPush(
   let suppressIosTokenPush = false;
   if (wantsLiveActivity) {
     const tokenNotificationTypeLists = [effectiveGlobalTypes];
-    const alertAllowed = isPushTypeAllowedForUserAndTokens(
+    const alertAllowed = mandatory || isPushTypeAllowedForUserAndTokens(
       rows[0].push_notification_types,
       tokenNotificationTypeLists,
       effectivePayload,
@@ -1323,7 +1332,8 @@ export async function dispatchPush(
     // attention alert was actually requested and delivered (unless foreground mobile needs
     // the full APNs payload + categoryIdentifier for the Dynamic Island HUD).
     suppressIosTokenPush =
-      laAttachAlert
+      !mandatory
+      && laAttachAlert
       && laResult?.alertDelivered === true
       && !payload.preserveIosTokenPushOnMobileForeground;
   }
@@ -1444,6 +1454,7 @@ async function relayPush(
       badge: payload.badge,
       data: payload.data,
       type: payload.type,
+      ...(payload.mandatory ? { mandatory: true } : {}),
     },
     relaySecret,
   );
@@ -1543,6 +1554,7 @@ export function buildApnsPayload(payload: PushPayload): Record<string, unknown> 
   const isAskQuestion =
     payload.type === PUSH_NOTIFICATION_TYPE_WAITING_INPUT
     || payload.data?.type === 'ask.question';
+  const isTimeSensitive = isAskQuestion || isMandatorySecurityPush(payload);
   const rawData: Record<string, string> = { ...(payload.data ?? {}) };
   const hasToolUseId = typeof rawData.toolUseId === 'string' && rawData.toolUseId.trim().length > 0;
 
@@ -1558,7 +1570,7 @@ export function buildApnsPayload(payload: PushPayload): Record<string, unknown> 
       badge: payload.badge ?? 1,
       'mutable-content': 1,
       ...(category ? { category } : {}),
-      ...(isAskQuestion ? { 'interruption-level': 'time-sensitive' } : {}),
+      ...(isTimeSensitive ? { 'interruption-level': 'time-sensitive' } : {}),
     },
     ...data,
   });
@@ -2312,7 +2324,7 @@ export async function sendJpush(
         // promptly but are not life-critical. Value 2 (max) is reserved by
         // most vendors for IM-class and triggers stricter quota checks.
         // Highest-level security warning (remote desktop auto unlock) uses max priority 2.
-        priority: payload.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP ? 2 : 1,
+        priority: (payload.type === PUSH_NOTIFICATION_TYPE_REMOTE_DESKTOP || isMandatorySecurityPush(payload)) ? 2 : 1,
         // Maps to Android Notification.CATEGORY_SERVICE — matches what this
         // app actually emits ("AI agent finished a task", "session needs
         // your attention"). NOT 'msg' / CATEGORY_MESSAGE: that's the IM
