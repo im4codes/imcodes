@@ -53,8 +53,55 @@ wait_for_apt_locks() {
   echo "ci-apt-hardening: apt lock wait reached ${wait_seconds}s; continuing with apt's own lock timeout" >&2
 }
 
+disable_microsoft_apt_sources() {
+  local sources_dir="$1"
+  local rm_bin="" src line matched
+  [ -d "$sources_dir" ] || return 0
+
+  if command -v rm >/dev/null 2>&1; then
+    rm_bin="rm"
+  elif [ -x /bin/rm ]; then
+    rm_bin="/bin/rm"
+  elif [ -x /usr/bin/rm ]; then
+    rm_bin="/usr/bin/rm"
+  else
+    echo "ci-apt-hardening: rm unavailable; skipping apt source cleanup" >&2
+    return 0
+  fi
+
+  for src in "${sources_dir}"/*.list "${sources_dir}"/*.sources; do
+    [ -f "$src" ] || continue
+    matched=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      case "$line" in
+        ""|\#*) continue ;;
+        *packages.microsoft.com*)
+          matched=1
+          break
+          ;;
+      esac
+    done < "$src"
+
+    if [ "$matched" -eq 1 ]; then
+      if [ -w "$sources_dir" ]; then
+        "$rm_bin" -f -- "$src"
+      elif command -v sudo >/dev/null 2>&1; then
+        sudo -n "$rm_bin" -f -- "$src"
+      else
+        echo "ci-apt-hardening: cannot remove ${src} without write permission or sudo" >&2
+        continue
+      fi
+      echo "ci-apt-hardening: removed Microsoft apt source ${src}"
+    fi
+  done
+}
+
 if [ -n "${CI_APT_CONF_DIR:-}" ]; then
   printf '%s\n' "$CONTENT" > "$CONF"
+  if [ -n "${CI_APT_SOURCES_DIR:-}" ]; then
+    disable_microsoft_apt_sources "$CI_APT_SOURCES_DIR"
+  fi
   # The test checker uses fuser's exit convention: 0 busy, 1 clear.
   if [ -n "${CI_APT_LOCK_CHECK_CMD:-}" ]; then
     wait_for_apt_locks
@@ -65,6 +112,7 @@ else
     exit 2
   fi
   printf '%s\n' "$CONTENT" | sudo -n tee "$CONF" >/dev/null
+  disable_microsoft_apt_sources "${CI_APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
 
   if command -v timeout >/dev/null 2>&1; then
     # Let running apt/dpkg work finish. Stopping the timers prevents new daily jobs.

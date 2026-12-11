@@ -362,4 +362,59 @@ describe.skipIf(process.platform === 'win32')('ci-apt-hardening.sh', () => {
     }).catch((failure: unknown) => failure);
     expect(error).toMatchObject({ code: 2, stderr: 'ci-apt-hardening: CI_APT_LOCK_CHECK_CMD requires CI_APT_CONF_DIR\n' });
   });
+
+  it('removes packages.microsoft.com .list and .sources files without touching Ubuntu sources or failing on empty/missing dirs', async () => {
+    const confDir = scratch();
+    const sourcesDir = scratch();
+    const msList = join(sourcesDir, 'microsoft-prod.list');
+    const msSources = join(sourcesDir, 'microsoft-prod.sources');
+    const ubuntuSources = join(sourcesDir, 'ubuntu.sources');
+
+    writeFileSync(
+      msList,
+      'deb [arch=amd64 signed-by=/usr/share/keyrings/microsoft-prod.gpg] https://packages.microsoft.com/ubuntu/26.04/prod resolute main',
+    );
+    writeFileSync(
+      msSources,
+      [
+        'Types: deb',
+        'URIs: https://packages.microsoft.com/ubuntu/26.04/prod',
+        'Suites: resolute',
+        'Components: main',
+        '',
+      ].join('\n'),
+    );
+    writeFileSync(
+      ubuntuSources,
+      [
+        '# Note: unrelated comment mentioning packages.microsoft.com',
+        'Types: deb',
+        'URIs: http://azure.archive.ubuntu.com/ubuntu/',
+        'Suites: resolute resolute-updates',
+        'Components: main universe',
+        '',
+      ].join('\n'),
+    );
+
+    const result = await run('/bin/bash', args, {
+      env: { PATH: confDir, CI_APT_CONF_DIR: confDir, CI_APT_SOURCES_DIR: sourcesDir },
+      timeout: 2_000,
+    });
+    expect(result.stderr).toBe('');
+    expect(result.stdout).toContain(`removed Microsoft apt source ${msList}`);
+    expect(result.stdout).toContain(`removed Microsoft apt source ${msSources}`);
+    expect(() => readFileSync(msList)).toThrow();
+    expect(() => readFileSync(msSources)).toThrow();
+    expect(readFileSync(ubuntuSources, 'utf8')).toContain('http://azure.archive.ubuntu.com/ubuntu/');
+
+    // Empty and non-existent CI_APT_SOURCES_DIR must both succeed cleanly under set -euo pipefail.
+    await expect(run('/bin/bash', args, {
+      env: { PATH: confDir, CI_APT_CONF_DIR: confDir, CI_APT_SOURCES_DIR: sourcesDir },
+      timeout: 2_000,
+    })).resolves.toMatchObject({ stderr: '' });
+    await expect(run('/bin/bash', args, {
+      env: { PATH: confDir, CI_APT_CONF_DIR: confDir, CI_APT_SOURCES_DIR: join(confDir, 'missing-sources.d') },
+      timeout: 2_000,
+    })).resolves.toMatchObject({ stderr: '' });
+  });
 });
