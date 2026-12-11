@@ -664,6 +664,7 @@ async fn run_ws_loop_with_heartbeat(
                     Instant::now() + Duration::from_millis(heartbeat_interval_ms),
                     Duration::from_millis(heartbeat_interval_ms),
                 );
+                hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut last_inbound = Instant::now();
                 let mut session_auth = SessionAuthState::default();
                 let mut permanent_close: Option<ConnectionExitReason> = None;
@@ -681,7 +682,10 @@ async fn run_ws_loop_with_heartbeat(
                         return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
                             .await;
                     }
+                    // Prioritize control, inbound commands (e.g. terminal.close), and heartbeat ticks
+                    // ahead of bulk PTY stream frames so continuous output floods cannot starve control.
                     tokio::select! {
+                        biased;
                         changed = shutdown_rx.changed() => {
                             if changed.is_ok() && *shutdown_rx.borrow() {
                                 let _ = auth_tx.send(false);
@@ -743,38 +747,6 @@ async fn run_ws_loop_with_heartbeat(
                                     break;
                                 }
                             }
-                        }
-                        Some(outbound) = out_rx.recv() => {
-                            let is_relay = outbound.get("type").and_then(|v| v.as_str()) == Some("port_forward.relay_frame");
-                            let text = outbound.to_string();
-                            let text_len = text.len();
-                            if is_relay {
-                                let _ = ws_buffered_bytes.fetch_update(
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                    |cur| Some(cur.saturating_sub(text_len)),
-                                );
-                                pf_manager.notify_ws_flushed();
-                                terminal_manager.notify_ws_flushed();
-                            }
-                            if !*auth_rx.borrow() {
-                                continue;
-                            }
-                            if ws_sink.send(Message::Text(text.into())).await.is_err() {
-                                let _ = auth_tx.send(false);
-                                break;
-                            }
-                        }
-                        Some(term_outbound) = pty_out_rx.recv() => {
-                            if !*auth_rx.borrow() {
-                                continue;
-                            }
-                            let text = term_outbound.payload.to_string();
-                            if ws_sink.send(Message::Text(text.into())).await.is_err() {
-                                let _ = auth_tx.send(false);
-                                break;
-                            }
-                            drop(term_outbound);
                         }
                         _ = hb_interval.tick() => {
                             let _ = write_liveness_lease(&cfg);
@@ -866,6 +838,44 @@ async fn run_ws_loop_with_heartbeat(
                                 }
                                 _ => {}
                             }
+                        }
+                        Some(outbound) = out_rx.recv() => {
+                            let is_relay = outbound.get("type").and_then(|v| v.as_str()) == Some("port_forward.relay_frame");
+                            let text = outbound.to_string();
+                            let text_len = text.len();
+                            if is_relay {
+                                let _ = ws_buffered_bytes.fetch_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |cur| Some(cur.saturating_sub(text_len)),
+                                );
+                                pf_manager.notify_ws_flushed();
+                                terminal_manager.notify_ws_flushed();
+                            }
+                            if !*auth_rx.borrow() {
+                                continue;
+                            }
+                            if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                                let _ = auth_tx.send(false);
+                                break;
+                            }
+                        }
+                        Some(term_outbound) = pty_out_rx.recv() => {
+                            if !*auth_rx.borrow() {
+                                continue;
+                            }
+                            if term_outbound
+                                .output_session_gen()
+                                .is_some_and(|session_gen| terminal_manager.is_session_output_suppressed(session_gen))
+                            {
+                                continue;
+                            }
+                            let text = term_outbound.payload.to_string();
+                            if ws_sink.send(Message::Text(text.into())).await.is_err() {
+                                let _ = auth_tx.send(false);
+                                break;
+                            }
+                            drop(term_outbound);
                         }
                     }
                 }
@@ -2515,6 +2525,210 @@ mod tests {
         .await
         .expect("inbound close must stop flooding PTY cleanly and emit exit");
         assert_eq!(exit_msg["reason"], "sched_close");
+
+        let _ = shutdown_tx.send(true);
+        let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)
+            .await
+            .expect("shutdown join timeout")
+            .unwrap();
+        assert_eq!(exit, ConnectionExitReason::Shutdown);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_ws_loop_closes_saturated_flooding_pty_promptly_and_allows_reopen() {
+        use base64::Engine as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let dir = std::env::temp_dir().join(format!(
+            "imcodes_ws_sat_close_e2e_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_sat_1".into(),
+            server_url: format!("http://{addr}"),
+            node_id: Some("5287571499".into()),
+            token: "tok".into(),
+            install_id: "inst".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let loop_handle = tokio::spawn(run_ws_loop_with_heartbeat(
+            cfg,
+            cred_shared,
+            bridge,
+            shutdown_rx,
+            shutdown_tx.clone(),
+            None,
+            None,
+            80,
+        ));
+
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept")
+            .unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let _auth = ws.next().await.unwrap().unwrap();
+        let _hb0 = ws.next().await.unwrap().unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "heartbeat_ack",
+                "abiProfile": ABI_PROFILE_EDGE,
+                "serverId": "srv_sat_1",
+                "nodeId": "5287571499",
+                "daemonVersion": DAEMON_VERSION,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "sched-term-sat-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.opened" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("opened frame");
+
+        // Saturate outbound PTY queue while pausing WebSocket reads before closing.
+        let flood = base64::engine::general_purpose::STANDARD.encode(
+            b"while :; do printf '0123456789abcdef0123456789abcdef\\n'; done\n",
+        );
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "sched-term-sat-1",
+                "data": flood,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(350)).await;
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.close",
+                "terminalId": "sched-term-sat-1",
+                "reason": "sat_close",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let exit_msg: Value = tokio::time::timeout(Duration::from_millis(1500), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.exit" && v["terminalId"] == "sched-term-sat-1" {
+                    return v;
+                }
+            }
+        })
+        .await
+        .expect("close must emit exit promptly even after flood backlog saturation");
+        assert_eq!(exit_msg["reason"], "sat_close");
+
+        // Reopen the exact same terminalId and ensure fresh session output is NOT suppressed.
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.open",
+                "terminalId": "sched-term-sat-1",
+                "cols": 80,
+                "rows": 24,
+                "shell": "sh",
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.opened" && v["terminalId"] == "sched-term-sat-1" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("reopen opened frame");
+
+        ws.send(Message::Text(
+            json!({
+                "type": "machine.terminal.input",
+                "terminalId": "sched-term-sat-1",
+                "data": base64::engine::general_purpose::STANDARD.encode(b"printf 'REOPEN_OK_42\\n'\n"),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut seen = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "machine.terminal.output" && v["terminalId"] == "sched-term-sat-1" {
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(v["data"].as_str().unwrap())
+                        .unwrap();
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                    if seen.contains("REOPEN_OK_42") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("reopened terminal must still emit output");
 
         let _ = shutdown_tx.send(true);
         let exit = tokio::time::timeout(Duration::from_secs(3), loop_handle)

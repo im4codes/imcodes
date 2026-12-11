@@ -2,10 +2,10 @@ use crate::terminal_screen::{TerminalScreen, DEFAULT_MAX_SNAPSHOT_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tokio::time::Duration;
@@ -51,6 +51,7 @@ const WRITER_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct MeteredTerminalFrame {
     pub payload: Value,
     _permit: Option<OutputPermit>,
+    output_session_gen: Option<u64>,
 }
 
 impl MeteredTerminalFrame {
@@ -58,14 +59,31 @@ impl MeteredTerminalFrame {
         Self {
             payload,
             _permit: None,
+            output_session_gen: None,
         }
     }
+
+    fn output(payload: Value, permit: OutputPermit, session_gen: u64) -> Self {
+        Self {
+            payload,
+            _permit: Some(permit),
+            output_session_gen: Some(session_gen),
+        }
+    }
+
+    pub fn output_session_gen(&self) -> Option<u64> {
+        self.output_session_gen
+    }
 }
+
+const MAX_SUPPRESSED_SESSIONS: usize = 1024;
 
 #[derive(Debug)]
 struct OutboundGateState {
     total_bytes: usize,
     per_session: HashMap<String, usize>,
+    suppressed_sessions: HashSet<u64>,
+    suppressed_order: VecDeque<u64>,
 }
 
 #[derive(Debug)]
@@ -88,6 +106,8 @@ impl TerminalOutboundGate {
             state: StdMutex::new(OutboundGateState {
                 total_bytes: 0,
                 per_session: HashMap::new(),
+                suppressed_sessions: HashSet::new(),
+                suppressed_order: VecDeque::new(),
             }),
             cvar: Condvar::new(),
         }
@@ -112,11 +132,33 @@ impl TerminalOutboundGate {
         self.cvar.notify_all();
     }
 
+    fn mark_session_suppressed(&self, session_gen: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.suppressed_sessions.insert(session_gen) {
+                guard.suppressed_order.push_back(session_gen);
+                while guard.suppressed_order.len() > MAX_SUPPRESSED_SESSIONS {
+                    if let Some(evicted) = guard.suppressed_order.pop_front() {
+                        guard.suppressed_sessions.remove(&evicted);
+                    }
+                }
+            }
+        }
+        self.cvar.notify_all();
+    }
+
+    fn is_session_suppressed(&self, session_gen: u64) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.suppressed_sessions.contains(&session_gen))
+            .unwrap_or(false)
+    }
+
     fn reserve_or_wait(
         self: &Arc<Self>,
         terminal_id: &str,
         bytes: usize,
         stop_reader: &AtomicBool,
+        suppress_output: Option<&AtomicBool>,
         auth_rx: &watch::Receiver<bool>,
         attached_flag: Option<&AtomicBool>,
     ) -> Result<OutputPermit, ReserveError> {
@@ -128,6 +170,9 @@ impl TerminalOutboundGate {
         loop {
             if stop_reader.load(Ordering::Acquire) {
                 return Err(ReserveError::Stopped);
+            }
+            if suppress_output.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(ReserveError::Suppressed);
             }
             if let Some(flag) = attached_flag {
                 if !flag.load(Ordering::Acquire) {
@@ -191,6 +236,7 @@ impl Drop for OutputPermit {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 enum ReserveError {
     Stopped,
+    Suppressed,
     Detached,
     Backpressure,
 }
@@ -261,6 +307,7 @@ pub struct MachineTerminalManager {
     metered_sink: Arc<StdMutex<Option<mpsc::UnboundedSender<MeteredTerminalFrame>>>>,
     transport_sink: Arc<StdMutex<TransportSink>>,
     outbound_gate: Arc<TerminalOutboundGate>,
+    next_session_gen: Arc<AtomicU64>,
     total_replay_bytes: Arc<AtomicUsize>,
     replay_session_limit: usize,
     replay_total_limit: usize,
@@ -299,6 +346,8 @@ struct TerminalSessionHandle {
     resumable: bool,
     owner_id: Option<String>,
     attached_flag: Arc<AtomicBool>,
+    suppress_output: Arc<AtomicBool>,
+    session_gen: u64,
     state: Arc<StdMutex<TerminalSessionLiveState>>,
 }
 
@@ -355,6 +404,7 @@ impl MachineTerminalManager {
                 total_limit,
                 backpressure_timeout,
             )),
+            next_session_gen: Arc::new(AtomicU64::new(1)),
             total_replay_bytes: Arc::new(AtomicUsize::new(0)),
             replay_session_limit: replay_session_limit.max(1024),
             replay_total_limit: replay_total_limit.max(1024),
@@ -438,6 +488,10 @@ impl MachineTerminalManager {
             *guard = None;
         }
         self.outbound_gate.set_ws_buffered_bytes(None);
+    }
+
+    pub fn is_session_output_suppressed(&self, session_gen: u64) -> bool {
+        self.outbound_gate.is_session_suppressed(session_gen)
     }
 
     fn current_metered_sink(&self) -> Option<mpsc::UnboundedSender<MeteredTerminalFrame>> {
@@ -526,6 +580,8 @@ impl MachineTerminalManager {
                             handle.attached_flag.store(false, Ordering::Release);
                         }
                     } else {
+                        handle.suppress_output.store(true, Ordering::Release);
+                        self.outbound_gate.mark_session_suppressed(handle.session_gen);
                         let _ = handle.close_tx.send(Some(reason.to_string()));
                         non_resumable_ids.push(tid);
                     }
@@ -689,6 +745,8 @@ impl MachineTerminalManager {
                     } else {
                         handle.attached_flag.store(false, Ordering::Release);
                     }
+                    handle.suppress_output.store(true, Ordering::Release);
+                    self.outbound_gate.mark_session_suppressed(handle.session_gen);
                     let _ = handle.close_tx.send(Some(reason.to_string()));
                 }
                 SessionSlot::Closing => {}
@@ -1225,6 +1283,8 @@ impl MachineTerminalManager {
                 active_replay_flag: None,
             }));
 
+            let session_gen = manager.next_session_gen.fetch_add(1, Ordering::Relaxed);
+            let suppress_output = Arc::new(AtomicBool::new(false));
             let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(TERMINAL_INPUT_QUEUE_CAPACITY);
             let (close_tx, mut close_rx) = watch::channel::<Option<String>>(None);
             let handle = Arc::new(TerminalSessionHandle {
@@ -1234,6 +1294,8 @@ impl MachineTerminalManager {
                 resumable,
                 owner_id: owner_id.clone(),
                 attached_flag: Arc::clone(&attached_flag),
+                suppress_output: Arc::clone(&suppress_output),
+                session_gen,
                 state: Arc::clone(&live_state),
             });
 
@@ -1338,6 +1400,7 @@ impl MachineTerminalManager {
 
             let stop_reader = Arc::new(AtomicBool::new(false));
             let stop_reader_flag = Arc::clone(&stop_reader);
+            let suppress_output_flag = Arc::clone(&suppress_output);
             let tid_out = tid.clone();
             let out_tx_reader = outbound_tx.clone();
             let metered_reader = metered_sink.clone();
@@ -1362,6 +1425,12 @@ impl MachineTerminalManager {
                             {
                                 break ReaderStopReason::Eof;
                             }
+                            if suppress_output_flag.load(Ordering::Acquire) {
+                                // Drain and discard remaining PTY bytes while CloseRequested
+                                // tears down descendants/handle (avoids ConPTY deadlock without
+                                // queuing stale flood output into pty_out_tx).
+                                continue;
+                            }
                             let chunk_bytes = buf[..n].to_vec();
                             let encoded = BASE64.encode(&chunk_bytes);
                             if !resumable {
@@ -1382,15 +1451,13 @@ impl MachineTerminalManager {
                                         &tid_out,
                                         charge,
                                         &stop_reader_flag,
+                                        Some(&suppress_output_flag),
                                         &auth_rx_reader,
                                         None,
                                     ) {
                                         Ok(permit) => {
                                             if pty_tx
-                                                .send(MeteredTerminalFrame {
-                                                    payload: frame,
-                                                    _permit: Some(permit),
-                                                })
+                                                .send(MeteredTerminalFrame::output(frame, permit, session_gen))
                                                 .is_err()
                                             {
                                                 break ReaderStopReason::IoError;
@@ -1399,6 +1466,7 @@ impl MachineTerminalManager {
                                         Err(ReserveError::Backpressure) => {
                                             break ReaderStopReason::Backpressure;
                                         }
+                                        Err(ReserveError::Suppressed) => continue,
                                         Err(ReserveError::Stopped) | Err(ReserveError::Detached) => {
                                             break ReaderStopReason::Eof;
                                         }
@@ -1460,6 +1528,7 @@ impl MachineTerminalManager {
                                     &tid_out,
                                     charge,
                                     &stop_reader_flag,
+                                    Some(&suppress_output_flag),
                                     &cur_auth_rx,
                                     Some(&attached_flag_reader),
                                 ) {
@@ -1471,10 +1540,7 @@ impl MachineTerminalManager {
                                             && st.last_live_sent_seq < seq
                                         {
                                             if pty_tx
-                                                .send(MeteredTerminalFrame {
-                                                    payload: frame,
-                                                    _permit: Some(permit),
-                                                })
+                                                .send(MeteredTerminalFrame::output(frame, permit, session_gen))
                                                 .is_ok()
                                             {
                                                 st.last_live_sent_seq = seq;
@@ -1510,7 +1576,7 @@ impl MachineTerminalManager {
                                             );
                                         }
                                     }
-                                    Err(ReserveError::Detached) => continue,
+                                    Err(ReserveError::Detached) | Err(ReserveError::Suppressed) => continue,
                                     Err(ReserveError::Stopped) => break ReaderStopReason::Eof,
                                 }
                             } else {
@@ -1668,15 +1734,19 @@ impl MachineTerminalManager {
                         (info, reason)
                     }
                     TerminationOrigin::CloseRequested(reason) => {
+                        suppress_output.store(true, Ordering::Release);
+                        gate.mark_session_suppressed(session_gen);
                         gate.wake_all();
                         let r_kill = Arc::clone(&resizer_for_kill);
                         // Kill descendants FIRST and close PTY handle on a blocking thread while
-                        // reader_task is still able to drain (avoids ConPTY ClosePseudoConsole deadlock).
+                        // reader_task is still able to drain/discard (avoids ConPTY ClosePseudoConsole deadlock).
                         let _ = tokio::task::spawn_blocking(move || {
                             kill_handle.kill(&r_kill);
                             r_kill.close_handle();
                         })
                         .await;
+                        stop_reader.store(true, Ordering::Release);
+                        gate.wake_all();
                         let _ = join_with_timeout(
                             &mut writer_task,
                             manager.resolve_join_timeout(WRITER_JOIN_TIMEOUT),
@@ -1687,13 +1757,6 @@ impl MachineTerminalManager {
                             manager.resolve_join_timeout(TEARDOWN_WAIT_TIMEOUT),
                         )
                         .await;
-                        let _ = join_with_timeout(
-                            &mut reader_task,
-                            manager.resolve_join_timeout(POST_EXIT_READER_DRAIN_TIMEOUT),
-                        )
-                        .await;
-                        stop_reader.store(true, Ordering::Release);
-                        gate.wake_all();
                         let _ = join_with_timeout(
                             &mut reader_task,
                             manager.resolve_join_timeout(Duration::from_millis(100)),
@@ -2199,6 +2262,7 @@ impl MachineTerminalManager {
                                     &tid_replay,
                                     charge,
                                     &never_stop,
+                                    Some(&handle_replay.suppress_output),
                                     &cur_auth_rx,
                                     Some(&replay_flag),
                                 ) {
@@ -2216,17 +2280,20 @@ impl MachineTerminalManager {
                                             return Err(false);
                                         }
                                         if pty_tx
-                                            .send(MeteredTerminalFrame {
-                                                payload: frame,
-                                                _permit: Some(permit),
-                                            })
+                                            .send(MeteredTerminalFrame::output(
+                                                frame,
+                                                permit,
+                                                handle_replay.session_gen,
+                                            ))
                                             .is_err()
                                         {
                                             return Err(false);
                                         }
                                     }
                                     Err(ReserveError::Backpressure) => return Err(true),
-                                    Err(ReserveError::Detached) | Err(ReserveError::Stopped) => {
+                                    Err(ReserveError::Detached)
+                                    | Err(ReserveError::Stopped)
+                                    | Err(ReserveError::Suppressed) => {
                                         return Err(false);
                                     }
                                 }
@@ -2483,6 +2550,7 @@ impl MachineTerminalManager {
                                     &tid_tomb,
                                     charge,
                                     &never_stop,
+                                    None,
                                     &cur_auth_rx,
                                     None,
                                 ) {
@@ -2491,6 +2559,7 @@ impl MachineTerminalManager {
                                             .send(MeteredTerminalFrame {
                                                 payload: frame,
                                                 _permit: Some(permit),
+                                                output_session_gen: None,
                                             })
                                             .is_err()
                                         {
@@ -2508,7 +2577,9 @@ impl MachineTerminalManager {
                                         );
                                         return;
                                     }
-                                    Err(ReserveError::Detached) | Err(ReserveError::Stopped) => {
+                                    Err(ReserveError::Detached)
+                                    | Err(ReserveError::Stopped)
+                                    | Err(ReserveError::Suppressed) => {
                                         return;
                                     }
                                 }
@@ -2803,6 +2874,8 @@ impl MachineTerminalManager {
                 } else {
                     handle.attached_flag.store(false, Ordering::Release);
                 }
+                handle.suppress_output.store(true, Ordering::Release);
+                self.outbound_gate.mark_session_suppressed(handle.session_gen);
                 let _ = handle.close_tx.send(Some(reason));
                 self.outbound_gate.wake_all();
             }
