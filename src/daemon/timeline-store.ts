@@ -327,12 +327,18 @@ class TimelineStore {
     return inIncognitoContext() || isIncognitoSessionName(sessionName) || isIncognitoSession(getSession(sessionName));
   }
 
-  read(sessionName: string, opts?: { epoch?: number; afterSeq?: number; afterTs?: number; beforeTs?: number; limit?: number }): TimelineEvent[] {
+  read(
+    sessionName: string,
+    opts?: { epoch?: number; afterSeq?: number; afterTs?: number; beforeTs?: number; limit?: number; maxRawLines?: number },
+  ): TimelineEvent[] {
     if (this.isPrivateSession(sessionName)) return [];
     const filePath = this.filePath(sessionName);
     // Read more lines than limit to account for filtered-out events.
-    // For most queries (no epoch/afterTs filter), 2x is plenty.
-    const readLimit = Math.max((opts?.limit ?? 200) * 3, 1000);
+    // For bounded summary callers, maxRawLines strictly caps disk reads before parsing.
+    const defaultReadLimit = Math.max((opts?.limit ?? 200) * 3, 1000);
+    const readLimit = typeof opts?.maxRawLines === 'number' && Number.isFinite(opts.maxRawLines) && opts.maxRawLines > 0
+      ? Math.max(1, Math.floor(opts.maxRawLines))
+      : defaultReadLimit;
     const rawLines = readTailLines(filePath, readLimit);
     if (rawLines.length === 0) return [];
 

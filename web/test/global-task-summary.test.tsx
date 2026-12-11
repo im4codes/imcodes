@@ -1232,7 +1232,7 @@ describe('GlobalTaskModeView smart summaries', () => {
         { id: 'tsk_scroll_3', state: 'running', stage: 'auditing', detail: 'Live 3', rawText: 'AI 3' },
         { id: 'tsk_scroll_4', state: 'waiting', stage: 'blocked', detail: 'Live 4', rawText: 'AI 4' },
         { id: 'tsk_scroll_5', state: 'waiting', stage: 'blocked', detail: 'Live 5', rawText: 'AI 5' },
-        { id: 'tsk_scroll_6', state: 'waiting', stage: 'queued', detail: 'Live 6', rawText: 'AI 6' },
+        { id: 'tsk_scroll_6', state: 'waiting', stage: 'queued', detail: 'Paused', rawText: 'Paused' },
         { id: 'tsk_scroll_7', state: 'running', stage: 'working', detail: 'Live 7', rawText: 'AI 7' },
       ]);
 
@@ -3028,6 +3028,161 @@ describe('GlobalTaskModeView smart summaries', () => {
         isAbnormal: false,
         detail: 'Waiting for: Upstream auth fix',
         rawText: 'Waiting for: Upstream auth fix',
+      }),
+    ]);
+
+    view.unmount();
+  });
+
+  it('keeps pause and dependency reasons in final liveOverview even when paused/queued tasks carry stale liveSummary or card AI summaries, and shows round-2 in_audit progress', async () => {
+    const overviewCalls: Array<Array<{
+      taskId?: string;
+      state: string;
+      stage?: string;
+      isAbnormal?: boolean;
+      detail?: string;
+      rawText?: string;
+    }>> = [];
+
+    const summarizeTaskSummary = vi.fn(async ({ taskId, rawText }: { taskId: string; rawText: string }) => ({
+      summary: `AI:${taskId}:${rawText}`,
+      summarized: true,
+    }));
+    const summarizeLiveOverview = vi.fn(async ({ items }: {
+      items: Array<{ taskId?: string; state: string; stage?: string; isAbnormal?: boolean; detail?: string; rawText?: string }>;
+    }) => {
+      overviewCalls.push(items);
+      return { summary: 'Overview ok', summarized: true };
+    });
+
+    vi.stubGlobal('Capacitor', {
+      isNativePlatform: () => true,
+      Plugins: {
+        ImcodesPro: {
+          summarizeTaskSummary,
+          summarizeLiveOverview,
+          getProStatus: vi.fn(async () => ({ unlocked: true, verified: true, isTrialEligible: false })),
+        },
+      },
+    });
+
+    const { GlobalTaskModeView } = await import('../src/components/GlobalTaskModeView.js');
+
+    globalTaskModeStore.setState({
+      loading: false,
+      connected: true,
+      connecting: false,
+      servers: [{ id: 'srv-1', name: 'M3', online: true }],
+      brains: [],
+      latestBrainTexts: {},
+      tasks: [
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_reaudit_r2',
+          title: 'Re-audit after rework',
+          status: 'in_audit',
+          flags: [],
+          round: 2,
+          checklist: { total: 2, implemented: 2, audited: 0 },
+          liveSummary: 'Auditing round 2 repair delta',
+          lastAudit: {
+            verb: 'REWORK',
+            round: 1,
+            blocking: ['P0'],
+            counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+            summary: 'Round 1 blocking issue',
+          },
+          createdAt: 100,
+          updatedAt: 950,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_paused_stale',
+          title: 'Paused compile job',
+          status: 'paused',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Previous run compiling native binary',
+          scheduling: { manual: true, note: 'Waiting on GPU maintenance window' },
+          createdAt: 200,
+          updatedAt: 900,
+          isTerminal: false,
+          needsAttention: false,
+        },
+        {
+          serverId: 'srv-1',
+          serverName: 'M3',
+          serverOnline: true,
+          projectName: 'imcodes',
+          brainSession: 'deck_cd_brain',
+          brainLabel: 'Main',
+          taskId: 'tsk_queued_stale',
+          title: 'Queued downstream',
+          status: 'queued',
+          flags: [],
+          round: 1,
+          checklist: { total: 1, implemented: 0, audited: 0 },
+          liveSummary: 'Stale historical step text',
+          lastAudit: {
+            verb: 'REWORK',
+            round: 1,
+            blocking: ['P0'],
+            counts: { P0: 1, P1: 0, P2: 0, P3: 0, P4: 0 },
+            summary: 'Stale audit summary',
+          },
+          scheduling: {
+            dependsOn: ['tsk_reaudit_r2'],
+            dependencyTitles: { tsk_reaudit_r2: 'Re-audit after rework' },
+          },
+          createdAt: 300,
+          updatedAt: 850,
+          isTerminal: false,
+          needsAttention: false,
+        },
+      ],
+    });
+
+    const view = render(<GlobalTaskModeView onExit={() => {}} onJumpToSession={() => {}} proUnlocked />);
+    await waitFor(() => expect(overviewCalls.length).toBeGreaterThanOrEqual(1));
+
+    // Round 2 in_audit card displays its round-2 liveSummary AI summary cleanly alongside round-1 audit strip.
+    const r2Card = screen.getByTestId('task-mode-card-tsk_reaudit_r2');
+    expect(r2Card.textContent).toContain('AI:tsk_reaudit_r2:Auditing round 2 repair delta');
+
+    const latestOverview = overviewCalls[overviewCalls.length - 1]!;
+    expect(latestOverview).toEqual([
+      expect.objectContaining({
+        taskId: 'tsk_reaudit_r2',
+        stage: 'auditing',
+        detail: 'Auditing round 2 repair delta',
+        rawText: 'AI:tsk_reaudit_r2:Auditing round 2 repair delta',
+      }),
+      expect.objectContaining({
+        taskId: 'tsk_paused_stale',
+        state: 'waiting',
+        stage: 'queued',
+        detail: 'Paused · Waiting on GPU maintenance window',
+        rawText: 'Paused · Waiting on GPU maintenance window',
+      }),
+      expect.objectContaining({
+        taskId: 'tsk_queued_stale',
+        state: 'waiting',
+        stage: 'queued',
+        detail: 'Waiting for: Re-audit after rework',
+        rawText: 'Waiting for: Re-audit after rework',
       }),
     ]);
 

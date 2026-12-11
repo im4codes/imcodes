@@ -1605,8 +1605,12 @@ export interface TaskPairState {
   taskId: string;
   brain: string;
   executor?: string;
+  /** Timestamp when the current `executor` session was assigned to this pair. */
+  executorAssignedAt?: number;
   /** Session name, `none` for no audit, or undefined while one is being picked. */
   auditor?: string;
+  /** Timestamp when the current `auditor` session was assigned to this pair. */
+  auditorAssignedAt?: number;
   title?: string;
   status: TaskPairStatus;
   flags: TaskPairFlag[];
@@ -2137,23 +2141,41 @@ function resetCaps(pair: TaskPairState): void {
   for (const flag of Object.values(TASK_PAIR_CAPPED_REASONS)) removeFlag(pair, flag);
 }
 
-function setRolesFromAttrs(pair: TaskPairState, attrs: Record<string, string>, intents: TaskPairIntent[]): void {
-  if (attrs.executor) {
-    if (pair.executor && pair.executor !== attrs.executor) {
+function assignExecutorRole(pair: TaskPairState, nextExecutor: string, now: number): void {
+  if (pair.executor !== nextExecutor) {
+    if (pair.executor) {
       if (!pair.previousExecutors) pair.previousExecutors = [];
       if (!pair.previousExecutors.includes(pair.executor)) {
         pair.previousExecutors.push(pair.executor);
       }
     }
-    pair.executor = attrs.executor;
+    pair.executor = nextExecutor;
+    pair.executorAssignedAt = now;
+  } else if (pair.executorAssignedAt === undefined) {
+    pair.executorAssignedAt = now;
+  }
+}
+
+function assignAuditorRole(pair: TaskPairState, nextAuditor: string, now: number): void {
+  if (pair.auditor !== nextAuditor) {
+    if (pair.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR) {
+      pair.previousAuditors.push(pair.auditor);
+    }
+    pair.auditor = nextAuditor;
+    pair.auditorAssignedAt = nextAuditor === TASK_PAIR_NO_AUDITOR ? undefined : now;
+  } else if (nextAuditor !== TASK_PAIR_NO_AUDITOR && pair.auditorAssignedAt === undefined) {
+    pair.auditorAssignedAt = now;
+  }
+}
+
+function setRolesFromAttrs(pair: TaskPairState, attrs: Record<string, string>, intents: TaskPairIntent[], now: number): void {
+  if (attrs.executor) {
+    assignExecutorRole(pair, attrs.executor, now);
   }
   if (attrs.executormodel) pair.executorModel = attrs.executormodel;
   if (attrs.executorthinking) pair.executorThinking = attrs.executorthinking;
   if (attrs.auditor) {
-    if (pair.auditor && pair.auditor !== attrs.auditor && pair.auditor !== TASK_PAIR_NO_AUDITOR) {
-      pair.previousAuditors.push(pair.auditor);
-    }
-    pair.auditor = attrs.auditor;
+    assignAuditorRole(pair, attrs.auditor, now);
     removeFlag(pair, 'needs_auditor');
   }
   if (attrs.auditormodel) pair.auditorModel = attrs.auditormodel;
@@ -2266,7 +2288,7 @@ export function applyTaskPairMarker(
     switch (verb) {
       case 'QUEUE': {
         const pair = newPair(marker.taskId, ctx.writer, ctx, 'queued');
-        setRolesFromAttrsQueued(pair, attrs);
+        setRolesFromAttrsQueued(pair, attrs, ctx.now);
         if (marker.brief !== undefined) pair.brief = marker.brief;
         return { pair, toStatus: 'queued', effect: 'created', unusual: false, intents: [{ kind: 'slot_changed' }] };
       }
@@ -2280,14 +2302,14 @@ export function applyTaskPairMarker(
         // route for Brain; structured pair_create owns that operation.
         if (ctx.source === 'marker') {
           const pair = newPair(marker.taskId, ctx.writer, ctx, 'queued');
-          setRolesFromAttrsQueued(pair, attrs);
+          setRolesFromAttrsQueued(pair, attrs, ctx.now);
           if (marker.brief !== undefined) pair.brief = marker.brief;
           return { pair, toStatus: 'queued', effect: 'created', unusual: false, intents: [{ kind: 'slot_changed' }] };
         }
         const queuedForBusyParticipant = namedParticipantIsBusy(attrs, ctx.busySessions);
         const pair = newPair(marker.taskId, ctx.writer, ctx, queuedForBusyParticipant ? 'queued' : 'working');
-        if (queuedForBusyParticipant) setRolesFromAttrsQueued(pair, attrs);
-        else setRolesFromAttrs(pair, attrs, intents);
+        if (queuedForBusyParticipant) setRolesFromAttrsQueued(pair, attrs, ctx.now);
+        else setRolesFromAttrs(pair, attrs, intents, ctx.now);
         if (marker.brief !== undefined) pair.brief = marker.brief;
         if (!queuedForBusyParticipant && !pair.executor) intents.push({ kind: 'pick_executor' });
         return { pair, toStatus: pair.status, effect: 'created', unusual: false, intents };
@@ -2297,8 +2319,8 @@ export function applyTaskPairMarker(
       case 'READY_FOR_AUDIT':
       case 'DONE': {
         const pair = newPair(marker.taskId, ctx.fallbackBrain, ctx, 'working');
-        pair.executor = ctx.writer;
-        setRolesFromAttrs(pair, attrs, intents);
+        assignExecutorRole(pair, ctx.writer, ctx.now);
+        setRolesFromAttrs(pair, attrs, intents, ctx.now);
         if (verb === 'READY_FOR_AUDIT' && hasAudit(pair)) {
           pair.status = 'in_audit';
           pair.round = 1;
@@ -2482,7 +2504,7 @@ export function applyTaskPairMarker(
     case 'QUEUE': {
       if (!roleAuthority) return recorded(existing);
       if (pair.status === 'queued') {
-        setRolesFromAttrsQueued(pair, attrs);
+        setRolesFromAttrsQueued(pair, attrs, ctx.now);
         if (marker.brief !== undefined) pair.brief = marker.brief;
         return done('updated');
       }
@@ -2491,7 +2513,7 @@ export function applyTaskPairMarker(
         pair.closedNoticeSentTo = undefined;
         pair.brainAcceptedAt = undefined;
         pair.integrationDismissedAt = undefined;
-        setRolesFromAttrsQueued(pair, attrs);
+        setRolesFromAttrsQueued(pair, attrs, ctx.now);
         if (marker.brief !== undefined) pair.brief = marker.brief;
         unusual = true;
         intents.push({ kind: 'slot_changed' });
@@ -2508,8 +2530,8 @@ export function applyTaskPairMarker(
       resetCaps(pair);
       if (pair.status === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION) {
         const queuedForBusyParticipant = namedParticipantIsBusy(attrs, ctx.busySessions);
-        if (queuedForBusyParticipant) setRolesFromAttrsQueued(pair, attrs);
-        else setRolesFromAttrs(pair, attrs, intents);
+        if (queuedForBusyParticipant) setRolesFromAttrsQueued(pair, attrs, ctx.now);
+        else setRolesFromAttrs(pair, attrs, intents, ctx.now);
         if (marker.brief !== undefined) pair.brief = marker.brief;
         if (queuedForBusyParticipant) {
           pair.status = 'queued';
@@ -2527,7 +2549,7 @@ export function applyTaskPairMarker(
       // pair forever and never actually start it.
       if ((pair.status === 'queued' || terminal) && ctx.source !== 'queue') {
         if (terminal) pair.closedNoticeSentTo = undefined;
-        setRolesFromAttrsQueued(pair, attrs);
+        setRolesFromAttrsQueued(pair, attrs, ctx.now);
         if (marker.brief !== undefined) pair.brief = marker.brief;
         pair.status = 'queued';
         intents.push({ kind: 'slot_changed' });
@@ -2535,8 +2557,8 @@ export function applyTaskPairMarker(
       }
       if (terminal) pair.closedNoticeSentTo = undefined;
       const queuedForBusyParticipant = namedParticipantIsBusy(attrs, ctx.busySessions);
-      if (queuedForBusyParticipant) setRolesFromAttrsQueued(pair, attrs);
-      else setRolesFromAttrs(pair, attrs, intents);
+      if (queuedForBusyParticipant) setRolesFromAttrsQueued(pair, attrs, ctx.now);
+      else setRolesFromAttrs(pair, attrs, intents, ctx.now);
       if (!queuedForBusyParticipant && !pair.executor) intents.push({ kind: 'pick_executor' });
       if (queuedForBusyParticipant) {
         pair.status = 'queued';
@@ -2805,7 +2827,7 @@ export function applyTaskPairMarker(
       if (role === 'brain') resetCapFlagsOnBrainAction(pair);
       if (pair.status === TASK_PAIR_STATUS_AWAITING_BRAIN_DECISION) markTaskPairStarted(pair, ctx.now);
       const auditorBefore = pair.auditor;
-      setRolesFromAttrs(pair, attrs, intents);
+      setRolesFromAttrs(pair, attrs, intents, ctx.now);
       // A Brain-authorized auditor choice is a durable pin.  Heartbeat
       // REASSIGNs use source=heartbeat and deliberately do not set it.
       if (brainAuthority && attrs.auditor !== undefined) {
@@ -2856,11 +2878,11 @@ function dismissIntegration(existing: TaskPairState, now: number): TaskPairTrans
   return { pair, fromStatus: existing.status, toStatus: existing.status, effect: TASK_PAIR_INTEGRATION_DISMISSED_EFFECT, unusual: false, intents: [] };
 }
 
-function setRolesFromAttrsQueued(pair: TaskPairState, attrs: Record<string, string>): void {
-  if (attrs.executor) pair.executor = attrs.executor;
+function setRolesFromAttrsQueued(pair: TaskPairState, attrs: Record<string, string>, now: number): void {
+  if (attrs.executor) assignExecutorRole(pair, attrs.executor, now);
   if (attrs.executormodel) pair.executorModel = attrs.executormodel;
   if (attrs.executorthinking) pair.executorThinking = attrs.executorthinking;
-  if (attrs.auditor) pair.auditor = attrs.auditor;
+  if (attrs.auditor) assignAuditorRole(pair, attrs.auditor, now);
   if (attrs.auditormodel) pair.auditorModel = attrs.auditormodel;
   if (attrs.auditorthinking) pair.auditorThinking = attrs.auditorthinking;
   if (attrs.title) pair.title = attrs.title;

@@ -546,16 +546,33 @@ function buildBrainPreviewSummaryArgs(
   };
 }
 
+function shouldShowTaskLiveSummary(
+  task: Pick<GlobalTaskSummaryRow, 'status' | 'round' | 'flags' | 'liveSummary' | 'lastAudit'>,
+): boolean {
+  const live = task.liveSummary?.trim();
+  if (!live) return false;
+  if (!task.lastAudit) return true;
+  if (
+    (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
+    && live !== task.lastAudit.summary
+  ) {
+    return true;
+  }
+  if (
+    (task.status === 'working' || (task.status === 'in_audit' && (task.lastAudit.round ?? task.round) !== task.round))
+    && live !== task.lastAudit.summary
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function resolveTaskPrimarySummaryArgs(
   task: GlobalTaskSummaryRow,
   locale: string,
   attributedBrainEvent?: GlobalTaskBrainTextEvent,
 ): NativeProTaskSummaryArgs | null {
-  const showLive = Boolean(task.liveSummary) && (!task.lastAudit || (
-    (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
-    && task.liveSummary !== task.lastAudit.summary
-  ));
-  if (showLive && task.liveSummary?.trim()) {
+  if (shouldShowTaskLiveSummary(task) && task.liveSummary?.trim()) {
     return {
       taskId: task.taskId,
       title: task.title,
@@ -603,14 +620,12 @@ function enrichLiveOverviewItemsWithCardSummaries(
     tasksByKey.set(taskKey(task.serverId, task.taskId), task);
   }
   return baseItems.map((item) => {
-    const task = item.key ? tasksByKey.get(item.key) : undefined;
-    if (!task) return item;
-    if (item.stage === LIVE_ACTIVITY_STAGE_QUEUED && !task.liveSummary?.trim() && !task.lastAudit?.summary?.trim()) {
+    if (item.stage === LIVE_ACTIVITY_STAGE_QUEUED) {
       return item;
     }
-    const attributed = item.stage === LIVE_ACTIVITY_STAGE_QUEUED
-      ? undefined
-      : attributedBrainEvents.get(taskKey(task.serverId, task.taskId));
+    const task = item.key ? tasksByKey.get(item.key) : undefined;
+    if (!task) return item;
+    const attributed = attributedBrainEvents.get(taskKey(task.serverId, task.taskId));
     const primaryArgs = resolveTaskPrimarySummaryArgs(task, locale, attributed);
     if (!primaryArgs) return item;
     const fp = buildTaskSummaryFingerprint(primaryArgs);
@@ -716,11 +731,7 @@ function collectDisplayedTaskSummaryRequests(
         locale,
       }, cardKey);
     }
-    const showLiveSummary = Boolean(task.liveSummary) && (!task.lastAudit || (
-      (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
-      && task.liveSummary !== task.lastAudit.summary
-    ));
-    if (showLiveSummary && task.liveSummary) {
+    if (shouldShowTaskLiveSummary(task) && task.liveSummary) {
       pushArgs({
         taskId: task.taskId,
         title: task.title,
@@ -1865,27 +1876,25 @@ export function GlobalTaskModeView({
         if (sched.pendingDepTitlesText) {
           waitParts.push(tr('taskPair.waiting_for_tasks', { tasks: sched.pendingDepTitlesText }));
         }
+        if (task.scheduling?.manual || task.status === 'paused') {
+          waitParts.push(tr('taskPair.status.paused'));
+        }
         if (sched.waitNote) {
           waitParts.push(sched.waitNote);
         }
-        const existingDetail = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '';
-        if (waitParts.length === 0 && existingDetail) {
-          detail = existingDetail;
-        } else {
-          if (waitParts.length === 0) {
-            if (task.scheduling?.manual || task.status === 'paused') {
-              waitParts.push(tr('taskPair.status.paused'));
-            } else if ((task.scheduling?.hiddenDependencyCount ?? 0) > 0) {
-              waitParts.push(tr('taskPair.status.waiting_dependencies'));
-            } else {
-              waitParts.push(tr('taskPair.status.queued'));
-            }
+        if (waitParts.length === 0) {
+          if ((task.scheduling?.hiddenDependencyCount ?? 0) > 0) {
+            waitParts.push(tr('taskPair.status.waiting_dependencies'));
+          } else {
+            waitParts.push(tr('taskPair.status.queued'));
           }
-          detail = waitParts.join(' · ');
         }
+        detail = waitParts.join(' · ');
         rawText = detail;
       } else {
-        detail = task.liveSummary?.trim() || task.lastAudit?.summary?.trim() || '';
+        detail = shouldShowTaskLiveSummary(task)
+          ? task.liveSummary!.trim()
+          : (task.lastAudit?.summary?.trim() || task.liveSummary?.trim() || '');
         rawText = detail || latestBrain?.text?.trim() || '';
       }
       return {
@@ -3040,11 +3049,7 @@ export function GlobalTaskModeView({
             })()}
 
             {(() => {
-              const showLive = Boolean(task.liveSummary) && (!task.lastAudit || (
-                (task.flags.includes('blocked') || task.flags.includes('needs_input') || task.status === 'awaiting_brain_decision')
-                && task.liveSummary !== task.lastAudit.summary
-              ));
-              if (!showLive || !task.liveSummary) return null;
+              if (!shouldShowTaskLiveSummary(task) || !task.liveSummary) return null;
               const liveDisplay = resolveTaskCardSummaryDisplay({
                 taskId: task.taskId,
                 title: task.title,
