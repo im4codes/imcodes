@@ -101,6 +101,37 @@
 		margin: 0 !important;
 	}
 
+	/* Keep document canvas full-width on Impress/Draw; stack slide sorter at bottom if opened */
+	#main-document-content {
+		flex-direction: column !important;
+	}
+
+	#document-and-notes {
+		flex: 1 1 auto !important;
+		width: 100% !important;
+		min-width: 0 !important;
+		min-height: 0 !important;
+	}
+
+	#navigation-sidebar.visible {
+		order: 2;
+		width: 100% !important;
+		max-width: 100% !important;
+		height: 112px !important;
+		max-height: 112px !important;
+		flex: 0 0 auto !important;
+		border-inline-end: none !important;
+		border-top: 1px solid var(--color-border) !important;
+	}
+
+	#navigation-sidebar.visible #slide-sorter {
+		display: flex !important;
+		flex-direction: row !important;
+		overflow-x: auto !important;
+		overflow-y: hidden !important;
+		white-space: nowrap !important;
+	}
+
 	/* Bottom formatting bar & mobile wizard safe-area clearance above virtual keyboard / Home Indicator */
 	#toolbar-down {
 		padding-bottom: env(safe-area-inset-bottom, 0px) !important;

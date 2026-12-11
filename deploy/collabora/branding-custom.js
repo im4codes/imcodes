@@ -25,10 +25,13 @@ var brandProductFAQURL = '';
 
 (function() {
 	var isMobileRequested = false;
+	var isReadOnlyRequested = false;
 	try {
 		var search = typeof window !== 'undefined' && window.location ? window.location.search : '';
 		if (search && typeof URLSearchParams === 'function') {
-			isMobileRequested = new URLSearchParams(search).get('imcodes_mobile') === '1';
+			var params = new URLSearchParams(search);
+			isMobileRequested = params.get('imcodes_mobile') === '1';
+			isReadOnlyRequested = params.get('permission') === 'readonly';
 		}
 	} catch (e) {
 		// ignore
@@ -69,9 +72,9 @@ var brandProductFAQURL = '';
 	window.autoShowWelcome = false;
 	window.enableWelcomeMessage = false;
 
-	// 3. On mobile/narrow viewports, override Collabora's phone-only crippled UI mode
-	//    between sync global.js and deferred bundle.js so Collabora boots in tablet+compact mode
-	//    while preserving L.Browser.mobile touch scrolling, caret selection, and visualViewport.
+	// 3. On mobile/narrow viewports, override Collabora's phone-only UI mode AND sync globals/stylesheets
+	//    populated by synchronous global.js before deferred bundle.js executes, while preserving
+	//    L.Browser.mobile touch scrolling, caret selection, and visualViewport handling.
 	if (shouldUseTabletCompact && typeof window !== 'undefined') {
 		if (!window.mode || typeof window.mode !== 'object') {
 			window.mode = {};
@@ -79,12 +82,145 @@ var brandProductFAQURL = '';
 		window.mode.isSmallScreenDevice = function() { return false; };
 		window.mode.isTablet = function() { return true; };
 		window.mode.getDeviceFormFactor = function() { return 'tablet'; };
+		window.deviceFormFactor = 'tablet';
+		window.userInterfaceMode = 'classic';
+		try {
+			if (!window.uiDefaults || typeof window.uiDefaults !== 'object') {
+				window.uiDefaults = {};
+			}
+			window.uiDefaults.compactMode = 'true';
+			window.uiDefaults.smartZoom = 'true';
+			window.uiDefaults.textSidebar = 'false';
+			window.uiDefaults.spreadsheetSidebar = 'false';
+			window.uiDefaults.presentationSidebar = 'false';
+			window.uiDefaults.textRuler = 'false';
+			window.uiDefaults.presentation = window.uiDefaults.presentation && typeof window.uiDefaults.presentation === 'object'
+				? window.uiDefaults.presentation
+				: {};
+			window.uiDefaults.presentation.ShowNavigator = 'false';
+			window.uiDefaults.drawing = window.uiDefaults.drawing && typeof window.uiDefaults.drawing === 'object'
+				? window.uiDefaults.drawing
+				: {};
+			window.uiDefaults.drawing.ShowNavigator = 'false';
+			if (window.prefs && window.prefs._localStorageCache && typeof window.prefs._localStorageCache === 'object') {
+				window.prefs._localStorageCache.compactMode = 'true';
+				window.prefs._localStorageCache.smartZoom = 'true';
+				window.prefs._localStorageCache['presentation.ShowNavigator'] = 'false';
+				window.prefs._localStorageCache['drawing.ShowNavigator'] = 'false';
+			}
+		} catch (e) {
+			// ignore
+		}
+		try {
+			if (document && typeof document.querySelectorAll === 'function') {
+				var styleLinks = document.querySelectorAll('link[rel="stylesheet"]');
+				for (var i = 0; i < styleLinks.length; i++) {
+					var linkEl = styleLinks[i];
+					var href = linkEl && typeof linkEl.getAttribute === 'function' ? linkEl.getAttribute('href') : '';
+					if (!href) continue;
+					if (href.indexOf('device-mobile.css') !== -1) {
+						linkEl.setAttribute('href', href.replace('device-mobile.css', 'device-tablet.css'));
+					} else if (href.indexOf('branding-mobile.css') !== -1) {
+						linkEl.setAttribute('href', href.replace('branding-mobile.css', 'branding-tablet.css'));
+					}
+				}
+			}
+		} catch (e) {
+			// ignore
+		}
 		try {
 			if (document && document.documentElement && document.documentElement.classList) {
 				document.documentElement.classList.add('imcodes-collabora-mobile');
 			}
 		} catch (e) {
 			// ignore
+		}
+
+		// Collabora's tablet/mobile setPermission() always starts view-first readonly with
+		// #mobile-edit-button even when mode=edit and WOPI UserCanWrite=true. When edit mode is
+		// explicitly permitted and not readonly, transition once into editable compact mode so users
+		// do not face an extra modal lock step; strictly never trigger in readonly sessions.
+		if (!isReadOnlyRequested && typeof document !== 'undefined') {
+			var autoEditCompleted = false;
+			var lastClickAt = 0;
+			var observer = null;
+			var pollTimer = null;
+			var stopAutoEditWatcher = function() {
+				if (observer && typeof observer.disconnect === 'function') {
+					observer.disconnect();
+					observer = null;
+				}
+				if (pollTimer !== null) {
+					clearInterval(pollTimer);
+					pollTimer = null;
+				}
+			};
+			var tryEnterMobileEditMode = function() {
+				if (autoEditCompleted) {
+					stopAutoEditWatcher();
+					return;
+				}
+				try {
+					var searchNow = window.location ? window.location.search : '';
+					if (searchNow && typeof URLSearchParams === 'function' && new URLSearchParams(searchNow).get('permission') === 'readonly') {
+						autoEditCompleted = true;
+						stopAutoEditWatcher();
+						return;
+					}
+					var appObj = window.app;
+					var mapObj = appObj && appObj.map;
+					if (!appObj || !mapObj || !mapObj.wopi) return;
+					if (mapObj._docLoaded !== true || mapObj.wopi._appLoaded !== true) return;
+					if (appObj.file && appObj.file.permission !== 'edit') return;
+					if (mapObj.wopi.UserCanWrite !== true) return;
+					if (typeof appObj.isReadOnly === 'function' && appObj.isReadOnly()) return;
+					if (typeof mapObj._shouldStartReadOnly === 'function' && mapObj._shouldStartReadOnly()) return;
+					var isCurrentlyReadonly = typeof mapObj.isReadOnlyMode === 'function'
+						? mapObj.isReadOnlyMode()
+						: mapObj._permission === 'readonly';
+					if (!isCurrentlyReadonly) {
+						autoEditCompleted = true;
+						stopAutoEditWatcher();
+						return;
+					}
+					var editBtn = document.getElementById('mobile-edit-button');
+					if (!editBtn) return;
+					var btnDisplay = editBtn.style ? editBtn.style.display : '';
+					if (btnDisplay === 'none') return;
+					var now = Date.now();
+					if (now - lastClickAt < 250) return;
+					lastClickAt = now;
+					if (typeof editBtn.click === 'function') {
+						editBtn.click();
+					} else if (typeof mapObj._switchToEditMode === 'function') {
+						mapObj._switchToEditMode();
+					}
+				} catch (e) {
+					// ignore
+				}
+			};
+			if (typeof MutationObserver === 'function' && document.documentElement) {
+				try {
+					observer = new MutationObserver(tryEnterMobileEditMode);
+					observer.observe(document.documentElement, {
+						childList: true,
+						subtree: true,
+						attributes: true,
+						attributeFilter: ['style', 'class'],
+					});
+				} catch (e) {
+					// ignore
+				}
+			}
+			var attempts = 0;
+			pollTimer = setInterval(function() {
+				attempts++;
+				tryEnterMobileEditMode();
+				if (attempts >= 120) {
+					stopAutoEditWatcher();
+				}
+			}, 100);
+			setTimeout(tryEnterMobileEditMode, 0);
 		}
 	}
 

@@ -3263,7 +3263,12 @@ export function CloudDocsPanel({
     const targetName = previewTarget.kind === 'cloud_doc' ? previewTarget.name : previewTarget.title;
     const canRenameInPreview = previewTarget.kind === 'cloud_doc' && !previewTarget.readOnly && previewTarget.isOwner;
     const canShareInPreview = previewTarget.kind === 'cloud_doc' && previewTarget.isOwner;
-    const canDownloadInPreview = previewTarget.kind === 'cloud_doc' && previewTarget.allowDownload;
+    const canDownloadCloudDoc = previewTarget.kind === 'cloud_doc' && previewTarget.allowDownload;
+    const canDownloadServerFile =
+      previewTarget.kind === 'server_file'
+      && Boolean(officeControlsState?.allowDownload)
+      && Boolean(officeControlsState?.hasDownloadAction || officeControlsState?.downloadUrl);
+    const canDownloadInPreview = canDownloadCloudDoc || canDownloadServerFile;
     const hasPreviewOverflowActions = Boolean(
       canShareInPreview
       || canDownloadInPreview
@@ -3434,7 +3439,7 @@ export function CloudDocsPanel({
                           <span>{t('cloud_docs.actions.share', 'Share')}</span>
                         </button>
                       )}
-                      {canDownloadInPreview && (
+                      {canDownloadCloudDoc && (
                         <button
                           type="button"
                           role="menuitem"
@@ -3448,6 +3453,35 @@ export function CloudDocsPanel({
                           <DownloadIcon />
                           <span>{t('cloud_docs.actions.download', 'Download')}</span>
                         </button>
+                      )}
+                      {canDownloadServerFile && (
+                        officeControlsState?.hasDownloadAction ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            class="cloud-docs-popover-item"
+                            data-testid="cloud-docs-preview-download"
+                            onClick={() => {
+                              setPreviewMoreMenuOpen(false);
+                              officePreviewControlsRef.current?.triggerDownload?.();
+                            }}
+                          >
+                            <DownloadIcon />
+                            <span>{t('cloud_docs.actions.download', 'Download')}</span>
+                          </button>
+                        ) : officeControlsState?.downloadUrl ? (
+                          <a
+                            role="menuitem"
+                            class="cloud-docs-popover-item"
+                            data-testid="cloud-docs-preview-download"
+                            href={officeControlsState.downloadUrl}
+                            download={officeControlsState.downloadFileName || true}
+                            onClick={() => setPreviewMoreMenuOpen(false)}
+                          >
+                            <DownloadIcon />
+                            <span>{t('cloud_docs.actions.download', 'Download')}</span>
+                          </a>
+                        ) : null
                       )}
                       {previewQuoteTarget && (
                         <button

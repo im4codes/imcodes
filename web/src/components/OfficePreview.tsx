@@ -42,11 +42,16 @@ export interface OfficePreviewEmbeddedControlsState {
   engine?: OnlyOfficeConfigResponse['engine'];
   canFallbackLocal: boolean;
   isFullscreen: boolean;
+  allowDownload?: boolean;
+  downloadUrl?: string;
+  downloadFileName?: string;
+  hasDownloadAction?: boolean;
 }
 
 export interface OfficePreviewControlsHandle {
   toggleFullscreen: () => void;
   fallbackLocal: () => void;
+  triggerDownload?: () => void;
 }
 export const COLLABORA_RELOAD_UNMOUNT_WAIT_MS = 400;
 export const COLLABORA_VIEWPORT_CAPTURE_TIMEOUT_MS = 250;
@@ -1166,10 +1171,8 @@ function OnlyOfficeEditorSlot({
       }
     };
 
-    let hostReadySent = false;
     const sendHostPostmessageReady = (frameWindow: Window | null | undefined) => {
-      if (!frameWindow || hostReadySent) return;
-      hostReadySent = true;
+      if (!frameWindow) return;
       frameWindow.postMessage(
         JSON.stringify({ MessageId: 'Host_PostmessageReady', SendTime: Date.now(), Values: {} }),
         targetOrigin,
@@ -1289,6 +1292,14 @@ function OnlyOfficeEditorSlot({
         failCollabora(`Collabora editor ${String(values.Status)}`);
         return;
       }
+      if (record.MessageId === 'App_LoadingStatus' && values?.Status === 'Frame_Ready') {
+        try {
+          sendHostPostmessageReady(frameWin);
+        } catch {
+          // Ignore cross-window errors on torn-down frames
+        }
+        return;
+      }
       if (
         (record.MessageId === 'App_LoadingStatus' && values?.Status === 'Document_Loaded')
         || record.MessageId === 'Document_Loaded'
@@ -1299,7 +1310,6 @@ function OnlyOfficeEditorSlot({
         clearLoadTimer();
         if (isMobileOnlyOfficeViewport()) {
           try {
-            sendHostPostmessageReady(frameWin);
             if (
               modeRef.current === 'edit'
               && resolvedDocumentType !== 'pdf'
@@ -1310,31 +1320,6 @@ function OnlyOfficeEditorSlot({
                   MessageId: 'Action_ChangeUIMode',
                   SendTime: Date.now(),
                   Values: { Mode: 'classic' },
-                }),
-                targetOrigin,
-              );
-            }
-            const lowerExt = (resolvedFileType ?? '').toLowerCase();
-            const isWordDocument =
-              resolvedDocumentType === 'word'
-              || lowerExt === 'docx'
-              || lowerExt === 'doc'
-              || lowerExt === 'odt'
-              || lowerExt === 'rtf'
-              || lowerExt === 'txt'
-              || lowerExt === 'md';
-            if (isWordDocument && !slot.viewportToRestore) {
-              frameWin.postMessage(
-                JSON.stringify({
-                  MessageId: 'Send_UNO_Command',
-                  SendTime: Date.now(),
-                  Values: {
-                    Command: '.uno:Zoom',
-                    Args: {
-                      'Zoom.Type': { type: 'short', value: 2 },
-                      'Zoom.Value': { type: 'long', value: 100 },
-                    },
-                  },
                 }),
                 targetOrigin,
               );
@@ -1831,6 +1816,7 @@ function OnlyOfficeEditorSlot({
     );
   }
 
+<<<<<<< HEAD
   return (
     <div
       ref={slotRootRef}
@@ -1976,12 +1962,19 @@ function OnlyOfficeEmbeddedEditor({
     ooConfig.role === 'editor'
     && resolvedDocumentType !== 'pdf'
     && resolvedFileType !== 'pdf';
+  const allowDownload = ooConfig.allowDownload;
+  const effectiveDownloadUrl = downloadUrl || ooConfig.fileUrl || ooConfig.config?.document?.url;
+  const downloadFileName = ooConfig.config?.document?.title || undefined;
+  const hasDownloadAction = Boolean(onDownload);
+  const onDownloadRef = useRef(onDownload);
+  onDownloadRef.current = onDownload;
 
   useEffect(() => {
     if (controlsHandleRef) {
       controlsHandleRef.current = {
         toggleFullscreen: () => onToggleFullscreenRef.current(),
         fallbackLocal: () => onFallbackLocalRef.current?.(),
+        triggerDownload: () => onDownloadRef.current?.(),
       };
     }
     return () => {
@@ -1996,13 +1989,25 @@ function OnlyOfficeEmbeddedEditor({
       engine: ooConfig.engine,
       canFallbackLocal: hasFallbackLocal,
       isFullscreen,
+      allowDownload,
+      downloadUrl: effectiveDownloadUrl || undefined,
+      downloadFileName,
+      hasDownloadAction,
     });
     return () => {
       onEmbeddedControlsStateChangeRef.current?.(null);
     };
-  }, [canEdit, mode, ooConfig.engine, hasFallbackLocal, isFullscreen]);
-  const allowDownload = ooConfig.allowDownload;
-  const effectiveDownloadUrl = downloadUrl || ooConfig.fileUrl || ooConfig.config?.document?.url;
+  }, [
+    canEdit,
+    mode,
+    ooConfig.engine,
+    hasFallbackLocal,
+    isFullscreen,
+    allowDownload,
+    effectiveDownloadUrl,
+    downloadFileName,
+    hasDownloadAction,
+  ]);
   const modeViewLabel = t('office_preview.mode_view', 'Preview');
   const modeEditLabel = t('office_preview.mode_edit', 'Co-Edit');
   const shareLabel = t('doc_share.share_button', 'Share & Permissions');
@@ -2011,7 +2016,7 @@ function OnlyOfficeEmbeddedEditor({
   const fullscreenLabel = isFullscreen
     ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
     : t('office_preview.fullscreen', 'Fullscreen');
-  const showToolbar = !(hideToolbarOnMobile && isCompactMobile && !isFullscreen);
+  const showToolbar = !(hideToolbarOnMobile && isCompactMobile && !isFullscreen && Boolean(onEmbeddedControlsStateChange));
 
   return (
     <div

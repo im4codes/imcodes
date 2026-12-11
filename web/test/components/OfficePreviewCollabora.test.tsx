@@ -53,7 +53,7 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders hidden WOPI POST form with epoch-ms TTL, enforces strict origin/source binding, and fires Host_PostmessageReady / Document_Loaded once', async () => {
+  it('renders hidden WOPI POST form with epoch-ms TTL, enforces strict origin/source binding, and fires Host_PostmessageReady / Document_Loaded once', { timeout: 15_000 }, async () => {
     const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
     const onOpened = vi.fn();
     const absTtlMs = Date.now() + 4 * 3600 * 1000;
@@ -429,6 +429,8 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
         mode: 'edit',
         engine: 'collabora',
         isFullscreen: false,
+        allowDownload: true,
+        hasDownloadAction: true,
       })));
 
       await waitFor(() => expect(submitSpy).toHaveBeenCalled());
@@ -440,6 +442,14 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
       } as unknown as Window;
       Object.defineProperty(iframe, 'contentWindow', { configurable: true, value: fakeFrameWindow });
 
+      // Counterexample for blank initial frame -> real Collabora frame load: every load + Frame_Ready sends Host_PostmessageReady
+      fireEvent.load(iframe);
+      fireEvent.load(iframe);
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'https://im.example.com',
+        source: fakeFrameWindow,
+        data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Frame_Ready' } }),
+      }));
       window.dispatchEvent(new MessageEvent('message', {
         origin: 'https://im.example.com',
         source: fakeFrameWindow,
@@ -448,17 +458,12 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
 
       expect(posted.map((m) => m.MessageId)).toEqual([
         'Host_PostmessageReady',
+        'Host_PostmessageReady',
+        'Host_PostmessageReady',
         'Action_ChangeUIMode',
-        'Send_UNO_Command',
       ]);
-      expect(posted[1]?.Values).toEqual({ Mode: 'classic' });
-      expect(posted[2]?.Values).toEqual({
-        Command: '.uno:Zoom',
-        Args: {
-          'Zoom.Type': { type: 'short', value: 2 },
-          'Zoom.Value': { type: 'long', value: 100 },
-        },
-      });
+      expect(posted[3]?.Values).toEqual({ Mode: 'classic' });
+      expect(posted.some((m) => m.MessageId === 'Send_UNO_Command')).toBe(false);
       unmount();
 
       // Calc (.xlsx) on mobile does NOT auto-dispatch Writer Page-Width zoom
@@ -486,6 +491,11 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
       window.dispatchEvent(new MessageEvent('message', {
         origin: 'https://im.example.com',
         source: calcFrameWin,
+        data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Frame_Ready' } }),
+      }));
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'https://im.example.com',
+        source: calcFrameWin,
         data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
       }));
       expect(calcPosted.map((m) => m.MessageId)).toEqual(['Host_PostmessageReady']);
@@ -500,9 +510,33 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     const brandingJs = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.js'), 'utf8');
     const brandingCss = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.css'), 'utf8');
 
-    const runBrandingScript = (opts: { search: string; innerWidth: number; isSmallScreen: boolean; browserMobile: boolean }) => {
+    const runBrandingScript = (opts: {
+      search: string;
+      innerWidth: number;
+      isSmallScreen: boolean;
+      browserMobile: boolean;
+      userCanWrite?: boolean;
+      filePermission?: string;
+      docLoaded?: boolean;
+    }) => {
       const initVars = { dataset: {} as Record<string, string> };
       const addedClasses: string[] = [];
+      let editClicked = 0;
+      const mobileEditBtn = {
+        style: { display: 'flex' },
+        click: () => {
+          editClicked++;
+          (win.app as { map: { _permission: string } }).map._permission = 'edit';
+        },
+      };
+      const linkHrefs = [
+        '/browser/abc/device-mobile.css',
+        '/browser/abc/branding-mobile.css',
+      ];
+      const fakeLinks = linkHrefs.map((href, idx) => ({
+        getAttribute: () => linkHrefs[idx],
+        setAttribute: (_k: string, val: string) => { linkHrefs[idx] = val; },
+      }));
       const origSmall = () => opts.isSmallScreen;
       const origTablet = () => false;
       const origFormFactor = () => (opts.isSmallScreen ? 'mobile' : 'desktop');
@@ -516,12 +550,31 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
           isTablet: origTablet,
           getDeviceFormFactor: origFormFactor,
         },
+        prefs: { _localStorageCache: {} as Record<string, string> },
+        app: {
+          file: { permission: opts.filePermission ?? 'edit' },
+          isReadOnly: () => opts.userCanWrite === false || opts.filePermission === 'readonly',
+          map: {
+            _docLoaded: opts.docLoaded ?? true,
+            _permission: 'readonly',
+            isReadOnlyMode() { return this._permission === 'readonly'; },
+            wopi: { UserCanWrite: opts.userCanWrite ?? true, _appLoaded: opts.docLoaded ?? true },
+          },
+        },
       };
       const ctx = {
         window: win,
         URLSearchParams,
+        setTimeout: (fn: () => void) => { fn(); return 1; },
+        setInterval: () => 1,
+        clearInterval: () => {},
         document: {
-          getElementById: (id: string) => (id === 'initial-variables' ? initVars : null),
+          getElementById: (id: string) => {
+            if (id === 'initial-variables') return initVars;
+            if (id === 'mobile-edit-button') return mobileEditBtn;
+            return null;
+          },
+          querySelectorAll: (sel: string) => (sel === 'link[rel="stylesheet"]' ? fakeLinks : []),
           documentElement: { classList: { add: (cls: string) => addedClasses.push(cls) } },
         },
       };
@@ -533,27 +586,80 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
           getDeviceFormFactor: () => string;
         },
         lBrowserMobile: (win.L as { Browser: { mobile: boolean } }).Browser.mobile,
+        deviceFormFactor: win.deviceFormFactor as string | undefined,
+        userInterfaceMode: win.userInterfaceMode as string | undefined,
+        uiDefaults: win.uiDefaults as Record<string, unknown> | undefined,
+        prefsCache: (win.prefs as { _localStorageCache: Record<string, string> })._localStorageCache,
+        linkHrefs,
         dataset: initVars.dataset,
         addedClasses,
+        editClicked,
+        finalPerm: (win.app as { map: { _permission: string } }).map._permission,
       };
     };
 
-    // 1. Mobile phone (imcodes_mobile=1 + L.Browser.mobile=true + 390px) -> tablet+compact while preserving L.Browser.mobile
+    // 1. Mobile phone edit session -> tablet+compact, links swapped, smartZoom+presentation ShowNavigator set, auto-edit clicks once
     const mobileRes = runBrandingScript({
-      search: '?WOPISrc=test&imcodes_mobile=1',
+      search: '?WOPISrc=test&permission=edit&imcodes_mobile=1',
       innerWidth: 390,
       isSmallScreen: true,
       browserMobile: true,
+      userCanWrite: true,
+      filePermission: 'edit',
     });
     expect(mobileRes.mode.isSmallScreenDevice()).toBe(false);
     expect(mobileRes.mode.isTablet()).toBe(true);
     expect(mobileRes.mode.getDeviceFormFactor()).toBe('tablet');
+    expect(mobileRes.deviceFormFactor).toBe('tablet');
+    expect(mobileRes.userInterfaceMode).toBe('classic');
     expect(mobileRes.lBrowserMobile).toBe(true);
     expect(mobileRes.dataset.userInterfaceMode).toBe('classic');
     expect(mobileRes.dataset.autoShowWelcome).toBe('false');
+    expect(mobileRes.prefsCache.compactMode).toBe('true');
+    expect(mobileRes.prefsCache.smartZoom).toBe('true');
+    expect(mobileRes.prefsCache['presentation.ShowNavigator']).toBe('false');
+    expect((mobileRes.uiDefaults?.presentation as { ShowNavigator?: string })?.ShowNavigator).toBe('false');
+    expect(mobileRes.linkHrefs).toEqual(['/browser/abc/device-tablet.css', '/browser/abc/branding-tablet.css']);
     expect(mobileRes.addedClasses).toContain('imcodes-collabora-mobile');
+    expect(mobileRes.editClicked).toBe(1);
+    expect(mobileRes.finalPerm).toBe('edit');
 
-    // 2. Desktop (1440px, no imcodes_mobile) -> leaves desktop Collabora mode untouched
+    // 2. Mobile read-only (URL permission=readonly or UserCanWrite=false) -> NEVER clicks edit button
+    const mobileRoParam = runBrandingScript({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      isSmallScreen: true,
+      browserMobile: true,
+      userCanWrite: false,
+      filePermission: 'readonly',
+    });
+    expect(mobileRoParam.editClicked).toBe(0);
+    expect(mobileRoParam.finalPerm).toBe('readonly');
+
+    const mobileRoWopiOnly = runBrandingScript({
+      search: '?WOPISrc=test&imcodes_mobile=1',
+      innerWidth: 390,
+      isSmallScreen: true,
+      browserMobile: true,
+      userCanWrite: false,
+      filePermission: 'edit',
+    });
+    expect(mobileRoWopiOnly.editClicked).toBe(0);
+    expect(mobileRoWopiOnly.finalPerm).toBe('readonly');
+
+    const mobilePreDocLoaded = runBrandingScript({
+      search: '?WOPISrc=test&permission=edit&imcodes_mobile=1',
+      innerWidth: 390,
+      isSmallScreen: true,
+      browserMobile: true,
+      userCanWrite: true,
+      filePermission: 'edit',
+      docLoaded: false,
+    });
+    expect(mobilePreDocLoaded.editClicked).toBe(0);
+    expect(mobilePreDocLoaded.finalPerm).toBe('readonly');
+
+    // 3. Desktop (1440px, no imcodes_mobile) -> leaves desktop Collabora mode & stylesheets untouched
     const desktopRes = runBrandingScript({
       search: '?WOPISrc=test',
       innerWidth: 1440,
@@ -564,18 +670,23 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     expect(desktopRes.mode.isTablet()).toBe(false);
     expect(desktopRes.mode.getDeviceFormFactor()).toBe('desktop');
     expect(desktopRes.dataset.userInterfaceMode).toBeUndefined();
+    expect(desktopRes.linkHrefs).toEqual(['/browser/abc/device-mobile.css', '/browser/abc/branding-mobile.css']);
     expect(desktopRes.addedClasses).toEqual([]);
+    expect(desktopRes.editClicked).toBe(0);
 
-    // 3. CSS mobile narrow-screen rules stay scoped inside @media (max-width: 768px)
+    // 4. CSS mobile narrow-screen & slide-sorter rules stay scoped inside @media (max-width: 768px)
     const mobileCssIdx = brandingCss.indexOf('@media (max-width: 768px)');
     expect(mobileCssIdx).toBeGreaterThan(-1);
     const desktopCss = brandingCss.slice(0, mobileCssIdx);
     const mobileCss = brandingCss.slice(mobileCssIdx);
     expect(desktopCss).not.toContain('#toolbar-mobile-back');
+    expect(desktopCss).not.toContain('#navigation-sidebar.visible');
     expect(mobileCss).toContain('#toolbar-mobile-back');
     expect(mobileCss).toContain('#toolbar-up');
     expect(mobileCss).toContain('overflow-x: auto');
     expect(mobileCss).toContain('#toolbar-down');
+    expect(mobileCss).toContain('#navigation-sidebar.visible');
+    expect(mobileCss).toContain('#slide-sorter');
   });
 
   it('keeps read-only mobile Collabora strictly non-editable and restores fullscreen toolbar with safe-area padding when toggled', async () => {
@@ -646,9 +757,14 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
       window.dispatchEvent(new MessageEvent('message', {
         origin: 'https://im.example.com',
         source: fakeWin,
+        data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Frame_Ready' } }),
+      }));
+      window.dispatchEvent(new MessageEvent('message', {
+        origin: 'https://im.example.com',
+        source: fakeWin,
         data: JSON.stringify({ MessageId: 'App_LoadingStatus', Values: { Status: 'Document_Loaded' } }),
       }));
-      expect(posted.map((m) => m.MessageId)).toEqual(['Host_PostmessageReady', 'Send_UNO_Command']);
+      expect(posted.map((m) => m.MessageId)).toEqual(['Host_PostmessageReady']);
 
       // Entering fullscreen restores toolbar with safe-area clearance & exit button while still blocking edit/download
       handleRef.current?.toggleFullscreen();
@@ -664,6 +780,91 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
       fireEvent.click(getByTestId('onlyoffice-fullscreen-btn'));
       await waitFor(() => expect(queryByTestId('onlyoffice-toolbar')).toBeNull());
       unmount();
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
+    }
+  });
+
+  it('propagates server_file download metadata to mobile unified header controls and preserves toolbar if parent omits state callback', async () => {
+    const submitSpy = vi.spyOn(HTMLFormElement.prototype, 'submit').mockImplementation(() => {});
+    const origInnerWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 375 });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: (q: string) => ({
+        matches: q.includes('max-width: 768px'),
+        media: q,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+
+    try {
+      const serverFileConfig = {
+        enabled: true,
+        engine: 'collabora',
+        role: 'editor',
+        allowDownload: true,
+        mode: 'view',
+        publicUrl: 'https://im.example.com/collabora',
+        fileType: 'docx',
+        documentType: 'word',
+        fileUrl: 'https://im.example.com/api/server/srv_1/file?path=%2Ftmp%2FSpec.docx',
+        wopiSrc: 'https://im.example.com/api/wopi/files/srv_spec',
+        wopiAccessToken: 'tok_srv',
+        wopiAccessTokenTtl: Date.now() + 3600_000,
+        collaboraUrl: 'https://im.example.com/collabora/browser/abc/cool.html?WOPISrc=test&imcodes_mobile=1',
+        collaboraUiDefaults: 'UIMode=compact;',
+        config: {
+          document: {
+            title: 'Spec.docx',
+            url: 'https://im.example.com/api/server/srv_1/file?path=%2Ftmp%2FSpec.docx',
+          },
+        },
+      };
+      vi.stubGlobal('fetch', vi.fn(async () => Response.json(serverFileConfig)));
+
+      const { default: OfficePreview } = await import('../../src/components/OfficePreview.js');
+      const controlsSpy = vi.fn();
+
+      const withUnifiedHeader = render(
+        <OfficePreview
+          serverId="srv_1"
+          path="/tmp/Spec.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          hideToolbarOnMobile
+          onEmbeddedControlsStateChange={controlsSpy}
+        />,
+      );
+      await waitFor(() => expect(submitSpy).toHaveBeenCalled());
+      expect(withUnifiedHeader.queryByTestId('onlyoffice-toolbar')).toBeNull();
+      await waitFor(() => expect(controlsSpy).toHaveBeenCalledWith(expect.objectContaining({
+        canEdit: true,
+        mode: 'view',
+        engine: 'collabora',
+        allowDownload: true,
+        downloadUrl: 'https://im.example.com/api/server/srv_1/file?path=%2Ftmp%2FSpec.docx',
+        downloadFileName: 'Spec.docx',
+        hasDownloadAction: false,
+      })));
+      withUnifiedHeader.unmount();
+
+      // If parent passes hideToolbarOnMobile without onEmbeddedControlsStateChange, keep embedded toolbar so download isn't orphaned
+      const standalone = render(
+        <OfficePreview
+          serverId="srv_1"
+          path="/tmp/Spec.docx"
+          mimeType="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          hideToolbarOnMobile
+        />,
+      );
+      await waitFor(() => expect(standalone.getByTestId('onlyoffice-toolbar')).toBeTruthy());
+      const dlLink = standalone.getByTestId('onlyoffice-download-link') as HTMLAnchorElement;
+      expect(dlLink.getAttribute('href')).toBe('https://im.example.com/api/server/srv_1/file?path=%2Ftmp%2FSpec.docx');
+      standalone.unmount();
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
       Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });

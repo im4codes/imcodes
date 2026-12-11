@@ -3971,4 +3971,97 @@ describe('CloudDocsPanel', () => {
       Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
     }
   });
+
+  it('keeps single Download overflow entry for server_file on mobile unified header when allowDownload=true and hides when allowDownload=false', async () => {
+    const origInnerWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 375 });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: (q: string) => ({
+        matches: q.includes('max-width: 768px'),
+        media: q,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+
+    try {
+      listCloudDocsApiMock.mockResolvedValue({
+        folders: [],
+        docs: [],
+        sharedFolders: [],
+        sharedDocs: [],
+      });
+      listRecentDocumentsApiMock.mockResolvedValue({
+        items: [
+          {
+            id: 'rec-srv-mobile',
+            sourceType: 'server_file',
+            sourceKind: 'server_file',
+            sourceKey: 'server_file:srv_1:/srv/docs/Report.docx',
+            serverId: 'srv_1',
+            serverName: 'Node A',
+            serverOnline: true,
+            sessionName: 'deck_1',
+            filePath: '/srv/docs/Report.docx',
+            cloudDocId: null,
+            title: 'Report.docx',
+            mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+            lastOpenedAt: 200,
+            accessible: true,
+            accessReason: null,
+          },
+        ],
+      });
+
+      render(<CloudDocsPanel initialTab="recent" />);
+      await waitFor(() => expect(screen.getByTestId('recent-doc-row-rec-srv-mobile')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('recent-doc-row-rec-srv-mobile').querySelector('button.cloud-docs-row-main')!);
+      await screen.findByTestId('mock-office-preview');
+
+      const props = officePreviewPropsSpy.mock.calls.at(-1)?.[0] as {
+        onEmbeddedControlsStateChange?: (state: unknown) => void;
+      };
+
+      // 1. allowDownload=true -> Download item rendered once inside overflow menu with download href
+      props.onEmbeddedControlsStateChange?.({
+        canEdit: true,
+        mode: 'view',
+        engine: 'collabora',
+        canFallbackLocal: true,
+        isFullscreen: false,
+        allowDownload: true,
+        downloadUrl: 'https://im.example.com/api/server/srv_1/file?path=%2Fsrv%2Fdocs%2FReport.docx',
+        downloadFileName: 'Report.docx',
+        hasDownloadAction: false,
+      });
+
+      fireEvent.click(screen.getByTestId('cloud-docs-preview-more-btn'));
+      const downloads = screen.getAllByTestId('cloud-docs-preview-download');
+      expect(downloads).toHaveLength(1);
+      expect((downloads[0] as HTMLAnchorElement).getAttribute('href')).toBe(
+        'https://im.example.com/api/server/srv_1/file?path=%2Fsrv%2Fdocs%2FReport.docx',
+      );
+      expect((downloads[0] as HTMLAnchorElement).getAttribute('download')).toBe('Report.docx');
+
+      // 2. allowDownload=false -> Download item omitted
+      props.onEmbeddedControlsStateChange?.({
+        canEdit: false,
+        mode: 'view',
+        engine: 'onlyoffice',
+        canFallbackLocal: false,
+        isFullscreen: false,
+        allowDownload: false,
+        downloadUrl: 'https://im.example.com/api/server/srv_1/file?path=%2Fsrv%2Fdocs%2FReport.docx',
+        downloadFileName: 'Report.docx',
+        hasDownloadAction: false,
+      });
+      await waitFor(() => expect(screen.queryByTestId('cloud-docs-preview-download')).toBeNull());
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
+    }
+  });
 });
