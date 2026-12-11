@@ -565,6 +565,31 @@ struct AuthorizedStagingDir {
     dir_handle: fs::File,
     dir_identity: SourceIdentity,
     part_name: String,
+    dir_path: PathBuf,
+    empty_cleanup_root: Option<PathBuf>,
+}
+
+fn cleanup_empty_staged_dir(staged_dir: &Path, upload_root: &Path) {
+    if staged_dir == upload_root {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(staged_dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(canon_root) = fs::canonicalize(upload_root) else {
+        return;
+    };
+    let Ok(canon_dir) = fs::canonicalize(staged_dir) else {
+        return;
+    };
+    if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
+        return;
+    }
+    // `remove_dir` removes the directory only when completely empty, leaving non-empty siblings untouched.
+    let _ = fs::remove_dir(staged_dir);
 }
 
 impl AuthorizedStagingDir {
@@ -578,7 +603,22 @@ impl AuthorizedStagingDir {
                 }
             }
         }
+        if let Some(ref upload_root) = self.empty_cleanup_root {
+            cleanup_empty_staged_dir(&self.dir_path, upload_root);
+        }
     }
+}
+
+fn default_transfer_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(300))
+}
+
+fn build_transfer_http_client_with(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client, reqwest::Error> {
+    builder.build()
 }
 
 fn create_staged_file_in_authorized_dir(
@@ -618,6 +658,8 @@ fn create_staged_file_in_authorized_dir(
             dir_handle,
             dir_identity,
             part_name,
+            dir_path: dest_dir.to_path_buf(),
+            empty_cleanup_root: must_be_under.map(|p| p.to_path_buf()),
         };
         Ok((ctx, tokio::fs::File::from_std(std_part)))
     }
@@ -1167,16 +1209,15 @@ async fn handle_upload_fetch(
         match create_staged_file_in_authorized_dir(&target_dir, &safe_name, must_be_under) {
             Ok(v) => v,
             Err(e) => {
+                if let Some(root) = must_be_under {
+                    cleanup_empty_staged_dir(&target_dir, root);
+                }
                 send_upload_error(auth_rx, tx, upload_id, e, Some(e));
                 return;
             }
         };
 
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(300))
-        .build()
-    {
+    let client = match build_transfer_http_client_with(default_transfer_http_client_builder()) {
         Ok(c) => c,
         Err(e) => {
             staging_ctx.cleanup_part();
@@ -1437,6 +1478,23 @@ async fn handle_download_stream(
     tx: &mpsc::UnboundedSender<Value>,
     auth_rx: &mut watch::Receiver<bool>,
 ) {
+    handle_download_stream_with_client_builder(
+        state,
+        msg,
+        tx,
+        auth_rx,
+        default_transfer_http_client_builder(),
+    )
+    .await;
+}
+
+async fn handle_download_stream_with_client_builder(
+    state: &FileTransferState,
+    msg: &Value,
+    tx: &mpsc::UnboundedSender<Value>,
+    auth_rx: &mut watch::Receiver<bool>,
+    client_builder: reqwest::ClientBuilder,
+) {
     if !is_auth_active(auth_rx) {
         return;
     }
@@ -1588,11 +1646,21 @@ async fn handle_download_stream(
 
     let content_len = size - offset;
     let byte_stream = tokio_util_reader_stream(file);
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(300))
-        .build()
-        .unwrap();
+    let client = match build_transfer_http_client_with(client_builder) {
+        Ok(c) => c,
+        Err(e) => {
+            send_if_auth(
+                auth_rx,
+                tx,
+                json!({
+                    "type": "file.download_error",
+                    "downloadId": download_id,
+                    "message": format!("http_client:{e}"),
+                }),
+            );
+            return;
+        }
+    };
 
     let encoded_name = percent_encode_component(&entry.original_name);
     let mut req = client
@@ -2359,7 +2427,13 @@ async fn execute_machine_direct_receive(
         .await
         .map_err(|_| "transfer_failed")?;
     let (staging_ctx, mut out_file) =
-        create_staged_file_in_authorized_dir(&staged_dir, &safe_name, Some(&upload_root))?;
+        match create_staged_file_in_authorized_dir(&staged_dir, &safe_name, Some(&upload_root)) {
+            Ok(v) => v,
+            Err(e) => {
+                cleanup_empty_staged_dir(&staged_dir, &upload_root);
+                return Err(e);
+            }
+        };
 
     let mut counter: u64 = 0;
     let mut total: u64 = 0;
@@ -3698,6 +3772,218 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_transfer_http_client_with_returns_err_on_invalid_builder() {
+        let err = build_transfer_http_client_with(reqwest::Client::builder().user_agent("invalid\nua"))
+            .expect_err("invalid user-agent header must return reqwest build error without panicking");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn cleanup_empty_staged_dir_removes_empty_child_and_preserves_siblings() {
+        let dir = std::env::temp_dir().join(format!("imcodes_clean_staged_{}", Uuid::new_v4()));
+        let upload_root = dir.join("uploads");
+        let empty_child = upload_root.join("att_empty");
+        let non_empty = upload_root.join("att_nonempty");
+        let outside_empty = dir.join("outside_empty");
+        fs::create_dir_all(&empty_child).unwrap();
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::create_dir_all(&outside_empty).unwrap();
+        fs::write(non_empty.join("keep.txt"), b"keep").unwrap();
+
+        cleanup_empty_staged_dir(&empty_child, &upload_root);
+        assert!(!empty_child.exists());
+
+        cleanup_empty_staged_dir(&non_empty, &upload_root);
+        assert!(non_empty.join("keep.txt").is_file());
+
+        cleanup_empty_staged_dir(&upload_root, &upload_root);
+        assert!(upload_root.is_dir());
+
+        cleanup_empty_staged_dir(&outside_empty, &upload_root);
+        assert!(outside_empty.is_dir());
+
+        #[cfg(unix)]
+        {
+            let sym_dir = upload_root.join("dir_sym");
+            std::os::unix::fs::symlink(&outside_empty, &sym_dir).unwrap();
+            cleanup_empty_staged_dir(&sym_dir, &upload_root);
+            assert!(outside_empty.is_dir());
+            assert!(fs::symlink_metadata(&sym_dir).is_ok());
+            let _ = fs::remove_file(&sym_dir);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn handle_download_stream_reports_client_build_error_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("imcodes_dl_client_err_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("payload.bin");
+        fs::write(&file_path, b"0123456789abcdef").unwrap();
+
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let state = FileTransferState::new(
+            "srv-dl-err".into(),
+            "http://127.0.0.1:19999".to_string(),
+            EdgeConfig {
+                credential_path: default_credential_path(&state_dir),
+                state_dir: state_dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+
+        handle_path_handle(
+            &state,
+            &json!({
+                "type": "file.path_handle",
+                "requestId": "req-dl-client-err",
+                "path": file_path.to_string_lossy(),
+            }),
+            &tx,
+            &auth_rx,
+        )
+        .await;
+        let handle_reply = rx.recv().await.unwrap();
+        assert_eq!(handle_reply["type"], "file.path_handle_done");
+        let att_id = handle_reply["attachment"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        handle_download_stream_with_client_builder(
+            &state,
+            &json!({
+                "type": "file.download",
+                "downloadId": "dl-bad-client",
+                "attachmentId": att_id,
+                "uploadUrl": "http://127.0.0.1:19999/upload",
+                "offset": 1,
+            }),
+            &tx,
+            &mut auth_rx,
+            reqwest::Client::builder().user_agent("invalid\nua"),
+        )
+        .await;
+
+        let ready = rx.recv().await.unwrap();
+        assert_eq!(ready["type"], "file.download_stream_ready");
+        let err = rx.recv().await.unwrap();
+        assert_eq!(err["type"], "file.download_error");
+        assert_eq!(err["downloadId"], "dl-bad-client");
+        assert!(
+            err["message"].as_str().unwrap_or("").starts_with("http_client:"),
+            "unexpected error payload: {err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn failed_upload_staging_removes_empty_attachment_dir_and_preserves_siblings() {
+        let dir = std::env::temp_dir().join(format!("imcodes_upl_cleanup_{}", Uuid::new_v4()));
+        let state_dir = dir.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        // Bind an ephemeral HTTP server returning 500 Internal Server Error to force relay upload failure after staging.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}");
+        let state = FileTransferState::new(
+            "srv-upl-clean".into(),
+            base_url.clone(),
+            EdgeConfig {
+                credential_path: default_credential_path(&state_dir),
+                state_dir: state_dir.clone(),
+                binary_path: None,
+                log_level: "info".into(),
+                headless: true,
+            },
+        );
+        let upload_root = state.cfg.upload_root_dir();
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, mut auth_rx) = watch::channel(true);
+        handle_upload_fetch(
+            &state,
+            &json!({
+                "type": "file.upload_fetch",
+                "uploadId": "upl-fail-cleanup",
+                "downloadUrl": format!("{base_url}/relay/file"),
+                "originalName": "failed.txt",
+                "size": 100,
+            }),
+            &tx,
+            &mut auth_rx,
+        )
+        .await;
+
+        let err = rx.recv().await.unwrap();
+        assert_eq!(err["type"], "file.upload_error");
+        assert!(upload_root.is_dir(), "upload_root itself must be preserved");
+        let remaining_entries: Vec<_> = fs::read_dir(&upload_root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            remaining_entries.is_empty(),
+            "empty upload_root/<attachment_id> dir should be deleted on failure, found: {remaining_entries:?}"
+        );
+
+        // cleanup_empty_staged_dir must preserve non-empty dirs, upload_root itself, and symlink targets.
+        let non_empty = upload_root.join("dir_nonempty");
+        fs::create_dir_all(&non_empty).unwrap();
+        fs::write(non_empty.join("keep.txt"), b"keep").unwrap();
+        cleanup_empty_staged_dir(&non_empty, &upload_root);
+        assert!(non_empty.join("keep.txt").is_file());
+        cleanup_empty_staged_dir(&upload_root, &upload_root);
+        assert!(upload_root.is_dir());
+
+        #[cfg(unix)]
+        {
+            let real_dir = dir.join("outside_empty");
+            fs::create_dir_all(&real_dir).unwrap();
+            let sym_dir = upload_root.join("dir_sym");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            cleanup_empty_staged_dir(&sym_dir, &upload_root);
+            assert!(real_dir.is_dir());
+            assert!(fs::symlink_metadata(&sym_dir).is_ok());
+            let _ = fs::remove_file(&sym_dir);
+        }
+
+        // AuthorizedStagingDir::cleanup_part() for upload_root/dir_* cleans up both .part and the empty dir.
+        let direct_dir = upload_root.join("dir_direct_fail");
+        fs::create_dir_all(&direct_dir).unwrap();
+        let (ctx, part_file) =
+            create_staged_file_in_authorized_dir(&direct_dir, "report.bin", Some(&upload_root))
+                .unwrap();
+        drop(part_file);
+        ctx.cleanup_part();
+        assert!(!direct_dir.exists());
+
+        srv_task.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

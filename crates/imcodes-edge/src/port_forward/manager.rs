@@ -25,7 +25,7 @@ use crate::port_forward::{
     UDP_PUNCH_TIMEOUT_MS,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -119,6 +119,39 @@ struct TunnelState {
     closed: bool,
 }
 
+const RECENT_CLOSED_ROLE_CACHE_LIMIT: usize = 512;
+
+#[derive(Default)]
+struct RecentClosedRoles {
+    roles: HashMap<String, PortForwardRole>,
+    order: VecDeque<String>,
+}
+
+impl RecentClosedRoles {
+    fn record(&mut self, tunnel_id: &str, role: PortForwardRole) {
+        if self.roles.contains_key(tunnel_id) {
+            self.order.retain(|id| id != tunnel_id);
+        }
+        self.roles.insert(tunnel_id.to_string(), role);
+        self.order.push_back(tunnel_id.to_string());
+        while self.order.len() > RECENT_CLOSED_ROLE_CACHE_LIMIT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.roles.remove(&oldest);
+            }
+        }
+    }
+
+    fn get(&self, tunnel_id: &str) -> Option<PortForwardRole> {
+        self.roles.get(tunnel_id).copied()
+    }
+
+    fn remove(&mut self, tunnel_id: &str) {
+        if self.roles.remove(tunnel_id).is_some() {
+            self.order.retain(|id| id != tunnel_id);
+        }
+    }
+}
+
 pub struct PortForwardManager {
     state_dir: PathBuf,
     identity: EndpointIdentityKeyPair,
@@ -126,6 +159,7 @@ pub struct PortForwardManager {
     ws_buffered_bytes: Arc<AtomicUsize>,
     options: ManagerOptions,
     tunnels: Mutex<HashMap<String, Arc<Mutex<TunnelState>>>>,
+    recent_closed_roles: Mutex<RecentClosedRoles>,
 }
 
 impl PortForwardManager {
@@ -145,6 +179,7 @@ impl PortForwardManager {
             ws_buffered_bytes,
             options,
             tunnels: Mutex::new(HashMap::new()),
+            recent_closed_roles: Mutex::new(RecentClosedRoles::default()),
         }))
     }
 
@@ -235,17 +270,34 @@ impl PortForwardManager {
                 reason,
                 role,
             } => {
-                let t = self.tunnels.lock().unwrap().get(&tunnel_id).cloned();
-                if let Some(t) = t {
-                    let expected_role = t.lock().unwrap().role;
-                    if role.is_none() || role == Some(expected_role) {
-                        self.close_tunnel(
-                            &tunnel_id,
-                            reason.as_deref().unwrap_or("peer_closed"),
-                            false,
-                            Some(expected_role),
-                        );
+                let ack_role = {
+                    let tunnels = self.tunnels.lock().unwrap();
+                    if let Some(t) = tunnels.get(&tunnel_id) {
+                        let expected_role = t.lock().unwrap().role;
+                        if role.is_none() || role == Some(expected_role) {
+                            Some(expected_role)
+                        } else {
+                            None
+                        }
+                    } else if let Some(expected_role) =
+                        self.recent_closed_roles.lock().unwrap().get(&tunnel_id)
+                    {
+                        if role.is_none() || role == Some(expected_role) {
+                            Some(expected_role)
+                        } else {
+                            None
+                        }
+                    } else {
+                        role
                     }
+                };
+                if let Some(ack_role) = ack_role {
+                    self.close_tunnel(
+                        &tunnel_id,
+                        reason.as_deref().unwrap_or("peer_closed"),
+                        false,
+                        Some(ack_role),
+                    );
                 }
             }
             InboundWireMessage::RelayFrame { tunnel_id, data } => {
@@ -324,10 +376,14 @@ impl PortForwardManager {
             closed: false,
         }));
 
-        self.tunnels
-            .lock()
-            .unwrap()
-            .insert(msg_p.tunnel_id.clone(), Arc::clone(&tunnel_arc));
+        {
+            let mut tunnels = self.tunnels.lock().unwrap();
+            tunnels.insert(msg_p.tunnel_id.clone(), Arc::clone(&tunnel_arc));
+            self.recent_closed_roles
+                .lock()
+                .unwrap()
+                .remove(&msg_p.tunnel_id);
+        }
 
         // TTL expiry watchdog
         let me_ttl = Arc::clone(self);
@@ -757,15 +813,7 @@ impl PortForwardManager {
                     .await
                 {
                     Some(mux) => {
-                        self.commit_confirmed_carrier(&tunnel_arc, relay, mux, true);
-                        let lp = tunnel_arc.lock().unwrap().listen_port.unwrap_or(0);
-                        self.send_ws(json!({
-                            "type": msg::ESTABLISHED,
-                            "tunnelId": msg_c.tunnel_id,
-                            "role": "listen",
-                            "transportMode": PortForwardTransport::Relay.as_str(),
-                            "listenPort": lp,
-                        }));
+                        let _ = self.commit_confirmed_carrier(&tunnel_arc, relay, mux, true);
                     }
                     None => {
                         relay.close("relay_confirm_failed");
@@ -908,7 +956,6 @@ impl PortForwardManager {
             };
             let me = Arc::clone(self);
             let t_arc = Arc::clone(&tunnel_arc);
-            let tid = tunnel_id.to_string();
             let relay_for_cb = Arc::clone(&relay);
             let mux_holder: Arc<Mutex<Option<Arc<PortForwardMuxSession>>>> =
                 Arc::new(Mutex::new(None));
@@ -924,13 +971,7 @@ impl PortForwardManager {
                 Box::new(move || {
                     let m = mh_confirm.lock().unwrap().clone();
                     if let Some(m) = m {
-                        me.commit_confirmed_carrier(&t_arc, relay_for_cb, m, true);
-                        me.send_ws(json!({
-                            "type": msg::ESTABLISHED,
-                            "tunnelId": tid,
-                            "role": "target",
-                            "transportMode": PortForwardTransport::Relay.as_str(),
-                        }));
+                        let _ = me.commit_confirmed_carrier(&t_arc, relay_for_cb, m, true);
                     }
                 }),
                 Box::new(|_| {}),
@@ -939,7 +980,7 @@ impl PortForwardManager {
             *mux_holder.lock().unwrap() = Some(Arc::clone(&mux));
 
             let mux_frames = Arc::clone(&mux);
-            let mux_close = Arc::clone(&mux);
+            let on_close = self.make_carrier_close_handler(&tunnel_arc, &mux);
             let mux_drain = Arc::clone(&mux);
             relay.set_handlers(
                 Arc::new(move |frames| {
@@ -947,9 +988,7 @@ impl PortForwardManager {
                         mux_frames.handle_mux_frame(f);
                     }
                 }),
-                Arc::new(move |reason| {
-                    mux_close.on_carrier_closed(reason);
-                }),
+                on_close,
                 Arc::new(move || {
                     mux_drain.on_carrier_drain();
                 }),
@@ -1043,11 +1082,12 @@ impl PortForwardManager {
         carrier: Arc<dyn PortForwardCarrier>,
         mux: Arc<PortForwardMuxSession>,
         close_udp: bool,
-    ) {
+    ) -> bool {
         let pending_socks: Vec<TcpStream>;
         let pre_socks: Vec<PendingTcpAdmission>;
         let role: PortForwardRole;
-        let tid: String;
+        let superseded_relay: Option<Arc<RelayTransport>>;
+        let mut stats_abort_rx_opt: Option<tokio::sync::watch::Receiver<bool>> = None;
         let mode = carrier.mode();
 
         {
@@ -1056,10 +1096,18 @@ impl PortForwardManager {
                 drop(g);
                 mux.close_all("duplicate_carrier");
                 carrier.close("duplicate_carrier");
-                return;
+                return false;
+            }
+            if mux.is_closed() {
+                let tid = g.tunnel_id.clone();
+                drop(g);
+                carrier.close("carrier_closed_before_commit");
+                self.close_tunnel(&tid, "carrier_closed_before_commit", true, None);
+                return false;
             }
             role = g.role;
-            tid = g.tunnel_id.clone();
+            let tid = g.tunnel_id.clone();
+            let listen_port = g.listen_port.unwrap_or(0);
             g.carrier = Some(Arc::clone(&carrier));
             g.mux = Some(Arc::clone(&mux));
             g.connect_tcp_tx = None;
@@ -1067,40 +1115,76 @@ impl PortForwardManager {
             if close_udp && mode != PortForwardTransport::DirectUdpP2p {
                 g.udp_socket = None;
             }
-            if mode != PortForwardTransport::Relay {
-                if let Some(r) = g.relay_fallback.take() {
-                    r.close("superseded_by_p2p");
-                }
+            superseded_relay = if mode != PortForwardTransport::Relay {
+                g.relay_fallback.take()
+            } else {
+                None
+            };
+            if role == PortForwardRole::Listen && self.options.stats_interval_ms > 0 {
+                let (stats_abort_tx, stats_abort_rx) = tokio::sync::watch::channel(false);
+                g.stats_abort_tx = Some(stats_abort_tx);
+                stats_abort_rx_opt = Some(stats_abort_rx);
             }
             pending_socks = g.pending_client_sockets.drain(..).collect();
             pre_socks = g.pre_connect_tcp_sockets.drain(..).collect();
+
+            // Serialize ESTABLISHED under the tunnel commit critical section so it can never be
+            // observed on ws_tx after a subsequent close_tunnel emits CLOSE.
+            let mut established = json!({
+                "type": msg::ESTABLISHED,
+                "tunnelId": tid,
+                "role": role.as_str(),
+                "transportMode": mode.as_str(),
+            });
+            if role == PortForwardRole::Listen {
+                established["listenPort"] = json!(listen_port);
+            }
+            self.send_ws(established);
         }
         drop(pre_socks);
 
-        if role == PortForwardRole::Listen && self.options.stats_interval_ms > 0 {
-            let (stats_abort_tx, mut stats_abort_rx) = tokio::sync::watch::channel(false);
-            tunnel_arc.lock().unwrap().stats_abort_tx = Some(stats_abort_tx);
-            let me = Arc::clone(self);
-            let t_arc = Arc::clone(tunnel_arc);
-            let interval_ms = self.options.stats_interval_ms;
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
-                loop {
-                    tokio::select! {
-                        _ = tick.tick() => me.push_stats(&t_arc),
-                        _ = stats_abort_rx.changed() => break,
-                    }
-                }
-            });
+        // Close any superseded fallback relay OUTSIDE the tunnel lock so reentrant on_close cannot deadlock.
+        if let Some(r) = superseded_relay {
+            r.close("superseded_by_p2p");
         }
 
-        // Release pending loopback client sockets ONLY after KEY_CONFIRM.
-        if role == PortForwardRole::Listen {
+        if let Some(mut stats_abort_rx) = stats_abort_rx_opt {
+            if !*stats_abort_rx.borrow_and_update() && !tunnel_arc.lock().unwrap().closed {
+                let me = Arc::clone(self);
+                let t_arc = Arc::clone(tunnel_arc);
+                let interval_ms = self.options.stats_interval_ms;
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
+                    loop {
+                        if *stats_abort_rx.borrow_and_update() || t_arc.lock().unwrap().closed {
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            res = stats_abort_rx.changed() => {
+                                if res.is_err() || *stats_abort_rx.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tick.tick() => {
+                                if *stats_abort_rx.borrow() || t_arc.lock().unwrap().closed {
+                                    break;
+                                }
+                                me.push_stats(&t_arc);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        // Release pending loopback client sockets ONLY after KEY_CONFIRM, if still open.
+        if role == PortForwardRole::Listen && !mux.is_closed() {
             for sock in pending_socks {
                 mux.accept_client_socket(sock);
             }
         }
-        let _ = tid;
+        true
     }
 
     fn push_stats(&self, tunnel_arc: &Arc<Mutex<TunnelState>>) {
@@ -1479,7 +1563,6 @@ impl PortForwardManager {
             }
         }
 
-        let listen_port = tunnel_arc.lock().unwrap().listen_port.unwrap_or(0);
         match pick {
             ArbiterPick::Tcp(carrier, keys, ctx) => {
                 let c_wire = Arc::clone(&carrier);
@@ -1498,15 +1581,7 @@ impl PortForwardManager {
                     )
                     .await
                 {
-                    let tid = msg_c.tunnel_id.clone();
-                    self.commit_confirmed_carrier(&tunnel_arc, carrier, mux, true);
-                    self.send_ws(json!({
-                        "type": msg::ESTABLISHED,
-                        "tunnelId": tid,
-                        "role": "listen",
-                        "transportMode": PortForwardTransport::DirectTcp.as_str(),
-                        "listenPort": listen_port,
-                    }));
+                    let _ = self.commit_confirmed_carrier(&tunnel_arc, carrier, mux, true);
                     return;
                 }
                 carrier.close("tcp_confirm_failed");
@@ -1539,9 +1614,15 @@ impl PortForwardManager {
                         let m = ms_c.lock().unwrap().as_ref().cloned();
                         if let Some(m) = m {
                             m.on_carrier_closed(reason);
-                        }
-                        if t_u.lock().unwrap().carrier.is_some() {
-                            me_u.close_tunnel(&tid, reason, true, None);
+                            let should_close = {
+                                let g = t_u.lock().unwrap();
+                                !g.closed
+                                    && g.carrier.is_some()
+                                    && g.mux.as_ref().is_some_and(|active_mux| Arc::ptr_eq(active_mux, &m))
+                            };
+                            if should_close {
+                                me_u.close_tunnel(&tid, reason, true, None);
+                            }
                         }
                     }),
                     Arc::new(move || {
@@ -1565,14 +1646,7 @@ impl PortForwardManager {
                     )
                     .await
                 {
-                    self.commit_confirmed_carrier(&tunnel_arc, carrier, mux, false);
-                    self.send_ws(json!({
-                        "type": msg::ESTABLISHED,
-                        "tunnelId": msg_c.tunnel_id,
-                        "role": "listen",
-                        "transportMode": PortForwardTransport::DirectUdpP2p.as_str(),
-                        "listenPort": listen_port,
-                    }));
+                    let _ = self.commit_confirmed_carrier(&tunnel_arc, carrier, mux, false);
                     return;
                 }
                 carrier.close("udp_confirm_failed");
@@ -1612,14 +1686,7 @@ impl PortForwardManager {
             )
             .await
         {
-            self.commit_confirmed_carrier(&tunnel_arc, relay, mux, true);
-            self.send_ws(json!({
-                "type": msg::ESTABLISHED,
-                "tunnelId": msg_c.tunnel_id,
-                "role": "listen",
-                "transportMode": PortForwardTransport::Relay.as_str(),
-                "listenPort": listen_port,
-            }));
+            let _ = self.commit_confirmed_carrier(&tunnel_arc, relay, mux, true);
         } else {
             relay.close("relay_confirm_failed");
             if !tunnel_arc.lock().unwrap().closed {
@@ -1633,15 +1700,37 @@ impl PortForwardManager {
         }
     }
 
+    fn make_carrier_close_handler(
+        self: &Arc<Self>,
+        tunnel_arc: &Arc<Mutex<TunnelState>>,
+        mux: &Arc<PortForwardMuxSession>,
+    ) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let me = Arc::clone(self);
+        let t_arc = Arc::clone(tunnel_arc);
+        let mc = Arc::clone(mux);
+        let tid = tunnel_arc.lock().unwrap().tunnel_id.clone();
+        Arc::new(move |reason: &str| {
+            mc.on_carrier_closed(reason);
+            let should_close = {
+                let g = t_arc.lock().unwrap();
+                !g.closed
+                    && g.carrier.is_some()
+                    && g.mux.as_ref().is_some_and(|active_mux| Arc::ptr_eq(active_mux, &mc))
+            };
+            if should_close {
+                me.close_tunnel(&tid, reason, true, None);
+            }
+        })
+    }
+
     fn wire_listen_direct_tcp_callbacks(
-        &self,
+        self: &Arc<Self>,
         tunnel_arc: &Arc<Mutex<TunnelState>>,
         carrier: &Arc<DirectTcpTransport>,
         mux: &Arc<PortForwardMuxSession>,
     ) {
-        let _ = tunnel_arc;
         let mf = Arc::clone(mux);
-        let mc = Arc::clone(mux);
+        let on_close = self.make_carrier_close_handler(tunnel_arc, mux);
         let md = Arc::clone(mux);
         carrier.set_handlers(
             Arc::new(move |frames| {
@@ -1649,9 +1738,7 @@ impl PortForwardManager {
                     mf.handle_mux_frame(f);
                 }
             }),
-            Arc::new(move |reason| {
-                mc.on_carrier_closed(reason);
-            }),
+            on_close,
             Arc::new(move || {
                 md.on_carrier_drain();
             }),
@@ -1659,9 +1746,14 @@ impl PortForwardManager {
         );
     }
 
-    fn wire_relay_callbacks(&self, _tunnel_arc: &Arc<Mutex<TunnelState>>, relay: &Arc<RelayTransport>, mux: &Arc<PortForwardMuxSession>) {
+    fn wire_relay_callbacks(
+        self: &Arc<Self>,
+        tunnel_arc: &Arc<Mutex<TunnelState>>,
+        relay: &Arc<RelayTransport>,
+        mux: &Arc<PortForwardMuxSession>,
+    ) {
         let mf = Arc::clone(mux);
-        let mc = Arc::clone(mux);
+        let on_close = self.make_carrier_close_handler(tunnel_arc, mux);
         let md = Arc::clone(mux);
         relay.set_handlers(
             Arc::new(move |frames| {
@@ -1669,9 +1761,7 @@ impl PortForwardManager {
                     mf.handle_mux_frame(f);
                 }
             }),
-            Arc::new(move |reason| {
-                mc.on_carrier_closed(reason);
-            }),
+            on_close,
             Arc::new(move || {
                 md.on_carrier_drain();
             }),
@@ -1757,7 +1847,6 @@ impl PortForwardManager {
                 let me_c = Arc::clone(&me);
                 let t_c = Arc::clone(&t_arc);
                 let tr_c = Arc::clone(&transport);
-                let tid_c = tid_a.clone();
                 let mux = PortForwardMuxSession::new(
                     PortForwardRole::Target,
                     transport.clone(),
@@ -1769,13 +1858,7 @@ impl PortForwardManager {
                     Box::new(move || {
                         let m = ms_c.lock().unwrap().clone();
                         if let Some(m) = m {
-                            me_c.commit_confirmed_carrier(&t_c, tr_c, m, true);
-                            me_c.send_ws(json!({
-                                "type": msg::ESTABLISHED,
-                                "tunnelId": tid_c,
-                                "role": "target",
-                                "transportMode": PortForwardTransport::DirectTcp.as_str(),
-                            }));
+                            let _ = me_c.commit_confirmed_carrier(&t_c, tr_c, m, true);
                         }
                     }),
                     Box::new(|_| {}),
@@ -1783,7 +1866,7 @@ impl PortForwardManager {
                 );
                 *mux_slot.lock().unwrap() = Some(Arc::clone(&mux));
                 let mf = Arc::clone(&mux);
-                let mc = Arc::clone(&mux);
+                let on_close = me.make_carrier_close_handler(&t_arc, &mux);
                 let md = Arc::clone(&mux);
                 transport.set_handlers(
                     Arc::new(move |frames| {
@@ -1791,9 +1874,7 @@ impl PortForwardManager {
                             mf.handle_mux_frame(f);
                         }
                     }),
-                    Arc::new(move |reason| {
-                        mc.on_carrier_closed(reason);
-                    }),
+                    on_close,
                     Arc::new(move || {
                         md.on_carrier_drain();
                     }),
@@ -2032,7 +2113,6 @@ impl PortForwardManager {
                         let tid_close = tid.clone();
                         let t_confirm = Arc::clone(&t_u);
                         let me_confirm = Arc::clone(&me_u);
-                        let tid_confirm = tid.clone();
 
                         let udp_carrier = ReliableUdpTransport::new(
                             tid.clone(),
@@ -2052,9 +2132,17 @@ impl PortForwardManager {
                                 let m = h_close.lock().unwrap().clone();
                                 if let Some(m) = m {
                                     m.on_carrier_closed(reason);
-                                }
-                                if t_close.lock().unwrap().carrier.is_some() {
-                                    me_close.close_tunnel(&tid_close, reason, true, None);
+                                    let should_close = {
+                                        let g = t_close.lock().unwrap();
+                                        !g.closed
+                                            && g.carrier.is_some()
+                                            && g.mux
+                                                .as_ref()
+                                                .is_some_and(|active_mux| Arc::ptr_eq(active_mux, &m))
+                                    };
+                                    if should_close {
+                                        me_close.close_tunnel(&tid_close, reason, true, None);
+                                    }
                                 }
                             }),
                             Arc::new(move || {
@@ -2076,13 +2164,7 @@ impl PortForwardManager {
                             Box::new(move || {
                                 let m = h_confirm.lock().unwrap().clone();
                                 if let Some(m) = m {
-                                    me_confirm.commit_confirmed_carrier(&t_confirm, u_cf, m, false);
-                                    me_confirm.send_ws(json!({
-                                        "type": msg::ESTABLISHED,
-                                        "tunnelId": tid_confirm,
-                                        "role": "target",
-                                        "transportMode": PortForwardTransport::DirectUdpP2p.as_str(),
-                                    }));
+                                    let _ = me_confirm.commit_confirmed_carrier(&t_confirm, u_cf, m, false);
                                 }
                             }),
                             Box::new(|_| {}),
@@ -2104,21 +2186,36 @@ impl PortForwardManager {
         send_close_msg: bool,
         send_close_ack_role: Option<PortForwardRole>,
     ) {
-        let removed = self.tunnels.lock().unwrap().remove(tunnel_id);
-        let Some(tunnel_arc) = removed else {
-            if let Some(role) = send_close_ack_role {
-                self.send_ws(json!({
-                    "type": msg::CLOSE_ACK,
-                    "tunnelId": tunnel_id,
-                    "role": role.as_str(),
-                }));
-            }
-            return;
-        };
+        let extracted = {
+            let mut tunnels = self.tunnels.lock().unwrap();
+            let Some(tunnel_arc) = tunnels.remove(tunnel_id) else {
+                drop(tunnels);
+                if let Some(role) = send_close_ack_role {
+                    self.send_ws(json!({
+                        "type": msg::CLOSE_ACK,
+                        "tunnelId": tunnel_id,
+                        "role": role.as_str(),
+                    }));
+                }
+                return;
+            };
 
-        let (mux, carrier, relay) = {
             let mut g = tunnel_arc.lock().unwrap();
+            let role = g.role;
+            self.recent_closed_roles
+                .lock()
+                .unwrap()
+                .record(tunnel_id, role);
             if g.closed {
+                drop(g);
+                drop(tunnels);
+                if let Some(ack_role) = send_close_ack_role {
+                    self.send_ws(json!({
+                        "type": msg::CLOSE_ACK,
+                        "tunnelId": tunnel_id,
+                        "role": ack_role.as_str(),
+                    }));
+                }
                 return;
             }
             g.closed = true;
@@ -2136,6 +2233,8 @@ impl PortForwardManager {
             g.pre_connect_tcp_sockets.clear();
             (g.mux.take(), g.carrier.take(), g.relay_fallback.take())
         };
+
+        let (mux, carrier, relay) = extracted;
 
         if let Some(m) = mux {
             m.close_all(reason);
@@ -3070,5 +3169,882 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             let _ = std::fs::remove_dir_all(&dir_peer);
         }
+    }
+
+    #[tokio::test]
+    async fn direct_tcp_and_relay_on_close_clean_up_tunnel_and_guard_superseded_candidates() {
+        // 1. DirectTCP carrier drop cleans up BOTH Listen and Target sides cleanly + idempotent double close.
+        for drop_side in ["target_drops_listen_cleans", "listen_drops_target_cleans"] {
+            let dir_l = temp_state_dir("dtcp-close-l");
+            let dir_t = temp_state_dir("dtcp-close-t");
+            let (ws_l_tx, mut ws_l_rx) = mpsc::unbounded_channel::<Value>();
+            let (ws_t_tx, mut ws_t_rx) = mpsc::unbounded_channel::<Value>();
+
+            let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = echo_listener.local_addr().unwrap().port();
+            let echo_task = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = echo_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 256];
+                        while let Ok(n) = sock.read(&mut buf).await {
+                            if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let mgr_l = PortForwardManager::new(
+                dir_l.clone(),
+                ws_l_tx,
+                Arc::new(AtomicUsize::new(0)),
+                ManagerOptions {
+                    stats_interval_ms: 0,
+                    disable_direct_udp: true,
+                    interface_addrs_override: Some(vec!["127.0.0.1".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mgr_t = PortForwardManager::new(
+                dir_t.clone(),
+                ws_t_tx,
+                Arc::new(AtomicUsize::new(0)),
+                ManagerOptions {
+                    stats_interval_ms: 0,
+                    disable_direct_udp: true,
+                    interface_addrs_override: Some(vec!["127.0.0.1".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            let cap = B64URL.encode([0x42u8; 32]);
+            let tid = format!("tun-{drop_side}");
+            mgr_l
+                .handle_inbound_message(&json!({
+                    "type": msg::PREPARE,
+                    "tunnelId": tid,
+                    "role": "listen",
+                    "capability": cap,
+                    "selfServerId": "srv-l",
+                    "peerServerId": "srv-t",
+                    "listenHost": "127.0.0.1",
+                    "listenPort": 0,
+                    "transport": "auto",
+                    "iceServers": [],
+                    "ttlMs": 60_000
+                }))
+                .await;
+            mgr_t
+                .handle_inbound_message(&json!({
+                    "type": msg::PREPARE,
+                    "tunnelId": tid,
+                    "role": "target",
+                    "capability": cap,
+                    "selfServerId": "srv-t",
+                    "peerServerId": "srv-l",
+                    "targetHost": "127.0.0.1",
+                    "targetPort": echo_port,
+                    "transport": "auto",
+                    "iceServers": [],
+                    "ttlMs": 60_000
+                }))
+                .await;
+
+            let ready_l = ws_l_rx.recv().await.unwrap();
+            let ready_t = ws_t_rx.recv().await.unwrap();
+
+            mgr_t
+                .handle_inbound_message(&json!({
+                    "type": msg::CONNECT,
+                    "tunnelId": tid,
+                    "role": "target",
+                    "peerCandidates": ready_l["candidates"],
+                    "peerPublicKey": ready_l["publicKey"],
+                    "peerKeyProof": ready_l["keyProof"],
+                    "peerIdentityPublicKey": ready_l["identityPublicKey"],
+                    "peerIdentitySignature": ready_l["identitySignature"],
+                    "transport": "auto"
+                }))
+                .await;
+            let t_ready = ws_t_rx.recv().await.unwrap();
+            assert_eq!(t_ready["type"], msg::TARGET_READY);
+
+            mgr_l
+                .handle_inbound_message(&json!({
+                    "type": msg::CONNECT,
+                    "tunnelId": tid,
+                    "role": "listen",
+                    "peerCandidates": ready_t["candidates"],
+                    "peerPublicKey": ready_t["publicKey"],
+                    "peerKeyProof": ready_t["keyProof"],
+                    "peerIdentityPublicKey": ready_t["identityPublicKey"],
+                    "peerIdentitySignature": ready_t["identitySignature"],
+                    "transport": "auto"
+                }))
+                .await;
+
+            // Drain until msg::ESTABLISHED on both listen and target sides.
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(3), ws_l_rx.recv())
+                    .await
+                    .expect("expected listen ESTABLISHED")
+                    .unwrap();
+                if ev["type"] == msg::ESTABLISHED {
+                    assert_eq!(ev["transportMode"], "direct_tcp");
+                    break;
+                }
+            }
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(3), ws_t_rx.recv())
+                    .await
+                    .expect("expected target ESTABLISHED")
+                    .unwrap();
+                if ev["type"] == msg::ESTABLISHED {
+                    assert_eq!(ev["transportMode"], "direct_tcp");
+                    break;
+                }
+            }
+            assert_eq!(mgr_l.tunnels.lock().unwrap().len(), 1);
+            assert_eq!(mgr_t.tunnels.lock().unwrap().len(), 1);
+
+            // A superseded/non-active MuxHandle closing must NOT tear down the active winning tunnel.
+            let stale_t_arc = Arc::clone(mgr_l.tunnels.lock().unwrap().get(&tid).unwrap());
+            let (stale_keys, stale_id) = {
+                let g = stale_t_arc.lock().unwrap();
+                PortForwardManager::derive_transport_keys(&g, PortForwardTransport::Relay).unwrap()
+            };
+            let (dummy_ws_tx, _dummy_ws_rx) = mpsc::unbounded_channel::<Value>();
+            let stale_carrier = RelayTransport::new(
+                tid.clone(),
+                PortForwardRole::Listen,
+                stale_keys.clone(),
+                dummy_ws_tx,
+                Arc::new(AtomicUsize::new(0)),
+            );
+            let stale_mux = PortForwardMuxSession::new(
+                PortForwardRole::Listen,
+                stale_carrier,
+                stale_keys,
+                stale_id,
+                None,
+                None,
+                5_000,
+                Box::new(|| {}),
+                Box::new(|_| {}),
+                None,
+            );
+            stale_mux.close_all("stale_probe");
+            let stale_close = mgr_l.make_carrier_close_handler(&stale_t_arc, &stale_mux);
+            stale_close("stale_carrier_closed");
+            tokio::task::yield_now().await;
+            assert_eq!(mgr_l.tunnels.lock().unwrap().len(), 1);
+            assert!(mgr_l.tunnels.lock().unwrap().contains_key(&tid));
+
+            // Close the remote peer carrier WITHOUT forwarding msg::CLOSE to force on_close cleanup.
+            let survivor_rx = if drop_side == "target_drops_listen_cleans" {
+                mgr_t.close_all("peer_drop").await;
+                &mut ws_l_rx
+            } else {
+                mgr_l.close_all("peer_drop").await;
+                &mut ws_t_rx
+            };
+            let survivor = if drop_side == "target_drops_listen_cleans" {
+                &mgr_l
+            } else {
+                &mgr_t
+            };
+
+            let close_ev = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let ev = survivor_rx.recv().await.unwrap();
+                    if ev["type"] == msg::CLOSE {
+                        return ev;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{drop_side}: carrier on_close did not emit msg::CLOSE"));
+            assert_eq!(close_ev["tunnelId"], tid);
+            assert_eq!(survivor.tunnels.lock().unwrap().len(), 0);
+            assert!(!survivor.tunnels.lock().unwrap().contains_key(&tid));
+
+            // Idempotent duplicate close emits no extra msg::CLOSE.
+            survivor.close_tunnel(&tid, "dup_close", true, None);
+            assert!(survivor_rx.try_recv().is_err());
+
+            mgr_l.close_all("test_done").await;
+            mgr_t.close_all("test_done").await;
+            echo_task.abort();
+            let _ = std::fs::remove_dir_all(&dir_l);
+            let _ = std::fs::remove_dir_all(&dir_t);
+        }
+
+        // 2. RelayTransport on_close cleans up both Listen and Target sides.
+        let dir_l = temp_state_dir("relay-close-l");
+        let dir_t = temp_state_dir("relay-close-t");
+        let (ws_l_tx, mut ws_l_rx) = mpsc::unbounded_channel::<Value>();
+        let (ws_t_tx, mut ws_t_rx) = mpsc::unbounded_channel::<Value>();
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mgr_l = PortForwardManager::new(
+            dir_l.clone(),
+            ws_l_tx,
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions {
+                stats_interval_ms: 0,
+                disable_direct_tcp: true,
+                disable_direct_udp: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mgr_t = PortForwardManager::new(
+            dir_t.clone(),
+            ws_t_tx,
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions {
+                stats_interval_ms: 0,
+                disable_direct_tcp: true,
+                disable_direct_udp: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let cap = B64URL.encode([0x66u8; 32]);
+        let tid = "tun-relay-on-close";
+        mgr_l
+            .handle_inbound_message(&json!({
+                "type": msg::PREPARE,
+                "tunnelId": tid,
+                "role": "listen",
+                "capability": cap,
+                "selfServerId": "srv-l",
+                "peerServerId": "srv-t",
+                "listenHost": "127.0.0.1",
+                "listenPort": 0,
+                "transport": "relay",
+                "iceServers": [],
+                "ttlMs": 60_000
+            }))
+            .await;
+        mgr_t
+            .handle_inbound_message(&json!({
+                "type": msg::PREPARE,
+                "tunnelId": tid,
+                "role": "target",
+                "capability": cap,
+                "selfServerId": "srv-t",
+                "peerServerId": "srv-l",
+                "targetHost": "127.0.0.1",
+                "targetPort": echo_port,
+                "transport": "relay",
+                "iceServers": [],
+                "ttlMs": 60_000
+            }))
+            .await;
+        let ready_l = ws_l_rx.recv().await.unwrap();
+        let ready_t = ws_t_rx.recv().await.unwrap();
+
+        mgr_t
+            .handle_inbound_message(&json!({
+                "type": msg::CONNECT,
+                "tunnelId": tid,
+                "role": "target",
+                "peerCandidates": ready_l["candidates"],
+                "peerPublicKey": ready_l["publicKey"],
+                "peerKeyProof": ready_l["keyProof"],
+                "peerIdentityPublicKey": ready_l["identityPublicKey"],
+                "peerIdentitySignature": ready_l["identitySignature"],
+                "transport": "relay"
+            }))
+            .await;
+        let _t_ready = ws_t_rx.recv().await.unwrap();
+
+        mgr_l
+            .handle_inbound_message(&json!({
+                "type": msg::CONNECT,
+                "tunnelId": tid,
+                "role": "listen",
+                "peerCandidates": ready_t["candidates"],
+                "peerPublicKey": ready_t["publicKey"],
+                "peerKeyProof": ready_t["keyProof"],
+                "peerIdentityPublicKey": ready_t["identityPublicKey"],
+                "peerIdentitySignature": ready_t["identitySignature"],
+                "transport": "relay"
+            }))
+            .await;
+
+        // Pump relay handshake frames in both directions until both Listen and Target reach ESTABLISHED.
+        let mut listen_est = false;
+        let mut target_est = false;
+        let deadline_r = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !listen_est || !target_est {
+            assert!(
+                tokio::time::Instant::now() < deadline_r,
+                "RelayTransport never confirmed (listen={listen_est}, target={target_est})"
+            );
+            tokio::select! {
+                Some(ev) = ws_l_rx.recv() => {
+                    if ev["type"] == msg::RELAY_FRAME {
+                        mgr_t.handle_inbound_message(&ev).await;
+                    } else if ev["type"] == msg::ESTABLISHED {
+                        assert_eq!(ev["transportMode"], "relay");
+                        listen_est = true;
+                    }
+                }
+                Some(ev) = ws_t_rx.recv() => {
+                    if ev["type"] == msg::RELAY_FRAME {
+                        mgr_l.handle_inbound_message(&ev).await;
+                    } else if ev["type"] == msg::ESTABLISHED {
+                        assert_eq!(ev["transportMode"], "relay");
+                        target_est = true;
+                    }
+                }
+            }
+        }
+
+        let carrier_l = {
+            let t_arc = Arc::clone(mgr_l.tunnels.lock().unwrap().get(tid).unwrap());
+            let guard = t_arc.lock().unwrap();
+            Arc::clone(guard.carrier.as_ref().unwrap())
+        };
+        let carrier_t = {
+            let t_arc = Arc::clone(mgr_t.tunnels.lock().unwrap().get(tid).unwrap());
+            let guard = t_arc.lock().unwrap();
+            Arc::clone(guard.carrier.as_ref().unwrap())
+        };
+
+        carrier_l.close("listen_relay_drop");
+        let close_l = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = ws_l_rx.recv().await.unwrap();
+                if ev["type"] == msg::CLOSE {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("listen RelayTransport on_close must emit msg::CLOSE");
+        assert_eq!(close_l["tunnelId"], tid);
+        assert_eq!(mgr_l.tunnels.lock().unwrap().len(), 0);
+        assert!(!mgr_l.tunnels.lock().unwrap().contains_key(tid));
+
+        carrier_t.close("target_relay_drop");
+        let close_t = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let ev = ws_t_rx.recv().await.unwrap();
+                if ev["type"] == msg::CLOSE {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("target RelayTransport on_close must emit msg::CLOSE");
+        assert_eq!(close_t["tunnelId"], tid);
+        assert_eq!(mgr_t.tunnels.lock().unwrap().len(), 0);
+        assert!(!mgr_t.tunnels.lock().unwrap().contains_key(tid));
+
+        // 3. commit_confirmed_carrier rejects already-closed mux and cleans up the tunnel slot.
+        let closed_tid = "tun-closed-mux-commit";
+        mgr_l
+            .handle_inbound_message(&json!({
+                "type": msg::PREPARE,
+                "tunnelId": closed_tid,
+                "role": "listen",
+                "capability": cap,
+                "selfServerId": "srv-l",
+                "peerServerId": "srv-t",
+                "listenHost": "127.0.0.1",
+                "listenPort": 0,
+                "transport": "relay",
+                "iceServers": [],
+                "ttlMs": 60_000
+            }))
+            .await;
+        assert_eq!(mgr_l.tunnels.lock().unwrap().len(), 1);
+        let dead_t_arc = Arc::clone(mgr_l.tunnels.lock().unwrap().get(closed_tid).unwrap());
+        let (dead_keys, dead_id) = {
+            let mut g = dead_t_arc.lock().unwrap();
+            g.ecdh_shared_secret = Some([0x11u8; 32]);
+            g.peer_public_key = Some(g.local_public_key.clone());
+            g.peer_identity_public_key = Some(g.local_identity_public_key.clone());
+            PortForwardManager::derive_transport_keys(&g, PortForwardTransport::Relay).unwrap()
+        };
+        let (dead_ws_tx, _dead_ws_rx) = mpsc::unbounded_channel::<Value>();
+        let dead_relay = RelayTransport::new(
+            closed_tid.to_string(),
+            PortForwardRole::Listen,
+            dead_keys.clone(),
+            dead_ws_tx,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let dead_carrier: Arc<dyn PortForwardCarrier> =
+            Arc::clone(&dead_relay) as Arc<dyn PortForwardCarrier>;
+        let dead_mux = PortForwardMuxSession::new(
+            PortForwardRole::Listen,
+            Arc::clone(&dead_carrier),
+            dead_keys,
+            dead_id,
+            None,
+            None,
+            5_000,
+            Box::new(|| {}),
+            Box::new(|_| {}),
+            None,
+        );
+        dead_mux.close_all("pre_commit_drop");
+        assert!(!mgr_l.commit_confirmed_carrier(&dead_t_arc, dead_carrier, dead_mux, false));
+        assert_eq!(mgr_l.tunnels.lock().unwrap().len(), 0);
+        assert!(!mgr_l.tunnels.lock().unwrap().contains_key(closed_tid));
+
+        mgr_l.close_all("test_done").await;
+        mgr_t.close_all("test_done").await;
+        echo_task.abort();
+        let _ = std::fs::remove_dir_all(&dir_l);
+        let _ = std::fs::remove_dir_all(&dir_t);
+    }
+
+    #[tokio::test]
+    async fn commit_confirmed_carrier_handles_relay_fallback_race_and_stats_close_atomically() {
+        // 1. Target P2P-wins-over-early-Relay race must NEVER deadlock in commit_confirmed_carrier.
+        let dir_l = temp_state_dir("race-p2p-l");
+        let dir_t = temp_state_dir("race-p2p-t");
+        let (ws_l_tx, mut ws_l_rx) = mpsc::unbounded_channel::<Value>();
+        let (ws_t_tx, mut ws_t_rx) = mpsc::unbounded_channel::<Value>();
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo_listener.local_addr().unwrap().port();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mgr_l = PortForwardManager::new(
+            dir_l.clone(),
+            ws_l_tx,
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions {
+                stats_interval_ms: 15,
+                disable_direct_udp: true,
+                interface_addrs_override: Some(vec!["127.0.0.1".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mgr_t = PortForwardManager::new(
+            dir_t.clone(),
+            ws_t_tx,
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions {
+                stats_interval_ms: 0,
+                disable_direct_udp: true,
+                interface_addrs_override: Some(vec!["127.0.0.1".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let cap = B64URL.encode([0x77u8; 32]);
+        let tid = "tun-relay-fallback-p2p-race";
+        mgr_l
+            .handle_inbound_message(&json!({
+                "type": msg::PREPARE,
+                "tunnelId": tid,
+                "role": "listen",
+                "capability": cap,
+                "selfServerId": "srv-l",
+                "peerServerId": "srv-t",
+                "listenHost": "127.0.0.1",
+                "listenPort": 0,
+                "transport": "auto",
+                "iceServers": [],
+                "ttlMs": 60_000
+            }))
+            .await;
+        mgr_t
+            .handle_inbound_message(&json!({
+                "type": msg::PREPARE,
+                "tunnelId": tid,
+                "role": "target",
+                "capability": cap,
+                "selfServerId": "srv-t",
+                "peerServerId": "srv-l",
+                "targetHost": "127.0.0.1",
+                "targetPort": echo_port,
+                "transport": "auto",
+                "iceServers": [],
+                "ttlMs": 60_000
+            }))
+            .await;
+
+        let ready_l = ws_l_rx.recv().await.unwrap();
+        let ready_t = ws_t_rx.recv().await.unwrap();
+        let listen_port = ready_l["listenPort"].as_u64().unwrap() as u16;
+
+        mgr_t
+            .handle_inbound_message(&json!({
+                "type": msg::CONNECT,
+                "tunnelId": tid,
+                "role": "target",
+                "peerCandidates": ready_l["candidates"],
+                "peerPublicKey": ready_l["publicKey"],
+                "peerKeyProof": ready_l["keyProof"],
+                "peerIdentityPublicKey": ready_l["identityPublicKey"],
+                "peerIdentitySignature": ready_l["identitySignature"],
+                "transport": "auto"
+            }))
+            .await;
+        assert_eq!(ws_t_rx.recv().await.unwrap()["type"], msg::TARGET_READY);
+
+        // Speculatively deliver an early RELAY_FRAME to Target BEFORE P2P confirms so Target creates
+        // g.relay_fallback wired with make_carrier_close_handler.
+        mgr_t
+            .handle_inbound_message(&json!({
+                "type": msg::RELAY_FRAME,
+                "tunnelId": tid,
+                "data": "dGVzdA=="
+            }))
+            .await;
+        let t_arc_target = Arc::clone(mgr_t.tunnels.lock().unwrap().get(tid).unwrap());
+        assert!(
+            t_arc_target.lock().unwrap().relay_fallback.is_some(),
+            "Target must hold relay_fallback before P2P confirms"
+        );
+
+        // Now Listen connects DirectTCP; Target's DirectTCP wins commit_confirmed_carrier and closes
+        // the speculative relay_fallback without self-deadlocking.
+        mgr_l
+            .handle_inbound_message(&json!({
+                "type": msg::CONNECT,
+                "tunnelId": tid,
+                "role": "listen",
+                "peerCandidates": ready_t["candidates"],
+                "peerPublicKey": ready_t["publicKey"],
+                "peerKeyProof": ready_t["keyProof"],
+                "peerIdentityPublicKey": ready_t["identityPublicKey"],
+                "peerIdentitySignature": ready_t["identitySignature"],
+                "transport": "auto"
+            }))
+            .await;
+
+        let l_est = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ev = ws_l_rx.recv().await.unwrap();
+                if ev["type"] == msg::ESTABLISHED {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("listen ESTABLISHED must complete without deadlock");
+        assert_eq!(l_est["transportMode"], "direct_tcp");
+
+        let t_est = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let ev = ws_t_rx.recv().await.unwrap();
+                if ev["type"] == msg::ESTABLISHED {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("target ESTABLISHED must complete without relay_fallback deadlock");
+        assert_eq!(t_est["transportMode"], "direct_tcp");
+        assert!(t_arc_target.lock().unwrap().relay_fallback.is_none());
+        assert_eq!(mgr_t.tunnels.lock().unwrap().len(), 1);
+
+        // Verify live traffic works on the winning DirectTCP tunnel and stats ticker fires on Listen.
+        let mut client = TcpStream::connect(("127.0.0.1", listen_port)).await.unwrap();
+        client.write_all(b"p2p-won").await.unwrap();
+        let mut reply = [0u8; 7];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply, b"p2p-won");
+
+        let t_arc_listen = Arc::clone(mgr_l.tunnels.lock().unwrap().get(tid).unwrap());
+        let stats_abort_rx_probe = t_arc_listen
+            .lock()
+            .unwrap()
+            .stats_abort_tx
+            .as_ref()
+            .expect("stats_abort_tx must be installed during commit")
+            .subscribe();
+
+        // Wait for at least one STATS emission before closing, then verify close terminates stats and
+        // orders ESTABLISHED strictly before CLOSE.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let ev = ws_l_rx.recv().await.unwrap();
+                if ev["type"] == msg::STATS {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("expected active STATS tick");
+
+        // Trigger carrier drop on Target without forwarding msg::CLOSE so Listen on_close handles teardown.
+        mgr_t.close_all("drop_after_stats").await;
+        let mut saw_close = false;
+        let mut saw_established_after_close = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = ws_l_rx.recv().await {
+                if ev["type"] == msg::CLOSE {
+                    saw_close = true;
+                    break;
+                }
+                if ev["type"] == msg::ESTABLISHED {
+                    saw_established_after_close = true;
+                }
+            }
+        })
+        .await
+        .expect("expected CLOSE after carrier drop");
+        assert!(saw_close);
+        assert!(!saw_established_after_close);
+        assert!(
+            *stats_abort_rx_probe.borrow(),
+            "stats_abort_tx must be signaled by close_tunnel"
+        );
+        assert_eq!(mgr_l.tunnels.lock().unwrap().len(), 0);
+
+        // No further STATS or ESTABLISHED may arrive after CLOSE.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        while let Ok(ev) = ws_l_rx.try_recv() {
+            assert_ne!(ev["type"], msg::ESTABLISHED);
+            assert_ne!(ev["type"], msg::STATS);
+        }
+
+        // 2. Synchronous on_close right at commit boundary (closing stats_abort_tx channel cleanly,
+        // freeing tunnel slot, and strictly ordering ESTABLISHED -> CLOSE on ws_tx).
+        let boundary_tid = "tun-commit-close-boundary";
+        let (b_tx, mut b_rx) = mpsc::unbounded_channel::<Value>();
+        let dir_b = temp_state_dir("commit-boundary");
+        let mgr_b = PortForwardManager::new(
+            dir_b.clone(),
+            b_tx,
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions {
+                stats_interval_ms: 15,
+                disable_direct_tcp: true,
+                disable_direct_udp: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        mgr_b
+            .handle_inbound_message(&json!({
+                "type": msg::PREPARE,
+                "tunnelId": boundary_tid,
+                "role": "listen",
+                "capability": cap,
+                "selfServerId": "srv-l",
+                "peerServerId": "srv-t",
+                "listenHost": "127.0.0.1",
+                "listenPort": 0,
+                "transport": "relay",
+                "iceServers": [],
+                "ttlMs": 60_000
+            }))
+            .await;
+        let _ready_b = b_rx.recv().await.unwrap();
+        let t_arc_b = Arc::clone(mgr_b.tunnels.lock().unwrap().get(boundary_tid).unwrap());
+        let (b_keys, b_id) = {
+            let mut g = t_arc_b.lock().unwrap();
+            g.ecdh_shared_secret = Some([0x22u8; 32]);
+            g.peer_public_key = Some(g.local_public_key.clone());
+            g.peer_identity_public_key = Some(g.local_identity_public_key.clone());
+            PortForwardManager::derive_transport_keys(&g, PortForwardTransport::Relay).unwrap()
+        };
+        let b_relay = mgr_b.create_relay_carrier(&t_arc_b).unwrap();
+        let b_carrier: Arc<dyn PortForwardCarrier> = Arc::clone(&b_relay) as Arc<dyn PortForwardCarrier>;
+        let (dummy_ws_b, _) = mpsc::unbounded_channel::<Value>();
+        let _ = dummy_ws_b;
+        let b_mux = PortForwardMuxSession::new(
+            PortForwardRole::Listen,
+            Arc::clone(&b_carrier),
+            b_keys,
+            b_id,
+            None,
+            None,
+            5_000,
+            Box::new(|| {}),
+            Box::new(|_| {}),
+            None,
+        );
+        mgr_b.wire_relay_callbacks(&t_arc_b, &b_relay, &b_mux);
+        assert!(mgr_b.commit_confirmed_carrier(&t_arc_b, b_carrier, b_mux, true));
+        let b_stats_sub = t_arc_b
+            .lock()
+            .unwrap()
+            .stats_abort_tx
+            .as_ref()
+            .unwrap()
+            .subscribe();
+        // Immediately fire synchronous Relay close callback right after commit.
+        b_relay.close("immediate_drop");
+        assert!(*b_stats_sub.borrow());
+        assert_eq!(mgr_b.tunnels.lock().unwrap().len(), 0);
+        let first = b_rx.recv().await.unwrap();
+        let second = b_rx.recv().await.unwrap();
+        assert_eq!(first["type"], msg::ESTABLISHED);
+        assert_eq!(second["type"], msg::CLOSE);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        while let Ok(ev) = b_rx.try_recv() {
+            assert_ne!(ev["type"], msg::ESTABLISHED);
+            assert_ne!(ev["type"], msg::STATS);
+        }
+
+        mgr_b.close_all("test_done").await;
+        mgr_l.close_all("test_done").await;
+        mgr_t.close_all("test_done").await;
+        echo_task.abort();
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_l);
+        let _ = std::fs::remove_dir_all(&dir_t);
+    }
+
+    #[tokio::test]
+    async fn inbound_close_after_carrier_eof_still_emits_close_ack_and_validates_role() {
+        let dir = std::env::temp_dir().join(format!("pf_close_ack_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let buf = Arc::new(AtomicUsize::new(0));
+        let mgr = PortForwardManager::new(
+            dir.clone(),
+            tx,
+            buf,
+            ManagerOptions {
+                disable_direct_tcp: true,
+                disable_direct_udp: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let cap = B64URL.encode([0x77u8; 32]);
+        let tid = "pf_close_after_eof_1";
+        mgr.handle_inbound_message(&json!({
+            "type": msg::PREPARE,
+            "tunnelId": tid,
+            "role": "target",
+            "capability": cap,
+            "selfServerId": "srv-t",
+            "peerServerId": "srv-l",
+            "targetHost": "127.0.0.1",
+            "targetPort": 22,
+            "transport": "relay",
+            "iceServers": [],
+            "ttlMs": 60_000
+        }))
+        .await;
+        let ready = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ready timeout")
+            .unwrap();
+        assert_eq!(ready["type"], msg::READY, "unexpected ready msg: {ready:?}");
+
+        // Carrier closes locally first (like DirectTCP FIN before router CLOSE arrives).
+        mgr.close_tunnel(tid, "tcp_peer_ended", true, None);
+        let local_close = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("local_close timeout")
+            .unwrap();
+        assert_eq!(local_close["type"], msg::CLOSE);
+        assert_eq!(local_close["reason"], "tcp_peer_ended");
+        assert_eq!(mgr.active_tunnel_count(), 0);
+
+        // Mismatched role must NOT emit close_ack.
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": tid,
+            "reason": "user_closed",
+            "role": "listen"
+        }))
+        .await;
+        assert!(rx.try_recv().is_err(), "mismatched role must not emit close_ack");
+
+        // Matching role (and role omitted) MUST emit close_ack with the cached expected role ("target").
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": tid,
+            "reason": "user_closed",
+            "role": "target"
+        }))
+        .await;
+        let ack_explicit = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ack_explicit timeout")
+            .unwrap();
+        assert_eq!(ack_explicit["type"], msg::CLOSE_ACK);
+        assert_eq!(ack_explicit["tunnelId"], tid);
+        assert_eq!(ack_explicit["role"], "target");
+
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": tid,
+            "reason": "user_closed"
+        }))
+        .await;
+        let ack_inferred = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ack_inferred timeout")
+            .unwrap();
+        assert_eq!(ack_inferred["type"], msg::CLOSE_ACK);
+        assert_eq!(ack_inferred["tunnelId"], tid);
+        assert_eq!(ack_inferred["role"], "target");
+
+        // Unknown tunnel with explicit role still emits close_ack; without role does not.
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": "pf_unknown_tunnel_1",
+            "reason": "user_closed"
+        }))
+        .await;
+        assert!(rx.try_recv().is_err());
+        mgr.handle_inbound_message(&json!({
+            "type": msg::CLOSE,
+            "tunnelId": "pf_unknown_tunnel_1",
+            "reason": "user_closed",
+            "role": "listen"
+        }))
+        .await;
+        let ack_unknown = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("ack_unknown timeout")
+            .unwrap();
+        assert_eq!(ack_unknown["type"], msg::CLOSE_ACK);
+        assert_eq!(ack_unknown["tunnelId"], "pf_unknown_tunnel_1");
+        assert_eq!(ack_unknown["role"], "listen");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
