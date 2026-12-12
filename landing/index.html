@@ -1023,6 +1023,7 @@ footer {
         <li data-i18n="p1_2">4-tile multi-host 4K Desktop Wall to monitor and control multiple computers simultaneously.</li>
         <li data-i18n="p1_3">Mobile touch gestures and virtual mouse on phone &amp; tablet; human operators always retain instant takeover control.</li>
       </ul>
+      <p class="nat-note" data-i18n="p1_nat_note" style="font-size:11.5px;color:var(--fg-dim);margin:10px 0 0;line-height:1.5;">* Note: Free, unlimited-speed 4K P2P direct streaming requires hole-punchable non-symmetric networks (NAT1–NAT3); symmetric NAT (NAT4) relies on relayed streaming.</p>
     </article>
 
     <article class="pillar-card">
@@ -1457,6 +1458,7 @@ const I18N = {
     p1_1: '一句自然语言让 AI 直接操作桌面软件、网页与终端，完成运维排障、办公处理与批量清理。',
     p1_2: '四分屏多机 4K 桌面墙，同屏巡检并操作多台电脑。',
     p1_3: '手机与平板端支持触控手势与虚拟鼠标，关键时刻人类始终可以毫秒级接管控制权。',
+    p1_nat_note: '* 注：免费不限速最高 4K 直连仅限支持 P2P 打洞的非对称网络（NAT1–NAT3）；NAT4 对称型等无法打洞网络需走中继，无法保证免费不限速。',
     p2_title: '2. 免公网受控节点与 AI 控机（OCU）', p2_badge: '^^(nodeId) · 内网穿透',
     p2_desc: '无需公网 IP、VPN 或端口映射，把内网 Windows、macOS、Linux 机器接入为 AI 可直接操控的节点。',
     p2_1: '支持有作用域的 <code>exec_remote</code> 命令执行、直连/中继文件传输及独立节点凭证。',
@@ -1606,6 +1608,7 @@ const I18N = {
     p1_1: '一句自然語言讓 AI 直接操作桌面軟體、網頁與終端機，完成維運排障、辦公處理與批次清理。',
     p1_2: '四分屏多機 4K 桌面牆，同螢幕巡檢並操作多台電腦。',
     p1_3: '手機與平板端支援觸控手勢與虛擬滑鼠，關鍵時刻人類始終可以毫秒級接管控制權。',
+    p1_nat_note: '* 註：免費不限速最高 4K 直連僅限支援 P2P 打洞的非對稱網路（NAT1–NAT3）；NAT4 對稱型等無法打洞網路需走中繼，無法保證免費不限速。',
     p2_title: '2. 免公網受控節點與 AI 控機（OCU）', p2_badge: '^^(nodeId) · 內網穿透',
     p2_desc: '無需公網 IP、VPN 或連接埠轉發，將內網 Windows、macOS、Linux 機器接入為 AI 可直接操控的節點。',
     p2_1: '支援有作用域的 <code>exec_remote</code> 命令執行、直連/中繼檔案傳輸與獨立節點憑證。',
@@ -1755,6 +1758,7 @@ const I18N = {
     p1_1: '自然言語の指示だけで AI がデスクトップアプリ・ブラウザ・ターミナルを操作し、運用保守・事務・一括整理を自動実行。',
     p1_2: '4タイル同時表示のマルチホスト 4K デスクトップウォールで複数台を一覧監視。',
     p1_3: 'スマホ・タブレットのタッチジェスチャーと仮想マウスに対応し、最終制御権は常に人間が保持します。',
+    p1_nat_note: '* 注：無料・速度無制限の 4K P2P 直接配信はホールパンチング可能な非対称ネットワーク（NAT1–NAT3）に限られます。対称型 NAT（NAT4）など接続確立できない環境はリレー経由となり、無料・無制限の直接接続は保証されません。',
     p2_title: '2. NAT 越え制御対象ノード & AI Computer Use（OCU）', p2_badge: '^^(nodeId) · NAT 越え',
     p2_desc: 'パブリック IP・VPN・ポート開放なしで、NAT 配下の Windows・macOS・Linux マシンを AI 操作可能なノードとして統合します。',
     p2_1: 'スコープ付き <code>exec_remote</code> コマンド実行、直接/リレーファイル転送、ノードごとの独立認証に対応。',
@@ -1904,6 +1908,7 @@ const I18N = {
     p1_1: '자연어 지시만으로 AI가 데스크톱 소프트웨어, 브라우저, 터미널을 조작해 운영·사무·일괄 정리를 자동화.',
     p1_2: '4타일 멀티 호스트 4K Desktop Wall로 여러 컴퓨터를 한 화면에서 동시 모니터링.',
     p1_3: '모바일·태블릿 터치 제스처와 가상 마우스를 지원하며 최종 제어권은 언제나 사람이 즉시 인계받습니다.',
+    p1_nat_note: '* 참고: 무료·무제한 속도 4K P2P 직접 연결은 홀펀칭이 가능한 비대칭 네트워크(NAT1–NAT3)에 한해 지원되며, 대칭형 NAT(NAT4) 등 P2P 연결이 불가한 환경에서는 릴레이를 사용하므로 무료·무제한 직결이 보장되지 않습니다.',
     p2_title: '2. NAT 뒤 제어 노드 & AI Computer Use (OCU)', p2_badge: '^^(nodeId) · NAT 통과',
     p2_desc: '공인 IP, VPN, 포트 포워딩 없이 NAT 뒤의 Windows, macOS, Linux 머신을 AI가 조작하는 노드로 연결합니다.',
     p2_1: '범위가 지정된 <code>exec_remote</code> 셸 실행, 직접/릴레이 파일 전송, 노드별 독립 자격 증명 지원.',
@@ -2053,6 +2058,7 @@ const I18N = {
     p1_1: 'Indica a la IA en lenguaje natural que controle apps de escritorio, navegadores y terminales para operaciones, oficina o limpieza masiva.',
     p1_2: 'Muro 4K de 4 mosaicos para supervisar y controlar múltiples ordenadores simultáneamente.',
     p1_3: 'Gestos táctiles y ratón virtual en móvil y tableta; el control humano inmediato siempre es tuyo.',
+    p1_nat_note: '* Nota: la transmisión directa P2P 4K gratuita y sin límite de velocidad requiere redes no simétricas compatibles con hole punching (NAT1–NAT3); las redes NAT simétricas (NAT4) usan retransmisión y no garantizan conexión directa gratuita ni sin límite.',
     p2_title: '2. Nodos Controlados tras NAT y AI Computer Use (OCU)', p2_badge: '^^(nodeId) · Detrás de NAT',
     p2_desc: 'Convierte máquinas Windows, macOS y Linux detrás de NAT en nodos operados por IA sin IP pública, VPN ni apertura de puertos.',
     p2_1: 'Ejecución <code>exec_remote</code> acotada, transferencia directa o por relé y credenciales independientes por nodo.',
@@ -2202,6 +2208,7 @@ const I18N = {
     p1_1: 'Командуйте ИИ на естественном языке, чтобы управлять десктопным ПО, браузером и терминалом для администрирования, офиса и массовой очистки.',
     p1_2: 'Многохостовая стена из 4 экранов 4K для одновременного наблюдения и управления несколькими ПК.',
     p1_3: 'Сенсорное управление и виртуальная мышь на смартфоне и планшете — человек всегда может мгновенно перехватить управление.',
+    p1_nat_note: '* Примечание: бесплатная прямая P2P-трансляция 4K без ограничения скорости доступна только в несимметричных сетях с поддержкой пробития NAT (NAT1–NAT3); симметричный NAT (NAT4) работает через ретрансляцию и не гарантирует стабильное бесплатное прямое подключение без ограничений.',
     p2_title: '2. Управляемые узлы за NAT и AI Computer Use (OCU)', p2_badge: '^^(nodeId) · За NAT',
     p2_desc: 'Подключайте машины Windows, macOS и Linux за NAT как управляемые ИИ-узлы без белого IP, VPN и проброса портов.',
     p2_1: 'Ограниченный <code>exec_remote</code>, прямая/relay передача файлов и независимые учётные данные на каждый узел.',

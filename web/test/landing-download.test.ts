@@ -98,6 +98,10 @@ describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-fi
     expect(pillars[0].classList.contains('featured')).toBe(true);
     expect(pillars[0].textContent).toContain('4K Remote Desktop');
     expect(pillars[0].textContent).toContain('AIDesk');
+    const natNote = pillars[0].querySelector('.nat-note[data-i18n="p1_nat_note"]');
+    expect(natNote).toBeTruthy();
+    expect(natNote?.textContent).toContain('NAT1–NAT3');
+    expect(natNote?.textContent).toContain('NAT4');
     expect(pillars[1].textContent).toContain('Controlled Nodes');
     expect(pillars[2].textContent).toContain('Cloud Docs');
     expect(pillars[3].textContent).toContain('Task Pairs');
