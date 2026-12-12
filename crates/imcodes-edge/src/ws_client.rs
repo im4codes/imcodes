@@ -4694,9 +4694,9 @@ Connection: close\r\n\r\n"
             bound_user: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
-        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let (probe_entered_tx, _probe_entered_rx) = watch::channel(false);
         let exec_worker =
-            MachineExecWorker::with_probe_delay_for_test(Duration::from_millis(600), probe_entered.clone());
+            MachineExecWorker::with_probe_delay_for_test(Duration::from_millis(600), probe_entered_tx);
         let file_state = Arc::new(FileTransferState::new(
             "srv_slow".into(),
             "https://im.example.com".into(),

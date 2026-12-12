@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch, Mutex, Notify};
+use tokio::sync::{mpsc, watch, Mutex};
 
 pub const MAX_CONCURRENT_EXEC: usize = 10;
 pub const MAX_LIVE_EXEC_SCOPES: usize = crate::service::MAX_LIVE_EXEC_SCOPES;
@@ -95,6 +95,29 @@ struct LiveExecEntry {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone)]
+struct TestStopGate {
+    entered_tx: watch::Sender<bool>,
+    release_rx: watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+impl TestStopGate {
+    fn new() -> (Self, watch::Receiver<bool>, watch::Sender<bool>) {
+        let (entered_tx, entered_rx) = watch::channel(false);
+        let (release_tx, release_rx) = watch::channel(false);
+        (
+            Self {
+                entered_tx,
+                release_rx,
+            },
+            entered_rx,
+            release_tx,
+        )
+    }
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 struct TestAdmissionOverride {
     snapshot: crate::service::ExecSystemdSnapshot,
@@ -106,11 +129,11 @@ struct TestAdmissionOverride {
     #[cfg(test)]
     probe_delay: Option<Duration>,
     #[cfg(test)]
-    probe_entered_notify: Option<Arc<Notify>>,
+    probe_entered_tx: Option<watch::Sender<bool>>,
     #[cfg(test)]
     scope_stop_succeeds: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(test)]
-    scope_stop_gate: Option<Arc<Notify>>,
+    scope_stop_gate: Option<TestStopGate>,
 }
 
 #[derive(Debug, Clone)]
@@ -430,13 +453,13 @@ impl MachineExecWorker {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_probe_delay_for_test(delay: Duration, entered: Arc<Notify>) -> Self {
+    pub(crate) fn with_probe_delay_for_test(delay: Duration, entered_tx: watch::Sender<bool>) -> Self {
         Self::with_test_admission_for_test(TestAdmissionOverride {
             snapshot: crate::service::ExecSystemdSnapshot::default(),
             host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
             host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
             probe_delay: Some(delay),
-            probe_entered_notify: Some(entered),
+            probe_entered_tx: Some(entered_tx),
             ..Default::default()
         })
     }
@@ -522,7 +545,9 @@ impl MachineExecWorker {
         #[cfg(test)]
         if let Some(ref ov) = self.test_admission {
             if let Some(ref gate) = ov.scope_stop_gate {
-                gate.notified().await;
+                let _ = gate.entered_tx.send(true);
+                let mut release_rx = gate.release_rx.clone();
+                let _ = release_rx.wait_for(|released| *released).await;
             }
             if !ov.use_real_systemd {
                 ov.stopped_units.lock().await.push(unit_name.to_string());
@@ -648,8 +673,8 @@ impl MachineExecWorker {
 
                 #[cfg(test)]
                 if let Some(ref ov) = worker.test_admission {
-                    if let Some(ref notify) = ov.probe_entered_notify {
-                        notify.notify_waiters();
+                    if let Some(ref entered_tx) = ov.probe_entered_tx {
+                        let _ = entered_tx.send(true);
                     }
                     if let Some(delay) = ov.probe_delay {
                         tokio::select! {
@@ -3401,13 +3426,13 @@ mod tests {
 
     #[tokio::test]
     async fn dispatch_slow_probe_does_not_block_list_stop_and_delayed_stop_timeout_allows_retry() {
-        let probe_entered = Arc::new(Notify::new());
+        let (probe_entered_tx, mut probe_entered_rx) = watch::channel(false);
         let worker = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
             snapshot: crate::service::ExecSystemdSnapshot::default(),
             host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
             host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
             probe_delay: Some(Duration::from_millis(600)),
-            probe_entered_notify: Some(probe_entered.clone()),
+            probe_entered_tx: Some(probe_entered_tx),
             ..Default::default()
         });
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -3430,7 +3455,10 @@ mod tests {
             )
             .await;
         assert!(t0.elapsed() < Duration::from_millis(100), "dispatch blocked on slow probe");
-        probe_entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), probe_entered_rx.wait_for(|e| *e))
+            .await
+            .expect("slow probe never started")
+            .expect("probe entered watch closed");
 
         // list succeeds immediately while probe is still sleeping and redacts credentials!
         let (list_tx, mut list_rx) = mpsc::unbounded_channel();
@@ -3466,7 +3494,7 @@ mod tests {
         assert!(!marker.exists(), "cancelled pre-spawn exec must never spawn");
 
         // Delayed teardown exceeding stop_wait_timeout -> ok=false + "stopping" visible + retry succeeds!
-        let scope_stop_gate = Arc::new(Notify::new());
+        let (scope_stop_gate, mut scope_stop_entered_rx, scope_stop_release_tx) = TestStopGate::new();
         let worker_delayed = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
             snapshot: crate::service::ExecSystemdSnapshot::default(),
             host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
@@ -3475,10 +3503,10 @@ mod tests {
                 is_user: true,
                 expand_environment_no: true,
             }),
-            scope_stop_gate: Some(scope_stop_gate.clone()),
+            scope_stop_gate: Some(scope_stop_gate),
             ..Default::default()
         })
-        .with_stop_wait_timeout_for_test(Duration::from_millis(40));
+        .with_stop_wait_timeout_for_test(Duration::from_millis(150));
 
         #[cfg(not(windows))]
         let (dshell, dcmd) = ("sh", "sleep 30");
@@ -3500,14 +3528,17 @@ mod tests {
             )
             .await;
         // Wait until the child is spawned (`pid` recorded).
-        for _ in 0..40 {
+        let mut pid_recorded = false;
+        for _ in 0..200 {
             let active = worker_delayed.active.lock().await;
             if active.get("delayed-stop-1").and_then(|e| e.pid).is_some() {
+                pid_recorded = true;
                 break;
             }
             drop(active);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(pid_recorded, "delayed-stop-1 failed to record spawned child pid");
 
         // First stop times out while scope_stop_gate blocks teardown -> ok=false, NOT in stopped!
         let (st1_tx, mut st1_rx) = mpsc::unbounded_channel();
@@ -3536,11 +3567,16 @@ mod tests {
         assert_eq!(l2_msg["workloads"][0]["id"], "delayed-stop-1");
         assert_eq!(l2_msg["workloads"][0]["state"], "stopping");
 
-        // Second stop retry completes cleanly once gate releases!
-        let gate_rel = scope_stop_gate.clone();
+        // Wait until process-tree teardown has entered stop_systemd_scope (so slow Windows taskkill
+        // cannot consume the second handle_stop timeout or miss a non-sticky notification), then
+        // verify the sticky gate releases concurrently during retry.
+        tokio::time::timeout(Duration::from_secs(5), scope_stop_entered_rx.wait_for(|e| *e))
+            .await
+            .expect("worker did not enter scope_stop_gate after taskkill")
+            .expect("scope_stop_entered watch closed");
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(15)).await;
-            gate_rel.notify_waiters();
+            let _ = scope_stop_release_tx.send(true);
         });
         let (st2_tx, mut st2_rx) = mpsc::unbounded_channel();
         worker_delayed

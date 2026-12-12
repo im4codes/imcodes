@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
-use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::Duration;
 
 pub const MACHINE_TERMINAL_CAPABILITY: &str = "machine.terminal.v1";
@@ -92,6 +92,7 @@ struct OutboundGateState {
     per_session: HashMap<String, usize>,
     suppressed_sessions: HashSet<u64>,
     suppressed_order: VecDeque<u64>,
+    waiting_count: usize,
 }
 
 #[derive(Debug)]
@@ -116,9 +117,15 @@ impl TerminalOutboundGate {
                 per_session: HashMap::new(),
                 suppressed_sessions: HashSet::new(),
                 suppressed_order: VecDeque::new(),
+                waiting_count: 0,
             }),
             cvar: Condvar::new(),
         }
+    }
+
+    #[cfg(test)]
+    fn waiter_count(&self) -> usize {
+        self.state.lock().map(|g| g.waiting_count).unwrap_or(0)
     }
 
     fn set_ws_buffered_bytes(&self, ws_buffered: Option<Arc<AtomicUsize>>) {
@@ -210,10 +217,16 @@ impl TerminalOutboundGate {
                 return Err(ReserveError::Backpressure);
             }
             let step = (deadline - now).min(Duration::from_millis(50));
-            let (next_guard, _) = match self.cvar.wait_timeout(guard, step) {
+            guard.waiting_count = guard.waiting_count.saturating_add(1);
+            let (mut next_guard, _) = match self.cvar.wait_timeout(guard, step) {
                 Ok(pair) => pair,
-                Err(_) => return Err(ReserveError::Stopped),
+                Err(poisoned) => {
+                    let mut g = poisoned.into_inner().0;
+                    g.waiting_count = g.waiting_count.saturating_sub(1);
+                    return Err(ReserveError::Stopped);
+                }
             };
+            next_guard.waiting_count = next_guard.waiting_count.saturating_sub(1);
             guard = next_guard;
         }
     }
@@ -326,6 +339,26 @@ pub struct MachineTerminalManager {
     bound_user: Option<String>,
     #[cfg(test)]
     simulate_root: bool,
+    #[cfg(test)]
+    active_replay_workers: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+struct ReplayWorkerGuard(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl ReplayWorkerGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReplayWorkerGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 type PtySpawner = Box<
@@ -340,7 +373,7 @@ enum SessionSlot {
         owner_id: Option<String>,
         resumable: bool,
         detached: Arc<AtomicBool>,
-        ready_notify: Arc<Notify>,
+        ready_rx: watch::Receiver<bool>,
     },
     Active(Arc<TerminalSessionHandle>),
     Closing,
@@ -423,7 +456,19 @@ impl MachineTerminalManager {
             bound_user: None,
             #[cfg(test)]
             simulate_root: false,
+            #[cfg(test)]
+            active_replay_workers: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    fn outbound_gate_waiter_count_for_test(&self) -> usize {
+        self.outbound_gate.waiter_count()
+    }
+
+    #[cfg(test)]
+    fn active_replay_workers_for_test(&self) -> usize {
+        self.active_replay_workers.load(Ordering::Acquire)
     }
 
     /// Create a manager dedicated to local daemon `--pty-host` stdio multiplexing.
@@ -1209,7 +1254,7 @@ impl MachineTerminalManager {
 
         let (cancel_open_tx, cancel_open_rx) = watch::channel(false);
         let opening_detached = Arc::new(AtomicBool::new(false));
-        let ready_notify = Arc::new(Notify::new());
+        let (ready_tx, ready_rx) = watch::channel(false);
         {
             let mut map = self.sessions.lock().await;
             if map.contains_key(&terminal_id) {
@@ -1241,7 +1286,7 @@ impl MachineTerminalManager {
                     owner_id: owner_id.clone(),
                     resumable,
                     detached: Arc::clone(&opening_detached),
-                    ready_notify: Arc::clone(&ready_notify),
+                    ready_rx,
                 },
             );
         }
@@ -1299,7 +1344,7 @@ impl MachineTerminalManager {
                 if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
                     *slot = SessionSlot::Closing;
                 }
-                ready_notify.notify_waiters();
+                let _ = ready_tx.send(true);
                 let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
                 if send_cancel_exit {
                     let exit_frame = json!({
@@ -1368,7 +1413,7 @@ impl MachineTerminalManager {
                         *slot = SessionSlot::Closing;
                     }
                     drop(map);
-                    ready_notify.notify_waiters();
+                    let _ = ready_tx.send(true);
                     let _ = tokio::task::spawn_blocking(move || spawned.terminate_sync()).await;
                     if send_cancel_exit {
                         let exit_frame = json!({
@@ -1428,7 +1473,7 @@ impl MachineTerminalManager {
             } else {
                 true
             };
-            ready_notify.notify_waiters();
+            let _ = ready_tx.send(true);
             if !send_opened_ok {
                 if !resumable {
                     if let Some(slot) = manager.sessions.lock().await.get_mut(&tid) {
@@ -2157,7 +2202,7 @@ impl MachineTerminalManager {
             ref owner_id,
             resumable,
             ref detached,
-            ref ready_notify,
+            mut ready_rx,
             ..
         }) = slot
         {
@@ -2186,7 +2231,7 @@ impl MachineTerminalManager {
                 }
             }
             detached.store(false, Ordering::Release);
-            let _ = tokio::time::timeout(Duration::from_secs(5), ready_notify.notified()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), ready_rx.wait_for(|ready| *ready)).await;
             slot = self.sessions.lock().await.get(&terminal_id).cloned();
         }
 
@@ -2307,7 +2352,11 @@ impl MachineTerminalManager {
                 let handle_replay = Arc::clone(&handle);
                 let gate_replay = Arc::clone(&self.outbound_gate);
                 let tid_replay = terminal_id.clone();
+                #[cfg(test)]
+                let replay_guard = ReplayWorkerGuard::enter(&self.active_replay_workers);
                 tokio::task::spawn_blocking(move || {
+                    #[cfg(test)]
+                    let _replay_guard = replay_guard;
                     let never_stop = AtomicBool::new(false);
                     let detach_if_owner = |send_bp: bool| -> bool {
                         if let Ok(mut st) = handle_replay.state.lock() {
@@ -6952,7 +7001,7 @@ mod tests {
     }
 
     fn resumable_io_timeout() -> Duration {
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             Duration::from_secs(10)
         } else {
             Duration::from_secs(3)
@@ -6960,7 +7009,7 @@ mod tests {
     }
 
     fn resumable_ready_timeout() -> Duration {
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "macos")) {
             Duration::from_secs(15)
         } else {
             Duration::from_secs(5)
@@ -7700,13 +7749,13 @@ mod tests {
 
     #[test]
     fn resumable_pty_superseding_attach_ignores_stale_replay_worker_cleanup() {
-        // Use a long backpressure timeout so epoch 1's replay worker blocks inside reserve_or_wait
-        // until woken/cancelled by epoch 2 attach, then let epoch 1 unwind AFTER epoch 2 is live.
+        // Use a generous backpressure timeout so slow CI runners cannot expire epoch 1
+        // before epoch 2 supersedes it, then let epoch 1 unwind AFTER epoch 2 is live.
         let (session_limit, total_limit) = resumable_pressure_limits();
         let mgr = MachineTerminalManager::with_replay_limits(
             session_limit,
             total_limit,
-            Duration::from_millis(600),
+            Duration::from_secs(2),
             16 * 1024,
             32 * 1024,
         );
@@ -7785,13 +7834,31 @@ mod tests {
         .await;
         let att1_open = recv_resumable_opened(&mut ctrl1_rx, &mut pty1_rx, "res-sup", "att-epoch-1").await;
         assert_eq!(att1_open["attachEpoch"], 2);
-        // Yield briefly so epoch 1 spawn_blocking enters reserve_or_wait
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        // Wait deterministically until epoch 1 spawn_blocking enters reserve_or_wait.
+        tokio::time::timeout(resumable_io_timeout(), async {
+            while mgr.outbound_gate_waiter_count_for_test() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("epoch 1 replay worker must enter reserve_or_wait before supersession");
 
-        // While epoch 1 replay worker is still blocked, reconnect transport (sink 2) and issue epoch 2 attach with afterSeq = cur_seq (empty replay -> immediate live!)
+        // Keep ws_buf2 congested across on_ws_authenticated so epoch 1 stays blocked until
+        // epoch 2 attaches with afterSeq = cur_seq (empty replay -> immediate live).
+        let epoch1_replay_flag = handle
+            .state
+            .lock()
+            .unwrap()
+            .active_replay_flag
+            .clone()
+            .expect("epoch 1 replay flag must still be active right before supersession");
+        assert!(
+            epoch1_replay_flag.load(Ordering::Acquire),
+            "epoch 1 replay flag must remain true before epoch 2 attaches"
+        );
         let (ctrl2_tx, mut ctrl2_rx) = mpsc::unbounded_channel();
         let (pty2_tx, mut pty2_rx) = mpsc::unbounded_channel();
-        let ws_buf2 = Arc::new(AtomicUsize::new(0));
+        let ws_buf2 = Arc::new(AtomicUsize::new(total_limit - 1));
         let (_auth2_tx, auth2_rx) = watch::channel(true);
         mgr.on_ws_authenticated(ctrl2_tx.clone(), pty2_tx.clone(), Arc::clone(&ws_buf2), auth2_rx.clone())
             .await;
@@ -7813,9 +7880,21 @@ mod tests {
         .await;
         let att2_open = recv_resumable_opened(&mut ctrl2_rx, &mut pty2_rx, "res-sup", "att-epoch-2").await;
         assert_eq!(att2_open["attachEpoch"], 3);
+        assert!(
+            !epoch1_replay_flag.load(Ordering::Acquire),
+            "epoch 2 attach must supersede and cancel epoch 1 replay flag"
+        );
 
-        // Give superseded epoch 1 replay worker time to observe cancellation and exit
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Unblock congested counter and wait deterministically for epoch 1 replay worker to finish unwinding.
+        ws_buf2.store(0, Ordering::Release);
+        mgr.outbound_gate.wake_all();
+        tokio::time::timeout(resumable_io_timeout(), async {
+            while mgr.active_replay_workers_for_test() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("superseded epoch 1 replay worker must unwind cleanly");
         assert!(
             handle.attached_flag.load(Ordering::Acquire),
             "stale epoch 1 worker cleanup must never clear epoch 2 attached_flag"
