@@ -32,6 +32,8 @@ export type ExternalDeepLinkIntent =
 export interface ParseExternalDeepLinkOptions {
   allowedHosts?: readonly string[];
   currentOrigin?: string | null;
+  /** Exact HTTP(S) origin of the active API server (used by QR auth links). */
+  apiOrigin?: string | null;
   /** Defer HTTPS host allowlist enforcement until native server configuration hydrates. */
   deferHostTrustCheck?: boolean;
 }
@@ -58,6 +60,7 @@ export interface InstallExternalDeepLinkOptions {
   allowedHosts?: readonly string[];
   currentHref?: string | null;
   currentOrigin?: string | null;
+  apiOrigin?: string | null;
   loadCapacitorApp?: () => Promise<CapacitorAppDeepLinkApi | null>;
   loadPcAppDeepLink?: () => PcAppDeepLinkApi | null;
   onRawUrl?: (rawUrl: string, source: ExternalDeepLinkCaptureSource) => ExternalDeepLinkRawHandlerResult;
@@ -238,6 +241,53 @@ function normalizeAllowedHostEntry(entry: string): string | null {
   return (slashIdx >= 0 ? trimmed.slice(0, slashIdx) : trimmed) || null;
 }
 
+function resolveHttpOrigin(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the authoritative HTTP(S) API origin used to verify HTTP(S) QR auth deep links.
+ * Prefers the explicitly configured server URL (native/PC App/custom API base) and falls back
+ * to a valid HTTP(S) browser `window.location.origin` when using same-origin Web hosting.
+ */
+export function resolveExternalDeepLinkApiOrigin(
+  configuredServerUrl?: string | null,
+  fallbackWebOrigin?: string | null,
+): string | null {
+  return resolveHttpOrigin(configuredServerUrl) ?? resolveHttpOrigin(fallbackWebOrigin);
+}
+
+/** True when `rawUrl` is an HTTP(S) QR auth link whose origin must match the configured API origin. */
+export function isHttpQrAuthDeepLink(rawUrl: string): boolean {
+  return Boolean(typeof rawUrl === 'string' && parseQrAuthPayload(rawUrl.trim())?.origin);
+}
+
+function isTrustedQrHttpUrl(url: URL, options?: ParseExternalDeepLinkOptions): boolean {
+  if (options?.deferHostTrustCheck) {
+    return url.protocol === 'https:' || url.protocol === 'http:';
+  }
+  if (options && 'apiOrigin' in options) {
+    const apiOrigin = resolveHttpOrigin(options.apiOrigin);
+    return apiOrigin !== null && url.origin === apiOrigin;
+  }
+  const currentOrigin = resolveHttpOrigin(options?.currentOrigin);
+  if (currentOrigin) {
+    return url.origin === currentOrigin;
+  }
+  if (options?.allowedHosts?.length) {
+    return false;
+  }
+  return url.protocol === 'https:' && url.host.toLowerCase() === DEFAULT_UNIVERSAL_LINK_HOST;
+}
+
 function isTrustedHttpUrl(url: URL, options?: ParseExternalDeepLinkOptions): boolean {
   const currentOrigin = options?.currentOrigin?.trim();
   if (currentOrigin) {
@@ -410,7 +460,7 @@ export function parseExternalDeepLink(
 
   const qrPayload = parseQrAuthPayload(trimmed);
   if (qrPayload) {
-    if (qrPayload.origin && !isTrustedHttpUrl(url, options)) {
+    if (qrPayload.origin && !isTrustedQrHttpUrl(url, options)) {
       return null;
     }
     return {
@@ -625,6 +675,7 @@ export function installExternalDeepLinkListener(options: InstallExternalDeepLink
   const parseOptions: ParseExternalDeepLinkOptions = {
     allowedHosts: options.allowedHosts,
     currentOrigin: options.currentOrigin,
+    ...(options.apiOrigin !== undefined ? { apiOrigin: options.apiOrigin } : {}),
   };
 
   const emitRaw = (rawUrl: string, source: ExternalDeepLinkCaptureSource): boolean | 'deferred' => {

@@ -28,6 +28,28 @@ const LIVE_MAX_DIMENSION = 960;
 const IMAGE_MAX_DIMENSION = 1600;
 const INVALID_DUPLICATE_COOLDOWN_MS = 1500;
 
+function stopStreamTracks(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    try {
+      track.stop();
+    } catch {
+      // Best-effort track cleanup.
+    }
+  }
+}
+
+function detachVideoStream(video: HTMLVideoElement | null, expectedStream?: MediaStream | null): void {
+  if (!video) return;
+  if (expectedStream && video.srcObject !== expectedStream) return;
+  try {
+    video.pause?.();
+  } catch {
+    // Ignore pause errors on detached elements.
+  }
+  video.srcObject = null;
+}
+
 async function decodeCanvasQr(
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
@@ -123,6 +145,7 @@ export function QrScannerDialog({
   const streamRef = useRef<MediaStream | null>(null);
   const scanTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scanSessionRef = useRef(0);
+  const dialogInstanceRef = useRef(0);
   const lastInvalidRef = useRef<{ raw: string; at: number } | null>(null);
 
   const [cameraState, setCameraState] = useState<'idle' | 'starting' | 'active' | 'error'>('idle');
@@ -138,24 +161,15 @@ export function QrScannerDialog({
     }
     const stream = streamRef.current;
     streamRef.current = null;
-    if (stream) {
-      for (const track of stream.getTracks()) {
-        try {
-          track.stop();
-        } catch {
-          // Best-effort track cleanup.
-        }
-      }
-    }
-    if (videoRef.current) {
-      try {
-        videoRef.current.pause?.();
-      } catch {
-        // Ignore pause errors on detached elements.
-      }
-      videoRef.current.srcObject = null;
-    }
+    stopStreamTracks(stream);
+    detachVideoStream(videoRef.current);
   }, []);
+
+  const stopCameraForSession = useCallback((expectedSessionId: number) => {
+    if (scanSessionRef.current === expectedSessionId) {
+      stopCamera();
+    }
+  }, [stopCamera]);
 
   const onScannedRef = useRef(onScanned);
   onScannedRef.current = onScanned;
@@ -189,6 +203,7 @@ export function QrScannerDialog({
   }, [expectedOrigin, stopCamera]);
 
   useEffect(() => {
+    dialogInstanceRef.current += 1;
     if (!open) {
       stopCamera();
       setCameraState('idle');
@@ -233,15 +248,9 @@ export function QrScannerDialog({
         return;
       }
 
-      // If closed or superseded while waiting for permission prompt, stop all tracks immediately.
+      // If closed or superseded while waiting for permission prompt, stop only this stream.
       if (scanSessionRef.current !== sessionId) {
-        for (const track of stream.getTracks()) {
-          try {
-            track.stop();
-          } catch {
-            // Ignore cleanup failure.
-          }
-        }
+        stopStreamTracks(stream);
         return;
       }
 
@@ -256,7 +265,12 @@ export function QrScannerDialog({
         }
       }
       if (scanSessionRef.current !== sessionId) {
-        stopCamera();
+        // Clean up only the stream owned by this stale generation without touching any newer session.
+        if (streamRef.current === stream) {
+          streamRef.current = null;
+        }
+        stopStreamTracks(stream);
+        detachVideoStream(videoRef.current, stream);
         return;
       }
 
@@ -264,32 +278,46 @@ export function QrScannerDialog({
 
       const tick = async () => {
         if (scanSessionRef.current !== sessionId) return;
-        const el = videoRef.current;
-        if (el && el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0) {
-          let canvas = canvasRef.current;
-          if (!canvas) {
-            canvas = document.createElement('canvas');
-            canvasRef.current = canvas;
-          }
-          const scale = Math.min(1, LIVE_MAX_DIMENSION / Math.max(el.videoWidth, el.videoHeight));
-          const w = Math.max(1, Math.round(el.videoWidth * scale));
-          const h = Math.max(1, Math.round(el.videoHeight * scale));
-          if (canvas.width !== w) canvas.width = w;
-          if (canvas.height !== h) canvas.height = h;
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(el, 0, 0, w, h);
-            const raw = await decodeCanvasQr(canvas, ctx, detector);
-            if (scanSessionRef.current !== sessionId) return;
-            if (raw && handleDecodedString(raw, true)) {
-              return;
+        try {
+          const el = videoRef.current;
+          if (el && el.readyState >= 2 && el.videoWidth > 0 && el.videoHeight > 0) {
+            let canvas = canvasRef.current;
+            if (!canvas) {
+              canvas = document.createElement('canvas');
+              canvasRef.current = canvas;
+            }
+            const scale = Math.min(1, LIVE_MAX_DIMENSION / Math.max(el.videoWidth, el.videoHeight));
+            const w = Math.max(1, Math.round(el.videoWidth * scale));
+            const h = Math.max(1, Math.round(el.videoHeight * scale));
+            if (canvas.width !== w) canvas.width = w;
+            if (canvas.height !== h) canvas.height = h;
+            const ctx = canvas.getContext('2d', { willReadFrequently: true });
+            if (ctx) {
+              ctx.drawImage(el, 0, 0, w, h);
+              const raw = await decodeCanvasQr(canvas, ctx, detector);
+              if (scanSessionRef.current !== sessionId) return;
+              if (raw && handleDecodedString(raw, true)) {
+                return;
+              }
             }
           }
-        }
-        if (scanSessionRef.current === sessionId) {
-          scanTimerRef.current = setTimeout(() => {
-            void tick();
-          }, LIVE_SCAN_INTERVAL_MS);
+          if (scanSessionRef.current === sessionId) {
+            scanTimerRef.current = setTimeout(() => {
+              void tick();
+            }, LIVE_SCAN_INTERVAL_MS);
+          }
+        } catch {
+          if (scanSessionRef.current === sessionId) {
+            stopCameraForSession(sessionId);
+            setCameraState('error');
+            setError(tRef.current('qr_auth.scanner.camera_unavailable'));
+          } else {
+            if (streamRef.current === stream) {
+              streamRef.current = null;
+            }
+            stopStreamTracks(stream);
+            detachVideoStream(videoRef.current, stream);
+          }
         }
       };
 
@@ -301,9 +329,9 @@ export function QrScannerDialog({
     void startCamera();
 
     return () => {
-      stopCamera();
+      stopCameraForSession(sessionId);
     };
-  }, [open, handleDecodedString, stopCamera]);
+  }, [open, handleDecodedString, stopCameraForSession]);
 
   useEffect(() => {
     if (!open) return;
@@ -334,20 +362,25 @@ export function QrScannerDialog({
       // Some test doubles make input properties read-only.
     }
     if (!file) return;
+    const dialogId = dialogInstanceRef.current;
     setDecodingImage(true);
     setError(null);
     try {
       const detector = createBarcodeDetector();
       const raw = await decodeImageFileQr(file, detector);
+      if (dialogId !== dialogInstanceRef.current) return;
       if (!raw) {
         setError(t('qr_auth.scanner.no_qr_found'));
         return;
       }
       handleDecodedString(raw, false);
     } catch {
+      if (dialogId !== dialogInstanceRef.current) return;
       setError(t('qr_auth.scanner.no_qr_found'));
     } finally {
-      setDecodingImage(false);
+      if (dialogId === dialogInstanceRef.current) {
+        setDecodingImage(false);
+      }
     }
   };
 

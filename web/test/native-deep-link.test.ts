@@ -5,12 +5,14 @@ import {
   DEFAULT_UNIVERSAL_LINK_HOST,
   EXTERNAL_DEEP_LINK_MAX_PREFILL_LENGTH,
   installExternalDeepLinkListener,
+  isExternalDeepLinkRouteCandidate,
   markExternalLaunchSuperseded,
   parseExternalDeepLink,
   peekPendingWebDeepLink,
   PENDING_EXTERNAL_DEEP_LINK_MAX_AGE_MS,
   PENDING_EXTERNAL_DEEP_LINK_STORAGE_KEY,
   persistPendingWebDeepLink,
+  resolveExternalDeepLinkApiOrigin,
   type CapacitorAppDeepLinkApi,
   type ExternalDeepLinkIntent,
   type PcAppDeepLinkApi,
@@ -916,6 +918,62 @@ describe('installExternalDeepLinkListener', () => {
       sessionId: sid,
       qrSecret: sec,
     });
+
+    // When configured server apiOrigin differs from default app.im.codes, default Universal Link QR must be rejected
+    // while imcodes:// and generic Universal Links (/open) keep their existing rules.
+    expect(parseExternalDeepLink(`https://app.im.codes/qr-auth?s=${sid}&t=${sec}`, {
+      allowedHosts: ['app.im.codes', 'selfhost.example'],
+      currentOrigin: 'https://selfhost.example',
+      apiOrigin: 'https://selfhost.example',
+    })).toBeNull();
+    expect(parseExternalDeepLink(`https://selfhost.example:8443/qr-auth?s=${sid}&t=${sec}`, {
+      apiOrigin: 'https://selfhost.example',
+    })).toBeNull();
+    expect(parseExternalDeepLink(`http://selfhost.example/qr-auth?s=${sid}&t=${sec}`, {
+      apiOrigin: 'https://selfhost.example',
+    })).toBeNull();
+    expect(parseExternalDeepLink(`https://selfhost.example/qr-auth?s=${sid}&t=${sec}`, {
+      allowedHosts: ['selfhost.example'],
+      currentOrigin: null,
+      apiOrigin: 'https://selfhost.example',
+    })).toEqual({
+      kind: 'qr_auth',
+      sessionId: sid,
+      qrSecret: sec,
+    });
+    // Configured HTTP origin (e.g. Capacitor native pointing at LAN HTTP daemon) is accepted while mismatched hosts fail.
+    expect(parseExternalDeepLink(`http://192.168.1.50:3000/qr-auth?s=${sid}&t=${sec}`, {
+      allowedHosts: ['http://192.168.1.50:3000'],
+      currentOrigin: null,
+      apiOrigin: 'http://192.168.1.50:3000',
+    })).toEqual({
+      kind: 'qr_auth',
+      sessionId: sid,
+      qrSecret: sec,
+    });
+    expect(parseExternalDeepLink(`https://app.im.codes/qr-auth?s=${sid}&t=${sec}`, {
+      allowedHosts: ['http://192.168.1.50:3000'],
+      currentOrigin: null,
+      apiOrigin: 'http://192.168.1.50:3000',
+    })).toBeNull();
+    expect(parseExternalDeepLink(`imcodes://qr-auth?s=${sid}&t=${sec}`, {
+      apiOrigin: 'http://192.168.1.50:3000',
+    })).toEqual({
+      kind: 'qr_auth',
+      sessionId: sid,
+      qrSecret: sec,
+    });
+    expect(parseExternalDeepLink('https://app.im.codes/open?action=task-mode', {
+      allowedHosts: ['http://192.168.1.50:3000'],
+      currentOrigin: null,
+      apiOrigin: 'http://192.168.1.50:3000',
+    })).toEqual({
+      kind: 'task_mode',
+    });
+    expect(isExternalDeepLinkRouteCandidate(`http://192.168.1.50:3000/qr-auth?s=${sid}&t=${sec}`)).toBe(true);
+    expect(resolveExternalDeepLinkApiOrigin('http://192.168.1.50:3000/api', null)).toBe('http://192.168.1.50:3000');
+    expect(resolveExternalDeepLinkApiOrigin(null, 'https://app.im.codes')).toBe('https://app.im.codes');
+    expect(resolveExternalDeepLinkApiOrigin(null, 'null')).toBeNull();
 
     const expectedQrUrl = `${window.location.origin}/qr-auth?s=${sid}&t=${sec}`;
     persistPendingWebDeepLink(expectedQrUrl);

@@ -247,4 +247,122 @@ describe('QrScannerDialog', () => {
       'https://app.im.codes/qr-auth?s=0123456789abcdef0123456789abcdef&t=AbCdEfGhIjKlMnOpQrStUvWx',
     );
   });
+
+  it('stops active camera stream, surfaces error, and preserves manual/upload fallback when canvas drawImage/getImageData throws', async () => {
+    const fake = createFakeStream();
+    const getUserMedia = vi.fn(async () => fake.stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+    const drawImage = vi.fn(() => {
+      throw new DOMException('canvas read blocked', 'SecurityError');
+    });
+    HTMLCanvasElement.prototype.getContext = vi.fn(() => ({
+      drawImage,
+      getImageData: vi.fn(),
+    })) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    const onScanned = vi.fn();
+    render(
+      <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned} />,
+    );
+
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+    const video = screen.getByTestId('qr-scanner-video') as HTMLVideoElement;
+    Object.defineProperty(video, 'readyState', { configurable: true, value: 4 });
+    Object.defineProperty(video, 'videoWidth', { configurable: true, value: 640 });
+    Object.defineProperty(video, 'videoHeight', { configurable: true, value: 480 });
+
+    await waitFor(() => expect(screen.getByTestId('qr-scanner-error').textContent).toBe('qr_auth.scanner.camera_unavailable'));
+    for (const track of fake.tracks) {
+      expect(track.stop).toHaveBeenCalledTimes(1);
+    }
+    expect(video.srcObject).toBeNull();
+    expect(screen.getByTestId('qr-scanner-upload-btn')).toBeTruthy();
+
+    // Manual entry remains functional after live scan error
+    const validLink = 'https://app.im.codes/qr-auth?s=0123456789abcdef0123456789abcdef&t=AbCdEfGhIjKlMnOpQrStUvWx';
+    fireEvent.input(screen.getByTestId('qr-scanner-manual-input'), { target: { value: validLink } });
+    fireEvent.click(screen.getByTestId('qr-scanner-manual-submit'));
+    expect(onScanned).toHaveBeenCalledWith(
+      {
+        sessionId: '0123456789abcdef0123456789abcdef',
+        qrSecret: 'AbCdEfGhIjKlMnOpQrStUvWx',
+        origin: 'https://app.im.codes',
+      },
+      validLink,
+    );
+  });
+
+  it('ignores stale video.play() resolution after close and reopen so the active stream continues scanning', async () => {
+    const stream1 = createFakeStream();
+    const stream2 = createFakeStream();
+    let resolvePlay1!: () => void;
+    const playMock = vi.fn()
+      .mockImplementationOnce(() => new Promise<void>((resolve) => {
+        resolvePlay1 = resolve;
+      }))
+      .mockResolvedValueOnce(undefined);
+
+    const getUserMedia = vi.fn()
+      .mockResolvedValueOnce(stream1.stream)
+      .mockResolvedValueOnce(stream2.stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia },
+    });
+
+    const originalPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = playMock as unknown as typeof HTMLMediaElement.prototype.play;
+    jsQrMock.mockReturnValue(null);
+
+    try {
+      const onScanned = vi.fn();
+      const view = render(
+        <QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned} />,
+      );
+
+      await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(typeof resolvePlay1).toBe('function'));
+
+      // Close and reopen while session 1 video.play() is still pending
+      view.rerender(<QrScannerDialog open={false} expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned} />);
+      for (const track of stream1.tracks) {
+        expect(track.stop).toHaveBeenCalledTimes(1);
+      }
+
+      view.rerender(<QrScannerDialog open expectedOrigin="https://app.im.codes" onClose={vi.fn()} onScanned={onScanned} />);
+      await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+
+      const video = screen.getByTestId('qr-scanner-video') as HTMLVideoElement;
+      await waitFor(() => expect(video.srcObject).toBe(stream2.stream));
+
+      // Now stale session 1 video.play() resolves -> MUST NOT stop session 2 stream!
+      resolvePlay1();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      for (const track of stream2.tracks) {
+        expect(track.stop).not.toHaveBeenCalled();
+      }
+      expect(video.srcObject).toBe(stream2.stream);
+
+      // Verify session 2 stream can still decode a QR code and then stops cleanly
+      jsQrMock.mockReturnValue({
+        data: 'imcodes://qr-auth?s=fedcba9876543210fedcba9876543210&t=ZyXwVuTsRqPoNmLkJiHgFeDc',
+      });
+      Object.defineProperty(video, 'readyState', { configurable: true, value: 4 });
+      Object.defineProperty(video, 'videoWidth', { configurable: true, value: 640 });
+      Object.defineProperty(video, 'videoHeight', { configurable: true, value: 480 });
+
+      await waitFor(() => expect(onScanned).toHaveBeenCalledTimes(1));
+      for (const track of stream2.tracks) {
+        expect(track.stop).toHaveBeenCalledTimes(1);
+      }
+      view.unmount();
+    } finally {
+      HTMLMediaElement.prototype.play = originalPlay;
+    }
+  });
 });

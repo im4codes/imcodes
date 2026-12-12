@@ -364,10 +364,12 @@ import {
   clearPendingWebDeepLink,
   installExternalDeepLinkListener,
   isExternalDeepLinkRouteCandidate,
+  isHttpQrAuthDeepLink,
   markExternalLaunchSuperseded,
   parseExternalDeepLink,
   peekPendingWebDeepLink,
   persistPendingWebDeepLink,
+  resolveExternalDeepLinkApiOrigin,
   type ExternalDeepLinkCaptureSource,
   type ExternalDeepLinkIntent,
 } from './native-deep-link.js';
@@ -2947,17 +2949,25 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       onRawUrl: (rawUrl, source) => {
         const trustReady = !isNative() || nativeServerUrlLoadedRef.current || nativeReadyRef.current;
         const allowedHosts: string[] = [];
+        const configuredServerUrl = isNative()
+          ? (nativeResolvedServerUrlRef.current || nativeServerUrlRef.current)
+          : (getApiBaseUrl() || authRef.current?.baseUrl);
         if (trustReady) {
           if (!isNative() && typeof window !== 'undefined' && window.location.host) {
             allowedHosts.push(window.location.host);
           }
-          const configuredServerUrl = isNative()
-            ? (nativeResolvedServerUrlRef.current || nativeServerUrlRef.current)
-            : (getApiBaseUrl() || authRef.current?.baseUrl);
           if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
         }
         const currentOrigin = trustReady && !isNative() && typeof window !== 'undefined'
           ? window.location.origin
+          : null;
+        const apiOrigin = trustReady
+          ? (
+              isNative()
+                ? resolveExternalDeepLinkApiOrigin(configuredServerUrl, null)
+                : resolveExternalDeepLinkApiOrigin(authRef.current?.baseUrl, currentOrigin)
+                  ?? resolveExternalDeepLinkApiOrigin(configuredServerUrl, null)
+            )
           : null;
 
         // Before native trust config loads (`!trustReady`), never read cached `rcc_auth` or `getApiBaseUrl()`
@@ -2965,8 +2975,11 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
         const strictParsed = parseExternalDeepLink(rawUrl, {
           allowedHosts,
           currentOrigin,
+          apiOrigin,
         });
-        if (trustReady) {
+        const waitingForServerOrigin = apiOrigin === null && isHttpQrAuthDeepLink(rawUrl);
+        const effectiveReady = trustReady && !waitingForServerOrigin;
+        if (effectiveReady) {
           if (!strictParsed) return false;
         } else if (!isExternalDeepLinkRouteCandidate(rawUrl)) {
           return false;
@@ -2997,14 +3010,17 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
           const existingOpens = trustReady
             ? existing.filter((candidate) => (
                 candidate.source === 'open'
-                && parseExternalDeepLink(candidate.rawUrl, { allowedHosts, currentOrigin }) !== null
+                && (
+                  parseExternalDeepLink(candidate.rawUrl, { allowedHosts, currentOrigin, apiOrigin }) !== null
+                  || (apiOrigin === null && isHttpQrAuthDeepLink(candidate.rawUrl))
+                )
               ))
             : existing.filter((candidate) => candidate.source === 'open');
           updatePendingExternalDeepLinks([entry, ...existingOpens.slice(-7)]);
-          return trustReady || strictParsed !== null ? true : 'deferred';
+          return effectiveReady || strictParsed !== null ? true : 'deferred';
         }
 
-        if (trustReady || strictParsed) {
+        if (effectiveReady || strictParsed) {
           updatePendingExternalDeepLinks([entry]);
           return true;
         }
@@ -14252,6 +14268,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       : (getApiBaseUrl() || auth.baseUrl);
     if (configuredServerUrl) allowedHosts.push(configuredServerUrl);
     const currentOrigin = !isNative() && typeof window !== 'undefined' ? window.location.origin : null;
+    const apiOrigin = resolveExternalDeepLinkApiOrigin(configuredServerUrl, currentOrigin);
 
     let activeEntry: PendingExternalDeepLinkState | null = null;
     let intent: ExternalDeepLinkIntent | null = null;
@@ -14269,6 +14286,7 @@ function InternalMainApp({ onRemountAccountRoot }: { onRemountAccountRoot?: () =
       const parsed = parseExternalDeepLink(candidate.rawUrl, {
         allowedHosts,
         currentOrigin,
+        apiOrigin,
       });
       if (!parsed) continue;
       activeEntry = candidate;

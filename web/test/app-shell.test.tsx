@@ -26852,4 +26852,72 @@ describe('App shell keyboard shortcuts, visual tab order, auto-focus & quote foc
       window.sessionStorage.clear();
     }
   }, 20000);
+
+  it('enforces exact configured API origin for native /qr-auth deep links (accepts configured HTTP origin and rejects mismatched default app.im.codes)', async () => {
+    const sid = 'fedcba9876543210fedcba9876543210';
+    const sec = 'ZyXwVuTsRqPoNmLkJiHgFeDc';
+    let inspectCalls = 0;
+
+    vi.resetModules();
+    nativeState.value = true;
+    localStorage.setItem('rcc_auth', JSON.stringify({ userId: 'user-1', baseUrl: 'http://192.168.1.50:3000' }));
+    getServerUrlMock.mockResolvedValue('http://192.168.1.50:3000');
+    getAuthKeyMock.mockResolvedValue('key-lan-1');
+    getAuthKeyIdMock.mockResolvedValue('key-lan-id-1');
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path === '/api/auth/user/me') return Promise.resolve({ id: 'user-1' });
+      if (path === '/api/server') return Promise.resolve({ servers: [] });
+      if (path === '/api/machines') return Promise.resolve({ machines: [] });
+      if (path.startsWith('/api/qr-auth/inspect')) {
+        inspectCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          sessionId: sid,
+          mode: 'login_and_claim',
+          status: 'pending',
+          expiresAt: Date.now() + 300_000,
+          device: {
+            serverId: 'srv-lan-qr',
+            nodeId: '9876543210',
+            nodeRole: 'full',
+            os: 'linux',
+            arch: 'x64',
+            name: 'LAN Box',
+            claimState: 'unclaimed',
+          },
+          teams: [],
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const { App: NativeQrApp } = await importApp();
+    const view = render(<NativeQrApp />);
+    try {
+      await waitFor(() => expect(capacitorAppState.appUrlListeners.size).toBeGreaterThanOrEqual(1));
+      await waitFor(() => expect(inspectCalls).toBe(0));
+
+      // 1. Default app.im.codes QR link must NOT dispatch when native server is http://192.168.1.50:3000
+      await act(async () => {
+        for (const listener of capacitorAppState.appUrlListeners) {
+          listener({ url: `https://app.im.codes/qr-auth?s=${sid}&t=${sec}` });
+        }
+      });
+      await Promise.resolve();
+      expect(inspectCalls).toBe(0);
+      expect(screen.queryByTestId('qr-auth-confirm-modal')).toBeNull();
+
+      // 2. Configured HTTP origin link MUST be accepted and open QrAuthConfirmModal
+      await act(async () => {
+        for (const listener of capacitorAppState.appUrlListeners) {
+          listener({ url: `http://192.168.1.50:3000/qr-auth?s=${sid}&t=${sec}` });
+        }
+      });
+      await waitFor(() => expect(screen.getByTestId('qr-auth-confirm-modal')).toBeTruthy());
+      await waitFor(() => expect(inspectCalls).toBe(1));
+    } finally {
+      view.unmount();
+      nativeState.value = false;
+    }
+  }, 20000);
 });
