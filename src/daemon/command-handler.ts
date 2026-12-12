@@ -602,7 +602,7 @@ import {
   MCP_FEATURE_FLAGS_BY_NAME,
   isMcpFeatureEnabled,
 } from '../../shared/memory-mcp-feature-flags.js';
-import { getProvider } from '../agent/provider-registry.js';
+import { ensureProviderConnected, getProvider } from '../agent/provider-registry.js';
 import { handleRepoCommand } from './repo-handler.js';
 import {
   handleFileUpload,
@@ -15607,9 +15607,21 @@ async function loadTransportListModels(agentType: string, force: boolean): Promi
   // caller explicitly forces a live probe.
   if (!provider && !force) return await loadPassiveTransportListModels(agentType);
 
-  if (!provider && force && (agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'opencode-sdk' || isClaudeCodeSdkAgentType(agentType) || agentType === 'codex-sdk' || agentType === 'copilot-sdk' || agentType === 'cursor-headless' || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType))) {
+  const canAutoConnectForModels =
+    agentType === 'kimi-sdk'
+    || agentType === HERMES_AGENT_PROVIDER_ID
+    || agentType === 'grok-sdk'
+    || agentType === AGY_SDK_PROVIDER_ID
+    || agentType === 'opencode-sdk'
+    || isClaudeCodeSdkAgentType(agentType)
+    || agentType === 'codex-sdk'
+    || agentType === 'copilot-sdk'
+    || agentType === 'cursor-headless'
+    || agentType === 'muse-code-sdk'
+    || isCodeBuddyProviderId(agentType);
+
+  if (!provider && force && canAutoConnectForModels) {
     try {
-      const { ensureProviderConnected } = await import('../agent/provider-registry.js');
       provider = await ensureProviderConnected(agentType, {});
     } catch (err) {
       if (agentType === HERMES_AGENT_PROVIDER_ID) {
@@ -15622,7 +15634,10 @@ async function loadTransportListModels(agentType: string, force: boolean): Promi
         }, 'Hermes Agent auto-connect for model listing failed');
         return hermesModelDiscoveryFailure(err);
       }
-      logger.debug({ provider: agentType, err }, 'Auto-connect for model listing failed');
+      const failureClass = classifyHermesModelDiscoveryFailure(err);
+      logger.debug({ provider: agentType, failureClass }, 'Auto-connect for model listing failed');
+      const passive = await loadPassiveTransportListModels(agentType);
+      return autoConnectModelDiscoveryFailure(agentType, failureClass, passive);
     }
   }
 
@@ -15645,7 +15660,7 @@ async function loadTransportListModels(agentType: string, force: boolean): Promi
     }
     return listed;
   }
-  if (agentType === 'qwen' || agentType === 'pi' || agentType === 'deepseek-harness') {
+  if (agentType === 'qwen' || agentType === 'pi' || agentType === 'deepseek-harness' || canAutoConnectForModels) {
     return await loadPassiveTransportListModels(agentType);
   }
   return { models: [], error: `Unsupported agentType: ${agentType || '(missing)'}` };
@@ -15699,6 +15714,37 @@ function hermesModelDiscoveryFailure(error: unknown): TransportListModelsResult 
     models: [],
     isAuthenticated: false,
     error: 'Hermes Agent model discovery failed. Run `hermes model` to verify provider setup, then refresh.',
+  };
+}
+
+function autoConnectModelDiscoveryFailure(
+  agentType: string,
+  failureClass: HermesModelDiscoveryFailureClass,
+  passive: TransportListModelsResult,
+): TransportListModelsResult {
+  const base = passive.error ? { models: [] as TransportListModelsResult['models'] } : passive;
+  if (failureClass === 'authentication') {
+    return {
+      ...base,
+      isAuthenticated: false,
+      error: `${agentType} authentication is required. Sign in or verify provider credentials, then refresh.`,
+    };
+  }
+  if (failureClass === 'rate_limited') {
+    return {
+      ...base,
+      error: `${agentType} model discovery is temporarily rate limited. Retry shortly.`,
+    };
+  }
+  if (failureClass === 'cli_unavailable_or_incompatible') {
+    return {
+      ...base,
+      error: `${agentType} runtime is unavailable or incompatible. Verify provider setup, then refresh.`,
+    };
+  }
+  return {
+    ...base,
+    error: `${agentType} model refresh failed. Verify provider setup, then refresh.`,
   };
 }
 
@@ -15765,7 +15811,6 @@ async function loadPassiveTransportListModels(agentType: string): Promise<Transp
     };
   }
   if (agentType === AGY_SDK_PROVIDER_ID) {
-    const { getProvider } = await import('../agent/provider-registry.js');
     const provider = getProvider(AGY_SDK_PROVIDER_ID) as import('../agent/providers/agy-sdk.js').AgySdkProvider | undefined;
     const cached = provider?.getCachedModels?.();
     if (cached?.models?.length) {

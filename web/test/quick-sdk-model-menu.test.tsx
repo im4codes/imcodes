@@ -1886,4 +1886,221 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
     expect(incompatRefresh.disabled).toBe(true);
     expect(incompatRefresh.getAttribute('title')).toBe('session.quickSwitch.refreshModelsUnsupported');
   });
+
+  it('updates visible models and dispatches selection for claude-code-cli-sdk and unpreset claude-code-sdk with non-standard model', async () => {
+    // 1) claude-code-cli-sdk uses generic transport catalog & selection handler
+    const cliRender = renderSessionControls({
+      agentType: 'claude-code-cli-sdk',
+      activeModel: 'sonnet',
+    });
+    const initCliReq = await waitFor(() => {
+      const req = cliRender.ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'claude-code-cli-sdk')?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    cliRender.ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: initCliReq.requestId,
+      agentType: 'claude-code-cli-sdk',
+      models: [{ id: 'sonnet' }],
+    });
+
+    fireEvent.click(cliRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    const cliRefresh = await waitFor(() => {
+      const openReq = cliRender.ws.send.mock.calls
+        .filter((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'claude-code-cli-sdk')
+        .at(-1)?.[0];
+      if (openReq && openReq.requestId !== initCliReq.requestId) {
+        cliRender.ws.emitMessage({
+          type: TRANSPORT_MSG.MODELS_RESPONSE,
+          requestId: openReq.requestId,
+          agentType: 'claude-code-cli-sdk',
+          models: [{ id: 'sonnet' }],
+        });
+      }
+      const btn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      expect(btn!.disabled).toBe(false);
+      return btn!;
+    });
+
+    cliRender.ws.send.mockClear();
+    fireEvent.click(cliRefresh);
+    const forcedCliReq = await waitFor(() => {
+      const req = cliRender.ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    cliRender.ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: forcedCliReq.requestId,
+      agentType: 'claude-code-cli-sdk',
+      models: [{ id: 'claude-opus-4-6' }],
+    });
+
+    const newModelBtn = await waitFor(() => {
+      expect(cliRefresh.disabled).toBe(false);
+      const btns = Array.from(document.body.querySelectorAll('.quick-sdk-model-item')) as HTMLButtonElement[];
+      const match = btns.find((b) => b.textContent?.includes('claude-opus-4-6'));
+      expect(match).toBeDefined();
+      return match!;
+    });
+    fireEvent.click(newModelBtn);
+    expect(cliRender.ws.sendSessionCommandUrgent).toHaveBeenCalledWith('send', expect.objectContaining({
+      text: '/model claude-opus-4-6',
+    }));
+
+    cleanup();
+
+    // 2) claude-code-sdk without ccPreset but with non-standard active model merges live models on refresh while keeping fallback beforehand
+    const customClaude = renderSessionControls({
+      agentType: 'claude-code-sdk',
+      activeModel: 'MiniMax-M3',
+      requestedModel: 'MiniMax-M3',
+      modelDisplay: 'MiniMax-M3',
+    });
+    fireEvent.click(customClaude.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    await waitFor(() => {
+      const openReq = customClaude.ws.send.mock.calls
+        .filter((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'claude-code-sdk')
+        .at(-1)?.[0];
+      expect(openReq).toBeDefined();
+      // Before live reply arrives, static fallback opus must NOT bleed in
+      expect(document.body.textContent).not.toContain('opus');
+      expect(document.body.textContent).toContain('MiniMax-M3');
+      customClaude.ws.emitMessage({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: openReq.requestId,
+        agentType: 'claude-code-sdk',
+        models: [{ id: 'claude-opus-4-6' }],
+      });
+    });
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('MiniMax-M3');
+      expect(document.body.textContent).toContain('Claude-opus-4-6');
+    });
+  });
+
+  it('never renders stale loading or error state from previous preview identity on synchronous switch to static SDK or another preset', async () => {
+    const { container, ws } = renderSessionControls({
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-sonnet-4-5',
+    });
+    fireEvent.click(container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+
+    const listReq = ws.send.mock.calls.filter((call: any[]) => call[0]?.type === CC_PRESET_MSG.LIST).at(-1)![0];
+    ws.emitMessage({
+      type: CC_PRESET_MSG.LIST_RESPONSE,
+      requestId: listReq.requestId,
+      presets: [
+        { name: 'PresetA', authType: 'anthropic', env: { ANTHROPIC_BASE_URL: 'https://a.test' }, availableModels: [{ id: 'a-1' }] },
+        { name: 'PresetB', authType: 'anthropic', env: { ANTHROPIC_BASE_URL: 'https://b.test' }, availableModels: [{ id: 'b-1' }] },
+      ],
+    });
+
+    const presetSelect = await waitFor(() => {
+      const sel = document.body.querySelector('[data-testid="quick-sdk-preset-select"]') as HTMLSelectElement | null;
+      expect(sel).not.toBeNull();
+      return sel!;
+    });
+
+    // 1) Cross-preset transition while PresetA refresh is pending must not show PresetA's spinner on PresetB's synchronous commit
+    fireEvent.change(presetSelect, { target: { value: 'PresetA' } });
+    const initAReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.ccPreset === 'PresetA')?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: initAReq.requestId,
+      agentType: 'claude-code-sdk',
+      ccPreset: 'PresetA',
+      models: [{ id: 'a-1' }],
+    });
+    const refreshBtn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement;
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+
+    fireEvent.click(refreshBtn);
+    const pendingAReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.ccPreset === 'PresetA' && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    expect(refreshBtn.classList.contains('is-loading')).toBe(true);
+
+    // Switching to PresetB must resolve PresetB independently and ignore late PresetA failure
+    fireEvent.change(presetSelect, { target: { value: 'PresetB' } });
+    const initBReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.ccPreset === 'PresetB')?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: initBReq.requestId,
+      agentType: 'claude-code-sdk',
+      ccPreset: 'PresetB',
+      models: [{ id: 'b-1' }],
+    });
+    await waitFor(() => {
+      expect(refreshBtn.classList.contains('is-loading')).toBe(false);
+      expect(refreshBtn.disabled).toBe(false);
+    });
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: pendingAReq.requestId,
+      agentType: 'claude-code-sdk',
+      ccPreset: 'PresetA',
+      models: [],
+      error: 'Late PresetA error',
+    });
+    expect(document.body.querySelector('[data-testid="quick-sdk-model-error"]')).toBeNull();
+
+    // 2) Switch to Default preset then cross-SDK codex-sdk and leave refresh pending
+    fireEvent.change(presetSelect, { target: { value: '' } });
+    fireEvent.click(await waitFor(() => document.body.querySelector('[data-sdk-id="codex-sdk"]') as HTMLButtonElement));
+    const initCodexReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'codex-sdk')?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: initCodexReq.requestId,
+      agentType: 'codex-sdk',
+      models: [{ id: 'gpt-5-codex' }],
+    });
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+
+    fireEvent.click(refreshBtn);
+    const pendingCodexReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'codex-sdk' && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    expect(refreshBtn.classList.contains('is-loading')).toBe(true);
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+
+    // Switch immediately to static qoder-sdk while codex-sdk refresh is still in flight;
+    // on the VERY FIRST commit qoder-sdk must NOT show codex-sdk's loading spinner or refreshing title.
+    fireEvent.click(document.body.querySelector('[data-sdk-id="qoder-sdk"]') as HTMLButtonElement);
+    expect(refreshBtn.classList.contains('is-loading')).toBe(false);
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('false');
+    expect(refreshBtn.disabled).toBe(true);
+    expect(refreshBtn.getAttribute('title')).toBe('session.quickSwitch.refreshModelsUnsupported');
+
+    // Late error reply for previous codex-sdk request must NOT bleed onto qoder-sdk
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: pendingCodexReq.requestId,
+      agentType: 'codex-sdk',
+      models: [],
+      error: 'Late codex failure',
+    });
+    expect(refreshBtn.classList.contains('is-loading')).toBe(false);
+    expect(document.body.querySelector('[data-testid="quick-sdk-model-error"]')).toBeNull();
+    expect(refreshBtn.getAttribute('title')).toBe('session.quickSwitch.refreshModelsUnsupported');
+  });
 });

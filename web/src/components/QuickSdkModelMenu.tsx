@@ -70,7 +70,7 @@ interface CrossSdkPreviewCatalogProps {
   effectivePresetEntry?: CcPreset | null;
   switching: boolean;
   refreshNonce: number;
-  onDynamicStateChange?: (state: { loading: boolean; error?: string }) => void;
+  onDynamicStateChange?: (state: { identity: string; loading: boolean; error?: string }) => void;
   onSelectCrossModel: (modelId: string | null) => void;
 }
 
@@ -109,6 +109,15 @@ function CrossSdkPreviewCatalog({
   onSelectCrossModel,
 }: CrossSdkPreviewCatalogProps) {
   const { t } = useTranslation();
+  const catalogIdentity = useMemo(
+    () => buildTransportModelCatalogIdentity({
+      agentType: previewSdk,
+      ccPreset: effectivePreset,
+      sessionName,
+      targetScope,
+    }),
+    [previewSdk, effectivePreset, sessionName, targetScope],
+  );
   const dynamicModels = useTransportModels(
     ws,
     supportsDynamicTransportModels(previewSdk) ? previewSdk : null,
@@ -126,8 +135,12 @@ function CrossSdkPreviewCatalog({
   }, [refreshNonce, dynamicModels.refresh]);
 
   useEffect(() => {
-    onDynamicStateChange?.({ loading: dynamicModels.loading, error: dynamicModels.error });
-  }, [dynamicModels.loading, dynamicModels.error, onDynamicStateChange]);
+    onDynamicStateChange?.({
+      identity: catalogIdentity,
+      loading: dynamicModels.loading,
+      error: dynamicModels.error,
+    });
+  }, [catalogIdentity, dynamicModels.loading, dynamicModels.error, onDynamicStateChange]);
 
   const catalog = useMemo(
     () => resolveCrossSdkModels({
@@ -412,19 +425,31 @@ export function QuickSdkModelMenu({
     : previewSdk;
 
   const [crossSdkRefreshNonce, setCrossSdkRefreshNonce] = useState(0);
-  const [crossSdkDynamicState, setCrossSdkDynamicState] = useState<{ loading: boolean; error?: string }>({
+  const [crossSdkDynamicState, setCrossSdkDynamicState] = useState<{
+    identity: string;
+    loading: boolean;
+    error?: string;
+  }>({
+    identity: '',
     loading: false,
   });
 
   useEffect(() => {
-    setCrossSdkDynamicState({ loading: false });
+    setCrossSdkDynamicState({ identity: '', loading: false });
   }, [previewIdentityKey, isRelaunchSwitch, modelOpen, isCodexPresetIncompatible]);
 
   const wsConnected = Boolean(ws?.connected);
   const activeCanRefresh = isRelaunchSwitch
     ? supportsDynamicTransportModels(previewSdk) && !isCodexPresetIncompatible
     : Boolean(canRefreshSameSdkModels && onRefreshSameSdkModels);
-  const activeLoading = isRelaunchSwitch ? crossSdkDynamicState.loading : sameSdkModelsLoading;
+  const crossStateMatchesPreview = isRelaunchSwitch
+    && modelOpen
+    && !isCodexPresetIncompatible
+    && supportsDynamicTransportModels(previewSdk)
+    && crossSdkDynamicState.identity === previewIdentityKey;
+  const activeLoading = isRelaunchSwitch
+    ? (crossStateMatchesPreview ? crossSdkDynamicState.loading : false)
+    : sameSdkModelsLoading;
   const refreshDisabled = actionDisabled || !wsConnected || activeLoading || !activeCanRefresh;
   const refreshTitle = !wsConnected
     ? t('session.quickSwitch.refreshModelsOffline')

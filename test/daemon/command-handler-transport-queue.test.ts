@@ -5092,6 +5092,52 @@ describe('handleWebCommand transport queue behavior', () => {
     }));
   });
 
+  it('returns bounded runtime errors instead of Unsupported agentType when auto-connect providers fail on forced transport.list_models', async () => {
+    getProviderMock.mockReturnValue(undefined);
+    const openCodeFailure = Object.assign(
+      new Error('Embedded @opencode/sdk package is not installed at /secret/path'),
+      { code: 'CONFIG_ERROR' },
+    );
+    const codexFailure = new Error('spawn codex-app-server failed with token=xyz');
+    ensureProviderConnectedMock.mockImplementation(async (agentType: string) => {
+      if (agentType === 'opencode-sdk') throw openCodeFailure;
+      if (agentType === 'codex-sdk') throw codexFailure;
+      return undefined;
+    });
+
+    handleWebCommand({ type: 'transport.list_models', agentType: 'opencode-sdk', requestId: 'oc-forced-fail', force: true }, serverLink as any);
+    handleWebCommand({ type: 'transport.list_models', agentType: 'codex-sdk', requestId: 'codex-forced-fail', force: true }, serverLink as any);
+
+    await waitForAsync(() => (
+      ['oc-forced-fail', 'codex-forced-fail'].every((reqId) => (
+        serverLink.send.mock.calls.some((call) => (call[0] as Record<string, unknown>).requestId === reqId)
+      ))
+    ));
+
+    const ocResp = serverLink.send.mock.calls.find((call) => (call[0] as Record<string, unknown>).requestId === 'oc-forced-fail')?.[0] as Record<string, unknown>;
+    expect(ocResp).toMatchObject({
+      type: 'transport.models_response',
+      agentType: 'opencode-sdk',
+      requestId: 'oc-forced-fail',
+      models: [],
+      error: expect.stringContaining('opencode-sdk'),
+    });
+    expect(String(ocResp.error)).not.toContain('Unsupported agentType');
+    expect(String(ocResp.error)).not.toContain('/secret/path');
+
+    const codexResp = serverLink.send.mock.calls.find((call) => (call[0] as Record<string, unknown>).requestId === 'codex-forced-fail')?.[0] as Record<string, unknown>;
+    expect(codexResp).toMatchObject({
+      type: 'transport.models_response',
+      agentType: 'codex-sdk',
+      requestId: 'codex-forced-fail',
+      error: expect.stringContaining('codex-sdk'),
+    });
+    expect(Array.isArray(codexResp.models)).toBe(true);
+    expect((codexResp.models as unknown[]).length).toBeGreaterThan(0);
+    expect(String(codexResp.error)).not.toContain('Unsupported agentType');
+    expect(String(codexResp.error)).not.toContain('token=xyz');
+  });
+
   it('coalesces concurrent transport.list_models requests for the same agent/provider and preserves request ids', async () => {
     let resolveModels!: (value: { models: Array<{ id: string }> }) => void;
     const listModels = vi.fn(() => new Promise((resolve) => {

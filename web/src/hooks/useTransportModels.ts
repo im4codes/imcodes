@@ -34,6 +34,7 @@ export interface TransportModelState {
   models: TransportModelInfo[];
   defaultModel?: string;
   isAuthenticated?: boolean;
+  hasLiveCatalog?: boolean;
   loading: boolean;
   error?: string;
 }
@@ -42,6 +43,7 @@ export interface CachedTransportModelCatalog {
   models: TransportModelInfo[];
   defaultModel?: string;
   isAuthenticated?: boolean;
+  hasLiveCatalog?: boolean;
 }
 
 const memoryModelCatalogCache = new Map<string, CachedTransportModelCatalog>();
@@ -178,14 +180,14 @@ export function readCachedTransportModels(
   for (const key of keys) {
     // Entries enter this map only after normalization; renders get an O(1) hit.
     const cached = memoryModelCatalogCache.get(key);
-    if (cached) return cached;
+    if (cached) return { ...cached, hasLiveCatalog: true };
     if (storage) {
       try {
         const raw = storage.getItem(STORAGE_PREFIX + key);
         const parsed = raw ? normalizeCatalog(JSON.parse(raw), agentType) : null;
         if (parsed) {
           memoryModelCatalogCache.set(key, parsed);
-          return parsed;
+          return { ...parsed, hasLiveCatalog: true };
         }
       } catch { /* corrupt or inaccessible storage: use the next cache or fallback */ }
     }
@@ -255,6 +257,7 @@ function buildInitialModelState(
     models: cached?.models ?? [],
     defaultModel: cached?.defaultModel,
     isAuthenticated: cached?.isAuthenticated,
+    hasLiveCatalog: cached?.hasLiveCatalog,
     loading: false,
   };
 }
@@ -305,6 +308,7 @@ export function useTransportModels(
                 models: cached?.models ?? [],
                 defaultModel: cached?.defaultModel,
                 isAuthenticated: cached?.isAuthenticated,
+                hasLiveCatalog: cached?.hasLiveCatalog,
               }),
               loading,
               error,
@@ -407,6 +411,7 @@ export function useTransportModels(
               identity: catalogIdentity,
               state: {
                 ...(catalog ?? base),
+                hasLiveCatalog: true,
                 error: undefined,
                 ...(!catalog && typeof raw.defaultModel === 'string' ? { defaultModel: raw.defaultModel } : {}),
                 ...(typeof raw.isAuthenticated === 'boolean'

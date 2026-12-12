@@ -258,6 +258,7 @@ import { CLAUDE_SDK_EFFORT_LEVELS, CODEX_SDK_EFFORT_LEVELS, COPILOT_SDK_EFFORT_L
 import { resolveEffectiveSessionModel } from '@shared/session-model.js';
 import { shortModelLabel } from '../model-label.js';
 import { CUSTOM_PROVIDER_SDK_AGENT_TYPES } from '@shared/cc-presets.js';
+import { CLAUDE_CODE_CLI_SDK_AGENT_TYPE } from '@shared/agent-types.js';
 import { useTransportModels, supportsDynamicTransportModels } from '../hooks/useTransportModels.js';
 import { QuickSdkModelMenu, type QuickSdkSavedFields } from './QuickSdkModelMenu.js';
 import type { AppliedSessionRestartState } from '@shared/session-restart-contract.js';
@@ -5779,7 +5780,8 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const isOpenCodeSdk = activeSession?.agentType === 'opencode-sdk';
   const isCodeBuddy = isCodeBuddyProviderId(activeSession?.agentType);
   const isMuseSdk = activeSession?.agentType === 'muse-code-sdk';
-  const supportsGenericTransportModelSelect = isCopilot || isCursorHeadless || isDeepseekHarness || isPi || isGrokSdk || isKimiSdk || isHermesAgent || isAgySdk || isOpenCodeSdk || isCodeBuddy || isMuseSdk;
+  const isClaudeCodeCliSdk = activeSession?.agentType === CLAUDE_CODE_CLI_SDK_AGENT_TYPE;
+  const supportsGenericTransportModelSelect = isCopilot || isCursorHeadless || isDeepseekHarness || isPi || isGrokSdk || isKimiSdk || isHermesAgent || isAgySdk || isOpenCodeSdk || isCodeBuddy || isMuseSdk || isClaudeCodeCliSdk;
   // Source-of-truth priority for the model picker:
   //   1. `useTransportModels` — live daemon probe via `transport.list_models`
   //      WS round-trip. Works uniformly for main sessions AND sub-sessions
@@ -5807,12 +5809,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     sameSdkModelsError: dynamicTransportModels.error,
     onRefreshSameSdkModels: dynamicTransportModels.refresh,
   };
+  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(activeSession, detectedModel);
+  const genericTransportModel = resolveEffectiveSessionModel(activeSession, detectedModel, legacyCodexModel) ?? null;
   const genericTransportModelSuggestions: readonly string[] = useMemo(() => {
     if (dynamicTransportModels.models.length > 0) {
       const dynamicModelIds = dynamicTransportModels.models.map((m) => m.id);
+      if (isClaudeCodeCliSdk) {
+        return genericTransportModel
+          ? mergeModelSuggestions([genericTransportModel], dynamicModelIds)
+          : dynamicModelIds;
+      }
       return isMuseSdk
         ? mergeModelSuggestions(MUSE_SDK_MODEL_SUGGESTIONS, dynamicModelIds)
         : dynamicModelIds;
+    }
+    if (isClaudeCodeCliSdk) {
+      return genericTransportModel ? [genericTransportModel] : CLAUDE_CODE_MODEL_IDS;
     }
     if (isCopilot) {
       const probed = activeSession?.copilotAvailableModels;
@@ -5851,12 +5863,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     isOpenCodeSdk,
     isCodeBuddy,
     isMuseSdk,
+    isClaudeCodeCliSdk,
+    genericTransportModel,
     activeSession?.agentType,
     activeSession?.copilotAvailableModels,
     activeSession?.cursorAvailableModels,
   ]);
-  const legacyCodexModel = loadLegacyCodexModelPreferenceForModelessSession(activeSession, detectedModel);
-  const genericTransportModel = resolveEffectiveSessionModel(activeSession, detectedModel, legacyCodexModel) ?? null;
   const displayedCodexModel = activeSession?.agentType === 'codex-sdk'
     ? genericTransportModel
     : (genericTransportModel ?? codexModel);
@@ -5908,11 +5920,17 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
         dynamicIds,
       );
     }
-    if (claudePinnedModel) return [claudePinnedModel];
+    if (claudePinnedModel) {
+      return activeSession?.agentType === 'claude-code-sdk'
+        && dynamicTransportModels.hasLiveCatalog
+        && dynamicIds.length > 0
+        ? mergeModelSuggestions([claudePinnedModel], dynamicIds)
+        : [claudePinnedModel];
+    }
     return dynamicIds.length > 0 && activeSession?.agentType === 'claude-code-sdk'
       ? mergeModelSuggestions(CLAUDE_CODE_MODEL_IDS, dynamicIds)
       : CLAUDE_CODE_MODEL_IDS;
-  }, [activeSession?.agentType, activeSession?.ccPreset, claudePinnedModel, dynamicTransportModels.models]);
+  }, [activeSession?.agentType, activeSession?.ccPreset, claudePinnedModel, dynamicTransportModels.hasLiveCatalog, dynamicTransportModels.models]);
   const qwenCompatibleApiSession = activeSession?.agentType === 'qwen'
     && (!!activeSession?.ccPreset || activeSession?.qwenAuthType === QWEN_AUTH_TYPES.API_KEY);
   const selectedDynamicModel = useMemo(
