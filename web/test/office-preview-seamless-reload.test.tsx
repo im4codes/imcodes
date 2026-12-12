@@ -1434,7 +1434,15 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
             on(name: string, fn: () => void) {
               if (name === 'resize') this._resizeHandlers.push(fn);
             },
-            _docLayer: { _docType: 'text', _currentPage: 0, _pages: 3 },
+            _docLayer: {
+              _docType: 'text',
+              _currentPage: 0,
+              _pages: 3,
+              _fitWidthZoom: () => {
+                setZoomCalls.push(4);
+                currentZoom = 4;
+              },
+            },
             wopi: { UserCanWrite: false, _appLoaded: true },
           },
         },
@@ -1468,13 +1476,14 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
         });
       }
 
-      // Even if resize or updatepermission fires after restore, auto fit-width must NEVER override restored zoom
+      // Even if resize, updatepermission, or Collabora _fitWidthZoom fires after restore, restored zoom must remain intact
       for (const fn of (winObj.app as { events?: { _handlers?: Array<(e: unknown) => void> } })?.events?._handlers ?? []) {
         fn({ detail: { perm: 'readonly' } });
       }
       for (const fn of (winObj.app as { map?: { _resizeHandlers?: Array<() => void> } })?.map?._resizeHandlers ?? []) {
         fn();
       }
+      ((winObj.app as { map: { _docLayer: { _fitWidthZoom: () => void } } }).map._docLayer._fitWidthZoom)();
       for (const fn of [...scheduledTimers.values()]) {
         fn();
       }
@@ -1503,9 +1512,11 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
       restored: true,
     });
 
-    // Without imcodes_restore_pending (normal initial mobile open): fit-width runs cleanly
+    // Without imcodes_restore_pending (normal initial mobile open): fit-width runs cleanly, and after late restore _fitWidthZoom cannot override zoom=11
     const initialRes = runDelayedRestoreScenario('?WOPISrc=test&permission=readonly&imcodes_mobile=1');
     expect(initialRes.applyZoomBeforeRestore).toHaveLength(1);
     expect(initialRes.applyZoomBeforeRestore[0]).toBeLessThan(6);
+    expect(initialRes.currentZoom).toBe(11);
+    expect(initialRes.setZoomCalls).toEqual([11]);
   });
 });

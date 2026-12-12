@@ -961,6 +961,8 @@ var brandProductFAQURL = '';
 	if (shouldUseTabletCompact) {
 		var lastAutoFitZoom = null;
 		var lastAutoFitAvailW = 0;
+		var lastAutoFitSource = null;
+		var lastAutoFitPageW = 0;
 
 		var clampZoomValue = function(mapObj, z) {
 			var minZ = 1;
@@ -1079,6 +1081,7 @@ var brandProductFAQURL = '';
 
 			// 1) Actual single-row page width via app.file.writer.pageRectangleList * twipsToPixels (matches real ViewLayoutWriter)
 			var pagesCoreW = 0;
+			var measureSource = null;
 			var rectList = appObj.file && appObj.file.writer && Array.isArray(appObj.file.writer.pageRectangleList)
 				? appObj.file.writer.pageRectangleList
 				: null;
@@ -1093,6 +1096,7 @@ var brandProductFAQURL = '';
 				}
 				if (maxPageTwipsW > 0) {
 					pagesCoreW = maxPageTwipsW * t2p;
+					measureSource = 'pageRects';
 				}
 			}
 
@@ -1101,6 +1105,7 @@ var brandProductFAQURL = '';
 				var layoutPagesW = Number(activeLayout.getPagesWidth()) || 0;
 				if (layoutPagesW > 0) {
 					pagesCoreW = layoutPagesW;
+					measureSource = 'layout';
 				}
 			}
 
@@ -1112,16 +1117,22 @@ var brandProductFAQURL = '';
 				&& Number(appObj.activeDocument.fileSize.pX) > 0
 			) {
 				pagesCoreW = Number(appObj.activeDocument.fileSize.pX);
+				measureSource = 'fileSize';
 			}
 
 			var ratio = null;
+			var measuredPageW = 0;
+			var measuredAvailW = availCoreW;
 			if (pagesCoreW > 0) {
 				ratio = availCoreW / pagesCoreW;
+				measuredPageW = pagesCoreW;
 			} else if (typeof mapObj.getDocSize === 'function' && availCssW > 8) {
 				// 4) Fallback to map.getDocSize().x (CSS px)
 				var docSize = mapObj.getDocSize();
 				if (docSize && Number(docSize.x) > 0) {
 					ratio = availCssW / Number(docSize.x);
+					measuredPageW = Number(docSize.x);
+					measureSource = 'docSize';
 				}
 			}
 
@@ -1131,7 +1142,9 @@ var brandProductFAQURL = '';
 
 			return {
 				status: 'ready',
-				availW: availCoreW,
+				source: measureSource,
+				availW: measuredAvailW,
+				pageW: measuredPageW,
 				ratio: ratio,
 			};
 		};
@@ -1190,16 +1203,21 @@ var brandProductFAQURL = '';
 
 				var availChanged = !(lastAutoFitAvailW > 0)
 					|| Math.abs(measured.availW - lastAutoFitAvailW) > Math.max(2, lastAutoFitAvailW * 0.02);
+				var sourceChanged = measured.source !== lastAutoFitSource;
+				var pageWChanged = !(lastAutoFitPageW > 0)
+					|| Math.abs(measured.pageW - lastAutoFitPageW) > Math.max(2, lastAutoFitPageW * 0.02);
 				var currentMapZoom = typeof mapObj.getZoom === 'function' ? Number(mapObj.getZoom()) : NaN;
 				var zoomDriftedFromTarget = lastAutoFitZoom !== null
 					&& isFinite(currentMapZoom)
 					&& Math.abs(currentMapZoom - lastAutoFitZoom) > 0.02;
 
-				if (initialFitWidthApplied && !availChanged && !zoomDriftedFromTarget) {
+				if (initialFitWidthApplied && !availChanged && !sourceChanged && !pageWChanged && !zoomDriftedFromTarget) {
 					return Math.abs(measured.ratio - 1) <= 0.02 || !isFinite(currentMapZoom) || Math.abs(currentMapZoom - lastAutoFitZoom) <= 0.02;
 				}
 
 				lastAutoFitAvailW = measured.availW;
+				lastAutoFitSource = measured.source;
+				lastAutoFitPageW = measured.pageW;
 				if (Math.abs(measured.ratio - 1) <= 0.02) {
 					if (isFinite(currentMapZoom)) {
 						lastAutoFitZoom = currentMapZoom;
@@ -1261,11 +1279,12 @@ var brandProductFAQURL = '';
 						var docTypeNow = resolveCurrentDocType(appNow, mapNow);
 						var activeLayoutNow = appNow && appNow.activeDocument ? appNow.activeDocument.activeLayout : null;
 						if (
-							!hasRestoredViewport
-							&& !userInteractedZoom
-							&& docTypeNow === 'text'
+							docTypeNow === 'text'
 							&& !(activeLayoutNow && (activeLayoutNow.type === 'ViewLayoutMultiPage' || activeLayoutNow.theUserChoseTheView === true))
 						) {
+							if (hasRestoredViewport || userInteractedZoom) {
+								return;
+							}
 							if (applyMobileWriterFitWidthOnce(true)) {
 								return;
 							}

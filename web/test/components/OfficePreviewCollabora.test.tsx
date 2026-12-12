@@ -1373,6 +1373,8 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     preview.triggerPinch();
     preview.setAnchorCssWidth(320);
     preview.emitResize();
+    preview.runNativeFitWidthZoom();
+    expect(preview.getOrigFitWidthCalled()).toBe(0);
     expect(preview.getCurrentZoom()).toBe(zoomAfterResize);
 
     // 4. Mobile Edit mode also gets real pageRectangleList measurement & top anchor
@@ -1401,6 +1403,32 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     });
     expect(fallbackPx.getCurrentZoom()).toBeLessThan(6);
     expect(fallbackPx.getCurrentZoom()).toBeGreaterThan(4);
+
+    // 5b. Counterexample: fallback docSize applies first, then late-arriving pageRectangleList updates zoom
+    //     even when container width (availW) stays identical
+    let lateT2p = 0;
+    const lateFileWriter: { pageRectangleList: number[][] } = { pageRectangleList: [] };
+    const lateDoc = runRealisticWriter({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      dpr: 3,
+      pageRectangleList: [],
+      twipsToPixelsBase: 0,
+      docSizeX: 500, // 382 / 500 = 0.764 -> fallback shrinks zoom < 6
+    });
+    const zoomAfterFallback = lateDoc.getCurrentZoom();
+    expect(zoomAfterFallback).toBeLessThan(6);
+    lateFileWriter.pageRectangleList = [[284, 284, 11906, 16838]];
+    lateT2p = 0.08;
+    Object.defineProperty(lateDoc.appObj, 'twipsToPixels', {
+      configurable: true,
+      get: () => lateT2p * Math.pow(1.2, lateDoc.getCurrentZoom() - 6),
+    });
+    (lateDoc.appObj.file as { writer?: unknown }).writer = lateFileWriter;
+    // Constant container width (390) + constant currentZoom: resize/layout settle must still switch to pageRectangleList!
+    lateDoc.emitResize();
+    expect(lateDoc.getCurrentZoom()).toBeGreaterThan(6.9);
 
     // 6. Desktop viewport leaves getCenteringOffset & zoom completely untouched
     const desktop = runRealisticWriter({
