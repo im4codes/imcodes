@@ -8060,6 +8060,58 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
           expect(pasteText).toHaveBeenCalledWith(`from ${platform}`);
           pcPanel.unmount();
         }
+
+        // 4. Counterexample: ControlLeft + ShiftLeft + ShiftRight pressed physically before Ctrl+Shift+V
+        // remain held through paste, trigger pasteText without forwarding KeyV, and release cleanly afterward
+        cleanup();
+        clientHooks.length = 0;
+        key.mockClear();
+        pasteText.mockClear();
+        pcAppWin.__IMCODES_PC_APP__ = {
+          isElectron: true,
+          clipboard: { readText: vi.fn(async () => 'held-shift-paste'), writeText: vi.fn(async () => true) },
+        };
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: 'Win32' });
+        const heldPanel = await renderPanel(undefined, [...MAC_TARGET_CAPABILITIES]);
+        await act(async () => {
+          heldPanel.stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'ControlLeft', key: 'Control', ctrlKey: true,
+          }));
+          heldPanel.stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'ShiftLeft', key: 'Shift', ctrlKey: true, shiftKey: true,
+          }));
+          heldPanel.stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'ShiftRight', key: 'Shift', ctrlKey: true, shiftKey: true,
+          }));
+          heldPanel.stage.dispatchEvent(new KeyboardEvent('keydown', {
+            bubbles: true, cancelable: true, code: 'KeyV', key: 'V', ctrlKey: true, shiftKey: true,
+          }));
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(pasteText).toHaveBeenCalledWith('held-shift-paste');
+        expect(key).not.toHaveBeenCalledWith('KeyV', expect.anything(), expect.anything(), expect.anything(), expect.anything());
+        act(() => {
+          heldPanel.stage.dispatchEvent(new KeyboardEvent('keyup', {
+            bubbles: true, cancelable: true, code: 'KeyV', key: 'V', ctrlKey: true, shiftKey: true,
+          }));
+          heldPanel.stage.dispatchEvent(new KeyboardEvent('keyup', {
+            bubbles: true, cancelable: true, code: 'ShiftRight', key: 'Shift', ctrlKey: true, shiftKey: true,
+          }));
+          heldPanel.stage.dispatchEvent(new KeyboardEvent('keyup', {
+            bubbles: true, cancelable: true, code: 'ShiftLeft', key: 'Shift', ctrlKey: true,
+          }));
+          heldPanel.stage.dispatchEvent(new KeyboardEvent('keyup', {
+            bubbles: true, cancelable: true, code: 'ControlLeft', key: 'Control',
+          }));
+        });
+        expect(key).toHaveBeenCalledWith('MetaLeft', 'Meta', true, false, expect.anything());
+        expect(key).toHaveBeenCalledWith('ShiftLeft', 'Shift', true, false, expect.anything());
+        expect(key).toHaveBeenCalledWith('ShiftRight', 'Shift', true, false, expect.anything());
+        expect(key).toHaveBeenCalledWith('ShiftRight', 'Shift', false, false, expect.anything());
+        expect(key).toHaveBeenCalledWith('ShiftLeft', 'Shift', false, false, expect.anything());
+        expect(key).toHaveBeenCalledWith('MetaLeft', 'Meta', false, false, expect.anything());
+        heldPanel.unmount();
       } finally {
         vi.restoreAllMocks();
         Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });

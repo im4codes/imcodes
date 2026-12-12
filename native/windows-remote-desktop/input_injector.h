@@ -117,6 +117,7 @@ class InputArbiter {
   bool Wheel(double delta_x, double delta_y);
   bool Text(const std::u16string& value);
   bool CopyShortcut(const std::string& owner);
+  bool PasteShortcut(const std::string& owner);
   bool ReleaseOwner(const std::string& owner);
   bool RetryPendingReleases();
   void ReleaseAll() noexcept;
@@ -175,6 +176,7 @@ class InputArbiter {
       const common::InputStamp& stamp,
       common::TopologyRevision current_topology_revision,
       const DisplayInfo& display, double x, double y);
+  bool ClipboardShortcut(const std::string& owner, std::string_view key);
 
   mutable std::mutex mutex_;
   WindowsSendInputBackend backend_;

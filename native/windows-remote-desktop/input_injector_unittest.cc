@@ -382,6 +382,76 @@ TEST(InputArbiterTest, CopyShortcutAlwaysReleasesControlAndC) {
   EXPECT_NE(dispatched[3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
 }
 
+TEST(InputArbiterTest, PasteShortcutLiftsHeldShiftsWithoutReleasingHeldControl) {
+  RecordingInput recording;
+  InputArbiter input([&](UINT count, LPINPUT values, int size) {
+    return recording.Send(count, values, size);
+  });
+
+  // Clean keyboard emits pure Ctrl+V down/up.
+  ASSERT_TRUE(input.PasteShortcut("clipboard-owner"));
+  ASSERT_EQ(recording.events.size(), 4u);
+  const WORD scan_ctrl = static_cast<WORD>(
+      MapVirtualKeyW(VK_LCONTROL, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_lshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_LSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_rshift = static_cast<WORD>(
+      MapVirtualKeyW(VK_RSHIFT, MAPVK_VK_TO_VSC_EX));
+  const WORD scan_v = static_cast<WORD>(
+      MapVirtualKeyW('V', MAPVK_VK_TO_VSC_EX));
+  EXPECT_EQ(recording.events[0].ki.wScan, scan_ctrl);
+  EXPECT_EQ(recording.events[0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[1].ki.wScan, scan_v);
+  EXPECT_EQ(recording.events[1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[2].ki.wScan, scan_v);
+  EXPECT_NE(recording.events[2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[3].ki.wScan, scan_ctrl);
+  EXPECT_NE(recording.events[3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+
+  // When controller holds ControlLeft + ShiftLeft + ShiftRight across
+  // Ctrl+Shift+V paste, PasteShortcut lifts both Shifts around KeyV while
+  // keeping ControlLeft down, restores both Shifts afterward, and leaves
+  // subsequent controller releases clean.
+  recording.events.clear();
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 1), 7, "ControlLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 2), 7, "ShiftLeft", true),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 3), 7, "ShiftRight", true),
+            common::InputResult::kApplied);
+  const std::size_t before_paste = recording.events.size();
+  ASSERT_TRUE(input.PasteShortcut("clipboard-owner"));
+  ASSERT_EQ(recording.events.size(), before_paste + 6u);
+  // ShiftLeft UP, ShiftRight UP, KeyV DOWN, KeyV UP, ShiftRight DOWN, ShiftLeft DOWN
+  EXPECT_EQ(recording.events[before_paste + 0].ki.wScan, scan_lshift);
+  EXPECT_NE(recording.events[before_paste + 0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 1].ki.wScan, scan_rshift);
+  EXPECT_NE(recording.events[before_paste + 1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 2].ki.wScan, scan_v);
+  EXPECT_EQ(recording.events[before_paste + 2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 3].ki.wScan, scan_v);
+  EXPECT_NE(recording.events[before_paste + 3].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 4].ki.wScan, scan_rshift);
+  EXPECT_EQ(recording.events[before_paste + 4].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_paste + 5].ki.wScan, scan_lshift);
+  EXPECT_EQ(recording.events[before_paste + 5].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+
+  const std::size_t before_release = recording.events.size();
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 4), 7, "ShiftRight", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 5), 7, "ShiftLeft", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(input.ApplyKeyStamped(Stamp("peer-a", 6), 7, "ControlLeft", false),
+            common::InputResult::kApplied);
+  ASSERT_EQ(recording.events.size(), before_release + 3u);
+  EXPECT_EQ(recording.events[before_release + 0].ki.wScan, scan_rshift);
+  EXPECT_NE(recording.events[before_release + 0].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_release + 1].ki.wScan, scan_lshift);
+  EXPECT_NE(recording.events[before_release + 1].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+  EXPECT_EQ(recording.events[before_release + 2].ki.wScan, scan_ctrl);
+  EXPECT_NE(recording.events[before_release + 2].ki.dwFlags & KEYEVENTF_KEYUP, 0u);
+}
+
 TEST(InputArbiterTest, EncodesTextAsBoundedUnicodeInputPairs) {
   RecordingInput recording;
   InputArbiter input([&](UINT count, LPINPUT values, int size) {

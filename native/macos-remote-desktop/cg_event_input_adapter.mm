@@ -613,6 +613,24 @@ public:
     };
     const bool meta_already_held = emitted_keys_.contains("MetaLeft") ||
                                    emitted_keys_.contains("MetaRight");
+    // Lift conflicting non-Command modifiers (such as Shift held for Ctrl+Shift+V
+    // or Control held for Ctrl+V) before sending the synthetic Command chord,
+    // then restore them so Aqua sees pure Cmd+V/Cmd+C while the operator's keys
+    // remain tracked identically in InputLedger.
+    static constexpr std::array<std::string_view, 6> kConflictingModifiers = {
+        "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight",
+        "AltLeft",   "AltRight",
+    };
+    std::vector<std::string_view> temporarily_released;
+    for (const std::string_view modifier : kConflictingModifiers) {
+      if (!emitted_keys_.contains(std::string(modifier)))
+        continue;
+      if (!EmitKeyLocked(modifier, false) || !within_deadline()) {
+        (void)ReleaseAllLocked();
+        return false;
+      }
+      temporarily_released.push_back(modifier);
+    }
     if ((!meta_already_held && !EmitKeyLocked("MetaLeft", true)) ||
         !within_deadline() ||
         !EmitKeyLocked(key, true) || !within_deadline() ||
@@ -620,6 +638,13 @@ public:
         (!meta_already_held && !EmitKeyLocked("MetaLeft", false))) {
       (void)ReleaseAllLocked();
       return false;
+    }
+    for (auto it = temporarily_released.rbegin();
+         it != temporarily_released.rend(); ++it) {
+      if (!EmitKeyLocked(*it, true)) {
+        (void)ReleaseAllLocked();
+        return false;
+      }
     }
     return true;
   }

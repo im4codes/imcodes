@@ -389,29 +389,50 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   let shortcutRecordingActive = false;
-  let remoteDesktopCaptureActive = false;
-  const syncMenuShortcutSuppression = () => {
-    const ignored = shortcutRecordingActive || remoteDesktopCaptureActive;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      try {
-        mainWindow.webContents.setIgnoreMenuShortcuts?.(ignored);
-      } catch {
-        // Ignore mock or disposed webContents without setIgnoreMenuShortcuts.
-      }
+  type TrustedShortcutWebContentsLike = SecurityWebContentsLike & {
+    mainFrame?: PcAppIpcFrameLike | null;
+    isDestroyed?(): boolean;
+    setIgnoreMenuShortcuts?(ignore: boolean): void;
+    on?(event: string, listener: (...args: unknown[]) => void): unknown;
+  };
+  const trustedWindowWebContents = new Set<TrustedShortcutWebContentsLike>();
+  const remoteDesktopCaptureWebContents = new Set<TrustedShortcutWebContentsLike>();
+  const captureListenersAttached = new WeakSet<TrustedShortcutWebContentsLike>();
+  const syncMenuShortcutSuppression = (wc?: TrustedShortcutWebContentsLike | null) => {
+    const target: TrustedShortcutWebContentsLike | null = wc
+      ?? (mainWindow && !mainWindow.isDestroyed() ? (mainWindow.webContents as TrustedShortcutWebContentsLike) : null);
+    if (!target) return;
+    if (typeof target.isDestroyed === 'function' && target.isDestroyed()) return;
+    const isMain = Boolean(mainWindow && mainWindow.webContents === target);
+    const ignored = (isMain && shortcutRecordingActive) || remoteDesktopCaptureWebContents.has(target);
+    try {
+      target.setIgnoreMenuShortcuts?.(ignored);
+    } catch {
+      // Ignore mock or disposed webContents without setIgnoreMenuShortcuts.
     }
   };
   const applyShortcutRecordingState = (active: boolean) => {
     shortcutRecordingActive = Boolean(active);
     syncMenuShortcutSuppression();
   };
-  const applyRemoteDesktopCaptureState = (active: boolean) => {
-    remoteDesktopCaptureActive = Boolean(active);
-    syncMenuShortcutSuppression();
+  const applyRemoteDesktopCaptureState = (wc: TrustedShortcutWebContentsLike, active: boolean) => {
+    if (active) {
+      remoteDesktopCaptureWebContents.add(wc);
+    } else {
+      remoteDesktopCaptureWebContents.delete(wc);
+    }
+    syncMenuShortcutSuppression(wc);
   };
   const resetMenuShortcutSuppression = () => {
     shortcutRecordingActive = false;
-    remoteDesktopCaptureActive = false;
-    syncMenuShortcutSuppression();
+    const targets = new Set<TrustedShortcutWebContentsLike>(remoteDesktopCaptureWebContents);
+    remoteDesktopCaptureWebContents.clear();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      targets.add(mainWindow.webContents);
+    }
+    for (const target of targets) {
+      syncMenuShortcutSuppression(target);
+    }
   };
 
   const selectTrustedServer = async (origin: string): Promise<string> => {
@@ -777,28 +798,43 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     if (wcUrl && !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return false;
     return true;
   };
-  const isTrustedMainWindowTopFrameSender = (event: PcAppIpcInvokeEventLike): boolean => {
-    if (!isTrustedMainWindowSender(event)) return false;
-    const senderFrame = event.senderFrame;
-    if (!senderFrame || typeof senderFrame !== 'object') return false;
-    if (senderFrame.detached === true) return false;
-    if (typeof senderFrame.isDestroyed === 'function' && senderFrame.isDestroyed()) return false;
+  const isTrustedTopLevelWindowSender = (event: PcAppIpcInvokeEventLike): TrustedShortcutWebContentsLike | null => {
+    const sender = event?.sender as TrustedShortcutWebContentsLike | undefined;
+    if (!sender || typeof sender !== 'object') return null;
+    if (typeof sender.isDestroyed === 'function' && sender.isDestroyed()) return null;
+    const isMain = mainWindow?.webContents === sender;
+    if (isMain) {
+      if (!mainWindow || mainWindow.isDestroyed()) return null;
+    } else if (!trustedWindowWebContents.has(sender)) {
+      return null;
+    }
+    if (!controller.currentTrustedOrigin()) return null;
     const activeOrigin = controller.getActiveOrigin();
     const trustedOrigins = store.trustedOrigins();
+    if (!activeOrigin || !trustedOrigins.has(activeOrigin)) return null;
+    const wcUrl = typeof sender.getURL === 'function' ? sender.getURL() : '';
+    if (!wcUrl || !isSameActiveOrigin(wcUrl, activeOrigin, trustedOrigins)) return null;
+
+    const senderFrame = event.senderFrame;
+    if (!senderFrame || typeof senderFrame !== 'object') return null;
+    if (senderFrame.detached === true) return null;
+    if (typeof senderFrame.isDestroyed === 'function' && senderFrame.isDestroyed()) return null;
     const frameUrl = typeof senderFrame.url === 'string' ? senderFrame.url : '';
-    if (!activeOrigin || !frameUrl || !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) {
-      return false;
-    }
-    if (senderFrame.parent != null) return false;
-    if (senderFrame.top !== undefined && senderFrame.top !== senderFrame) return false;
+    if (!frameUrl || !isSameActiveOrigin(frameUrl, activeOrigin, trustedOrigins)) return null;
+    if (senderFrame.parent != null) return null;
+    if (senderFrame.top !== undefined && senderFrame.top !== senderFrame) return null;
     let mainFrame: PcAppIpcFrameLike | null | undefined;
     try {
-      mainFrame = mainWindow?.webContents.mainFrame;
+      mainFrame = sender.mainFrame;
     } catch {
-      return false;
+      return null;
     }
-    if (!mainFrame || senderFrame !== mainFrame) return false;
-    return true;
+    if (!mainFrame || senderFrame !== mainFrame) return null;
+    return sender;
+  };
+  const isTrustedMainWindowTopFrameSender = (event: PcAppIpcInvokeEventLike): boolean => {
+    const sender = isTrustedTopLevelWindowSender(event);
+    return Boolean(sender && mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents);
   };
   const clipboardController = createPcAppClipboardController({
     isTrustedSender: isTrustedMainWindowTopFrameSender,
@@ -939,10 +975,11 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     deps.ipcMain.handle(
       PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture,
       async (event: PcAppIpcInvokeEventLike, active: unknown): Promise<boolean> => {
-        if (!isTrustedMainWindowTopFrameSender(event) || typeof active !== 'boolean') {
+        const sender = isTrustedTopLevelWindowSender(event);
+        if (!sender || typeof active !== 'boolean') {
           return false;
         }
-        applyRemoteDesktopCaptureState(active);
+        applyRemoteDesktopCaptureState(sender, active);
         return true;
       },
     );
@@ -984,12 +1021,27 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       onTrustedMediaPermissionRequest: () => voice.ensureMediaAccessOnWebPermissionRequest(),
       onWebContentsAdded: (wc) => {
         allowedDownloadWebContents.add(wc);
+        const shortcutWc = wc as TrustedShortcutWebContentsLike;
+        trustedWindowWebContents.add(shortcutWc);
+        if (!captureListenersAttached.has(shortcutWc) && shortcutWc !== mainWindow?.webContents) {
+          captureListenersAttached.add(shortcutWc);
+          shortcutWc.on?.('did-navigate', () => {
+            applyRemoteDesktopCaptureState(shortcutWc, false);
+          });
+          shortcutWc.on?.('render-process-gone', () => {
+            applyRemoteDesktopCaptureState(shortcutWc, false);
+          });
+        }
       },
       onWebContentsRemoved: (wc) => {
         allowedDownloadWebContents.delete(wc);
+        const shortcutWc = wc as TrustedShortcutWebContentsLike;
+        trustedWindowWebContents.delete(shortcutWc);
+        remoteDesktopCaptureWebContents.delete(shortcutWc);
         void downloads.cleanupWebContents(wc);
       },
       onWebContentsNavigatedAway: (wc) => {
+        applyRemoteDesktopCaptureState(wc as TrustedShortcutWebContentsLike, false);
         void downloads.cleanupWebContents(wc);
       },
       preloadPath: deps.preloadPath,
@@ -1296,7 +1348,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     win.on('closed', () => {
       altGraphDown = false;
       shortcutRecordingActive = false;
-      remoteDesktopCaptureActive = false;
+      trustedWindowWebContents.delete(win.webContents);
+      remoteDesktopCaptureWebContents.delete(win.webContents);
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();

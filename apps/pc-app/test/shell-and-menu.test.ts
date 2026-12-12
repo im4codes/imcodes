@@ -1926,6 +1926,62 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     createdWin.webContentsEmitter.emit('render-process-gone');
     expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
 
+    // Same-origin standalone Remote Desktop child window is allowed for capture IPC, scoped to its own webContents, and resets cleanly
+    const childEmitter = new EventEmitter();
+    const childTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/remote-desktop-standalone',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    childTopFrame.top = childTopFrame;
+    const childWebContents = Object.assign(childEmitter, {
+      getURL: () => childTopFrame.url,
+      mainFrame: childTopFrame,
+      isDestroyed: () => false,
+      setWindowOpenHandler: vi.fn(),
+      setIgnoreMenuShortcuts: vi.fn(),
+    });
+    createdWin.webContentsEmitter.emit('did-create-window', { webContents: childWebContents });
+    const childTrustedEvent = { sender: childWebContents, senderFrame: childTopFrame };
+
+    // Child window can capture & release shortcuts on its own webContents without mutating mainWindow
+    const mainCallCountBeforeChild = createdWin.webContents.setIgnoreMenuShortcuts.mock.calls.length;
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(true);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenCalledTimes(mainCallCountBeforeChild);
+
+    // Child window still cannot call setRecording (main-window-only)
+    expect(await setRecordingHandler!(childTrustedEvent, true)).toBe(false);
+
+    // Child iframe and cross-origin child frames are rejected
+    expect(await setRemoteDesktopCaptureHandler!(
+      {
+        sender: childWebContents,
+        senderFrame: { url: 'https://deck.example.com/iframe', parent: childTopFrame, top: childTopFrame, detached: false, isDestroyed: () => false },
+      },
+      true,
+    )).toBe(false);
+    childTopFrame.url = 'https://evil.example.com/phish';
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(false);
+    childTopFrame.url = 'https://deck.example.com/remote-desktop-standalone';
+
+    // Child navigation, crash, and destruction reset capture state cleanly
+    childEmitter.emit('did-navigate');
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(true);
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    childEmitter.emit('render-process-gone');
+    expect(childWebContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+    childEmitter.emit('destroyed');
+    expect(await setRemoteDesktopCaptureHandler!(childTrustedEvent, true)).toBe(false);
+
     // AltGraph key lifecycle (keyDown AltGraph -> keyDown KeyI -> keyUp AltGraph) never toggles DevTools
     createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyDown', key: 'AltGraph', code: 'AltRight', control: true, alt: true });
     const altGrI = { preventDefault: vi.fn() };

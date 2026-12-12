@@ -434,13 +434,7 @@ bool WindowsClipboardAdapter::PasteText(std::string_view text) {
     observer_initialized_ = true;
   }
 
-  constexpr std::string_view kControl = "ControlLeft";
-  constexpr std::string_view kPaste = "KeyV";
-  if (!input_.KeyDown(controller_id_, std::string(kControl), false)) return false;
-  bool paste_down = input_.KeyDown(controller_id_, std::string(kPaste), false);
-  bool paste_up = paste_down && input_.KeyUp(controller_id_, std::string(kPaste));
-  const bool control_up = input_.KeyUp(controller_id_, std::string(kControl));
-  return paste_down && paste_up && control_up;
+  return input_.PasteShortcut(controller_id_);
 }
 
 bool WindowsClipboardAdapter::CopySelection(std::string *text) {
