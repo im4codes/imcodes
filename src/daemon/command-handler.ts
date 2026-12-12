@@ -15598,7 +15598,6 @@ async function loadCcPresetModels(
 }
 
 async function loadTransportListModels(agentType: string, force: boolean): Promise<TransportListModelsResult> {
-  const { getProvider, ensureProviderConnected } = await import('../agent/provider-registry.js');
   let provider = getProvider(agentType);
 
   // Passive list-models requests come from model pickers and page hydration.
@@ -15610,6 +15609,7 @@ async function loadTransportListModels(agentType: string, force: boolean): Promi
 
   if (!provider && force && (agentType === 'kimi-sdk' || agentType === HERMES_AGENT_PROVIDER_ID || agentType === 'grok-sdk' || agentType === AGY_SDK_PROVIDER_ID || agentType === 'opencode-sdk' || isClaudeCodeSdkAgentType(agentType) || agentType === 'codex-sdk' || agentType === 'copilot-sdk' || agentType === 'cursor-headless' || agentType === 'muse-code-sdk' || isCodeBuddyProviderId(agentType))) {
     try {
+      const { ensureProviderConnected } = await import('../agent/provider-registry.js');
       provider = await ensureProviderConnected(agentType, {});
     } catch (err) {
       if (agentType === HERMES_AGENT_PROVIDER_ID) {
@@ -15644,6 +15644,9 @@ async function loadTransportListModels(agentType: string, force: boolean): Promi
       }
     }
     return listed;
+  }
+  if (agentType === 'qwen' || agentType === 'pi' || agentType === 'deepseek-harness') {
+    return await loadPassiveTransportListModels(agentType);
   }
   return { models: [], error: `Unsupported agentType: ${agentType || '(missing)'}` };
 }

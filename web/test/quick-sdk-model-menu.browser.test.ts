@@ -249,6 +249,10 @@ describe('QuickSdkModelMenu real-browser layout, safe-area & scroll isolation', 
           const presetBar = document.querySelector('[data-testid="quick-sdk-preset-bar"]')!.getBoundingClientRect().toJSON();
           const presetSelect = document.querySelector('[data-testid="quick-sdk-preset-select"]')!.getBoundingClientRect().toJSON();
           const manageBtn = document.querySelector('[data-testid="quick-sdk-manage-presets"]')!.getBoundingClientRect().toJSON();
+          const modelsHeader = document.querySelector('.quick-sdk-col-header-models')!.getBoundingClientRect().toJSON();
+          const modelsTitle = document.querySelector('.quick-sdk-col-title')!.getBoundingClientRect().toJSON();
+          const handoffBadge = document.querySelector('.quick-sdk-handoff-badge')?.getBoundingClientRect().toJSON() ?? null;
+          const refreshBtn = document.querySelector('[data-testid="quick-sdk-refresh-models"]')!.getBoundingClientRect().toJSON();
           const sdkRow = document.querySelector('.quick-sdk-item')!.getBoundingClientRect().toJSON();
           const modelRow = document.querySelector('.quick-sdk-model-item')!.getBoundingClientRect().toJSON();
           const sdkItems = Array.from(document.querySelectorAll('.quick-sdk-item[data-sdk-id]')).map((btn) => {
@@ -275,6 +279,10 @@ describe('QuickSdkModelMenu real-browser layout, safe-area & scroll isolation', 
             presetBar,
             presetSelect,
             manageBtn,
+            modelsHeader,
+            modelsTitle,
+            handoffBadge,
+            refreshBtn,
             sdkRow,
             modelRow,
             sdkItems,
@@ -307,6 +315,16 @@ describe('QuickSdkModelMenu real-browser layout, safe-area & scroll isolation', 
         expect(geom.manageBtn.right, sc.name).toBeLessThanOrEqual(geom.presetBar.right + 0.5);
         expect(geom.manageBtn.width, sc.name).toBeGreaterThanOrEqual(20);
         expect(geom.manageBtn.height, sc.name).toBeGreaterThanOrEqual(20);
+
+        // Universal refresh button + handoff badge + title must fit cleanly inside models header without clipping or overlapping.
+        expect(geom.refreshBtn.width, sc.name).toBeGreaterThanOrEqual(20);
+        expect(geom.refreshBtn.height, sc.name).toBeGreaterThanOrEqual(20);
+        expect(geom.refreshBtn.right, sc.name).toBeLessThanOrEqual(geom.modelsHeader.right + 0.5);
+        expect(geom.modelsTitle.right, sc.name).toBeLessThanOrEqual(geom.refreshBtn.left + 0.5);
+        if (geom.handoffBadge) {
+          expect(geom.modelsTitle.right, sc.name).toBeLessThanOrEqual(geom.handoffBadge.left + 0.5);
+          expect(geom.handoffBadge.right, sc.name).toBeLessThanOrEqual(geom.refreshBtn.left + 0.5);
+        }
 
         if (sc.name === 'mobile-390') {
           expect(geom.menu.width, sc.name).toBeGreaterThanOrEqual(390 * 0.85);

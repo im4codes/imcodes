@@ -69,7 +69,26 @@ interface CrossSdkPreviewCatalogProps {
   effectivePreset: string | null;
   effectivePresetEntry?: CcPreset | null;
   switching: boolean;
+  refreshNonce: number;
+  onDynamicStateChange?: (state: { loading: boolean; error?: string }) => void;
   onSelectCrossModel: (modelId: string | null) => void;
+}
+
+function renderDynamicModelStatus(loading: boolean, error: string | undefined, loadingLabel: string) {
+  return (
+    <>
+      {loading && (
+        <div class="quick-sdk-status-row" data-testid="quick-sdk-loading">
+          {loadingLabel}
+        </div>
+      )}
+      {error && (
+        <div class="quick-sdk-error-row" role="alert" data-testid="quick-sdk-model-error">
+          {error}
+        </div>
+      )}
+    </>
+  );
 }
 
 /**
@@ -85,6 +104,8 @@ function CrossSdkPreviewCatalog({
   effectivePreset,
   effectivePresetEntry,
   switching,
+  refreshNonce,
+  onDynamicStateChange,
   onSelectCrossModel,
 }: CrossSdkPreviewCatalogProps) {
   const { t } = useTranslation();
@@ -95,6 +116,18 @@ function CrossSdkPreviewCatalog({
     sessionName,
     targetScope,
   );
+  const lastRefreshNonceRef = useRef(refreshNonce);
+
+  useEffect(() => {
+    if (refreshNonce !== lastRefreshNonceRef.current) {
+      lastRefreshNonceRef.current = refreshNonce;
+      dynamicModels.refresh();
+    }
+  }, [refreshNonce, dynamicModels.refresh]);
+
+  useEffect(() => {
+    onDynamicStateChange?.({ loading: dynamicModels.loading, error: dynamicModels.error });
+  }, [dynamicModels.loading, dynamicModels.error, onDynamicStateChange]);
 
   const catalog = useMemo(
     () => resolveCrossSdkModels({
@@ -126,11 +159,7 @@ function CrossSdkPreviewCatalog({
         )}
       </button>
 
-      {catalog.loading && (
-        <div class="quick-sdk-status-row" data-testid="quick-sdk-loading">
-          {t('session.quickSwitch.loadingModels')}
-        </div>
-      )}
+      {renderDynamicModelStatus(catalog.loading, dynamicModels.error, t('session.quickSwitch.loadingModels'))}
 
       {catalog.models.map((modelId) => (
         <button
@@ -168,6 +197,10 @@ interface QuickSdkModelMenuProps {
   currentSdk: string;
   currentModel: string | null;
   sameSdkItems: readonly SameSdkModelItem[];
+  canRefreshSameSdkModels?: boolean;
+  sameSdkModelsLoading?: boolean;
+  sameSdkModelsError?: string;
+  onRefreshSameSdkModels?: () => void;
   onSelectSameSdkModel: (model: string) => void;
   onClose: () => void;
   onAfterAction?: () => void;
@@ -195,6 +228,10 @@ export function QuickSdkModelMenu({
   currentSdk,
   currentModel,
   sameSdkItems,
+  canRefreshSameSdkModels = false,
+  sameSdkModelsLoading = false,
+  sameSdkModelsError,
+  onRefreshSameSdkModels,
   onSelectSameSdkModel,
   onClose,
   onAfterAction,
@@ -374,6 +411,38 @@ export function QuickSdkModelMenu({
     ? getSessionAgentLabel(t, previewChoice)
     : previewSdk;
 
+  const [crossSdkRefreshNonce, setCrossSdkRefreshNonce] = useState(0);
+  const [crossSdkDynamicState, setCrossSdkDynamicState] = useState<{ loading: boolean; error?: string }>({
+    loading: false,
+  });
+
+  useEffect(() => {
+    setCrossSdkDynamicState({ loading: false });
+  }, [previewIdentityKey, isRelaunchSwitch, modelOpen, isCodexPresetIncompatible]);
+
+  const wsConnected = Boolean(ws?.connected);
+  const activeCanRefresh = isRelaunchSwitch
+    ? supportsDynamicTransportModels(previewSdk) && !isCodexPresetIncompatible
+    : Boolean(canRefreshSameSdkModels && onRefreshSameSdkModels);
+  const activeLoading = isRelaunchSwitch ? crossSdkDynamicState.loading : sameSdkModelsLoading;
+  const refreshDisabled = actionDisabled || !wsConnected || activeLoading || !activeCanRefresh;
+  const refreshTitle = !wsConnected
+    ? t('session.quickSwitch.refreshModelsOffline')
+    : !activeCanRefresh
+      ? t('session.quickSwitch.refreshModelsUnsupported')
+      : activeLoading
+        ? t('session.quickSwitch.refreshingModels')
+        : t('session.quickSwitch.refreshModels');
+
+  const handleRefreshModels = () => {
+    if (refreshDisabled) return;
+    if (isRelaunchSwitch) {
+      setCrossSdkRefreshNonce((n) => n + 1);
+      return;
+    }
+    onRefreshSameSdkModels?.();
+  };
+
   const handleSameSdkSelect = (modelId: string) => {
     if (disabled || switchingRef.current) return;
     onSelectSameSdkModel(modelId);
@@ -551,14 +620,42 @@ export function QuickSdkModelMenu({
       >
         <div class="quick-sdk-col-header quick-sdk-col-header-models">
           <span class="quick-sdk-col-title">{previewSdkLabel}</span>
-          {isRelaunchSwitch && (
-            <span
-              class="quick-sdk-handoff-badge"
-              title={isCrossSdkPreview ? t('session.quickSwitch.handoffHint') : t('session.quickSwitch.presetRelaunchHint')}
+          <div class="quick-sdk-col-header-actions">
+            {isRelaunchSwitch && (
+              <span
+                class="quick-sdk-handoff-badge"
+                title={isCrossSdkPreview ? t('session.quickSwitch.handoffHint') : t('session.quickSwitch.presetRelaunchHint')}
+              >
+                {isCrossSdkPreview ? t('session.quickSwitch.handoffHint') : t('session.quickSwitch.presetRelaunchHint')}
+              </span>
+            )}
+            <button
+              type="button"
+              data-testid="quick-sdk-refresh-models"
+              class={`quick-sdk-refresh-btn${activeLoading ? ' is-loading' : ''}`}
+              disabled={refreshDisabled}
+              aria-label={refreshTitle}
+              aria-busy={activeLoading}
+              title={refreshTitle}
+              onClick={handleRefreshModels}
             >
-              {isCrossSdkPreview ? t('session.quickSwitch.handoffHint') : t('session.quickSwitch.presetRelaunchHint')}
-            </span>
-          )}
+              <svg
+                class="quick-sdk-refresh-icon"
+                width="12"
+                height="12"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.6"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M13.5 8a5.5 5.5 0 1 1-1.45-3.72" />
+                <path d="M13.5 2.75v2.75h-2.75" />
+              </svg>
+            </button>
+          </div>
         </div>
 
         {previewSupportsPreset && (
@@ -607,25 +704,32 @@ export function QuickSdkModelMenu({
 
         <div class="quick-sdk-col-scroll">
           {!isRelaunchSwitch ? (
-            sameSdkItems.length > 0 ? (
-              sameSdkItems.map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  aria-pressed={currentModel === item.id}
-                  class={`menu-item quick-sdk-model-item${currentModel === item.id ? ' menu-item-active' : ''}`}
-                  disabled={actionDisabled}
-                  onClick={() => handleSameSdkSelect(item.id)}
-                  title={item.title ?? item.id}
-                >
-                  <span class="quick-sdk-model-item-text">
-                    {currentModel === item.id ? '● ' : '○ '}{item.label ?? item.id}
-                  </span>
-                </button>
-              ))
-            ) : (
-              <div class="quick-sdk-empty-row">{t('session.quickSwitch.noModelsCurrent')}</div>
-            )
+            <>
+              {renderDynamicModelStatus(
+                sameSdkModelsLoading,
+                sameSdkModelsError,
+                t('session.quickSwitch.loadingModels'),
+              )}
+              {sameSdkItems.length > 0 ? (
+                sameSdkItems.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-pressed={currentModel === item.id}
+                    class={`menu-item quick-sdk-model-item${currentModel === item.id ? ' menu-item-active' : ''}`}
+                    disabled={actionDisabled}
+                    onClick={() => handleSameSdkSelect(item.id)}
+                    title={item.title ?? item.id}
+                  >
+                    <span class="quick-sdk-model-item-text">
+                      {currentModel === item.id ? '● ' : '○ '}{item.label ?? item.id}
+                    </span>
+                  </button>
+                ))
+              ) : (
+                <div class="quick-sdk-empty-row">{t('session.quickSwitch.noModelsCurrent')}</div>
+              )}
+            </>
           ) : isCodexPresetIncompatible ? (
             <div role="alert" class="cc-preset-alert" style={{ margin: '6px 8px' }}>
               {t('ccPreset.codexChatIncompatible')}
@@ -641,6 +745,8 @@ export function QuickSdkModelMenu({
                 effectivePreset={effectivePreviewPreset}
                 effectivePresetEntry={matchedPreviewPreset}
                 switching={actionDisabled}
+                refreshNonce={crossSdkRefreshNonce}
+                onDynamicStateChange={setCrossSdkDynamicState}
                 onSelectCrossModel={(modelId) => void handleCrossSdkSwitch(previewSdk, modelId, effectivePreviewPreset)}
               />
             )

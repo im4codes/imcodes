@@ -5801,6 +5801,12 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     activeSession?.name,
     serverId,
   );
+  const sameSdkRefreshProps = {
+    canRefreshSameSdkModels: Boolean(dynamicModelsAgentType),
+    sameSdkModelsLoading: dynamicTransportModels.loading,
+    sameSdkModelsError: dynamicTransportModels.error,
+    onRefreshSameSdkModels: dynamicTransportModels.refresh,
+  };
   const genericTransportModelSuggestions: readonly string[] = useMemo(() => {
     if (dynamicTransportModels.models.length > 0) {
       const dynamicModelIds = dynamicTransportModels.models.map((m) => m.id);
@@ -5894,15 +5900,19 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     ? claudeSessionModel
     : null;
   const displayedClaudeModel = claudePinnedModel ?? model;
-  const claudeModelSuggestions = activeSession?.agentType === 'claude-code-sdk'
-    && activeSession.ccPreset
-    ? mergeModelSuggestions(
+  const claudeModelSuggestions = useMemo(() => {
+    const dynamicIds = dynamicTransportModels.models.map((candidate) => candidate.id);
+    if (activeSession?.agentType === 'claude-code-sdk' && activeSession.ccPreset) {
+      return mergeModelSuggestions(
         claudePinnedModel ? [claudePinnedModel] : [],
-        dynamicTransportModels.models.map((candidate) => candidate.id),
-      )
-    : claudePinnedModel
-      ? [claudePinnedModel]
+        dynamicIds,
+      );
+    }
+    if (claudePinnedModel) return [claudePinnedModel];
+    return dynamicIds.length > 0 && activeSession?.agentType === 'claude-code-sdk'
+      ? mergeModelSuggestions(CLAUDE_CODE_MODEL_IDS, dynamicIds)
       : CLAUDE_CODE_MODEL_IDS;
+  }, [activeSession?.agentType, activeSession?.ccPreset, claudePinnedModel, dynamicTransportModels.models]);
   const qwenCompatibleApiSession = activeSession?.agentType === 'qwen'
     && (!!activeSession?.ccPreset || activeSession?.qwenAuthType === QWEN_AUTH_TYPES.API_KEY);
   const selectedDynamicModel = useMemo(
@@ -5949,20 +5959,24 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
   const qwenChoices = useMemo(() => {
     const known = getKnownQwenModelOptions(activeSession?.qwenAuthType);
     const shouldTrustKnownOnly = qwenTier === QWEN_AUTH_TIERS.FREE || qwenTier === QWEN_AUTH_TIERS.PAID;
-    const ids = shouldTrustKnownOnly
+    const dynamicIds = shouldTrustKnownOnly
+      ? []
+      : dynamicTransportModels.models.map((model) => model.id);
+    const baseIds = shouldTrustKnownOnly
       ? known.map((model) => model.id)
       : activeSession?.qwenAvailableModels?.length
         ? [...activeSession.qwenAvailableModels]
         : activeSession?.qwenModel
           ? [activeSession.qwenModel]
           : known.map((model) => model.id);
+    const ids = [...mergeModelSuggestions(baseIds, dynamicIds)];
     if (detectedModel && !ids.includes(detectedModel)) ids.unshift(detectedModel);
     if (qwenModel && !ids.includes(qwenModel)) ids.unshift(qwenModel);
     return ids.map((id) => ({
       id,
       description: known.find((model) => model.id === id)?.description ?? getKnownQwenModelDescription(id),
     }));
-  }, [activeSession?.qwenAuthType, activeSession?.qwenAvailableModels, detectedModel, qwenModel, qwenTier]);
+  }, [activeSession?.qwenAuthType, activeSession?.qwenAvailableModels, activeSession?.qwenModel, detectedModel, dynamicTransportModels.models, qwenModel, qwenTier]);
   const availableModelSuggestions: readonly string[] = isClaudeCode
     ? claudeModelSuggestions
     : isCodex
@@ -15300,6 +15314,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   label: m.charAt(0).toUpperCase() + m.slice(1),
                 }))}
                 onSelectSameSdkModel={(m) => handleModelSelect(m as ModelChoice)}
+                {...sameSdkRefreshProps}
                 onClose={() => setModelOpen(false)}
                 onAfterAction={onAfterAction}
                 onSessionSaved={onSessionSaved}
@@ -15343,6 +15358,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 currentModel={displayedCodexModel}
                 sameSdkItems={codexModelSuggestions.map((m) => ({ id: m }))}
                 onSelectSameSdkModel={(m) => handleCodexModelSelect(m as CodexModelChoice)}
+                {...sameSdkRefreshProps}
                 onClose={() => setModelOpen(false)}
                 onAfterAction={onAfterAction}
                 onSessionSaved={onSessionSaved}
@@ -15400,6 +15416,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                   title: m.description || m.id,
                 }))}
                 onSelectSameSdkModel={(m) => handleQwenModelSelect(m as QwenModelChoice)}
+                {...sameSdkRefreshProps}
                 onClose={() => setModelOpen(false)}
                 onAfterAction={onAfterAction}
                 onSessionSaved={onSessionSaved}
@@ -15441,6 +15458,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 currentModel={genericTransportModel}
                 sameSdkItems={genericTransportModelSuggestions.map((m) => ({ id: m }))}
                 onSelectSameSdkModel={handleGenericTransportModelSelect}
+                {...sameSdkRefreshProps}
                 onClose={() => setModelOpen(false)}
                 onAfterAction={onAfterAction}
                 onSessionSaved={onSessionSaved}
@@ -15489,6 +15507,7 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
                 currentModel={genericTransportModel}
                 sameSdkItems={genericTransportModel ? [{ id: genericTransportModel }] : []}
                 onSelectSameSdkModel={() => setModelOpen(false)}
+                {...sameSdkRefreshProps}
                 onClose={() => setModelOpen(false)}
                 onAfterAction={onAfterAction}
                 onSessionSaved={onSessionSaved}

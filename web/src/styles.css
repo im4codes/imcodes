@@ -2695,6 +2695,57 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   border: 1px solid rgba(52, 211, 153, 0.32);
   white-space: nowrap;
 }
+.quick-sdk-col-header-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  min-width: 0;
+  max-width: 64%;
+  flex-shrink: 1;
+}
+.quick-sdk-col-header-actions .quick-sdk-handoff-badge {
+  max-width: 100%;
+}
+.quick-sdk-refresh-btn {
+  flex-shrink: 0;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.07);
+  color: #cbd5e1;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.quick-sdk-refresh-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.30);
+  color: #f8fafc;
+}
+.quick-sdk-refresh-btn:focus-visible {
+  outline: none;
+  border-color: rgba(56, 189, 248, 0.72);
+}
+.quick-sdk-refresh-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.quick-sdk-refresh-btn.is-loading .quick-sdk-refresh-icon {
+  animation: quick-sdk-refresh-spin 0.75s linear infinite;
+}
+@keyframes quick-sdk-refresh-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
 .quick-sdk-preset-bar {
   flex-shrink: 0;
   display: flex;
@@ -2890,6 +2941,17 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   font-size: 11px;
   color: #94a3b8;
   line-height: 1.35;
+}
+.quick-sdk-error-row {
+  margin: 4px 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  background: rgba(127, 29, 29, 0.28);
+  font-size: 11px;
+  color: #fca5a5;
+  line-height: 1.35;
+  word-break: break-word;
 }
 @media (max-width: 640px) {
   .menu-dropdown-models:has(.quick-sdk-model-split) {

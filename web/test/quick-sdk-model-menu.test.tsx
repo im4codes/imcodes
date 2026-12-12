@@ -41,6 +41,7 @@ vi.mock('../src/agy-model-preference.js', async (importOriginal) => {
 });
 
 import { SessionControls } from '../src/components/SessionControls.js';
+import { QuickSdkModelMenu } from '../src/components/QuickSdkModelMenu.js';
 import {
   filterQuickSdkGroupsByok,
   getQuickSwitchableSdkGroups,
@@ -1501,5 +1502,388 @@ describe('QuickSdkModelMenu inside SessionControls', () => {
       expect(container.textContent).toContain('ccPreset.codexChatIncompatible');
       expect(container.textContent).not.toContain('session.quickSwitch.switchFailed');
     });
+  });
+
+  it('refreshes same-SDK dynamic models via transport.list_models(force: true) for claude-code-sdk and codex-sdk without BYOK', async () => {
+    const { container, ws } = renderSessionControls({
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-sonnet-4-5',
+    });
+    // Settle initial mount probe from useTransportModels
+    const initClaudeReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'claude-code-sdk')?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: initClaudeReq.requestId,
+      agentType: 'claude-code-sdk',
+      models: [{ id: 'claude-sonnet-4-5' }],
+    });
+
+    fireEvent.click(container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    // Settle any refreshDynamic probe kicked off when opening the menu
+    await waitFor(() => {
+      const openReq = ws.send.mock.calls
+        .filter((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'claude-code-sdk')
+        .at(-1)?.[0];
+      if (openReq && openReq.requestId !== initClaudeReq.requestId) {
+        ws.emitMessage({
+          type: TRANSPORT_MSG.MODELS_RESPONSE,
+          requestId: openReq.requestId,
+          agentType: 'claude-code-sdk',
+          models: [{ id: 'claude-sonnet-4-5' }],
+        });
+      }
+      const btn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      expect(btn!.disabled).toBe(false);
+    });
+
+    const refreshBtn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement;
+    expect(refreshBtn.getAttribute('title')).toBe('session.quickSwitch.refreshModels');
+
+    ws.send.mockClear();
+    fireEvent.click(refreshBtn);
+
+    const forcedReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    expect(forcedReq).toMatchObject({
+      type: TRANSPORT_MSG.LIST_MODELS,
+      agentType: 'claude-code-sdk',
+      force: true,
+    });
+    expect(refreshBtn.disabled).toBe(true);
+    expect(refreshBtn.getAttribute('aria-busy')).toBe('true');
+    expect(document.body.querySelector('[data-testid="quick-sdk-loading"]')).not.toBeNull();
+
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: forcedReq.requestId,
+      agentType: 'claude-code-sdk',
+      models: [{ id: 'claude-opus-4-6' }],
+    });
+
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-loading"]')).toBeNull();
+      expect(refreshBtn.disabled).toBe(false);
+      expect(document.body.textContent).toContain('Claude-opus-4-6');
+    });
+
+    cleanup();
+    const codexRender = renderSessionControls({
+      agentType: 'codex-sdk',
+      activeModel: 'gpt-5-codex',
+    });
+    const initCodexReq = await waitFor(() => {
+      const req = codexRender.ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'codex-sdk')?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    codexRender.ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: initCodexReq.requestId,
+      agentType: 'codex-sdk',
+      models: [{ id: 'gpt-5-codex' }],
+    });
+
+    fireEvent.click(codexRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    await waitFor(() => {
+      const openReq = codexRender.ws.send.mock.calls
+        .filter((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'codex-sdk')
+        .at(-1)?.[0];
+      if (openReq && openReq.requestId !== initCodexReq.requestId) {
+        codexRender.ws.emitMessage({
+          type: TRANSPORT_MSG.MODELS_RESPONSE,
+          requestId: openReq.requestId,
+          agentType: 'codex-sdk',
+          models: [{ id: 'gpt-5-codex' }],
+        });
+      }
+      const btn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      expect(btn!.disabled).toBe(false);
+    });
+
+    const codexRefreshBtn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement;
+    codexRender.ws.send.mockClear();
+    fireEvent.click(codexRefreshBtn);
+
+    const codexReq = await waitFor(() => {
+      const req = codexRender.ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    expect(codexReq).toMatchObject({ agentType: 'codex-sdk', force: true });
+    codexRender.ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: codexReq.requestId,
+      agentType: 'codex-sdk',
+      models: [{ id: 'gpt-5.4-codex' }],
+    });
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('gpt-5.4-codex');
+    });
+  });
+
+  it('refreshes same-SDK BYOK models for claude-code-sdk and BYO qwen without relaunching', async () => {
+    const { container, ws } = renderSessionControls({
+      agentType: 'claude-code-sdk',
+      ccPreset: 'MiniMax',
+      activeModel: 'MiniMax-M2.7',
+    });
+    const initPresetReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.ccPreset === 'MiniMax')?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: initPresetReq.requestId,
+      agentType: 'claude-code-sdk',
+      ccPreset: 'MiniMax',
+      models: [{ id: 'MiniMax-M2.7' }],
+    });
+
+    fireEvent.click(container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    await waitFor(() => {
+      const openReq = ws.send.mock.calls
+        .filter((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.ccPreset === 'MiniMax')
+        .at(-1)?.[0];
+      if (openReq && openReq.requestId !== initPresetReq.requestId) {
+        ws.emitMessage({
+          type: TRANSPORT_MSG.MODELS_RESPONSE,
+          requestId: openReq.requestId,
+          agentType: 'claude-code-sdk',
+          ccPreset: 'MiniMax',
+          models: [{ id: 'MiniMax-M2.7' }],
+        });
+      }
+      const btn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      expect(btn!.disabled).toBe(false);
+    });
+
+    const refreshBtn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement;
+    ws.send.mockClear();
+    fireEvent.click(refreshBtn);
+
+    const forcedReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    expect(forcedReq).toMatchObject({
+      agentType: 'claude-code-sdk',
+      ccPreset: 'MiniMax',
+      force: true,
+    });
+
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: forcedReq.requestId,
+      agentType: 'claude-code-sdk',
+      ccPreset: 'MiniMax',
+      models: [{ id: 'MiniMax-M3-Ultra' }],
+    });
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('MiniMax-M3-Ultra');
+    });
+    expect(mockApi.patchSession).not.toHaveBeenCalled();
+
+    cleanup();
+    const qwenRender = renderSessionControls({
+      agentType: 'qwen',
+      qwenAuthType: 'openai',
+      qwenModel: 'qwen3-coder-plus',
+    });
+    const initQwenReq = await waitFor(() => {
+      const req = qwenRender.ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'qwen')?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    qwenRender.ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: initQwenReq.requestId,
+      agentType: 'qwen',
+      models: [{ id: 'qwen3-coder-plus' }],
+    });
+
+    fireEvent.click(qwenRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    const qwenRefreshBtn = await waitFor(() => {
+      const btn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      expect(btn!.disabled).toBe(false);
+      return btn!;
+    });
+    qwenRender.ws.send.mockClear();
+    fireEvent.click(qwenRefreshBtn);
+
+    const qwenReq = await waitFor(() => {
+      const req = qwenRender.ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    expect(qwenReq).toMatchObject({ agentType: 'qwen', force: true });
+
+    qwenRender.ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: qwenReq.requestId,
+      agentType: 'qwen',
+      models: [{ id: 'qwen3-max-custom' }],
+    });
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain('qwen3-max-custom');
+    });
+  });
+
+  it('refreshes cross-SDK preview and shows non-blocking error banner while keeping default switch usable', async () => {
+    const { container, ws } = renderSessionControls({
+      agentType: 'claude-code-sdk',
+      activeModel: 'claude-sonnet-4-5',
+    });
+    fireEvent.click(container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+
+    const codexSdkBtn = await waitFor(() => {
+      const btn = document.body.querySelector('[data-sdk-id="codex-sdk"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+    fireEvent.click(codexSdkBtn);
+
+    await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.agentType === 'codex-sdk')?.[0];
+      expect(req).toBeDefined();
+      ws.emitMessage({
+        type: TRANSPORT_MSG.MODELS_RESPONSE,
+        requestId: req.requestId,
+        agentType: 'codex-sdk',
+        models: [{ id: 'gpt-5.3-codex' }],
+      });
+    });
+
+    const refreshBtn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement;
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+
+    ws.send.mockClear();
+    fireEvent.click(refreshBtn);
+
+    const forcedReq = await waitFor(() => {
+      const req = ws.send.mock.calls.find((call: any[]) => call[0]?.type === TRANSPORT_MSG.LIST_MODELS && call[0]?.force === true)?.[0];
+      expect(req).toBeDefined();
+      return req;
+    });
+    expect(forcedReq).toMatchObject({ agentType: 'codex-sdk', force: true });
+
+    ws.emitMessage({
+      type: TRANSPORT_MSG.MODELS_RESPONSE,
+      requestId: forcedReq.requestId,
+      agentType: 'codex-sdk',
+      models: [],
+      error: 'Upstream timeout',
+    });
+
+    await waitFor(() => {
+      const errBanner = document.body.querySelector('[data-testid="quick-sdk-model-error"]');
+      expect(errBanner?.textContent).toBe('Upstream timeout');
+    });
+    const defaultSwitchBtn = document.body.querySelector('[data-testid="quick-sdk-default-switch"]') as HTMLButtonElement;
+    expect(defaultSwitchBtn.disabled).toBe(false);
+
+    // Switching preview to another SDK clears stale error banner immediately
+    fireEvent.click(document.body.querySelector('[data-sdk-id="opencode-sdk"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-testid="quick-sdk-model-error"]')).toBeNull();
+    });
+  });
+
+  it('renders disabled refresh button with explanatory tooltips for static SDKs, incompatible presets, and offline sockets', async () => {
+    // Static-only SDK (qoder-sdk)
+    const staticRender = renderSessionControls({
+      agentType: 'qoder-sdk',
+      activeModel: 'qoder-default',
+    });
+    fireEvent.click(staticRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    const staticRefresh = await waitFor(() => {
+      const btn = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+    expect(staticRefresh.disabled).toBe(true);
+    expect(staticRefresh.getAttribute('title')).toBe('session.quickSwitch.refreshModelsUnsupported');
+
+    cleanup();
+
+    // Offline ws disables refresh with offline tooltip
+    const offlineWs = makeWs();
+    offlineWs.connected = false;
+    const offlineRender = render(
+      <QuickSdkModelMenu
+        ws={offlineWs}
+        activeSession={{
+          name: 'deck_app_brain',
+          project: 'app',
+          role: 'brain',
+          state: 'idle',
+          projectDir: '/work/app',
+          agentType: 'claude-code-sdk',
+          activeModel: 'claude-sonnet-4-5',
+        } as never}
+        serverId="srv1"
+        modelOpen={true}
+        splitAllowed={true}
+        currentSdk="claude-code-sdk"
+        currentModel="claude-sonnet-4-5"
+        sameSdkItems={[{ id: 'sonnet', label: 'Sonnet' }]}
+        canRefreshSameSdkModels={true}
+        onRefreshSameSdkModels={vi.fn()}
+        onSelectSameSdkModel={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    const offlineRefresh = await waitFor(() => {
+      const btn = offlineRender.container.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement | null;
+      expect(btn).not.toBeNull();
+      return btn!;
+    });
+    expect(offlineRefresh.disabled).toBe(true);
+    expect(offlineRefresh.getAttribute('title')).toBe('session.quickSwitch.refreshModelsOffline');
+
+    cleanup();
+
+    // Codex chat preset incompatibility disables refresh
+    const incompatRender = renderSessionControls({
+      agentType: 'claude-code-sdk',
+      ccPreset: 'ChatPreset',
+      activeModel: 'deepseek-chat',
+    });
+    fireEvent.click(incompatRender.container.querySelector('[data-testid="session-model-trigger"]') as HTMLButtonElement);
+    const listReq = incompatRender.ws.send.mock.calls.filter((call: any[]) => call[0]?.type === CC_PRESET_MSG.LIST).at(-1)![0];
+    incompatRender.ws.emitMessage({
+      type: CC_PRESET_MSG.LIST_RESPONSE,
+      requestId: listReq.requestId,
+      presets: [
+        { name: 'ChatPreset', authType: 'openai', wireApi: 'chat', env: { OPENAI_BASE_URL: 'https://chat.example/v1' }, availableModels: [{ id: 'deepseek-chat' }] },
+      ],
+    });
+    const presetSelect = await waitFor(() => {
+      const sel = document.body.querySelector('[data-testid="quick-sdk-preset-select"]') as HTMLSelectElement | null;
+      expect(sel).not.toBeNull();
+      return sel!;
+    });
+    fireEvent.change(presetSelect, { target: { value: 'ChatPreset' } });
+    fireEvent.click(document.body.querySelector('[data-sdk-id="codex-sdk"]') as HTMLButtonElement);
+    await waitFor(() => {
+      expect(document.body.querySelector('[role="alert"]')?.textContent).toBe('ccPreset.codexChatIncompatible');
+    });
+    const incompatRefresh = document.body.querySelector('[data-testid="quick-sdk-refresh-models"]') as HTMLButtonElement;
+    expect(incompatRefresh.disabled).toBe(true);
+    expect(incompatRefresh.getAttribute('title')).toBe('session.quickSwitch.refreshModelsUnsupported');
   });
 });

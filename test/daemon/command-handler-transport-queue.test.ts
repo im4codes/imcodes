@@ -5024,6 +5024,74 @@ describe('handleWebCommand transport queue behavior', () => {
     }));
   });
 
+  it('handles forced transport.list_models cleanly for qwen, pi, and deepseek-harness without Unsupported agentType errors', async () => {
+    // qwen connected provider without listModels falls back to passive model list cleanly
+    getProviderMock.mockImplementation((agentType: string) => (agentType === 'qwen' ? {} : undefined));
+    handleWebCommand({ type: 'transport.list_models', agentType: 'qwen', requestId: 'qwen-forced', force: true }, serverLink as any);
+    handleWebCommand({ type: 'transport.list_models', agentType: 'pi', requestId: 'pi-forced-offline', force: true }, serverLink as any);
+    handleWebCommand({ type: 'transport.list_models', agentType: 'deepseek-harness', requestId: 'dsh-forced-offline', force: true }, serverLink as any);
+
+    await waitForAsync(() => (
+      ['qwen-forced', 'pi-forced-offline', 'dsh-forced-offline'].every((reqId) => (
+        serverLink.send.mock.calls.some((call) => (call[0] as Record<string, unknown>).requestId === reqId)
+      ))
+    ));
+
+    for (const [reqId, expectedAgent] of [
+      ['qwen-forced', 'qwen'],
+      ['pi-forced-offline', 'pi'],
+      ['dsh-forced-offline', 'deepseek-harness'],
+    ] as const) {
+      const resp = serverLink.send.mock.calls.find((call) => (call[0] as Record<string, unknown>).requestId === reqId)?.[0] as Record<string, unknown>;
+      expect(resp).toMatchObject({
+        type: 'transport.models_response',
+        agentType: expectedAgent,
+        requestId: reqId,
+      });
+      expect(resp.error).toBeUndefined();
+      expect(Array.isArray(resp.models)).toBe(true);
+    }
+  });
+
+  it('uses live listModels(true) for connected pi and deepseek-harness on forced transport.list_models', async () => {
+    // Connected pi & deepseek-harness providers use live listModels(true)
+    const piListModels = vi.fn().mockResolvedValue({ models: [{ id: 'pi-live-1' }] });
+    const dshListModels = vi.fn().mockResolvedValue({ models: [{ id: 'deepseek/deepseek-reasoner' }] });
+    getProviderMock.mockImplementation((agentType: string) => {
+      if (agentType === 'pi') return { listModels: piListModels };
+      if (agentType === 'deepseek-harness') return { listModels: dshListModels };
+      return undefined;
+    });
+    handleWebCommand({ type: 'transport.list_models', agentType: 'pi', requestId: 'pi-forced-live', force: true }, serverLink as any);
+    handleWebCommand({ type: 'transport.list_models', agentType: 'deepseek-harness', requestId: 'dsh-forced-live', force: true }, serverLink as any);
+
+    await waitForAsync(() => (
+      ['pi-forced-live', 'dsh-forced-live'].every((reqId) => (
+        serverLink.send.mock.calls.some((call) => (call[0] as Record<string, unknown>).requestId === reqId)
+      ))
+    ));
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'transport.models_response',
+      agentType: 'deepseek-harness',
+      requestId: 'dsh-forced-live',
+      models: [{ id: 'deepseek/deepseek-reasoner' }],
+    }));
+    expect(piListModels).toHaveBeenCalledWith(true);
+    expect(dshListModels).toHaveBeenCalledWith(true);
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'transport.models_response',
+      agentType: 'pi',
+      requestId: 'pi-forced-live',
+      models: [{ id: 'pi-live-1' }],
+    }));
+    expect(serverLink.send).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'transport.models_response',
+      agentType: 'deepseek-harness',
+      requestId: 'dsh-forced-live',
+      models: [{ id: 'deepseek/deepseek-reasoner' }],
+    }));
+  });
+
   it('coalesces concurrent transport.list_models requests for the same agent/provider and preserves request ids', async () => {
     let resolveModels!: (value: { models: Array<{ id: string }> }) => void;
     const listModels = vi.fn(() => new Promise((resolve) => {
