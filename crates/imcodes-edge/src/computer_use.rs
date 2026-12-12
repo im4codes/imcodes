@@ -1699,6 +1699,7 @@ fn spawn_pipe_capture_task<R: AsyncRead + Unpin + Send + 'static>(
     (AbortJoinOnDrop(Some(jh)), shared)
 }
 
+#[cfg(not(windows))]
 fn spawn_empty_pipe_capture<R: AsyncRead + Unpin + Send + 'static>(
     reader: Option<R>,
     limit: usize,
@@ -1930,13 +1931,13 @@ async fn execute_shell_in_active_desktop(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
-        if windows_session::is_service_process() {
-            let connect_rem = remaining_until(deadline);
-            let spawned = tokio::select! {
-                _ = wait_cancel_changed(&mut cancel_rx) => {
-                    return ComputerUseResultPayload::failure("authority_revoked", false);
-                }
-                res = windows_session::spawn_piped_in_active_user_session(
+        let connect_rem = remaining_until(deadline);
+        let spawned = tokio::select! {
+            _ = wait_cancel_changed(&mut cancel_rx) => {
+                return ComputerUseResultPayload::failure("authority_revoked", false);
+            }
+            res = if windows_session::is_service_process() {
+                futures_util::future::Either::Left(windows_session::spawn_piped_in_active_user_session(
                     &exe_path,
                     &cmd_args,
                     raw_suffix.as_deref(),
@@ -1945,148 +1946,87 @@ async fn execute_shell_in_active_desktop(
                     false,
                     &extra_refs,
                     connect_rem,
-                ) => res,
-            };
-            match spawned {
-                Ok(proc_info) => {
-                    let (out_task, out_buf) = spawn_pipe_capture_task(
-                        proc_info.stdout,
-                        SHELL_SESSION1_OUTPUT_MAX_BYTES,
-                    );
-                    let (err_task, err_buf) = spawn_pipe_capture_task(
-                        proc_info.stderr,
-                        SHELL_SESSION1_OUTPUT_MAX_BYTES,
-                    );
-                    let mut ctl_reader = proc_info.ctl;
-
-                    let mut timed_out = false;
-                    let mut cancelled = false;
-                    let mut proxy_err: Option<String> = None;
-                    let exit_code = tokio::select! {
-                        res = windows_session::read_cu_proxy_exit_frame(&mut ctl_reader, deadline) => {
-                            match res {
-                                Ok(code) => Some(code),
-                                Err((err, is_to)) => {
-                                    timed_out = is_to;
-                                    if !is_to {
-                                        proxy_err = Some(err);
-                                    }
-                                    None
-                                }
-                            }
-                        }
-                        _ = wait_cancel_changed(&mut cancel_rx) => {
-                            cancelled = true;
-                            None
-                        }
-                    };
-                    if timed_out || cancelled {
-                        drop(ctl_reader);
-                        proc_info.process.terminate();
-                        finish_pipe_pair_until(out_task, err_task, deadline).await;
-                    } else {
-                        let drain_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
-                        finish_pipe_pair_until(out_task, err_task, drain_deadline).await;
-                    }
-                    let (out_bytes, out_trunc) = take_pipe_buffer(&out_buf);
-                    let (err_bytes, err_trunc) = take_pipe_buffer(&err_buf);
-                    let truncated = out_trunc || err_trunc;
-                    let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
-                    let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
-                    let err_str = if cancelled {
-                        Some("authority_revoked".to_string())
-                    } else if timed_out {
-                        Some("shell_session1_timeout".to_string())
-                    } else {
-                        proxy_err
-                    };
-                    return format_shell_result(
-                        exit_code,
-                        stdout,
-                        stderr,
-                        timed_out,
-                        truncated,
-                        err_str.as_deref(),
-                    );
-                }
-                Err(err) => {
-                    let is_to = err.contains("timeout");
-                    return format_shell_result(None, String::new(), String::new(), is_to, false, Some(&err));
-                }
-            }
-        }
-
-        let proc_info = tokio::select! {
-            _ = wait_cancel_changed(&mut cancel_rx) => {
-                return format_shell_result(None, String::new(), String::new(), false, false, Some("authority_revoked"));
-            }
-            res = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                windows_session::spawn_current_session_with_job(
+                ))
+            } else {
+                futures_util::future::Either::Right(windows_session::spawn_piped_in_current_session(
                     &exe_path,
                     &cmd_args,
                     raw_suffix.as_deref(),
                     cwd_buf.as_deref(),
                     true,
                     false,
-                    true,
-                    true,
                     &extra_refs,
-                ),
-            ) => match res {
-                Ok(Ok(p)) => p,
-                Ok(Err(err)) => {
-                    return format_shell_result(None, String::new(), String::new(), false, false, Some(&err));
-                }
-                Err(_) => {
-                    return format_shell_result(None, String::new(), String::new(), true, false, Some("shell_session1_timeout"));
-                }
-            }
+                    connect_rem,
+                ))
+            } => res,
         };
+        match spawned {
+            Ok(proc_info) => {
+                let (out_task, out_buf) = spawn_pipe_capture_task(
+                    proc_info.stdout,
+                    SHELL_SESSION1_OUTPUT_MAX_BYTES,
+                );
+                let (err_task, err_buf) = spawn_pipe_capture_task(
+                    proc_info.stderr,
+                    SHELL_SESSION1_OUTPUT_MAX_BYTES,
+                );
+                let mut ctl_reader = proc_info.ctl;
 
-        let (out_task, out_buf) =
-            spawn_empty_pipe_capture(proc_info.stdout, SHELL_SESSION1_OUTPUT_MAX_BYTES);
-        let (err_task, err_buf) =
-            spawn_empty_pipe_capture(proc_info.stderr, SHELL_SESSION1_OUTPUT_MAX_BYTES);
-
-        let mut timed_out = false;
-        let mut cancelled = false;
-        let exit_code = tokio::select! {
-            res = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                proc_info.process.wait_exit_async(),
-            ) => match res {
-                Ok(code) => code,
-                Err(_) => {
-                    timed_out = true;
-                    None
+                let mut timed_out = false;
+                let mut cancelled = false;
+                let mut proxy_err: Option<String> = None;
+                let exit_code = tokio::select! {
+                    res = windows_session::read_cu_proxy_exit_frame(&mut ctl_reader, deadline) => {
+                        match res {
+                            Ok(code) => Some(code),
+                            Err((err, is_to)) => {
+                                timed_out = is_to;
+                                if !is_to {
+                                    proxy_err = Some(err);
+                                }
+                                None
+                            }
+                        }
+                    }
+                    _ = wait_cancel_changed(&mut cancel_rx) => {
+                        cancelled = true;
+                        None
+                    }
+                };
+                if timed_out || cancelled {
+                    drop(ctl_reader);
+                    proc_info.process.terminate();
+                    finish_pipe_pair_until(out_task, err_task, deadline).await;
+                } else {
+                    let drain_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
+                    finish_pipe_pair_until(out_task, err_task, drain_deadline).await;
                 }
-            },
-            _ = wait_cancel_changed(&mut cancel_rx) => {
-                cancelled = true;
-                None
+                let (out_bytes, out_trunc) = take_pipe_buffer(&out_buf);
+                let (err_bytes, err_trunc) = take_pipe_buffer(&err_buf);
+                let truncated = out_trunc || err_trunc;
+                let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
+                let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
+                let err_str = if cancelled {
+                    Some("authority_revoked".to_string())
+                } else if timed_out {
+                    Some("shell_session1_timeout".to_string())
+                } else {
+                    proxy_err
+                };
+                return format_shell_result(
+                    exit_code,
+                    stdout,
+                    stderr,
+                    timed_out,
+                    truncated,
+                    err_str.as_deref(),
+                );
             }
-        };
-        if timed_out || cancelled {
-            proc_info.process.terminate();
-            finish_pipe_pair_until(out_task, err_task, deadline).await;
-        } else {
-            let drain_deadline = deadline.min(Instant::now() + Duration::from_millis(250));
-            finish_pipe_pair_until(out_task, err_task, drain_deadline).await;
+            Err(err) => {
+                let is_to = err.contains("timeout");
+                return format_shell_result(None, String::new(), String::new(), is_to, false, Some(&err));
+            }
         }
-        let (out_bytes, out_trunc) = take_pipe_buffer(&out_buf);
-        let (err_bytes, err_trunc) = take_pipe_buffer(&err_buf);
-        let truncated = out_trunc || err_trunc;
-        let stdout = String::from_utf8_lossy(&out_bytes).into_owned();
-        let stderr = String::from_utf8_lossy(&err_bytes).into_owned();
-        let err_str = if cancelled {
-            Some("authority_revoked")
-        } else if timed_out {
-            Some("shell_session1_timeout")
-        } else {
-            None
-        };
-        return format_shell_result(exit_code, stdout, stderr, timed_out, truncated, err_str);
     }
 
     #[cfg(not(windows))]
@@ -2553,6 +2493,8 @@ enum SpawnedBrowserHandle {
         pid: u32,
     },
     #[cfg(windows)]
+    TokioChild(tokio::process::Child),
+    #[cfg(windows)]
     ActiveUser(crate::remote_desktop::windows_session::ActiveUserProcessGuard),
 }
 
@@ -2562,6 +2504,11 @@ impl SpawnedBrowserHandle {
             #[cfg(not(windows))]
             Self::TokioChild { child, pid } => {
                 kill_unix_process_group(*pid);
+                let _ = child.start_kill();
+                let _ = child.try_wait();
+            }
+            #[cfg(windows)]
+            Self::TokioChild(child) => {
                 let _ = child.start_kill();
                 let _ = child.try_wait();
             }
@@ -3779,20 +3726,17 @@ async fn spawn_browser_process(
         let launch_args =
             build_browser_launch_args_for_display(user_data_dir, args, false, true, port);
         let hidden = explicit_headless == Some(true);
-        let spawned = windows_session::spawn_current_session_with_job(
-            browser_exe,
-            &launch_args,
-            None,
-            None,
-            hidden,
-            false,
-            false,
-            false,
-            &[],
-        )
-        .await
-        .map_err(|e| format!("browser_spawn_failed:{e}"))?;
-        Ok(SpawnedBrowserHandle::ActiveUser(spawned.process))
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = tokio::process::Command::new(browser_exe);
+        cmd.args(&launch_args)
+            .creation_flags(if hidden { CREATE_NO_WINDOW } else { 0 })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("browser_spawn_failed:{e}"))?;
+        Ok(SpawnedBrowserHandle::TokioChild(child))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -4569,7 +4513,6 @@ fn resolve_open_computer_use_binary(state_dir: Option<&Path>) -> Result<PathBuf,
 }
 
 enum OcuStdin {
-    #[cfg(not(windows))]
     Tokio(tokio::process::ChildStdin),
     #[cfg(windows)]
     ActiveUserPipe(tokio::net::windows::named_pipe::NamedPipeServer),
@@ -4581,6 +4524,8 @@ enum OcuProcessHandle {
         child: tokio::process::Child,
         pid: u32,
     },
+    #[cfg(windows)]
+    TokioChild(tokio::process::Child),
     #[cfg(windows)]
     ActiveUser {
         process: crate::remote_desktop::windows_session::ActiveUserProcessGuard,
@@ -4594,6 +4539,8 @@ impl OcuProcessHandle {
             #[cfg(not(windows))]
             Self::TokioChild { child, .. } => matches!(child.try_wait(), Ok(None)),
             #[cfg(windows)]
+            Self::TokioChild(child) => matches!(child.try_wait(), Ok(None)),
+            #[cfg(windows)]
             Self::ActiveUser { process, .. } => process.try_wait_exit().is_none(),
         }
     }
@@ -4603,6 +4550,11 @@ impl OcuProcessHandle {
             #[cfg(not(windows))]
             Self::TokioChild { child, pid } => {
                 kill_unix_process_group(*pid);
+                let _ = child.start_kill();
+                let _ = child.try_wait();
+            }
+            #[cfg(windows)]
+            Self::TokioChild(child) => {
                 let _ = child.start_kill();
                 let _ = child.try_wait();
             }
@@ -4764,39 +4716,28 @@ impl OcuMcpClient {
                 });
             }
 
-            let args = vec!["mcp".to_string()];
-            let spawned = tokio::select! {
-                _ = wait_cancel_changed(cancel_rx) => {
-                    return Err("authority_revoked".to_string());
-                }
-                res = tokio::time::timeout_at(
-                    tokio::time::Instant::from_std(deadline),
-                    windows_session::spawn_current_session_with_job(
-                        &binary,
-                        &args,
-                        None,
-                        None,
-                        true,
-                        true,
-                        true,
-                        false,
-                        &[("OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK", "1")],
-                    ),
-                ) => match res {
-                    Ok(Ok(s)) => s,
-                    Ok(Err(e)) => return Err(format!("open_computer_use_spawn_failed:{e}")),
-                    Err(_) => return Err("open_computer_use_mcp_timeout:spawn".to_string()),
-                },
-            };
-            let stdout_pipe = spawned
-                .stdout
-                .ok_or_else(|| "open_computer_use_mcp_stdout_missing".to_string())?;
-            let stdin_pipe = spawned
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut cmd = tokio::process::Command::new(&binary);
+            cmd.arg("mcp")
+                .env("OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK", "1")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("open_computer_use_spawn_failed:{e}"))?;
+            let stdin = child
                 .stdin
+                .take()
                 .ok_or_else(|| "open_computer_use_mcp_stdin_missing".to_string())?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "open_computer_use_mcp_stdout_missing".to_string())?;
             let (line_tx, line_rx) = mpsc::unbounded_channel();
             let reader_task = tokio::spawn(async move {
-                let mut lines = AsyncBufReader::new(stdout_pipe).lines();
+                let mut lines = AsyncBufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let trimmed = line.trim().to_string();
                     if !trimmed.is_empty() && line_tx.send(trimmed).is_err() {
@@ -4807,11 +4748,8 @@ impl OcuMcpClient {
             return Ok(Self {
                 binary,
                 owner_key,
-                process: OcuProcessHandle::ActiveUser {
-                    process: spawned.process,
-                    ctl: None,
-                },
-                stdin: OcuStdin::ActiveUserPipe(stdin_pipe),
+                process: OcuProcessHandle::TokioChild(child),
+                stdin: OcuStdin::Tokio(stdin),
                 line_rx,
                 next_id: 1,
                 _reader_task: reader_task,
@@ -4941,7 +4879,6 @@ impl OcuMcpClient {
         line.push('\n');
         let write_deadline = tokio::time::Instant::from_std(deadline);
         match &mut self.stdin {
-            #[cfg(not(windows))]
             OcuStdin::Tokio(s) => {
                 tokio::time::timeout_at(write_deadline, async {
                     s.write_all(line.as_bytes()).await?;
@@ -6571,13 +6508,41 @@ mod tests {
         assert_eq!(dev_picked, Ok(abs_unsigned));
     }
 
+    #[cfg(windows)]
+    const WIN_TIMEOUT_HELPER_PID_ENV: &str = "IMCODES_CU_WIN_TIMEOUT_HELPER_PID_FILE";
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_timeout_descendant_helper() {
+        let Ok(pid_file) = std::env::var(WIN_TIMEOUT_HELPER_PID_ENV) else {
+            return;
+        };
+        use std::io::Write as _;
+        std::env::remove_var(WIN_TIMEOUT_HELPER_PID_ENV);
+        let child = std::process::Command::new(crate::user_context::trusted_windows_cmd_path())
+            .args(["/d", "/c", "ping -n 20 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn descendant ping helper");
+        let self_pid = std::process::id();
+        let child_pid = child.id();
+        std::fs::write(&pid_file, format!("{self_pid} {child_pid}"))
+            .expect("write helper pids");
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "started").unwrap();
+        out.flush().unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
     #[tokio::test]
     async fn shell_timeout_enforces_deadline_even_with_inherited_pipe_descendant_or_saturated_semaphore() {
         let mgr = Arc::new(ComputerUseManager::new());
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
 
-        // 1. Subprocess spawns background descendant holding stdout open: must return near deadline, not 20s,
+        // 1. Subprocess spawns background descendant holding stdout open: must return near 1s, not 20s,
         // preserve live captured `started` output, and terminate the entire descendant tree (Job Object / PGID).
         #[cfg(windows)]
         let _win_pid_dir_guard = {
@@ -6592,22 +6557,19 @@ mod tests {
             DirCleanup(dir)
         };
         #[cfg(windows)]
-        let win_pid_path = _win_pid_dir_guard.0.join("bg.pid");
+        let win_pid_path = _win_pid_dir_guard.0.join("bg.pids");
         #[cfg(windows)]
         let pipe_desc_args = {
-            let pid_escaped = win_pid_path.to_string_lossy().replace('\'', "''");
-            let ps_cmd = format!(
-                "$psi = New-Object System.Diagnostics.ProcessStartInfo($env:ComSpec, '/c ping -n 20 127.0.0.1 >nul'); \
-                 $psi.UseShellExecute = $false; \
-                 $psi.CreateNoWindow = $true; \
-                 $p = [System.Diagnostics.Process]::Start($psi); \
-                 [System.IO.File]::WriteAllText('{pid_escaped}', [string]$p.Id); \
-                 [Console]::Out.WriteLine('started'); \
-                 [Console]::Out.Flush(); \
-                 Start-Sleep -Seconds 20"
-            );
+            let exe_path = std::env::current_exe().expect("current_exe");
+            let exe_str = exe_path.to_str().expect("utf8 current_exe");
+            let pid_str = win_pid_path.to_str().expect("utf8 pid file");
+            assert!(!exe_str.contains('"'), "unexpected quote in current_exe: {exe_str}");
+            assert!(!pid_str.contains('"'), "unexpected quote in pid path: {pid_str}");
             json!({
-                "command": ps_cmd
+                "shell": "cmd",
+                "command": format!(
+                    "set \"{WIN_TIMEOUT_HELPER_PID_ENV}={pid_str}\" && \"{exe_str}\" --exact computer_use::tests::windows_timeout_descendant_helper --nocapture"
+                )
             })
         };
         #[cfg(not(windows))]
@@ -6615,7 +6577,6 @@ mod tests {
             "command": "sleep 20 & echo started; sleep 20"
         });
 
-        let timeout_ms = if cfg!(windows) { 2000 } else { 1000 };
         let t0 = Instant::now();
         mgr.dispatch(
             json!({
@@ -6623,13 +6584,13 @@ mod tests {
                 "correlationId": "corr_shell_pipe_desc",
                 "tool": "shell_session1",
                 "arguments": pipe_desc_args,
-                "timeoutMs": timeout_ms,
+                "timeoutMs": 1000,
             }),
             out_tx.clone(),
             auth_rx.clone(),
         )
         .await;
-        let res = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+        let res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -6638,7 +6599,7 @@ mod tests {
         let text = res["content"][0]["text"].as_str().unwrap_or("");
         assert!(text.contains("started"), "live captured stdout must survive deadline abort: {res}");
         let max_elapsed = if cfg!(windows) {
-            Duration::from_millis(3200)
+            Duration::from_millis(1800)
         } else {
             Duration::from_millis(1450)
         };
@@ -6649,17 +6610,20 @@ mod tests {
         );
         #[cfg(windows)]
         {
-            let raw_pid = std::fs::read_to_string(&win_pid_path)
-                .expect("background descendant PID file must have been written before timeout");
-            let bg_pid: u32 = raw_pid
-                .trim()
-                .parse()
-                .expect("background descendant PID must be numeric");
-            assert!(bg_pid > 0);
-            assert!(
-                !crate::remote_desktop::windows_session::is_pid_alive(bg_pid),
-                "background descendant pid {bg_pid} survived Windows Job Object timeout kill"
-            );
+            let raw_pids = std::fs::read_to_string(&win_pid_path)
+                .expect("descendant PID file must have been written before timeout");
+            let pids: Vec<u32> = raw_pids
+                .split_whitespace()
+                .map(|s| s.parse::<u32>().expect("numeric helper pid"))
+                .collect();
+            assert_eq!(pids.len(), 2, "expected helper + descendant pid: {raw_pids:?}");
+            for pid in pids {
+                assert!(pid > 0);
+                assert!(
+                    !crate::remote_desktop::windows_session::is_pid_alive(pid),
+                    "descendant pid {pid} survived Windows Job Object timeout kill"
+                );
+            }
         }
 
         // 2. Saturated semaphore + 1000ms timeout must fail at deadline rather than stalling forever.

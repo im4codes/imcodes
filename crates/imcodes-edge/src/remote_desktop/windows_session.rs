@@ -773,9 +773,9 @@ mod win32 {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+    use tokio::io::{AsyncWriteExt, BufReader as AsyncBufReader};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use uuid::Uuid;
 
@@ -790,6 +790,7 @@ mod win32 {
     type PVOID = *mut c_void;
 
     const TOKEN_ALL_ACCESS: DWORD = 0x000F_01FF;
+    const TOKEN_QUERY: DWORD = 0x0008;
     const SECURITY_IMPERSONATION: i32 = 2;
     const TOKEN_PRIMARY: i32 = 1;
     const TOKEN_USER_CLASS: i32 = 1;
@@ -797,12 +798,13 @@ mod win32 {
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
     const CREATE_SUSPENDED: DWORD = 0x0000_0004;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+    const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
     const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
     const SW_HIDE: WORD = 0;
     const SW_SHOWNORMAL: WORD = 1;
     const INFINITE: DWORD = 0xFFFF_FFFF;
-    #[allow(dead_code)]
     const WAIT_TIMEOUT: DWORD = 0x0000_0102;
     const SDDL_REVISION_1: DWORD = 1;
     const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
@@ -811,7 +813,6 @@ mod win32 {
     const FILE_SHARE_READ: DWORD = 0x0000_0001;
     const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
     const OPEN_EXISTING: DWORD = 3;
-    const DUPLICATE_SAME_ACCESS: DWORD = 0x0000_0002;
     #[cfg(test)]
     const SYNCHRONIZE: DWORD = 0x0010_0000;
     #[cfg(test)]
@@ -819,8 +820,8 @@ mod win32 {
     const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
-
-    static CURRENT_SESSION_SPAWN_LOCK: Mutex<()> = Mutex::new(());
+    #[cfg(test)]
+    const CU_SESSION_PROXY_TEST_PIPE_ENV: &str = "IMCODES_CU_SESSION_PROXY_TEST_PIPE";
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -859,6 +860,13 @@ mod win32 {
         hStdInput: HANDLE,
         hStdOutput: HANDLE,
         hStdError: HANDLE,
+    }
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW,
+        lpAttributeList: LPVOID,
     }
 
     #[repr(C)]
@@ -945,15 +953,22 @@ mod win32 {
         fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
         fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) -> BOOL;
         fn ResumeThread(hThread: HANDLE) -> DWORD;
-        fn DuplicateHandle(
-            hSourceProcessHandle: HANDLE,
-            hSourceHandle: HANDLE,
-            hTargetProcessHandle: HANDLE,
-            lpTargetHandle: *mut HANDLE,
-            dwDesiredAccess: DWORD,
-            bInheritHandle: BOOL,
-            dwOptions: DWORD,
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: DWORD,
+            dw_flags: DWORD,
+            lp_size: *mut usize,
         ) -> BOOL;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: DWORD,
+            attribute: usize,
+            lp_value: *const c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> BOOL;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
         #[cfg(test)]
         fn OpenProcess(
             dwDesiredAccess: DWORD,
@@ -1062,28 +1077,6 @@ mod win32 {
 
         fn as_raw(&self) -> HANDLE {
             self.0 as HANDLE
-        }
-
-        fn try_clone(&self) -> Option<Self> {
-            if self.0 == 0 {
-                return None;
-            }
-            let mut dup: HANDLE = ptr::null_mut();
-            let ok = unsafe {
-                DuplicateHandle(
-                    GetCurrentProcess(),
-                    self.as_raw(),
-                    GetCurrentProcess(),
-                    &mut dup,
-                    0,
-                    0,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            };
-            if ok == 0 {
-                return None;
-            }
-            Self::from_raw(dup)
         }
 
         pub fn terminate(&self) {
@@ -1779,19 +1772,74 @@ mod win32 {
         pub fn wait_exit(&self) -> Option<i32> {
             self.process.wait_exit()
         }
-
-        pub async fn wait_exit_async(&self) -> Option<i32> {
-            let dup = self.process.try_clone()?;
-            tokio::task::spawn_blocking(move || dup.wait_exit())
-                .await
-                .ok()
-                .flatten()
-        }
     }
 
     impl Drop for ActiveUserProcessGuard {
         fn drop(&mut self) {
             self.terminate();
+        }
+    }
+
+    struct ProcThreadAttrListGuard {
+        _buf: Vec<u64>,
+        ptr: LPVOID,
+        initialized: bool,
+    }
+
+    impl ProcThreadAttrListGuard {
+        fn new_for_handle_list(handles: &[HANDLE]) -> Result<Self, String> {
+            let mut size: usize = 0;
+            unsafe {
+                InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size);
+            }
+            if size == 0 {
+                return Err(format!(
+                    "init_proc_thread_attr_size_failed:{}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let mut buf = vec![0u64; size.div_ceil(std::mem::size_of::<u64>())];
+            let ptr = buf.as_mut_ptr().cast::<c_void>();
+            if unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut size) } == 0 {
+                return Err(format!(
+                    "init_proc_thread_attr_list_failed:{}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let guard = Self {
+                _buf: buf,
+                ptr,
+                initialized: true,
+            };
+            if unsafe {
+                UpdateProcThreadAttribute(
+                    guard.ptr,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    handles.as_ptr().cast::<c_void>(),
+                    std::mem::size_of_val(handles),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            } == 0
+            {
+                return Err(format!(
+                    "update_proc_thread_attr_list_failed:{}",
+                    io::Error::last_os_error()
+                ));
+            }
+            Ok(guard)
+        }
+    }
+
+    impl Drop for ProcThreadAttrListGuard {
+        fn drop(&mut self) {
+            if self.initialized && !self.ptr.is_null() {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.ptr);
+                }
+                self.initialized = false;
+            }
         }
     }
 
@@ -1833,6 +1881,22 @@ mod win32 {
         create_kill_on_close_job_for_raw_handle(proc_handle.as_raw())
     }
 
+    fn current_process_user_sid() -> Result<String, String> {
+        let mut raw_proc_token: HANDLE = ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_proc_token) };
+        if ok == 0 {
+            return Err(format!(
+                "open_process_token_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let proc_token = OwnedHandle::from_raw(raw_proc_token)
+            .ok_or_else(|| "open_process_token_null_handle".to_string())?;
+        let user_sid = extract_token_user_sid(&proc_token)?;
+        validate_user_sid_for_sddl(&user_sid)?;
+        Ok(user_sid)
+    }
+
     fn open_nul_sync(desired_access: DWORD, inheritable: bool) -> Result<std::fs::File, String> {
         let wide = to_wide_null("NUL");
         let sa = SECURITY_ATTRIBUTES {
@@ -1857,9 +1921,10 @@ mod win32 {
         Ok(unsafe { std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
     }
 
-    /// Spawns `executable` suspended, binds it to a `KILL_ON_JOB_CLOSE` Job Object
-    /// BEFORE its primary thread executes any instruction, and drops the inherited
-    /// client handle copies right after `CreateProcessW`.
+    /// Runs inside the per-invocation proxy process: spawns `executable` suspended,
+    /// restricts handle inheritance strictly to `[stdin, stdout, stderr]` via
+    /// `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, assigns a `KILL_ON_JOB_CLOSE` Job Object
+    /// BEFORE `ResumeThread`, and drops the proxy's client handle copies immediately.
     #[allow(clippy::too_many_arguments)]
     fn create_suspended_process_in_job(
         executable: &Path,
@@ -1891,7 +1956,7 @@ mod win32 {
             .as_ref()
             .map_or(ptr::null_mut(), |w| w.as_ptr() as LPVOID);
 
-        let mut flags = CREATE_SUSPENDED;
+        let mut flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT;
         if hidden {
             flags |= CREATE_NO_WINDOW;
         }
@@ -1899,25 +1964,35 @@ mod win32 {
             flags |= CREATE_UNICODE_ENVIRONMENT;
         }
 
-        let mut si = STARTUPINFOW {
-            cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
-            lpReserved: ptr::null_mut(),
-            lpDesktop: ptr::null_mut(),
-            lpTitle: ptr::null_mut(),
-            dwX: 0,
-            dwY: 0,
-            dwXSize: 0,
-            dwYSize: 0,
-            dwXCountChars: 0,
-            dwYCountChars: 0,
-            dwFillAttribute: 0,
-            dwFlags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
-            wShowWindow: if hidden { SW_HIDE } else { SW_SHOWNORMAL },
-            cbReserved2: 0,
-            lpReserved2: ptr::null_mut(),
-            hStdInput: stdin_file.as_raw_handle() as HANDLE,
-            hStdOutput: stdout_file.as_raw_handle() as HANDLE,
-            hStdError: stderr_file.as_raw_handle() as HANDLE,
+        let handles = [
+            stdin_file.as_raw_handle() as HANDLE,
+            stdout_file.as_raw_handle() as HANDLE,
+            stderr_file.as_raw_handle() as HANDLE,
+        ];
+        let attr_guard = ProcThreadAttrListGuard::new_for_handle_list(&handles)?;
+
+        let mut si_ex = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOEXW>() as DWORD,
+                lpReserved: ptr::null_mut(),
+                lpDesktop: ptr::null_mut(),
+                lpTitle: ptr::null_mut(),
+                dwX: 0,
+                dwY: 0,
+                dwXSize: 0,
+                dwYSize: 0,
+                dwXCountChars: 0,
+                dwYCountChars: 0,
+                dwFillAttribute: 0,
+                dwFlags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+                wShowWindow: if hidden { SW_HIDE } else { SW_SHOWNORMAL },
+                cbReserved2: 0,
+                lpReserved2: ptr::null_mut(),
+                hStdInput: handles[0],
+                hStdOutput: handles[1],
+                hStdError: handles[2],
+            },
+            lpAttributeList: attr_guard.ptr,
         };
         let mut pi = PROCESS_INFORMATION {
             hProcess: ptr::null_mut(),
@@ -1936,10 +2011,11 @@ mod win32 {
                 flags,
                 env_ptr,
                 work_dir_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
-                &mut si,
+                (&mut si_ex as *mut STARTUPINFOEXW).cast::<STARTUPINFOW>(),
                 &mut pi,
             )
         };
+        drop(attr_guard);
         drop(stdin_file);
         drop(stdout_file);
         drop(stderr_file);
@@ -1962,123 +2038,6 @@ mod win32 {
             job: Some(job),
         };
         Ok((guard, thread_guard))
-    }
-
-    pub struct CurrentSessionJobProcess {
-        pub process: ActiveUserProcessGuard,
-        pub stdin: Option<NamedPipeServer>,
-        pub stdout: Option<NamedPipeServer>,
-        pub stderr: Option<NamedPipeServer>,
-    }
-
-    /// Spawns `executable` in the current Windows session with `CREATE_SUSPENDED` +
-    /// `KILL_ON_JOB_CLOSE` Job Object assigned BEFORE resuming the primary thread,
-    /// ensuring descendant process trees are always terminated on timeout/drop.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn spawn_current_session_with_job(
-        executable: &Path,
-        args: &[String],
-        raw_args_suffix: Option<&str>,
-        working_dir: Option<&Path>,
-        hidden: bool,
-        pipe_stdin: bool,
-        pipe_stdout: bool,
-        pipe_stderr: bool,
-        extra_env: &[(&str, &str)],
-    ) -> Result<CurrentSessionJobProcess, String> {
-        let uid_str = Uuid::new_v4().simple().to_string();
-        let create_local_pipe = |suffix: &str| -> Result<(String, NamedPipeServer), String> {
-            let path = format!(r"\\.\pipe\imcodes-cu-cur-{uid_str}-{suffix}");
-            let srv = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&path)
-                .map_err(|e| format!("named_pipe_create:{e}"))?;
-            Ok((path, srv))
-        };
-        let in_pair = if pipe_stdin {
-            Some(create_local_pipe("in")?)
-        } else {
-            None
-        };
-        let out_pair = if pipe_stdout {
-            Some(create_local_pipe("out")?)
-        } else {
-            None
-        };
-        let err_pair = if pipe_stderr {
-            Some(create_local_pipe("err")?)
-        } else {
-            None
-        };
-
-        let (guard, thread_guard) = {
-            let _spawn_lock = CURRENT_SESSION_SPAWN_LOCK
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let stdin_file = match in_pair.as_ref() {
-                Some((p, _)) => open_pipe_client_sync(p, GENERIC_READ, true)?,
-                None => open_nul_sync(GENERIC_READ, true)?,
-            };
-            let stdout_file = match out_pair.as_ref() {
-                Some((p, _)) => open_pipe_client_sync(p, GENERIC_WRITE, true)?,
-                None => open_nul_sync(GENERIC_WRITE, true)?,
-            };
-            let stderr_file = match err_pair.as_ref() {
-                Some((p, _)) => open_pipe_client_sync(p, GENERIC_WRITE, true)?,
-                None => open_nul_sync(GENERIC_WRITE, true)?,
-            };
-            create_suspended_process_in_job(
-                executable,
-                args,
-                raw_args_suffix,
-                working_dir,
-                hidden,
-                extra_env,
-                stdin_file,
-                stdout_file,
-                stderr_file,
-            )?
-        };
-
-        let in_srv = if let Some((_, srv)) = in_pair {
-            srv.connect()
-                .await
-                .map_err(|e| format!("current_session_pipe_connect_failed:{e}"))?;
-            Some(srv)
-        } else {
-            None
-        };
-        let out_srv = if let Some((_, srv)) = out_pair {
-            srv.connect()
-                .await
-                .map_err(|e| format!("current_session_pipe_connect_failed:{e}"))?;
-            Some(srv)
-        } else {
-            None
-        };
-        let err_srv = if let Some((_, srv)) = err_pair {
-            srv.connect()
-                .await
-                .map_err(|e| format!("current_session_pipe_connect_failed:{e}"))?;
-            Some(srv)
-        } else {
-            None
-        };
-
-        let rc = unsafe { ResumeThread(thread_guard.as_raw()) };
-        if rc == u32::MAX {
-            let err = io::Error::last_os_error();
-            guard.terminate();
-            return Err(format!("resume_thread_failed:{err}"));
-        }
-
-        Ok(CurrentSessionJobProcess {
-            process: guard,
-            stdin: in_srv,
-            stdout: out_srv,
-            stderr: err_srv,
-        })
     }
 
     #[cfg(test)]
@@ -2222,6 +2181,247 @@ mod win32 {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_proxy_pipe_handshake(
+        guard: ActiveUserProcessGuard,
+        child_pid: u32,
+        mut ctl_srv: NamedPipeServer,
+        out_srv: NamedPipeServer,
+        err_srv: NamedPipeServer,
+        in_srv: Option<NamedPipeServer>,
+        out_pipe: String,
+        err_pipe: String,
+        in_pipe: Option<String>,
+        nonce: String,
+        executable: &Path,
+        args: &[String],
+        raw_args_suffix: Option<&str>,
+        working_dir: Option<&Path>,
+        hidden: bool,
+        extra_env: &[(&str, &str)],
+        connect_timeout: Duration,
+    ) -> Result<ActiveUserPipedProcess, String> {
+        let deadline = Instant::now() + connect_timeout;
+
+        let setup_res = async {
+            connect_pipe_for_pid(&ctl_srv, child_pid, deadline).await?;
+            let spec = CuSessionProxySpec {
+                nonce,
+                executable: executable.to_string_lossy().into_owned(),
+                args: args.to_vec(),
+                raw_args_suffix: raw_args_suffix.map(ToString::to_string),
+                working_dir: working_dir.map(|p| p.to_string_lossy().into_owned()),
+                extra_env: extra_env
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                hidden,
+                stdout_pipe: out_pipe,
+                stderr_pipe: err_pipe,
+                stdin_pipe: in_pipe,
+            };
+            let mut spec_line = serde_json::to_string(&spec)
+                .map_err(|e| format!("cu_proxy_spec_serialize:{e}"))?;
+            spec_line.push('\n');
+            let write_fut = async {
+                ctl_srv.write_all(spec_line.as_bytes()).await?;
+                ctl_srv.flush().await
+            };
+            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), write_fut)
+                .await
+                .map_err(|_| "active_user_session_pipe_write_timeout".to_string())?
+                .map_err(|e| format!("active_user_session_pipe_write_failed:{e}"))?;
+
+            connect_pipe_for_pid(&out_srv, child_pid, deadline).await?;
+            connect_pipe_for_pid(&err_srv, child_pid, deadline).await?;
+            if let Some(ref in_s) = in_srv {
+                connect_pipe_for_pid(in_s, child_pid, deadline).await?;
+            }
+
+            let mut ctl_reader = AsyncBufReader::new(ctl_srv);
+            super::read_cu_proxy_ctl_ready(&mut ctl_reader, deadline).await?;
+            Ok::<AsyncBufReader<NamedPipeServer>, String>(ctl_reader)
+        }
+        .await;
+
+        let ctl_reader = match setup_res {
+            Ok(r) => r,
+            Err(err) => {
+                guard.terminate();
+                return Err(err);
+            }
+        };
+
+        Ok(ActiveUserPipedProcess {
+            process: guard,
+            ctl: ctl_reader,
+            stdin: in_srv,
+            stdout: out_srv,
+            stderr: err_srv,
+        })
+    }
+
+    /// Spawns `executable` inside the current non-service Windows user session via
+    /// an ACL-restricted Named Pipe + isolated per-invocation proxy (`bInheritHandles = FALSE`),
+    /// so no inheritable handles exist in the parent daemon process and `run_cu_session_proxy_cli`
+    /// restricts child inheritance strictly to `[stdin, stdout, stderr]` inside a Job Object.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_piped_in_current_session(
+        executable: &Path,
+        args: &[String],
+        raw_args_suffix: Option<&str>,
+        working_dir: Option<&Path>,
+        hidden: bool,
+        pipe_stdin: bool,
+        extra_env: &[(&str, &str)],
+        connect_timeout: Duration,
+    ) -> Result<ActiveUserPipedProcess, String> {
+        let user_sid = current_process_user_sid()?;
+        let self_exe = std::env::current_exe()
+            .map_err(|e| format!("cu_session_proxy_current_exe:{e}"))?;
+        let uid_str = Uuid::new_v4().simple().to_string();
+        let nonce = Uuid::new_v4().simple().to_string();
+        let ctl_pipe = format!(r"\\.\pipe\imcodes-cu-{uid_str}-ctl");
+        let out_pipe = format!(r"\\.\pipe\imcodes-cu-{uid_str}-out");
+        let err_pipe = format!(r"\\.\pipe\imcodes-cu-{uid_str}-err");
+        let in_pipe = pipe_stdin.then(|| format!(r"\\.\pipe\imcodes-cu-{uid_str}-in"));
+
+        let ctl_srv = create_user_acl_named_pipe(&ctl_pipe, &user_sid)?;
+        let out_srv = create_user_acl_named_pipe(&out_pipe, &user_sid)?;
+        let err_srv = create_user_acl_named_pipe(&err_pipe, &user_sid)?;
+        let in_srv = match in_pipe.as_deref() {
+            Some(p) => Some(create_user_acl_named_pipe(p, &user_sid)?),
+            None => None,
+        };
+
+        let (guard, child_pid) = {
+            let job = create_empty_kill_on_close_job()?;
+            #[cfg(test)]
+            let proxy_args = vec![
+                "--exact".to_string(),
+                "remote_desktop::windows_session::tests::cu_session_proxy_test_runner".to_string(),
+                "--nocapture".to_string(),
+            ];
+            #[cfg(not(test))]
+            let proxy_args = vec![
+                CU_SESSION_PROXY_FLAG.to_string(),
+                "--pipe".to_string(),
+                ctl_pipe.clone(),
+            ];
+            let command_line = build_windows_command_line(&self_exe, &proxy_args);
+            #[cfg(test)]
+            let proxy_env = [
+                (CU_SESSION_NONCE_ENV, nonce.as_str()),
+                (CU_SESSION_PROXY_TEST_PIPE_ENV, ctl_pipe.as_str()),
+            ];
+            #[cfg(not(test))]
+            let proxy_env = [(CU_SESSION_NONCE_ENV, nonce.as_str())];
+            let custom_env_wide = build_unicode_env_block(ptr::null_mut(), &proxy_env);
+            let env_ptr = custom_env_wide
+                .as_ref()
+                .map_or(ptr::null_mut(), |w| w.as_ptr() as LPVOID);
+
+            let app_wide = to_wide_null(&self_exe.to_string_lossy());
+            let mut cmd_wide = to_wide_null(&command_line);
+            let work_dir_wide = self_exe
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| to_wide_null(&p.to_string_lossy()));
+
+            let mut si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
+                lpReserved: ptr::null_mut(),
+                lpDesktop: ptr::null_mut(),
+                lpTitle: ptr::null_mut(),
+                dwX: 0,
+                dwY: 0,
+                dwXSize: 0,
+                dwYSize: 0,
+                dwXCountChars: 0,
+                dwYCountChars: 0,
+                dwFillAttribute: 0,
+                dwFlags: STARTF_USESHOWWINDOW,
+                wShowWindow: SW_HIDE,
+                cbReserved2: 0,
+                lpReserved2: ptr::null_mut(),
+                hStdInput: ptr::null_mut(),
+                hStdOutput: ptr::null_mut(),
+                hStdError: ptr::null_mut(),
+            };
+            let mut flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
+            if !env_ptr.is_null() {
+                flags |= CREATE_UNICODE_ENVIRONMENT;
+            }
+            let mut pi = PROCESS_INFORMATION {
+                hProcess: ptr::null_mut(),
+                hThread: ptr::null_mut(),
+                dwProcessId: 0,
+                dwThreadId: 0,
+            };
+            // Parent spawns isolated proxy strictly with bInheritHandles = 0 (FALSE).
+            let ok = unsafe {
+                CreateProcessW(
+                    app_wide.as_ptr(),
+                    cmd_wide.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    flags,
+                    env_ptr,
+                    work_dir_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                    &mut si,
+                    &mut pi,
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "create_current_proxy_failed:{}",
+                    io::Error::last_os_error()
+                ));
+            }
+            let thread_guard = OwnedHandle::from_raw(pi.hThread)
+                .ok_or_else(|| "create_current_proxy_null_thread".to_string())?;
+            let proc_guard = OwnedHandle::from_raw(pi.hProcess)
+                .ok_or_else(|| "create_current_proxy_null_handle".to_string())?;
+            if unsafe { AssignProcessToJobObject(job.as_raw(), proc_guard.as_raw()) } == 0 {
+                let err = io::Error::last_os_error();
+                proc_guard.terminate();
+                return Err(format!("assign_proxy_job_failed:{err}"));
+            }
+            let guard = ActiveUserProcessGuard {
+                process: proc_guard,
+                job: Some(job),
+            };
+            if unsafe { ResumeThread(thread_guard.as_raw()) } == u32::MAX {
+                let err = io::Error::last_os_error();
+                guard.terminate();
+                return Err(format!("resume_proxy_thread_failed:{err}"));
+            }
+            (guard, pi.dwProcessId)
+        };
+
+        finish_proxy_pipe_handshake(
+            guard,
+            child_pid,
+            ctl_srv,
+            out_srv,
+            err_srv,
+            in_srv,
+            out_pipe,
+            err_pipe,
+            in_pipe,
+            nonce,
+            executable,
+            args,
+            raw_args_suffix,
+            working_dir,
+            hidden,
+            extra_env,
+            connect_timeout,
+        )
+        .await
+    }
+
     /// Spawns `executable` inside the resolved active interactive desktop user session
     /// using an ACL-protected Named Pipe + same-session proxy (`bInheritHandles = FALSE`
     /// across Session 0 -> Session N, matching Win32 cross-session rules).
@@ -2246,7 +2446,7 @@ mod win32 {
         let err_pipe = format!(r"\\.\pipe\imcodes-cu-{uid_str}-err");
         let in_pipe = pipe_stdin.then(|| format!(r"\\.\pipe\imcodes-cu-{uid_str}-in"));
 
-        let mut ctl_srv = create_user_acl_named_pipe(&ctl_pipe, &user_sid)?;
+        let ctl_srv = create_user_acl_named_pipe(&ctl_pipe, &user_sid)?;
         let out_srv = create_user_acl_named_pipe(&out_pipe, &user_sid)?;
         let err_srv = create_user_acl_named_pipe(&err_pipe, &user_sid)?;
         let in_srv = match in_pipe.as_deref() {
@@ -2343,64 +2543,27 @@ mod win32 {
             (ActiveUserProcessGuard::wrap(proc_guard), pi.dwProcessId)
         };
         drop(primary_token);
-        let deadline = Instant::now() + connect_timeout;
 
-        let setup_res = async {
-            connect_pipe_for_pid(&ctl_srv, child_pid, deadline).await?;
-            let spec = CuSessionProxySpec {
-                nonce,
-                executable: executable.to_string_lossy().into_owned(),
-                args: args.to_vec(),
-                raw_args_suffix: raw_args_suffix.map(ToString::to_string),
-                working_dir: working_dir.map(|p| p.to_string_lossy().into_owned()),
-                extra_env: extra_env
-                    .iter()
-                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
-                    .collect(),
-                hidden,
-                stdout_pipe: out_pipe,
-                stderr_pipe: err_pipe,
-                stdin_pipe: in_pipe,
-            };
-            let mut spec_line = serde_json::to_string(&spec)
-                .map_err(|e| format!("cu_proxy_spec_serialize:{e}"))?;
-            spec_line.push('\n');
-            let write_fut = async {
-                ctl_srv.write_all(spec_line.as_bytes()).await?;
-                ctl_srv.flush().await
-            };
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), write_fut)
-                .await
-                .map_err(|_| "active_user_session_pipe_write_timeout".to_string())?
-                .map_err(|e| format!("active_user_session_pipe_write_failed:{e}"))?;
-
-            connect_pipe_for_pid(&out_srv, child_pid, deadline).await?;
-            connect_pipe_for_pid(&err_srv, child_pid, deadline).await?;
-            if let Some(ref in_s) = in_srv {
-                connect_pipe_for_pid(in_s, child_pid, deadline).await?;
-            }
-
-            let mut ctl_reader = AsyncBufReader::new(ctl_srv);
-            super::read_cu_proxy_ctl_ready(&mut ctl_reader, deadline).await?;
-            Ok::<AsyncBufReader<NamedPipeServer>, String>(ctl_reader)
-        }
-        .await;
-
-        let ctl_reader = match setup_res {
-            Ok(r) => r,
-            Err(err) => {
-                guard.terminate();
-                return Err(err);
-            }
-        };
-
-        Ok(ActiveUserPipedProcess {
-            process: guard,
-            ctl: ctl_reader,
-            stdin: in_srv,
-            stdout: out_srv,
-            stderr: err_srv,
-        })
+        finish_proxy_pipe_handshake(
+            guard,
+            child_pid,
+            ctl_srv,
+            out_srv,
+            err_srv,
+            in_srv,
+            out_pipe,
+            err_pipe,
+            in_pipe,
+            nonce,
+            executable,
+            args,
+            raw_args_suffix,
+            working_dir,
+            hidden,
+            extra_env,
+            connect_timeout,
+        )
+        .await
     }
 
     fn open_pipe_client_sync(
@@ -2458,6 +2621,9 @@ mod win32 {
         if spec.nonce != expected_nonce {
             return 5;
         }
+        std::env::remove_var(CU_SESSION_NONCE_ENV);
+        #[cfg(test)]
+        std::env::remove_var(CU_SESSION_PROXY_TEST_PIPE_ENV);
 
         let send_error = |writer: &mut std::fs::File, msg: &str| {
             let line = serde_json::json!({ "ready": false, "error": msg }).to_string();
@@ -2749,9 +2915,9 @@ pub(crate) use win32::{
     active_desktop_user_sid, create_process_as_user_raw, grant_path_access_to_user_sid,
     has_active_desktop_user_session, is_service_process, launch_windows_user_host,
     prepare_system_session_launch, resolve_active_desktop_user_session_id,
-    run_cu_session_proxy_cli, spawn_current_session_with_job, spawn_in_active_user_session,
-    spawn_piped_in_active_user_session, ActiveUserPipedProcess, ActiveUserProcessGuard,
-    CurrentSessionJobProcess, OwnedHandle, WindowsHostLaunchOutcome,
+    run_cu_session_proxy_cli, spawn_in_active_user_session, spawn_piped_in_active_user_session,
+    spawn_piped_in_current_session, ActiveUserPipedProcess, ActiveUserProcessGuard, OwnedHandle,
+    WindowsHostLaunchOutcome,
 };
 #[cfg(all(windows, test))]
 pub(crate) use win32::is_pid_alive;
@@ -3144,5 +3310,14 @@ mod tests {
         let bad_err = read_cu_proxy_exit_frame(&mut bad_reader, deadline).await.unwrap_err();
         assert_eq!(bad_err.0, "active_user_session_bad_exit_frame");
         assert!(!bad_err.1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cu_session_proxy_test_runner() {
+        if let Ok(pipe) = std::env::var("IMCODES_CU_SESSION_PROXY_TEST_PIPE") {
+            let code = super::run_cu_session_proxy_cli(&pipe);
+            std::process::exit(code);
+        }
     }
 }
