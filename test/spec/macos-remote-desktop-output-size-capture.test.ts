@@ -43,7 +43,7 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
     expect(firstFrame).toBeGreaterThan(start);
     expect(oldStop).toBeGreaterThan(firstFrame);
     // A failed switch keeps the running stream.
-    expect(retarget).toMatch(/if \(fresh\) fresh->Stop\([^)]*\);[\s\S]{0,200}if \(generation == run_generation\) requested_size = current_size;[\s\S]{0,40}return;/);
+    expect(retarget).toMatch(/if \(fresh\) fresh->Stop\([^)]*\);[\s\S]{0,200}if \(generation == run_generation\) \{\s*requested_size = current_size;\s*requested_frame_rate = current_frame_rate;\s*\}\s*return;/);
   });
 
   it('warms the new stream up without holding the stream mutex, so Stop()/Start() never wait for it', () => {
@@ -90,8 +90,12 @@ describe('macOS output-size capture (CGDisplayStream scales in WindowServer)', (
   });
 
   it('retargets the capture to the encoder size only when the capture supports it', () => {
-    expect(session).toMatch(/void RetargetCaptureToEncoder\(\) \{\s*if \(!capture_\.SupportsOutputSize\(\)\) return;/);
-    expect(session).toContain('capture_.SetOutputSize(configuration->encoded_pixels)');
+    const retargetCapture = session.slice(
+      session.indexOf('void RetargetCaptureToEncoder()'),
+      session.indexOf('ScreenCaptureKitAdapter capture_;'),
+    );
+    expect(retargetCapture).toMatch(/capture_\.SetFrameRate\(configuration->frame_rate\);/);
+    expect(retargetCapture).toMatch(/if \(capture_\.SupportsOutputSize\(\)\) \{\s*(?:\(void\))?capture_\.SetOutputSize\(configuration->encoded_pixels\);\s*\}/);
   });
 
   it('copies a captured surface without zero-filling it first', () => {

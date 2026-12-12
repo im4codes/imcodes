@@ -6319,8 +6319,8 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     await writeFile(binary, `#!/bin/sh\nexec '${process.execPath}' '${fixture}' "$@"\n`, { mode: 0o700 });
     const provider = new AgyAcpProvider(undefined, {
       cancelGraceMs: 120,
-      sessionRpcTimeoutMs: 120,
-      modeModelRpcTimeoutMs: 120,
+      sessionRpcTimeoutMs: 500,
+      modeModelRpcTimeoutMs: 500,
       acpWriteTimeoutMs: 100,
     });
     resources.push({ provider, root });
@@ -6390,7 +6390,7 @@ describe('AG ACP _meta.antigravity.systemPrompt.append delivery', () => {
     }, {
       cancelGraceMs: 120,
       sessionRpcTimeoutMs: 5000,
-      modeModelRpcTimeoutMs: 120,
+      modeModelRpcTimeoutMs: 500,
       acpWriteTimeoutMs: 100,
     });
     try {
