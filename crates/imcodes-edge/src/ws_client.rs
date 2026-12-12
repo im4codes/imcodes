@@ -38,7 +38,7 @@ pub fn parse_retry_after_ms(raw: Option<&str>) -> Option<u64> {
         return None;
     }
     let secs = trimmed.parse::<u64>().ok()?;
-    Some(secs.saturating_mul(1_000).min(HTTP_429_MAX_BACKOFF_MS))
+    Some(secs.saturating_mul(1_000))
 }
 
 fn extract_ws_rate_limit(err: &tokio_tungstenite::tungstenite::Error) -> (bool, Option<u64>) {
@@ -62,14 +62,11 @@ pub fn compute_ws_connect_failure_backoff(
 ) -> (u64, u64) {
     let jitter_pct = jitter_pct.clamp(75, 125);
     if is_rate_limited_429 {
-        let floor = HTTP_429_MIN_BACKOFF_MS
-            .max(retry_after_ms.unwrap_or(0))
-            .min(HTTP_429_MAX_BACKOFF_MS);
-        let effective = current_backoff_ms
-            .max(floor)
-            .min(HTTP_429_MAX_BACKOFF_MS);
-        let sleep_ms = ((effective * jitter_pct) / 100).max(floor);
-        let next_backoff = effective
+        let client_backoff = current_backoff_ms.clamp(HTTP_429_MIN_BACKOFF_MS, HTTP_429_MAX_BACKOFF_MS);
+        let floor = HTTP_429_MIN_BACKOFF_MS.max(retry_after_ms.unwrap_or(0));
+        let base_wait = client_backoff.max(floor);
+        let sleep_ms = ((base_wait * jitter_pct) / 100).max(floor);
+        let next_backoff = base_wait
             .saturating_mul(2)
             .clamp(HTTP_429_MIN_BACKOFF_MS, HTTP_429_MAX_BACKOFF_MS);
         return (sleep_ms, next_backoff);
@@ -4939,9 +4936,9 @@ Connection: close\r\n\r\n"
             compute_ws_connect_failure_backoff(INITIAL_BACKOFF_MS, true, None, 125);
         assert_eq!(sleep_max_jitter, 15_000);
 
-        // With 429 and Retry-After: respects Retry-After seconds (clamped to 60s max).
+        // With 429 and Retry-After: respects Retry-After seconds even above 60s client cap.
         assert_eq!(parse_retry_after_ms(Some("25")), Some(25_000));
-        assert_eq!(parse_retry_after_ms(Some("120")), Some(HTTP_429_MAX_BACKOFF_MS));
+        assert_eq!(parse_retry_after_ms(Some("120")), Some(120_000));
         assert_eq!(parse_retry_after_ms(Some("not-a-number")), None);
 
         let (sleep_ra, next_ra) =
@@ -4949,7 +4946,18 @@ Connection: close\r\n\r\n"
         assert_eq!(sleep_ra, 25_000);
         assert_eq!(next_ra, 50_000);
 
-        // Scales up cleanly to 60s cap.
+        // Long server Retry-After (e.g. 120s) is honored in full (>= 120_000ms), while
+        // client-computed next_backoff remains capped at 60_000ms for future unheadered 429s.
+        let (sleep_long_min, next_long) =
+            compute_ws_connect_failure_backoff(INITIAL_BACKOFF_MS, true, Some(120_000), 75);
+        assert_eq!(sleep_long_min, 120_000);
+        assert_eq!(next_long, HTTP_429_MAX_BACKOFF_MS);
+
+        let (sleep_long_max, _) =
+            compute_ws_connect_failure_backoff(INITIAL_BACKOFF_MS, true, Some(120_000), 125);
+        assert_eq!(sleep_long_max, 150_000);
+
+        // Scales up cleanly to 60s cap when no Retry-After is present.
         let (sleep_cap, next_cap) =
             compute_ws_connect_failure_backoff(50_000, true, None, 125);
         assert_eq!(sleep_cap, 62_500);

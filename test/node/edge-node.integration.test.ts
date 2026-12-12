@@ -1079,4 +1079,102 @@ describe('imcodes-edge compiled Rust binary integration', () => {
       httpServer.close();
     }
   }, 60_000);
+
+  it('enforces single-instance state_dir lock and refuses superseded .upgrade-old startup in compiled binary', async () => {
+    const serverId = 'srv-edge-lock-e2e';
+    const token = 'tok-edge-lock-e2e';
+    const lockTestDir = join(workDir, `lock-e2e-${Date.now()}`);
+    const stateDir = join(lockTestDir, 'state');
+    const credPath = join(stateDir, 'credential.json');
+    await mkdir(stateDir, { recursive: true });
+
+    let authCount = 0;
+    const httpServer = http.createServer();
+    const wss = new WebSocketServer({ noServer: true });
+    httpServer.on('upgrade', (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('message', (raw) => {
+          const msg = JSON.parse(raw.toString()) as { type?: string };
+          if (msg.type === 'auth') {
+            authCount += 1;
+            ws.send(JSON.stringify({ type: 'auth_ok' }));
+          } else if (msg.type === 'heartbeat') {
+            ws.send(JSON.stringify({ type: 'heartbeat_ack', serverTime: Date.now() }));
+          }
+        });
+      });
+    });
+    await new Promise<void>((resolveListen) => httpServer.listen(0, '127.0.0.1', () => resolveListen()));
+    const { port } = httpServer.address() as { port: number };
+
+    await writeFile(credPath, JSON.stringify({
+      version: 2,
+      serverId,
+      serverUrl: `http://127.0.0.1:${port}`,
+      token,
+      installId: 'inst-lock-e2e',
+      abiProfile: 'edge',
+      nodeRole: 'controlled',
+    }));
+
+    const daemon1 = spawn(binaryPath, ['--headless', '--credential', credPath, '--state-dir', stateDir], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let daemon2: ChildProcess | null = null;
+    const exeCopy = join(lockTestDir, 'imcodes-edge-copy');
+    const oldCopy = `${exeCopy}.upgrade-old`;
+    try {
+      await waitFor(() => authCount >= 1, 15_000, 'daemon1 ws auth');
+      const lockPath = join(stateDir, 'edge-daemon.lock');
+      await waitFor(() => existsSync(lockPath), 5_000, 'edge-daemon.lock created');
+      const lockRec = JSON.parse(await readFile(lockPath, 'utf8')) as { pid: number; exe: string; startedAt: number };
+      expect(lockRec.pid).toBe(daemon1.pid);
+      expect(lockRec.startedAt).toBeGreaterThan(0);
+
+      // Non-daemon --version succeeds immediately without colliding on edge-daemon.lock.
+      expect(execFileSync(binaryPath, ['--version'], { encoding: 'utf8' }).trim()).toBe(pkgVersion);
+
+      // Superseded .upgrade-old binary refuses to start immediately (exit 0, no WS auth).
+      await copyFile(binaryPath, oldCopy);
+      await chmod(oldCopy, 0o755);
+      const oldRes = await new Promise<{ code: number | null; stderr: string }>((resolveOld) => {
+        const child = spawn(oldCopy, ['--headless', '--credential', credPath, '--state-dir', stateDir], {
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
+        let stderr = '';
+        child.stderr?.on('data', (d) => { stderr += d.toString(); });
+        child.on('exit', (code) => resolveOld({ code, stderr }));
+      });
+      expect(oldRes.code).toBe(0);
+      expect(oldRes.stderr).toContain('superseded');
+      expect(authCount).toBe(1);
+
+      // Duplicate non-MainPID daemon contends on edge-daemon.lock (~5s grace) and exits 0 cleanly.
+      daemon2 = spawn(binaryPath, ['--headless', '--credential', credPath, '--state-dir', stateDir], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      let d2Stderr = '';
+      daemon2.stderr?.on('data', (d) => { d2Stderr += d.toString(); });
+      const d2Exit = await new Promise<number | null>((resolveD2) => {
+        daemon2!.on('exit', (code) => resolveD2(code));
+      });
+      expect(d2Exit).toBe(0);
+      expect(d2Stderr).toContain('lock');
+      expect(daemon1.exitCode).toBeNull();
+      expect(authCount).toBe(1);
+    } finally {
+      try { daemon2?.kill('SIGKILL'); } catch {}
+      try { daemon1.kill('SIGTERM'); } catch {}
+      await new Promise<void>((r) => {
+        if (daemon1.exitCode !== null) return r();
+        daemon1.once('exit', () => r());
+        setTimeout(() => { try { daemon1.kill('SIGKILL'); } catch {}; r(); }, 2000);
+      });
+      for (const client of wss.clients) {
+        client.close(4003, 'test_cleanup');
+      }
+      wss.close();
+      httpServer.close();
+    }
+  }, 30_000);
 });

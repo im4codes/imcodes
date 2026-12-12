@@ -2970,6 +2970,29 @@ impl UpgradeCoordinator {
             });
     }
 
+    #[cfg(not(target_os = "windows"))]
+    fn reacquire_lock_on_rollback_or_yield(
+        &self,
+        current_exe: &Path,
+        shutdown_tx: &watch::Sender<bool>,
+    ) -> bool {
+        let Some(ref lock) = self.instance_lock else {
+            return true;
+        };
+        match lock.reacquire(&self.cfg, current_exe) {
+            Ok(()) => true,
+            Err(conflict) => {
+                eprintln!(
+                    "imcodes-edge: rollback failed to re-acquire state_dir instance lock (holder_pid={:?}, err={:?}); stopping networking and exiting",
+                    conflict.holder.as_ref().map(|h| h.pid),
+                    conflict.error,
+                );
+                self.trigger_post_upgrade_shutdown(shutdown_tx);
+                false
+            }
+        }
+    }
+
     pub async fn wait_idle(&self) {
         loop {
             let mut rx = self.in_flight_rx.clone();
@@ -3509,12 +3532,14 @@ impl UpgradeCoordinator {
             })
             .await
             .map_err(|e| {
-                if !systemd_exec_handoff {
-                    if let Some(ref lock) = self.instance_lock {
-                        lock.reacquire_best_effort(&self.cfg, &current_exe_for_reacquire);
-                    }
+                let can_resume = if !systemd_exec_handoff {
+                    self.reacquire_lock_on_rollback_or_yield(&current_exe_for_reacquire, shutdown_tx)
+                } else {
+                    true
+                };
+                if can_resume {
+                    self.bridge.cancel_upgrade_shutdown();
                 }
-                self.bridge.cancel_upgrade_shutdown();
                 ExecuteUpgradeError::Blocked {
                     target_version: target_ver_for_err.clone(),
                     reason: format!("upgrade_join:{e}"),
@@ -3528,12 +3553,17 @@ impl UpgradeCoordinator {
                     Ok(())
                 }
                 Err(failure) => {
-                    if !systemd_exec_handoff {
-                        if let Some(ref lock) = self.instance_lock {
-                            lock.reacquire_best_effort(&self.cfg, &current_exe_for_reacquire);
-                        }
+                    let can_resume = if !systemd_exec_handoff {
+                        self.reacquire_lock_on_rollback_or_yield(
+                            &current_exe_for_reacquire,
+                            shutdown_tx,
+                        )
+                    } else {
+                        true
+                    };
+                    if can_resume {
+                        self.bridge.cancel_upgrade_shutdown();
                     }
-                    self.bridge.cancel_upgrade_shutdown();
                     Err(ExecuteUpgradeError::Blocked {
                         target_version: target_ver_for_err,
                         reason: failure.reason,
@@ -6261,6 +6291,65 @@ sleep 2\n"
         assert_eq!(*exit_codes.lock().unwrap(), vec![0]);
 
         srv_handle.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn rollback_lock_reacquire_failure_stops_networking_instead_of_running_lockless() {
+        let dir = std::env::temp_dir().join(format!("imcodes_rollback_lock_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target_exe = dir.join("imcodes-edge-linux");
+        fs::write(&target_exe, b"#!/bin/sh\necho 0.0.1\n").unwrap();
+        let cfg = make_test_edge_config(&dir, Some(target_exe.clone()));
+        let cred = make_test_cred("http://127.0.0.1:9".to_string());
+
+        let initial_lock =
+            crate::instance_lock::acquire_daemon_instance_lock(&cfg, &target_exe).unwrap();
+        assert!(initial_lock.is_locked());
+        // Simulate release before !systemd_exec_handoff relaunch, then replacement holds the OS lock.
+        initial_lock.release();
+        assert!(!initial_lock.is_locked());
+        let contender_lock =
+            crate::instance_lock::acquire_daemon_instance_lock(&cfg, &target_exe).unwrap();
+        assert!(contender_lock.is_locked());
+
+        let exit_codes = Arc::new(std::sync::Mutex::new(Vec::<i32>::new()));
+        let exit_codes_cb = exit_codes.clone();
+        let coord = UpgradeCoordinator::new(
+            cfg.clone(),
+            Arc::new(Mutex::new(cred)),
+            Arc::new(AllowUpgradeBridge),
+        )
+        .with_instance_lock(Some(initial_lock.clone()))
+        .with_exit_watchdog_for_test(
+            Duration::from_millis(30),
+            Arc::new(move |code| {
+                exit_codes_cb.lock().unwrap().push(code);
+            }),
+        );
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let resumed = coord.reacquire_lock_on_rollback_or_yield(&target_exe, &shutdown_tx);
+        assert!(!resumed, "cannot resume networking when rollback fails to reacquire lock");
+        assert!(!initial_lock.is_locked());
+        assert!(*shutdown_rx.borrow(), "shutdown_tx must fire immediately");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while exit_codes.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(*exit_codes.lock().unwrap(), vec![0]);
+
+        // Once contender releases, rollback reacquire succeeds cleanly without shutting down.
+        contender_lock.release();
+        let (shutdown_tx2, shutdown_rx2) = watch::channel(false);
+        assert!(coord.reacquire_lock_on_rollback_or_yield(&target_exe, &shutdown_tx2));
+        assert!(initial_lock.is_locked());
+        assert!(!*shutdown_rx2.borrow());
+
+        initial_lock.release();
         let _ = fs::remove_dir_all(&dir);
     }
 }
