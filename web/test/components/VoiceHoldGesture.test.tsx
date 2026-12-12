@@ -5835,7 +5835,8 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           sendBottomAligned: true,
         });
 
-        // Multiline: [+] stacks above toggle, trailing becomes [mic][paste][send] with padding >= trailing width
+        // Multiline: [+] stacks above toggle, input reclaims full width (padding-right <= 20px),
+        // and trailing [mic][paste][send] moves to a static row below .controls-input without overlapping text
         await page.evaluate(() => {
           const input = document.querySelector('.controls-input') as HTMLDivElement;
           input.textContent = 'first line\nsecond line';
@@ -5846,18 +5847,27 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
           const docOverflow = document.documentElement.scrollWidth > window.innerWidth;
           const composer = document.querySelector('.controls-composer')!.getBoundingClientRect();
           const input = document.querySelector('.controls-input') as HTMLElement;
-          const trailing = document.querySelector('.controls-composer-trailing-actions')!.getBoundingClientRect();
+          const inputRect = input.getBoundingClientRect();
+          const trailingEl = document.querySelector('.controls-composer-trailing-actions') as HTMLElement;
+          const trailing = trailingEl.getBoundingClientRect();
           const paddingRight = Number.parseFloat(getComputedStyle(input).paddingRight);
+          const trailingPosition = getComputedStyle(trailingEl).position;
           const trailingClasses = Array.from(document.querySelectorAll('.controls-composer-trailing-actions > *')).map((n) => (n as HTMLElement).className);
           return {
             docOverflow,
-            paddingCoversTrailing: paddingRight >= (composer.right - trailing.left),
+            paddingRightNarrow: paddingRight <= 20,
+            trailingPosition,
+            trailingBelowInput: trailing.top >= inputRect.bottom - 1,
+            trailingInsideComposer: trailing.right <= composer.right + 0.5 && trailing.bottom <= composer.bottom + 0.5,
             trailingCount: trailingClasses.length,
           };
         });
         expect(multilineMetrics).toEqual({
           docOverflow: false,
-          paddingCoversTrailing: true,
+          paddingRightNarrow: true,
+          trailingPosition: 'static',
+          trailingBelowInput: true,
+          trailingInsideComposer: true,
           trailingCount: 3,
         });
 
@@ -5933,6 +5943,199 @@ describe('Mobile composer hold-to-talk & 3-zone gesture HUD', () => {
         });
         await context.close();
       }
+    } finally {
+      await browser.close();
+    }
+  });
+
+  it('keeps 390px .layout mobile multiline input full-width without single/multiline oscillation on "Daemon 有做r2加速" and lays out split upload horizontally in chromium', { timeout: 60000 }, async () => {
+    vi.useRealTimers();
+    const require = createRequire(import.meta.url);
+    const browserType = (require('playwright') as typeof import('playwright')).chromium;
+    if (!existsSync(browserType.executablePath())) {
+      return;
+    }
+    const testDir = dirname(fileURLToPath(import.meta.url));
+    const webDir = resolve(testDir, '../..');
+    const stylesCss = readFileSync(resolve(webDir, 'src/styles.css'), 'utf8');
+
+    const entrySource = `
+      import { h, render } from 'preact';
+      (globalThis as any).preactH = h;
+      import { SessionControls } from './src/components/SessionControls.tsx';
+      import { setServerR2RelayEnabled } from './src/r2-relay-preference.js';
+      setServerR2RelayEnabled(true);
+      const ws = { connected: true, send: () => {}, sendSessionCommand: () => {}, onMessage: () => () => {} };
+      const session = { name: 'deck_main', project: 'main', role: 'main', agentType: 'claude-code-sdk', state: 'idle', runtimeType: 'process', projectDir: '/tmp/project' };
+      const quickData = { data: { history: [], sessionHistory: {}, commands: [], phrases: [] }, loaded: true, recordHistory: () => {}, addCommand: () => {}, addPhrase: () => {}, removeCommand: () => {}, removePhrase: () => {}, removeHistory: () => {}, removeSessionHistory: () => {}, clearHistory: () => {}, clearSessionHistory: () => {} };
+      render(
+        <div class="layout">
+          <div class="main">
+            <SessionControls ws={ws} activeSession={session} quickData={quickData} sessions={[]} subSessions={[]} serverId="srv-1" />
+          </div>
+        </div>,
+        document.getElementById('app'),
+      );
+    `;
+
+    const bundleCode = execFileSync(
+      process.execPath,
+      [
+        '-e',
+        `
+        const esbuild = require(require('path').resolve(process.cwd(), 'node_modules/esbuild'));
+        const entry = process.env.BUILD_ENTRY;
+        const stubPlugin = {
+          name: 'chromium-mobile-multiline-layout-stubs',
+          setup(build) {
+            build.onResolve({ filter: /^\\.\\/VoiceInput\\.js$/ }, (args) =>
+              args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-input-stub', namespace: 'stub' } : null,
+            );
+            build.onResolve({ filter: /^\\.\\/VoiceOverlay\\.js$/ }, (args) =>
+              args.importer.endsWith('SessionControls.tsx') ? { path: 'voice-overlay-stub', namespace: 'stub' } : null,
+            );
+            build.onResolve({ filter: /^react-i18next$/ }, () => ({ path: 'i18n-stub', namespace: 'stub' }));
+            build.onLoad({ filter: /.*/, namespace: 'stub' }, (args) => {
+              if (args.path === 'voice-input-stub') {
+                return {
+                  contents: 'export const isAvailable=()=>true;export const prewarm=()=>{};export const primeVoiceGesture=()=>false;export const cancelVoiceGesturePrime=()=>{};export const triggerHapticFeedback=()=>Promise.resolve();export const primeWebGesture=()=>false;export const cancelWebGesturePrime=()=>{};export const startListening=async()=>true;export const stopListening=async()=>{};export const onAudioLevel=()=>()=>{};export const onModelLoading=()=>()=>{};',
+                  loader: 'js',
+                };
+              }
+              if (args.path === 'voice-overlay-stub') {
+                return { contents: 'export const VoiceOverlay = () => null;', loader: 'js' };
+              }
+              return { contents: 'export const useTranslation = () => ({ t: (k) => k, i18n: { language: "en" } });', loader: 'js' };
+            });
+          },
+        };
+        esbuild.build({
+          stdin: { contents: entry, resolveDir: process.cwd(), loader: 'tsx' },
+          absWorkingDir: process.cwd(),
+          bundle: true,
+          format: 'iife',
+          write: false,
+          jsx: 'automatic',
+          jsxImportSource: 'preact',
+          tsconfig: require('path').resolve(process.cwd(), 'tsconfig.json'),
+          plugins: [stubPlugin],
+        }).then((built) => {
+          process.stdout.write(built.outputFiles[0].text);
+        }).catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+        `,
+      ],
+      {
+        cwd: webDir,
+        env: { ...process.env, BUILD_ENTRY: entrySource },
+        encoding: 'utf8',
+        maxBuffer: 20 * 1024 * 1024,
+      },
+    );
+
+    const browser = await browserType.launch({ headless: true });
+    try {
+      const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true });
+      const page = await context.newPage();
+      await page.route('https://imcodes.test/**', async (route) => {
+        if (route.request().url() === 'https://imcodes.test/') {
+          await route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>${stylesCss}</style></head><body><div id="app"></div></body></html>`,
+          });
+          return;
+        }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+      });
+
+      await page.goto('https://imcodes.test/');
+      await page.addScriptTag({ content: bundleCode });
+      await page.waitForSelector('.btn-paste-embedded');
+
+      // Short text remains single-line
+      await page.evaluate(() => {
+        const input = document.querySelector('.controls-input') as HTMLDivElement;
+        input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+        input.textContent = 'hi';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.waitForSelector('.btn-send-embedded-compact');
+      expect(await page.evaluate(() => !!document.querySelector('.controls-mobile-multiline'))).toBe(false);
+
+      // Phrase near the single-line trailing wrap threshold enters multiline cleanly and reclaims full width
+      await page.evaluate(() => {
+        const input = document.querySelector('.controls-input') as HTMLDivElement;
+        input.textContent = 'Daemon 有做r2加速';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.waitForSelector('.controls-mobile-multiline .btn-send-embedded-compact');
+
+      // Additional input must NOT oscillate back to single-line even though the reclaimed line fits in 1 visual row
+      await page.evaluate(() => {
+        const input = document.querySelector('.controls-input') as HTMLDivElement;
+        input.textContent = 'Daemon 有做r2加速吗';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.waitForTimeout(50);
+
+      const layoutMetrics = await page.evaluate(() => {
+        const docOverflow = document.documentElement.scrollWidth > window.innerWidth;
+        const isMultiline = !!document.querySelector('.controls-mobile-multiline');
+        const composer = document.querySelector('.controls-composer')!.getBoundingClientRect();
+        const input = document.querySelector('.controls-input') as HTMLElement;
+        const inputRect = input.getBoundingClientRect();
+        const trailingEl = document.querySelector('.controls-composer-trailing-actions') as HTMLElement;
+        const trailing = trailingEl.getBoundingClientRect();
+        const directBtn = document.querySelector('[data-testid="composer-upload-direct-btn"]')!.getBoundingClientRect();
+        const relayBtn = document.querySelector('[data-testid="composer-r2-upload-btn"]')!.getBoundingClientRect();
+        const style = getComputedStyle(input);
+        return {
+          docOverflow,
+          isMultiline,
+          paddingRight: Number.parseFloat(style.paddingRight),
+          inputFullWidth: Math.abs(inputRect.width - composer.width) <= 1,
+          trailingPosition: getComputedStyle(trailingEl).position,
+          trailingBelowInput: trailing.top >= inputRect.bottom - 1,
+          trailingInsideComposer: trailing.right <= composer.right + 0.5 && trailing.bottom <= composer.bottom + 0.5,
+          splitHorizontalRow: directBtn.right <= relayBtn.left + 1 && Math.abs((directBtn.top + directBtn.bottom) / 2 - (relayBtn.top + relayBtn.bottom) / 2) <= 2,
+          measuringClassLingering: input.classList.contains('controls-input-measuring-singleline'),
+        };
+      });
+      expect(layoutMetrics).toEqual({
+        docOverflow: false,
+        isMultiline: true,
+        paddingRight: 14,
+        inputFullWidth: true,
+        trailingPosition: 'static',
+        trailingBelowInput: true,
+        trailingInsideComposer: true,
+        splitHorizontalRow: true,
+        measuringClassLingering: false,
+      });
+
+      // Deleting text back below single-line wrap threshold and clearing to empty restores single-line layout
+      await page.evaluate(() => {
+        const input = document.querySelector('.controls-input') as HTMLDivElement;
+        input.textContent = 'hi';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.waitForFunction(() => !document.querySelector('.controls-mobile-multiline'));
+      await page.evaluate(() => {
+        const input = document.querySelector('.controls-input') as HTMLDivElement;
+        input.textContent = 'Daemon 有做r2加速';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.waitForSelector('.controls-mobile-multiline .btn-send-embedded-compact');
+      await page.evaluate(() => {
+        const input = document.querySelector('.controls-input') as HTMLDivElement;
+        input.textContent = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await page.waitForFunction(() => !document.querySelector('.controls-mobile-multiline'));
+      await context.close();
     } finally {
       await browser.close();
     }

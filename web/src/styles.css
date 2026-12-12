@@ -3827,27 +3827,6 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
     top: 2px;
     right: 2px;
   }
-  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-composer-trailing-actions .composer-upload-split {
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    align-self: flex-end;
-    min-height: 0;
-    gap: 2px;
-  }
-  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-composer-trailing-actions .composer-upload-split > .btn-attachment-embedded {
-    width: 20px;
-    height: 20px;
-    min-width: 20px;
-    min-height: 20px;
-    padding: 0;
-    font-size: 10px;
-    line-height: 1;
-  }
-  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-composer-trailing-actions .composer-upload-split .composer-upload-relay-icon {
-    width: 11px;
-    height: 11px;
-  }
   .btn-voice.btn-voice-embedded-compact {
     width: 28px;
     height: 28px;
@@ -3919,6 +3898,27 @@ html.pro-unlocked .controls-auto-dictate-toast.is-enabled .queue-append-success-
   }
   .controls-composer:has(.btn-send-embedded-compact) .controls-input.controls-input-with-trailing-5 {
     padding-right: 162px;
+  }
+  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input {
+    flex: 0 1 auto;
+    width: 100%;
+  }
+  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input:not(.controls-input-measuring-singleline) {
+    padding-right: 11px;
+  }
+  .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) > .controls-composer-trailing-actions {
+    position: static;
+    top: auto;
+    right: auto;
+    bottom: auto;
+    transform: none;
+    align-self: flex-end;
+    justify-content: flex-end;
+    padding: 4px 5px 0;
   }
   .controls .btn-attachment-mobile-stacked {
     width: 38px;
@@ -36600,6 +36600,26 @@ html .layout .mobile-server-actions .view-toggle.mobile-cloud-docs-marquee-btn[a
 
   .layout .controls-composer:has(.controls-input:focus) {
     box-shadow: inset 0 0.8px 0 rgba(255, 255, 255, 0.36), inset 0 0 0 0.9px rgba(255, 255, 255, 0.28), 0 6px 16px rgba(0, 0, 0, 0.42);
+  }
+
+  .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) {
+    border-radius: 20px;
+  }
+
+  .layout .controls-mobile-multiline .controls-composer-voice-ready:not(.controls-composer-mobile-expanded)::after {
+    border-radius: 20px;
+  }
+
+  .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input {
+    border-radius: 20px;
+  }
+
+  .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) .controls-input:not(.controls-input-measuring-singleline) {
+    padding-right: 14px;
+  }
+
+  .layout .controls-mobile-multiline .controls-composer:not(.controls-composer-mobile-expanded) > .controls-composer-trailing-actions {
+    padding: 0 8px 8px;
   }
 
   .layout .controls .btn-attachment-mobile-stacked {

@@ -4,7 +4,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { h } from 'preact';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/preact';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/preact';
 import type { SessionInfo } from '../src/types.js';
 
 const { pluginMocks, uploadMocks } = vi.hoisted(() => ({
@@ -573,6 +573,67 @@ describe('SessionControls iOS native UIPasteControl overlay', () => {
       });
     });
     expect((screen.getByRole('textbox') as HTMLDivElement).textContent).toBe('pasted-at-85');
+    view.unmount();
+  });
+
+  it('re-syncs native overlay coordinates to bottom trailing bar when entering and exiting mobile multiline at 95% CSS zoom', async () => {
+    document.documentElement.style.zoom = '0.95';
+    document.documentElement.style.setProperty('--imcodes-ui-zoom', '0.95');
+    const view = render(
+      <SessionControls
+        ws={makeWs() as any}
+        serverId="srv-multi-paste"
+        activeSession={makeSession('sess-multi-paste')}
+        quickData={makeQuickData() as any}
+      />,
+    );
+
+    const input = screen.getByRole('textbox') as HTMLDivElement;
+    const pasteBtn = screen.getByTestId('composer-paste-btn') as HTMLButtonElement;
+    Object.defineProperty(pasteBtn, 'offsetWidth', { configurable: true, value: 28 });
+    Object.defineProperty(pasteBtn, 'offsetHeight', { configurable: true, value: 28 });
+    let currentRect = new DOMRect(300, 760, 26.6, 26.6);
+    pasteBtn.getBoundingClientRect = () => currentRect;
+    Object.defineProperty(document, 'elementFromPoint', {
+      configurable: true,
+      value: () => pasteBtn,
+    });
+
+    await waitFor(() => expect(pluginMocks.syncOverlay).toHaveBeenCalledTimes(1));
+
+    // Enter multiline: trailing actions move to bottom bar -> pasteBtn shifts down to y=796
+    let scrollHeight = 48;
+    Object.defineProperty(input, 'clientHeight', { configurable: true, value: 32 });
+    Object.defineProperty(input, 'scrollHeight', { configurable: true, get: () => scrollHeight });
+    currentRect = new DOMRect(272, 796, 26.6, 26.6);
+    await act(async () => {
+      input.textContent = 'line one\nline two';
+      fireEvent.input(input);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(view.container.querySelector('.controls-mobile-multiline')).toBeTruthy();
+    await waitFor(() => {
+      const last = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+      expect(last?.x).toBeCloseTo(272, 2);
+      expect(last?.y).toBeCloseTo(796, 2);
+    });
+
+    // Clear back to empty: exits multiline and re-syncs single-line pasteBtn position
+    scrollHeight = 24;
+    currentRect = new DOMRect(300, 760, 26.6, 26.6);
+    await act(async () => {
+      input.textContent = '';
+      fireEvent.input(input);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(view.container.querySelector('.controls-mobile-multiline')).toBeNull();
+    await waitFor(() => {
+      const last = pluginMocks.syncOverlay.mock.calls.at(-1)?.[0] as Record<string, unknown> | undefined;
+      expect(last?.x).toBeCloseTo(300, 2);
+      expect(last?.y).toBeCloseTo(760, 2);
+    });
     view.unmount();
   });
 });

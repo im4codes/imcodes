@@ -227,7 +227,7 @@ describe('Composer mic stationary geometry in real Chromium', () => {
     }
   });
 
-  it('automatically stacks vertically and shrinks mobile split upload buttons on multiline across Developer and Non-Developer (.layout) modes in real Chromium', { timeout: 30000 }, async () => {
+  it('moves mobile multiline trailing bar below full-width input with horizontal split upload while keeping expanded & stacked side actions vertical across Developer and Non-Developer (.layout) modes in real Chromium', { timeout: 30000 }, async () => {
     const require = createRequire(import.meta.url);
     const { chromium } = require('playwright') as typeof import('playwright');
     if (!existsSync(chromium.executablePath())) {
@@ -299,9 +299,11 @@ describe('Composer mic stationary geometry in real Chromium', () => {
         expect(singleMetrics.relay.right).toBeLessThanOrEqual(singleMetrics.send.left + 0.5);
         expect(singleMetrics.paddingRight).toBeGreaterThanOrEqual(singleMetrics.neededRight);
 
-        // 2. Multiline non-transport (process): embedded split stacks vertically & shrinks to 20x20 without overlapping mic/send
+        // 2. Multiline non-transport (process): composer moves trailing bar statically below full-width input
+        // and keeps split upload horizontal (24x24) without right-edge padding cutout
         const procMetrics = await page.evaluate(() => {
           const controls = document.querySelector('[data-testid="controls"]') as HTMLElement;
+          const composer = document.querySelector('[data-testid="composer"]') as HTMLElement;
           const input = document.querySelector('[data-testid="input"]') as HTMLElement;
           const trailing = document.querySelector('[data-testid="trailing"]') as HTMLElement;
           controls.classList.add('controls-mobile-multiline');
@@ -313,25 +315,33 @@ describe('Composer mic stationary geometry in real Chromium', () => {
           const direct = document.querySelector('[data-testid="split-direct"]')!.getBoundingClientRect();
           const relay = document.querySelector('[data-testid="split-relay"]')!.getBoundingClientRect();
           const send = document.querySelector('[data-testid="mob-send"]')!.getBoundingClientRect();
+          const composerRect = composer.getBoundingClientRect();
           const inputRect = input.getBoundingClientRect();
           const trailingRect = trailing.getBoundingClientRect();
           return {
+            composerDirection: getComputedStyle(composer).flexDirection,
+            trailingPosition: getComputedStyle(trailing).position,
             flexDirection: getComputedStyle(split).flexDirection,
             paddingRight: Number.parseFloat(getComputedStyle(input).paddingRight || '0'),
-            neededRight: inputRect.right - trailingRect.left,
+            inputFullWidth: Math.abs(inputRect.width - composerRect.width) <= 1,
+            trailingBelowInput: trailingRect.top >= inputRect.bottom - 1,
             mic, direct, relay, send,
             inputHeight: inputRect.height,
           };
         });
-        expect(procMetrics.flexDirection).toBe('column');
-        expect(procMetrics.direct.width).toBe(20);
-        expect(procMetrics.direct.height).toBe(20);
-        expect(procMetrics.relay.width).toBe(20);
-        expect(procMetrics.relay.height).toBe(20);
-        expect(procMetrics.direct.bottom).toBeLessThanOrEqual(procMetrics.relay.top + 0.5);
+        expect(procMetrics.composerDirection).toBe('column');
+        expect(procMetrics.trailingPosition).toBe('static');
+        expect(procMetrics.flexDirection).toBe('row');
+        expect(procMetrics.paddingRight).toBeLessThanOrEqual(20);
+        expect(procMetrics.inputFullWidth).toBe(true);
+        expect(procMetrics.trailingBelowInput).toBe(true);
+        expect(procMetrics.direct.width).toBe(24);
+        expect(procMetrics.direct.height).toBe(24);
+        expect(procMetrics.relay.width).toBe(24);
+        expect(procMetrics.relay.height).toBe(24);
         expect(procMetrics.mic.right).toBeLessThanOrEqual(procMetrics.direct.left + 0.5);
-        expect(procMetrics.direct.right).toBeLessThanOrEqual(procMetrics.send.left + 0.5);
-        expect(procMetrics.paddingRight).toBeGreaterThanOrEqual(procMetrics.neededRight);
+        expect(procMetrics.direct.right).toBeLessThanOrEqual(procMetrics.relay.left + 0.5);
+        expect(procMetrics.relay.right).toBeLessThanOrEqual(procMetrics.send.left + 0.5);
 
         // 3. Expanded mobile composer stacks trailing actions + embedded split vertically (Voice top, split middle, Send bottom) with single-column padding-right
         const expandedMetrics = await page.evaluate(() => {

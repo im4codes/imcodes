@@ -7207,20 +7207,22 @@ export function SessionControls({ ws, activeSession, connected: connectedProp, i
     // variance (mobile 16px * 1.45 = 23.2px + 14px padding = 37.2px for 1 line vs
     // 60.4px for 2 lines; ~52.3px avoids both false positives and late flips).
     let measuredScrollHeight: number;
+    const inMultilineDom = !!root.closest('.controls-mobile-multiline');
     if (singleLineTrailingCount > 0) {
       // Measure against the single-line trailing padding so removing the embedded
-      // attachment button in multiline mode does not reclaim padding-right width
-      // and cause single/multiline oscillation near the right edge.
+      // attachment button or switching multiline input to full-width bottom-bar
+      // layout does not reclaim padding-right width and cause single/multiline
+      // oscillation near the right edge.
       const desiredClass = `controls-input-with-trailing-${singleLineTrailingCount}`;
       const hasTrailing = root.classList.contains('controls-input-with-trailing');
       const hasDesired = root.classList.contains(desiredClass);
       const hasOther = [1, 2, 3, 4, 5].some(
         (n) => n !== singleLineTrailingCount && root.classList.contains(`controls-input-with-trailing-${n}`),
       );
-      if (!hasTrailing || !hasDesired || hasOther) {
+      if (!hasTrailing || !hasDesired || hasOther || inMultilineDom) {
         const prevClassName = root.className;
         root.classList.remove('controls-input-with-trailing-1', 'controls-input-with-trailing-2', 'controls-input-with-trailing-3', 'controls-input-with-trailing-4', 'controls-input-with-trailing-5');
-        root.classList.add('controls-input', 'controls-input-with-trailing', desiredClass);
+        root.classList.add('controls-input', 'controls-input-with-trailing', desiredClass, 'controls-input-measuring-singleline');
         try {
           measuredScrollHeight = root.scrollHeight;
         } finally {
