@@ -721,6 +721,82 @@ stock.example.com {
       expect(readFileSync(caddyPath, 'utf8')).toBe(standaloneCustomWithCommentBrace);
       expect(resStandaloneCommentBrace.stderr).toContain('preserved custom /collabora/* handler');
 
+      // 1g. Strict BSD-awk guard: reject any `awk -v var=...` containing literal newlines across BOTH
+      // initial Caddyfile injection and legacy Caddyfile upgrade paths (reproduces macOS BSD awk failure).
+      const realAwkRes = spawnSync('which', ['awk'], { encoding: 'utf8' });
+      const realAwk = realAwkRes.stdout.trim() || '/usr/bin/awk';
+      const bsdAwk = join(bin, 'awk');
+      writeFileSync(
+        bsdAwk,
+        `#!/usr/bin/env bash
+set -euo pipefail
+check_val() {
+  local v="$1"
+  if [[ "$v" == *$'\\n'* ]]; then
+    echo "awk: newline in string $v at source line 1" >&2
+    exit 2
+  fi
+}
+args=("$@")
+i=0
+while [ "$i" -lt "\${#args[@]}" ]; do
+  a="\${args[$i]}"
+  if [ "$a" = "-v" ] && [ $((i + 1)) -lt "\${#args[@]}" ]; then
+    check_val "\${args[$((i + 1))]}"
+    i=$((i + 2))
+    continue
+  elif [[ "$a" == -v* ]] && [ "\${#a}" -gt 2 ]; then
+    check_val "\${a#-v}"
+  fi
+  i=$((i + 1))
+done
+exec "${realAwk}" "$@"
+`,
+      );
+      chmodSync(bsdAwk, 0o755);
+
+      // 1g-i: Initial Caddyfile injection under strict BSD awk
+      writeFileSync(caddyPath, 'bsd.example.com {\n\treverse_proxy server:19138\n}\n');
+      const bsdInjectInode = statSync(caddyPath).ino;
+      const resBsdInject = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resBsdInject.status, resBsdInject.stderr).toBe(0);
+      expect(statSync(caddyPath).ino).toBe(bsdInjectInode);
+      const bsdInjectAfter = readFileSync(caddyPath, 'utf8');
+      expect(bsdInjectAfter).toContain('@collabora_cool_html');
+      expect(bsdInjectAfter).toContain('reverse_proxy server:19138');
+      expect(bsdInjectAfter).toContain('reverse_proxy collabora:9980');
+
+      // 1g-ii: Legacy Caddyfile upgrade under strict BSD awk (with backslash comment + tabs)
+      const bsdLegacyCaddy = `bsd.example.com {
+\t# keep backslash \\t literal comment
+\thandle /collabora/* {
+\t\treverse_proxy collabora:9980 {
+\t\t\theader_up X-Forwarded-Proto {scheme}
+\t\t\theader_up X-Forwarded-Host {host}
+\t\t}
+\t}
+\treverse_proxy server:19138
+}
+`;
+      writeFileSync(caddyPath, bsdLegacyCaddy);
+      const bsdUpgradeInode = statSync(caddyPath).ino;
+      const resBsdUpgrade = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resBsdUpgrade.status, resBsdUpgrade.stderr).toBe(0);
+      expect(statSync(caddyPath).ino).toBe(bsdUpgradeInode);
+      const bsdUpgradeAfter = readFileSync(caddyPath, 'utf8');
+      expect(bsdUpgradeAfter).toContain('# keep backslash \\t literal comment');
+      expect(bsdUpgradeAfter).toContain('@collabora_cool_html');
+      expect(bsdUpgradeAfter).toContain('>Cache-Control "no-cache, must-revalidate"');
+      rmSync(bsdAwk, { force: true });
+
       const parsedFresh = parse(readFileSync(collabComposePath, 'utf8')) as {
         services: {
           collabora: { environment: Record<string, string>; volumes: string[] };

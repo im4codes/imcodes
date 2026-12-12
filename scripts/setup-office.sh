@@ -958,14 +958,21 @@ if [ ! -f "$CADDY_FILE" ]; then
   } > "$CADDY_FILE"
 elif ! grep -q "handle[[:space:]]\+/collabora/\*" "$CADDY_FILE"; then
   TMP_CADDY="$(mktemp)"
-  COLLAB_BLOCK="$(emit_collabora_caddy_block)"
-  if awk -v block="$COLLAB_BLOCK" '
+  BLOCK_FILE="$(mktemp)"
+  emit_collabora_caddy_block > "$BLOCK_FILE"
+  if awk -v block_file="$BLOCK_FILE" '
+    function emit_block_from_file(path,    bline) {
+      while ((getline bline < path) > 0) {
+        print bline
+      }
+      close(path)
+    }
     BEGIN { inserted = 0 }
     {
       trimmed = $0
       sub(/^[[:space:]]+/, "", trimmed)
       if (trimmed ~ /^reverse_proxy([[:space:]]|$)/ && trimmed ~ /19138/ && !inserted) {
-        print block
+        emit_block_from_file(block_file)
         inserted = 1
       }
       print $0
@@ -973,40 +980,24 @@ elif ! grep -q "handle[[:space:]]\+/collabora/\*" "$CADDY_FILE"; then
     END { if (!inserted) exit 2 }
   ' "$CADDY_FILE" > "$TMP_CADDY"; then
     cat "$TMP_CADDY" > "$CADDY_FILE"
-    rm -f "$TMP_CADDY"
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
   else
-    rm -f "$TMP_CADDY"
-    echo "Error: could not locate server upstream reverse_proxy (:19138) in $CADDY_FILE." >&2
-    exit 1
-  fi
-elif ! grep -q "handle[[:space:]]\+/collabora/\*" "$CADDY_FILE"; then
-  TMP_CADDY="$(mktemp)"
-  COLLAB_BLOCK="$(emit_collabora_caddy_block)"
-  if awk -v block="$COLLAB_BLOCK" '
-    BEGIN { inserted = 0 }
-    {
-      trimmed = $0
-      sub(/^[[:space:]]+/, "", trimmed)
-      if (trimmed ~ /^reverse_proxy([[:space:]]|$)/ && trimmed ~ /19138/ && !inserted) {
-        print block
-        inserted = 1
-      }
-      print $0
-    }
-    END { if (!inserted) exit 2 }
-  ' "$CADDY_FILE" > "$TMP_CADDY"; then
-    cat "$TMP_CADDY" > "$CADDY_FILE"
-    rm -f "$TMP_CADDY"
-  else
-    rm -f "$TMP_CADDY"
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
     echo "Error: could not locate server upstream reverse_proxy (:19138) in $CADDY_FILE." >&2
     exit 1
   fi
 else
   TMP_CADDY="$(mktemp)"
-  COLLAB_BLOCK="$(emit_collabora_caddy_block)"
+  BLOCK_FILE="$(mktemp)"
+  emit_collabora_caddy_block > "$BLOCK_FILE"
   AWK_STATUS=0
-  awk -v block="$COLLAB_BLOCK" '
+  awk -v block_file="$BLOCK_FILE" '
+    function emit_block_from_file(path,    bline) {
+      while ((getline bline < path) > 0) {
+        print bline
+      }
+      close(path)
+    }
     function scan_caddy_line(str, state, res,    len, k, ch, prev, esc, out, delta) {
       len = length(str)
       esc = 0
@@ -1160,7 +1151,7 @@ else
         if (i <= skip_until) continue
         s = line_site[i]
         if (s > 0 && migrate_site[s] && i == site_handle_start[s]) {
-          print block
+          emit_block_from_file(block_file)
           skip_until = site_handle_end[s]
           continue
         }
@@ -1172,17 +1163,17 @@ else
 
   if [ "$AWK_STATUS" -eq 0 ] || [ "$AWK_STATUS" -eq 5 ]; then
     cat "$TMP_CADDY" > "$CADDY_FILE"
-    rm -f "$TMP_CADDY"
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
     if [ "$AWK_STATUS" -eq 5 ]; then
       echo "Note: preserved custom /collabora/* handler(s) in $CADDY_FILE; merge @collabora_cool_html, @collabora_branding_pre, and @collabora_branding cache-control rules manually for custom blocks." >&2
     fi
   elif [ "$AWK_STATUS" -eq 3 ]; then
-    rm -f "$TMP_CADDY"
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
     echo "Note: preserved custom /collabora/* handler in $CADDY_FILE; route /collabora/browser/*/cool.html and /collabora/browser/*/branding-pre.js to server:19138 and set >Cache-Control \"no-cache, must-revalidate\" on /collabora/browser/*/branding*.{css,js} manually." >&2
   elif [ "$AWK_STATUS" -eq 4 ]; then
-    rm -f "$TMP_CADDY"
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
   else
-    rm -f "$TMP_CADDY"
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
     echo "Error: failed to inspect /collabora/* block in $CADDY_FILE." >&2
     exit 1
   fi
