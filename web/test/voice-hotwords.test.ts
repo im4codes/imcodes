@@ -40,6 +40,7 @@ import {
   updateVoiceHotwords,
 } from '../src/api.js';
 import { VoiceHotwordsSection } from '../src/components/VoiceHotwordsSection.js';
+import { VOICE_HOTWORDS_MAX_RAW_CHARS } from '../../shared/voice-hotwords.js';
 import { VoiceOverlay } from '../src/components/VoiceOverlay.js';
 import { SettingsPage } from '../src/pages/SettingsPage.js';
 
@@ -125,6 +126,65 @@ describe('web voice hotwords store, privacy gate, UI, and i18n parity', () => {
     });
   });
 
+  it('inserts => at cursor without doubling whitespace, respects max chars, and hides project button when no project is selected', () => {
+    render(h(VoiceHotwordsSection, { currentProjectName: 'my-proj' }));
+    const projectInput = screen.getByTestId('voice-hotwords-project-input') as HTMLTextAreaElement;
+    const globalInput = screen.getByTestId('voice-hotwords-global-input') as HTMLTextAreaElement;
+    const projectArrowBtn = screen.getByTestId('voice-hotwords-project-insert-arrow');
+    const globalArrowBtn = screen.getByTestId('voice-hotwords-global-insert-arrow');
+
+    // Insert in middle of project text
+    fireEvent.input(projectInput, { target: { value: '误识正确' } });
+    projectInput.setSelectionRange(2, 2);
+    fireEvent.click(projectArrowBtn);
+    expect(projectInput.value).toBe('误识 => 正确');
+    expect(projectInput.selectionStart).toBe(6);
+    expect(getProjectVoiceHotwordsRaw('my-proj')).toBe('误识 => 正确');
+
+    // Preceded by space avoids doubling leading space
+    fireEvent.input(globalInput, { target: { value: 'foo ' } });
+    globalInput.setSelectionRange(4, 4);
+    fireEvent.click(globalArrowBtn);
+    expect(globalInput.value).toBe('foo => ');
+    expect(getGlobalVoiceHotwordsRaw()).toBe('foo => ');
+
+    // Respects VOICE_HOTWORDS_MAX_RAW_CHARS cap
+    const nearLimit = 'a'.repeat(VOICE_HOTWORDS_MAX_RAW_CHARS - 2);
+    fireEvent.input(globalInput, { target: { value: nearLimit } });
+    globalInput.setSelectionRange(VOICE_HOTWORDS_MAX_RAW_CHARS - 2, VOICE_HOTWORDS_MAX_RAW_CHARS - 2);
+    fireEvent.click(globalArrowBtn);
+    expect(globalInput.value.length).toBe(VOICE_HOTWORDS_MAX_RAW_CHARS);
+    expect(getGlobalVoiceHotwordsRaw().length).toBe(VOICE_HOTWORDS_MAX_RAW_CHARS);
+
+    // Without selected project, project arrow button is hidden while global arrow button remains
+    cleanup();
+    localStorage.clear();
+    resetVoiceHotwordsScopeForTesting();
+    render(h(VoiceHotwordsSection, {}));
+    expect(screen.queryByTestId('voice-hotwords-project-insert-arrow')).toBeNull();
+    expect(screen.getByTestId('voice-hotwords-global-insert-arrow')).toBeTruthy();
+  });
+
+  it('saves project & global hotwords on Save button click and shows saved confirmation feedback', () => {
+    render(h(VoiceHotwordsSection, { currentProjectName: 'my-proj' }));
+    const projectInput = screen.getByTestId('voice-hotwords-project-input') as HTMLTextAreaElement;
+    const globalInput = screen.getByTestId('voice-hotwords-global-input') as HTMLTextAreaElement;
+    const saveBtn = screen.getByTestId('voice-hotwords-save-btn');
+
+    fireEvent.input(projectInput, { target: { value: '误识 => IM.codes' } });
+    fireEvent.input(globalInput, { target: { value: 'Antigravity' } });
+    expect(screen.queryByTestId('voice-hotwords-saved-status')).toBeNull();
+
+    fireEvent.click(saveBtn);
+    expect(getProjectVoiceHotwordsRaw('my-proj')).toBe('误识 => IM.codes');
+    expect(getGlobalVoiceHotwordsRaw()).toBe('Antigravity');
+    expect(screen.getByTestId('voice-hotwords-saved-status').textContent).toBe('settings.voice_hotwords_saved');
+
+    // Subsequent edit clears saved status
+    fireEvent.input(globalInput, { target: { value: 'Antigravity\nCodex' } });
+    expect(screen.queryByTestId('voice-hotwords-saved-status')).toBeNull();
+  });
+
   it('includes all voice hotword translation keys across all 7 supported locales', () => {
     const requiredKeys = [
       'voice_hotwords_title',
@@ -140,6 +200,9 @@ describe('web voice hotwords store, privacy gate, UI, and i18n parity', () => {
       'voice_hotwords_count',
       'voice_hotwords_share_toggle',
       'voice_hotwords_share_desc',
+      'voice_hotwords_insert_arrow',
+      'voice_hotwords_save',
+      'voice_hotwords_saved',
     ] as const;
 
     const locales = { en, 'zh-CN': zhCN, 'zh-TW': zhTW, ja, ko, es, ru } as const;
