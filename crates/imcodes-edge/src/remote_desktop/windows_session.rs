@@ -665,6 +665,66 @@ pub struct CuSessionProxySpec {
     pub stdin_pipe: Option<String>,
 }
 
+pub async fn read_cu_proxy_ctl_ready<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    use tokio::io::AsyncBufReadExt;
+    let mut ack_line = String::new();
+    let read_res = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        reader.read_line(&mut ack_line),
+    )
+    .await
+    .map_err(|_| "active_user_session_ready_timeout".to_string())?
+    .map_err(|e| format!("active_user_session_ready_failed:{e}"))?;
+    if read_res == 0 {
+        return Err("active_user_session_proxy_exited_early".to_string());
+    }
+    let ack: serde_json::Value = serde_json::from_str(ack_line.trim())
+        .map_err(|_| "active_user_session_bad_ready_ack".to_string())?;
+    if ack.get("ready").and_then(|v| v.as_bool()) != Some(true) {
+        let err = ack
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active_user_session_spawn_failed");
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+pub async fn read_cu_proxy_exit_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    deadline: std::time::Instant,
+) -> Result<i32, (String, bool)> {
+    use tokio::io::AsyncBufReadExt;
+    let mut exit_line = String::new();
+    let read_res = tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        reader.read_line(&mut exit_line),
+    )
+    .await
+    .map_err(|_| ("shell_session1_timeout".to_string(), true))?
+    .map_err(|e| (format!("active_user_session_exit_read_failed:{e}"), false))?;
+    if read_res == 0 {
+        return Err(("active_user_session_proxy_exited_early".to_string(), false));
+    }
+    let val: serde_json::Value = serde_json::from_str(exit_line.trim())
+        .map_err(|_| ("active_user_session_bad_exit_frame".to_string(), false))?;
+    if let Some(code) = val.get("exitCode").and_then(|c| c.as_i64()) {
+        return Ok(code as i32);
+    }
+    if let Some(err) = val
+        .get("error")
+        .and_then(|e| e.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err((err.to_string(), false));
+    }
+    Err(("active_user_session_missing_exit_code".to_string(), false))
+}
+
 pub fn build_windows_command_line(executable: &Path, args: &[String]) -> String {
     let mut parts = Vec::with_capacity(1 + args.len());
     parts.push(quote_windows_arg(&executable.to_string_lossy()));
@@ -1701,7 +1761,7 @@ mod win32 {
 
     pub struct ActiveUserPipedProcess {
         pub process: ActiveUserProcessGuard,
-        pub ctl: NamedPipeServer,
+        pub ctl: AsyncBufReader<NamedPipeServer>,
         pub stdin: Option<NamedPipeServer>,
         pub stdout: NamedPipeServer,
         pub stderr: NamedPipeServer,
@@ -1975,39 +2035,23 @@ mod win32 {
                 connect_pipe_for_pid(in_s, child_pid, deadline).await?;
             }
 
-            let mut reader = AsyncBufReader::new(&mut ctl_srv);
-            let mut ack_line = String::new();
-            let read_res = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(deadline),
-                reader.read_line(&mut ack_line),
-            )
-            .await
-            .map_err(|_| "active_user_session_ready_timeout".to_string())?
-            .map_err(|e| format!("active_user_session_ready_failed:{e}"))?;
-            if read_res == 0 {
-                return Err("active_user_session_proxy_exited_early".to_string());
-            }
-            let ack: serde_json::Value = serde_json::from_str(ack_line.trim())
-                .map_err(|_| "active_user_session_bad_ready_ack".to_string())?;
-            if ack.get("ready").and_then(|v| v.as_bool()) != Some(true) {
-                let err = ack
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("active_user_session_spawn_failed");
-                return Err(err.to_string());
-            }
-            Ok::<(), String>(())
+            let mut ctl_reader = AsyncBufReader::new(ctl_srv);
+            super::read_cu_proxy_ctl_ready(&mut ctl_reader, deadline).await?;
+            Ok::<AsyncBufReader<NamedPipeServer>, String>(ctl_reader)
         }
         .await;
 
-        if let Err(err) = setup_res {
-            guard.terminate();
-            return Err(err);
-        }
+        let ctl_reader = match setup_res {
+            Ok(r) => r,
+            Err(err) => {
+                guard.terminate();
+                return Err(err);
+            }
+        };
 
         Ok(ActiveUserPipedProcess {
             process: guard,
-            ctl: ctl_srv,
+            ctl: ctl_reader,
             stdin: in_srv,
             stdout: out_srv,
             stderr: err_srv,
@@ -2135,7 +2179,7 @@ mod win32 {
         let _ = writeln!(ctl_writer, r#"{{"ready":true}}"#);
         let _ = ctl_writer.flush();
 
-        let exit_code = loop {
+        let exit_res: Result<Option<i32>, &'static str> = loop {
             let ctl_alive = unsafe {
                 PeekNamedPipe(
                     ctl_raw_handle,
@@ -2154,19 +2198,26 @@ mod win32 {
                 }
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                break Err("active_user_session_ctl_disconnected");
             }
             match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
+                Ok(Some(status)) => break Ok(status.code()),
                 Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                Err(_) => break None,
+                Err(_) => break Err("active_user_session_child_wait_failed"),
             }
         };
-        let _ = writeln!(
-            ctl_writer,
-            "{}",
-            serde_json::json!({ "exitCode": exit_code })
-        );
+        let exit_payload = match exit_res {
+            Ok(Some(code)) => serde_json::json!({ "exitCode": code }),
+            Ok(None) => serde_json::json!({
+                "exitCode": serde_json::Value::Null,
+                "error": "active_user_session_missing_exit_code"
+            }),
+            Err(err) => serde_json::json!({
+                "exitCode": serde_json::Value::Null,
+                "error": err
+            }),
+        };
+        let _ = writeln!(ctl_writer, "{exit_payload}");
         let _ = ctl_writer.flush();
         0
     }
@@ -2699,5 +2750,46 @@ mod tests {
         assert_eq!(CU_SESSION_NONCE_ENV, "IMCODES_CU_SESSION_NONCE");
         let sddl = build_pipe_security_sddl("S-1-5-21-1000-2000-3000-1001").unwrap();
         assert!(sddl.contains("S-1-5-21-1000-2000-3000-1001"));
+    }
+
+    #[tokio::test]
+    async fn cu_proxy_shared_ctl_reader_preserves_coalesced_ready_and_exit_frame_and_rejects_early_eof() {
+        use tokio::io::{AsyncWriteExt, BufReader};
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        // 1. Short command coalescing `ready` + `exitCode` into a single pipe chunk MUST retain exitCode.
+        let (client_rw, mut proxy_rw) = tokio::io::duplex(4096);
+        proxy_rw
+            .write_all(b"{\"ready\":true}\n{\"exitCode\":7}\n")
+            .await
+            .unwrap();
+        drop(proxy_rw);
+        let mut reader = BufReader::new(client_rw);
+        read_cu_proxy_ctl_ready(&mut reader, deadline).await.unwrap();
+        let code = read_cu_proxy_exit_frame(&mut reader, deadline).await.unwrap();
+        assert_eq!(code, 7);
+
+        // 2. Early EOF without exit frame MUST fail closed rather than returning None / ok.
+        let (client_eof, mut proxy_eof) = tokio::io::duplex(4096);
+        proxy_eof.write_all(b"{\"ready\":true}\n").await.unwrap();
+        drop(proxy_eof);
+        let mut eof_reader = BufReader::new(client_eof);
+        read_cu_proxy_ctl_ready(&mut eof_reader, deadline).await.unwrap();
+        let err = read_cu_proxy_exit_frame(&mut eof_reader, deadline).await.unwrap_err();
+        assert_eq!(err.0, "active_user_session_proxy_exited_early");
+        assert!(!err.1);
+
+        // 3. Malformed exit frame MUST fail closed.
+        let (client_bad, mut proxy_bad) = tokio::io::duplex(4096);
+        proxy_bad
+            .write_all(b"{\"ready\":true}\nnot-json\n")
+            .await
+            .unwrap();
+        drop(proxy_bad);
+        let mut bad_reader = BufReader::new(client_bad);
+        read_cu_proxy_ctl_ready(&mut bad_reader, deadline).await.unwrap();
+        let bad_err = read_cu_proxy_exit_frame(&mut bad_reader, deadline).await.unwrap_err();
+        assert_eq!(bad_err.0, "active_user_session_bad_exit_frame");
+        assert!(!bad_err.1);
     }
 }
