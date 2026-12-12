@@ -1,0 +1,1085 @@
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Hono } from 'hono';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  CONTROLLED_NODE_ABI_EDGE,
+  CONTROLLED_NODE_ABI_MODERN,
+} from '../../shared/controlled-node-abi.js';
+import {
+  CONTROLLED_NODE_ARTIFACT_ASSETS,
+  CONTROLLED_NODE_ARTIFACT_HEADERS,
+  CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+  CONTROLLED_NODE_OS_LINUX,
+  CONTROLLED_NODE_OS_MAC,
+  CONTROLLED_NODE_OS_WIN,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME,
+  CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+  controlledNodeComputerUseHelperFilename,
+  controlledNodeReleaseArtifactEntryKey,
+} from '../../shared/controlled-node-artifacts.js';
+import {
+  CONTROLLED_NODE_UPGRADE_STATUS,
+  DAEMON_UPGRADE_DELIVERY_STATUS,
+  DAEMON_UPGRADE_SOURCE,
+  controlledNodeUpgradeStaggerMs,
+} from '../../shared/daemon-upgrade.js';
+import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../shared/remote-desktop.js';
+import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
+import {
+  REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+  REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME,
+  REMOTE_DESKTOP_WORKER_FILENAME,
+  REMOTE_DESKTOP_WORKER_IPC_VERSION,
+  REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
+} from '../../shared/remote-desktop-worker.js';
+import {
+  CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY,
+} from '../../shared/controlled-node-service.js';
+import { NODE_ROLE } from '../../shared/remote-exec.js';
+import type { Database } from '../src/db/client.js';
+import type { Env } from '../src/env.js';
+import { createEnrollRoutes } from '../src/routes/enroll.js';
+import { machinesRoutes } from '../src/routes/machines.js';
+import { serverRoutes } from '../src/routes/server.js';
+import { sha256Hex, signJwt } from '../src/security/crypto.js';
+import {
+  ArtifactCatalog,
+  resolveControlledNodeUpgradeArtifactAvailability,
+} from '../src/services/controlled-node-artifact-catalog.js';
+import {
+  invalidateR2ReleaseManifestCache,
+  invalidateReleaseArtifactsManifestCache,
+  setR2ManifestFetchForTests,
+} from '../src/services/controlled-node-artifact-distribution.js';
+import {
+  WINDOWS_TRANSITION_SUBDIR,
+  WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+} from '../src/services/windows-controlled-node-transition.js';
+import {
+  WsBridge,
+  __setLegacyUpgradePublisherSignerResolverForTests,
+} from '../src/ws/bridge.js';
+import { resetDaemonUpgradePublicationGateForTest } from '../src/ws/daemon-upgrade-publication-gate.js';
+
+class MockWs extends EventEmitter {
+  readyState = 1;
+  sentStrings: string[] = [];
+  close = vi.fn(() => {
+    this.readyState = 3;
+  });
+
+  send(data: string | Buffer): void {
+    if (typeof data === 'string') {
+      this.sentStrings.push(data);
+    }
+  }
+
+  sentMessages(): Array<Record<string, unknown>> {
+    return this.sentStrings.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+  }
+}
+
+const JWT_KEY = 'windows-transition-test-jwt-key!';
+const TRANSITION_SIGNER = 'a'.repeat(64);
+const LATEST_SIGNER = 'b'.repeat(64);
+const tempDirs: string[] = [];
+
+const ENV_KEYS = [
+  'IMCODES_NODE_EXE_DIR',
+  'APP_VERSION',
+  'IMCODES_WINDOWS_TRANSITION_MIN_VERSION',
+  'IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR',
+  'IMCODES_WINDOWS_TRANSITION_R2_PREFIX',
+  'IMCODES_WINDOWS_TRANSITION_GITHUB_TAG',
+  'USE_R2_ARTIFACT',
+  'CONTROLLED_NODE_ARTIFACT_R2_BASE_URL',
+  'CONTROLLED_NODE_ARTIFACT_R2_PREFIX',
+  'CONTROLLED_NODE_ARTIFACT_GITHUB_REPO',
+  'CONTROLLED_NODE_ARTIFACT_GITHUB_TAG',
+  'CONTROLLED_NODE_ARTIFACT_GITHUB_BASE_URL',
+] as const;
+
+const savedEnv: Record<string, string | undefined> = {};
+
+function sha256(buf: Buffer | string): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'imcodes-win-transition-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function writeFullWindowsBundle(
+  dir: string,
+  version: string,
+  options: {
+    signer?: string;
+    includeEdge?: boolean;
+    includeHelper?: boolean;
+    includeWorker?: boolean;
+    includeDesktopManifest?: boolean;
+    includeReleaseArtifactsManifest?: boolean;
+  } = {},
+): {
+  nodeBytes: Buffer;
+  helperBytes: Buffer;
+  workerBytes: Buffer;
+  workerManifestBytes: Buffer;
+  desktopManifestBytes: Buffer;
+} {
+  const signer = options.signer ?? LATEST_SIGNER;
+  mkdirSync(dir, { recursive: true });
+
+  const nodeBytes = Buffer.from(`win-node-binary-${version}-${signer.slice(0, 8)}`);
+  writeFileSync(join(dir, 'imcodes-node.exe'), nodeBytes);
+  writeFileSync(join(dir, 'imcodes-node.exe.manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    artifact: {
+      os: 'win',
+      arch: 'x64',
+      fileName: 'imcodes-node.exe',
+      size: nodeBytes.length,
+      sha256: sha256(nodeBytes),
+      authenticodeSignerSha256: signer,
+    },
+    build: { version },
+  }));
+
+  if (options.includeEdge) {
+    const edgeBytes = Buffer.from(`win-edge-binary-${version}-${signer.slice(0, 8)}`);
+    writeFileSync(join(dir, 'imcodes-edge.exe'), edgeBytes);
+    writeFileSync(join(dir, 'imcodes-edge.exe.manifest.json'), JSON.stringify({
+      schemaVersion: 1,
+      artifact: {
+        os: 'win',
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_EDGE,
+        fileName: 'imcodes-edge.exe',
+        size: edgeBytes.length,
+        sha256: sha256(edgeBytes),
+        authenticodeSignerSha256: signer,
+      },
+      build: { version },
+    }));
+  }
+
+  const helperFilename = controlledNodeComputerUseHelperFilename(CONTROLLED_NODE_OS_WIN);
+  const helperBytes = Buffer.from(`win-helper-binary-${version}`);
+  if (options.includeHelper !== false) {
+    const helperDir = join(dir, 'computer-use-helper', 'win32-x64');
+    mkdirSync(helperDir, { recursive: true });
+    writeFileSync(join(helperDir, helperFilename), helperBytes);
+  }
+
+  const workerDir = join(dir, 'remote-desktop-worker', 'win32-x64');
+  const workerBytes = Buffer.from(`win-rd-worker-${version}`);
+  const vdBytes = Buffer.from(`win-rd-vd-${version}`);
+  const workerManifestObj = {
+    manifestVersion: 2,
+    workerVersion: version,
+    protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+    ipcVersion: REMOTE_DESKTOP_WORKER_IPC_VERSION,
+    os: 'win32',
+    arch: 'x64',
+    fileName: REMOTE_DESKTOP_WORKER_FILENAME,
+    size: workerBytes.length,
+    sha256: sha256(workerBytes),
+    authenticodeSignerSha256: signer,
+    libwebrtcRevision: WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.libwebrtcRevision,
+    virtualDisplay: {
+      archiveFileName: REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+      packageManifestFileName: REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME,
+      size: vdBytes.length,
+      sha256: sha256(vdBytes),
+    },
+    toolchain: {
+      msvc: '14.40',
+      windowsSdk: '10.0.22621',
+      cmake: '3.30.0',
+      ninja: '1.12.0',
+      depotTools: WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.depotToolsRevision,
+    },
+  };
+  const workerManifestFilename = `${REMOTE_DESKTOP_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`;
+  const workerManifestBytes = Buffer.from(JSON.stringify(workerManifestObj));
+  if (options.includeWorker !== false) {
+    mkdirSync(workerDir, { recursive: true });
+    writeFileSync(join(workerDir, REMOTE_DESKTOP_WORKER_FILENAME), workerBytes);
+    writeFileSync(join(workerDir, REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME), vdBytes);
+    writeFileSync(join(workerDir, workerManifestFilename), workerManifestBytes);
+  }
+
+  const desktopManifestObj = {
+    schemaVersion: 1,
+    releaseVersion: version,
+    gitSha: 'deadbeef1234',
+    generatedAt: new Date().toISOString(),
+    targets: {
+      'win32-x64': {
+        target: 'win32-x64',
+        os: 'win32',
+        arch: 'x64',
+        components: {
+          'imcodes-node': {
+            component: 'imcodes-node',
+            version,
+            fileName: 'imcodes-node.exe',
+            sha256: sha256(nodeBytes),
+            sizeBytes: nodeBytes.length,
+            compat: { os: 'win32', arch: 'x64', authenticodeSignerSha256: signer },
+          },
+          'remote-desktop': {
+            component: 'remote-desktop',
+            version,
+            fileName: REMOTE_DESKTOP_WORKER_FILENAME,
+            sha256: sha256(workerBytes),
+            sizeBytes: workerBytes.length,
+            compat: { os: 'win32', arch: 'x64', protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION, authenticodeSignerSha256: signer },
+          },
+          'open-computer-use': {
+            component: 'open-computer-use',
+            version,
+            fileName: helperFilename,
+            sha256: sha256(helperBytes),
+            sizeBytes: helperBytes.length,
+            compat: { os: 'win32', arch: 'x64' },
+          },
+          'daemon-runtime': {
+            component: 'daemon-runtime',
+            version,
+            fileName: 'daemon-runtime-win32-x64.zip',
+            sha256: 'd'.repeat(64),
+            sizeBytes: 128,
+            compat: { os: 'win32', arch: 'x64', nodeVersion: 'v24.16.0', authenticodeSignerSha256: signer },
+          },
+        },
+      },
+    },
+  };
+  const desktopManifestBytes = Buffer.from(JSON.stringify(desktopManifestObj));
+  if (options.includeDesktopManifest !== false) {
+    writeFileSync(join(dir, 'desktop-release-win32-x64.manifest.json'), desktopManifestBytes);
+  }
+
+  if (options.includeReleaseArtifactsManifest !== false) {
+    const manifestJson = {
+      schemaVersion: CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_SCHEMA_VERSION,
+      version,
+      generatedAt: new Date().toISOString(),
+      artifacts: {
+        [controlledNodeReleaseArtifactEntryKey({
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        })]: {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+          abiProfile: CONTROLLED_NODE_ABI_MODERN,
+          assetFilename: 'imcodes-node-win-x64.exe',
+          relativePath: 'imcodes-node.exe',
+          sha256: sha256(nodeBytes),
+          sizeBytes: nodeBytes.length,
+          version,
+          authenticodeSignerSha256: signer,
+        },
+        [controlledNodeReleaseArtifactEntryKey({
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+        })]: {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+          assetFilename: helperFilename,
+          relativePath: `computer-use-helper/win32-x64/${helperFilename}`,
+          sha256: sha256(helperBytes),
+          sizeBytes: helperBytes.length,
+          version,
+        },
+        [controlledNodeReleaseArtifactEntryKey({
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+        })]: {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+          assetFilename: REMOTE_DESKTOP_WORKER_FILENAME,
+          relativePath: `remote-desktop-worker/win32-x64/${REMOTE_DESKTOP_WORKER_FILENAME}`,
+          sha256: sha256(workerBytes),
+          sizeBytes: workerBytes.length,
+          version,
+          authenticodeSignerSha256: signer,
+        },
+        [controlledNodeReleaseArtifactEntryKey({
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+        })]: {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+          assetFilename: 'desktop-release-win32-x64.manifest.json',
+          relativePath: 'desktop-release-win32-x64.manifest.json',
+          sha256: sha256(desktopManifestBytes),
+          sizeBytes: desktopManifestBytes.length,
+          version,
+        },
+      },
+    };
+    writeFileSync(join(dir, CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME), JSON.stringify(manifestJson));
+  }
+
+  return {
+    nodeBytes,
+    helperBytes,
+    workerBytes,
+    workerManifestBytes,
+    desktopManifestBytes,
+  };
+}
+
+function writeNonWindowsArtifacts(dir: string, version: string): void {
+  const linuxBytes = Buffer.from(`linux-${version}`);
+  writeFileSync(join(dir, 'imcodes-node-linux'), linuxBytes);
+  writeFileSync(join(dir, 'imcodes-node-linux.manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    artifact: {
+      os: 'linux',
+      arch: 'x64',
+      fileName: 'imcodes-node-linux',
+      size: linuxBytes.length,
+      sha256: sha256(linuxBytes),
+    },
+    build: { version },
+  }));
+
+  const macBytes = Buffer.from(`mac-${version}`);
+  writeFileSync(join(dir, 'imcodes-node-macos'), macBytes);
+  writeFileSync(join(dir, 'imcodes-node-macos.manifest.json'), JSON.stringify({
+    schemaVersion: 1,
+    artifact: {
+      os: 'mac',
+      arch: 'universal',
+      fileName: 'imcodes-node-macos',
+      size: macBytes.length,
+      sha256: sha256(macBytes),
+    },
+    build: { version },
+  }));
+}
+
+async function waitForPostAuthUpgradeArmed(bridge: WsBridge): Promise<void> {
+  const internal = bridge as unknown as { authPromise: Promise<void> | null };
+  const authPromise = internal.authPromise;
+  expect(authPromise).not.toBeNull();
+  await authPromise;
+  expect(internal.authPromise).toBeNull();
+  expect(bridge.isDaemonConnected()).toBe(true);
+}
+
+describe('Windows controlled-node transitional version routing and fail-closed gates', () => {
+  let restorePublisherSignerResolver: (() => void) | null = null;
+  const bridgesToCleanup: WsBridge[] = [];
+
+  beforeEach(() => {
+    for (const k of ENV_KEYS) {
+      savedEnv[k] = process.env[k];
+      delete process.env[k];
+    }
+    invalidateReleaseArtifactsManifestCache();
+    invalidateR2ReleaseManifestCache();
+    setR2ManifestFetchForTests(null);
+    restorePublisherSignerResolver = __setLegacyUpgradePublisherSignerResolverForTests(
+      async () => TRANSITION_SIGNER,
+    );
+  });
+
+  afterEach(() => {
+    while (bridgesToCleanup.length > 0) {
+      bridgesToCleanup.pop()!.dispose();
+    }
+    restorePublisherSignerResolver?.();
+    restorePublisherSignerResolver = null;
+    vi.useRealTimers();
+    resetDaemonUpgradePublicationGateForTest();
+    setR2ManifestFetchForTests(null);
+    invalidateReleaseArtifactsManifestCache();
+    invalidateR2ReleaseManifestCache();
+    for (const k of ENV_KEYS) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves existing single-track latest resolution when transition env is unset', async () => {
+    const mainDir = makeTempDir();
+    writeFullWindowsBundle(mainDir, '0.3.0');
+    writeFullWindowsBundle(join(mainDir, WINDOWS_TRANSITION_SUBDIR), '0.2.0', { signer: TRANSITION_SIGNER });
+    const catalog = new ArtifactCatalog();
+
+    const avail = await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    });
+    expect(avail).toEqual({
+      configured: true,
+      available: true,
+      targetVersion: '0.3.0',
+      bridgedToEdge: false,
+    });
+  });
+
+  it('routes legacy Windows controlled nodes to transitional release and keeps >= minVersion + non-Windows/full on latest', async () => {
+    const mainDir = makeTempDir();
+    writeFullWindowsBundle(mainDir, '0.3.0');
+    writeNonWindowsArtifacts(mainDir, '0.3.0');
+    writeFullWindowsBundle(join(mainDir, WINDOWS_TRANSITION_SUBDIR), '0.2.0', { signer: TRANSITION_SIGNER });
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
+    const catalog = new ArtifactCatalog();
+
+    for (const legacyVer of [null, undefined, '', 'not-a-semver', '0.1.9', '0.2.0-dev.1']) {
+      const avail = await resolveControlledNodeUpgradeArtifactAvailability({
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        nodeRole: NODE_ROLE.CONTROLLED,
+        daemonVersion: legacyVer,
+        artifactDir: mainDir,
+        artifactCatalog: catalog,
+      });
+      expect(avail).toEqual({
+        configured: true,
+        available: true,
+        targetVersion: '0.2.0',
+        bridgedToEdge: false,
+      });
+    }
+
+    for (const currentOrNewer of ['0.2.0', '0.2.1', '0.3.0-dev.1']) {
+      const avail = await resolveControlledNodeUpgradeArtifactAvailability({
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        nodeRole: NODE_ROLE.CONTROLLED,
+        daemonVersion: currentOrNewer,
+        artifactDir: mainDir,
+        artifactCatalog: catalog,
+      });
+      expect(avail).toEqual({
+        configured: true,
+        available: true,
+        targetVersion: '0.3.0',
+        bridgedToEdge: false,
+      });
+    }
+
+    for (const nonWinOs of [CONTROLLED_NODE_OS_LINUX, CONTROLLED_NODE_OS_MAC]) {
+      const avail = await resolveControlledNodeUpgradeArtifactAvailability({
+        os: nonWinOs,
+        arch: nonWinOs === CONTROLLED_NODE_OS_MAC ? 'universal' : 'x64',
+        abiProfile: CONTROLLED_NODE_ABI_MODERN,
+        nodeRole: NODE_ROLE.CONTROLLED,
+        daemonVersion: '0.1.0',
+        artifactDir: mainDir,
+        artifactCatalog: catalog,
+      });
+      expect(avail).toEqual({
+        configured: true,
+        available: true,
+        targetVersion: '0.3.0',
+        bridgedToEdge: false,
+      });
+    }
+
+    const fullDaemonAvail = await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.FULL,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    });
+    expect(fullDaemonAvail.targetVersion).toBe('0.3.0');
+  });
+
+  it('fails closed (never falling back to latest) when transitional archive or threshold config is invalid/missing', async () => {
+    const mainDir = makeTempDir();
+    writeFullWindowsBundle(mainDir, '0.3.0');
+    const catalog = new ArtifactCatalog();
+
+    // Missing windows-transition dir (and no IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR)
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: false,
+      reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+    });
+
+    // Even when IMCODES_NODE_EXE_DIR is unset completely, must NOT claim available!
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+    })).toEqual({
+      configured: true,
+      available: false,
+      reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+    });
+
+    // Pointing transition dir back at mainDir fails closed.
+    process.env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR = mainDir;
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: false,
+      reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+    });
+
+    // Transitional dir whose bundled version is < minVersion fails closed (prevents infinite Step 1 loop).
+    const olderTransitionDir = makeTempDir();
+    writeFullWindowsBundle(olderTransitionDir, '0.1.5', { signer: TRANSITION_SIGNER });
+    process.env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR = olderTransitionDir;
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: false,
+      reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+    });
+
+    // Malformed minVersion fails closed for Windows controlled nodes.
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = 'latest';
+    const validTransitionDir = makeTempDir();
+    writeFullWindowsBundle(validTransitionDir, '0.2.0', { signer: TRANSITION_SIGNER });
+    process.env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR = validTransitionDir;
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: false,
+      reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+    });
+  });
+
+  it('serves transitional assets on /api/enroll/v2/node-artifact, pins external redirects away from latest R2/GitHub, and returns 503 when unavailable', async () => {
+    const mainDir = makeTempDir();
+    const latestBundle = writeFullWindowsBundle(mainDir, '0.3.0', { signer: LATEST_SIGNER });
+    const transitionDir = join(mainDir, WINDOWS_TRANSITION_SUBDIR);
+    const transBundle = writeFullWindowsBundle(transitionDir, '0.2.0', { signer: TRANSITION_SIGNER });
+
+    process.env.IMCODES_NODE_EXE_DIR = mainDir;
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
+    process.env.CONTROLLED_NODE_ARTIFACT_GITHUB_REPO = 'im4codes/imcodes';
+    process.env.CONTROLLED_NODE_ARTIFACT_GITHUB_TAG = 'controlled-node-v0.3.0';
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL = 'https://dl.example.test';
+
+    // Simulate R2 live manifest reporting 0.3.0 (latest) on default master channel,
+    // plus an optional isolated transition prefix reporting 0.2.0.
+    setR2ManifestFetchForTests(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(`https://dl.example.test/win-transition/v0.2.0/master/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`)) {
+        return new Response(JSON.stringify({ version: '0.2.0' }), { status: 200 });
+      }
+      if (url.startsWith(`https://dl.example.test/master/${CONTROLLED_NODE_RELEASE_ARTIFACTS_MANIFEST_FILENAME}`)) {
+        return new Response(JSON.stringify({ version: '0.3.0' }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const tokenLegacy = 'tok-legacy-win';
+    const tokenHop2 = 'tok-hop2-win';
+    const tokenMissingVer = 'tok-missing-ver-win';
+    const tokenFullWin = 'tok-full-win';
+    const servers = [
+      {
+        id: 'srv-win-legacy',
+        token_hash: sha256Hex(tokenLegacy),
+        node_role: NODE_ROLE.CONTROLLED,
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        daemon_version: '0.1.9',
+        owner_status: 'active',
+      },
+      {
+        id: 'srv-win-hop2',
+        token_hash: sha256Hex(tokenHop2),
+        node_role: NODE_ROLE.CONTROLLED,
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        daemon_version: '0.2.0',
+        owner_status: 'active',
+      },
+      {
+        id: 'srv-win-missing',
+        token_hash: sha256Hex(tokenMissingVer),
+        node_role: NODE_ROLE.CONTROLLED,
+        revoked_at: null,
+        os: null,
+        arch: null,
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        daemon_version: null,
+        owner_status: 'active',
+      },
+      {
+        id: 'srv-win-full',
+        token_hash: sha256Hex(tokenFullWin),
+        node_role: NODE_ROLE.FULL,
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        daemon_version: '0.1.0',
+        owner_status: 'active',
+      },
+    ];
+
+    const mockDb = {
+      queryOne: async (_sql: string, params: unknown[] = []) => (
+        servers.find((s) => s.id === params[0]) ?? null
+      ),
+      execute: async () => ({ changes: 1 }),
+    } as unknown as Database;
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.onError((err, c) => {
+      throw err;
+    });
+    app.use('*', async (c, next) => {
+      c.env = { DB: mockDb } as unknown as Env;
+      await next();
+    });
+    app.route('/api/enroll', createEnrollRoutes(new ArtifactCatalog()));
+
+    // 1. Legacy Windows controlled node receives 0.2.0 for NODE, worker, worker manifest, helper, and desktop release manifest
+    const nodeRes = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=node',
+      { headers: { authorization: `Bearer ${tokenLegacy}` } },
+    );
+    expect(nodeRes.status).toBe(200);
+    expect(nodeRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    expect(nodeRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256)).toBe(sha256(transBundle.nodeBytes));
+    expect(Buffer.from(await nodeRes.arrayBuffer())).toEqual(transBundle.nodeBytes);
+
+    const helperRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER}`,
+      { headers: { authorization: `Bearer ${tokenLegacy}` } },
+    );
+    expect(helperRes.status).toBe(200);
+    expect(helperRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256)).toBe(sha256(transBundle.helperBytes));
+    expect(Buffer.from(await helperRes.arrayBuffer())).toEqual(transBundle.helperBytes);
+
+    const workerRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER}`,
+      { headers: { authorization: `Bearer ${tokenLegacy}` } },
+    );
+    expect(workerRes.status).toBe(200);
+    expect(workerRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    expect(Buffer.from(await workerRes.arrayBuffer())).toEqual(transBundle.workerBytes);
+
+    const workerManifestRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST}`,
+      { headers: { authorization: `Bearer ${tokenLegacy}` } },
+    );
+    expect(workerManifestRes.status).toBe(200);
+    expect(workerManifestRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    await workerManifestRes.arrayBuffer();
+
+    const desktopManifestRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST}`,
+      { headers: { authorization: `Bearer ${tokenLegacy}` } },
+    );
+    expect(desktopManifestRes.status).toBe(200);
+    expect(desktopManifestRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    await desktopManifestRes.arrayBuffer();
+
+    const headNodeRes = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=node',
+      { method: 'HEAD', headers: { authorization: `Bearer ${tokenLegacy}` } },
+    );
+    expect(headNodeRes.status).toBe(200);
+    expect(headNodeRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    expect(headNodeRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256)).toBe(sha256(transBundle.nodeBytes));
+
+    // Missing DB os/daemon_version on Windows controlled request also hits transition (fail-safe).
+    const missingVerNodeRes = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-missing&os=win&arch=x64&asset=node',
+      { headers: { authorization: `Bearer ${tokenMissingVer}` } },
+    );
+    expect(missingVerNodeRes.status).toBe(200);
+    expect(missingVerNodeRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    await missingVerNodeRes.arrayBuffer();
+
+    // External redirect without IMCODES_WINDOWS_TRANSITION_R2_PREFIX skips latest R2 channel
+    // and pins GitHub release redirect strictly to controlled-node-v0.2.0 (NOT controlled-node-v0.3.0).
+    const redirectRes = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=node',
+      {
+        headers: {
+          authorization: `Bearer ${tokenLegacy}`,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+        },
+      },
+    );
+    expect(redirectRes.status).toBe(302);
+    expect(redirectRes.headers.get('location')).toBe(
+      'https://github.com/im4codes/imcodes/releases/download/controlled-node-v0.2.0/imcodes-node-win-x64.exe',
+    );
+    expect(redirectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+
+    // External redirect WITH IMCODES_WINDOWS_TRANSITION_R2_PREFIX uses the transitional R2 prefix.
+    process.env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX = 'win-transition/v0.2.0';
+    const r2TransitionRedirectRes = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=node',
+      {
+        headers: {
+          authorization: `Bearer ${tokenLegacy}`,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+        },
+      },
+    );
+    expect(r2TransitionRedirectRes.status).toBe(302);
+    expect(r2TransitionRedirectRes.headers.get('location')).toContain(
+      'https://dl.example.test/win-transition/v0.2.0/master/imcodes-node-win-x64.exe?v=',
+    );
+
+    // 2. Hop 2 (>= 0.2.0) and Full daemon both receive 0.3.0 (latest)
+    const hop2Res = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-hop2&os=win&arch=x64&asset=node',
+      { headers: { authorization: `Bearer ${tokenHop2}` } },
+    );
+    expect(hop2Res.status).toBe(200);
+    expect(hop2Res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
+    expect(Buffer.from(await hop2Res.arrayBuffer())).toEqual(latestBundle.nodeBytes);
+
+    const fullRes = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-full&os=win&arch=x64&asset=node',
+      { headers: { authorization: `Bearer ${tokenFullWin}` } },
+    );
+    expect(fullRes.status).toBe(200);
+    expect(fullRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
+    await fullRes.arrayBuffer();
+
+    // 3. Remove transitional dir -> legacy node fails closed with 503 transitional_artifact_unavailable (NEVER 0.3.0),
+    // while Hop 2 still downloads 0.3.0 normally.
+    rmSync(transitionDir, { recursive: true, force: true });
+    for (const asset of [
+      CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST,
+    ]) {
+      const failRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=srv-win-legacy&os=win&arch=x64&asset=${asset}`,
+        { headers: { authorization: `Bearer ${tokenLegacy}` } },
+      );
+      expect(failRes.status).toBe(503);
+      expect(await failRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+    }
+
+    const hop2StillOk = await app.request(
+      '/api/enroll/v2/node-artifact?serverId=srv-win-hop2&os=win&arch=x64&asset=node',
+      { headers: { authorization: `Bearer ${tokenHop2}` } },
+    );
+    expect(hop2StillOk.status).toBe(200);
+    expect(hop2StillOk.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
+    await hop2StillOk.arrayBuffer();
+  });
+
+  it('enforces two-hop WsBridge auto-upgrade (Hop 1 -> transition, Hop 2 -> latest), blocks forced latest target, and distinguishes machines/upgrade routes', async () => {
+    const mainDir = makeTempDir();
+    writeFullWindowsBundle(mainDir, '0.3.0', { signer: LATEST_SIGNER });
+    const transitionDir = join(mainDir, WINDOWS_TRANSITION_SUBDIR);
+    writeFullWindowsBundle(transitionDir, '0.2.0', { signer: TRANSITION_SIGNER });
+
+    process.env.IMCODES_NODE_EXE_DIR = mainDir;
+    process.env.APP_VERSION = '0.3.0';
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
+
+    const ownerId = 'owner-win-trans';
+    const legacyId = 'srv-bridge-legacy';
+    const hop2Id = 'srv-bridge-hop2';
+    const legacyToken = 'tok-bridge-legacy';
+    const hop2Token = 'tok-bridge-hop2';
+    let persistedLegacyVersion: string | null = '0.1.5';
+
+    const rows = [
+      {
+        id: legacyId,
+        user_id: ownerId,
+        node_id: '1122334455',
+        ref_name: 'win-legacy',
+        display_name: 'Win Legacy',
+        status: 'online',
+        node_role: NODE_ROLE.CONTROLLED,
+        host_server_id: null,
+        token_hash: sha256Hex(legacyToken),
+        last_heartbeat_at: Date.now(),
+        exec_enabled: true,
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        get daemon_version() { return persistedLegacyVersion; },
+        set daemon_version(v: string | null) { persistedLegacyVersion = v; },
+        revoked_at: null,
+        auto_unlock_configured: false,
+        controlled_capabilities: [],
+        controlled_upgrade_status: CONTROLLED_NODE_UPGRADE_STATUS.CURRENT,
+        controlled_upgrade_target_version: null,
+        controlled_upgrade_reason: null,
+        controlled_worker_refresh_attempt_id: null,
+        controlled_worker_refresh_phase: null,
+        controlled_worker_refresh_installed_version: null,
+        controlled_worker_refresh_target_version: null,
+        controlled_worker_refresh_artifact_sha256: null,
+        controlled_worker_refresh_reason: null,
+        controlled_worker_refresh_recorded_at: null,
+        remote_desktop_host_id: null,
+        team_ids: [],
+        team_names: [],
+        access_role: 'owner',
+        access_source: 'owner',
+        exec_granted: false,
+        can_rename: true,
+        access_expires_at: null,
+      },
+      {
+        id: hop2Id,
+        user_id: ownerId,
+        node_id: '6677889900',
+        ref_name: 'win-hop2',
+        display_name: 'Win Hop2',
+        status: 'online',
+        node_role: NODE_ROLE.CONTROLLED,
+        host_server_id: null,
+        token_hash: sha256Hex(hop2Token),
+        last_heartbeat_at: Date.now(),
+        exec_enabled: true,
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        daemon_version: '0.2.0',
+        revoked_at: null,
+        auto_unlock_configured: false,
+        controlled_capabilities: [],
+        controlled_upgrade_status: CONTROLLED_NODE_UPGRADE_STATUS.CURRENT,
+        controlled_upgrade_target_version: null,
+        controlled_upgrade_reason: null,
+        controlled_worker_refresh_attempt_id: null,
+        controlled_worker_refresh_phase: null,
+        controlled_worker_refresh_installed_version: null,
+        controlled_worker_refresh_target_version: null,
+        controlled_worker_refresh_artifact_sha256: null,
+        controlled_worker_refresh_reason: null,
+        controlled_worker_refresh_recorded_at: null,
+        remote_desktop_host_id: null,
+        team_ids: [],
+        team_names: [],
+        access_role: 'owner',
+        access_source: 'owner',
+        exec_granted: false,
+        can_rename: true,
+        access_expires_at: null,
+      },
+    ];
+
+    const mockDb = {
+      query: async () => rows,
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (!sql.includes('FROM servers') && sql.includes('FROM users')) {
+          return { id: ownerId, status: 'active', role: 'member', password_updated_at: null };
+        }
+        const row = rows.find((r) => params.includes(r.id)) ?? null;
+        if (!row) return null;
+        if (sql.includes('owner_status')) {
+          return { ...row, owner_status: 'active', actor_status: 'active' };
+        }
+        return row;
+      },
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('daemon_version') && typeof params[params.length - 1] === 'string') {
+          const target = rows.find((r) => r.id === params[params.length - 1]);
+          if (target && typeof params[1] === 'string') {
+            target.daemon_version = params[1];
+          }
+        }
+        return { changes: 1 };
+      },
+    } as unknown as Database;
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.onError((err, c) => {
+      throw err;
+    });
+    app.use('*', async (c, next) => {
+      c.env = {
+        DB: mockDb,
+        JWT_SIGNING_KEY: JWT_KEY,
+        SERVER_URL: 'https://deck.example.com',
+      } as unknown as Env;
+      await next();
+    });
+    app.route('/api/machines', machinesRoutes);
+    app.route('/api/server', serverRoutes);
+    const authHeaders = {
+      authorization: `Bearer ${signJwt({ sub: ownerId, type: 'web' }, JWT_KEY, 3600)}`,
+    };
+
+    // 1. Seed a stale offline request targeting 0.3.0 BEFORE the legacy node authenticates.
+    // On auth with 0.1.5, syncControlledNodeArtifactAvailability must clear it instead of flushing 0.3.0!
+    const bridge = WsBridge.get(legacyId);
+    bridgesToCleanup.push(bridge);
+    bridge.requestDaemonUpgrade({ targetVersion: '0.3.0', source: DAEMON_UPGRADE_SOURCE.MANUAL });
+
+    vi.useFakeTimers();
+    const ws1 = new MockWs();
+    const wsEnv = { JWT_SIGNING_KEY: JWT_KEY, BOT_ENCRYPTION_KEY: '0'.repeat(32) } as Env;
+    bridge.handleDaemonConnection(ws1 as never, mockDb, wsEnv);
+    ws1.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: legacyId,
+      token: legacyToken,
+      daemonVersion: '0.1.5',
+      nodeRole: NODE_ROLE.CONTROLLED,
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(bridge);
+
+    // Direct request trying to force 0.3.0 must be rejected fail-closed.
+    const forcedLatest = bridge.requestDaemonUpgrade({
+      targetVersion: '0.3.0',
+      source: DAEMON_UPGRADE_SOURCE.MANUAL,
+    });
+    expect(forcedLatest.ok).toBe(false);
+    expect(forcedLatest.reason).toBe(WINDOWS_TRANSITION_UNAVAILABLE_ERROR);
+
+    // Advance virtual clock past post-auth stagger and check auto-upgrade targeted 0.2.0 (NOT 0.3.0).
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(legacyId) + 30);
+    vi.useRealTimers();
+    const hop1Upgrades = ws1.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+    expect(hop1Upgrades).toHaveLength(1);
+    expect(hop1Upgrades[0]?.targetVersion).toBe('0.2.0');
+
+    // Manual route POST /api/machines/:serverId/upgrade also targets 0.2.0 for legacy node and 0.3.0 for hop2 node
+    const manualLegacyRes = await app.request(`/api/machines/${legacyId}/upgrade`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(manualLegacyRes.status).toBe(200);
+    expect((await manualLegacyRes.json() as Record<string, unknown>).targetVersion).toBe('0.2.0');
+
+    const manualHop2Bridge = WsBridge.get(hop2Id);
+    bridgesToCleanup.push(manualHop2Bridge);
+    const manualHop2Res = await app.request(`/api/server/${hop2Id}/upgrade`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(manualHop2Res.status).toBe(200);
+    expect((await manualHop2Res.json() as Record<string, unknown>).targetVersion).toBe('0.3.0');
+
+    // Hop 2 reconnect after upgrading to 0.2.0: must now auto-upgrade to 0.3.0!
+    vi.useFakeTimers();
+    const ws2 = new MockWs();
+    bridge.handleDaemonConnection(ws2 as never, mockDb, wsEnv);
+    ws2.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: legacyId,
+      token: legacyToken,
+      daemonVersion: '0.2.0',
+      nodeRole: NODE_ROLE.CONTROLLED,
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(bridge);
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(legacyId) + 30);
+    vi.useRealTimers();
+
+    const hop2Upgrades = ws2.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+    expect(hop2Upgrades).toHaveLength(1);
+    expect(hop2Upgrades[0]?.targetVersion).toBe('0.3.0');
+
+    // GET /api/machines with transitional dir removed must keep cache entries separate between legacy (<0.2.0) and hop2 (>=0.2.0)
+    persistedLegacyVersion = '0.1.5';
+    bridge.dispose();
+    rmSync(transitionDir, { recursive: true, force: true });
+
+    const listRes = await app.request('/api/machines', { headers: authHeaders });
+    expect(listRes.status).toBe(200);
+    const listBody = await listRes.json() as { machines: Array<Record<string, unknown>> };
+    const legacyView = listBody.machines.find((m) => m.serverId === legacyId)!;
+    const hop2View = listBody.machines.find((m) => m.serverId === hop2Id)!;
+    expect(legacyView.updateAvailable).toBeUndefined();
+    expect(hop2View.updateAvailable).toBe(true);
+
+    // Upgrade endpoints return 409 transitional_artifact_unavailable for legacy node when transitional dir is missing
+    const legacyFailMachineRes = await app.request(`/api/machines/${legacyId}/upgrade`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(legacyFailMachineRes.status).toBe(409);
+    expect(await legacyFailMachineRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+
+    const legacyFailServerRes = await app.request(`/api/server/${legacyId}/upgrade`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(legacyFailServerRes.status).toBe(409);
+    expect(await legacyFailServerRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+  });
+});

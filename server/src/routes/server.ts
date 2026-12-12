@@ -63,6 +63,7 @@ import { globalTaskHub } from '../services/global-task-hub.js';
 import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import { normalizeServerRemarkInput, sanitizeServerRemarkForRead } from '../../../shared/server-remark.js';
 import { resolveControlledNodeUpgradeArtifactAvailability } from '../services/controlled-node-artifact-catalog.js';
+import { hasWindowsControlledNodeTransitionConfig } from '../services/windows-controlled-node-transition.js';
 import { sha256Hex, randomHex } from '../security/crypto.js';
 import { requireAuth } from '../security/authorization.js';
 import { z } from 'zod';
@@ -1234,6 +1235,7 @@ serverRoutes.post('/:id/upgrade', requireAuth(), async (c) => {
     os?: string | null;
     arch?: string | null;
     abi_profile?: unknown;
+    daemon_version?: string | null;
   }) | null;
   let controlledUpgradeTargetVersion: string | undefined;
   if (srv?.node_role === NODE_ROLE.CONTROLLED) {
@@ -1241,13 +1243,19 @@ serverRoutes.post('/:id/upgrade', requireAuth(), async (c) => {
     if (!controlledAccess) {
       return c.json({ error: 'not_found' }, 404);
     }
-    if (process.env.IMCODES_NODE_EXE_DIR?.trim()) {
+    if (process.env.IMCODES_NODE_EXE_DIR?.trim() || hasWindowsControlledNodeTransitionConfig()) {
+      const existingBridge = WsBridge.find?.(serverId);
+      const effectiveDaemonVersion = existingBridge?.isDaemonConnected?.()
+        ? existingBridge.getDaemonVersion?.() ?? null
+        : srv.daemon_version;
       const availability = await resolveControlledNodeUpgradeArtifactAvailability({
         os: srv.os,
         arch: srv.arch,
         abiProfile: srv.abi_profile,
+        nodeRole: srv.node_role,
+        daemonVersion: effectiveDaemonVersion,
       });
-      WsBridge.find?.(serverId)?.syncControlledNodeArtifactAvailability?.(availability);
+      existingBridge?.syncControlledNodeArtifactAvailability?.(availability);
       if (!availability.available) {
         return c.json({ error: availability.reason ?? 'executable_not_built' }, 409);
       }

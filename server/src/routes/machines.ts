@@ -110,6 +110,10 @@ import {
   resolveControlledNodeUpgradeArtifactAvailability,
   type ControlledNodeResolvedUpgradeArtifactAvailability,
 } from '../services/controlled-node-artifact-catalog.js';
+import {
+  evaluateWindowsControlledNodeTransition,
+  hasWindowsControlledNodeTransitionConfig,
+} from '../services/windows-controlled-node-transition.js';
 
 /** A node only has to reach its own disk, so this stays short. */
 const AUTO_UNLOCK_TIMEOUT_MS = 15_000;
@@ -240,18 +244,41 @@ export async function listControlledMachines(
   const overLimit = rows.length > MACHINE_LIST_MAX_ITEMS;
   const page = rows.slice(0, MACHINE_LIST_MAX_ITEMS);
   const availabilityByPlatformKey = new Map<string, ControlledNodeResolvedUpgradeArtifactAvailability>();
-  if (process.env.IMCODES_NODE_EXE_DIR?.trim()) {
-    const uniquePlatforms = new Map<string, { os: string | null; arch: string | null; abiProfile: unknown }>();
+  const resolveEffectiveDaemonVersion = (rowId: string, dbVersion: string | null | undefined): string | null | undefined => {
+    const liveBridge = WsBridge.find(rowId);
+    if (liveBridge?.isDaemonConnected?.()) {
+      return liveBridge.getDaemonVersion?.() ?? null;
+    }
+    return dbVersion;
+  };
+  const platformCacheKeyForRow = (r: (typeof page)[number]): string => {
+    const osKey = typeof r.os === 'string' ? r.os.trim().toLowerCase() : '';
+    const archKey = typeof r.arch === 'string' ? r.arch.trim().toLowerCase() : '';
+    const abiKey = typeof r.abi_profile === 'string' ? r.abi_profile.trim().toLowerCase() : '';
+    const transition = evaluateWindowsControlledNodeTransition({
+      nodeRole: NODE_ROLE.CONTROLLED,
+      os: r.os ?? null,
+      daemonVersion: resolveEffectiveDaemonVersion(r.id, r.daemon_version),
+    });
+    return `${osKey}|${archKey}|${abiKey}|${transition.required ? 'win-transition' : 'standard'}`;
+  };
+  if (process.env.IMCODES_NODE_EXE_DIR?.trim() || hasWindowsControlledNodeTransitionConfig()) {
+    const uniquePlatforms = new Map<string, {
+      os: string | null;
+      arch: string | null;
+      abiProfile: unknown;
+      nodeRole: string;
+      daemonVersion: string | null | undefined;
+    }>();
     for (const r of page) {
-      const osKey = typeof r.os === 'string' ? r.os.trim().toLowerCase() : '';
-      const archKey = typeof r.arch === 'string' ? r.arch.trim().toLowerCase() : '';
-      const abiKey = typeof r.abi_profile === 'string' ? r.abi_profile.trim().toLowerCase() : '';
-      const key = `${osKey}|${archKey}|${abiKey}`;
+      const key = platformCacheKeyForRow(r);
       if (!uniquePlatforms.has(key)) {
         uniquePlatforms.set(key, {
           os: r.os ?? null,
           arch: r.arch ?? null,
           abiProfile: r.abi_profile,
+          nodeRole: NODE_ROLE.CONTROLLED,
+          daemonVersion: resolveEffectiveDaemonVersion(r.id, r.daemon_version),
         });
       }
     }
@@ -276,9 +303,10 @@ export async function listControlledMachines(
     const capabilities = validateControlledNodeCapabilities(r.controlled_capabilities);
     // Only a parseable release is echoed back: the string arrives from the node
     // itself, so this keeps arbitrary reported text out of every consumer.
-    const daemonVersion = typeof r.daemon_version === 'string'
-      && parseImcodesVersion(r.daemon_version) !== null
-      ? r.daemon_version.trim()
+    const rawEffectiveVersion = resolveEffectiveDaemonVersion(r.id, r.daemon_version);
+    const daemonVersion = typeof rawEffectiveVersion === 'string'
+      && parseImcodesVersion(rawEffectiveVersion) !== null
+      ? rawEffectiveVersion.trim()
       : null;
     const bridge = WsBridge.find(r.id);
     const liveUpgrade = bridge?.getControlledNodeUpgradeStatus();
@@ -305,7 +333,7 @@ export async function listControlledMachines(
       }
       : undefined;
     const workerRefresh = pickLatestControlledNodeWorkerRefresh(persistedWorkerRefresh, liveWorkerRefresh);
-    const platformKey = `${typeof r.os === 'string' ? r.os.trim().toLowerCase() : ''}|${typeof r.arch === 'string' ? r.arch.trim().toLowerCase() : ''}|${typeof r.abi_profile === 'string' ? r.abi_profile.trim().toLowerCase() : ''}`;
+    const platformKey = platformCacheKeyForRow(r);
     const platformAvailability = availabilityByPlatformKey.get(platformKey);
     const artifactAvailable = platformAvailability?.available ?? true;
     const persistedUpgradeStatus = Object.values(CONTROLLED_NODE_UPGRADE_STATUS)
@@ -589,19 +617,26 @@ machinesRoutes.post('/:serverId/upgrade', requireAuth({ allowBindOnlyKey: true }
     os: string | null;
     arch: string | null;
     abi_profile: unknown;
+    daemon_version: string | null;
   }>(
-    'SELECT node_role, revoked_at, os, arch, abi_profile FROM servers WHERE id = $1',
+    'SELECT node_role, revoked_at, os, arch, abi_profile, daemon_version FROM servers WHERE id = $1',
     [serverId],
   );
   if (!row || row.revoked_at !== null || row.node_role !== NODE_ROLE.CONTROLLED) {
     return c.json({ error: 'not_found' }, 404);
   }
+  const existingBridge = WsBridge.find(serverId);
+  const effectiveDaemonVersion = existingBridge?.isDaemonConnected?.()
+    ? existingBridge.getDaemonVersion?.() ?? null
+    : row.daemon_version;
   const availability = await resolveControlledNodeUpgradeArtifactAvailability({
     os: row.os,
     arch: row.arch,
     abiProfile: row.abi_profile,
+    nodeRole: row.node_role,
+    daemonVersion: effectiveDaemonVersion,
   });
-  WsBridge.find(serverId)?.syncControlledNodeArtifactAvailability(availability);
+  existingBridge?.syncControlledNodeArtifactAvailability(availability);
   if (!availability.available) {
     return c.json({ error: availability.reason ?? 'executable_not_built' }, 409);
   }

@@ -603,6 +603,11 @@ import {
   resolveControlledNodeUpgradeArtifactAvailability,
   type ControlledNodeResolvedUpgradeArtifactAvailability,
 } from '../services/controlled-node-artifact-catalog.js';
+import {
+  WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+  evaluateWindowsControlledNodeTransition,
+  hasWindowsControlledNodeTransitionConfig,
+} from '../services/windows-controlled-node-transition.js';
 import type { DaemonUpgradeSource } from '../../../shared/daemon-upgrade.js';
 import {
   DAEMON_AUTH_RECONCILE_BUDGET_MS,
@@ -2517,7 +2522,7 @@ export class WsBridge {
       runtimeArch?: string | null;
       logLabel?: string;
     },
-  ): void {
+  ): Promise<void> {
     const normalizedVersion = typeof daemonVersion === 'string' ? daemonVersion : null;
     const now = Date.now();
     const force = options?.force === true;
@@ -2535,7 +2540,7 @@ export class WsBridge {
       || this.lastHeartbeatDbWriteAt <= 0
       || needsControlledCapabilitiesPersist
       || (now - this.lastHeartbeatDbWriteAt) >= HEARTBEAT_DB_WRITE_INTERVAL_MS;
-    if (!isDue) return;
+    if (!isDue) return Promise.resolve();
 
     const prevWriteAt = this.lastHeartbeatDbWriteAt;
     const prevVersion = this.lastHeartbeatDbVersion;
@@ -2561,7 +2566,7 @@ export class WsBridge {
         )
       : updateServerHeartbeat(db, this.serverId, normalizedVersion);
 
-    writePromise.catch((err) => {
+    return writePromise.then(() => undefined).catch((err) => {
       if (this.daemonGeneration === connectionGeneration) {
         if (this.lastHeartbeatDbWriteAt === now) {
           this.lastHeartbeatDbWriteAt = prevWriteAt;
@@ -3559,6 +3564,10 @@ export class WsBridge {
     this.serverName = trimmed || null;
   }
 
+  getDaemonVersion(): string | null {
+    return this.daemonVersion;
+  }
+
   getControlledNodeUpgradeStatus(): {
     status: ControlledNodeUpgradeStatus;
     targetVersion?: string;
@@ -3590,6 +3599,14 @@ export class WsBridge {
     this.controlledNodeBridgedToEdge = availability.available && Boolean(availability.bridgedToEdge);
     if (!availability.available && this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
       this.clearControlledNodeUnavailableUpgradeState();
+      return;
+    }
+    if (availability.available && availability.targetVersion && this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+      const pending = this.daemonUpgradeCoordinator.snapshot();
+      if (pending && pending.targetVersion !== availability.targetVersion) {
+        this.daemonUpgradeCoordinator.clear();
+        this.resetAutoUpgradeAttempts(availability.targetVersion);
+      }
     }
   }
 
@@ -7148,7 +7165,7 @@ export class WsBridge {
           && isControlledNodeArch(msg.runtimeArch)
           ? msg.runtimeArch
           : null;
-        this.persistHeartbeatIfDue(db, connectionGeneration, this.daemonVersion, {
+        const authHeartbeatPersist = this.persistHeartbeatIfDue(db, connectionGeneration, this.daemonVersion, {
           force: true,
           controlledCapabilities: this.daemonNodeRole === NODE_ROLE.CONTROLLED ? [...this.controlledNodeCapabilities] : undefined,
           // Validated before it is stored: this column is read by artifact
@@ -7159,12 +7176,17 @@ export class WsBridge {
         });
         const postAuthTasks: Array<Promise<void>> = [];
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
-          if (process.env.IMCODES_NODE_EXE_DIR?.trim()) {
+          if (hasWindowsControlledNodeTransitionConfig()) {
+            postAuthTasks.push(authHeartbeatPersist);
+          }
+          if (process.env.IMCODES_NODE_EXE_DIR?.trim() || hasWindowsControlledNodeTransitionConfig()) {
             postAuthTasks.push((async () => {
               const availability = await resolveControlledNodeUpgradeArtifactAvailability({
                 os: this.daemonControlledOs,
                 arch: this.daemonControlledArch,
                 abiProfile: this.daemonControlledAbiProfile,
+                nodeRole: this.daemonNodeRole,
+                daemonVersion: this.daemonVersion,
               });
               if (!isCurrentAuthConnection()) return;
               this.syncControlledNodeArtifactAvailability(availability);
@@ -15297,6 +15319,25 @@ export class WsBridge {
         ...(typeof input.targetVersion === 'string' && input.targetVersion ? { targetVersion: input.targetVersion } : {}),
         deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE,
         reason: this.controlledNodeArtifactUnavailableReason ?? 'executable_not_built',
+      };
+    }
+    const controlledTransition = evaluateWindowsControlledNodeTransition({
+      nodeRole: this.daemonNodeRole,
+      os: this.daemonControlledOs,
+      daemonVersion: this.daemonVersion,
+    });
+    if (
+      controlledTransition.required
+      && (
+        !this.controlledNodeArtifactTargetVersion
+        || (input.targetVersion !== undefined && input.targetVersion !== this.controlledNodeArtifactTargetVersion)
+      )
+    ) {
+      return {
+        ok: false,
+        ...(typeof input.targetVersion === 'string' && input.targetVersion ? { targetVersion: input.targetVersion } : {}),
+        deliveryStatus: DAEMON_UPGRADE_DELIVERY_STATUS.PENDING_OFFLINE,
+        reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
       };
     }
     this.releaseManualUpgradeSentToEarlierConnection();

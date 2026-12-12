@@ -67,6 +67,13 @@ import {
   type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
 import type { Database } from '../db/client.js';
+import { NODE_ROLE } from '../../../shared/remote-exec.js';
+import {
+  WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+  evaluateWindowsControlledNodeTransition,
+  isValidTransitionalReleaseVersion,
+  resolveWindowsTransitionArtifactDir,
+} from './windows-controlled-node-transition.js';
 
 export type SupportedOs = ControlledNodeOs;
 export type SupportedArch = ControlledNodeArtifactArch;
@@ -1052,7 +1059,8 @@ export type ControlledNodeUpgradeArtifactUnavailableReason =
   | 'windows_release_version_mismatch'
   | 'linux_release_version_mismatch'
   | 'desktop_release_manifest_invalid'
-  | 'desktop_release_manifest_mismatch';
+  | 'desktop_release_manifest_mismatch'
+  | typeof WINDOWS_TRANSITION_UNAVAILABLE_ERROR;
 
 export interface ControlledNodeUpgradeArtifactAvailability {
   /** False when IMCODES_NODE_EXE_DIR is unset/empty (artifact catalog not configured). */
@@ -1276,10 +1284,28 @@ export async function resolveControlledNodeUpgradeArtifactAvailability(input: {
   os?: string | null;
   arch?: string | null;
   abiProfile?: unknown;
+  nodeRole?: string | null;
+  daemonVersion?: string | null;
   artifactDir?: string | null;
   artifactCatalog?: ArtifactCatalog;
 }): Promise<ControlledNodeResolvedUpgradeArtifactAvailability> {
-  const dir = (input.artifactDir ?? process.env.IMCODES_NODE_EXE_DIR)?.trim();
+  const mainDir = (input.artifactDir ?? process.env.IMCODES_NODE_EXE_DIR)?.trim();
+  const transition = evaluateWindowsControlledNodeTransition({
+    nodeRole: input.nodeRole ?? NODE_ROLE.CONTROLLED,
+    os: input.os,
+    daemonVersion: input.daemonVersion,
+  });
+  let dir = mainDir;
+  if (transition.required) {
+    if (transition.configInvalid) {
+      return { configured: true, available: false, reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR };
+    }
+    const transitionDir = await resolveWindowsTransitionArtifactDir(mainDir);
+    if (!transitionDir) {
+      return { configured: true, available: false, reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR };
+    }
+    dir = transitionDir;
+  }
   if (!dir) {
     return { configured: false, available: true };
   }
@@ -1321,9 +1347,16 @@ export async function resolveControlledNodeUpgradeArtifactAvailability(input: {
     artifactCatalog: catalog,
   });
   if (!resolved.ok) {
-    return { configured: true, available: false, reason: 'executable_not_built' };
+    return {
+      configured: true,
+      available: false,
+      reason: transition.required ? WINDOWS_TRANSITION_UNAVAILABLE_ERROR : 'executable_not_built',
+    };
   }
   const { servedPair: artifactTarget, servedAbiProfile: targetAbi, descriptor, bridgedToEdge } = resolved;
+  if (transition.required && !isValidTransitionalReleaseVersion(descriptor.version, transition.minVersion)) {
+    return { configured: true, available: false, reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR };
+  }
 
   const workerCompatibility = await verifyControlledNodeWorkerCompatibilityForUpgrade({
     dir,
@@ -1334,7 +1367,11 @@ export async function resolveControlledNodeUpgradeArtifactAvailability(input: {
     descriptorVersion: descriptor.version,
   });
   if (!workerCompatibility.ok) {
-    return { configured: true, available: false, reason: workerCompatibility.reason };
+    return {
+      configured: true,
+      available: false,
+      reason: transition.required ? WINDOWS_TRANSITION_UNAVAILABLE_ERROR : workerCompatibility.reason,
+    };
   }
 
   if (!bridgedToEdge && targetAbi === CONTROLLED_NODE_ABI_MODERN) {
@@ -1346,7 +1383,11 @@ export async function resolveControlledNodeUpgradeArtifactAvailability(input: {
       resolveControlledNodeRuntimeArch(rawArch),
     );
     if (!manifestCheck.ok) {
-      return { configured: true, available: false, reason: manifestCheck.error };
+      return {
+        configured: true,
+        available: false,
+        reason: transition.required ? WINDOWS_TRANSITION_UNAVAILABLE_ERROR : manifestCheck.error,
+      };
     }
   }
 
@@ -1362,6 +1403,8 @@ export async function checkControlledNodeUpgradeArtifactAvailability(input: {
   os?: string | null;
   arch?: string | null;
   abiProfile?: unknown;
+  nodeRole?: string | null;
+  daemonVersion?: string | null;
   artifactDir?: string | null;
   artifactCatalog?: ArtifactCatalog;
 }): Promise<ControlledNodeUpgradeArtifactAvailability> {
