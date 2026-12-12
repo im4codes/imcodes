@@ -1370,7 +1370,13 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
           getElementById: (id: string) => (id === 'document-container' ? docContainer : null),
           querySelector: () => null,
           querySelectorAll: () => [],
-          addEventListener: () => {},
+          addEventListener: (type: string, fn: (ev: unknown) => void) => {
+            if (type === 'touchstart') {
+              const w = winObj as { _docTouchStart?: Array<(e: unknown) => void> };
+              w._docTouchStart ??= [];
+              w._docTouchStart.push(fn);
+            }
+          },
           documentElement: { classList: { add: () => {}, remove: () => {} } },
         },
         window: null as unknown,
@@ -1495,28 +1501,53 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
         setZoomCalls,
         currentZoom,
         scrollTop: docContainer.scrollTop,
+        scrollLeft: docContainer.scrollLeft,
         parentPosted,
+        triggerPinchZoom: (zoomVal: number, sl: number) => {
+          currentZoom = zoomVal;
+          docContainer.scrollLeft = sl;
+          const docListeners = (winObj as { _docTouchStart?: Array<(e: unknown) => void> })._docTouchStart ?? [];
+          for (const fn of docListeners) {
+            fn({ touches: [{ clientX: 100, clientY: 100 }, { clientX: 220, clientY: 220 }] });
+          }
+          for (const fn of (winObj.app as { map?: { _resizeHandlers?: Array<() => void> } })?.map?._resizeHandlers ?? []) {
+            fn();
+          }
+          ((winObj.app as { map: { _docLayer: { _fitWidthZoom: () => void } } }).map._docLayer._fitWidthZoom)();
+          for (const fn of [...scheduledTimers.values()]) {
+            fn();
+          }
+          scheduledTimers.clear();
+          return { zoom: currentZoom, scrollLeft: docContainer.scrollLeft };
+        },
       };
     };
 
-    // With imcodes_restore_pending=1 (staging with snapshot): fit-width NEVER runs even if restore message arrives after >80ms
+    // With imcodes_restore_pending=1 (staging with snapshot): fit-width NEVER runs and restored scrollLeft clamps to maxLeft=30 (no auto-centering to 15)
     const pendingRes = runDelayedRestoreScenario('?WOPISrc=test&permission=readonly&imcodes_mobile=1&imcodes_restore_pending=1');
     expect(pendingRes.applyZoomBeforeRestore).toEqual([]);
     expect(pendingRes.applyZoomCalls).toEqual([]);
     expect(pendingRes.setZoomCalls).toEqual([11]);
     expect(pendingRes.currentZoom).toBe(11);
     expect(pendingRes.scrollTop).toBe(920);
+    expect(pendingRes.scrollLeft).toBe(30);
     expect(pendingRes.parentPosted).toContainEqual({
       type: 'imcodes_viewport_restored',
       requestId: 'req_writer_1',
       restored: true,
     });
 
-    // Without imcodes_restore_pending (normal initial mobile open): fit-width runs cleanly, and after late restore _fitWidthZoom cannot override zoom=11
+    // Without imcodes_restore_pending (normal initial mobile open): fit-width runs cleanly, and after late restore _fitWidthZoom cannot override zoom=11 or scrollLeft=30 (clamped)
     const initialRes = runDelayedRestoreScenario('?WOPISrc=test&permission=readonly&imcodes_mobile=1');
     expect(initialRes.applyZoomBeforeRestore).toHaveLength(1);
     expect(initialRes.applyZoomBeforeRestore[0]).toBeLessThan(6);
     expect(initialRes.currentZoom).toBe(11);
     expect(initialRes.setZoomCalls).toEqual([11]);
+    expect(initialRes.scrollLeft).toBe(30);
+
+    // After pinch-zoom + user pan, resize & scheduled timers preserve user zoom and scrollLeft without recentering
+    const afterPinch = initialRes.triggerPinchZoom(13, 88);
+    expect(afterPinch.zoom).toBe(13);
+    expect(afterPinch.scrollLeft).toBe(88);
   });
 });

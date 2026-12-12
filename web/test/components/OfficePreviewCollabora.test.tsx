@@ -1442,6 +1442,288 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     expect(desktop.getCenteringOffset()).toEqual([50, 360]);
   });
 
+  it('opens narrow portrait A4 Writer previews at readable content-width zoom (~68-76%) with symmetric horizontal centering and safe boundaries', () => {
+    const brandingPath = resolve(__dirname, '../../../deploy/collabora/branding-custom.js');
+    const brandingSource = readFileSync(brandingPath, 'utf8');
+
+    const runContentZoomWriter = (opts: {
+      innerWidth: number;
+      innerHeight?: number;
+      dpr?: number;
+      initialZoom?: number;
+      pageWidthTwips?: number;
+      pageHeightTwips?: number;
+      layoutType?: string;
+      docType?: string;
+      containerClientWidth?: number;
+      delayedScrollWidth?: number;
+      deferInitialTimers?: boolean;
+      throwOnScrollLeft?: boolean;
+      omitContainer?: boolean;
+    }) => {
+      const dpr = opts.dpr ?? 3;
+      let innerWidth = opts.innerWidth;
+      let innerHeight = opts.innerHeight ?? 844;
+      let currentZoom = opts.initialZoom ?? 10;
+      const pageW = opts.pageWidthTwips ?? 11906;
+      const pageH = opts.pageHeightTwips ?? 16838;
+      const anchorPadding = 12;
+      const zoomToFactor = (z: number) => Math.pow(1.2, z - 10);
+      const t2p = () => (dpr / 15) * zoomToFactor(currentZoom);
+      const getAnchorWidth = () => Math.max(200, Math.round(innerWidth * dpr) - anchorPadding * 2);
+      const applyZoomCalls: number[] = [];
+      const docEvents: Record<string, Array<(e?: unknown) => void>> = {};
+      const mapEvents: Record<string, Array<(e?: unknown) => void>> = {};
+      const scheduledTimers = new Map<number, () => void>();
+      let nextTimerId = 1;
+      let scrollLeftValue = 0;
+
+      const docContainer = {
+        scrollTop: 0,
+        scrollHeight: 2400,
+        clientHeight: innerHeight,
+        clientWidth: opts.containerClientWidth ?? innerWidth,
+        get scrollWidth() {
+          const factor = zoomToFactor(currentZoom);
+          const renderedCssW = Math.round((pageW / 15) * factor);
+          return opts.delayedScrollWidth !== undefined ? currentScrollWidth : Math.max(this.clientWidth, renderedCssW);
+        },
+        get scrollLeft() {
+          return scrollLeftValue;
+        },
+        set scrollLeft(v: number) {
+          if (opts.throwOnScrollLeft) throw new Error('readonly scrollLeft');
+          scrollLeftValue = v;
+        },
+      };
+      let currentScrollWidth = opts.delayedScrollWidth !== undefined ? (opts.containerClientWidth ?? innerWidth) : 0;
+
+      const sandbox: Record<string, unknown> = {
+        URL,
+        URLSearchParams,
+        Event,
+        setTimeout: (fn: () => void) => {
+          const id = nextTimerId++;
+          scheduledTimers.set(id, fn);
+          return id;
+        },
+        clearTimeout: (id: number) => {
+          scheduledTimers.delete(id);
+        },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        requestAnimationFrame: (cb: () => void) => cb(),
+        window: null as unknown,
+        document: {
+          referrer: 'https://im.example.com/',
+          getElementById: (id: string) => (!opts.omitContainer && id === 'document-container' ? docContainer : null),
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener: () => {},
+          documentElement: { classList: { add: () => {}, remove: () => {} } },
+        },
+      };
+
+      const win: Record<string, unknown> = {
+        location: { search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1', origin: 'https://im.example.com' },
+        innerWidth,
+        innerHeight,
+        screen: { width: innerWidth },
+        L: { Browser: { mobile: true } },
+        mode: {
+          isSmallScreenDevice: () => true,
+          isTablet: () => innerWidth >= 700,
+          getDeviceFormFactor: () => (innerWidth >= 700 ? 'tablet' : 'mobile'),
+        },
+        prefs: { _localStorageCache: {} },
+        addEventListener: () => {},
+        requestAnimationFrame: (cb: () => void) => cb(),
+        app: {
+          dpiScale: dpr,
+          file: { permission: 'readonly' },
+          isReadOnly: () => true,
+          events: {
+            on: (name: string, fn: (e?: unknown) => void) => {
+              docEvents[name] ??= [];
+              docEvents[name].push(fn);
+            },
+          },
+          activeDocument: {
+            getScaleZoom: (ratio: number) => currentZoom + Math.log(ratio) / Math.log(1.2),
+            activeLayout: {
+              type: opts.layoutType ?? 'ViewLayoutWriter',
+              theUserChoseTheView: false,
+              getDocumentAnchorSection: () => ({ size: [getAnchorWidth(), Math.round(innerHeight * dpr)] }),
+              getPagesWidth: () => Math.round(pageW * t2p()),
+              get viewRectangles() {
+                return [[0, 0, pageW, pageH]];
+              },
+              getCenteringOffset: () => [0, Math.round(6 * dpr)],
+              applyZoom: (z: number) => {
+                applyZoomCalls.push(z);
+                currentZoom = z;
+              },
+            },
+          },
+          map: {
+            _docLoaded: true,
+            _permission: 'readonly',
+            isReadOnlyMode: () => true,
+            getMinZoom: () => 2,
+            getMaxZoom: () => 18,
+            getDocType: () => opts.docType ?? 'text',
+            getZoom: () => currentZoom,
+            zoomToFactor,
+            setZoom: (z: number) => {
+              currentZoom = z;
+            },
+            on: (name: string, fn: (e?: unknown) => void) => {
+              mapEvents[name] ??= [];
+              mapEvents[name].push(fn);
+            },
+            _docLayer: {
+              _docType: opts.docType ?? 'text',
+              _currentPage: 0,
+              _pages: 3,
+              _fitWidthZoom: () => {},
+            },
+            wopi: { UserCanWrite: false, _appLoaded: true },
+          },
+        },
+      };
+      sandbox.window = win;
+      vm.runInNewContext(brandingSource, sandbox);
+
+      const flushTimers = () => {
+        while (scheduledTimers.size > 0) {
+          const first = scheduledTimers.entries().next();
+          if (first.done) break;
+          const [id, fn] = first.value;
+          scheduledTimers.delete(id);
+          fn();
+        }
+      };
+
+      const emitDocLoaded = () => {
+        for (const fn of mapEvents.docloaded ?? []) fn();
+        for (const fn of docEvents.docloaded ?? []) fn();
+      };
+
+      if (!opts.deferInitialTimers) {
+        // Trigger docloaded + timers
+        emitDocLoaded();
+        flushTimers();
+      }
+
+      return {
+        getZoom: () => currentZoom,
+        getFactor: () => zoomToFactor(currentZoom),
+        getScrollLeft: () => scrollLeftValue,
+        getExpectedCenter: () => Math.round((docContainer.scrollWidth - docContainer.clientWidth) / 2),
+        setViewport: (w: number, h: number) => {
+          innerWidth = w;
+          innerHeight = h;
+          win.innerWidth = w;
+          win.innerHeight = h;
+          docContainer.clientWidth = w;
+          docContainer.clientHeight = h;
+          for (const fn of mapEvents.resize ?? []) fn();
+          flushTimers();
+        },
+        setDelayedScrollWidth: (sw: number) => {
+          currentScrollWidth = sw;
+        },
+        setUserScrollLeft: (sl: number) => {
+          scrollLeftValue = sl;
+        },
+        flushFitWidthOnly: () => {
+          if (scheduledTimers.size === 0) emitDocLoaded();
+          while (scheduledTimers.size > 0 && applyZoomCalls.length === 0) {
+            const first = scheduledTimers.entries().next();
+            if (first.done) break;
+            const [id, fn] = first.value;
+            scheduledTimers.delete(id);
+            fn();
+          }
+        },
+        flushTimers,
+        applyZoomCalls,
+      };
+    };
+
+    // 1. Standard A4 (11906 twips) on 360/390/430px portrait starting at zoom=10 lands in 68-76% instead of ~48%
+    const p360 = runContentZoomWriter({ innerWidth: 360, dpr: 3, initialZoom: 10 });
+    expect(p360.getFactor()).toBeGreaterThanOrEqual(0.675);
+    expect(p360.getFactor()).toBeLessThanOrEqual(0.765);
+    expect(p360.getScrollLeft()).toBe(p360.getExpectedCenter());
+    expect(p360.getScrollLeft()).toBeGreaterThan(0);
+
+    const p390 = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10 });
+    expect(p390.getFactor()).toBeGreaterThanOrEqual(0.69);
+    expect(p390.getFactor()).toBeLessThanOrEqual(0.73);
+    expect(p390.getScrollLeft()).toBe(p390.getExpectedCenter());
+
+    const p430 = runContentZoomWriter({ innerWidth: 430, dpr: 3, initialZoom: 10 });
+    expect(p430.getFactor()).toBeGreaterThanOrEqual(0.75);
+    expect(p430.getFactor()).toBeLessThanOrEqual(0.77);
+    expect(p430.getScrollLeft()).toBe(p430.getExpectedCenter());
+
+    // 2. Starting after Collabora _fitWidthZoom (zoom=6, currentFactor ~ 0.482) produces the exact same boosted content zoom
+    const fromFitWidth = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 6 });
+    expect(fromFitWidth.getFactor()).toBeCloseTo(p390.getFactor(), 2);
+    expect(fromFitWidth.getScrollLeft()).toBe(fromFitWidth.getExpectedCenter());
+
+    // 3. Idempotent on repeat resize, and handles portrait -> landscape -> portrait cleanly without oscillation
+    const callsBefore = fromFitWidth.applyZoomCalls.length;
+    fromFitWidth.setViewport(390, 844);
+    expect(fromFitWidth.applyZoomCalls.length).toBe(callsBefore);
+    fromFitWidth.setViewport(844, 390);
+    expect(fromFitWidth.getFactor()).toBeGreaterThan(0.95);
+    fromFitWidth.setViewport(390, 844);
+    expect(fromFitWidth.getFactor()).toBeCloseTo(p390.getFactor(), 2);
+    expect(fromFitWidth.getScrollLeft()).toBe(fromFitWidth.getExpectedCenter());
+
+    // 4. Tablet (768px), ViewLayoutMultiPage, and Calc remain unaffected
+    const tablet = runContentZoomWriter({ innerWidth: 768, dpr: 2, initialZoom: 10 });
+    expect(tablet.getScrollLeft()).toBe(0);
+
+    const multiPage = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, layoutType: 'ViewLayoutMultiPage' });
+    expect(multiPage.applyZoomCalls).toEqual([]);
+    expect(multiPage.getScrollLeft()).toBe(0);
+
+    const calc = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, docType: 'spreadsheet' });
+    expect(calc.applyZoomCalls).toEqual([]);
+
+    // 5. Boundary safety: extreme page widths clamp cleanly; missing/0-width/throwing scrollLeft fail soft
+    const hugePage = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, pageWidthTwips: 50000 });
+    expect(hugePage.getZoom()).toBeGreaterThanOrEqual(2);
+    expect(hugePage.getZoom()).toBeLessThanOrEqual(18);
+
+    const tinyPage = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, pageWidthTwips: 2500 });
+    expect(tinyPage.getZoom()).toBeGreaterThanOrEqual(2);
+    expect(tinyPage.getZoom()).toBeLessThanOrEqual(18);
+
+    expect(() => runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, omitContainer: true })).not.toThrow();
+    expect(() => runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, containerClientWidth: 0 })).not.toThrow();
+    expect(() => runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, throwOnScrollLeft: true })).not.toThrow();
+
+    // 6. Delayed horizontal layout centers on 60ms retry when at scrollLeft=0, and skips if user already scrolled
+    const delayedAuto = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, delayedScrollWidth: 560, deferInitialTimers: true });
+    delayedAuto.flushFitWidthOnly();
+    expect(delayedAuto.getScrollLeft()).toBe(0);
+    delayedAuto.setDelayedScrollWidth(560);
+    delayedAuto.flushTimers();
+    expect(delayedAuto.getScrollLeft()).toBe(85);
+
+    const delayedUser = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, delayedScrollWidth: 560, deferInitialTimers: true });
+    delayedUser.flushFitWidthOnly();
+    expect(delayedUser.getScrollLeft()).toBe(0);
+    delayedUser.setDelayedScrollWidth(560);
+    delayedUser.setUserScrollLeft(75);
+    delayedUser.flushTimers();
+    expect(delayedUser.getScrollLeft()).toBe(75);
+  });
+
   it('appends valid native clientOrigin to config requests, accepts native postMessage origins in branding-custom.js, and removes 420px/480px minHeight in compact landscape', async () => {
     // 1. fetchCloudDocOnlyOfficeConfig & fetchOnlyOfficeConfig pass native clientOrigin when available
     const api = await import('../../src/api.js');

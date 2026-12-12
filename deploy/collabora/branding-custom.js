@@ -424,12 +424,17 @@ var brandProductFAQURL = '';
 	var initialFitWidthApplied = false;
 	var applyingAutoFitZoom = false;
 	var fitWidthTimer = null;
+	var centerScrollTimer = null;
 	var fitWidthRetries = 0;
 
 	function clearScheduledFitWidth() {
 		if (fitWidthTimer !== null) {
 			clearTimeout(fitWidthTimer);
 			fitWidthTimer = null;
+		}
+		if (centerScrollTimer !== null) {
+			clearTimeout(centerScrollTimer);
+			centerScrollTimer = null;
 		}
 	}
 
@@ -505,9 +510,11 @@ var brandProductFAQURL = '';
 				if (!firstFound) firstFound = el;
 				var sh = Number(el.scrollHeight) || 0;
 				var ch = Number(el.clientHeight) || 0;
+				var sw = Number(el.scrollWidth) || 0;
+				var cw = Number(el.clientWidth) || 0;
 				var st = Number(el.scrollTop) || 0;
 				var sl = Number(el.scrollLeft) || 0;
-				if (sh > ch || st > 0 || sl > 0) {
+				if (sh > ch || sw > cw || st > 0 || sl > 0) {
 					return el;
 				}
 			} catch (e) {
@@ -1053,6 +1060,39 @@ var brandProductFAQURL = '';
 			}
 		};
 
+		var centerMobileWriterHorizontally = function(onlyIfAtStart) {
+			if (hasRestoredViewport || userInteractedZoom) return false;
+			try {
+				var sc = getScrollContainer();
+				if (!sc) return false;
+				var sw = Number(sc.scrollWidth) || 0;
+				var cw = Number(sc.clientWidth) || 0;
+				if (sw > cw && cw > 0) {
+					if (onlyIfAtStart && (Number(sc.scrollLeft) || 0) > 0) {
+						return true;
+					}
+					sc.scrollLeft = Math.max(0, Math.round((sw - cw) / 2));
+					return true;
+				}
+			} catch (e) {}
+			return false;
+		};
+
+		var scheduleMobileWriterCenter = function() {
+			if (centerScrollTimer !== null) {
+				clearTimeout(centerScrollTimer);
+				centerScrollTimer = null;
+			}
+			if (hasRestoredViewport || userInteractedZoom) return;
+			if (centerMobileWriterHorizontally(false)) return;
+			centerScrollTimer = setTimeout(function() {
+				centerScrollTimer = null;
+				if (!hasRestoredViewport && !userInteractedZoom) {
+					centerMobileWriterHorizontally(true);
+				}
+			}, 60);
+		};
+
 		var measureMobileWriterFitWidth = function(appObj, mapObj, activeLayout) {
 			var canScale = Boolean(appObj.activeDocument && typeof appObj.activeDocument.getScaleZoom === 'function');
 			if (!canScale) return { status: 'unsupported' };
@@ -1140,12 +1180,32 @@ var brandProductFAQURL = '';
 				return { status: 'wait' };
 			}
 
+			var rawRatio = ratio;
+			var currentMapZoom = typeof mapObj.getZoom === 'function' ? Number(mapObj.getZoom()) : NaN;
+			var currentFactor = (typeof mapObj.zoomToFactor === 'function' && isFinite(currentMapZoom))
+				? Number(mapObj.zoomToFactor(currentMapZoom))
+				: null;
+			var hasFactor = currentFactor !== null && isFinite(currentFactor) && currentFactor > 0;
+			var fullPageScale = hasFactor ? (currentFactor * rawRatio) : rawRatio;
+			var effectiveRatio = rawRatio;
+			var contentZoomed = false;
+
+			// On narrow portrait Writer viewports (< ~540px CSS), fitting 100% of A4 paper margins
+			// shrinks body text to ~45-48%. Fit printable content width (~68% of paper) within a
+			// readable 68-76% range so text is clear on open while margins bleed symmetrically.
+			if (availCssW > 0 && availCssW <= 540 && fullPageScale < 0.72) {
+				var targetScale = Math.max(0.68, Math.min(0.76, fullPageScale / 0.68));
+				effectiveRatio = hasFactor ? (targetScale / currentFactor) : targetScale;
+				contentZoomed = targetScale > fullPageScale + 0.005;
+			}
+
 			return {
 				status: 'ready',
 				source: measureSource,
 				availW: measuredAvailW,
 				pageW: measuredPageW,
-				ratio: ratio,
+				ratio: effectiveRatio,
+				contentZoomed: contentZoomed,
 			};
 		};
 
@@ -1218,12 +1278,16 @@ var brandProductFAQURL = '';
 				lastAutoFitAvailW = measured.availW;
 				lastAutoFitSource = measured.source;
 				lastAutoFitPageW = measured.pageW;
+				var wasInitialFitApplied = initialFitWidthApplied;
 				if (Math.abs(measured.ratio - 1) <= 0.02) {
 					if (isFinite(currentMapZoom)) {
 						lastAutoFitZoom = currentMapZoom;
 					}
 					initialFitWidthApplied = true;
 					refreshMobileWriterLayout(appObj, activeLayout);
+					if (measured.contentZoomed && !wasInitialFitApplied) {
+						scheduleMobileWriterCenter();
+					}
 					return true;
 				}
 
@@ -1245,6 +1309,9 @@ var brandProductFAQURL = '';
 				lastAutoFitZoom = targetZoom;
 				initialFitWidthApplied = true;
 				refreshMobileWriterLayout(appObj, activeLayout);
+				if (measured.contentZoomed) {
+					scheduleMobileWriterCenter();
+				}
 				return true;
 			} catch (e) {
 				// Fail soft
