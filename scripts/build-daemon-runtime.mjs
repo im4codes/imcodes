@@ -566,6 +566,28 @@ function signWindowsBundle(stageDir) {
   return signerSha256;
 }
 
+export const WINDOWS_DAEMON_RUNTIME_RELEASE_ANCHOR_FILENAME = 'windows-release-anchor.json';
+
+/**
+ * Persist the build's Windows release trust anchor inside the packaged runtime
+ * tree before `daemon-runtime.files.json` seals its hash, so running Windows
+ * `daemon-runtime` upgrades never bootstrap trust from a downloaded manifest.
+ */
+export function writeWindowsDaemonRuntimeReleaseAnchor(stageDir, signerSha256) {
+  if (typeof signerSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(signerSha256)) {
+    throw new Error('invalid Windows daemon-runtime release signer anchor SHA-256');
+  }
+  const anchorDir = join(stageDir, 'package', 'dist', 'src', 'daemon');
+  mkdirSync(anchorDir, { recursive: true });
+  const anchorPath = join(anchorDir, WINDOWS_DAEMON_RUNTIME_RELEASE_ANCHOR_FILENAME);
+  writeFileSync(
+    anchorPath,
+    `${JSON.stringify({ schemaVersion: 1, authenticodeSignerSha256: signerSha256 }, null, 2)}\n`,
+    { mode: 0o644 },
+  );
+  return anchorPath;
+}
+
 function createBundleArchive(stageDir, archivePath, targetInfo) {
   rmSync(archivePath, { force: true });
   const topEntries = readdirSync(stageDir).sort();
@@ -693,6 +715,9 @@ async function main() {
 
     const macosSigningIdentitySha1 = targetInfo.os === 'darwin' ? signMacosBundle(stageDir) : undefined;
     const authenticodeSignerSha256 = targetInfo.os === 'win32' ? signWindowsBundle(stageDir) : undefined;
+    if (targetInfo.os === 'win32' && authenticodeSignerSha256) {
+      writeWindowsDaemonRuntimeReleaseAnchor(stageDir, authenticodeSignerSha256);
+    }
 
     const preFilesDoc = await createDaemonRuntimeFilesDocument({
       bundleRoot: stageDir,

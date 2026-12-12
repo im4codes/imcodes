@@ -18,6 +18,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDaemonRuntimeManifest } from '../../scripts/daemon-runtime-artifacts.mjs';
+// @ts-expect-error plain .mjs build script
+import { writeWindowsDaemonRuntimeReleaseAnchor } from '../../scripts/build-daemon-runtime.mjs';
 import { openDaemonRuntimeArtifact } from '../../server/src/services/controlled-node-artifact-catalog.js';
 import {
   AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
@@ -47,6 +49,7 @@ import {
   readHandoffDecisionRecord,
   readRuntimeUpgradeLockOwner,
   readVerifiedDaemonIdentity,
+  readWindowsDaemonRuntimeReleaseAnchor,
   recoverInterruptedDaemonRuntimeSwitch,
   releaseRuntimeUpgradeLock,
   resolveLegacyNpmCliFallback,
@@ -3102,11 +3105,13 @@ esac
       feedDir,
       extractArchive,
       trustedWindowsSignerSha256,
+      windowsReleaseAnchorDir,
       verifyWindowsSigners,
     }: {
       feedDir: string;
       extractArchive: ({ destDir }: { destDir: string }) => void;
       trustedWindowsSignerSha256?: string;
+      windowsReleaseAnchorDir?: string;
       verifyWindowsSigners: typeof import('../../src/node/windows-artifact-trust.js').verifyWindowsAuthenticodeSigners;
     }) => {
       const root = makeTempDir('imcodes-win-rt-root-');
@@ -3129,7 +3134,8 @@ esac
         runtimeRootOverride: rtRoot,
         env: { ...process.env, IMCODES_STATE_DIR: stateDir },
         source: { kind: 'local', dir: feedDir },
-        trustedWindowsSignerSha256,
+        ...(trustedWindowsSignerSha256 !== undefined ? { trustedWindowsSignerSha256 } : {}),
+        ...(windowsReleaseAnchorDir !== undefined ? { windowsReleaseAnchorDir } : {}),
         verifyWindowsSigners: (async (...args: Parameters<typeof verifyWindowsSigners>) => {
           events.push('verify_authenticode');
           return verifyWindowsSigners(...args);
@@ -3145,13 +3151,26 @@ esac
       return { res, events, rtRoot };
     };
 
-    // 1. Legacy self-signed package: verifies node.exe + staged .exe/.dll with exact legacy leaf BEFORE healthCheck.
+    // 0. Build-time sealed anchor (`scripts/build-daemon-runtime.mjs`) writes `package/dist/src/daemon/windows-release-anchor.json`
+    //    before `daemon-runtime.files.json` hashes the tree, and fails closed on invalid anchors.
+    const sealedStageDir = makeTempDir('imcodes-win-rt-sealed-stage-');
+    const anchorPath = writeWindowsDaemonRuntimeReleaseAnchor(sealedStageDir, legacyAnchor);
+    const sealedAnchorDir = dirname(anchorPath);
+    expect(readWindowsDaemonRuntimeReleaseAnchor(sealedAnchorDir)).toBe(legacyAnchor);
+    expect(() => writeWindowsDaemonRuntimeReleaseAnchor(sealedStageDir, 'bad')).toThrow('invalid Windows daemon-runtime');
+    const buildScriptSource = readFileSync(resolve('scripts/build-daemon-runtime.mjs'), 'utf8');
+    const anchorCallIdx = buildScriptSource.indexOf('writeWindowsDaemonRuntimeReleaseAnchor(stageDir, authenticodeSignerSha256)');
+    const filesDocIdx = buildScriptSource.indexOf('createDaemonRuntimeFilesDocument({');
+    expect(anchorCallIdx).toBeGreaterThan(-1);
+    expect(anchorCallIdx).toBeLessThan(filesDocIdx);
+
+    // 1. Sealed runtime anchor (without test trustedWindowsSignerSha256 override): accepts legacy-signed package BEFORE healthCheck.
     const legacyFeed = await buildWinArchiveFeed({ version: '1.1.0', signer: legacyAnchor });
     const legacyCalls: unknown[][] = [];
     const legacyRun = await runWinUpgrade({
       feedDir: legacyFeed.feedDir,
       extractArchive: legacyFeed.extractArchive,
-      trustedWindowsSignerSha256: legacyAnchor,
+      windowsReleaseAnchorDir: sealedAnchorDir,
       verifyWindowsSigners: (async (...args: unknown[]) => {
         legacyCalls.push(args);
         return true;
@@ -3169,7 +3188,7 @@ esac
       { expectedManifestSignerSha256: legacyAnchor },
     ]]);
 
-    // 2. Rotated Azure-signed package: accepted with compiled anchor OR tsc-compiled daemon (no compiled anchor) and requires Azure identity.
+    // 2. Rotated Azure-signed package: accepted against sealed legacy anchor, binding node.exe + staged .exe to exact Azure leaf & identity.
     const azureFeed = await buildWinArchiveFeed({
       version: '1.2.0',
       signer: azureLeaf,
@@ -3179,7 +3198,7 @@ esac
     const azureWithAnchor = await runWinUpgrade({
       feedDir: azureFeed.feedDir,
       extractArchive: azureFeed.extractArchive,
-      trustedWindowsSignerSha256: legacyAnchor,
+      windowsReleaseAnchorDir: sealedAnchorDir,
       verifyWindowsSigners: (async (...args: unknown[]) => {
         azureCalls.push(args);
         return true;
@@ -3196,57 +3215,53 @@ esac
       },
     ]]);
 
-    const azureTscCalls: unknown[][] = [];
-    const azureNoAnchor = await runWinUpgrade({
-      feedDir: azureFeed.feedDir,
-      extractArchive: azureFeed.extractArchive,
-      verifyWindowsSigners: (async (...args: unknown[]) => {
-        azureTscCalls.push(args);
-        return true;
-      }) as never,
-    });
-    expect(azureNoAnchor.res).toMatchObject({ status: 'upgraded', targetVersion: '1.2.0' });
-    expect(azureTscCalls).toEqual([[
-      expect.arrayContaining([expect.stringContaining('node.exe'), expect.stringContaining('open-computer-use.exe')]),
-      azureLeaf,
-      undefined,
-      {
-        expectedManifestSignerSha256: azureLeaf,
-        expectedManifestSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
-      },
-    ]]);
+    // 3. Default unanchored production entrypoint (NO trustedWindowsSignerSha256 and NO sealed anchor) MUST fail closed
+    //    for legacy-signed, Azure-signed, AND unsigned Windows releases — never trusting the candidate manifest's self-reported signer!
+    const unreachedHealth = vi.fn(async () => true);
+    const unreachedVerify = vi.fn(async () => true);
+    for (const unanchoredFeed of [
+      legacyFeed,
+      azureFeed,
+      await buildWinArchiveFeed({ version: '1.4.0' }),
+    ]) {
+      await expect(runWinUpgrade({
+        feedDir: unanchoredFeed.feedDir,
+        extractArchive: unanchoredFeed.extractArchive,
+        verifyWindowsSigners: unreachedVerify as never,
+      })).rejects.toThrow('daemon_runtime_windows_signer_anchor_invalid');
+    }
+    expect(unreachedVerify).not.toHaveBeenCalled();
 
-    // 3. Rejects mismatched non-Azure signer, missing signer when anchor configured, empty anchor, and failed Authenticode probe BEFORE healthCheck.
+    // 4. With valid sealed anchor: rejects mismatched non-Azure signer, bogus identity, missing signer, empty anchor override, and failed Authenticode probe BEFORE healthCheck.
     const rogueFeed = await buildWinArchiveFeed({ version: '1.3.0', signer: rogueLeaf });
-    const rogueHealth = vi.fn(async () => true);
     await expect(runWinUpgrade({
       feedDir: rogueFeed.feedDir,
       extractArchive: rogueFeed.extractArchive,
-      trustedWindowsSignerSha256: legacyAnchor,
-      verifyWindowsSigners: rogueHealth as never,
+      windowsReleaseAnchorDir: sealedAnchorDir,
+      verifyWindowsSigners: unreachedHealth as never,
     })).rejects.toThrow('daemon_runtime_windows_signer_untrusted');
-    expect(rogueHealth).not.toHaveBeenCalled();
+    expect(unreachedHealth).not.toHaveBeenCalled();
 
     const unsignedFeed = await buildWinArchiveFeed({ version: '1.4.0' });
     await expect(runWinUpgrade({
       feedDir: unsignedFeed.feedDir,
       extractArchive: unsignedFeed.extractArchive,
-      trustedWindowsSignerSha256: legacyAnchor,
-      verifyWindowsSigners: rogueHealth as never,
+      windowsReleaseAnchorDir: sealedAnchorDir,
+      verifyWindowsSigners: unreachedHealth as never,
     })).rejects.toThrow('daemon_runtime_windows_signer_missing');
-    expect(rogueHealth).not.toHaveBeenCalled();
+    expect(unreachedHealth).not.toHaveBeenCalled();
 
     await expect(runWinUpgrade({
       feedDir: azureFeed.feedDir,
       extractArchive: azureFeed.extractArchive,
       trustedWindowsSignerSha256: '',
-      verifyWindowsSigners: rogueHealth as never,
+      verifyWindowsSigners: unreachedHealth as never,
     })).rejects.toThrow('daemon_runtime_windows_signer_anchor_invalid');
 
     await expect(runWinUpgrade({
       feedDir: azureFeed.feedDir,
       extractArchive: azureFeed.extractArchive,
-      trustedWindowsSignerSha256: legacyAnchor,
+      windowsReleaseAnchorDir: sealedAnchorDir,
       verifyWindowsSigners: (async () => false) as never,
     })).rejects.toThrow('daemon_runtime_windows_authenticity_failed');
   });

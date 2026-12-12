@@ -246,8 +246,10 @@ export interface DaemonRuntimeUpgradeOptions {
     | { ok: false; reason: string; detail?: string };
   /** Called ONLY when detached handoff definitively aborts before any runner is spawned. */
   onDetachedHandoffAborted?: () => void;
-  /** Compiled/configured Windows release trust anchor override for Authenticode verification. */
+  /** Compiled/configured Windows release trust anchor override for tests; defaults to running runtime's sealed anchor. */
   trustedWindowsSignerSha256?: string;
+  /** Override directory containing `windows-release-anchor.json` (defaults to this module's directory). */
+  windowsReleaseAnchorDir?: string;
   /** PowerShell Authenticode verifier override for tests; defaults to verifyWindowsAuthenticodeSigners. */
   verifyWindowsSigners?: typeof verifyWindowsAuthenticodeSigners;
   now?: () => number;
@@ -1054,16 +1056,44 @@ function collectStagedWindowsPePaths(stagingDir: string, nodePath: string): stri
   return [...collected].sort();
 }
 
+export const WINDOWS_DAEMON_RUNTIME_RELEASE_ANCHOR_FILENAME = 'windows-release-anchor.json';
+
+export function readWindowsDaemonRuntimeReleaseAnchor(
+  anchorDir = dirname(fileURLToPath(import.meta.url)),
+): string {
+  try {
+    const raw = JSON.parse(
+      readFileSync(join(anchorDir, WINDOWS_DAEMON_RUNTIME_RELEASE_ANCHOR_FILENAME), 'utf8'),
+    ) as Record<string, unknown>;
+    if (
+      raw
+      && typeof raw === 'object'
+      && !Array.isArray(raw)
+      && raw.schemaVersion === 1
+      && isValidWindowsSignerSha256(raw.authenticodeSignerSha256)
+    ) {
+      return raw.authenticodeSignerSha256;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
 async function verifyStagedWindowsDaemonRuntimeAuthenticode(input: {
   stagingDir: string;
   nodePath: string;
   manifest: DaemonRuntimeManifest;
   trustedWindowsSignerSha256?: string;
+  windowsReleaseAnchorDir?: string;
   verifyWindowsSigners?: typeof verifyWindowsAuthenticodeSigners;
 }): Promise<void> {
-  const hasExplicitAnchor = input.trustedWindowsSignerSha256 !== undefined;
-  const anchorCandidate = input.trustedWindowsSignerSha256 ?? WINDOWS_COMPILED_RELEASE_SIGNER_SHA256;
-  if (hasExplicitAnchor && !isValidWindowsSignerSha256(anchorCandidate)) {
+  const anchorCandidate = input.trustedWindowsSignerSha256 !== undefined
+    ? input.trustedWindowsSignerSha256
+    : (isValidWindowsSignerSha256(WINDOWS_COMPILED_RELEASE_SIGNER_SHA256)
+      ? WINDOWS_COMPILED_RELEASE_SIGNER_SHA256
+      : readWindowsDaemonRuntimeReleaseAnchor(input.windowsReleaseAnchorDir));
+  if (!isValidWindowsSignerSha256(anchorCandidate)) {
     throw new Error('daemon_runtime_windows_signer_anchor_invalid');
   }
   const manifestSigner = input.manifest.artifact.authenticodeSignerSha256;
@@ -1071,28 +1101,18 @@ async function verifyStagedWindowsDaemonRuntimeAuthenticode(input: {
   if (manifestIdentity !== undefined && !isValidWindowsSignerIdentity(manifestIdentity)) {
     throw new Error('daemon_runtime_windows_signer_untrusted');
   }
-  if (isValidWindowsSignerSha256(anchorCandidate)) {
-    if (!manifestSigner) {
-      throw new Error('daemon_runtime_windows_signer_missing');
-    }
-    if (!isTrustedWindowsSignerManifestEntry(
-      { signerSha256: manifestSigner, signerIdentity: manifestIdentity },
-      anchorCandidate,
-    )) {
-      throw new Error('daemon_runtime_windows_signer_untrusted');
-    }
-  } else {
-    if (manifestIdentity !== undefined && !manifestSigner) {
-      throw new Error('daemon_runtime_windows_signer_missing');
-    }
-    if (!manifestSigner) {
-      return;
-    }
+  if (!manifestSigner) {
+    throw new Error('daemon_runtime_windows_signer_missing');
+  }
+  if (!isTrustedWindowsSignerManifestEntry(
+    { signerSha256: manifestSigner, signerIdentity: manifestIdentity },
+    anchorCandidate,
+  )) {
+    throw new Error('daemon_runtime_windows_signer_untrusted');
   }
   const pePaths = collectStagedWindowsPePaths(input.stagingDir, input.nodePath);
   const verifySigners = input.verifyWindowsSigners ?? verifyWindowsAuthenticodeSigners;
-  const effectiveAnchor = isValidWindowsSignerSha256(anchorCandidate) ? anchorCandidate : manifestSigner;
-  const authentic = await verifySigners(pePaths, effectiveAnchor, undefined, {
+  const authentic = await verifySigners(pePaths, anchorCandidate, undefined, {
     expectedManifestSignerSha256: manifestSigner,
     ...(manifestIdentity ? { expectedManifestSignerIdentity: manifestIdentity } : {}),
   });
@@ -2324,6 +2344,7 @@ export async function upgradeBundledDaemonRuntime(
         nodePath: verified.nodePath,
         manifest: downloaded.manifest,
         trustedWindowsSignerSha256: options.trustedWindowsSignerSha256,
+        windowsReleaseAnchorDir: options.windowsReleaseAnchorDir,
         verifyWindowsSigners: options.verifyWindowsSigners,
       });
     }
