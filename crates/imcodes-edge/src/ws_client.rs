@@ -56,6 +56,8 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         return false;
     }
     msg_type == "machine.exec"
+        || msg_type == "machine.exec_list"
+        || msg_type == "machine.exec_stop"
         || msg_type == "daemon.upgrade"
         || msg_type == "daemon.upgrade_blocked_ack"
         || msg_type == "controlled_node.worker_refresh_request"
@@ -313,6 +315,20 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
         exec_worker
             .dispatch(parsed, out_tx.clone(), auth_rx.clone())
             .await;
+    } else if msg_type == "machine.exec_list" {
+        let worker = exec_worker.clone();
+        let tx = out_tx.clone();
+        let auth = auth_rx.clone();
+        tokio::spawn(async move {
+            worker.handle_list(parsed, tx, auth).await;
+        });
+    } else if msg_type == "machine.exec_stop" {
+        let worker = exec_worker.clone();
+        let tx = out_tx.clone();
+        let auth = auth_rx.clone();
+        tokio::spawn(async move {
+            worker.handle_stop(parsed, tx, auth).await;
+        });
     } else if msg_type.starts_with("machine.terminal.") {
         if let Some(tm) = terminal_manager {
             let owned_type = msg_type.to_string();
@@ -1177,6 +1193,8 @@ mod tests {
         // Pre-auth privileged messages must produce zero side effects
         for payload in [
             json!({ "type": "machine.exec", "correlationId": "unauth-1", "shell": "sh", "command": "echo hi" }),
+            json!({ "type": "machine.exec_list", "correlationId": "unauth-list-1" }),
+            json!({ "type": "machine.exec_stop", "correlationId": "unauth-stop-1", "all": true }),
             json!({ "type": "machine.terminal.open", "terminalId": "term-unauth-1", "cols": 80, "rows": 24 }),
             json!({ "type": "file.directory_list", "requestId": "req-unauth", "path": dir.to_string_lossy() }),
             json!({ "type": "daemon.upgrade", "targetVersion": "9.9.9" }),
@@ -4560,6 +4578,194 @@ Connection: close\r\n\r\n"
             .expect("shutdown join timeout")
             .unwrap();
         assert!(matches!(outcome, ConnectedLoopOutcome::Shutdown));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn authenticated_exec_list_and_stop_frames_dispatch_and_reply() {
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_exec_ctl_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_ctl".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok_ctl".into(),
+            install_id: "inst_ctl".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_ctl".into(),
+            "https://im.example.com".into(),
+            cfg.clone(),
+        ));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pf_manager = PortForwardManager::new(
+            cfg.state_dir.clone(),
+            out_tx.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions::default(),
+        )
+        .unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let mut session = SessionAuthState {
+            authenticated: true,
+            confirmed_server_id: Some("srv_ctl".into()),
+            confirmed_node_id: Some("1234567890".into()),
+            confirmed_abi_profile: Some("edge".into()),
+        };
+
+        for frame in [
+            json!({ "type": "machine.exec_list", "correlationId": "ws-list-1" }),
+            json!({ "type": "machine.exec_stop", "correlationId": "ws-stop-1", "workload": "missing-id" }),
+        ] {
+            let dec = handle_inbound_text_frame(
+                &frame.to_string(),
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await;
+            assert_eq!(dec, InboundDecision::Continue);
+        }
+
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let msg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+                .await
+                .expect("ws exec control reply")
+                .unwrap();
+            seen.push((msg["type"].as_str().unwrap().to_string(), msg["correlationId"].as_str().unwrap().to_string(), msg["ok"].as_bool().unwrap()));
+        }
+        assert!(seen.contains(&("machine.exec_list_result".into(), "ws-list-1".into(), true)));
+        assert!(seen.contains(&("machine.exec_stop_result".into(), "ws-stop-1".into(), true)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn slow_exec_admission_probe_does_not_block_list_or_stop_on_same_connection() {
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_exec_slow_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_slow".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok_slow".into(),
+            install_id: "inst_slow".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let probe_entered = Arc::new(tokio::sync::Notify::new());
+        let exec_worker =
+            MachineExecWorker::with_probe_delay_for_test(Duration::from_millis(600), probe_entered.clone());
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_slow".into(),
+            "https://im.example.com".into(),
+            cfg.clone(),
+        ));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pf_manager = PortForwardManager::new(
+            cfg.state_dir.clone(),
+            out_tx.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions::default(),
+        )
+        .unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let (auth_tx, auth_rx) = watch::channel(true);
+        let mut session = SessionAuthState {
+            authenticated: true,
+            confirmed_server_id: Some("srv_slow".into()),
+            confirmed_node_id: Some("1234567890".into()),
+            confirmed_abi_profile: Some("edge".into()),
+        };
+
+        let start = std::time::Instant::now();
+        for frame in [
+            json!({ "type": "machine.exec", "correlationId": "ws-slow-1", "shell": if cfg!(windows) { "cmd" } else { "sh" }, "command": "echo SECRET_WS_1", "timeoutMs": 5000 }),
+            json!({ "type": "machine.exec", "correlationId": "ws-slow-2", "shell": if cfg!(windows) { "cmd" } else { "sh" }, "command": "echo SECRET_WS_2", "timeoutMs": 5000 }),
+            json!({ "type": "machine.exec_list", "correlationId": "ws-list-fast" }),
+            json!({ "type": "machine.exec_stop", "correlationId": "ws-stop-fast", "all": true }),
+        ] {
+            let dec = handle_inbound_text_frame(
+                &frame.to_string(),
+                &mut session,
+                &auth_tx,
+                &auth_rx,
+                &cred_shared,
+                &cfg,
+                &exec_worker,
+                &file_state,
+                &pf_manager,
+                &upgrader,
+                &bridge,
+                &out_tx,
+                &shutdown_tx,
+            )
+            .await;
+            assert_eq!(dec, InboundDecision::Continue);
+        }
+        // All 4 WS frames dispatched without waiting for the 2 * 600ms = 1200ms admission probes!
+        assert!(start.elapsed() < Duration::from_millis(150), "WS loop blocked for {:?}", start.elapsed());
+
+        let mut got_list = false;
+        let mut got_stop = false;
+        while !(got_list && got_stop) {
+            let msg = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+                .await
+                .expect("slow probe ws control timeout")
+                .unwrap();
+            if msg["type"] == "machine.exec_list_result" && msg["correlationId"] == "ws-list-fast" {
+                assert_eq!(msg["ok"], true);
+                let s = msg.to_string();
+                assert!(!s.contains("SECRET_WS_"), "leaked secret in ws list: {s}");
+                got_list = true;
+            } else if msg["type"] == "machine.exec_stop_result" && msg["correlationId"] == "ws-stop-fast" {
+                assert_eq!(msg["ok"], true);
+                got_stop = true;
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

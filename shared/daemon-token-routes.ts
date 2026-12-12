@@ -86,6 +86,8 @@ export const DAEMON_TOKEN_ROUTES: readonly DaemonTokenRoute[] = [
   full('GET', CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH),
   full('HEAD', CONTROLLED_NODE_ARTIFACT_UPGRADE_PATH),
   full('POST', '/api/machine/exec'),
+  full('POST', '/api/machine/exec/list'),
+  full('POST', '/api/machine/exec/stop'),
   full('POST', '/api/machine/computer-use'),
   full('POST', PORT_FORWARD_API_PATH),
   full('GET', PORT_FORWARD_API_PATH),

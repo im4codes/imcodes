@@ -143,6 +143,8 @@ describe('memory MCP shared contracts', () => {
       // Machine remote-exec surface — FULL-only (controlled-node-remote-exec 10.12).
       'list_machines',
       'exec_remote',
+      'exec_remote_list',
+      'exec_remote_stop',
       'send_file_to_machine',
       'fetch_file_from_machine',
       'computer_use_docs',

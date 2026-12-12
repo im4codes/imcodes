@@ -3,7 +3,7 @@ import type { ContextNamespace } from '../../shared/context-types.js';
 import { MEMORY_MCP_TOOL_NAMES } from '../../shared/memory-mcp-contracts.js';
 import { MCP_ERROR_REASONS } from '../../shared/memory-mcp-errors.js';
 import { createMemoryMcpToolHandlers, registerMemoryMcpTools, type MachineToolDeps } from '../../src/daemon/memory-mcp-tools.js';
-import { execRemote as clientExecRemote, MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
+import { execRemote as clientExecRemote, execRemoteList as clientExecRemoteList, execRemoteStop as clientExecRemoteStop, MachineControlPlaneError } from '../../src/daemon/machine-exec-client.js';
 import { computerUseCall as clientComputerUseCall } from '../../src/daemon/computer-use-client.js';
 import { createDaemonMachineToolDeps } from '../../src/daemon/machine-mcp-deps.js';
 import { CONTROLLED_NODE_ID_MIN } from '../../shared/controlled-node-identity.js';
@@ -20,6 +20,8 @@ function caller(): McpRuntimeCaller {
 
 const listMachines = MEMORY_MCP_TOOL_NAMES.LIST_MACHINES;
 const execRemote = MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE;
+const execRemoteList = MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_LIST;
+const execRemoteStop = MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_STOP;
 const sendFile = MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE;
 const fetchFile = MEMORY_MCP_TOOL_NAMES.FETCH_FILE_FROM_MACHINE;
 const computerUseDocs = MEMORY_MCP_TOOL_NAMES.COMPUTER_USE_DOCS;
@@ -29,6 +31,8 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
   it('returns feature_disabled when the node cannot control machines (no machineDeps)', async () => {
     const handlers = createMemoryMcpToolHandlers(caller(), {});
     expect(await handlers[execRemote]({ machine: 'm', command: 'x' })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
+    expect(await handlers[execRemoteList]({ machine: 'm' })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
+    expect(await handlers[execRemoteStop]({ machine: 'm', all: true })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
     expect(await handlers[listMachines]({})).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
     expect(await handlers[computerUseCall]({ machine: 'm', tool: 'list_apps' })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
     expect(await handlers[sendFile]({ machine: 'm', sourcePath: '/tmp/a' })).toMatchObject({ status: 'error', reason: MCP_ERROR_REASONS.FEATURE_DISABLED });
@@ -304,6 +308,112 @@ describe('exec_remote / list_machines handlers (10.12)', () => {
         diagnostic: expect.stringContaining('private_device_blocked_for_host'),
       });
       expect(String((execBlocked.structuredContent as { diagnostic?: string }).diagnostic)).not.toContain('Server restart');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('validates and relays exec_remote_list and exec_remote_stop end-to-end with strict scope validation', async () => {
+    const mockList = vi.fn(async () => [{
+      serverId: 'ctl-1',
+      nodeId: CONTROLLED_NODE_ID_MIN,
+      name: 'ctl-1',
+      refName: '',
+      displayName: 'ctl-1',
+      online: true,
+      execEnabled: true,
+      nodeRole: NODE_ROLE.CONTROLLED,
+    }]);
+    const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/api/machine/exec/list')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          workloads: [{
+            id: 'corr-1',
+            unit: 'imcodes-exec-corr-1.scope',
+            shell: 'sh',
+            commandPreview: 'sleep 300',
+            pid: 999,
+            rssBytes: 4096,
+            elapsedMs: 1200,
+            state: 'running',
+            tracked: true,
+          }],
+          liveScopeCount: 1,
+          maxLiveScopes: 16,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.includes('/api/machine/exec/stop')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { workload?: string; all?: boolean };
+        return new Response(JSON.stringify({
+          ok: true,
+          stopped: body.all ? ['corr-1'] : [body.workload ?? ''],
+          notFound: [],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      throw new Error(`unexpected URL ${url}`);
+    }) as unknown as typeof fetch;
+
+    const machineDeps = createDaemonMachineToolDeps({
+      loadCredential: async () => ({ serverUrl: 'https://relay.example', serverId: 'full-1', token: 'tok' }),
+      listMachines: mockList,
+      execRemoteList: (opts) => clientExecRemoteList({ ...opts, fetchImpl: mockFetch }),
+      execRemoteStop: (opts) => clientExecRemoteStop({ ...opts, fetchImpl: mockFetch }),
+    });
+
+    const server = new McpServer({ name: 'test', version: '1' });
+    registerMemoryMcpTools(server, caller(), { machineDeps });
+    const client = new Client({ name: 'test-client', version: '1' });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([client.connect(a), server.connect(b)]);
+    try {
+      const listRes = await client.callTool({
+        name: execRemoteList,
+        arguments: { machine: CONTROLLED_NODE_ID_MIN },
+      });
+      expect(listRes.isError).not.toBe(true);
+      expect(listRes.structuredContent).toMatchObject({
+        status: 'ok',
+        machine: CONTROLLED_NODE_ID_MIN,
+        liveScopeCount: 1,
+        maxLiveScopes: 16,
+      });
+
+      const stopRes = await client.callTool({
+        name: execRemoteStop,
+        arguments: { machine: CONTROLLED_NODE_ID_MIN, workload: 'imcodes-exec-corr-1.scope' },
+      });
+      expect(stopRes.isError).not.toBe(true);
+      expect(stopRes.structuredContent).toMatchObject({
+        status: 'ok',
+        machine: CONTROLLED_NODE_ID_MIN,
+        stopped: ['imcodes-exec-corr-1.scope'],
+        notFound: [],
+      });
+
+      const badStopRes = await client.callTool({
+        name: execRemoteStop,
+        arguments: { machine: CONTROLLED_NODE_ID_MIN, workload: 'imcodes-edge.service' },
+      });
+      expect(badStopRes.isError).toBe(true);
+      expect(badStopRes.structuredContent).toBeUndefined();
+      expect(JSON.parse((badStopRes.content as Array<{ text: string }>)[0].text)).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+      });
+
+      const emptyStopRes = await client.callTool({
+        name: execRemoteStop,
+        arguments: { machine: CONTROLLED_NODE_ID_MIN },
+      });
+      expect(emptyStopRes.isError).toBe(true);
+      expect(emptyStopRes.structuredContent).toBeUndefined();
+      expect(JSON.parse((emptyStopRes.content as Array<{ text: string }>)[0].text)).toMatchObject({
+        status: 'error',
+        reason: MCP_ERROR_REASONS.VALIDATION_FAILED,
+      });
+      expect(mockFetch).toHaveBeenCalledTimes(2);
     } finally {
       await client.close();
       await server.close();

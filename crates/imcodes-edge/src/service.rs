@@ -418,6 +418,41 @@ pub(crate) fn parse_proc_meminfo_total_bytes(content: &str) -> Option<u64> {
     None
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_meminfo_available_bytes(content: &str) -> Option<u64> {
+    let mut mem_free: Option<u64> = None;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                return kb.checked_mul(1024);
+            }
+        } else if mem_free.is_none() {
+            if let Some(rest) = line.strip_prefix("MemFree:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok()) {
+                    mem_free = kb.checked_mul(1024);
+                }
+            }
+        }
+    }
+    mem_free
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_pid_rss_bytes(pid: u32) -> Option<u64> {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return None;
+    }
+    let statm = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+    parse_proc_statm_resident_bytes(&statm, page_size as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn read_pid_rss_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
 #[cfg(target_os = "linux")]
 pub fn read_self_rss_bytes() -> Option<u64> {
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
@@ -432,6 +467,12 @@ pub fn read_self_rss_bytes() -> Option<u64> {
 pub fn read_host_total_ram_bytes() -> Option<u64> {
     let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
     parse_proc_meminfo_total_bytes(&meminfo)
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_host_available_ram_bytes() -> Option<u64> {
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo_available_bytes(&meminfo)
 }
 
 #[cfg(target_os = "macos")]
@@ -511,8 +552,13 @@ pub fn read_self_rss_bytes() -> Option<u64> {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub fn read_host_available_ram_bytes() -> Option<u64> {
+    None
+}
+
 #[cfg(target_os = "windows")]
-pub fn read_host_total_ram_bytes() -> Option<u64> {
+fn read_windows_memory_status() -> Option<(u64, u64)> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -533,10 +579,20 @@ pub fn read_host_total_ram_bytes() -> Option<u64> {
     status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
     let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
     if ok != 0 && status.ull_total_phys > 0 {
-        Some(status.ull_total_phys)
+        Some((status.ull_total_phys, status.ull_avail_phys))
     } else {
         None
     }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_host_total_ram_bytes() -> Option<u64> {
+    read_windows_memory_status().map(|(total, _)| total)
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_host_available_ram_bytes() -> Option<u64> {
+    read_windows_memory_status().map(|(_, avail)| avail)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -546,6 +602,11 @@ pub fn read_self_rss_bytes() -> Option<u64> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub fn read_host_total_ram_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn read_host_available_ram_bytes() -> Option<u64> {
     None
 }
 
@@ -613,6 +674,157 @@ pub struct SystemdTransientScopeConfig {
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const ENV_DISABLE_SYSTEMD_SCOPE: &str = "IMCODES_EDGE_DISABLE_SYSTEMD_SCOPE";
+pub const EXEC_SYSTEMD_SLICE: &str = "imcodes-exec.slice";
+pub const EXEC_SCOPE_PREFIX: &str = "imcodes-exec-";
+pub const EXEC_SLICE_MEMORY_MAX_PERCENT: u64 = 80;
+pub const MAX_LIVE_EXEC_SCOPES: usize = 16;
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn format_exec_scope_unit_name(id: &str) -> String {
+    let mut sanitized = String::with_capacity(id.len().min(96));
+    let mut changed = false;
+    for ch in id.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            if sanitized.len() < 96 {
+                sanitized.push(ch);
+            } else {
+                changed = true;
+            }
+        } else {
+            changed = true;
+            if sanitized.len() < 96 {
+                sanitized.push('_');
+            }
+        }
+    }
+    if sanitized.is_empty() {
+        sanitized.push_str("anon");
+        changed = true;
+    }
+    if changed {
+        // Append deterministic 8-hex FNV-1a suffix so truncated/sanitized IDs never collide.
+        let mut hash: u32 = 0x811c_9dc5;
+        for b in id.as_bytes() {
+            hash ^= u32::from(*b);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        format!("{EXEC_SCOPE_PREFIX}{sanitized}-{hash:08x}.scope")
+    } else {
+        format!("{EXEC_SCOPE_PREFIX}{sanitized}.scope")
+    }
+}
+
+pub fn is_valid_exec_scope_unit_name(unit: &str) -> bool {
+    let Some(rest) = unit.strip_prefix(EXEC_SCOPE_PREFIX) else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".scope") else {
+        return false;
+    };
+    !stem.is_empty()
+        && unit.len() <= 128
+        && !unit.contains("..")
+        && !unit.contains('/')
+        && stem
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn exec_scope_extra_args(unit_name: &str) -> Vec<String> {
+    vec![
+        format!("--unit={unit_name}"),
+        format!("--slice={EXEC_SYSTEMD_SLICE}"),
+        "--description=imcodes-exec".to_string(),
+        "-p".to_string(),
+        "MemoryAccounting=yes".to_string(),
+        "-p".to_string(),
+        format!("MemoryMax={EXEC_SLICE_MEMORY_MAX_PERCENT}%"),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSystemdExecScope {
+    pub unit: String,
+    pub active_state: String,
+    pub main_pid: Option<u32>,
+    pub memory_bytes: Option<u64>,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecSystemdSnapshot {
+    pub probe_ok: bool,
+    pub slice_memory_bytes: Option<u64>,
+    pub live_scopes: Vec<LiveSystemdExecScope>,
+}
+
+impl Default for ExecSystemdSnapshot {
+    fn default() -> Self {
+        Self {
+            probe_ok: true,
+            slice_memory_bytes: None,
+            live_scopes: Vec::new(),
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_systemd_memory_current(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[not set]" || trimmed.eq_ignore_ascii_case("infinity") {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_systemctl_live_exec_scopes(output: &str) -> Vec<(String, String, String)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(unit) = parts.next() else {
+            continue;
+        };
+        if !is_valid_exec_scope_unit_name(unit) {
+            continue;
+        }
+        let _load = parts.next();
+        let active = parts.next().unwrap_or("active").to_string();
+        let _sub = parts.next();
+        let desc = parts.collect::<Vec<_>>().join(" ");
+        out.push((unit.to_string(), active, desc));
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_systemctl_show_properties(
+    output: &str,
+) -> Vec<std::collections::HashMap<String, String>> {
+    let mut records = Vec::new();
+    let mut current = std::collections::HashMap::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                records.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            current.insert(k.trim().to_string(), v.trim().to_string());
+        }
+    }
+    if !current.is_empty() {
+        records.push(current);
+    }
+    records
+}
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn systemd_transient_scope_args(cfg: &SystemdTransientScopeConfig) -> Vec<String> {
@@ -787,6 +999,245 @@ pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScope
             )
         })
         .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+static EXEC_SLICE_LIMITS_APPLIED: std::sync::Once = std::sync::Once::new();
+
+#[cfg(target_os = "linux")]
+pub fn ensure_exec_systemd_slice_limits(cfg: &SystemdTransientScopeConfig) {
+    EXEC_SLICE_LIMITS_APPLIED.call_once(|| {
+        let mem_max = format!("MemoryMax={EXEC_SLICE_MEMORY_MAX_PERCENT}%");
+        let mut cmd = std::process::Command::new("systemctl");
+        if cfg.is_user {
+            cmd.arg("--user");
+        }
+        cmd.args([
+            "set-property",
+            "--runtime",
+            EXEC_SYSTEMD_SLICE,
+            "MemoryAccounting=yes",
+            &mem_max,
+        ]);
+        if matches!(
+            run_command_stdout_with_timeout(&mut cmd, Duration::from_secs(2)),
+            SystemdCommandOutput::Failed
+        ) {
+            let mut fallback = std::process::Command::new("systemctl");
+            if cfg.is_user {
+                fallback.arg("--user");
+            }
+            fallback.args([
+                "set-property",
+                EXEC_SYSTEMD_SLICE,
+                "MemoryAccounting=yes",
+                &mem_max,
+            ]);
+            let _ = run_command_stdout_with_timeout(&mut fallback, Duration::from_secs(2));
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub async fn ensure_exec_systemd_slice_limits_async(cfg: &SystemdTransientScopeConfig) {
+    if EXEC_SLICE_LIMITS_APPLIED.is_completed() {
+        return;
+    }
+    let cfg_cloned = cfg.clone();
+    let _ = tokio::task::spawn_blocking(move || ensure_exec_systemd_slice_limits(&cfg_cloned)).await;
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub async fn ensure_exec_systemd_slice_limits_async(_cfg: &SystemdTransientScopeConfig) {}
+
+#[cfg(target_os = "linux")]
+pub fn stop_exec_systemd_scope(cfg: &SystemdTransientScopeConfig, unit_name: &str) -> bool {
+    if !is_valid_exec_scope_unit_name(unit_name) {
+        return false;
+    }
+    let mut kill_cmd = std::process::Command::new("systemctl");
+    if cfg.is_user {
+        kill_cmd.arg("--user");
+    }
+    kill_cmd.args([
+        "kill",
+        "--kill-whom=all",
+        "--signal=SIGKILL",
+        unit_name,
+    ]);
+    let _kill_res = run_command_stdout_with_timeout(&mut kill_cmd, Duration::from_secs(3));
+
+    let mut stop_cmd = std::process::Command::new("systemctl");
+    if cfg.is_user {
+        stop_cmd.arg("--user");
+    }
+    stop_cmd.args(["stop", unit_name]);
+    let stop_res = run_command_stdout_with_timeout(&mut stop_cmd, Duration::from_secs(2));
+
+    let mut reset_cmd = std::process::Command::new("systemctl");
+    if cfg.is_user {
+        reset_cmd.arg("--user");
+    }
+    reset_cmd.args(["reset-failed", unit_name]);
+    let _ = run_command_stdout_with_timeout(&mut reset_cmd, Duration::from_secs(1));
+
+    // Confirm the unit is actually gone from active/activating/deactivating scopes.
+    let mut verify_cmd = std::process::Command::new("systemctl");
+    if cfg.is_user {
+        verify_cmd.arg("--user");
+    }
+    verify_cmd.args([
+        "list-units",
+        "--type=scope",
+        "--state=active,activating,reloading,deactivating",
+        "--no-legend",
+        "--plain",
+        unit_name,
+    ]);
+    match run_command_stdout_with_timeout(&mut verify_cmd, Duration::from_secs(1)) {
+        SystemdCommandOutput::Ok(buf) => {
+            let live = parse_systemctl_live_exec_scopes(&String::from_utf8_lossy(&buf));
+            !live.iter().any(|(u, _, _)| u == unit_name)
+        }
+        // If verification itself fails/times out, fail closed so callers can retry.
+        SystemdCommandOutput::Failed | SystemdCommandOutput::TimedOut => {
+            let _ = stop_res;
+            false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn stop_exec_systemd_scope_async(
+    cfg: &SystemdTransientScopeConfig,
+    unit_name: &str,
+) -> bool {
+    let cfg_cloned = cfg.clone();
+    let unit = unit_name.to_string();
+    tokio::task::spawn_blocking(move || stop_exec_systemd_scope(&cfg_cloned, &unit))
+        .await
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub async fn stop_exec_systemd_scope_async(
+    _cfg: &SystemdTransientScopeConfig,
+    _unit_name: &str,
+) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+pub fn query_exec_systemd_state(cfg: &SystemdTransientScopeConfig) -> ExecSystemdSnapshot {
+    let mut snapshot = ExecSystemdSnapshot {
+        probe_ok: false,
+        slice_memory_bytes: None,
+        live_scopes: Vec::new(),
+    };
+    let mut slice_cmd = std::process::Command::new("systemctl");
+    if cfg.is_user {
+        slice_cmd.arg("--user");
+    }
+    slice_cmd.args(["show", "-p", "MemoryCurrent", "--value", EXEC_SYSTEMD_SLICE]);
+    if let SystemdCommandOutput::Ok(buf) =
+        run_command_stdout_with_timeout(&mut slice_cmd, Duration::from_secs(2))
+    {
+        snapshot.slice_memory_bytes =
+            parse_systemd_memory_current(&String::from_utf8_lossy(&buf));
+    }
+
+    let mut list_cmd = std::process::Command::new("systemctl");
+    if cfg.is_user {
+        list_cmd.arg("--user");
+    }
+    list_cmd.args([
+        "list-units",
+        "--type=scope",
+        "--state=active,activating,reloading,deactivating",
+        "--no-legend",
+        "--plain",
+        "imcodes-exec-*.scope",
+    ]);
+    let Ok(list_out) = (match run_command_stdout_with_timeout(&mut list_cmd, Duration::from_secs(2)) {
+        SystemdCommandOutput::Ok(buf) => Ok(buf),
+        _ => Err(()),
+    }) else {
+        return snapshot;
+    };
+    snapshot.probe_ok = true;
+
+    let listed = parse_systemctl_live_exec_scopes(&String::from_utf8_lossy(&list_out));
+    if listed.is_empty() {
+        return snapshot;
+    }
+
+    let mut props_by_unit: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, String>,
+    > = std::collections::HashMap::new();
+    let mut show_cmd = std::process::Command::new("systemctl");
+    if cfg.is_user {
+        show_cmd.arg("--user");
+    }
+    show_cmd.args(["show", "-p", "Id,MemoryCurrent,MainPID,ActiveState"]);
+    for (unit, _, _) in &listed {
+        show_cmd.arg(unit);
+    }
+    if let SystemdCommandOutput::Ok(buf) =
+        run_command_stdout_with_timeout(&mut show_cmd, Duration::from_secs(2))
+    {
+        for rec in parse_systemctl_show_properties(&String::from_utf8_lossy(&buf)) {
+            if let Some(id) = rec.get("Id") {
+                props_by_unit.insert(id.clone(), rec);
+            }
+        }
+    }
+
+    for (unit, active_state, description) in listed {
+        let props = props_by_unit.get(&unit);
+        let memory_bytes = props
+            .and_then(|p| p.get("MemoryCurrent"))
+            .and_then(|v| parse_systemd_memory_current(v));
+        let main_pid = props
+            .and_then(|p| p.get("MainPID"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&pid| pid > 0);
+        let state = props
+            .and_then(|p| p.get("ActiveState"))
+            .cloned()
+            .unwrap_or(active_state);
+        snapshot.live_scopes.push(LiveSystemdExecScope {
+            unit,
+            active_state: state,
+            main_pid,
+            memory_bytes,
+            description,
+        });
+    }
+    snapshot
+}
+
+#[cfg(target_os = "linux")]
+pub async fn query_exec_systemd_state_async(
+    cfg: Option<&SystemdTransientScopeConfig>,
+) -> ExecSystemdSnapshot {
+    let Some(cfg) = cfg else {
+        return ExecSystemdSnapshot::default();
+    };
+    let cfg_cloned = cfg.clone();
+    tokio::task::spawn_blocking(move || query_exec_systemd_state(&cfg_cloned))
+        .await
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub async fn query_exec_systemd_state_async(
+    _cfg: Option<&SystemdTransientScopeConfig>,
+) -> ExecSystemdSnapshot {
+    ExecSystemdSnapshot::default()
 }
 
 #[cfg(target_os = "linux")]
@@ -2892,5 +3343,75 @@ exit 0
         let ram = read_host_total_ram_bytes().expect("live host total RAM readable on supported OS");
         assert!(rss > 0);
         assert!(ram > rss);
+    }
+
+    #[test]
+    fn exec_scope_naming_validation_and_systemd_parsers() {
+        assert_eq!(
+            format_exec_scope_unit_name("corr-1"),
+            "imcodes-exec-corr-1.scope"
+        );
+        let sanitized_a = format_exec_scope_unit_name("corr/with spaces?a");
+        let sanitized_b = format_exec_scope_unit_name("corr/with spaces?b");
+        assert!(is_valid_exec_scope_unit_name(&sanitized_a));
+        assert!(is_valid_exec_scope_unit_name(&sanitized_b));
+        assert_ne!(sanitized_a, sanitized_b);
+        let long_a = format_exec_scope_unit_name(&format!("{}a", "x".repeat(120)));
+        let long_b = format_exec_scope_unit_name(&format!("{}b", "x".repeat(120)));
+        assert!(long_a.len() <= 128 && long_b.len() <= 128);
+        assert!(is_valid_exec_scope_unit_name(&long_a));
+        assert!(is_valid_exec_scope_unit_name(&long_b));
+        assert_ne!(long_a, long_b);
+
+        assert!(is_valid_exec_scope_unit_name("imcodes-exec-abc_123-xyz.scope"));
+        assert!(!is_valid_exec_scope_unit_name("imcodes-exec-.scope"));
+        assert!(!is_valid_exec_scope_unit_name("imcodes-exec-../evil.scope"));
+        assert!(!is_valid_exec_scope_unit_name("imcodes-exec-a/b.scope"));
+        assert!(!is_valid_exec_scope_unit_name("imcodes-edge.service"));
+        assert!(!is_valid_exec_scope_unit_name("session-1.scope"));
+
+        assert_eq!(
+            exec_scope_extra_args("imcodes-exec-abc.scope"),
+            vec![
+                "--unit=imcodes-exec-abc.scope",
+                "--slice=imcodes-exec.slice",
+                "--description=imcodes-exec",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryMax=80%",
+            ]
+        );
+
+        assert_eq!(
+            parse_proc_meminfo_available_bytes("MemTotal: 1000 kB\nMemFree: 200 kB\nMemAvailable: 512000 kB\n"),
+            Some(512000 * 1024)
+        );
+        assert_eq!(
+            parse_proc_meminfo_available_bytes("MemTotal: 1000 kB\nMemFree: 200 kB\n"),
+            Some(200 * 1024)
+        );
+
+        assert_eq!(parse_systemd_memory_current("1925120\n"), Some(1925120));
+        assert_eq!(parse_systemd_memory_current("[not set]"), None);
+        assert_eq!(parse_systemd_memory_current("infinity"), None);
+
+        let listed = parse_systemctl_live_exec_scopes(
+            "imcodes-exec-job1.scope loaded active running /bin/sh -c sleep 10\n\
+             session-1.scope loaded active running Session 1\n\
+             imcodes-exec-../bad.scope loaded active running evil\n",
+        );
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].0, "imcodes-exec-job1.scope");
+        assert_eq!(listed[0].1, "active");
+        assert_eq!(listed[0].2, "/bin/sh -c sleep 10");
+
+        let parsed_show = parse_systemctl_show_properties(
+            "Id=imcodes-exec-job1.scope\nMainPID=4242\nMemoryCurrent=1048576\nActiveState=active\n\n\
+             Id=imcodes-exec-job2.scope\nMainPID=0\nMemoryCurrent=[not set]\nActiveState=active\n",
+        );
+        assert_eq!(parsed_show.len(), 2);
+        assert_eq!(parsed_show[0].get("MainPID").map(String::as_str), Some("4242"));
+        assert_eq!(parsed_show[1].get("MemoryCurrent").map(String::as_str), Some("[not set]"));
     }
 }

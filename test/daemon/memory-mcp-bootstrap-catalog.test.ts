@@ -39,6 +39,8 @@ describe('memory MCP bootstrap catalog', () => {
       MEMORY_MCP_TOOL_NAMES.PAIR_LIST,
       'list_machines',
       'exec_remote',
+      'exec_remote_list',
+      'exec_remote_stop',
       'rename_machine',
       'set_machine_remark',
       'list_machine_groups',
@@ -71,7 +73,7 @@ describe('memory MCP bootstrap catalog', () => {
     expect(catalog.static_full.map((tool) => tool.name)).toEqual(expect.arrayContaining(pairDecisionTools));
   });
 
-  it('keeps pair_create schema contract and deduplicated static_full size within 64.5 KB raw / 55 KB authored budgets', () => {
+  it('keeps pair_create schema contract and deduplicated static_full size within 67.5 KB raw / 57.5 KB authored budgets', () => {
     const pairCreate = catalog.static_full.find((entry) => entry.name === MEMORY_MCP_TOOL_NAMES.PAIR_CREATE) as {
       description?: string;
       inputSchema?: { required?: string[]; properties?: { title?: { minLength?: number }; auditor?: { description?: string }; executionPool?: { description?: string } } };
@@ -96,8 +98,8 @@ describe('memory MCP bootstrap catalog', () => {
     expect(brief?.description).toContain('verified Proven files/logs, step-by-step Plan');
     expect(brief?.description).toContain('"- [ ][ ]"');
     expect(brief?.description).toContain('required when audited');
-    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(64_500);
-    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(55_000);
+    expect(Buffer.byteLength(JSON.stringify(catalog.static_full))).toBeLessThanOrEqual(67_500);
+    expect(Buffer.byteLength(JSON.stringify(projectAuthoredMcpToolSurface(catalog.static_full).authored))).toBeLessThanOrEqual(57_500);
   });
 
   it('preserves unique authorization, confirmation, and destructive-action warnings after description compression', () => {

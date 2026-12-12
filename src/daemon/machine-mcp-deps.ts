@@ -32,6 +32,8 @@ import {
   formatRemoteControlGuidanceMessage,
   formatTurnAuthorityInvalidationMessage,
   execRemote as clientExecRemote,
+  execRemoteList as clientExecRemoteList,
+  execRemoteStop as clientExecRemoteStop,
   listMachines as clientListMachines,
   MachineControlPlaneError,
   type AuthorityDenialClassification,
@@ -55,6 +57,8 @@ import type { SessionResourceOwnerIdentity } from '../../shared/session-resource
 import type {
   ComputerUseToolResult,
   ListMachineGroupsToolResult,
+  MachineExecListToolResult,
+  MachineExecStopToolResult,
   MachineExecToolResult,
   MachineFileToolResult,
   MachineGroupMembershipToolResult,
@@ -88,6 +92,8 @@ export interface DaemonMachineToolDepsOverrides {
   loadCredential?: () => Promise<DaemonCredential | null>;
   listMachines?: typeof clientListMachines;
   execRemote?: typeof clientExecRemote;
+  execRemoteList?: typeof clientExecRemoteList;
+  execRemoteStop?: typeof clientExecRemoteStop;
   sendFileToMachine?: typeof clientSendFileToMachine;
   fetchFileFromMachine?: typeof clientFetchFileFromMachine;
   computerUseCall?: typeof clientComputerUseCall;
@@ -227,6 +233,8 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
   const load = overrides.loadCredential ?? loadDaemonCredential;
   const list = overrides.listMachines ?? clientListMachines;
   const exec = overrides.execRemote ?? clientExecRemote;
+  const execList = overrides.execRemoteList ?? clientExecRemoteList;
+  const execStop = overrides.execRemoteStop ?? clientExecRemoteStop;
   const computerUse = overrides.computerUseCall ?? clientComputerUseCall;
   const sendFile = overrides.sendFileToMachine ?? clientSendFileToMachine;
   const fetchFile = overrides.fetchFileFromMachine ?? clientFetchFileFromMachine;
@@ -542,6 +550,37 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     };
   };
 
+  const resolveExecTarget = async (machine: string): Promise<
+    | { ok: true; creds: DaemonCredential; target: MachineListItem; sharedMachineAuthority: string | null }
+    | { ok: false; reason: MCPErrorReason; error: string }
+  > => {
+    const creds = await load();
+    if (!creds) return { ok: false, reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
+    let all: Awaited<ReturnType<typeof list>>;
+    let sharedMachineAuthority: string | null;
+    try {
+      ({ machines: all, sharedMachineAuthority } = await listWithActiveAuthority(creds, true));
+    } catch (err) {
+      if (err instanceof MachineControlPlaneError) {
+        const reason = err.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
+        return { ok: false, reason, error: formatControlPlaneFailure(err) };
+      }
+      throw err;
+    }
+    const matches = matchingMachines(all, machine);
+    if (matches.length === 0) return { ok: false, reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND, error: `no controllable machine named "${machine}"` };
+    if (matches.length > 1) return { ok: false, reason: MCP_ERROR_REASONS.MACHINE_AMBIGUOUS, error: `more than one machine named "${machine}"` };
+    const target = matches[0]!;
+    if (!target.execEnabled) {
+      return {
+        ok: false,
+        reason: MCP_ERROR_REASONS.EXEC_DISABLED,
+        error: formatRemoteControlGuidanceMessage(`remote exec is disabled for "${machine}"`, { reason: 'exec_disabled' }),
+      };
+    }
+    return { ok: true, creds, target, sharedMachineAuthority };
+  };
+
   return {
     // Both failure kinds propagate as `MachineControlPlaneError` so the tool
     // surface maps them consistently with the exec path: `unbound` →
@@ -555,33 +594,9 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
     },
 
     async execRemote({ machine, command, shell, timeoutMs, signal, onOutput }): Promise<MachineExecToolResult> {
-      const creds = await load();
-      if (!creds) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.FEATURE_DISABLED, error: 'daemon is not bound to a server' };
-      // Resolve the canonical nodeId or deprecated alias against the FULL list so
-      // "unknown" is distinguished from "offline". A control-plane failure here
-      // must surface as CONTROL_PLANE_UNAVAILABLE, never as MACHINE_NOT_FOUND.
-      let all: Awaited<ReturnType<typeof list>>;
-      let sharedMachineAuthority: string | null;
-      try {
-        ({ machines: all, sharedMachineAuthority } = await listWithActiveAuthority(creds, true));
-      } catch (err) {
-        if (err instanceof MachineControlPlaneError) {
-          const reason = err.kind === 'unbound' ? MCP_ERROR_REASONS.FEATURE_DISABLED : MCP_ERROR_REASONS.CONTROL_PLANE_UNAVAILABLE;
-          return { outcome: 'not_dispatched', reason, error: formatControlPlaneFailure(err) };
-        }
-        throw err;
-      }
-      const matches = matchingMachines(all, machine);
-      if (matches.length === 0) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.MACHINE_NOT_FOUND, error: `no controllable machine named "${machine}"` };
-      if (matches.length > 1) return { outcome: 'not_dispatched', reason: MCP_ERROR_REASONS.MACHINE_AMBIGUOUS, error: `more than one machine named "${machine}"` };
-      const target = matches[0]!;
-      if (!target.execEnabled) {
-        return {
-          outcome: 'not_dispatched',
-          reason: MCP_ERROR_REASONS.EXEC_DISABLED,
-          error: formatRemoteControlGuidanceMessage(`remote exec is disabled for "${machine}"`, { reason: 'exec_disabled' }),
-        };
-      }
+      const resolved = await resolveExecTarget(machine);
+      if (!resolved.ok) return { outcome: 'not_dispatched', reason: resolved.reason, error: resolved.error };
+      const { creds, target, sharedMachineAuthority } = resolved;
       const resolvedShell = shell ?? defaultRemoteExecShellForOs(target.os);
       const runExec = (authority: string | null) => exec({
         serverUrl: creds.serverUrl,
@@ -610,6 +625,70 @@ export function createDaemonMachineToolDeps(overrides: DaemonMachineToolDepsOver
             error: formatDispatchRefusalError(httpReason, authorityInvalidated, httpStatus),
           }
         : result;
+    },
+
+    async execRemoteList({ machine, signal }): Promise<MachineExecListToolResult> {
+      const resolved = await resolveExecTarget(machine);
+      if (!resolved.ok) return resolved;
+      const { creds, target, sharedMachineAuthority } = resolved;
+      const runList = (authority: string | null) => execList({
+        serverUrl: creds.serverUrl,
+        sourceServerId: creds.serverId,
+        sourceToken: creds.token,
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
+        targetServerId: target.serverId,
+        ...(signal ? { signal } : {}),
+      });
+      let res = await runList(sharedMachineAuthority);
+      if (!res.ok && res.httpStatus === 403 && res.authorityInvalidated) {
+        const retry = await resolveRetryAuthority(sharedMachineAuthority);
+        if (retry.retry) res = await runList(retry.authority);
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          reason: machineDispatchFailureReason(res.reason === 'rate_limited' ? undefined : res.reason, res.httpStatus),
+          error: res.error,
+        };
+      }
+      return {
+        ok: true,
+        workloads: res.workloads,
+        ...(res.liveScopeCount !== undefined ? { liveScopeCount: res.liveScopeCount } : {}),
+        ...(res.maxLiveScopes !== undefined ? { maxLiveScopes: res.maxLiveScopes } : {}),
+        ...(res.sliceMemoryBytes !== undefined ? { sliceMemoryBytes: res.sliceMemoryBytes } : {}),
+        ...(res.hostTotalRamBytes !== undefined ? { hostTotalRamBytes: res.hostTotalRamBytes } : {}),
+        ...(res.hostAvailableRamBytes !== undefined ? { hostAvailableRamBytes: res.hostAvailableRamBytes } : {}),
+      };
+    },
+
+    async execRemoteStop({ machine, workload, all, signal }): Promise<MachineExecStopToolResult> {
+      const resolved = await resolveExecTarget(machine);
+      if (!resolved.ok) return resolved;
+      const { creds, target, sharedMachineAuthority } = resolved;
+      const runStop = (authority: string | null) => execStop({
+        serverUrl: creds.serverUrl,
+        sourceServerId: creds.serverId,
+        sourceToken: creds.token,
+        ...(authority ? { sharedMachineAuthority: authority } : {}),
+        targetServerId: target.serverId,
+        ...(workload !== undefined ? { workload } : {}),
+        ...(all !== undefined ? { all } : {}),
+        ...(signal ? { signal } : {}),
+      });
+      let res = await runStop(sharedMachineAuthority);
+      if (!res.ok && res.httpStatus === 403 && res.authorityInvalidated) {
+        const retry = await resolveRetryAuthority(sharedMachineAuthority);
+        if (retry.retry) res = await runStop(retry.authority);
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          reason: machineDispatchFailureReason(res.reason === 'rate_limited' ? undefined : res.reason, res.httpStatus),
+          error: res.error,
+        };
+      }
+      return { ok: true, stopped: res.stopped, notFound: res.notFound };
     },
 
     async sendFileToMachine({ machine, sourcePath, signal }): Promise<MachineFileToolResult> {

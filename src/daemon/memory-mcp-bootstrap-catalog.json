@@ -4636,6 +4636,188 @@
       }
     },
     {
+      "name": "exec_remote_list",
+      "description": "List live exec_remote workloads and memory headroom on a controlled node (bypasses spawn saturation). FULL nodes only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "machine": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "machine"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "machine": {
+            "type": "string",
+            "minLength": 1
+          },
+          "workloads": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "unit": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "shell": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "commandPreview": {
+                  "type": "string"
+                },
+                "pid": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                },
+                "rssBytes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "elapsedMs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "running",
+                    "stopping",
+                    "orphaned_scope"
+                  ]
+                },
+                "tracked": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "id",
+                "commandPreview",
+                "state",
+                "tracked"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "liveScopeCount": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "maxLiveScopes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "sliceMemoryBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "hostTotalRamBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "hostAvailableRamBytes": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "status",
+          "machine",
+          "workloads"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "exec_remote_stop",
+      "description": "Stop tracked exec_remote workload(s) or imcodes-exec-*.scope unit(s) on a controlled node (never stops PTY shells). FULL nodes only.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "machine": {
+            "type": "string"
+          },
+          "workload": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "all": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "machine"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "ok"
+          },
+          "machine": {
+            "type": "string",
+            "minLength": 1
+          },
+          "stopped": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "notFound": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "status",
+          "machine",
+          "stopped",
+          "notFound"
+        ],
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "additionalProperties": false
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
       "name": "send_file_to_machine",
       "description": "Send file (direct/relay<=2GiB; unsafe/credential paths rejected; canonical 10-digit nodeId or ^^(nodeId) without calling list_machines; deprecated noncanonical legacy ref_name compat-only). FULL nodes only.",
       "inputSchema": {

@@ -97,7 +97,10 @@ import {
   REMOTE_EXEC_MAX_OUTPUT_BYTES,
   REMOTE_EXEC_MAX_ERROR_BYTES,
   REMOTE_EXEC_MAX_TIMEOUT_MS,
+  REMOTE_EXEC_WORKLOAD_STATES,
   MACHINE_LIST_MAX_ITEMS,
+  isValidExecWorkloadTarget,
+  type ExecWorkloadSummary,
   defaultRemoteExecShellForOs,
   utf8ByteLength,
   type NodeRole,
@@ -611,6 +614,22 @@ export interface MachineExecToolResult {
   reason?: MCPErrorReason;
 }
 
+export type MachineExecListToolResult =
+  | {
+      ok: true;
+      workloads: ExecWorkloadSummary[];
+      liveScopeCount?: number;
+      maxLiveScopes?: number;
+      sliceMemoryBytes?: number;
+      hostTotalRamBytes?: number;
+      hostAvailableRamBytes?: number;
+    }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
+export type MachineExecStopToolResult =
+  | { ok: true; stopped: string[]; notFound: string[] }
+  | { ok: false; reason: MCPErrorReason; error?: string };
+
 export interface ComputerUseToolResult {
   outcome: ComputerUseOutcome;
   result?: ComputerUseResult;
@@ -667,6 +686,16 @@ export interface MachineToolDeps {
     signal?: AbortSignal;
     onOutput?: (chunk: RemoteExecOutputChunk) => void | Promise<void>;
   }) => Promise<MachineExecToolResult> | MachineExecToolResult;
+  execRemoteList?: (input: {
+    machine: string;
+    signal?: AbortSignal;
+  }) => Promise<MachineExecListToolResult> | MachineExecListToolResult;
+  execRemoteStop?: (input: {
+    machine: string;
+    workload?: string;
+    all?: boolean;
+    signal?: AbortSignal;
+  }) => Promise<MachineExecStopToolResult> | MachineExecStopToolResult;
   sendFileToMachine?: (input: {
     machine: string;
     sourcePath: string;
@@ -6216,6 +6245,54 @@ export function createMemoryMcpToolHandlers(caller: McpRuntimeCaller, deps: Memo
         : { status: 'ok', ...result } as MachineExecToolSuccess;
       return success;
     },
+    [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_LIST]: async (input, context) => {
+      if (!deps.machineDeps?.execRemoteList) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'machine exec workload listing is not available on this node');
+      const args = pickAllowedMcpArgs(input, ['machine']);
+      const machine = machineArg(args);
+      if (!machine) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine must be a canonical nodeId or deprecated legacy alias');
+      const result = await deps.machineDeps.execRemoteList({
+        machine,
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return {
+        status: 'ok',
+        machine,
+        workloads: result.workloads,
+        ...(result.liveScopeCount !== undefined ? { liveScopeCount: result.liveScopeCount } : {}),
+        ...(result.maxLiveScopes !== undefined ? { maxLiveScopes: result.maxLiveScopes } : {}),
+        ...(result.sliceMemoryBytes !== undefined ? { sliceMemoryBytes: result.sliceMemoryBytes } : {}),
+        ...(result.hostTotalRamBytes !== undefined ? { hostTotalRamBytes: result.hostTotalRamBytes } : {}),
+        ...(result.hostAvailableRamBytes !== undefined ? { hostAvailableRamBytes: result.hostAvailableRamBytes } : {}),
+      };
+    },
+    [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_STOP]: async (input, context) => {
+      if (!deps.machineDeps?.execRemoteStop) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'machine exec workload stop is not available on this node');
+      const args = pickAllowedMcpArgs(input, ['machine', 'workload', 'all']);
+      const machine = machineArg(args);
+      if (!machine) return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'machine must be a canonical nodeId or deprecated legacy alias');
+      const workload = stringArg(args, 'workload');
+      const all = boolArg(args, 'all');
+      if (!all && !workload) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'provide workload or set all=true');
+      }
+      if (workload !== undefined && !isValidExecWorkloadTarget(workload)) {
+        return error(MCP_ERROR_REASONS.VALIDATION_FAILED, 'workload must be a workload id or imcodes-exec-*.scope unit');
+      }
+      const result = await deps.machineDeps.execRemoteStop({
+        machine,
+        ...(workload !== undefined ? { workload } : {}),
+        ...(all !== undefined ? { all } : {}),
+        ...(context?.signal ? { signal: context.signal } : {}),
+      });
+      if (!result.ok) return error(result.reason, result.error);
+      return {
+        status: 'ok',
+        machine,
+        stopped: result.stopped,
+        notFound: result.notFound,
+      };
+    },
     [MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE]: async (input, context) => {
       if (!deps.machineDeps?.sendFileToMachine) return error(MCP_ERROR_REASONS.FEATURE_DISABLED, 'machine file transfer is not available on this node');
       const args = pickAllowedMcpArgs(input, ['machine', 'sourcePath']);
@@ -7092,6 +7169,14 @@ const schemas = {
     shell: z.enum(REMOTE_EXEC_SHELLS).optional(),
     timeoutMs: z.number().int().min(REMOTE_EXEC_MIN_TIMEOUT_MS).max(REMOTE_EXEC_MAX_TIMEOUT_MS).optional(),
   }),
+  [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_LIST]: z.strictObject({
+    machine: machineTargetRuntimeSchema,
+  }),
+  [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_STOP]: z.strictObject({
+    machine: machineTargetRuntimeSchema,
+    workload: z.string().min(1).max(128).optional(),
+    all: z.boolean().optional(),
+  }),
   [MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE]: z.strictObject({
     machine: machineTargetRuntimeSchema,
     sourcePath: boundedUtf8String(FILE_TRANSFER_PATH_MAX_BYTES),
@@ -7214,6 +7299,32 @@ const machineToolOutputSchemas: Partial<Record<MemoryMcpToolName, z.ZodTypeAny>>
     machines: z.array(machineSummaryRuntimeSchema).max(MACHINE_LIST_MAX_ITEMS),
   }),
   [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE]: machineExecToolOutputRuntimeSchema,
+  [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_LIST]: z.strictObject({
+    status: z.literal('ok'),
+    machine: z.string().min(1),
+    workloads: z.array(z.strictObject({
+      id: z.string().min(1),
+      unit: z.string().min(1).optional(),
+      shell: z.string().min(1).optional(),
+      commandPreview: z.string(),
+      pid: z.number().int().min(1).optional(),
+      rssBytes: z.number().int().min(0).optional(),
+      elapsedMs: z.number().int().min(0).optional(),
+      state: z.enum(REMOTE_EXEC_WORKLOAD_STATES),
+      tracked: z.boolean(),
+    })),
+    liveScopeCount: z.number().int().min(0).optional(),
+    maxLiveScopes: z.number().int().min(1).optional(),
+    sliceMemoryBytes: z.number().int().min(0).optional(),
+    hostTotalRamBytes: z.number().int().min(0).optional(),
+    hostAvailableRamBytes: z.number().int().min(0).optional(),
+  }),
+  [MEMORY_MCP_TOOL_NAMES.EXEC_REMOTE_STOP]: z.strictObject({
+    status: z.literal('ok'),
+    machine: z.string().min(1),
+    stopped: z.array(z.string()),
+    notFound: z.array(z.string()),
+  }),
   [MEMORY_MCP_TOOL_NAMES.SEND_FILE_TO_MACHINE]: z.strictObject({
     status: z.literal('ok'),
     machine: z.string().min(1),

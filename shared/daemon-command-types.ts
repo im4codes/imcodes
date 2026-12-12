@@ -13,6 +13,10 @@ export const DAEMON_COMMAND_TYPES = {
   SUBSESSION_UPDATE_TRANSPORT_CONFIG: 'subsession.update_transport_config',
   /** Server → controlled node: run a one-shot command locally (RemoteExecRequest). */
   MACHINE_EXEC: 'machine.exec',
+  /** Server → controlled node: list live exec_remote workloads and memory headroom. */
+  MACHINE_EXEC_LIST: 'machine.exec_list',
+  /** Server → controlled node: stop tracked exec_remote workload(s) / imcodes-exec-*.scope. */
+  MACHINE_EXEC_STOP: 'machine.exec_stop',
   /** Server → controlled node: invoke one typed Computer Use tool locally. */
   COMPUTER_USE: 'computer.use',
   /**

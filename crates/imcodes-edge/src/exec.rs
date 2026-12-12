@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -8,9 +8,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, watch, Mutex, Notify};
 
 pub const MAX_CONCURRENT_EXEC: usize = 10;
+pub const MAX_LIVE_EXEC_SCOPES: usize = crate::service::MAX_LIVE_EXEC_SCOPES;
+pub const MAX_PENDING_EXEC_ADMISSIONS: usize = 32;
+pub const EXEC_SLICE_ADMISSION_MAX_PERCENT: u64 = 75;
+pub const EXEC_MEMORY_MIN_AVAILABLE_FLOOR_BYTES: u64 = 256 * 1024 * 1024;
+pub const EXEC_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const EXEC_LIST_MAX_WORKLOADS: usize = 64;
+pub const EXEC_ERROR_TOP_WORKLOADS: usize = 5;
 pub const REMOTE_EXEC_MIN_TIMEOUT_MS: u64 = 1_000;
 pub const REMOTE_EXEC_MAX_TIMEOUT_MS: u64 = 3_600_000;
 pub const REMOTE_EXEC_DEFAULT_TIMEOUT_MS: u64 = 900_000;
@@ -25,14 +32,100 @@ pub const TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecWorkloadSummary {
+    pub id: String,
+    pub unit: Option<String>,
+    pub shell: Option<String>,
+    pub command_preview: String,
+    pub pid: Option<u32>,
+    pub rss_bytes: Option<u64>,
+    pub elapsed_ms: Option<u64>,
+    pub state: &'static str,
+    pub tracked: bool,
+}
+
+impl ExecWorkloadSummary {
+    fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "id": self.id,
+            "commandPreview": self.command_preview,
+            "state": self.state,
+            "tracked": self.tracked,
+        });
+        if let Some(unit) = &self.unit {
+            obj["unit"] = json!(unit);
+        }
+        if let Some(shell) = &self.shell {
+            obj["shell"] = json!(shell);
+        }
+        if let Some(pid) = self.pid {
+            obj["pid"] = json!(pid);
+        }
+        if let Some(rss) = self.rss_bytes {
+            obj["rssBytes"] = json!(rss);
+        }
+        if let Some(elapsed) = self.elapsed_ms {
+            obj["elapsedMs"] = json!(elapsed);
+        }
+        obj
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackedTeardownOutcome {
+    Running,
+    Exited,
+    ScopeStopped,
+    ScopeStopFailed,
+}
+
+#[derive(Debug, Clone)]
+struct LiveExecEntry {
+    correlation_id: String,
+    scope_unit: Option<String>,
+    shell: String,
+    command_preview: String,
+    started_at: Instant,
+    pid: Option<u32>,
+    admitted: bool,
+    stopping: bool,
+    cancel_tx: watch::Sender<bool>,
+    teardown_tx: watch::Sender<TrackedTeardownOutcome>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Default)]
+struct TestAdmissionOverride {
+    snapshot: crate::service::ExecSystemdSnapshot,
+    host_total_ram_bytes: Option<u64>,
+    host_available_ram_bytes: Option<u64>,
+    force_scope_cfg: Option<crate::service::SystemdTransientScopeConfig>,
+    use_real_systemd: bool,
+    stopped_units: Arc<Mutex<Vec<String>>>,
+    #[cfg(test)]
+    probe_delay: Option<Duration>,
+    #[cfg(test)]
+    probe_entered_notify: Option<Arc<Notify>>,
+    #[cfg(test)]
+    scope_stop_succeeds: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(test)]
+    scope_stop_gate: Option<Arc<Notify>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct MachineExecWorker {
-    active: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    active: Arc<Mutex<HashMap<String, LiveExecEntry>>>,
+    admission_queue: Arc<tokio::sync::Semaphore>,
+    admission_probe_mutex: Arc<Mutex<()>>,
     pipe_drain_timeout: Duration,
+    stop_wait_timeout: Duration,
     #[cfg(test)]
     pipe_drain_entered_tx: watch::Sender<usize>,
     #[cfg(test)]
     test_cleanup: Option<TestCleanupConfig>,
+    #[cfg(test)]
+    test_admission: Option<TestAdmissionOverride>,
 }
 
 #[cfg(test)]
@@ -44,40 +137,308 @@ struct TestCleanupConfig {
     simulate_pending_target_wait: bool,
 }
 
+/// Produce a fixed, input-token-independent redacted preview so no command
+/// tokens, quoted env assignment values, URLs, or secrets can ever be exposed.
+fn sanitize_command_preview(command: &str) -> String {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!("[command redacted, {}B]", trimmed.len())
+}
+
+fn sanitize_scope_description_preview(description: &str) -> String {
+    let trimmed = description.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed == "imcodes-exec" {
+        return "imcodes-exec".to_string();
+    }
+    format!("[command redacted, {}B]", trimmed.len())
+}
+
+fn is_valid_workload_id_target(target: &str) -> bool {
+    !target.is_empty()
+        && target.len() <= 128
+        && target
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn is_valid_exec_stop_target(target: &str) -> bool {
+    is_valid_workload_id_target(target) || crate::service::is_valid_exec_scope_unit_name(target)
+}
+
+fn compute_host_min_available_ram_bytes(total_ram_bytes: u64) -> u64 {
+    if total_ram_bytes == 0 {
+        return 0;
+    }
+    let ten_pct = total_ram_bytes / 10;
+    let floor = EXEC_MEMORY_MIN_AVAILABLE_FLOOR_BYTES.min(total_ram_bytes / 2);
+    ten_pct.max(floor)
+}
+
+#[derive(Debug, Clone)]
+struct ExecEnvironmentSnapshot {
+    systemd: crate::service::ExecSystemdSnapshot,
+    host_total_ram_bytes: Option<u64>,
+    host_available_ram_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExecAdmissionError {
+    ProbeFailed,
+    WorkloadLimitExceeded {
+        live_count: usize,
+        limit: usize,
+    },
+    Busy,
+    MemoryLimitExceeded {
+        reason: String,
+    },
+}
+
+fn build_merged_workloads(
+    tracked: &[LiveExecEntry],
+    systemd: &crate::service::ExecSystemdSnapshot,
+) -> (Vec<ExecWorkloadSummary>, usize) {
+    let mut scope_by_unit: HashMap<&str, &crate::service::LiveSystemdExecScope> = HashMap::new();
+    for s in &systemd.live_scopes {
+        scope_by_unit.insert(s.unit.as_str(), s);
+    }
+    let mut seen_units: HashSet<String> = HashSet::new();
+    let mut workloads = Vec::with_capacity(tracked.len() + systemd.live_scopes.len());
+
+    for entry in tracked {
+        let scope_info = entry
+            .scope_unit
+            .as_deref()
+            .and_then(|u| scope_by_unit.get(u).copied());
+        if let Some(u) = &entry.scope_unit {
+            seen_units.insert(u.clone());
+        }
+        let pid = entry.pid.or_else(|| scope_info.and_then(|s| s.main_pid));
+        let rss_bytes = scope_info
+            .and_then(|s| s.memory_bytes)
+            .or_else(|| pid.and_then(crate::service::read_pid_rss_bytes));
+        let elapsed_ms = Some(entry.started_at.elapsed().as_millis() as u64);
+        workloads.push(ExecWorkloadSummary {
+            id: entry.correlation_id.clone(),
+            unit: entry.scope_unit.clone(),
+            shell: Some(entry.shell.clone()),
+            command_preview: entry.command_preview.clone(),
+            pid,
+            rss_bytes,
+            elapsed_ms,
+            state: if entry.stopping { "stopping" } else { "running" },
+            tracked: true,
+        });
+    }
+
+    for scope in &systemd.live_scopes {
+        if seen_units.contains(&scope.unit) {
+            continue;
+        }
+        seen_units.insert(scope.unit.clone());
+        let rss_bytes = scope
+            .memory_bytes
+            .or_else(|| scope.main_pid.and_then(crate::service::read_pid_rss_bytes));
+        workloads.push(ExecWorkloadSummary {
+            id: scope.unit.clone(),
+            unit: Some(scope.unit.clone()),
+            shell: None,
+            command_preview: sanitize_scope_description_preview(&scope.description),
+            pid: scope.main_pid,
+            rss_bytes,
+            elapsed_ms: None,
+            state: "orphaned_scope",
+            tracked: false,
+        });
+    }
+
+    workloads.sort_by(|a, b| {
+        b.rss_bytes
+            .unwrap_or(0)
+            .cmp(&a.rss_bytes.unwrap_or(0))
+            .then_with(|| b.elapsed_ms.unwrap_or(0).cmp(&a.elapsed_ms.unwrap_or(0)))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let live_scope_count = seen_units.len();
+    if workloads.len() > EXEC_LIST_MAX_WORKLOADS {
+        workloads.truncate(EXEC_LIST_MAX_WORKLOADS);
+    }
+    (workloads, live_scope_count)
+}
+
+fn evaluate_exec_admission(
+    tracked_count: usize,
+    live_scope_count: usize,
+    scope_enabled: bool,
+    snapshot: &ExecEnvironmentSnapshot,
+) -> Result<(), ExecAdmissionError> {
+    if scope_enabled && !snapshot.systemd.probe_ok {
+        return Err(ExecAdmissionError::ProbeFailed);
+    }
+    if live_scope_count >= MAX_LIVE_EXEC_SCOPES {
+        return Err(ExecAdmissionError::WorkloadLimitExceeded {
+            live_count: live_scope_count,
+            limit: MAX_LIVE_EXEC_SCOPES,
+        });
+    }
+    if tracked_count >= MAX_CONCURRENT_EXEC {
+        return Err(ExecAdmissionError::Busy);
+    }
+    if let Some(total) = snapshot.host_total_ram_bytes.filter(|&t| t > 0) {
+        if let Some(slice_mem) = snapshot.systemd.slice_memory_bytes {
+            let slice_limit = total.saturating_mul(EXEC_SLICE_ADMISSION_MAX_PERCENT) / 100;
+            if slice_limit > 0 && slice_mem >= slice_limit {
+                return Err(ExecAdmissionError::MemoryLimitExceeded {
+                    reason: format!(
+                        "slice_memory={}MiB/{}MiB (limit {}%)",
+                        slice_mem / (1024 * 1024),
+                        total / (1024 * 1024),
+                        EXEC_SLICE_ADMISSION_MAX_PERCENT,
+                    ),
+                });
+            }
+        }
+        if let Some(avail) = snapshot.host_available_ram_bytes {
+            let min_avail = compute_host_min_available_ram_bytes(total);
+            if avail < min_avail {
+                return Err(ExecAdmissionError::MemoryLimitExceeded {
+                    reason: format!(
+                        "host_available={}MiB/{}MiB (<{}MiB floor)",
+                        avail / (1024 * 1024),
+                        total / (1024 * 1024),
+                        min_avail / (1024 * 1024),
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn format_exec_limit_rejection(
+    correlation_id: &str,
+    err: &ExecAdmissionError,
+    live_scope_count: usize,
+    workloads: &[ExecWorkloadSummary],
+    snapshot: &ExecEnvironmentSnapshot,
+) -> Value {
+    let top: Vec<&ExecWorkloadSummary> = workloads.iter().take(EXEC_ERROR_TOP_WORKLOADS).collect();
+    let top_brief = top
+        .iter()
+        .map(|w| {
+            let rss_str = w
+                .rss_bytes
+                .map(|b| format!("{}MiB", b / (1024 * 1024)))
+                .unwrap_or_else(|| "?".to_string());
+            let unit_str = w.unit.as_deref().unwrap_or("-");
+            format!(
+                "id={},unit={},rss={},cmd={:?}",
+                w.id, unit_str, rss_str, w.command_preview
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let (code, summary_msg) = match err {
+        ExecAdmissionError::ProbeFailed => (
+            "exec_probe_failed",
+            format!("exec_probe_failed: systemd scope enumeration failed; top=[{top_brief}]"),
+        ),
+        ExecAdmissionError::WorkloadLimitExceeded { live_count, limit } => (
+            "exec_workload_limit_exceeded",
+            format!(
+                "exec_workload_limit_exceeded: {live_count}/{limit} live exec scopes; top=[{top_brief}]"
+            ),
+        ),
+        ExecAdmissionError::MemoryLimitExceeded { reason } => (
+            "exec_memory_limit_exceeded",
+            format!("exec_memory_limit_exceeded: {reason}; top=[{top_brief}]"),
+        ),
+        ExecAdmissionError::Busy => {
+            return error_result(correlation_id, "busy", 0);
+        }
+    };
+
+    let detail_json = json!({
+        "code": code,
+        "liveScopeCount": live_scope_count,
+        "maxLiveScopes": MAX_LIVE_EXEC_SCOPES,
+        "sliceMemoryBytes": snapshot.systemd.slice_memory_bytes,
+        "hostTotalRamBytes": snapshot.host_total_ram_bytes,
+        "hostAvailableRamBytes": snapshot.host_available_ram_bytes,
+        "topWorkloads": top.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
+    });
+    let mut stderr = detail_json.to_string();
+    if stderr.len() > REMOTE_EXEC_MAX_OUTPUT_BYTES {
+        let cut = floor_char_boundary(&stderr, REMOTE_EXEC_MAX_OUTPUT_BYTES);
+        stderr.truncate(cut);
+    }
+    error_result_with_stderr(correlation_id, &summary_msg, &stderr, 0)
+}
+
 impl MachineExecWorker {
     pub fn new() -> Self {
         #[cfg(test)]
         let (pipe_drain_entered_tx, _) = watch::channel(0usize);
         Self {
             active: Arc::new(Mutex::new(HashMap::new())),
+            admission_queue: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_EXEC_ADMISSIONS)),
+            admission_probe_mutex: Arc::new(Mutex::new(())),
             pipe_drain_timeout: POST_KILL_PIPE_DRAIN_TIMEOUT,
+            stop_wait_timeout: EXEC_STOP_WAIT_TIMEOUT,
             #[cfg(test)]
             pipe_drain_entered_tx,
             #[cfg(test)]
             test_cleanup: None,
+            #[cfg(test)]
+            test_admission: None,
         }
     }
 
     #[cfg(test)]
     fn with_pipe_drain_timeout_for_test(timeout: Duration) -> Self {
-        let (pipe_drain_entered_tx, _) = watch::channel(0usize);
-        Self {
-            active: Arc::new(Mutex::new(HashMap::new())),
-            pipe_drain_timeout: timeout,
-            pipe_drain_entered_tx,
-            test_cleanup: None,
-        }
+        let mut w = Self::new();
+        w.pipe_drain_timeout = timeout;
+        w
     }
 
     #[cfg(test)]
     fn with_test_cleanup_for_test(pipe_drain_timeout: Duration, cfg: TestCleanupConfig) -> Self {
-        let (pipe_drain_entered_tx, _) = watch::channel(0usize);
-        Self {
-            active: Arc::new(Mutex::new(HashMap::new())),
-            pipe_drain_timeout,
-            pipe_drain_entered_tx,
-            test_cleanup: Some(cfg),
-        }
+        let mut w = Self::new();
+        w.pipe_drain_timeout = pipe_drain_timeout;
+        w.test_cleanup = Some(cfg);
+        w
+    }
+
+    #[cfg(test)]
+    fn with_test_admission_for_test(cfg: TestAdmissionOverride) -> Self {
+        let mut w = Self::new();
+        w.test_admission = Some(cfg);
+        w
+    }
+
+    #[cfg(test)]
+    fn with_stop_wait_timeout_for_test(mut self, timeout: Duration) -> Self {
+        self.stop_wait_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_probe_delay_for_test(delay: Duration, entered: Arc<Notify>) -> Self {
+        Self::with_test_admission_for_test(TestAdmissionOverride {
+            snapshot: crate::service::ExecSystemdSnapshot::default(),
+            host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
+            host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
+            probe_delay: Some(delay),
+            probe_entered_notify: Some(entered),
+            ..Default::default()
+        })
     }
 
     #[cfg(test)]
@@ -114,12 +475,74 @@ impl MachineExecWorker {
     }
 
     pub async fn cancel_all(&self) {
-        let map = self.active.lock().await;
-        for tx in map.values() {
-            let _ = tx.send(true);
+        let mut map = self.active.lock().await;
+        for entry in map.values_mut() {
+            entry.stopping = true;
+            let _ = entry.cancel_tx.send(true);
         }
     }
 
+    async fn resolve_scope_cfg(&self) -> Option<crate::service::SystemdTransientScopeConfig> {
+        #[cfg(test)]
+        if let Some(ref ov) = self.test_admission {
+            if let Some(ref cfg) = ov.force_scope_cfg {
+                return Some(cfg.clone());
+            }
+        }
+        crate::service::systemd_transient_scope_config_async().await.cloned()
+    }
+
+    async fn probe_environment(
+        &self,
+        scope_cfg: Option<&crate::service::SystemdTransientScopeConfig>,
+    ) -> ExecEnvironmentSnapshot {
+        #[cfg(test)]
+        if let Some(ref ov) = self.test_admission {
+            if !ov.use_real_systemd {
+                return ExecEnvironmentSnapshot {
+                    systemd: ov.snapshot.clone(),
+                    host_total_ram_bytes: ov.host_total_ram_bytes,
+                    host_available_ram_bytes: ov.host_available_ram_bytes,
+                };
+            }
+        }
+        let systemd = crate::service::query_exec_systemd_state_async(scope_cfg).await;
+        ExecEnvironmentSnapshot {
+            systemd,
+            host_total_ram_bytes: crate::service::read_host_total_ram_bytes(),
+            host_available_ram_bytes: crate::service::read_host_available_ram_bytes(),
+        }
+    }
+
+    async fn stop_systemd_scope(
+        &self,
+        scope_cfg: Option<&crate::service::SystemdTransientScopeConfig>,
+        unit_name: &str,
+    ) -> bool {
+        #[cfg(test)]
+        if let Some(ref ov) = self.test_admission {
+            if let Some(ref gate) = ov.scope_stop_gate {
+                gate.notified().await;
+            }
+            if !ov.use_real_systemd {
+                ov.stopped_units.lock().await.push(unit_name.to_string());
+                if let Some(ref flag) = ov.scope_stop_succeeds {
+                    if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        return false;
+                    }
+                }
+                return crate::service::is_valid_exec_scope_unit_name(unit_name);
+            }
+        }
+        let Some(cfg) = scope_cfg else {
+            return false;
+        };
+        crate::service::stop_exec_systemd_scope_async(cfg, unit_name).await
+    }
+
+    /// Reserve an execution slot immediately without blocking the caller/WS loop
+    /// on systemd probes, and run admission probes + child execution in a bounded
+    /// background worker.
     pub async fn dispatch(
         &self,
         cmd: Value,
@@ -133,25 +556,67 @@ impl MachineExecWorker {
             Some(s) if !s.trim().is_empty() && s.len() <= 128 => s.to_string(),
             _ => return,
         };
+        let shell_label = match resolve_shell(&cmd) {
+            Ok(s) => s.to_string(),
+            Err(e) => {
+                if *auth_rx.borrow() {
+                    let _ = outbound_tx.send(error_result(&correlation_id, e, 0));
+                }
+                return;
+            }
+        };
+        let command_preview = match cmd.get("command").and_then(|v| v.as_str()) {
+            Some(c) if c.len() <= REMOTE_EXEC_MAX_COMMAND_BYTES => sanitize_command_preview(c),
+            _ => {
+                if *auth_rx.borrow() {
+                    let _ = outbound_tx.send(error_result(&correlation_id, "invalid_command", 0));
+                }
+                return;
+            }
+        };
 
-        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let Ok(queue_permit) = self.admission_queue.clone().try_acquire_owned() else {
+            if *auth_rx.borrow() {
+                let _ = outbound_tx.send(error_result(&correlation_id, "busy", 0));
+            }
+            return;
+        };
+
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let (teardown_tx, _) = watch::channel(TrackedTeardownOutcome::Running);
         {
             let mut active = self.active.lock().await;
-            if active.len() >= MAX_CONCURRENT_EXEC || active.contains_key(&correlation_id) {
+            if active.contains_key(&correlation_id) {
                 if *auth_rx.borrow() {
                     let _ = outbound_tx.send(error_result(
                         &correlation_id,
-                        if active.len() >= MAX_CONCURRENT_EXEC {
-                            "busy"
-                        } else {
-                            "duplicate_correlation_id"
-                        },
+                        "duplicate_correlation_id",
                         0,
                     ));
                 }
                 return;
             }
-            active.insert(correlation_id.clone(), cancel_tx);
+            if active.len() >= MAX_CONCURRENT_EXEC {
+                if *auth_rx.borrow() {
+                    let _ = outbound_tx.send(error_result(&correlation_id, "busy", 0));
+                }
+                return;
+            }
+            active.insert(
+                correlation_id.clone(),
+                LiveExecEntry {
+                    correlation_id: correlation_id.clone(),
+                    scope_unit: None,
+                    shell: shell_label,
+                    command_preview,
+                    started_at: Instant::now(),
+                    pid: None,
+                    admitted: false,
+                    stopping: false,
+                    cancel_tx,
+                    teardown_tx: teardown_tx.clone(),
+                },
+            );
         }
 
         let worker = self.clone();
@@ -161,24 +626,413 @@ impl MachineExecWorker {
         #[cfg(test)]
         let test_cleanup = self.test_cleanup;
         tokio::spawn(async move {
-            let result = execute_single_with_pipe_drain(
+            let mut scope_cfg: Option<crate::service::SystemdTransientScopeConfig> = None;
+            let mut scope_unit: Option<String> = None;
+            let admitted = {
+                let _probe_guard = worker.admission_probe_mutex.lock().await;
+                if !*auth_rx.borrow() {
+                    worker.active.lock().await.remove(&correlation_id);
+                    let _ = teardown_tx.send(TrackedTeardownOutcome::ScopeStopped);
+                    drop(queue_permit);
+                    return;
+                }
+                if *cancel_rx.borrow() {
+                    worker.active.lock().await.remove(&correlation_id);
+                    let _ = teardown_tx.send(TrackedTeardownOutcome::ScopeStopped);
+                    drop(queue_permit);
+                    if *auth_rx.borrow() {
+                        let _ = outbound_tx.send(error_result(&correlation_id, "cancelled", 0));
+                    }
+                    return;
+                }
+
+                #[cfg(test)]
+                if let Some(ref ov) = worker.test_admission {
+                    if let Some(ref notify) = ov.probe_entered_notify {
+                        notify.notify_waiters();
+                    }
+                    if let Some(delay) = ov.probe_delay {
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            _ = wait_cancelled(&mut cancel_rx) => {}
+                            _ = wait_auth_revoked(&mut auth_rx) => {}
+                        }
+                    }
+                }
+
+                // Re-check auth and cancellation right after slow probe, before any spawn.
+                if !*auth_rx.borrow() {
+                    worker.active.lock().await.remove(&correlation_id);
+                    let _ = teardown_tx.send(TrackedTeardownOutcome::ScopeStopped);
+                    drop(queue_permit);
+                    return;
+                }
+                if *cancel_rx.borrow() {
+                    worker.active.lock().await.remove(&correlation_id);
+                    let _ = teardown_tx.send(TrackedTeardownOutcome::ScopeStopped);
+                    drop(queue_permit);
+                    if *auth_rx.borrow() {
+                        let _ = outbound_tx.send(error_result(&correlation_id, "cancelled", 0));
+                    }
+                    return;
+                }
+
+                let resolved_cfg = worker.resolve_scope_cfg().await;
+                #[cfg(test)]
+                let using_mock_scope = worker
+                    .test_admission
+                    .as_ref()
+                    .is_some_and(|o| o.force_scope_cfg.is_some() && !o.use_real_systemd);
+                #[cfg(not(test))]
+                let using_mock_scope = false;
+                if let Some(ref cfg) = resolved_cfg {
+                    if !using_mock_scope {
+                        crate::service::ensure_exec_systemd_slice_limits_async(cfg).await;
+                    }
+                }
+                let snapshot = worker.probe_environment(resolved_cfg.as_ref()).await;
+                let resolved_unit = resolved_cfg
+                    .as_ref()
+                    .map(|_| crate::service::format_exec_scope_unit_name(&correlation_id));
+
+                // Final post-probe auth/cancellation re-check before modifying active reservation.
+                if !*auth_rx.borrow() {
+                    worker.active.lock().await.remove(&correlation_id);
+                    let _ = teardown_tx.send(TrackedTeardownOutcome::ScopeStopped);
+                    drop(queue_permit);
+                    return;
+                }
+                if *cancel_rx.borrow() {
+                    worker.active.lock().await.remove(&correlation_id);
+                    let _ = teardown_tx.send(TrackedTeardownOutcome::ScopeStopped);
+                    drop(queue_permit);
+                    if *auth_rx.borrow() {
+                        let _ = outbound_tx.send(error_result(&correlation_id, "cancelled", 0));
+                    }
+                    return;
+                }
+
+                let mut active = worker.active.lock().await;
+                let admitted_tracked: Vec<LiveExecEntry> = active
+                    .values()
+                    .filter(|e| e.correlation_id != correlation_id && e.admitted)
+                    .cloned()
+                    .collect();
+                let (workloads, live_scope_count) =
+                    build_merged_workloads(&admitted_tracked, &snapshot.systemd);
+                match evaluate_exec_admission(
+                    admitted_tracked.len(),
+                    live_scope_count,
+                    resolved_cfg.is_some(),
+                    &snapshot,
+                ) {
+                    Ok(()) => {
+                        if let Some(entry) = active.get_mut(&correlation_id) {
+                            entry.admitted = true;
+                            entry.scope_unit = resolved_unit.clone();
+                        }
+                        scope_cfg = resolved_cfg;
+                        scope_unit = resolved_unit;
+                        true
+                    }
+                    Err(err) => {
+                        active.remove(&correlation_id);
+                        let _ = teardown_tx.send(TrackedTeardownOutcome::ScopeStopped);
+                        if *auth_rx.borrow() {
+                            let _ = outbound_tx.send(format_exec_limit_rejection(
+                                &correlation_id,
+                                &err,
+                               live_scope_count,
+                                &workloads,
+                                &snapshot,
+                            ));
+                        }
+                        false
+                    }
+                }
+            };
+            drop(queue_permit);
+            if !admitted {
+                return;
+            }
+
+            let (result, outcome) = execute_single_with_pipe_drain(
+                &worker,
                 &correlation_id,
                 &cmd,
                 outbound_tx.clone(),
                 cancel_rx,
                 &mut auth_rx,
                 pipe_drain_timeout,
+                scope_cfg,
+                scope_unit,
                 #[cfg(test)]
                 Some(&pipe_drain_entered_tx),
                 #[cfg(test)]
                 test_cleanup,
             )
             .await;
+            let _ = teardown_tx.send(outcome);
             worker.active.lock().await.remove(&correlation_id);
             if *auth_rx.borrow() {
                 let _ = outbound_tx.send(result);
             }
         });
+    }
+
+    pub async fn handle_list(
+        &self,
+        cmd: Value,
+        outbound_tx: mpsc::UnboundedSender<Value>,
+        auth_rx: watch::Receiver<bool>,
+    ) {
+        if !*auth_rx.borrow() {
+            return;
+        }
+        let correlation_id = match cmd.get("correlationId").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() && s.len() <= 128 => s.to_string(),
+            _ => return,
+        };
+        let scope_cfg = self.resolve_scope_cfg().await;
+        let snapshot = self.probe_environment(scope_cfg.as_ref()).await;
+        let tracked: Vec<LiveExecEntry> = {
+            let active = self.active.lock().await;
+            active.values().cloned().collect()
+        };
+        let (workloads, live_scope_count) = build_merged_workloads(&tracked, &snapshot.systemd);
+        if !*auth_rx.borrow() {
+            return;
+        }
+        let mut reply = json!({
+            "type": "machine.exec_list_result",
+            "correlationId": correlation_id,
+            "ok": true,
+            "workloads": workloads.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
+            "liveScopeCount": live_scope_count,
+            "maxLiveScopes": MAX_LIVE_EXEC_SCOPES,
+        });
+        if let Some(slice_mem) = snapshot.systemd.slice_memory_bytes {
+            reply["sliceMemoryBytes"] = json!(slice_mem);
+        }
+        if let Some(total) = snapshot.host_total_ram_bytes {
+            reply["hostTotalRamBytes"] = json!(total);
+        }
+        if let Some(avail) = snapshot.host_available_ram_bytes {
+            reply["hostAvailableRamBytes"] = json!(avail);
+        }
+        let _ = outbound_tx.send(reply);
+    }
+
+    pub async fn handle_stop(
+        &self,
+        cmd: Value,
+        outbound_tx: mpsc::UnboundedSender<Value>,
+        auth_rx: watch::Receiver<bool>,
+    ) {
+        if !*auth_rx.borrow() {
+            return;
+        }
+        let correlation_id = match cmd.get("correlationId").and_then(|v| v.as_str()) {
+            Some(s) if !s.trim().is_empty() && s.len() <= 128 => s.to_string(),
+            _ => return,
+        };
+        let stop_all = cmd.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+        let raw_target = cmd
+            .get("workload")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if !stop_all && raw_target.is_none() {
+            let _ = outbound_tx.send(json!({
+                "type": "machine.exec_stop_result",
+                "correlationId": correlation_id,
+                "ok": false,
+                "stopped": [],
+                "notFound": [],
+                "error": "missing_workload",
+            }));
+            return;
+        }
+        if let Some(t) = raw_target {
+            if !is_valid_exec_stop_target(t) {
+                let _ = outbound_tx.send(json!({
+                    "type": "machine.exec_stop_result",
+                    "correlationId": correlation_id,
+                    "ok": false,
+                    "stopped": [],
+                    "notFound": [t],
+                    "error": "invalid_workload_target",
+                }));
+                return;
+            }
+        }
+
+        let scope_cfg = self.resolve_scope_cfg().await;
+        let snapshot = self.probe_environment(scope_cfg.as_ref()).await;
+        let mut stopped: Vec<String> = Vec::new();
+        let mut not_found: Vec<String> = Vec::new();
+        let mut failed_targets: Vec<String> = Vec::new();
+        let mut timed_out_targets: Vec<String> = Vec::new();
+        let mut pending_tracked: Vec<(String, Option<String>, watch::Receiver<TrackedTeardownOutcome>)> =
+            Vec::new();
+        let mut matched_tracked_units: HashSet<String> = HashSet::new();
+        let mut probe_failed = false;
+
+        {
+            let mut active = self.active.lock().await;
+            for entry in active.values_mut() {
+                let derived_unit = crate::service::format_exec_scope_unit_name(&entry.correlation_id);
+                let is_match = if stop_all {
+                    true
+                } else if let Some(t) = raw_target {
+                    entry.correlation_id == t
+                        || entry.scope_unit.as_deref() == Some(t)
+                        || derived_unit == t
+                } else {
+                    false
+                };
+                if is_match {
+                    entry.stopping = true;
+                    let _ = entry.cancel_tx.send(true);
+                    pending_tracked.push((
+                        entry.correlation_id.clone(),
+                        entry.scope_unit.clone(),
+                        entry.teardown_tx.subscribe(),
+                    ));
+                    if let Some(u) = &entry.scope_unit {
+                        matched_tracked_units.insert(u.clone());
+                    } else {
+                        matched_tracked_units.insert(derived_unit);
+                    }
+                }
+            }
+        }
+
+        let live_unit_set: HashSet<&str> = snapshot
+            .systemd
+            .live_scopes
+            .iter()
+            .map(|s| s.unit.as_str())
+            .collect();
+
+        if stop_all {
+            if scope_cfg.is_some() && !snapshot.systemd.probe_ok {
+                probe_failed = true;
+            }
+            for scope in &snapshot.systemd.live_scopes {
+                if matched_tracked_units.contains(&scope.unit) {
+                    continue;
+                }
+                if self.stop_systemd_scope(scope_cfg.as_ref(), &scope.unit).await {
+                    stopped.push(scope.unit.clone());
+                } else {
+                    failed_targets.push(scope.unit.clone());
+                }
+            }
+        } else if let Some(t) = raw_target {
+            if pending_tracked.is_empty() {
+                if scope_cfg.is_some() && !snapshot.systemd.probe_ok {
+                    probe_failed = true;
+                } else {
+                    let candidate_unit = if crate::service::is_valid_exec_scope_unit_name(t) {
+                        Some(t.to_string())
+                    } else {
+                        let derived = crate::service::format_exec_scope_unit_name(t);
+                        if live_unit_set.contains(derived.as_str()) {
+                            Some(derived)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(unit) = candidate_unit {
+                        if live_unit_set.contains(unit.as_str()) {
+                            if self.stop_systemd_scope(scope_cfg.as_ref(), &unit).await {
+                                stopped.push(unit);
+                            } else {
+                                failed_targets.push(unit);
+                            }
+                        } else {
+                            not_found.push(t.to_string());
+                        }
+                    } else {
+                        not_found.push(t.to_string());
+                    }
+                }
+            }
+        }
+
+        let wait_deadline = tokio::time::Instant::now() + self.stop_wait_timeout;
+        for (tracked_id, tracked_unit, mut teardown_rx) in pending_tracked {
+            match tokio::time::timeout_at(
+                wait_deadline,
+                wait_for_teardown_outcome(&mut teardown_rx),
+            )
+            .await
+            {
+                Ok(TrackedTeardownOutcome::ScopeStopped) => {
+                    stopped.push(tracked_id);
+                }
+                Ok(TrackedTeardownOutcome::Exited) => {
+                    if scope_cfg.is_some() {
+                        let unit = tracked_unit.unwrap_or_else(|| {
+                            crate::service::format_exec_scope_unit_name(&tracked_id)
+                        });
+                        if self.stop_systemd_scope(scope_cfg.as_ref(), &unit).await {
+                            stopped.push(tracked_id);
+                        } else {
+                            failed_targets.push(tracked_id);
+                        }
+                    } else {
+                        stopped.push(tracked_id);
+                    }
+                }
+                Ok(TrackedTeardownOutcome::ScopeStopFailed) | Ok(TrackedTeardownOutcome::Running) => {
+                    failed_targets.push(tracked_id);
+                }
+                Err(_) => {
+                    timed_out_targets.push(tracked_id);
+                }
+            }
+        }
+
+        if !*auth_rx.borrow() {
+            return;
+        }
+        let error_msg = if !timed_out_targets.is_empty() {
+            Some(format!("stop_timeout:{}", timed_out_targets.join(",")))
+        } else if !failed_targets.is_empty() {
+            Some(format!("scope_stop_failed:{}", failed_targets.join(",")))
+        } else if probe_failed {
+            Some("scope_probe_failed".to_string())
+        } else {
+            None
+        };
+        let mut reply = json!({
+            "type": "machine.exec_stop_result",
+            "correlationId": correlation_id,
+            "ok": error_msg.is_none(),
+            "stopped": stopped,
+            "notFound": not_found,
+        });
+        if let Some(err) = error_msg {
+            reply["error"] = json!(err);
+        }
+        let _ = outbound_tx.send(reply);
+    }
+}
+
+async fn wait_for_teardown_outcome(
+    rx: &mut watch::Receiver<TrackedTeardownOutcome>,
+) -> TrackedTeardownOutcome {
+    loop {
+        let current = *rx.borrow_and_update();
+        if current != TrackedTeardownOutcome::Running {
+            return current;
+        }
+        if rx.changed().await.is_err() {
+            return *rx.borrow();
+        }
     }
 }
 
@@ -217,13 +1071,22 @@ fn normalize_error_message(err: &str) -> &str {
 }
 
 fn error_result(correlation_id: &str, err: &str, duration_ms: u64) -> Value {
+    error_result_with_stderr(correlation_id, err, "", duration_ms)
+}
+
+fn error_result_with_stderr(
+    correlation_id: &str,
+    err: &str,
+    stderr: &str,
+    duration_ms: u64,
+) -> Value {
     json!({
         "type": "machine.exec_result",
         "correlationId": correlation_id,
         "ok": false,
         "exitCode": Value::Null,
         "stdout": "",
-        "stderr": "",
+        "stderr": stderr,
         "truncated": false,
         "timedOut": false,
         "durationMs": duration_ms,
@@ -273,12 +1136,9 @@ const WINDOWS_CMD_BOOTSTRAP_RAW_ARG: &str =
 
 #[cfg(test)]
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
-    build_shell_command_with_scope(
-        shell,
-        command,
-        cwd,
-        crate::service::systemd_transient_scope_config(),
-    )
+    let scope = crate::service::systemd_transient_scope_config();
+    let unit = scope.map(|_| crate::service::format_exec_scope_unit_name("test"));
+    build_shell_command_with_scope(shell, command, cwd, scope, unit.as_deref())
 }
 
 fn build_shell_command_with_scope(
@@ -286,22 +1146,31 @@ fn build_shell_command_with_scope(
     command: &str,
     cwd: Option<&str>,
     scope: Option<&crate::service::SystemdTransientScopeConfig>,
+    scope_unit: Option<&str>,
 ) -> Result<Command, String> {
     if command.contains('\0') {
         return Err("invalid_command".to_string());
     }
+    let extra_scope_args: Vec<String> = match (scope, scope_unit) {
+        (Some(_), Some(unit)) => crate::service::exec_scope_extra_args(unit),
+        _ => Vec::new(),
+    };
     let mut cmd = match shell {
         "bash" => {
             #[cfg(windows)]
             {
-                let _ = scope;
+                let _ = (scope, &extra_scope_args);
                 return Err("unsupported_shell:bash".to_string());
             }
             #[cfg(not(windows))]
             {
                 let args = vec!["-c".to_string(), command.to_string()];
-                let (prog, prog_args) =
-                    crate::service::wrap_command_with_systemd_scope(scope, "bash", &args, &[]);
+                let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
+                    scope,
+                    "bash",
+                    &args,
+                    &extra_scope_args,
+                );
                 let mut c = Command::new(prog);
                 c.args(prog_args);
                 c
@@ -310,14 +1179,18 @@ fn build_shell_command_with_scope(
         "sh" => {
             #[cfg(windows)]
             {
-                let _ = scope;
+                let _ = (scope, &extra_scope_args);
                 return Err("unsupported_shell:sh".to_string());
             }
             #[cfg(not(windows))]
             {
                 let args = vec!["-c".to_string(), command.to_string()];
-                let (prog, prog_args) =
-                    crate::service::wrap_command_with_systemd_scope(scope, "sh", &args, &[]);
+                let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
+                    scope,
+                    "sh",
+                    &args,
+                    &extra_scope_args,
+                );
                 let mut c = Command::new(prog);
                 c.args(prog_args);
                 c
@@ -327,7 +1200,7 @@ fn build_shell_command_with_scope(
             let script = build_powershell_script(command);
             #[cfg(windows)]
             {
-                let _ = scope;
+                let _ = (scope, &extra_scope_args);
                 let mut c = Command::new("powershell.exe");
                 c.args([
                     "-NoLogo",
@@ -350,8 +1223,12 @@ fn build_shell_command_with_scope(
                     "-Command".to_string(),
                     script,
                 ];
-                let (prog, prog_args) =
-                    crate::service::wrap_command_with_systemd_scope(scope, "pwsh", &args, &[]);
+                let (prog, prog_args) = crate::service::wrap_command_with_systemd_scope(
+                    scope,
+                    "pwsh",
+                    &args,
+                    &extra_scope_args,
+                );
                 let mut c = Command::new(prog);
                 c.args(prog_args);
                 c
@@ -360,12 +1237,12 @@ fn build_shell_command_with_scope(
         "cmd" => {
             #[cfg(not(windows))]
             {
-                let _ = scope;
+                let _ = (scope, &extra_scope_args);
                 return Err("unsupported_shell:cmd".to_string());
             }
             #[cfg(windows)]
             {
-                let _ = scope;
+                let _ = (scope, &extra_scope_args);
                 if command.trim().is_empty() {
                     return Err("invalid_command".to_string());
                 }
@@ -508,9 +1385,12 @@ async fn reap_child_with_budget<C: ChildReapOps + ?Sized>(
 }
 
 async fn kill_process_tree(
+    worker: &MachineExecWorker,
     child: &mut tokio::process::Child,
+    scope_cfg: Option<&crate::service::SystemdTransientScopeConfig>,
+    scope_unit: Option<&str>,
     #[cfg(test)] test_cleanup: Option<TestCleanupConfig>,
-) {
+) -> bool {
     let reap_budget = {
         #[cfg(test)]
         {
@@ -566,6 +1446,14 @@ async fn kill_process_tree(
         }
     }
 
+    // Stop the full systemd transient `.scope` (if any) so `setsid`/`nohup`
+    // descendants in another PGID within the scope also terminate cleanly.
+    let scope_stopped = if let Some(unit) = scope_unit {
+        worker.stop_systemd_scope(scope_cfg, unit).await
+    } else {
+        true
+    };
+
     #[cfg(test)]
     if let Some(cfg) = test_cleanup {
         if cfg.simulate_pending_taskkill {
@@ -581,11 +1469,12 @@ async fn kill_process_tree(
                 reap_child_with_budget(&mut pending_target, None, reap_budget).await;
             assert!(!target_reaped);
             assert_eq!(pending_target.start_kill_calls, 1);
-            return;
+            return false;
         }
     }
 
-    reap_child_with_budget(child, None, reap_budget).await;
+    let child_reaped = reap_child_with_budget(child, None, reap_budget).await;
+    scope_stopped && child_reaped
 }
 
 struct StreamCapture {
@@ -800,63 +1689,121 @@ async fn execute_single(
     cancel_rx: watch::Receiver<bool>,
     auth_rx: &mut watch::Receiver<bool>,
 ) -> Value {
+    let worker = MachineExecWorker::new();
     execute_single_with_pipe_drain(
+        &worker,
         correlation_id,
         cmd,
         outbound_tx,
         cancel_rx,
         auth_rx,
         POST_KILL_PIPE_DRAIN_TIMEOUT,
+        None,
+        None,
         #[cfg(test)]
         None,
         #[cfg(test)]
         None,
     )
     .await
+    .0
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn execute_single_with_pipe_drain(
+    worker: &MachineExecWorker,
     correlation_id: &str,
     cmd: &Value,
     outbound_tx: mpsc::UnboundedSender<Value>,
     mut cancel_rx: watch::Receiver<bool>,
     auth_rx: &mut watch::Receiver<bool>,
     pipe_drain_timeout: Duration,
+    scope_cfg: Option<crate::service::SystemdTransientScopeConfig>,
+    scope_unit: Option<String>,
     #[cfg(test)] pipe_drain_entered_tx: Option<&watch::Sender<usize>>,
     #[cfg(test)] test_cleanup: Option<TestCleanupConfig>,
-) -> Value {
+) -> (Value, TrackedTeardownOutcome) {
     if !*auth_rx.borrow() {
-        return error_result(correlation_id, "cancelled", 0);
+        return (
+            error_result(correlation_id, "cancelled", 0),
+            TrackedTeardownOutcome::ScopeStopped,
+        );
     }
     let started = Instant::now();
     let shell = match resolve_shell(cmd) {
         Ok(s) => s,
-        Err(e) => return error_result(correlation_id, e, 0),
+        Err(e) => {
+            return (
+                error_result(correlation_id, e, 0),
+                TrackedTeardownOutcome::ScopeStopped,
+            )
+        }
     };
     let command = match cmd.get("command").and_then(|v| v.as_str()) {
         Some(c) if c.len() <= REMOTE_EXEC_MAX_COMMAND_BYTES => c,
-        _ => return error_result(correlation_id, "invalid_command", 0),
+        _ => {
+            return (
+                error_result(correlation_id, "invalid_command", 0),
+                TrackedTeardownOutcome::ScopeStopped,
+            )
+        }
     };
     let cwd = cmd.get("cwd").and_then(|v| v.as_str());
     let timeout_ms = clamp_timeout_ms(cmd.get("timeoutMs"));
 
-    let scope = crate::service::systemd_transient_scope_config_async().await;
-    let mut process_cmd = match build_shell_command_with_scope(shell, command, cwd, scope) {
+    #[cfg(test)]
+    let using_mock_scope = worker
+        .test_admission
+        .as_ref()
+        .is_some_and(|o| o.force_scope_cfg.is_some() && !o.use_real_systemd);
+    #[cfg(not(test))]
+    let using_mock_scope = false;
+    let spawn_scope_cfg = if using_mock_scope {
+        None
+    } else {
+        scope_cfg.as_ref()
+    };
+    let spawn_scope_unit = if using_mock_scope {
+        None
+    } else {
+        scope_unit.as_deref()
+    };
+
+    let mut process_cmd = match build_shell_command_with_scope(
+        shell,
+        command,
+        cwd,
+        spawn_scope_cfg,
+        spawn_scope_unit,
+    ) {
         Ok(c) => c,
-        Err(e) => return error_result(correlation_id, &e, started.elapsed().as_millis() as u64),
+        Err(e) => {
+            return (
+                error_result(correlation_id, &e, started.elapsed().as_millis() as u64),
+                TrackedTeardownOutcome::ScopeStopped,
+            )
+        }
     };
 
     let mut child = match process_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return error_result(
-                correlation_id,
-                &format!("spawn_failed:{e}"),
-                started.elapsed().as_millis() as u64,
+            return (
+                error_result(
+                    correlation_id,
+                    &format!("spawn_failed:{e}"),
+                    started.elapsed().as_millis() as u64,
+                ),
+                TrackedTeardownOutcome::ScopeStopped,
             )
         }
     };
+    if let Some(pid) = child.id() {
+        let mut active = worker.active.lock().await;
+        if let Some(entry) = active.get_mut(correlation_id) {
+            entry.pid = Some(pid);
+        }
+    }
 
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");
@@ -881,6 +1828,7 @@ async fn execute_single_with_pipe_drain(
 
     let mut timed_out = false;
     let mut cancelled = false;
+    let mut cleanup_ok = true;
     let mut wait_error: Option<String> = None;
     let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
 
@@ -894,8 +1842,11 @@ async fn execute_single_with_pipe_drain(
         },
         _ = tokio::time::sleep_until(overall_deadline) => {
             timed_out = true;
-            kill_process_tree(
+            cleanup_ok &= kill_process_tree(
+                worker,
                 &mut child,
+                scope_cfg.as_ref(),
+                scope_unit.as_deref(),
                 #[cfg(test)]
                 test_cleanup,
             )
@@ -904,8 +1855,11 @@ async fn execute_single_with_pipe_drain(
         }
         _ = wait_cancelled(&mut cancel_rx) => {
             cancelled = true;
-            kill_process_tree(
+            cleanup_ok &= kill_process_tree(
+                worker,
                 &mut child,
+                scope_cfg.as_ref(),
+                scope_unit.as_deref(),
                 #[cfg(test)]
                 test_cleanup,
             )
@@ -914,8 +1868,11 @@ async fn execute_single_with_pipe_drain(
         }
         _ = wait_auth_revoked(auth_rx) => {
             cancelled = true;
-            kill_process_tree(
+            cleanup_ok &= kill_process_tree(
+                worker,
                 &mut child,
+                scope_cfg.as_ref(),
+                scope_unit.as_deref(),
                 #[cfg(test)]
                 test_cleanup,
             )
@@ -961,8 +1918,11 @@ async fn execute_single_with_pipe_drain(
                 }
                 _ = wait_cancelled(&mut cancel_rx) => {
                     cancelled = true;
-                    kill_process_tree(
+                    cleanup_ok &= kill_process_tree(
+                        worker,
                         &mut child,
+                        scope_cfg.as_ref(),
+                        scope_unit.as_deref(),
                         #[cfg(test)]
                         test_cleanup,
                     )
@@ -980,8 +1940,11 @@ async fn execute_single_with_pipe_drain(
                 }
                 _ = wait_auth_revoked(auth_rx) => {
                     cancelled = true;
-                    kill_process_tree(
+                    cleanup_ok &= kill_process_tree(
+                        worker,
                         &mut child,
+                        scope_cfg.as_ref(),
+                        scope_unit.as_deref(),
                         #[cfg(test)]
                         test_cleanup,
                     )
@@ -1011,6 +1974,28 @@ async fn execute_single_with_pipe_drain(
         )
     };
 
+    let mut scope_stopped_confirmed = timed_out || cancelled;
+    if !scope_stopped_confirmed && *cancel_rx.borrow() {
+        cancelled = true;
+        cleanup_ok &= kill_process_tree(
+            worker,
+            &mut child,
+            scope_cfg.as_ref(),
+            scope_unit.as_deref(),
+            #[cfg(test)]
+            test_cleanup,
+        )
+        .await;
+        scope_stopped_confirmed = true;
+    }
+    let teardown_outcome = if !cleanup_ok {
+        TrackedTeardownOutcome::ScopeStopFailed
+    } else if scope_stopped_confirmed {
+        TrackedTeardownOutcome::ScopeStopped
+    } else {
+        TrackedTeardownOutcome::Exited
+    };
+
     let duration_ms = started.elapsed().as_millis() as u64;
     let truncated = stdout_cap.truncated || stderr_cap.truncated;
     let exit_code = exit_status.and_then(|s| s.code());
@@ -1019,17 +2004,20 @@ async fn execute_single_with_pipe_drain(
     #[cfg(not(unix))]
     let signal: Option<i32> = None;
 
-    build_exec_result(
-        correlation_id,
-        stdout_cap.text,
-        stderr_cap.text,
-        truncated,
-        timed_out,
-        cancelled,
-        wait_error.as_deref(),
-        exit_code,
-        signal,
-        duration_ms,
+    (
+        build_exec_result(
+            correlation_id,
+            stdout_cap.text,
+            stderr_cap.text,
+            truncated,
+            timed_out,
+            cancelled,
+            wait_error.as_deref(),
+            exit_code,
+            signal,
+            duration_ms,
+        ),
+        teardown_outcome,
     )
 }
 
@@ -1847,7 +2835,14 @@ mod tests {
             is_user: false,
             expand_environment_no: true,
         };
-        let sys_cmd = build_shell_command_with_scope("bash", "echo hi", None, Some(&sys)).unwrap();
+        let sys_cmd = build_shell_command_with_scope(
+            "bash",
+            "echo hi",
+            None,
+            Some(&sys),
+            Some("imcodes-exec-sys1.scope"),
+        )
+        .unwrap();
         assert_eq!(sys_cmd.as_std().get_program(), "systemd-run");
         let sys_args: Vec<String> = sys_cmd
             .as_std()
@@ -1861,6 +2856,13 @@ mod tests {
                 "--quiet",
                 "--collect",
                 "--expand-environment=no",
+                "--unit=imcodes-exec-sys1.scope",
+                "--slice=imcodes-exec.slice",
+                "--description=imcodes-exec",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryMax=80%",
                 "--",
                 "bash",
                 "-c",
@@ -1872,7 +2874,14 @@ mod tests {
             is_user: true,
             expand_environment_no: true,
         };
-        let usr_cmd = build_shell_command_with_scope("sh", "echo hi", None, Some(&usr)).unwrap();
+        let usr_cmd = build_shell_command_with_scope(
+            "sh",
+            "echo hi",
+            None,
+            Some(&usr),
+            Some("imcodes-exec-usr1.scope"),
+        )
+        .unwrap();
         assert_eq!(usr_cmd.as_std().get_program(), "systemd-run");
         let usr_args: Vec<String> = usr_cmd
             .as_std()
@@ -1887,6 +2896,13 @@ mod tests {
                 "--quiet",
                 "--collect",
                 "--expand-environment=no",
+                "--unit=imcodes-exec-usr1.scope",
+                "--slice=imcodes-exec.slice",
+                "--description=imcodes-exec",
+                "-p",
+                "MemoryAccounting=yes",
+                "-p",
+                "MemoryMax=80%",
                 "--",
                 "sh",
                 "-c",
@@ -1894,7 +2910,7 @@ mod tests {
             ]
         );
 
-        let direct_cmd = build_shell_command_with_scope("sh", "echo hi", None, None).unwrap();
+        let direct_cmd = build_shell_command_with_scope("sh", "echo hi", None, None, None).unwrap();
         assert_eq!(direct_cmd.as_std().get_program(), "sh");
 
         #[cfg(target_os = "linux")]
@@ -1921,24 +2937,33 @@ mod tests {
                 // Compare direct vs scoped literal `${VAR}` preservation when VAR is exported.
                 let literal_cmd = r#"printf '%s' '${IMCODES_LITERAL_TEST}'"#;
                 let mut direct_lit =
-                    build_shell_command_with_scope("sh", literal_cmd, None, None).unwrap();
+                    build_shell_command_with_scope("sh", literal_cmd, None, None, None).unwrap();
                 direct_lit.env("IMCODES_LITERAL_TEST", "mutated_by_env");
                 let direct_out = direct_lit.output().await.expect("direct literal shell");
                 assert!(direct_out.status.success());
 
-                let mut scoped_lit =
-                    build_shell_command_with_scope("sh", literal_cmd, None, Some(&usr)).unwrap();
+                let lit_unit = crate::service::format_exec_scope_unit_name("lit_probe");
+                let mut scoped_lit = build_shell_command_with_scope(
+                    "sh",
+                    literal_cmd,
+                    None,
+                    Some(&usr),
+                    Some(&lit_unit),
+                )
+                .unwrap();
                 scoped_lit.env("IMCODES_LITERAL_TEST", "mutated_by_env");
                 let scoped_out = scoped_lit.output().await.expect("scoped literal shell");
                 assert!(scoped_out.status.success());
                 assert_eq!(direct_out.stdout, b"${IMCODES_LITERAL_TEST}");
                 assert_eq!(scoped_out.stdout, direct_out.stdout);
                 let parent_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+                let scope_unit = crate::service::format_exec_scope_unit_name("cgroup_probe");
                 let mut cmd = build_shell_command_with_scope(
                     "sh",
                     "cat /proc/self/cgroup; sleep 30",
                     None,
                     Some(&usr),
+                    Some(&scope_unit),
                 )
                 .unwrap();
                 let mut child = cmd.spawn().expect("spawn scoped shell");
@@ -1958,8 +2983,8 @@ mod tests {
                 }
                 let child_cgroup = String::from_utf8_lossy(&line).into_owned();
                 assert!(
-                    child_cgroup.trim_end().ends_with(".scope"),
-                    "expected transient .scope cgroup, got {child_cgroup:?}"
+                    child_cgroup.trim_end().ends_with(&format!("/imcodes-exec.slice/{scope_unit}")),
+                    "expected imcodes-exec.slice/{scope_unit}, got {child_cgroup:?}"
                 );
                 assert_ne!(child_cgroup.trim(), parent_cgroup.trim());
 
@@ -1993,11 +3018,832 @@ mod tests {
             assert_eq!(scope, None);
             assert!(started.elapsed() < Duration::from_secs(2));
             let direct_fallback =
-                build_shell_command_with_scope("sh", "echo fallback", None, scope.as_ref())
+                build_shell_command_with_scope("sh", "echo fallback", None, scope.as_ref(), None)
                     .unwrap();
             assert_eq!(direct_fallback.as_std().get_program(), "sh");
             let _ = std::fs::remove_dir_all(&hang_dir);
         }
+    }
+
+    #[tokio::test]
+    async fn enforces_live_scope_cap_16_and_memory_ceiling_with_top_workload_summary() {
+        let scopes: Vec<crate::service::LiveSystemdExecScope> = (0..MAX_LIVE_EXEC_SCOPES)
+            .map(|i| crate::service::LiveSystemdExecScope {
+                unit: format!("imcodes-exec-orphan_{i}.scope"),
+                active_state: "active".to_string(),
+                main_pid: Some(1000 + i as u32),
+                memory_bytes: Some((i as u64 + 1) * 10 * 1024 * 1024),
+                description: format!(
+                    "MY_VAR=\"part1 ORPHAN_QUOTED_SECRET_{i}\" /bin/sh -c 'MYSQL_PWD=orphan_secret_{i} curl -H \"Authorization: Bearer tok_orphan_{i}\" https://u:p@secret.example/{i}'"
+                ),
+            })
+            .collect();
+        let worker_cap = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+            snapshot: crate::service::ExecSystemdSnapshot {
+                probe_ok: true,
+                slice_memory_bytes: Some(512 * 1024 * 1024),
+                live_scopes: scopes,
+            },
+            host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
+            host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
+            ..Default::default()
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        worker_cap
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "cap-16-reject",
+                    "shell": default_shell(),
+                    "command": "QUOTED_ENV=\"seg1 SECRET_SPACE_ARG_99\" echo should-not-run-secret-arg",
+                }),
+                tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let msg = rx.recv().await.expect("workload limit rejection");
+        assert_eq!(msg["ok"], false);
+        assert!(msg["exitCode"].is_null());
+        assert_eq!(msg["timedOut"], false);
+        let err = msg["error"].as_str().unwrap();
+        assert!(err.starts_with("exec_workload_limit_exceeded:"), "got {err}");
+        assert!(err.contains("imcodes-exec-orphan_15.scope"));
+        let stderr_str = msg["stderr"].as_str().unwrap();
+        for leaked in [
+            "ORPHAN_QUOTED_SECRET",
+            "SECRET_SPACE_ARG_99",
+            "orphan_secret",
+            "tok_orphan",
+            "secret.example",
+            "MYSQL_PWD",
+            "MY_VAR",
+            "QUOTED_ENV",
+            "should-not-run-secret-arg",
+            "curl",
+            "echo",
+        ] {
+            assert!(!err.contains(leaked), "err leaked {leaked}: {err}");
+            assert!(!stderr_str.contains(leaked), "stderr leaked {leaked}: {stderr_str}");
+        }
+        let stderr_json: Value = serde_json::from_str(stderr_str).unwrap();
+        assert_eq!(stderr_json["code"], "exec_workload_limit_exceeded");
+        assert_eq!(stderr_json["liveScopeCount"], 16);
+        assert_eq!(stderr_json["maxLiveScopes"], 16);
+        assert_eq!(stderr_json["topWorkloads"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            stderr_json["topWorkloads"][0]["unit"],
+            "imcodes-exec-orphan_15.scope"
+        );
+        assert!(
+            stderr_json["topWorkloads"][0]["commandPreview"]
+                .as_str()
+                .unwrap()
+                .starts_with("[command redacted,"),
+            "got {:?}",
+            stderr_json["topWorkloads"][0]["commandPreview"]
+        );
+
+        // Systemd probe failure (probe_ok=false with empty live_scopes while scope_enabled=true) MUST reject!
+        let worker_probe_err =
+            MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+                snapshot: crate::service::ExecSystemdSnapshot {
+                    probe_ok: false,
+                    slice_memory_bytes: None,
+                    live_scopes: Vec::new(),
+                },
+                force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
+                    is_user: true,
+                    expand_environment_no: true,
+                }),
+                host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
+                host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
+                ..Default::default()
+            });
+        let (tx_pe, mut rx_pe) = mpsc::unbounded_channel();
+        worker_probe_err
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "probe-fail-reject",
+                    "shell": default_shell(),
+                    "command": "echo should-not-run",
+                }),
+                tx_pe,
+                auth_rx.clone(),
+            )
+            .await;
+        let pe_msg = rx_pe.recv().await.expect("probe fail rejection");
+        assert_eq!(pe_msg["ok"], false);
+        assert!(pe_msg["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("exec_probe_failed:"));
+        let pe_stderr: Value = serde_json::from_str(pe_msg["stderr"].as_str().unwrap()).unwrap();
+        assert_eq!(pe_stderr["code"], "exec_probe_failed");
+
+        // Slice admission threshold: 74% is admitted while 75% (< 80% hard cap) is rejected!
+        let total_10g = 10 * 1024 * 1024 * 1024u64;
+        let snap_74 = ExecEnvironmentSnapshot {
+            systemd: crate::service::ExecSystemdSnapshot {
+                probe_ok: true,
+                slice_memory_bytes: Some(total_10g * 74 / 100),
+                live_scopes: Vec::new(),
+            },
+            host_total_ram_bytes: Some(total_10g),
+            host_available_ram_bytes: Some(4 * 1024 * 1024 * 1024),
+        };
+        assert!(evaluate_exec_admission(0, 0, true, &snap_74).is_ok());
+
+        // Slice memory >= 75% of host total triggers exec_memory_limit_exceeded (even below 80% hard cap).
+        let worker_slice_mem =
+            MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+                snapshot: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: Some(total_10g * 75 / 100),
+                    live_scopes: vec![crate::service::LiveSystemdExecScope {
+                        unit: "imcodes-exec-hog.scope".to_string(),
+                        active_state: "active".to_string(),
+                        main_pid: Some(4242),
+                        memory_bytes: Some(7 * 1024 * 1024 * 1024),
+                        description: "heavy_train.py --api-key=slice_secret_key".to_string(),
+                    }],
+                },
+                host_total_ram_bytes: Some(total_10g),
+                host_available_ram_bytes: Some(4 * 1024 * 1024 * 1024),
+                ..Default::default()
+            });
+        let (tx_sm, mut rx_sm) = mpsc::unbounded_channel();
+        worker_slice_mem
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "mem-slice-reject",
+                    "shell": default_shell(),
+                    "command": "echo nope",
+                }),
+                tx_sm,
+                auth_rx.clone(),
+            )
+            .await;
+        let sm_msg = rx_sm.recv().await.expect("slice memory rejection");
+        assert_eq!(sm_msg["ok"], false);
+        assert!(sm_msg["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("exec_memory_limit_exceeded:"));
+        assert!(sm_msg["error"].as_str().unwrap().contains("limit 75%"));
+        assert!(sm_msg["error"]
+            .as_str()
+            .unwrap()
+            .contains("imcodes-exec-hog.scope"));
+        assert!(!sm_msg["stderr"].as_str().unwrap().contains("slice_secret_key"));
+
+        // Large host (32 GiB): 10% threshold = 3.2 GiB -> 2 GiB available MUST reject (no 1 GiB cap); 4 GiB passes.
+        let total_32g = 32 * 1024 * 1024 * 1024u64;
+        assert_eq!(compute_host_min_available_ram_bytes(total_32g), total_32g / 10);
+        assert_eq!(
+            compute_host_min_available_ram_bytes(1024 * 1024 * 1024),
+            EXEC_MEMORY_MIN_AVAILABLE_FLOOR_BYTES
+        );
+        let snap_32g_pass = ExecEnvironmentSnapshot {
+            systemd: crate::service::ExecSystemdSnapshot {
+                probe_ok: true,
+                slice_memory_bytes: Some(512 * 1024 * 1024),
+                live_scopes: Vec::new(),
+            },
+            host_total_ram_bytes: Some(total_32g),
+            host_available_ram_bytes: Some(4 * 1024 * 1024 * 1024),
+        };
+        assert!(evaluate_exec_admission(0, 0, true, &snap_32g_pass).is_ok());
+
+        let worker_host_mem =
+            MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+                snapshot: crate::service::ExecSystemdSnapshot {
+                    probe_ok: true,
+                    slice_memory_bytes: Some(128 * 1024 * 1024),
+                    live_scopes: vec![crate::service::LiveSystemdExecScope {
+                        unit: "imcodes-exec-availhog.scope".to_string(),
+                        active_state: "active".to_string(),
+                        main_pid: Some(5151),
+                        memory_bytes: Some(256 * 1024 * 1024),
+                        description: "mem_hog --token=avail_secret".to_string(),
+                    }],
+                },
+                host_total_ram_bytes: Some(total_32g),
+                host_available_ram_bytes: Some(2 * 1024 * 1024 * 1024),
+                ..Default::default()
+            });
+        let (tx_hm, mut rx_hm) = mpsc::unbounded_channel();
+        worker_host_mem
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "mem-avail-reject",
+                    "shell": default_shell(),
+                    "command": "echo nope",
+                }),
+                tx_hm,
+                auth_rx,
+            )
+            .await;
+        let hm_msg = rx_hm.recv().await.expect("host available memory rejection");
+        assert_eq!(hm_msg["ok"], false);
+        assert!(hm_msg["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("exec_memory_limit_exceeded:"));
+        assert!(!hm_msg["stderr"].as_str().unwrap().contains("avail_secret"));
+    }
+
+    #[tokio::test]
+    async fn handle_list_and_stop_bypass_saturation_and_enforce_scope_allowlist() {
+        let stopped_units = Arc::new(Mutex::new(Vec::new()));
+        let scope_stop_succeeds = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let scopes: Vec<crate::service::LiveSystemdExecScope> = (0..MAX_LIVE_EXEC_SCOPES)
+            .map(|i| crate::service::LiveSystemdExecScope {
+                unit: format!("imcodes-exec-sat_{i}.scope"),
+                active_state: "active".to_string(),
+                main_pid: Some(2000 + i as u32),
+                memory_bytes: Some((i as u64 + 1) * 1024 * 1024),
+                description: format!("sat_cmd_{i}\nSECRET=orphan_leak_{i}"),
+            })
+            .collect();
+        let worker = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+            snapshot: crate::service::ExecSystemdSnapshot {
+                probe_ok: true,
+                slice_memory_bytes: Some(9 * 1024 * 1024 * 1024),
+                live_scopes: scopes,
+            },
+            host_total_ram_bytes: Some(10 * 1024 * 1024 * 1024),
+            host_available_ram_bytes: Some(100 * 1024 * 1024),
+            force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
+                is_user: true,
+                expand_environment_no: true,
+            }),
+            stopped_units: stopped_units.clone(),
+            scope_stop_succeeds: Some(scope_stop_succeeds.clone()),
+            ..Default::default()
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Even while workload count AND memory are saturated, list succeeds with redacted preview!
+        worker
+            .handle_list(
+                json!({ "type": "machine.exec_list", "correlationId": "list-1" }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let list_msg = rx.recv().await.expect("list result");
+        assert_eq!(list_msg["type"], "machine.exec_list_result");
+        assert_eq!(list_msg["ok"], true);
+        assert_eq!(list_msg["liveScopeCount"], 16);
+        assert_eq!(list_msg["maxLiveScopes"], 16);
+        let workloads = list_msg["workloads"].as_array().unwrap();
+        assert_eq!(workloads.len(), 16);
+        assert_eq!(workloads[0]["unit"], "imcodes-exec-sat_15.scope");
+        let sat15_preview = workloads[0]["commandPreview"].as_str().unwrap();
+        assert!(sat15_preview.starts_with("[command redacted,"), "got {sat15_preview}");
+        assert!(!sat15_preview.contains("sat_cmd_15"), "leaked cmd: {sat15_preview}");
+        assert!(!sat15_preview.contains("orphan_leak_15"), "leaked secret: {sat15_preview}");
+        assert_eq!(workloads[0]["state"], "orphaned_scope");
+
+        // Reject arbitrary non-exec systemd unit or path traversal without invoking stop_systemd_scope.
+        for bad_target in [
+            "imcodes-edge.service",
+            "session-1.scope",
+            "../evil.scope",
+            "imcodes-exec-a/b.scope",
+        ] {
+            worker
+                .handle_stop(
+                    json!({ "type": "machine.exec_stop", "correlationId": "stop-bad", "workload": bad_target }),
+                    tx.clone(),
+                    auth_rx.clone(),
+                )
+                .await;
+            let bad_msg = rx.recv().await.expect("bad target stop result");
+            assert_eq!(bad_msg["ok"], false);
+            assert_eq!(bad_msg["error"], "invalid_workload_target");
+        }
+        assert!(stopped_units.lock().await.is_empty());
+
+        // Simulated stop failure MUST fail closed (ok=false, NOT listed in stopped/notFound) and allow retry!
+        scope_stop_succeeds.store(false, std::sync::atomic::Ordering::SeqCst);
+        worker
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-fail", "workload": "imcodes-exec-sat_3.scope" }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let fail_msg = rx.recv().await.expect("stop fail result");
+        assert_eq!(fail_msg["ok"], false);
+        assert_eq!(fail_msg["stopped"], json!([]));
+        assert_eq!(fail_msg["notFound"], json!([]));
+        assert!(fail_msg["error"].as_str().unwrap().starts_with("scope_stop_failed:"));
+
+        // Flip stop back to succeeding -> retry succeeds!
+        scope_stop_succeeds.store(true, std::sync::atomic::Ordering::SeqCst);
+        worker
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-ok", "workload": "imcodes-exec-sat_3.scope" }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let ok_msg = rx.recv().await.expect("stop ok result");
+        assert_eq!(ok_msg["type"], "machine.exec_stop_result");
+        assert_eq!(ok_msg["ok"], true);
+        assert_eq!(ok_msg["stopped"], json!(["imcodes-exec-sat_3.scope"]));
+
+        // Missing valid unit reports in notFound without calling stop_systemd_scope.
+        let calls_before = stopped_units.lock().await.len();
+        worker
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-miss", "workload": "imcodes-exec-missing.scope" }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let miss_msg = rx.recv().await.expect("stop miss result");
+        assert_eq!(miss_msg["ok"], true);
+        assert_eq!(miss_msg["notFound"], json!(["imcodes-exec-missing.scope"]));
+        assert_eq!(stopped_units.lock().await.len(), calls_before);
+
+        // Scope probe failure fails closed instead of falsely returning ok=true / notFound.
+        let worker_probe_fail = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+            snapshot: crate::service::ExecSystemdSnapshot {
+                probe_ok: false,
+                slice_memory_bytes: None,
+                live_scopes: Vec::new(),
+            },
+            force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
+                is_user: true,
+                expand_environment_no: true,
+            }),
+            ..Default::default()
+        });
+        worker_probe_fail
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-probe-fail", "all": true }),
+                tx,
+                auth_rx,
+            )
+            .await;
+        let pfail_msg = rx.recv().await.expect("probe fail result");
+        assert_eq!(pfail_msg["ok"], false);
+        assert_eq!(pfail_msg["error"], "scope_probe_failed");
+    }
+
+    #[tokio::test]
+    async fn dispatch_slow_probe_does_not_block_list_stop_and_delayed_stop_timeout_allows_retry() {
+        let probe_entered = Arc::new(Notify::new());
+        let worker = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+            snapshot: crate::service::ExecSystemdSnapshot::default(),
+            host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
+            host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
+            probe_delay: Some(Duration::from_millis(600)),
+            probe_entered_notify: Some(probe_entered.clone()),
+            ..Default::default()
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // Dispatch returns immediately without awaiting the 600ms slow probe.
+        let marker = std::env::temp_dir().join(format!("imcodes_slow_probe_marker_{}", uuid::Uuid::new_v4()));
+        let t0 = Instant::now();
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "slow-probe-1",
+                    "shell": default_shell(),
+                    "command": format!("MY_VAR=\"seg1 QUOTED_SECRET_SLOW\" MYSQL_PWD=secret_slow_pw touch {}", marker.display()),
+                    "timeoutMs": 5_000,
+                }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        assert!(t0.elapsed() < Duration::from_millis(100), "dispatch blocked on slow probe");
+        probe_entered.notified().await;
+
+        // list succeeds immediately while probe is still sleeping and redacts credentials!
+        let (list_tx, mut list_rx) = mpsc::unbounded_channel();
+        worker
+            .handle_list(
+                json!({ "type": "machine.exec_list", "correlationId": "list-during-probe" }),
+                list_tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let list_msg = list_rx.recv().await.expect("list during slow probe");
+        let list_str = list_msg.to_string();
+        for leaked in ["QUOTED_SECRET_SLOW", "secret_slow_pw", "MYSQL_PWD", "MY_VAR", "touch"] {
+            assert!(!list_str.contains(leaked), "leaked {leaked} in list: {list_str}");
+        }
+        assert_eq!(list_msg["workloads"][0]["id"], "slow-probe-1");
+
+        // Cancel during slow probe -> aborts BEFORE spawn and reports stopped!
+        let (stop_tx, mut stop_rx) = mpsc::unbounded_channel();
+        worker
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-during-probe", "workload": "slow-probe-1" }),
+                stop_tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let stop_msg = stop_rx.recv().await.expect("stop during probe");
+        assert_eq!(stop_msg["ok"], true);
+        assert_eq!(stop_msg["stopped"], json!(["slow-probe-1"]));
+        let cancelled_res = rx.recv().await.expect("cancelled exec result");
+        assert_eq!(cancelled_res["ok"], false);
+        assert_eq!(cancelled_res["error"], "cancelled");
+        assert!(!marker.exists(), "cancelled pre-spawn exec must never spawn");
+
+        // Delayed teardown exceeding stop_wait_timeout -> ok=false + "stopping" visible + retry succeeds!
+        let scope_stop_gate = Arc::new(Notify::new());
+        let worker_delayed = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+            snapshot: crate::service::ExecSystemdSnapshot::default(),
+            host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
+            host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
+            force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
+                is_user: true,
+                expand_environment_no: true,
+            }),
+            scope_stop_gate: Some(scope_stop_gate.clone()),
+            ..Default::default()
+        })
+        .with_stop_wait_timeout_for_test(Duration::from_millis(40));
+
+        #[cfg(not(windows))]
+        let (dshell, dcmd) = ("sh", "sleep 30");
+        #[cfg(windows)]
+        let (dshell, dcmd) = ("cmd", "ping -n 30 127.0.0.1 >nul");
+
+        let (dtx, mut drx) = mpsc::unbounded_channel();
+        worker_delayed
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "delayed-stop-1",
+                    "shell": dshell,
+                    "command": dcmd,
+                    "timeoutMs": 30_000,
+                }),
+                dtx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        // Wait until the child is spawned (`pid` recorded).
+        for _ in 0..40 {
+            let active = worker_delayed.active.lock().await;
+            if active.get("delayed-stop-1").and_then(|e| e.pid).is_some() {
+                break;
+            }
+            drop(active);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // First stop times out while scope_stop_gate blocks teardown -> ok=false, NOT in stopped!
+        let (st1_tx, mut st1_rx) = mpsc::unbounded_channel();
+        worker_delayed
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-timeout-1", "workload": "delayed-stop-1" }),
+                st1_tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let st1_msg = st1_rx.recv().await.expect("first timed-out stop");
+        assert_eq!(st1_msg["ok"], false);
+        assert_eq!(st1_msg["stopped"], json!([]));
+        assert!(st1_msg["error"].as_str().unwrap().starts_with("stop_timeout:"));
+
+        // Workload remains visible with state="stopping" for retry.
+        let (l2_tx, mut l2_rx) = mpsc::unbounded_channel();
+        worker_delayed
+            .handle_list(
+                json!({ "type": "machine.exec_list", "correlationId": "list-stopping" }),
+                l2_tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let l2_msg = l2_rx.recv().await.expect("list while stopping");
+        assert_eq!(l2_msg["workloads"][0]["id"], "delayed-stop-1");
+        assert_eq!(l2_msg["workloads"][0]["state"], "stopping");
+
+        // Second stop retry completes cleanly once gate releases!
+        let gate_rel = scope_stop_gate.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            gate_rel.notify_waiters();
+        });
+        let (st2_tx, mut st2_rx) = mpsc::unbounded_channel();
+        worker_delayed
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-retry-2", "workload": "delayed-stop-1" }),
+                st2_tx,
+                auth_rx.clone(),
+            )
+            .await;
+        let st2_msg = st2_rx.recv().await.expect("second retry stop");
+        assert_eq!(st2_msg["ok"], true);
+        assert_eq!(st2_msg["stopped"], json!(["delayed-stop-1"]));
+        let _ = drx.recv().await;
+
+        // Deterministic concurrency counterexample: foreground exits 0 immediately with closed pipes
+        // while scope is still active (simulated by scope_stop_succeeds=false), raced with handle_stop.
+        let fg_stop_succeeds = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_fg_exit = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+            snapshot: crate::service::ExecSystemdSnapshot::default(),
+            host_total_ram_bytes: Some(16 * 1024 * 1024 * 1024),
+            host_available_ram_bytes: Some(8 * 1024 * 1024 * 1024),
+            force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
+                is_user: true,
+                expand_environment_no: true,
+            }),
+            scope_stop_succeeds: Some(fg_stop_succeeds.clone()),
+            ..Default::default()
+        });
+        let (ftx, mut frx) = mpsc::unbounded_channel();
+        let (fshell, fcmd) = if cfg!(windows) {
+            ("cmd", "exit /b 0")
+        } else {
+            ("sh", "sleep 0.05")
+        };
+        worker_fg_exit
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "fg-exit-scope-alive",
+                    "shell": fshell,
+                    "command": fcmd,
+                    "timeoutMs": 5_000,
+                }),
+                ftx,
+                auth_rx.clone(),
+            )
+            .await;
+        // Wait until entry is admitted in active, then race handle_stop as foreground exits.
+        for _ in 0..40 {
+            let active = worker_fg_exit.active.lock().await;
+            if active.get("fg-exit-scope-alive").is_some_and(|e| e.admitted) {
+                break;
+            }
+            drop(active);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (fst_tx, mut fst_rx) = mpsc::unbounded_channel();
+        worker_fg_exit
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-fg-race", "workload": "fg-exit-scope-alive" }),
+                fst_tx,
+                auth_rx,
+            )
+            .await;
+        let fst_msg = fst_rx.recv().await.expect("fg exit scope check result");
+        assert_eq!(fst_msg["ok"], false, "unstopped scope must NOT report stopped: {fst_msg:?}");
+        assert_eq!(fst_msg["stopped"], json!([]));
+        assert!(fst_msg["error"].as_str().unwrap().starts_with("scope_stop_failed:"));
+        let _ = frx.recv().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_systemd_scope_timeout_and_exec_stop_kill_setsid_descendants() {
+        let probe_ok = std::process::Command::new("systemd-run")
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--expand-environment=no",
+                "--",
+                "/bin/sh",
+                "-c",
+                ":",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !probe_ok {
+            return;
+        }
+
+        let worker = MachineExecWorker::with_test_admission_for_test(TestAdmissionOverride {
+            force_scope_cfg: Some(crate::service::SystemdTransientScopeConfig {
+                is_user: true,
+                expand_environment_no: true,
+            }),
+            use_real_systemd: true,
+            ..Default::default()
+        });
+        let pid_dir = std::env::temp_dir().join(format!("imcodes_scope_setsid_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let pid_file_to = pid_dir.join("timeout_setsid.pid");
+        let pid_file_stop = pid_dir.join("stop_setsid.pid");
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+
+        // 1. Timeout must stop the entire .scope so setsid+nohup detached descendant dies cleanly.
+        let corr_to = format!("scope_to_{}", uuid::Uuid::new_v4().simple());
+        let cmd_to = format!(
+            "setsid nohup /bin/sh -c 'echo $$ > {}; exec sleep 30' >/dev/null 2>&1 </dev/null & sleep 30",
+            pid_file_to.display()
+        );
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": corr_to,
+                    "shell": "sh",
+                    "command": cmd_to,
+                    "timeoutMs": 1_000
+                }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+
+        let mut timed_out_res = None;
+        while let Some(msg) = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timeout test timed out")
+        {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == corr_to {
+                timed_out_res = Some(msg);
+                break;
+            }
+        }
+        let timed_out_res = timed_out_res.unwrap();
+        assert_eq!(timed_out_res["ok"], false);
+        assert_eq!(timed_out_res["timedOut"], true);
+        if let Ok(pid_txt) = std::fs::read_to_string(&pid_file_to) {
+            if let Ok(pid) = pid_txt.trim().parse::<libc::pid_t>() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let rc = unsafe { libc::kill(pid, 0) };
+                assert_ne!(rc, 0, "setsid descendant pid={pid} must be dead after scope timeout stop");
+            }
+        }
+
+        // 2. Live exec_remote_list + exec_remote_stop kills a running workload and its setsid grandchild.
+        let corr_stop = format!("scope_stop_{}", uuid::Uuid::new_v4().simple());
+        let cmd_stop = format!(
+            "setsid nohup /bin/sh -c 'echo $$ > {}; exec sleep 30' >/dev/null 2>&1 </dev/null & sleep 30",
+            pid_file_stop.display()
+        );
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": corr_stop,
+                    "shell": "sh",
+                    "command": cmd_stop,
+                    "timeoutMs": 30_000
+                }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+
+        let mut descendant_pid: Option<libc::pid_t> = None;
+        for _ in 0..40 {
+            if let Ok(txt) = std::fs::read_to_string(&pid_file_stop) {
+                if let Ok(pid) = txt.trim().parse::<libc::pid_t>() {
+                    descendant_pid = Some(pid);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let descendant_pid = descendant_pid.expect("setsid descendant pid file written");
+
+        worker
+            .handle_list(
+                json!({ "type": "machine.exec_list", "correlationId": "list-live" }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let list_msg = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .expect("list live")
+                .unwrap();
+            if msg["type"] == "machine.exec_list_result" {
+                break msg;
+            }
+        };
+        assert_eq!(list_msg["ok"], true);
+        let listed_ids: Vec<&str> = list_msg["workloads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w["id"].as_str())
+            .collect();
+        assert!(listed_ids.contains(&corr_stop.as_str()), "got {list_msg:?}");
+
+        worker
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-live", "workload": corr_stop }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let mut saw_stop_res = false;
+        let mut saw_exec_cancel = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        while !(saw_stop_res && saw_exec_cancel) {
+            let msg = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("stop + cancelled exec_result")
+                .unwrap();
+            if msg["type"] == "machine.exec_stop_result" && msg["correlationId"] == "stop-live" {
+                assert_eq!(msg["ok"], true);
+                assert_eq!(msg["stopped"], json!([corr_stop]));
+                saw_stop_res = true;
+            } else if msg["type"] == "machine.exec_result" && msg["correlationId"] == corr_stop {
+                assert_eq!(msg["ok"], false);
+                assert_eq!(msg["error"], "cancelled");
+                saw_exec_cancel = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rc = unsafe { libc::kill(descendant_pid, 0) };
+        assert_ne!(rc, 0, "setsid descendant pid={descendant_pid} must be dead after exec_remote_stop");
+
+        // 3. Foreground exits 0 immediately with closed-pipe setsid survivor; stop must still kill the scope.
+        let pid_file_fg_exit = pid_dir.join("fg_exit_setsid.pid");
+        let corr_fg = format!("scope_fg_{}", uuid::Uuid::new_v4().simple());
+        let cmd_fg = format!(
+            "setsid nohup /bin/sh -c 'echo $$ > {}; exec sleep 30' >/dev/null 2>&1 </dev/null &",
+            pid_file_fg_exit.display()
+        );
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": corr_fg,
+                    "shell": "sh",
+                    "command": cmd_fg,
+                    "timeoutMs": 10_000
+                }),
+                tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+        let mut fg_pid: Option<libc::pid_t> = None;
+        for _ in 0..40 {
+            if let Ok(txt) = std::fs::read_to_string(&pid_file_fg_exit) {
+                if let Ok(pid) = txt.trim().parse::<libc::pid_t>() {
+                    fg_pid = Some(pid);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let fg_pid = fg_pid.expect("fg-exit setsid descendant pid written");
+        // Wait for foreground exec_result ok=true to finish before calling stop.
+        while let Some(msg) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("fg exit exec_result")
+        {
+            if msg["type"] == "machine.exec_result" && msg["correlationId"] == corr_fg {
+                assert_eq!(msg["ok"], true);
+                break;
+            }
+        }
+        worker
+            .handle_stop(
+                json!({ "type": "machine.exec_stop", "correlationId": "stop-fg-survivor", "workload": corr_fg }),
+                tx.clone(),
+                auth_rx,
+            )
+            .await;
+        let fg_stop_msg = loop {
+            let msg = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+                .await
+                .expect("fg survivor stop result")
+                .unwrap();
+            if msg["type"] == "machine.exec_stop_result"
+                && msg["correlationId"] == "stop-fg-survivor"
+            {
+                break msg;
+            }
+        };
+        assert_eq!(fg_stop_msg["ok"], true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rc_fg = unsafe { libc::kill(fg_pid, 0) };
+        assert_ne!(rc_fg, 0, "closed-pipe setsid survivor pid={fg_pid} must be dead after exec_remote_stop");
+        let _ = std::fs::remove_dir_all(&pid_dir);
     }
 
     #[cfg(windows)]

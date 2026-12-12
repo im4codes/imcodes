@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { randomBytes, createHash } from 'node:crypto';
 import type { Env } from '../env.js';
 import type { Database } from '../db/client.js';
@@ -7,7 +7,14 @@ import { createMachineExecAuditIntent, updateMachineExecAuditResult } from '../s
 import logger from '../util/logger.js';
 import { WsBridge } from '../ws/bridge.js';
 import { daemonPodRebalancer } from '../ws/daemon-pod-rebalance.js';
-import { registerPendingExec, cancelPendingExec } from '../ws/machine-exec-registry.js';
+import {
+  registerPendingExec,
+  cancelPendingExec,
+  registerPendingExecList,
+  cancelPendingExecList,
+  registerPendingExecStop,
+  cancelPendingExecStop,
+} from '../ws/machine-exec-registry.js';
 import { DAEMON_COMMAND_TYPES } from '../../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../../shared/daemon-events.js';
 import {
@@ -21,12 +28,20 @@ import {
   MACHINE_EXEC_HTTP_STREAM_CONTENT_TYPE,
   utf8ByteLength,
   validateMachineExecFrame,
+  validateMachineExecListFrame,
+  validateMachineExecListResultFrame,
   validateMachineExecResultFrame,
+  validateMachineExecStopFrame,
+  validateMachineExecStopResultFrame,
   REMOTE_EXEC_DEFAULT_TIMEOUT_MS,
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   type MachineExecFrame,
   type MachineExecHttpEnvelope,
   type MachineExecHttpReason,
+  type MachineExecListFrame,
+  type MachineExecListResultFrame,
+  type MachineExecStopFrame,
+  type MachineExecStopResultFrame,
   type RemoteExecOutputChunk,
   type RemoteExecOutcome,
   type RemoteExecResult,
@@ -68,8 +83,29 @@ export type ExecDispatcher = (
   onChunk?: (chunk: RemoteExecOutputChunk) => void,
 ) => Promise<{ online: boolean; result?: RemoteExecResult }>;
 
+export type ExecListDispatcher = (
+  targetServerId: string,
+  frame: MachineExecListFrame,
+  deadlineMs: number,
+) => Promise<{ online: boolean; result?: MachineExecListResultFrame }>;
+
+export type ExecStopDispatcher = (
+  targetServerId: string,
+  frame: MachineExecStopFrame,
+  deadlineMs: number,
+) => Promise<{ online: boolean; result?: MachineExecStopResultFrame }>;
+
+export interface ExecControlDispatchers {
+  list?: ExecListDispatcher;
+  stop?: ExecStopDispatcher;
+}
+
+const DEFAULT_EXEC_CONTROL_TIMEOUT_MS = 15_000;
+
 /** Body fields a source may supply. Identity/target/correlation are server-owned and rejected if present. */
 const ALLOWED_EXEC_BODY_KEYS = new Set(['command', 'shell', 'cwd', 'timeoutMs']);
+const ALLOWED_EXEC_LIST_BODY_KEYS = new Set<string>([]);
+const ALLOWED_EXEC_STOP_BODY_KEYS = new Set(['workload', 'all']);
 
 /**
  * Durable exec-intent store (audit-checklist invariant): the dispatch intent is
@@ -134,6 +170,66 @@ async function defaultDispatcher(
   return { online: true, ...(result ? { result } : {}) };
 }
 
+async function dispatchControlFrame<TResult>(
+  db: Database,
+  targetServerId: string,
+  correlationId: string,
+  frameJson: string,
+  deadlineMs: number,
+  register: (serverId: string, corrId: string, gen: number, timeout: number) => Promise<TResult | null>,
+  cancel: (corrId: string) => boolean,
+): Promise<{ online: boolean; result?: TResult }> {
+  const bridge = WsBridge.get(targetServerId);
+  if (!bridge.isDaemonConnected()) {
+    daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
+    return { online: false };
+  }
+  const generation = bridge.daemonConnectionGeneration();
+  const pending = register(targetServerId, correlationId, generation, deadlineMs);
+  const sent = bridge.trySendMachineExec(frameJson, generation);
+  if (sent !== 'sent') {
+    cancel(correlationId);
+    if (sent === 'offline') daemonPodRebalancer.requestDaemonRebalance(targetServerId, db);
+    return { online: false };
+  }
+  const result = await pending;
+  return { online: true, ...(result ? { result } : {}) };
+}
+
+async function defaultListDispatcher(
+  db: Database,
+  targetServerId: string,
+  frame: MachineExecListFrame,
+  deadlineMs: number,
+): Promise<{ online: boolean; result?: MachineExecListResultFrame }> {
+  return dispatchControlFrame(
+    db,
+    targetServerId,
+    frame.correlationId,
+    JSON.stringify({ type: DAEMON_COMMAND_TYPES.MACHINE_EXEC_LIST, ...frame }),
+    deadlineMs,
+    registerPendingExecList,
+    cancelPendingExecList,
+  );
+}
+
+async function defaultStopDispatcher(
+  db: Database,
+  targetServerId: string,
+  frame: MachineExecStopFrame,
+  deadlineMs: number,
+): Promise<{ online: boolean; result?: MachineExecStopResultFrame }> {
+  return dispatchControlFrame(
+    db,
+    targetServerId,
+    frame.correlationId,
+    JSON.stringify({ type: DAEMON_COMMAND_TYPES.MACHINE_EXEC_STOP, ...frame }),
+    deadlineMs,
+    registerPendingExecStop,
+    cancelPendingExecStop,
+  );
+}
+
 function outcomeFor(dispatch: { online: boolean; result?: RemoteExecResult }): RemoteExecOutcome {
   if (!dispatch.online) return 'not_dispatched';
   const r = dispatch.result;
@@ -180,6 +276,7 @@ function assertHttpEnvelopeWithinCap(envelope: unknown): void {
 export function createMachineExecRoutes(
   dispatcher?: ExecDispatcher,
   intentStore?: ExecIntentStore,
+  controlDispatchers?: ExecControlDispatchers,
 ) {
   const routes = new Hono<{ Bindings: Env; Variables: { userId: string; role: string } }>();
 
@@ -374,6 +471,248 @@ export function createMachineExecRoutes(
         'x-content-type-options': 'nosniff',
       },
     });
+  });
+
+  type ExecControlContext = Context<{ Bindings: Env; Variables: { userId: string; role: string } }>;
+
+  async function admitControlRequest(
+    c: ExecControlContext,
+    correlationId: string,
+    payloadText: string,
+    shellLabel: string,
+  ): Promise<
+    | { ok: true; targetId: string }
+    | { ok: false; response: Response }
+  > {
+    const auth = await resolveAuth(c);
+    if (!auth) return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: 'unauthorized' }, 401) };
+    const userId = auth.userId;
+    const sourceServerId = auth.serverId;
+    if (auth.nodeRole !== NODE_ROLE.FULL || !sourceServerId) {
+      return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: 'forbidden' }, 403) };
+    }
+    const targetReference = c.req.query('serverId');
+    if (!targetReference) {
+      return { ok: false, response: c.json({ ok: false, reason: 'invalid_request', error: 'missing serverId' }, 400) };
+    }
+    const targetId = await resolveMachineTargetServerId(c.env.DB, targetReference);
+    if (!targetId) {
+      return { ok: false, response: c.json({ ok: false, reason: 'target_forbidden', error: 'target forbidden' }, 403) };
+    }
+    if (targetId === sourceServerId) {
+      return { ok: false, response: c.json({ ok: false, reason: 'scoped_auth', error: 'cannot target self' }, 403) };
+    }
+
+    const now = Date.now();
+    const commandSha256 = sha256Hex(payloadText);
+    const commandLengthBytes = utf8ByteLength(payloadText);
+    const admissionInput = {
+      token: c.req.header(SHARED_MACHINE_AUTHORITY_HEADER),
+      signingKey: c.env.JWT_SIGNING_KEY,
+      authenticatedSourceServerId: sourceServerId,
+      sourceOwnerUserId: userId,
+      targetServerId: targetId,
+      action: MACHINE_ACTION.EXEC,
+      now,
+    };
+    const gate = await gateMachineAction(c.env.DB, {
+      ...admissionInput,
+      payload: { commandSha256, commandLength: commandLengthBytes },
+    });
+    if (!gate.ok) {
+      if (gate.status === 429) c.header('Retry-After', String(Math.ceil(MACHINE_ACTION_RATE_LIMIT_WINDOW_SECONDS)));
+      if (gate.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
+      return { ok: false, response: c.json({ ok: false, reason: gate.wireReason, error: gate.reason }, gate.status) };
+    }
+    const operational = gate.admission;
+
+    if (intentStore) {
+      try {
+        await intentStore.record(c.env.DB, {
+          correlationId,
+          userId,
+          sourceServerId,
+          targetServerId: targetId,
+          shell: shellLabel,
+          commandSha256,
+          commandLengthBytes,
+          ...(operational.delegatedActorUserId ? { delegatedActorUserId: operational.delegatedActorUserId } : {}),
+          accessSource: operational.target.access_source,
+        });
+      } catch (err) {
+        logger.error({ serverId: targetId, err }, 'Refusing exec control — durable intent could not be persisted');
+        return { ok: false, response: c.json({ ok: false, reason: 'intent_unavailable', error: 'intent_unavailable' }, 503) };
+      }
+    }
+
+    const recheck = await admitMachineAction(c.env.DB, { ...admissionInput, now: Date.now() });
+    if (!recheck.ok) {
+      if (intentStore) {
+        await intentStore.settle(c.env.DB, correlationId, 'not_dispatched', { exitCode: null, timedOut: false, durationMs: 0 })
+          .catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle refused exec control intent'));
+      }
+      if (recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED) {
+        c.header(AUTHORITY_DENIAL_HEADER, TURN_AUTHORITY_INVALIDATED_REASON);
+      }
+      const recheckReason = recheck.reason === MACHINE_DENIAL_REASON.EXEC_DISABLED
+        ? 'exec_disabled'
+        : recheck.reason === MACHINE_DENIAL_REASON.TURN_AUTHORITY_INVALIDATED
+          ? 'scoped_auth'
+          : 'target_forbidden';
+      return { ok: false, response: c.json({ ok: false, reason: recheckReason, error: recheck.reason }, 403) };
+    }
+
+    return { ok: true, targetId };
+  }
+
+  async function settleControlIntent(
+    db: Database,
+    targetId: string,
+    correlationId: string,
+    outcome: RemoteExecOutcome,
+    durationMs: number,
+  ): Promise<void> {
+    if (!intentStore) return;
+    await intentStore.settle(db, correlationId, outcome, {
+      exitCode: outcome === 'completed' ? 0 : null,
+      timedOut: false,
+      durationMs,
+    }).catch((err) => logger.error({ serverId: targetId, correlationId, err }, 'Failed to settle exec control intent'));
+  }
+
+  routes.post('/list', async (c) => {
+    const rawBody = await c.req.text();
+    let body: Record<string, unknown> | null = null;
+    if (rawBody.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawBody) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return c.json({ ok: false, reason: 'invalid_request', error: 'invalid body' }, 400);
+        }
+        body = parsed as Record<string, unknown>;
+      } catch {
+        return c.json({ ok: false, reason: 'invalid_request', error: 'invalid json' }, 400);
+      }
+      for (const k of Object.keys(body)) {
+        if (!ALLOWED_EXEC_LIST_BODY_KEYS.has(k)) {
+          return c.json({ ok: false, reason: 'invalid_request', error: `unknown_field:${k}` }, 400);
+        }
+      }
+    }
+
+    const correlationId = randomBytes(16).toString('hex');
+    const v = validateMachineExecListFrame({ type: DAEMON_COMMAND_TYPES.MACHINE_EXEC_LIST, correlationId });
+    if (!v.ok) return c.json({ ok: false, reason: 'invalid_request', error: v.error }, 400);
+
+    const admitted = await admitControlRequest(c, correlationId, 'exec_list', 'control_list');
+    if (!admitted.ok) return admitted.response;
+
+    const startedAt = Date.now();
+    const listToTarget = controlDispatchers?.list ?? defaultListDispatcher.bind(null, c.env.DB);
+    let dispatch: { online: boolean; result?: MachineExecListResultFrame };
+    try {
+      dispatch = await listToTarget(admitted.targetId, v.value, DEFAULT_EXEC_CONTROL_TIMEOUT_MS);
+    } catch {
+      dispatch = { online: true };
+    }
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    if (!dispatch.online) {
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'not_dispatched', durationMs);
+      return c.json({ ok: false, reason: 'target_unavailable', error: 'target machine is offline' }, 503);
+    }
+    if (!dispatch.result) {
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs);
+      return c.json({ ok: false, reason: 'relay_deadline', error: 'timed out waiting for target machine response' }, 504);
+    }
+    const normalized = validateMachineExecListResultFrame({
+      type: DAEMON_MSG.MACHINE_EXEC_LIST_RESULT,
+      correlationId,
+      ok: dispatch.result.ok,
+      workloads: dispatch.result.workloads,
+      ...(dispatch.result.liveScopeCount !== undefined ? { liveScopeCount: dispatch.result.liveScopeCount } : {}),
+      ...(dispatch.result.maxLiveScopes !== undefined ? { maxLiveScopes: dispatch.result.maxLiveScopes } : {}),
+      ...(dispatch.result.sliceMemoryBytes !== undefined ? { sliceMemoryBytes: dispatch.result.sliceMemoryBytes } : {}),
+      ...(dispatch.result.hostTotalRamBytes !== undefined ? { hostTotalRamBytes: dispatch.result.hostTotalRamBytes } : {}),
+      ...(dispatch.result.hostAvailableRamBytes !== undefined ? { hostAvailableRamBytes: dispatch.result.hostAvailableRamBytes } : {}),
+      ...(dispatch.result.error !== undefined ? { error: dispatch.result.error } : {}),
+    });
+    if (!normalized.ok) {
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs);
+      return c.json({ ok: false, reason: 'invalid_result', error: normalized.error }, 502);
+    }
+    if (!normalized.value.ok) {
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'spawn_error', durationMs);
+      return c.json({ ok: false, reason: 'spawn_error', error: normalized.value.error ?? 'list_failed' }, 502);
+    }
+    await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'completed', durationMs);
+    const { correlationId: _cid, ...payload } = normalized.value;
+    return c.json(payload);
+  });
+
+  routes.post('/stop', async (c) => {
+    const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ ok: false, reason: 'invalid_request', error: 'invalid body' }, 400);
+    }
+    for (const k of Object.keys(body)) {
+      if (!ALLOWED_EXEC_STOP_BODY_KEYS.has(k)) {
+        return c.json({ ok: false, reason: 'invalid_request', error: `unknown_field:${k}` }, 400);
+      }
+    }
+    const correlationId = randomBytes(16).toString('hex');
+    const v = validateMachineExecStopFrame({
+      type: DAEMON_COMMAND_TYPES.MACHINE_EXEC_STOP,
+      correlationId,
+      ...body,
+    });
+    if (!v.ok) return c.json({ ok: false, reason: 'invalid_request', error: v.error }, 400);
+
+    const payloadDesc = v.value.all ? 'exec_stop:all' : `exec_stop:${v.value.workload ?? ''}`;
+    const admitted = await admitControlRequest(c, correlationId, payloadDesc, 'control_stop');
+    if (!admitted.ok) return admitted.response;
+
+    const startedAt = Date.now();
+    const stopToTarget = controlDispatchers?.stop ?? defaultStopDispatcher.bind(null, c.env.DB);
+    let dispatch: { online: boolean; result?: MachineExecStopResultFrame };
+    try {
+      dispatch = await stopToTarget(admitted.targetId, v.value, DEFAULT_EXEC_CONTROL_TIMEOUT_MS);
+    } catch {
+      dispatch = { online: true };
+    }
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    if (!dispatch.online) {
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'not_dispatched', durationMs);
+      return c.json({ ok: false, reason: 'target_unavailable', error: 'target machine is offline' }, 503);
+    }
+    if (!dispatch.result) {
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs);
+      return c.json({ ok: false, reason: 'relay_deadline', error: 'timed out waiting for target machine response' }, 504);
+    }
+    const normalized = validateMachineExecStopResultFrame({
+      type: DAEMON_MSG.MACHINE_EXEC_STOP_RESULT,
+      correlationId,
+      ok: dispatch.result.ok,
+      stopped: dispatch.result.stopped,
+      notFound: dispatch.result.notFound,
+      ...(dispatch.result.error !== undefined ? { error: dispatch.result.error } : {}),
+    });
+    if (!normalized.ok) {
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'dispatched_no_result', durationMs);
+      return c.json({ ok: false, reason: 'invalid_result', error: normalized.error }, 502);
+    }
+    if (!normalized.value.ok) {
+      await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'spawn_error', durationMs);
+      const isBadTarget = normalized.value.error === 'invalid_workload_target' || normalized.value.error === 'missing_workload';
+      return c.json(
+        { ok: false, reason: isBadTarget ? 'invalid_request' : 'spawn_error', error: normalized.value.error ?? 'stop_failed' },
+        isBadTarget ? 400 : 502,
+      );
+    }
+    await settleControlIntent(c.env.DB, admitted.targetId, correlationId, 'completed', durationMs);
+    const { correlationId: _cid, ...payload } = normalized.value;
+    return c.json(payload);
   });
 
   return routes;

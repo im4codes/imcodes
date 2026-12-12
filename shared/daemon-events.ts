@@ -15,6 +15,10 @@ export const DAEMON_MSG = {
   MACHINE_EXEC_CHUNK: 'machine.exec_chunk',
   /** Controlled node → server: result of a MACHINE_EXEC request (RemoteExecResult). */
   MACHINE_EXEC_RESULT: 'machine.exec_result',
+  /** Controlled node → server: result of a MACHINE_EXEC_LIST request. */
+  MACHINE_EXEC_LIST_RESULT: 'machine.exec_list_result',
+  /** Controlled node → server: result of a MACHINE_EXEC_STOP request. */
+  MACHINE_EXEC_STOP_RESULT: 'machine.exec_stop_result',
   /** Controlled node → server: result of a typed Computer Use request. */
   COMPUTER_USE_RESULT: 'computer.use_result',
   /**

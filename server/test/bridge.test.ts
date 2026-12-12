@@ -5467,6 +5467,64 @@ describe('WsBridge', () => {
       expect(cancelPendingExec(correlationId)).toBe(true);
       await expect(pending).resolves.toBeNull();
     });
+
+    it('validates MACHINE_EXEC_LIST_RESULT / MACHINE_EXEC_STOP_RESULT and blocks generic replay of control commands', async () => {
+      const { daemonWs, generation } = await setupResultBridge('controlled');
+      const { registerPendingExecList, registerPendingExecStop } = await import('../src/ws/machine-exec-registry.js');
+      const { DAEMON_MSG } = await import('../../shared/daemon-events.js');
+      const { DAEMON_COMMAND_TYPES } = await import('../../shared/daemon-command-types.js');
+
+      const invalidBefore = WsBridge.invalidMachineExecResultsDropped;
+      const pList = registerPendingExecList(serverId, 'ctl-list-1', generation, 10_000);
+      const pStop = registerPendingExecStop(serverId, 'ctl-stop-1', generation, 10_000);
+
+      // Invalid frames (unknown field / bad state) are dropped.
+      daemonWs.emit('message', JSON.stringify({
+        type: DAEMON_MSG.MACHINE_EXEC_LIST_RESULT,
+        correlationId: 'ctl-list-1',
+        ok: true,
+        workloads: [],
+        extra: 'forged',
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: DAEMON_MSG.MACHINE_EXEC_STOP_RESULT,
+        correlationId: 'ctl-stop-1',
+        ok: true,
+        stopped: ['w1'],
+        notFound: 'bad',
+      }));
+      await flushAsync();
+      expect(WsBridge.invalidMachineExecResultsDropped).toBe(invalidBefore + 2);
+
+      // Valid frames settle their pendings.
+      daemonWs.emit('message', JSON.stringify({
+        type: DAEMON_MSG.MACHINE_EXEC_LIST_RESULT,
+        correlationId: 'ctl-list-1',
+        ok: true,
+        workloads: [{ id: 'w1', unit: 'imcodes-exec-w1.scope', commandPreview: 'sleep 10', state: 'running', tracked: true }],
+        liveScopeCount: 1,
+        maxLiveScopes: 16,
+      }));
+      daemonWs.emit('message', JSON.stringify({
+        type: DAEMON_MSG.MACHINE_EXEC_STOP_RESULT,
+        correlationId: 'ctl-stop-1',
+        ok: true,
+        stopped: ['w1'],
+        notFound: [],
+      }));
+
+      await expect(pList).resolves.toMatchObject({ ok: true, liveScopeCount: 1 });
+      await expect(pStop).resolves.toMatchObject({ ok: true, stopped: ['w1'], notFound: [] });
+
+      // Generic sendToDaemon / sendToDaemonStrict must never enqueue/send control commands.
+      const bridge = WsBridge.get(serverId);
+      const sentBefore = daemonWs.sentStrings.length;
+      bridge.sendToDaemon(JSON.stringify({ type: DAEMON_COMMAND_TYPES.MACHINE_EXEC_LIST, correlationId: 'x' }));
+      bridge.sendToDaemon(JSON.stringify({ type: DAEMON_COMMAND_TYPES.MACHINE_EXEC_STOP, correlationId: 'y', all: true }));
+      expect(daemonWs.sentStrings.length).toBe(sentBefore);
+      expect(() => bridge.sendToDaemonStrict(JSON.stringify({ type: DAEMON_COMMAND_TYPES.MACHINE_EXEC_LIST, correlationId: 'x' }))).toThrow();
+      expect(() => bridge.sendToDaemonStrict(JSON.stringify({ type: DAEMON_COMMAND_TYPES.MACHINE_EXEC_STOP, correlationId: 'y', all: true }))).toThrow();
+    });
   });
 
   // ── PP4: alias value secrecy on the browser→daemon session.send relay ───────

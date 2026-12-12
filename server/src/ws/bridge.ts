@@ -163,6 +163,8 @@ import {
   registerPendingExec,
   resolvePendingExec,
   resolvePendingExecChunk,
+  resolvePendingExecList,
+  resolvePendingExecStop,
 } from './machine-exec-registry.js';
 import { resolvePendingComputerUse, abandonComputerUsePriorGenerations } from './computer-use-registry.js';
 import { resolvePendingAutoUnlock } from './auto-unlock-registry.js';
@@ -181,6 +183,8 @@ import {
   validateMachineExecFrame,
   validateMachineExecChunkFrame,
   validateMachineExecResultFrame,
+  validateMachineExecListResultFrame,
+  validateMachineExecStopResultFrame,
   type NodeRole,
 } from '../../../shared/remote-exec.js';
 import { validateComputerUseResultFrame } from '../../../shared/computer-use.js';
@@ -7634,6 +7638,8 @@ export class WsBridge {
             // MACHINE_EXEC is never replayed — a one-shot SYSTEM command must not
             // execute on a fresh generation after the relay gave up (10.6).
             if (parsed.type === DAEMON_COMMAND_TYPES.MACHINE_EXEC) continue;
+            if (parsed.type === DAEMON_COMMAND_TYPES.MACHINE_EXEC_LIST) continue;
+            if (parsed.type === DAEMON_COMMAND_TYPES.MACHINE_EXEC_STOP) continue;
             if (parsed.type === DAEMON_COMMAND_TYPES.COMPUTER_USE) continue;
             if (parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_LIST_CANDIDATES
               || parsed.type === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
@@ -7944,6 +7950,18 @@ export class WsBridge {
           }
           return;
         }
+        if (msg.type === DAEMON_MSG.MACHINE_EXEC_LIST_RESULT) {
+          if (!this.resolveValidatedMachineExecListResult(msg)) {
+            WsBridge.controlledInboundDropped++;
+          }
+          return;
+        }
+        if (msg.type === DAEMON_MSG.MACHINE_EXEC_STOP_RESULT) {
+          if (!this.resolveValidatedMachineExecStopResult(msg)) {
+            WsBridge.controlledInboundDropped++;
+          }
+          return;
+        }
         if (msg.type === DAEMON_MSG.COMPUTER_USE_RESULT) {
           if (!this.resolveValidatedComputerUseResult(msg)) {
             WsBridge.controlledInboundDropped++;
@@ -8071,6 +8089,14 @@ export class WsBridge {
       }
       if (msg.type === DAEMON_MSG.MACHINE_EXEC_RESULT) {
         this.resolveValidatedMachineExecResult(msg);
+        return;
+      }
+      if (msg.type === DAEMON_MSG.MACHINE_EXEC_LIST_RESULT) {
+        this.resolveValidatedMachineExecListResult(msg);
+        return;
+      }
+      if (msg.type === DAEMON_MSG.MACHINE_EXEC_STOP_RESULT) {
+        this.resolveValidatedMachineExecStopResult(msg);
         return;
       }
       if (msg.type === DAEMON_MSG.COMPUTER_USE_RESULT) {
@@ -16994,6 +17020,8 @@ export class WsBridge {
     // `trySendMachineExec`, whether the daemon is connected or not.
     if (
       parsedType === DAEMON_COMMAND_TYPES.MACHINE_EXEC
+      || parsedType === DAEMON_COMMAND_TYPES.MACHINE_EXEC_LIST
+      || parsedType === DAEMON_COMMAND_TYPES.MACHINE_EXEC_STOP
       || parsedType === DAEMON_COMMAND_TYPES.COMPUTER_USE
       || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_LIST_CANDIDATES
       || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
@@ -17841,6 +17869,8 @@ export class WsBridge {
     if (
       parsedType === DAEMON_COMMAND_TYPES.DAEMON_UPGRADE
       || parsedType === DAEMON_COMMAND_TYPES.MACHINE_EXEC
+      || parsedType === DAEMON_COMMAND_TYPES.MACHINE_EXEC_LIST
+      || parsedType === DAEMON_COMMAND_TYPES.MACHINE_EXEC_STOP
       || parsedType === DAEMON_COMMAND_TYPES.COMPUTER_USE
       || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_LIST_CANDIDATES
       || parsedType === DAEMON_COMMAND_TYPES.PEER_AUDIT_QUICK_START
@@ -17944,6 +17974,24 @@ export class WsBridge {
       return false;
     }
     return resolvePendingExec(this.serverId, this.daemonGeneration, validated.value);
+  }
+
+  private resolveValidatedMachineExecListResult(message: Record<string, unknown>): boolean {
+    const validated = validateMachineExecListResultFrame(message);
+    if (!validated.ok) {
+      WsBridge.invalidMachineExecResultsDropped++;
+      return false;
+    }
+    return resolvePendingExecList(this.serverId, this.daemonGeneration, validated.value);
+  }
+
+  private resolveValidatedMachineExecStopResult(message: Record<string, unknown>): boolean {
+    const validated = validateMachineExecStopResultFrame(message);
+    if (!validated.ok) {
+      WsBridge.invalidMachineExecResultsDropped++;
+      return false;
+    }
+    return resolvePendingExecStop(this.serverId, this.daemonGeneration, validated.value);
   }
 
   /** Validate and generation-bind one live stdout/stderr fragment. */

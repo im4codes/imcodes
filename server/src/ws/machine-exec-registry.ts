@@ -6,10 +6,107 @@
 // generation abandons all prior-generation pendings as `indeterminate`.
 import type {
   MachineExecChunkFrame,
+  MachineExecListResultFrame,
   MachineExecResultFrame,
+  MachineExecStopResultFrame,
   RemoteExecOutputChunk,
   RemoteExecResult,
 } from '../../../shared/remote-exec.js';
+
+interface PendingSimple<T> {
+  targetServerId: string;
+  generation: number;
+  resolve: (result: T | null) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+function registerSimple<T>(
+  map: Map<string, PendingSimple<T>>,
+  targetServerId: string,
+  correlationId: string,
+  generation: number,
+  deadlineMs: number,
+): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      if (map.get(correlationId)?.timer === timer) map.delete(correlationId);
+      resolve(null);
+    }, deadlineMs);
+    timer.unref?.();
+    map.set(correlationId, { targetServerId, generation, resolve, timer });
+  });
+}
+
+function resolveSimple<T>(
+  map: Map<string, PendingSimple<T>>,
+  fromServerId: string,
+  fromGeneration: number,
+  correlationId: string,
+  result: T,
+): boolean {
+  const entry = map.get(correlationId);
+  if (!entry || entry.targetServerId !== fromServerId || entry.generation !== fromGeneration) {
+    return false;
+  }
+  map.delete(correlationId);
+  clearTimeout(entry.timer);
+  entry.resolve(result);
+  return true;
+}
+
+function cancelSimple<T>(map: Map<string, PendingSimple<T>>, correlationId: string): boolean {
+  const entry = map.get(correlationId);
+  if (!entry) return false;
+  map.delete(correlationId);
+  clearTimeout(entry.timer);
+  entry.resolve(null);
+  return true;
+}
+
+const pendingList = new Map<string, PendingSimple<MachineExecListResultFrame>>();
+const pendingStop = new Map<string, PendingSimple<MachineExecStopResultFrame>>();
+
+export function registerPendingExecList(
+  targetServerId: string,
+  correlationId: string,
+  generation: number,
+  deadlineMs: number,
+): Promise<MachineExecListResultFrame | null> {
+  return registerSimple(pendingList, targetServerId, correlationId, generation, deadlineMs);
+}
+
+export function resolvePendingExecList(
+  fromServerId: string,
+  fromGeneration: number,
+  result: MachineExecListResultFrame,
+): boolean {
+  return resolveSimple(pendingList, fromServerId, fromGeneration, result.correlationId, result);
+}
+
+export function cancelPendingExecList(correlationId: string): boolean {
+  return cancelSimple(pendingList, correlationId);
+}
+
+export function registerPendingExecStop(
+  targetServerId: string,
+  correlationId: string,
+  generation: number,
+  deadlineMs: number,
+): Promise<MachineExecStopResultFrame | null> {
+  return registerSimple(pendingStop, targetServerId, correlationId, generation, deadlineMs);
+}
+
+export function resolvePendingExecStop(
+  fromServerId: string,
+  fromGeneration: number,
+  result: MachineExecStopResultFrame,
+): boolean {
+  return resolveSimple(pendingStop, fromServerId, fromGeneration, result.correlationId, result);
+}
+
+export function cancelPendingExecStop(correlationId: string): boolean {
+  return cancelSimple(pendingStop, correlationId);
+}
 
 interface PendingExec {
   targetServerId: string;
@@ -130,6 +227,16 @@ export function abandonAllForTarget(targetServerId: string): number {
       abandoned++;
     }
   }
+  for (const map of [pendingList, pendingStop] as const) {
+    for (const [id, entry] of map) {
+      if (entry.targetServerId === targetServerId) {
+        map.delete(id);
+        clearTimeout(entry.timer);
+        (entry.resolve as (v: null) => void)(null);
+        abandoned++;
+      }
+    }
+  }
   return abandoned;
 }
 
@@ -142,6 +249,16 @@ export function abandonPriorGenerations(targetServerId: string, keepGeneration: 
       clearTimeout(entry.timer);
       entry.resolve(null); // → dispatched_no_result (indeterminate)
       abandoned++;
+    }
+  }
+  for (const map of [pendingList, pendingStop] as const) {
+    for (const [id, entry] of map) {
+      if (entry.targetServerId === targetServerId && entry.generation !== keepGeneration) {
+        map.delete(id);
+        clearTimeout(entry.timer);
+        (entry.resolve as (v: null) => void)(null);
+        abandoned++;
+      }
     }
   }
   return abandoned;

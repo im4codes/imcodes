@@ -33,6 +33,9 @@ import {
   REMOTE_EXEC_MAX_TIMEOUT_MS,
   REMOTE_EXEC_MIN_TIMEOUT_MS,
   isMachineAccessRole,
+  validateMachineExecListResultFrame,
+  validateMachineExecStopResultFrame,
+  type ExecWorkloadSummary,
   type RemoteExecOutcome,
   type RemoteExecOutputChunk,
   type RemoteExecShell,
@@ -41,6 +44,7 @@ import {
   type MachineSummary,
   DAEMON_MACHINE_LIST_ITEM_KEYS,
 } from '../../shared/remote-exec.js';
+import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import { isValidMachineName } from '../../shared/machine-reference.js';
 import { isControlledNodeId } from '../../shared/controlled-node-identity.js';
 import {
@@ -904,4 +908,180 @@ export async function listMachines(opts: {
   // read-only/group-shared machines visible even when execEnabled=false; the
   // action-specific daemon gate and relay admission enforce execute grants.
   return opts.includeOffline ? items : items.filter((m) => m.online);
+}
+
+export interface ExecRemoteControlOptions {
+  serverUrl: string;
+  sourceServerId: string;
+  sourceToken: string;
+  sharedMachineAuthority?: string;
+  targetServerId: string;
+  signal?: AbortSignal;
+  fetchImpl?: typeof fetch;
+}
+
+export type ExecRemoteListResponse =
+  | {
+      ok: true;
+      workloads: ExecWorkloadSummary[];
+      liveScopeCount?: number;
+      maxLiveScopes?: number;
+      sliceMemoryBytes?: number;
+      hostTotalRamBytes?: number;
+      hostAvailableRamBytes?: number;
+    }
+  | {
+      ok: false;
+      reason: MachineExecHttpReason | 'rate_limited';
+      httpStatus?: number;
+      authorityInvalidated?: boolean;
+      error: string;
+    };
+
+export type ExecRemoteStopResponse =
+  | { ok: true; stopped: string[]; notFound: string[] }
+  | {
+      ok: false;
+      reason: MachineExecHttpReason | 'rate_limited';
+      httpStatus?: number;
+      authorityInvalidated?: boolean;
+      error: string;
+    };
+
+const EXEC_CONTROL_TIMEOUT_MS = 20_000;
+
+async function postExecControl(
+  opts: ExecRemoteControlOptions,
+  subpath: 'list' | 'stop',
+  body: Record<string, unknown>,
+): Promise<
+  | { ok: true; data: Record<string, unknown> }
+  | { ok: false; reason: MachineExecHttpReason | 'rate_limited'; httpStatus?: number; authorityInvalidated?: boolean; error: string }
+> {
+  const doFetch = opts.fetchImpl ?? fetch;
+  const base = opts.serverUrl.replace(/\/+$/, '');
+  const endpoint = subpath === 'list' ? '/api/machine/exec/list' : '/api/machine/exec/stop';
+  const url = `${base}${endpoint}?serverId=${encodeURIComponent(opts.targetServerId)}`;
+  const ac = new AbortController();
+  const onCallerAbort = () => ac.abort();
+  opts.signal?.addEventListener('abort', onCallerAbort, { once: true });
+  const timer = setTimeout(() => ac.abort(new Error('exec_control_timeout')), EXEC_CONTROL_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    let res: Response;
+    try {
+      res = await doFetch(url, {
+        method: 'POST',
+        headers: {
+          ...authHeaders(opts.sourceServerId, opts.sourceToken, opts.sharedMachineAuthority),
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
+        signal: ac.signal,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        reason: 'relay_deadline',
+        error: formatRemoteControlGuidanceMessage(
+          `machine exec/${subpath} unreachable: ${sanitizeDiagnosticText((err as Error | undefined)?.message)}`,
+          { kind: 'transport' },
+        ),
+      };
+    }
+
+    const authorityInvalidated =
+      res.status === 403
+      && res.headers?.get?.(AUTHORITY_DENIAL_HEADER)?.trim() === TURN_AUTHORITY_INVALIDATED_REASON;
+    const text = await readBoundedText(res, MAX_LIST_RESPONSE_BYTES);
+    let parsed: Record<string, unknown> | null = null;
+    if (text) {
+      try {
+        const raw = JSON.parse(text) as unknown;
+        if (raw && typeof raw === 'object' && !Array.isArray(raw)) parsed = raw as Record<string, unknown>;
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok || parsed?.ok !== true) {
+      const serverReason = typeof parsed?.reason === 'string' ? parsed.reason : undefined;
+      const serverError = typeof parsed?.error === 'string' ? sanitizeDiagnosticText(parsed.error) : undefined;
+      const reason: MachineExecHttpReason | 'rate_limited' = res.status === 429
+        ? 'rate_limited'
+        : (serverReason as MachineExecHttpReason | undefined)
+          ?? (res.status === 401 || res.status === 403 ? 'scoped_auth' : res.status === 400 ? 'invalid_request' : 'target_unavailable');
+      const baseMsg = serverError ?? `exec/${subpath} returned http_${res.status}`;
+      const details = extractHttpErrorDetailsFromObject(parsed, res.status, authorityInvalidated);
+      const classification = classifyAuthorityDetails(details, baseMsg);
+      const message = classification !== 'none'
+        ? formatTurnAuthorityInvalidationMessage(baseMsg, { classification })
+        : formatRemoteControlGuidanceMessage(baseMsg, {
+            reason: details.serverReason ?? reason,
+            error: details.serverError,
+            status: res.status,
+          });
+      return {
+        ok: false,
+        reason,
+        httpStatus: res.status,
+        ...(authorityInvalidated ? { authorityInvalidated: true } : {}),
+        error: message,
+      };
+    }
+    return { ok: true, data: parsed };
+  } finally {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener('abort', onCallerAbort);
+  }
+}
+
+export async function execRemoteList(opts: ExecRemoteControlOptions): Promise<ExecRemoteListResponse> {
+  const res = await postExecControl(opts, 'list', {});
+  if (!res.ok) return res;
+  const validated = validateMachineExecListResultFrame({
+    type: DAEMON_MSG.MACHINE_EXEC_LIST_RESULT,
+    correlationId: 'http-control',
+    ...res.data,
+  });
+  if (!validated.ok || !validated.value.ok) {
+    return {
+      ok: false,
+      reason: 'invalid_result',
+      error: validated.ok ? (validated.value.error ?? 'list_failed') : `malformed_exec_list:${validated.error}`,
+    };
+  }
+  const { workloads, liveScopeCount, maxLiveScopes, sliceMemoryBytes, hostTotalRamBytes, hostAvailableRamBytes } = validated.value;
+  return {
+    ok: true,
+    workloads,
+    ...(liveScopeCount !== undefined ? { liveScopeCount } : {}),
+    ...(maxLiveScopes !== undefined ? { maxLiveScopes } : {}),
+    ...(sliceMemoryBytes !== undefined ? { sliceMemoryBytes } : {}),
+    ...(hostTotalRamBytes !== undefined ? { hostTotalRamBytes } : {}),
+    ...(hostAvailableRamBytes !== undefined ? { hostAvailableRamBytes } : {}),
+  };
+}
+
+export async function execRemoteStop(
+  opts: ExecRemoteControlOptions & { workload?: string; all?: boolean },
+): Promise<ExecRemoteStopResponse> {
+  const body: Record<string, unknown> = {
+    ...(opts.workload !== undefined ? { workload: opts.workload } : {}),
+    ...(opts.all !== undefined ? { all: opts.all } : {}),
+  };
+  const res = await postExecControl(opts, 'stop', body);
+  if (!res.ok) return res;
+  const validated = validateMachineExecStopResultFrame({
+    type: DAEMON_MSG.MACHINE_EXEC_STOP_RESULT,
+    correlationId: 'http-control',
+    ...res.data,
+  });
+  if (!validated.ok || !validated.value.ok) {
+    return {
+      ok: false,
+      reason: 'invalid_result',
+      error: validated.ok ? (validated.value.error ?? 'stop_failed') : `malformed_exec_stop:${validated.error}`,
+    };
+  }
+  return { ok: true, stopped: validated.value.stopped, notFound: validated.value.notFound };
 }

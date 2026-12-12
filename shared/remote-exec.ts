@@ -969,6 +969,263 @@ export function encodeMachineExecHttpStreamResult(result: MachineExecHttpEnvelop
   return decoded.value;
 }
 
+// ── Live exec workload inspection & scoped stop (exec_remote_list / stop) ──
+
+export const REMOTE_EXEC_MAX_LIVE_SCOPES = 16;
+export const REMOTE_EXEC_LIST_MAX_WORKLOADS = 64;
+export const REMOTE_EXEC_WORKLOAD_STATES = ['running', 'stopping', 'orphaned_scope'] as const;
+export type RemoteExecWorkloadState = (typeof REMOTE_EXEC_WORKLOAD_STATES)[number];
+
+export interface ExecWorkloadSummary {
+  id: string;
+  unit?: string;
+  shell?: string;
+  commandPreview: string;
+  pid?: number;
+  rssBytes?: number;
+  elapsedMs?: number;
+  state: RemoteExecWorkloadState;
+  tracked: boolean;
+}
+
+export interface MachineExecListFrame {
+  correlationId: string;
+}
+
+export interface MachineExecListResultFrame {
+  correlationId: string;
+  ok: boolean;
+  workloads: ExecWorkloadSummary[];
+  liveScopeCount?: number;
+  maxLiveScopes?: number;
+  sliceMemoryBytes?: number;
+  hostTotalRamBytes?: number;
+  hostAvailableRamBytes?: number;
+  error?: string;
+}
+
+export interface MachineExecStopFrame {
+  correlationId: string;
+  workload?: string;
+  all?: boolean;
+}
+
+export interface MachineExecStopResultFrame {
+  correlationId: string;
+  ok: boolean;
+  stopped: string[];
+  notFound: string[];
+  error?: string;
+}
+
+export function isValidExecWorkloadTarget(target: string): boolean {
+  if (typeof target !== 'string' || target.length === 0 || target.length > 128) return false;
+  if (target.includes('..') || target.includes('/')) return false;
+  if (/^[A-Za-z0-9_-]{1,128}$/.test(target)) return true;
+  return /^imcodes-exec-[A-Za-z0-9_-]{1,110}\.scope$/.test(target);
+}
+
+const MACHINE_EXEC_LIST_KEYS = new Set(['type', 'correlationId']);
+const MACHINE_EXEC_LIST_RESULT_KEYS = new Set([
+  'type',
+  'correlationId',
+  'ok',
+  'workloads',
+  'liveScopeCount',
+  'maxLiveScopes',
+  'sliceMemoryBytes',
+  'hostTotalRamBytes',
+  'hostAvailableRamBytes',
+  'error',
+]);
+const EXEC_WORKLOAD_SUMMARY_KEYS = new Set([
+  'id',
+  'unit',
+  'shell',
+  'commandPreview',
+  'pid',
+  'rssBytes',
+  'elapsedMs',
+  'state',
+  'tracked',
+]);
+
+export function validateMachineExecListFrame(raw: unknown): EnvelopeValidation<MachineExecListFrame> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ok: false, error: 'not_an_object' };
+  const r = raw as Record<string, unknown>;
+  for (const key of Object.keys(r)) {
+    if (!MACHINE_EXEC_LIST_KEYS.has(key)) return { ok: false, error: `unknown_field:${key}` };
+  }
+  if (r.type !== DAEMON_COMMAND_TYPES.MACHINE_EXEC_LIST) return { ok: false, error: 'invalid_type' };
+  if (typeof r.correlationId !== 'string' || r.correlationId.length < 1 || r.correlationId.length > REMOTE_EXEC_CORRELATION_ID_MAX) {
+    return { ok: false, error: 'invalid_correlationId' };
+  }
+  return { ok: true, value: { correlationId: r.correlationId } };
+}
+
+function validateExecWorkloadSummary(raw: unknown): EnvelopeValidation<ExecWorkloadSummary> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ok: false, error: 'workload_not_an_object' };
+  const r = raw as Record<string, unknown>;
+  for (const key of Object.keys(r)) {
+    if (!EXEC_WORKLOAD_SUMMARY_KEYS.has(key)) return { ok: false, error: `unknown_workload_field:${key}` };
+  }
+  if (typeof r.id !== 'string' || r.id.length < 1 || r.id.length > 128) return { ok: false, error: 'invalid_workload_id' };
+  if (r.unit !== undefined && (typeof r.unit !== 'string' || r.unit.length < 1 || r.unit.length > 128)) {
+    return { ok: false, error: 'invalid_workload_unit' };
+  }
+  if (r.shell !== undefined && (typeof r.shell !== 'string' || r.shell.length < 1 || r.shell.length > 32)) {
+    return { ok: false, error: 'invalid_workload_shell' };
+  }
+  if (typeof r.commandPreview !== 'string' || r.commandPreview.length > 512) {
+    return { ok: false, error: 'invalid_commandPreview' };
+  }
+  if (r.pid !== undefined && (typeof r.pid !== 'number' || !Number.isSafeInteger(r.pid) || r.pid < 1)) {
+    return { ok: false, error: 'invalid_pid' };
+  }
+  if (r.rssBytes !== undefined && (typeof r.rssBytes !== 'number' || !Number.isSafeInteger(r.rssBytes) || r.rssBytes < 0)) {
+    return { ok: false, error: 'invalid_rssBytes' };
+  }
+  if (r.elapsedMs !== undefined && (typeof r.elapsedMs !== 'number' || !Number.isSafeInteger(r.elapsedMs) || r.elapsedMs < 0)) {
+    return { ok: false, error: 'invalid_elapsedMs' };
+  }
+  if (typeof r.state !== 'string' || !(REMOTE_EXEC_WORKLOAD_STATES as readonly string[]).includes(r.state)) {
+    return { ok: false, error: 'invalid_state' };
+  }
+  if (typeof r.tracked !== 'boolean') return { ok: false, error: 'invalid_tracked' };
+  return {
+    ok: true,
+    value: {
+      id: r.id,
+      ...(r.unit !== undefined ? { unit: r.unit } : {}),
+      ...(r.shell !== undefined ? { shell: r.shell } : {}),
+      commandPreview: r.commandPreview,
+      ...(r.pid !== undefined ? { pid: r.pid } : {}),
+      ...(r.rssBytes !== undefined ? { rssBytes: r.rssBytes } : {}),
+      ...(r.elapsedMs !== undefined ? { elapsedMs: r.elapsedMs } : {}),
+      state: r.state as RemoteExecWorkloadState,
+      tracked: r.tracked,
+    },
+  };
+}
+
+export function validateMachineExecListResultFrame(raw: unknown): EnvelopeValidation<MachineExecListResultFrame> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ok: false, error: 'not_an_object' };
+  const r = raw as Record<string, unknown>;
+  for (const key of Object.keys(r)) {
+    if (!MACHINE_EXEC_LIST_RESULT_KEYS.has(key)) return { ok: false, error: `unknown_field:${key}` };
+  }
+  if (r.type !== DAEMON_MSG.MACHINE_EXEC_LIST_RESULT) return { ok: false, error: 'invalid_type' };
+  if (typeof r.correlationId !== 'string' || r.correlationId.length < 1 || r.correlationId.length > REMOTE_EXEC_CORRELATION_ID_MAX) {
+    return { ok: false, error: 'invalid_correlationId' };
+  }
+  if (typeof r.ok !== 'boolean') return { ok: false, error: 'invalid_ok' };
+  if (!Array.isArray(r.workloads) || r.workloads.length > REMOTE_EXEC_LIST_MAX_WORKLOADS) {
+    return { ok: false, error: 'invalid_workloads' };
+  }
+  const workloads: ExecWorkloadSummary[] = [];
+  for (const item of r.workloads) {
+    const v = validateExecWorkloadSummary(item);
+    if (!v.ok) return v;
+    workloads.push(v.value);
+  }
+  const nonNegIntFields = ['liveScopeCount', 'maxLiveScopes', 'sliceMemoryBytes', 'hostTotalRamBytes', 'hostAvailableRamBytes'] as const;
+  for (const field of nonNegIntFields) {
+    const val = r[field];
+    if (val !== undefined && (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0)) {
+      return { ok: false, error: `invalid_${field}` };
+    }
+  }
+  if (r.error !== undefined && (typeof r.error !== 'string' || utf8ByteLength(r.error) > REMOTE_EXEC_MAX_ERROR_BYTES)) {
+    return { ok: false, error: 'invalid_error' };
+  }
+  return {
+    ok: true,
+    value: {
+      correlationId: r.correlationId,
+      ok: r.ok,
+      workloads,
+      ...(r.liveScopeCount !== undefined ? { liveScopeCount: r.liveScopeCount as number } : {}),
+      ...(r.maxLiveScopes !== undefined ? { maxLiveScopes: r.maxLiveScopes as number } : {}),
+      ...(r.sliceMemoryBytes !== undefined ? { sliceMemoryBytes: r.sliceMemoryBytes as number } : {}),
+      ...(r.hostTotalRamBytes !== undefined ? { hostTotalRamBytes: r.hostTotalRamBytes as number } : {}),
+      ...(r.hostAvailableRamBytes !== undefined ? { hostAvailableRamBytes: r.hostAvailableRamBytes as number } : {}),
+      ...(r.error !== undefined ? { error: r.error } : {}),
+    },
+  };
+}
+
+const MACHINE_EXEC_STOP_KEYS = new Set(['type', 'correlationId', 'workload', 'all']);
+const MACHINE_EXEC_STOP_RESULT_KEYS = new Set(['type', 'correlationId', 'ok', 'stopped', 'notFound', 'error']);
+
+export function validateMachineExecStopFrame(raw: unknown): EnvelopeValidation<MachineExecStopFrame> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ok: false, error: 'not_an_object' };
+  const r = raw as Record<string, unknown>;
+  for (const key of Object.keys(r)) {
+    if (!MACHINE_EXEC_STOP_KEYS.has(key)) return { ok: false, error: `unknown_field:${key}` };
+  }
+  if (r.type !== DAEMON_COMMAND_TYPES.MACHINE_EXEC_STOP) return { ok: false, error: 'invalid_type' };
+  if (typeof r.correlationId !== 'string' || r.correlationId.length < 1 || r.correlationId.length > REMOTE_EXEC_CORRELATION_ID_MAX) {
+    return { ok: false, error: 'invalid_correlationId' };
+  }
+  let all: boolean | undefined;
+  if (r.all !== undefined) {
+    if (typeof r.all !== 'boolean') return { ok: false, error: 'invalid_all' };
+    all = r.all;
+  }
+  let workload: string | undefined;
+  if (r.workload !== undefined) {
+    if (typeof r.workload !== 'string' || !isValidExecWorkloadTarget(r.workload)) {
+      return { ok: false, error: 'invalid_workload' };
+    }
+    workload = r.workload;
+  }
+  if (!all && !workload) {
+    return { ok: false, error: 'missing_workload' };
+  }
+  return {
+    ok: true,
+    value: {
+      correlationId: r.correlationId,
+      ...(workload !== undefined ? { workload } : {}),
+      ...(all !== undefined ? { all } : {}),
+    },
+  };
+}
+
+export function validateMachineExecStopResultFrame(raw: unknown): EnvelopeValidation<MachineExecStopResultFrame> {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ok: false, error: 'not_an_object' };
+  const r = raw as Record<string, unknown>;
+  for (const key of Object.keys(r)) {
+    if (!MACHINE_EXEC_STOP_RESULT_KEYS.has(key)) return { ok: false, error: `unknown_field:${key}` };
+  }
+  if (r.type !== DAEMON_MSG.MACHINE_EXEC_STOP_RESULT) return { ok: false, error: 'invalid_type' };
+  if (typeof r.correlationId !== 'string' || r.correlationId.length < 1 || r.correlationId.length > REMOTE_EXEC_CORRELATION_ID_MAX) {
+    return { ok: false, error: 'invalid_correlationId' };
+  }
+  if (typeof r.ok !== 'boolean') return { ok: false, error: 'invalid_ok' };
+  if (!Array.isArray(r.stopped) || r.stopped.length > REMOTE_EXEC_LIST_MAX_WORKLOADS
+    || !r.stopped.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 128)) {
+    return { ok: false, error: 'invalid_stopped' };
+  }
+  if (!Array.isArray(r.notFound) || r.notFound.length > REMOTE_EXEC_LIST_MAX_WORKLOADS
+    || !r.notFound.every((s) => typeof s === 'string' && s.length > 0 && s.length <= 128)) {
+    return { ok: false, error: 'invalid_notFound' };
+  }
+  if (r.error !== undefined && (typeof r.error !== 'string' || utf8ByteLength(r.error) > REMOTE_EXEC_MAX_ERROR_BYTES)) {
+    return { ok: false, error: 'invalid_error' };
+  }
+  return {
+    ok: true,
+    value: {
+      correlationId: r.correlationId,
+      ok: r.ok,
+      stopped: [...r.stopped] as string[],
+      notFound: [...r.notFound] as string[],
+      ...(r.error !== undefined ? { error: r.error } : {}),
+    },
+  };
+}
+
 // ── Direct controlled-node enrollment (Desktop Phase 2B) ───────────────────
 
 export const ENROLL_DIRECT_V2_PATH = '/api/enroll/v2/direct' as const;

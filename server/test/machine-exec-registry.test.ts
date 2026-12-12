@@ -3,6 +3,12 @@ import {
   registerPendingExec,
   resolvePendingExecChunk,
   resolvePendingExec,
+  registerPendingExecList,
+  resolvePendingExecList,
+  cancelPendingExecList,
+  registerPendingExecStop,
+  resolvePendingExecStop,
+  cancelPendingExecStop,
   abandonPriorGenerations,
   abandonAllForTarget,
   cancelPendingExec,
@@ -88,5 +94,34 @@ describe('machine-exec pending registry (10.6)', () => {
     // A different target is untouched.
     expect(resolvePendingExec('srv6', 1, result('corr-F'))).toBe(true);
     await expect(pOther).resolves.toMatchObject({ correlationId: 'corr-F' });
+  });
+
+  it('registers, resolves, cancels, and abandons list/stop pending RPCs bound by (serverId, generation)', async () => {
+    const pList = registerPendingExecList('srv-ctl', 'corr-list-1', 5, 60_000);
+    expect(resolvePendingExecList('other', 5, { correlationId: 'corr-list-1', ok: true, workloads: [] })).toBe(false);
+    expect(resolvePendingExecList('srv-ctl', 6, { correlationId: 'corr-list-1', ok: true, workloads: [] })).toBe(false);
+    expect(resolvePendingExecList('srv-ctl', 5, {
+      correlationId: 'corr-list-1',
+      ok: true,
+      workloads: [{ id: 'w1', commandPreview: 'sleep 10', state: 'running', tracked: true }],
+      liveScopeCount: 1,
+      maxLiveScopes: 16,
+    })).toBe(true);
+    await expect(pList).resolves.toMatchObject({ ok: true, liveScopeCount: 1 });
+
+    const pStop = registerPendingExecStop('srv-ctl', 'corr-stop-1', 5, 60_000);
+    expect(cancelPendingExecStop('corr-stop-1')).toBe(true);
+    await expect(pStop).resolves.toBeNull();
+    expect(cancelPendingExecList('missing')).toBe(false);
+
+    const pOld = registerPendingExecList('srv-ctl', 'corr-list-old', 5, 60_000);
+    const pStopOld = registerPendingExecStop('srv-ctl', 'corr-stop-old', 5, 60_000);
+    expect(abandonPriorGenerations('srv-ctl', 6)).toBe(2);
+    await expect(pOld).resolves.toBeNull();
+    await expect(pStopOld).resolves.toBeNull();
+
+    const pDrop = registerPendingExecStop('srv-ctl', 'corr-stop-drop', 6, 60_000);
+    expect(abandonAllForTarget('srv-ctl')).toBe(1);
+    await expect(pDrop).resolves.toBeNull();
   });
 });
