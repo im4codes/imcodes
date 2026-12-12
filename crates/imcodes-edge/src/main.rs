@@ -1440,6 +1440,7 @@ async fn main() {
         service::ensure_linux_systemd_kill_mode_process();
         service::notify_systemd_ready();
         service::spawn_linux_systemd_watchdog(shutdown_rx.clone());
+        service::spawn_self_rss_watchdog(shutdown_rx.clone());
     }
 
     let cred_shared = Arc::new(tokio::sync::Mutex::new(cred.clone()));

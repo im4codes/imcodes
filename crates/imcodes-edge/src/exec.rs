@@ -272,6 +272,20 @@ const WINDOWS_CMD_BOOTSTRAP_RAW_ARG: &str =
     r#"chcp.com 65001 >nul 2>&1 & cmd.exe /d /s /c "!IMCODES_EDGE_CMD!""#;
 
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
+    build_shell_command_with_scope(
+        shell,
+        command,
+        cwd,
+        crate::service::systemd_transient_scope_config(),
+    )
+}
+
+fn build_shell_command_with_scope(
+    shell: &str,
+    command: &str,
+    cwd: Option<&str>,
+    scope: Option<&crate::service::SystemdTransientScopeConfig>,
+) -> Result<Command, String> {
     if command.contains('\0') {
         return Err("invalid_command".to_string());
     }
@@ -279,24 +293,32 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
         "bash" => {
             #[cfg(windows)]
             {
+                let _ = scope;
                 return Err("unsupported_shell:bash".to_string());
             }
             #[cfg(not(windows))]
             {
-                let mut c = Command::new("bash");
-                c.arg("-c").arg(command);
+                let args = vec!["-c".to_string(), command.to_string()];
+                let (prog, prog_args) =
+                    crate::service::wrap_command_with_systemd_scope(scope, "bash", &args, &[]);
+                let mut c = Command::new(prog);
+                c.args(prog_args);
                 c
             }
         }
         "sh" => {
             #[cfg(windows)]
             {
+                let _ = scope;
                 return Err("unsupported_shell:sh".to_string());
             }
             #[cfg(not(windows))]
             {
-                let mut c = Command::new("sh");
-                c.arg("-c").arg(command);
+                let args = vec!["-c".to_string(), command.to_string()];
+                let (prog, prog_args) =
+                    crate::service::wrap_command_with_systemd_scope(scope, "sh", &args, &[]);
+                let mut c = Command::new(prog);
+                c.args(prog_args);
                 c
             }
         }
@@ -304,6 +326,7 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
             let script = build_powershell_script(command);
             #[cfg(windows)]
             {
+                let _ = scope;
                 let mut c = Command::new("powershell.exe");
                 c.args([
                     "-NoLogo",
@@ -319,24 +342,29 @@ fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<
             }
             #[cfg(not(windows))]
             {
-                let mut c = Command::new("pwsh");
-                c.args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &script,
-                ]);
+                let args = vec![
+                    "-NoLogo".to_string(),
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    script,
+                ];
+                let (prog, prog_args) =
+                    crate::service::wrap_command_with_systemd_scope(scope, "pwsh", &args, &[]);
+                let mut c = Command::new(prog);
+                c.args(prog_args);
                 c
             }
         }
         "cmd" => {
             #[cfg(not(windows))]
             {
+                let _ = scope;
                 return Err("unsupported_shell:cmd".to_string());
             }
             #[cfg(windows)]
             {
+                let _ = scope;
                 if command.trim().is_empty() {
                     return Err("invalid_command".to_string());
                 }
@@ -1808,6 +1836,90 @@ mod tests {
             build_shell_command(default_shell(), "echo ok\0bad", None).unwrap_err(),
             "invalid_command"
         );
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn build_shell_command_wraps_with_systemd_scope_and_isolates_cgroup_and_pgid_kill() {
+        let sys = crate::service::SystemdTransientScopeConfig { is_user: false };
+        let sys_cmd = build_shell_command_with_scope("bash", "echo hi", None, Some(&sys)).unwrap();
+        assert_eq!(sys_cmd.as_std().get_program(), "systemd-run");
+        let sys_args: Vec<String> = sys_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            sys_args,
+            vec!["--scope", "--quiet", "--collect", "--", "bash", "-c", "echo hi"]
+        );
+
+        let usr = crate::service::SystemdTransientScopeConfig { is_user: true };
+        let usr_cmd = build_shell_command_with_scope("sh", "echo hi", None, Some(&usr)).unwrap();
+        assert_eq!(usr_cmd.as_std().get_program(), "systemd-run");
+        let usr_args: Vec<String> = usr_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            usr_args,
+            vec!["--user", "--scope", "--quiet", "--collect", "--", "sh", "-c", "echo hi"]
+        );
+
+        let direct_cmd = build_shell_command_with_scope("sh", "echo hi", None, None).unwrap();
+        assert_eq!(direct_cmd.as_std().get_program(), "sh");
+
+        #[cfg(target_os = "linux")]
+        {
+            let probe_ok = std::process::Command::new("systemd-run")
+                .args(["--user", "--scope", "--quiet", "--collect", "--", "/bin/sh", "-c", ":"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if probe_ok {
+                let parent_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+                let mut cmd = build_shell_command_with_scope(
+                    "sh",
+                    "cat /proc/self/cgroup; sleep 30",
+                    None,
+                    Some(&usr),
+                )
+                .unwrap();
+                let mut child = cmd.spawn().expect("spawn scoped shell");
+                let child_pid = child.id().expect("child pid") as libc::pid_t;
+                let mut stdout = child.stdout.take().unwrap();
+                let mut line = Vec::new();
+                let mut byte = [0u8; 1];
+                while tokio::io::AsyncReadExt::read(&mut stdout, &mut byte)
+                    .await
+                    .unwrap_or(0)
+                    == 1
+                {
+                    line.push(byte[0]);
+                    if byte[0] == b'\n' {
+                        break;
+                    }
+                }
+                let child_cgroup = String::from_utf8_lossy(&line).into_owned();
+                assert!(
+                    child_cgroup.trim_end().ends_with(".scope"),
+                    "expected transient .scope cgroup, got {child_cgroup:?}"
+                );
+                assert_ne!(child_cgroup.trim(), parent_cgroup.trim());
+
+                let rc = unsafe { libc::kill(-child_pid, libc::SIGKILL) };
+                assert_eq!(rc, 0, "kill(-pgid, SIGKILL) failed");
+                let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+                    .await
+                    .expect("killed child exits promptly")
+                    .unwrap();
+                assert!(!status.success());
+            }
+        }
     }
 
     #[cfg(windows)]

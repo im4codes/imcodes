@@ -3897,6 +3897,37 @@ mod platform_pty {
         Ok((master_fd, slave_fd))
     }
 
+    pub(super) fn build_pty_command_spec(
+        shell: &ShellSpec,
+        resolved_target_cwd: Option<&str>,
+        scope: Option<&crate::service::SystemdTransientScopeConfig>,
+    ) -> (String, Vec<String>, bool) {
+        let mut extra_scope_args = Vec::new();
+        let delegate_priv_drop = match (shell.target_user.as_ref(), scope) {
+            (Some(user), Some(cfg)) if !cfg.is_user => {
+                let uid_target = if user.username.is_empty() {
+                    user.uid.to_string()
+                } else {
+                    user.username.clone()
+                };
+                extra_scope_args.push(format!("--uid={uid_target}"));
+                extra_scope_args.push(format!("--gid={}", user.gid));
+                if let Some(dir) = resolved_target_cwd {
+                    extra_scope_args.push(format!("--working-directory={dir}"));
+                }
+                true
+            }
+            _ => false,
+        };
+        let (program, args) = crate::service::wrap_command_with_systemd_scope(
+            scope,
+            &shell.executable,
+            &shell.args,
+            &extra_scope_args,
+        );
+        (program, args, delegate_priv_drop)
+    }
+
     pub fn spawn(
         shell: &ShellSpec,
         cwd: Option<&str>,
@@ -3913,6 +3944,24 @@ mod platform_pty {
         rows: u16,
         force_pre_exec_chdir: bool,
     ) -> Result<SpawnedPty, (&'static str, String)> {
+        spawn_inner_with_scope(
+            shell,
+            cwd,
+            cols,
+            rows,
+            force_pre_exec_chdir,
+            crate::service::systemd_transient_scope_config(),
+        )
+    }
+
+    pub(super) fn spawn_inner_with_scope(
+        shell: &ShellSpec,
+        cwd: Option<&str>,
+        cols: u16,
+        rows: u16,
+        force_pre_exec_chdir: bool,
+        scope: Option<&crate::service::SystemdTransientScopeConfig>,
+    ) -> Result<SpawnedPty, (&'static str, String)> {
         let ws = libc::winsize {
             ws_row: rows,
             ws_col: cols,
@@ -3928,14 +3977,25 @@ mod platform_pty {
             .try_clone()
             .map_err(|e| ("spawn_failed", format!("dup master writer failed: {e}")))?;
 
-        let mut cmd = Command::new(&shell.executable);
-        cmd.args(&shell.args);
-        let pre_exec_cwd = if let Some(ref user) = shell.target_user {
-            let resolved_dir = super::resolve_target_user_cwd(cwd.map(str::to_string), user)?;
-            let c_dir = std::ffi::CString::new(resolved_dir).map_err(|_| {
-                ("spawn_failed", "invalid working directory".to_string())
-            })?;
-            Some(c_dir)
+        let resolved_target_cwd = if let Some(ref user) = shell.target_user {
+            Some(super::resolve_target_user_cwd(cwd.map(str::to_string), user)?)
+        } else {
+            None
+        };
+        let (effective_prog, effective_args, delegate_priv_drop) =
+            build_pty_command_spec(shell, resolved_target_cwd.as_deref(), scope);
+
+        let mut cmd = Command::new(&effective_prog);
+        cmd.args(&effective_args);
+        let pre_exec_cwd = if let Some(resolved_dir) = resolved_target_cwd {
+            if delegate_priv_drop {
+                None
+            } else {
+                let c_dir = std::ffi::CString::new(resolved_dir).map_err(|_| {
+                    ("spawn_failed", "invalid working directory".to_string())
+                })?;
+                Some(c_dir)
+            }
         } else if force_pre_exec_chdir {
             match cwd {
                 Some(dir) => Some(
@@ -3958,11 +4018,19 @@ mod platform_pty {
         if std::env::var_os("LANG").is_none() {
             cmd.env("LANG", "C.UTF-8");
         }
+        let fchown_ids = shell
+            .target_user
+            .as_ref()
+            .map(|user| (user.uid, user.gid));
         let drop_privs = if let Some(ref user) = shell.target_user {
             for (k, v) in super::build_target_user_env(user, &shell.executable) {
                 cmd.env(k, v);
             }
-            Some((user.uid, user.gid, user.supplementary_gids.clone()))
+            if delegate_priv_drop {
+                None
+            } else {
+                Some((user.uid, user.gid, user.supplementary_gids.clone()))
+            }
         } else {
             None
         };
@@ -3973,8 +4041,8 @@ mod platform_pty {
         let slave_fd_num = slave_fd.as_raw_fd();
         unsafe {
             cmd.pre_exec(move || {
-                if let Some((uid, gid, _)) = drop_privs.as_ref() {
-                    if libc::fchown(slave_fd_num, *uid, *gid) == -1 {
+                if let Some((uid, gid)) = fchown_ids {
+                    if libc::fchown(slave_fd_num, uid, gid) == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
                 }
@@ -7789,5 +7857,119 @@ mod tests {
         .await
         .expect("live PTY output continued cleanly after epoch 1 supersession");
 
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pty_spawn_wraps_with_transient_systemd_scope_and_preserves_tty_and_priv_drop() {
+        let plain_shell = ShellSpec {
+            executable: "/bin/sh".to_string(),
+            args: vec!["-l".to_string()],
+            label: "sh".to_string(),
+            env: Vec::new(),
+            target_user: None,
+        };
+        let sys_scope = crate::service::SystemdTransientScopeConfig { is_user: false };
+        let user_scope = crate::service::SystemdTransientScopeConfig { is_user: true };
+
+        assert_eq!(
+            platform_pty::build_pty_command_spec(&plain_shell, None, None),
+            ("/bin/sh".to_string(), vec!["-l".to_string()], false)
+        );
+        assert_eq!(
+            platform_pty::build_pty_command_spec(&plain_shell, None, Some(&user_scope)),
+            (
+                "systemd-run".to_string(),
+                vec![
+                    "--user".to_string(),
+                    "--scope".to_string(),
+                    "--quiet".to_string(),
+                    "--collect".to_string(),
+                    "--".to_string(),
+                    "/bin/sh".to_string(),
+                    "-l".to_string(),
+                ],
+                false,
+            )
+        );
+
+        let target_user = UnixTargetUser {
+            uid: 1000,
+            gid: 1000,
+            username: "op".to_string(),
+            home_dir: "/home/op".to_string(),
+            supplementary_gids: vec![1000],
+            login_shell: "/bin/sh".to_string(),
+        };
+        let target_shell = ShellSpec {
+            target_user: Some(target_user),
+            ..plain_shell.clone()
+        };
+        assert_eq!(
+            platform_pty::build_pty_command_spec(&target_shell, Some("/home/op"), Some(&sys_scope)),
+            (
+                "systemd-run".to_string(),
+                vec![
+                    "--scope".to_string(),
+                    "--quiet".to_string(),
+                    "--collect".to_string(),
+                    "--uid=op".to_string(),
+                    "--gid=1000".to_string(),
+                    "--working-directory=/home/op".to_string(),
+                    "--".to_string(),
+                    "/bin/sh".to_string(),
+                    "-l".to_string(),
+                ],
+                true,
+            )
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let probe_ok = std::process::Command::new("systemd-run")
+                .args(["--user", "--scope", "--quiet", "--collect", "--", "/bin/sh", "-c", ":"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if probe_ok {
+                let parent_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+                let scoped_shell = ShellSpec {
+                    executable: "/bin/sh".to_string(),
+                    args: vec!["-c".to_string(), "tty; cat /proc/self/cgroup".to_string()],
+                    label: "sh".to_string(),
+                    env: Vec::new(),
+                    target_user: None,
+                };
+                let mut spawned = platform_pty::spawn_inner_with_scope(
+                    &scoped_shell,
+                    None,
+                    80,
+                    24,
+                    false,
+                    Some(&user_scope),
+                )
+                .expect("spawn scoped PTY");
+                let mut reader = spawned.reader.take().unwrap();
+                let mut waiter = spawned.waiter.take().unwrap();
+                let (output, status) = tokio::task::spawn_blocking(move || {
+                    let mut buf = Vec::new();
+                    let _ = reader.read_to_end(&mut buf);
+                    let exit = waiter.wait();
+                    (String::from_utf8_lossy(&buf).into_owned(), exit)
+                })
+                .await
+                .unwrap();
+                assert_eq!(status.exit_code, Some(0), "pty output: {output:?}");
+                assert!(output.contains("/dev/pts/"), "expected TIOCSCTTY tty: {output:?}");
+                assert!(
+                    output.contains(".scope"),
+                    "expected transient .scope cgroup in PTY output: {output:?}"
+                );
+                assert_ne!(output.trim(), parent_cgroup.trim());
+            }
+        }
     }
 }

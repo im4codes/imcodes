@@ -56,9 +56,8 @@ WatchdogSec=180\n\
 NotifyAccess=all\n\
 KillMode=process\n\
 MemoryAccounting=yes\n\
-MemoryHigh=1G\n\
 MemoryMax=2G\n\
-TasksMax=512\n\
+TasksMax=2048\n\
 OOMPolicy=continue\n\
 \n\
 [Install]\n\
@@ -235,6 +234,289 @@ pub fn spawn_linux_systemd_watchdog(mut shutdown_rx: tokio::sync::watch::Receive
     let _ = &mut shutdown_rx;
 }
 
+pub const SELF_RSS_MAX_PERCENT: u64 = 30;
+pub const SELF_RSS_MAX_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const SELF_RSS_MIN_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
+pub const SELF_RSS_CONSECUTIVE_BREACH_THRESHOLD: u8 = 2;
+pub const SELF_RSS_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+pub const SELF_RSS_EXIT_CODE: i32 = 42;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelfRssCheckDecision {
+    Ok,
+    WarnBreach {
+        consecutive: u8,
+        rss_bytes: u64,
+        limit_bytes: u64,
+    },
+    RestartRequired {
+        consecutive: u8,
+        rss_bytes: u64,
+        limit_bytes: u64,
+    },
+}
+
+pub fn compute_self_rss_limit_bytes(host_total_ram_bytes: u64) -> Option<u64> {
+    if host_total_ram_bytes == 0 {
+        return None;
+    }
+    let pct_bytes = ((host_total_ram_bytes as u128 * SELF_RSS_MAX_PERCENT as u128) / 100)
+        .min(u64::MAX as u128) as u64;
+    Some(
+        pct_bytes
+            .min(SELF_RSS_MAX_CAP_BYTES)
+            .max(SELF_RSS_MIN_LIMIT_BYTES),
+    )
+}
+
+#[derive(Debug, Default)]
+pub struct SelfRssGuardState {
+    consecutive_breaches: u8,
+}
+
+impl SelfRssGuardState {
+    pub fn new() -> Self {
+        Self {
+            consecutive_breaches: 0,
+        }
+    }
+
+    pub fn consecutive_breaches(&self) -> u8 {
+        self.consecutive_breaches
+    }
+
+    pub fn evaluate(
+        &mut self,
+        rss_bytes: Option<u64>,
+        host_total_ram_bytes: Option<u64>,
+    ) -> SelfRssCheckDecision {
+        let (Some(rss), Some(total_ram)) = (rss_bytes, host_total_ram_bytes) else {
+            self.consecutive_breaches = 0;
+            return SelfRssCheckDecision::Ok;
+        };
+        let Some(limit) = compute_self_rss_limit_bytes(total_ram) else {
+            self.consecutive_breaches = 0;
+            return SelfRssCheckDecision::Ok;
+        };
+        if rss > limit {
+            self.consecutive_breaches = self.consecutive_breaches.saturating_add(1);
+            if self.consecutive_breaches >= SELF_RSS_CONSECUTIVE_BREACH_THRESHOLD {
+                SelfRssCheckDecision::RestartRequired {
+                    consecutive: self.consecutive_breaches,
+                    rss_bytes: rss,
+                    limit_bytes: limit,
+                }
+            } else {
+                SelfRssCheckDecision::WarnBreach {
+                    consecutive: self.consecutive_breaches,
+                    rss_bytes: rss,
+                    limit_bytes: limit,
+                }
+            }
+        } else {
+            self.consecutive_breaches = 0;
+            SelfRssCheckDecision::Ok
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_statm_resident_bytes(content: &str, page_size: u64) -> Option<u64> {
+    if page_size == 0 {
+        return None;
+    }
+    let resident_pages: u64 = content.split_whitespace().nth(1)?.parse().ok()?;
+    resident_pages.checked_mul(page_size)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_meminfo_total_bytes(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+        return kb.checked_mul(1024).filter(|&b| b > 0);
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_self_rss_bytes() -> Option<u64> {
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return None;
+    }
+    let statm = fs::read_to_string("/proc/self/statm").ok()?;
+    parse_proc_statm_resident_bytes(&statm, page_size as u64)
+}
+
+#[cfg(target_os = "linux")]
+pub fn read_host_total_ram_bytes() -> Option<u64> {
+    let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+    parse_proc_meminfo_total_bytes(&meminfo)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(deprecated)]
+pub fn read_self_rss_bytes() -> Option<u64> {
+    let mut info: libc::mach_task_basic_info = unsafe { std::mem::zeroed() };
+    let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+    let kr = unsafe {
+        libc::task_info(
+            libc::mach_task_self(),
+            libc::MACH_TASK_BASIC_INFO,
+            (&mut info as *mut libc::mach_task_basic_info).cast::<libc::integer_t>(),
+            &mut count,
+        )
+    };
+    if kr == libc::KERN_SUCCESS {
+        let rss = unsafe { std::ptr::addr_of!(info.resident_size).read_unaligned() };
+        Some(rss)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_host_total_ram_bytes() -> Option<u64> {
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    let ret = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut memsize as *mut u64).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ret == 0 && len == std::mem::size_of::<u64>() && memsize > 0 {
+        Some(memsize)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_self_rss_bytes() -> Option<u64> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+    let cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    counters.cb = cb;
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) };
+    if ok != 0 {
+        Some(counters.working_set_size as u64)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn read_host_total_ram_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
+    status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ull_total_phys > 0 {
+        Some(status.ull_total_phys)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn read_self_rss_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub fn read_host_total_ram_bytes() -> Option<u64> {
+    None
+}
+
+/// Periodically checks ONLY the `imcodes-edge` daemon's own RSS against
+/// `min(2 GiB, 30% of host RAM)` (with a 64 MiB floor). Two consecutive breaches exit cleanly
+/// with `SELF_RSS_EXIT_CODE` so the service manager restarts the daemon without throttling or
+/// killing isolated user child workloads.
+pub fn spawn_self_rss_watchdog(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        let mut guard = SelfRssGuardState::new();
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(SELF_RSS_CHECK_INTERVAL) => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    match guard.evaluate(read_self_rss_bytes(), read_host_total_ram_bytes()) {
+                        SelfRssCheckDecision::Ok => {}
+                        SelfRssCheckDecision::WarnBreach { consecutive, rss_bytes, limit_bytes } => {
+                            eprintln!(
+                                "imcodes-edge: warning: self RSS {} MiB exceeds min(2 GiB, 30%) threshold ({} MiB) (breach {}/{})",
+                                rss_bytes / (1024 * 1024),
+                                limit_bytes / (1024 * 1024),
+                                consecutive,
+                                SELF_RSS_CONSECUTIVE_BREACH_THRESHOLD,
+                            );
+                        }
+                        SelfRssCheckDecision::RestartRequired { consecutive, rss_bytes, limit_bytes } => {
+                            eprintln!(
+                                "imcodes-edge: self RSS {} MiB exceeded min(2 GiB, 30%) threshold ({} MiB) for {} consecutive checks — exiting for service restart",
+                                rss_bytes / (1024 * 1024),
+                                limit_bytes / (1024 * 1024),
+                                consecutive,
+                            );
+                            std::process::exit(SELF_RSS_EXIT_CODE);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
 pub fn is_running_under_linux_systemd() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -246,12 +528,104 @@ pub fn is_running_under_linux_systemd() -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemdTransientScopeConfig {
+    pub is_user: bool,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub const ENV_DISABLE_SYSTEMD_SCOPE: &str = "IMCODES_EDGE_DISABLE_SYSTEMD_SCOPE";
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn systemd_transient_scope_args(is_user: bool) -> Vec<String> {
+    let mut args = Vec::with_capacity(4);
+    if is_user {
+        args.push("--user".to_string());
+    }
+    args.extend([
+        "--scope".to_string(),
+        "--quiet".to_string(),
+        "--collect".to_string(),
+    ]);
+    args
+}
+
+/// Wraps `(program, args)` in `systemd-run [--user] --scope --quiet --collect [extra...] -- <program> <args...>`
+/// so Linux child workloads run in an independent transient `.scope` outside the daemon cgroup.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn wrap_command_with_systemd_scope(
+    scope: Option<&SystemdTransientScopeConfig>,
+    program: &str,
+    args: &[String],
+    extra_scope_args: &[String],
+) -> (String, Vec<String>) {
+    let Some(cfg) = scope else {
+        return (program.to_string(), args.to_vec());
+    };
+    let mut out_args = systemd_transient_scope_args(cfg.is_user);
+    out_args.extend(extra_scope_args.iter().cloned());
+    out_args.push("--".to_string());
+    out_args.push(program.to_string());
+    out_args.extend(args.iter().cloned());
+    ("systemd-run".to_string(), out_args)
+}
+
+#[cfg(target_os = "linux")]
+fn probe_systemd_transient_scope_with<F>(
+    unit_info: Option<(String, bool)>,
+    disable_env: bool,
+    probe_runner: F,
+) -> Option<SystemdTransientScopeConfig>
+where
+    F: FnOnce(bool) -> bool,
+{
+    if disable_env {
+        return None;
+    }
+    let (_unit_name, is_user) = unit_info?;
+    if probe_runner(is_user) {
+        Some(SystemdTransientScopeConfig { is_user })
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScopeConfig> {
+    static CONFIG: std::sync::OnceLock<Option<SystemdTransientScopeConfig>> =
+        std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let disable = std::env::var_os(ENV_DISABLE_SYSTEMD_SCOPE)
+                .is_some_and(|v| v == "1");
+            probe_systemd_transient_scope_with(
+                current_systemd_main_pid_unit(),
+                disable,
+                |is_user| {
+                    let mut cmd = std::process::Command::new("systemd-run");
+                    cmd.args(systemd_transient_scope_args(is_user))
+                        .args(["--", "/bin/sh", "-c", ":"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null());
+                    cmd.status().map(|s| s.success()).unwrap_or(false)
+                },
+            )
+        })
+        .as_ref()
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScopeConfig> {
+    None
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const SYSTEMD_HARDENING_DEFAULTS: &[(&str, &str)] = &[
     ("MemoryAccounting", "MemoryAccounting=yes"),
-    ("MemoryHigh", "MemoryHigh=1G"),
     ("MemoryMax", "MemoryMax=2G"),
-    ("TasksMax", "TasksMax=512"),
+    ("TasksMax", "TasksMax=2048"),
     ("OOMPolicy", "OOMPolicy=continue"),
 ];
 
@@ -318,7 +692,10 @@ fn patch_systemd_unit_with_ownership(unit_content: &str, verified_owned: bool) -
     let mut service_end_idx = None;
     let mut kill_mode_idx = None;
     let mut kill_mode_is_process = false;
-    let mut seen_hardening = [false; 5];
+    let mut seen_hardening = [false; 4];
+    let mut remove_indices: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let mut replacements: Vec<(usize, String)> = Vec::new();
+    let mut changed = false;
 
     for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
@@ -339,18 +716,30 @@ fn patch_systemd_unit_with_ownership(unit_content: &str, verified_owned: bool) -
             }
             if let Some((key, val)) = trimmed.split_once('=') {
                 let k = key.trim();
+                let v = val.trim();
                 if k.eq_ignore_ascii_case("KillMode") {
                     kill_mode_idx = Some(idx);
-                    kill_mode_is_process = val.trim().eq_ignore_ascii_case("process");
+                    kill_mode_is_process = v.eq_ignore_ascii_case("process");
+                } else if k.eq_ignore_ascii_case("MemoryHigh") && v.eq_ignore_ascii_case("1G") {
+                    remove_indices.insert(idx);
+                    changed = true;
                 } else {
                     for (slot, (directive_key, _)) in SYSTEMD_HARDENING_DEFAULTS.iter().enumerate() {
                         if k.eq_ignore_ascii_case(directive_key) {
                             seen_hardening[slot] = true;
+                            if k.eq_ignore_ascii_case("TasksMax") && v == "512" {
+                                replacements.push((idx, "TasksMax=2048".to_string()));
+                                changed = true;
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    for (idx, replacement) in replacements {
+        lines[idx] = replacement;
     }
 
     if !service_seen {
@@ -363,7 +752,7 @@ fn patch_systemd_unit_with_ownership(unit_content: &str, verified_owned: bool) -
         .filter_map(|(slot, (_, line))| (!seen_hardening[slot]).then(|| (*line).to_string()))
         .collect();
 
-    if kill_mode_is_process && missing_hardening.is_empty() {
+    if !changed && kill_mode_is_process && missing_hardening.is_empty() {
         return None;
     }
 
@@ -384,6 +773,12 @@ fn patch_systemd_unit_with_ownership(unit_content: &str, verified_owned: bool) -
             back -= 1;
         }
         lines.splice(back..back, insertions);
+    }
+
+    // All indices in remove_indices precede `back`, so removing in reverse order
+    // after splicing keeps every insertion untouched.
+    for idx in remove_indices.into_iter().rev() {
+        lines.remove(idx);
     }
 
     let mut out = lines.join("\n");
@@ -1350,9 +1745,9 @@ mod tests {
         assert!(unit.contains("Description=IM.codes Agent\n"));
         assert!(unit.contains("KillMode=process\n"));
         assert!(unit.contains("MemoryAccounting=yes\n"));
-        assert!(unit.contains("MemoryHigh=1G\n"));
+        assert!(!unit.contains("MemoryHigh="));
         assert!(unit.contains("MemoryMax=2G\n"));
-        assert!(unit.contains("TasksMax=512\n"));
+        assert!(unit.contains("TasksMax=2048\n"));
         assert!(unit.contains("OOMPolicy=continue\n"));
         assert!(patch_systemd_unit_kill_mode_process(&unit).is_none());
 
@@ -1360,23 +1755,36 @@ mod tests {
         let patched = patch_systemd_unit_kill_mode_process(legacy).expect("legacy unit patched");
         assert!(patched.contains("KillMode=process\n"));
         assert!(patched.contains("MemoryAccounting=yes\n"));
-        assert!(patched.contains("MemoryHigh=1G\n"));
+        assert!(!patched.contains("MemoryHigh="));
         assert!(patched.contains("MemoryMax=2G\n"));
-        assert!(patched.contains("TasksMax=512\n"));
+        assert!(patched.contains("TasksMax=2048\n"));
         assert!(patched.contains("OOMPolicy=continue\n"));
         assert!(patched.contains("\n[Install]\n"));
         assert!(patch_systemd_unit_kill_mode_process(&patched).is_none());
 
+        // Migrates previously auto-injected MemoryHigh=1G / TasksMax=512 while preserving MemoryMax=2G
+        // and operator-customized directives.
+        let previously_hardened = "[Unit]\nDescription=IM.codes Agent\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/imcodes-edge --headless --credential /c --state-dir /s\nKillMode=process\nMemoryAccounting=yes\nMemoryHigh=1G\nMemoryMax=2G\nTasksMax=512\nOOMPolicy=continue\n\n[Install]\nWantedBy=multi-user.target\n";
+        let migrated = patch_systemd_unit_kill_mode_process(previously_hardened)
+            .expect("legacy cgroup limits migrated");
+        assert!(!migrated.contains("MemoryHigh="));
+        assert!(migrated.contains("MemoryMax=2G\n"));
+        assert!(migrated.contains("TasksMax=2048\n"));
+        assert!(!migrated.contains("TasksMax=512\n"));
+        assert!(migrated.contains("MemoryAccounting=yes\n"));
+        assert!(migrated.contains("OOMPolicy=continue\n"));
+        assert!(patch_systemd_unit_kill_mode_process(&migrated).is_none());
+
         // Preserves operator-customized hardening overrides on Description=IM.codes Agent units
-        let customized = "[Unit]\nDescription=IM.codes Agent\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/imcodes-edge --headless --credential /c --state-dir /s\nKillMode=process\nMemoryMax=4G\nTasksMax=1024\n\n[Install]\nWantedBy=multi-user.target\n";
+        let customized = "[Unit]\nDescription=IM.codes Agent\n\n[Service]\nType=simple\nExecStart=/usr/local/bin/imcodes-edge --headless --credential /c --state-dir /s\nKillMode=process\nMemoryHigh=3G\nMemoryMax=4G\nTasksMax=1024\n\n[Install]\nWantedBy=multi-user.target\n";
         let patched_custom =
             patch_systemd_unit_kill_mode_process(customized).expect("missing hardening directives appended");
+        assert!(patched_custom.contains("MemoryHigh=3G\n"));
         assert!(patched_custom.contains("MemoryMax=4G\n"));
         assert!(patched_custom.contains("TasksMax=1024\n"));
         assert!(!patched_custom.contains("MemoryMax=2G\n"));
         assert!(!patched_custom.contains("TasksMax=512\n"));
         assert!(patched_custom.contains("MemoryAccounting=yes\n"));
-        assert!(patched_custom.contains("MemoryHigh=1G\n"));
         assert!(patched_custom.contains("OOMPolicy=continue\n"));
         assert!(patch_systemd_unit_kill_mode_process(&patched_custom).is_none());
 
@@ -1473,7 +1881,9 @@ mod tests {
         assert_eq!(installed, svc_dir.join("edge-ctl.service"));
         let content = fs::read_to_string(&installed).unwrap();
         assert!(content.contains("Description=IM.codes Agent\n"));
+        assert!(!content.contains("MemoryHigh="));
         assert!(content.contains("MemoryMax=2G\n"));
+        assert!(content.contains("TasksMax=2048\n"));
         // register_with_os=false must not invoke systemctl or remove legacy units
         assert!(legacy_path.exists());
         let _ = fs::remove_dir_all(&dir);
@@ -1639,10 +2049,10 @@ exit 0
         let hardened = fs::read_to_string(&unit_file).unwrap();
         assert!(hardened.contains("KillMode=process\n"));
         assert!(hardened.contains("MemoryAccounting=yes\n"));
-        assert!(hardened.contains("MemoryHigh=1G\n"));
+        assert!(!hardened.contains("MemoryHigh="));
         assert!(hardened.contains("MemoryMax=4G\n"));
         assert!(!hardened.contains("MemoryMax=2G\n"));
-        assert!(hardened.contains("TasksMax=512\n"));
+        assert!(hardened.contains("TasksMax=2048\n"));
         assert!(hardened.contains("OOMPolicy=continue\n"));
         let log_text = fs::read_to_string(&log).unwrap();
         assert!(log_text.contains("show -p FragmentPath --value custom-edge-ctl.service"));
@@ -1997,5 +2407,175 @@ exit 0
         assert_eq!(restarts, 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_scope_wrapper_adds_systemd_run_flags_and_preserves_none_fallback() {
+        let orig_args = vec!["-c".to_string(), "echo ok".to_string()];
+        assert_eq!(
+            wrap_command_with_systemd_scope(None, "bash", &orig_args, &[]),
+            ("bash".to_string(), orig_args.clone())
+        );
+
+        assert_eq!(
+            wrap_command_with_systemd_scope(
+                Some(&SystemdTransientScopeConfig { is_user: false }),
+                "bash",
+                &orig_args,
+                &[],
+            ),
+            (
+                "systemd-run".to_string(),
+                vec![
+                    "--scope".to_string(),
+                    "--quiet".to_string(),
+                    "--collect".to_string(),
+                    "--".to_string(),
+                    "bash".to_string(),
+                    "-c".to_string(),
+                    "echo ok".to_string(),
+                ],
+            )
+        );
+
+        assert_eq!(
+            wrap_command_with_systemd_scope(
+                Some(&SystemdTransientScopeConfig { is_user: true }),
+                "/bin/sh",
+                &orig_args,
+                &["--uid=1000".to_string(), "--gid=1000".to_string()],
+            ),
+            (
+                "systemd-run".to_string(),
+                vec![
+                    "--user".to_string(),
+                    "--scope".to_string(),
+                    "--quiet".to_string(),
+                    "--collect".to_string(),
+                    "--uid=1000".to_string(),
+                    "--gid=1000".to_string(),
+                    "--".to_string(),
+                    "/bin/sh".to_string(),
+                    "-c".to_string(),
+                    "echo ok".to_string(),
+                ],
+            )
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                probe_systemd_transient_scope_with(None, false, |_| unreachable!()),
+                None
+            );
+            assert_eq!(
+                probe_systemd_transient_scope_with(
+                    Some(("edge-ctl.service".to_string(), false)),
+                    true,
+                    |_| unreachable!(),
+                ),
+                None
+            );
+            assert_eq!(
+                probe_systemd_transient_scope_with(
+                    Some(("edge-ctl.service".to_string(), false)),
+                    false,
+                    |_| false,
+                ),
+                None
+            );
+            assert_eq!(
+                probe_systemd_transient_scope_with(
+                    Some(("edge-ctl.service".to_string(), true)),
+                    false,
+                    |is_user| is_user,
+                ),
+                Some(SystemdTransientScopeConfig { is_user: true })
+            );
+        }
+    }
+
+    #[test]
+    fn self_rss_guard_evaluates_min_2gb_30pct_threshold_blip_reset_consecutive_and_failsafe() {
+        let host_100mb = 100 * 1024 * 1024_u64;
+        let host_2gb = 2 * 1024 * 1024 * 1024_u64;
+        let expected_2gb_30pct = (host_2gb * 30) / 100;
+        let host_10gb = 10 * 1024 * 1024 * 1024_u64;
+        let host_157gb = 157 * 1024 * 1024 * 1024_u64;
+        assert_eq!(compute_self_rss_limit_bytes(0), None);
+        // Tiny host clamps at 64 MiB floor.
+        assert_eq!(compute_self_rss_limit_bytes(host_100mb), Some(SELF_RSS_MIN_LIMIT_BYTES));
+        // Small host uses 30% of host RAM.
+        assert_eq!(compute_self_rss_limit_bytes(host_2gb), Some(expected_2gb_30pct));
+        // Large hosts cap at 2 GiB even when 30% is larger.
+        assert_eq!(compute_self_rss_limit_bytes(host_10gb), Some(SELF_RSS_MAX_CAP_BYTES));
+        assert_eq!(compute_self_rss_limit_bytes(host_157gb), Some(SELF_RSS_MAX_CAP_BYTES));
+
+        let expected_limit = SELF_RSS_MAX_CAP_BYTES;
+        let mut guard = SelfRssGuardState::new();
+        // Unavailable or zero metrics never trigger restart and reset prior streak.
+        assert_eq!(guard.evaluate(None, Some(host_10gb)), SelfRssCheckDecision::Ok);
+        assert_eq!(guard.evaluate(Some(expected_limit + 1), None), SelfRssCheckDecision::Ok);
+        assert_eq!(guard.evaluate(Some(expected_limit + 1), Some(0)), SelfRssCheckDecision::Ok);
+
+        // At or below limit stays Ok.
+        assert_eq!(guard.evaluate(Some(expected_limit), Some(host_10gb)), SelfRssCheckDecision::Ok);
+        assert_eq!(guard.consecutive_breaches(), 0);
+
+        // Single spike over limit warns; drop below resets counter.
+        assert_eq!(
+            guard.evaluate(Some(expected_limit + 1024), Some(host_10gb)),
+            SelfRssCheckDecision::WarnBreach {
+                consecutive: 1,
+                rss_bytes: expected_limit + 1024,
+                limit_bytes: expected_limit,
+            }
+        );
+        assert_eq!(guard.consecutive_breaches(), 1);
+        assert_eq!(
+            guard.evaluate(Some(expected_limit - 1024), Some(host_10gb)),
+            SelfRssCheckDecision::Ok
+        );
+        assert_eq!(guard.consecutive_breaches(), 0);
+
+        // Two consecutive breaches trigger RestartRequired.
+        assert_eq!(
+            guard.evaluate(Some(expected_limit + 4096), Some(host_10gb)),
+            SelfRssCheckDecision::WarnBreach {
+                consecutive: 1,
+                rss_bytes: expected_limit + 4096,
+                limit_bytes: expected_limit,
+            }
+        );
+        assert_eq!(
+            guard.evaluate(Some(expected_limit + 8192), Some(host_10gb)),
+            SelfRssCheckDecision::RestartRequired {
+                consecutive: 2,
+                rss_bytes: expected_limit + 8192,
+                limit_bytes: expected_limit,
+            }
+        );
+    }
+
+    #[test]
+    fn self_rss_and_host_ram_parsers_and_live_host_probe() {
+        assert_eq!(
+            parse_proc_statm_resident_bytes("10000 2500 1000 10 0 200 0\n", 4096),
+            Some(2500 * 4096)
+        );
+        assert_eq!(parse_proc_statm_resident_bytes("bad", 4096), None);
+        assert_eq!(parse_proc_statm_resident_bytes("1 2 3", 0), None);
+
+        assert_eq!(
+            parse_proc_meminfo_total_bytes("MemTotal:       16384000 kB\nMemFree: 100 kB\n"),
+            Some(16384000 * 1024)
+        );
+        assert_eq!(parse_proc_meminfo_total_bytes("MemFree: 100 kB\n"), None);
+        assert_eq!(parse_proc_meminfo_total_bytes("MemTotal: 0 kB\n"), None);
+
+        let rss = read_self_rss_bytes().expect("live self RSS readable on supported OS");
+        let ram = read_host_total_ram_bytes().expect("live host total RAM readable on supported OS");
+        assert!(rss > 0);
+        assert!(ram > rss);
     }
 }
