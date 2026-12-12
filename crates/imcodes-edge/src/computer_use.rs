@@ -984,6 +984,17 @@ fn parse_x11_display_number(raw: &str) -> Option<u32> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+fn parse_run_user_runtime_dir_uid(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed.strip_prefix("/run/user/")?;
+    if rest.is_empty() || rest.contains('/') {
+        return None;
+    }
+    rest.parse::<u32>().ok()
+}
+
+#[cfg(any(target_os = "linux", test))]
 #[allow(clippy::too_many_arguments, dead_code)]
 fn resolve_linux_desktop_session_with<FLookupUid, FLookupName, FHostUser>(
     is_root: bool,
@@ -992,6 +1003,7 @@ fn resolve_linux_desktop_session_with<FLookupUid, FLookupName, FHostUser>(
     allow_headless_unprivileged: bool,
     env_display: Option<&str>,
     env_wayland: Option<&str>,
+    env_xdg_runtime_dir: Option<&str>,
     managed_display: Option<u32>,
     x11_sockets: &[LinuxX11SocketInfo],
     run_user_sessions: &[LinuxRunUserSessionInfo],
@@ -1080,13 +1092,68 @@ where
         return Ok(session_for_uid_and_x11(prof, Some(format!(":{num}"))));
     }
 
-    // 2. Explicit WAYLAND_DISPLAY in environment: MUST match a /run/user/<uid>/<wayland> socket.
+    // 2. Explicit WAYLAND_DISPLAY in environment: disambiguate identically named sockets via
+    // XDG_RUNTIME_DIR (or absolute path) first, then unique match, then explicit bound_user;
+    // fail closed whenever multiple non-root sessions match without trusted disambiguation.
     if let Some(raw_wl) = env_wayland_clean {
-        let Some(sess) = run_user_sessions.iter().find(|s| {
-            s.uid > 0
-                && s.uid < 65534
-                && s.wayland_sockets.iter().any(|ws| ws == raw_wl)
-        }) else {
+        let path_wl = Path::new(raw_wl);
+        let (wl_socket_name, wl_path_uid) = if path_wl.is_absolute() {
+            let parent_uid = path_wl
+                .parent()
+                .and_then(|p| p.to_str())
+                .and_then(parse_run_user_runtime_dir_uid);
+            let Some(name) = path_wl.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty())
+            else {
+                return Err("linux_no_active_desktop_user");
+            };
+            (name, parent_uid)
+        } else {
+            (raw_wl, None)
+        };
+        let env_xdg_uid = env_xdg_runtime_dir
+            .and_then(parse_run_user_runtime_dir_uid)
+            .filter(|&uid| uid > 0 && uid < 65534);
+        if let Some(raw_xdg) = env_xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            // If XDG_RUNTIME_DIR explicitly points to an invalid or non-user directory, ignore
+            // root's `/run/user/0` only? Wait: if root daemon set XDG_RUNTIME_DIR=/run/user/0,
+            // it identifies root, not another user; any non-matching non-root uid must fail closed.
+            if let Some(u) = parse_run_user_runtime_dir_uid(raw_xdg) {
+                if u > 0 && env_xdg_uid.is_none() {
+                    return Err("linux_no_active_desktop_user");
+                }
+            } else if wl_path_uid.is_none() {
+                return Err("linux_no_active_desktop_user");
+            }
+        }
+        let target_uid_hint = match (wl_path_uid, env_xdg_uid) {
+            (Some(a), Some(b)) if a != b => return Err("linux_no_active_desktop_user"),
+            (Some(a), _) => Some(a),
+            (None, b) => b,
+        };
+
+        let matches: Vec<&LinuxRunUserSessionInfo> = run_user_sessions
+            .iter()
+            .filter(|s| {
+                s.uid > 0
+                    && s.uid < 65534
+                    && s.wayland_sockets.iter().any(|ws| ws == wl_socket_name)
+            })
+            .collect();
+        let chosen_sess = if let Some(hint_uid) = target_uid_hint {
+            matches.into_iter().find(|s| s.uid == hint_uid)
+        } else if matches.len() == 1 {
+            Some(matches[0])
+        } else if let Some(b_name) = bound_user
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "root")
+        {
+            lookup_name(b_name)
+                .filter(|p| p.uid > 0 && p.uid < 65534)
+                .and_then(|b| matches.into_iter().find(|s| s.uid == b.uid))
+        } else {
+            None
+        };
+        let Some(sess) = chosen_sess else {
             return Err("linux_no_active_desktop_user");
         };
         let Some(prof) = lookup_uid(sess.uid).filter(|p| p.uid > 0 && p.uid < 65534) else {
@@ -1100,7 +1167,7 @@ where
         return Ok(LinuxDesktopSessionPlan {
             user: Some(prof),
             display: own_disp,
-            wayland_display: Some(raw_wl.to_string()),
+            wayland_display: Some(wl_socket_name.to_string()),
             xdg_runtime_dir: Some(format!("/run/user/{}", sess.uid)),
             clear_inherited_display_env: true,
         });
@@ -1324,8 +1391,23 @@ async fn resolve_linux_desktop_context(
             let rt = entry.path();
             let has_bus = rt.join("bus").exists();
             let mut wayland_sockets = Vec::new();
-            if let Some(w) = detect_wayland_socket_in_dir(&rt) {
-                wayland_sockets.push(w);
+            if let Ok(rt_entries) = std::fs::read_dir(&rt) {
+                for sock_entry in rt_entries.flatten() {
+                    let Some(name) = sock_entry.file_name().to_str().map(ToString::to_string) else {
+                        continue;
+                    };
+                    if name.starts_with("wayland-") && !name.ends_with(".lock") {
+                        wayland_sockets.push(name);
+                    }
+                }
+            }
+            if wayland_sockets.is_empty() {
+                if let Some(w) = detect_wayland_socket_in_dir(&rt) {
+                    wayland_sockets.push(w);
+                }
+            } else {
+                wayland_sockets.sort();
+                wayland_sockets.dedup();
             }
             if has_bus || !wayland_sockets.is_empty() {
                 run_user_sessions.push(LinuxRunUserSessionInfo {
@@ -1374,6 +1456,7 @@ async fn resolve_linux_desktop_context(
     let mut env: HashMap<String, String> = std::env::vars().collect();
     let env_display = env.get("DISPLAY").cloned();
     let env_wayland = env.get("WAYLAND_DISPLAY").cloned();
+    let env_xdg_runtime_dir = env.get("XDG_RUNTIME_DIR").cloned();
     let managed_display = read_managed_linux_desktop_display_number(
         Some(Path::new(LINUX_DESKTOP_DISPLAY_MARKER_PATH)),
         Some(Path::new(LINUX_DESKTOP_SESSION_SCRIPT_PATH)),
@@ -1386,6 +1469,7 @@ async fn resolve_linux_desktop_context(
         allow_headless_unprivileged,
         env_display.as_deref(),
         env_wayland.as_deref(),
+        env_xdg_runtime_dir.as_deref(),
         managed_display,
         &x11_sockets,
         &run_user_sessions,
@@ -2660,6 +2744,33 @@ impl BrowserCleanupState {
     }
 }
 
+async fn close_external_target_http(
+    base: &str,
+    target_id: &str,
+    deadline: Instant,
+) -> Result<(), (String, bool)> {
+    let rem_http = remaining_until(deadline);
+    if rem_http.is_zero() {
+        return Err(("browser_timeout".to_string(), true));
+    }
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .map_err(|_| ("browser_close_failed".to_string(), false))?;
+    match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(deadline),
+        http.get(format!("{base}/json/close/{target_id}")).send(),
+    )
+    .await
+    {
+        Ok(Ok(resp)) if resp.status().is_success() => Ok(()),
+        Ok(Ok(_)) => Err(("browser_close_failed".to_string(), false)),
+        Ok(Err(e)) if e.is_timeout() => Err(("browser_timeout".to_string(), true)),
+        Ok(Err(_)) => Err(("browser_close_failed".to_string(), false)),
+        Err(_) => Err(("browser_timeout".to_string(), true)),
+    }
+}
+
 #[derive(Default)]
 struct BrowserController {
     child: Option<SpawnedBrowserHandle>,
@@ -2667,6 +2778,8 @@ struct BrowserController {
     client: Option<CdpClient>,
     cdp_http_endpoint: Option<String>,
     created_target_id: Option<String>,
+    #[cfg(test)]
+    test_pre_spawn_delay: Option<Duration>,
 }
 
 impl BrowserController {
@@ -2730,36 +2843,31 @@ impl BrowserController {
                     return Err(("browser_timeout".to_string(), true));
                 }
                 if !closed_via_cdp {
-                    let rem_http = remaining_until(deadline);
-                    if rem_http.is_zero() {
-                        return Err(("browser_timeout".to_string(), true));
-                    }
-                    let mut closed_http = false;
-                    let mut http_timed_out = false;
-                    if let Some(ref base) = self.cdp_http_endpoint {
-                        if let Ok(http) = reqwest::Client::builder().no_proxy().build() {
-                            match tokio::time::timeout_at(
-                                tokio::time::Instant::from_std(deadline),
-                                http.get(format!("{base}/json/close/{target_id}")).send(),
-                            )
-                            .await
-                            {
-                                Ok(Ok(resp)) => closed_http = resp.status().is_success(),
-                                Ok(Err(e)) => http_timed_out = e.is_timeout(),
-                                Err(_) => http_timed_out = true,
-                            }
-                        }
-                    }
-                    if !closed_http {
+                    let Some(ref base) = self.cdp_http_endpoint else {
+                        return Err(("browser_close_failed".to_string(), false));
+                    };
+                    if let Err((err, http_timed_out)) =
+                        close_external_target_http(base, target_id, deadline).await
+                    {
                         if http_timed_out || cdp_timed_out {
                             return Err(("browser_timeout".to_string(), true));
                         }
-                        return Err(("browser_close_failed".to_string(), false));
+                        return Err((err, false));
                     }
                 }
             }
             if let Some(client) = self.client.take() {
                 client.close();
+            }
+        } else if !owned_browser {
+            if let Some(ref target_id) = self.created_target_id {
+                let Some(ref base) = self.cdp_http_endpoint else {
+                    return Err(("browser_close_failed".to_string(), false));
+                };
+                // Even if the CDP WebSocket dropped earlier (`browser_snapshot` cleared `self.client`),
+                // we still close our created page target via `/json/close/{targetId}` and preserve
+                // target ownership on failure/timeout for retry.
+                close_external_target_http(base, target_id, deadline).await?;
             }
         }
         self.created_target_id = None;
@@ -3023,17 +3131,31 @@ impl BrowserController {
         let browser_exe = first_existing_browser(args).map_err(ToString::to_string)?;
         let temp_dir = std::env::temp_dir().join(format!("imcodes-browser-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&temp_dir).map_err(|e| format!("browser_profile_dir_failed:{e}"))?;
-        let port = reserve_free_port().map_err(ToString::to_string)?;
+        // Record profile ownership immediately after creation so cancellation/timeout during
+        // subsequent async identity resolution or port/spawn setup never leaks `temp_dir`.
+        self.user_data_dir = Some(temp_dir.clone());
+        #[cfg(test)]
+        if let Some(delay) = self.test_pre_spawn_delay {
+            tokio::time::sleep(delay).await;
+        }
+        let port = match reserve_free_port() {
+            Ok(p) => p,
+            Err(e) => {
+                let state = self.take_cleanup_state();
+                cleanup_tracker.spawn(state);
+                return Err(e.to_string());
+            }
+        };
 
         let spawned = match spawn_browser_process(&browser_exe, &temp_dir, args, bound_user, port).await {
             Ok(h) => h,
             Err(e) => {
-                let _ = std::fs::remove_dir_all(&temp_dir);
+                let state = self.take_cleanup_state();
+                cleanup_tracker.spawn(state);
                 return Err(e);
             }
         };
         self.child = Some(spawned);
-        self.user_data_dir = Some(temp_dir);
 
         let base = format!("http://127.0.0.1:{port}");
         let setup_res = async {
@@ -5774,6 +5896,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &[],
             &[],
             None,
@@ -5789,6 +5912,7 @@ mod tests {
             0,
             false,
             true,
+            None,
             None,
             None,
             None,
@@ -5812,6 +5936,7 @@ mod tests {
             true,
             false,
             Some(":0"),
+            None,
             None,
             None,
             &[],
@@ -5876,6 +6001,7 @@ mod tests {
             Some(":1"),
             None,
             None,
+            None,
             &two_users,
             &run_users,
             Some("alice"),
@@ -5903,6 +6029,7 @@ mod tests {
             Some(":0"),
             None,
             None,
+            None,
             &dm_and_bob,
             &run_users,
             Some("bob"),
@@ -5922,6 +6049,7 @@ mod tests {
             0,
             true,
             false,
+            None,
             None,
             None,
             None,
@@ -5945,6 +6073,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &two_users,
             &run_users,
             None,
@@ -5959,6 +6088,7 @@ mod tests {
             0,
             false,
             false,
+            None,
             None,
             None,
             None,
@@ -5982,6 +6112,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &[],
             &[],
             Some("alice"),
@@ -5994,6 +6125,81 @@ mod tests {
         assert!(headless_shell.display.is_none());
         assert!(headless_shell.wayland_display.is_none());
         assert!(headless_shell.clear_inherited_display_env);
+
+        // Case F: Identically named Wayland sockets (`wayland-0`) under TWO logged-in users (`alice` 1000 & `bob` 1001):
+        // - `WAYLAND_DISPLAY=wayland-0` + `XDG_RUNTIME_DIR=/run/user/1001` picks `bob`, NEVER `alice`.
+        // - `WAYLAND_DISPLAY=wayland-0` without XDG_RUNTIME_DIR, `bound_user=Some("bob")` picks `bob`, NEVER `alice`.
+        // - `WAYLAND_DISPLAY=wayland-0` without XDG_RUNTIME_DIR or matching `bound_user` fails closed!
+        let dual_wayland = vec![
+            LinuxRunUserSessionInfo {
+                uid: 1000,
+                has_bus: true,
+                wayland_sockets: vec!["wayland-0".to_string()],
+            },
+            LinuxRunUserSessionInfo {
+                uid: 1001,
+                has_bus: true,
+                wayland_sockets: vec!["wayland-0".to_string()],
+            },
+        ];
+        let by_xdg = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            Some("wayland-0"),
+            Some("/run/user/1001"),
+            None,
+            &[],
+            &dual_wayland,
+            Some("alice"),
+            lookup_uid,
+            lookup_name,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(by_xdg.user.as_ref().map(|u| u.name.as_str()), Some("bob"));
+        assert_eq!(by_xdg.xdg_runtime_dir.as_deref(), Some("/run/user/1001"));
+        assert_eq!(by_xdg.wayland_display.as_deref(), Some("wayland-0"));
+
+        let by_bound = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            Some("wayland-0"),
+            None,
+            None,
+            &[],
+            &dual_wayland,
+            Some("bob"),
+            lookup_uid,
+            lookup_name,
+            || None,
+        )
+        .unwrap();
+        assert_eq!(by_bound.user.as_ref().map(|u| u.name.as_str()), Some("bob"));
+        assert_eq!(by_bound.xdg_runtime_dir.as_deref(), Some("/run/user/1001"));
+
+        let wl_ambig = resolve_linux_desktop_session_with(
+            true,
+            0,
+            true,
+            false,
+            None,
+            Some("wayland-0"),
+            None,
+            None,
+            &[],
+            &dual_wayland,
+            None,
+            lookup_uid,
+            lookup_name,
+            || Some("alice".to_string()),
+        );
+        assert_eq!(wl_ambig, Err("linux_no_active_desktop_user"));
     }
 
     #[test]
@@ -6483,5 +6689,302 @@ mod tests {
         assert_eq!(close_retry["ok"], true, "{close_retry}");
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn browser_disconnected_cdp_close_uses_http_and_preserves_retry_and_early_cancel_cleans_profile() {
+        // Part 1: WebSocket drops after browser_open -> browser_snapshot detects dead connection and sets
+        // client = None; subsequent browser_close MUST attempt `/json/close/{id}`, fail without dropping
+        // target ownership on HTTP 500, and succeed cleanly on retry once HTTP 200 is restored.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_endpoint = format!("ws://127.0.0.1:{}/devtools/page/p_drop", addr.port());
+        let http_base = format!("http://127.0.0.1:{}", addr.port());
+        let (drop_tx, _) = tokio::sync::broadcast::channel::<()>(4);
+        let fail_http_close = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let http_close_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let ws_c = ws_endpoint.clone();
+        let drop_tx_c = drop_tx.clone();
+        let fhc_c = Arc::clone(&fail_http_close);
+        let hch_c = Arc::clone(&http_close_hits);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ws_ep = ws_c.clone();
+                let mut drop_rx = drop_tx_c.subscribe();
+                let fhc = Arc::clone(&fhc_c);
+                let hch = Arc::clone(&hch_c);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if req.to_ascii_lowercase().contains("upgrade: websocket") {
+                        let key = req
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("sec-websocket-key").then(|| v.trim().to_string())
+                            })
+                            .unwrap_or_default();
+                        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+                        let hs = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                        );
+                        if stream.write_all(hs.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                            stream,
+                            tokio_tungstenite::tungstenite::protocol::Role::Server,
+                            None,
+                        )
+                        .await;
+                        loop {
+                            let msg_opt = tokio::select! {
+                                _ = drop_rx.recv() => {
+                                    let _ = ws.close(None).await;
+                                    break;
+                                }
+                                m = ws.next() => m,
+                            };
+                            let Some(Ok(msg)) = msg_opt else { break };
+                            let Message::Text(txt) = msg else { continue };
+                            let Ok(val) = serde_json::from_str::<Value>(&txt) else { continue };
+                            let id = val["id"].as_u64().unwrap_or(0);
+                            let method = val["method"].as_str().unwrap_or("");
+                            let result = match method {
+                                "Runtime.evaluate" => {
+                                    let expr = val["params"]["expression"].as_str().unwrap_or("");
+                                    if expr.contains("document.querySelectorAll") {
+                                        json!({
+                                            "result": {
+                                                "value": {
+                                                    "url": "https://drop.test/",
+                                                    "title": "DropTest",
+                                                    "visibleText": "Hello",
+                                                    "elements": []
+                                                }
+                                            }
+                                        })
+                                    } else {
+                                        json!({ "result": { "value": "Chrome/130.0.0.0" } })
+                                    }
+                                }
+                                "Page.navigate" => {
+                                    let resp = json!({ "id": id, "result": { "frameId": "f1" } });
+                                    let _ = ws.send(Message::Text(resp.to_string().into())).await;
+                                    let ev = json!({ "method": "Page.loadEventFired", "params": { "timestamp": 1 } });
+                                    let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                                    continue;
+                                }
+                                _ => json!({}),
+                            };
+                            let resp = json!({ "id": id, "result": result });
+                            if ws.send(Message::Text(resp.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        return;
+                    }
+                    if req.contains("/json/close/") {
+                        hch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if fhc.load(std::sync::atomic::Ordering::SeqCst) {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail")
+                                .await;
+                        } else {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                                .await;
+                        }
+                        return;
+                    }
+                    let (status, body) = if req.contains("GET /json/version") {
+                        ("200 OK", json!({ "User-Agent": "Chrome/130.0.0.0" }))
+                    } else if req.contains("/json/new") {
+                        ("200 OK", json!({ "id": "p_drop_target", "webSocketDebuggerUrl": ws_ep }))
+                    } else {
+                        ("404 Not Found", json!({}))
+                    };
+                    let body_str = serde_json::to_string(&body).unwrap();
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_str.len(),
+                        body_str
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mgr = Arc::new(ComputerUseManager::new());
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        let owner = json!({
+            "sessionName": "s_drop",
+            "sessionInstanceId": "i_drop",
+            "runtimeEpoch": "e_drop",
+        });
+
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_drop_open",
+                "tool": "browser_open",
+                "arguments": { "cdpEndpoint": http_base, "url": "https://drop.test/" },
+                "resourceOwner": owner,
+                "timeoutMs": 3000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let open_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open_res["ok"], true, "{open_res}");
+        let _ = drop_tx.send(());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Snapshot observes closed WS and clears `client` while preserving target ownership.
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_drop_snap",
+                "tool": "browser_snapshot",
+                "arguments": {},
+                "resourceOwner": owner,
+                "timeoutMs": 3000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let snap_res = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap_res["error"], "browser_session_not_open");
+
+        // Close when HTTP /json/close fails -> MUST NOT return ok=true, MUST hit `/json/close`, and MUST retain target.
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_drop_close_fail",
+                "tool": "browser_close",
+                "arguments": {},
+                "resourceOwner": owner,
+                "timeoutMs": 3000,
+            }),
+            out_tx.clone(),
+            auth_rx.clone(),
+        )
+        .await;
+        let close_fail = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(close_fail["ok"], false, "HTTP 500 close must not report ok: {close_fail}");
+        assert_eq!(http_close_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Retry after HTTP recovers -> succeeds via `/json/close/{id}`!
+        fail_http_close.store(false, std::sync::atomic::Ordering::SeqCst);
+        mgr.dispatch(
+            json!({
+                "type": "computer.use",
+                "correlationId": "corr_drop_close_retry",
+                "tool": "browser_close",
+                "arguments": {},
+                "resourceOwner": owner,
+                "timeoutMs": 3000,
+            }),
+            out_tx,
+            auth_rx,
+        )
+        .await;
+        let close_ok = tokio::time::timeout(Duration::from_secs(3), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(close_ok["ok"], true, "{close_ok}");
+        assert_eq!(http_close_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        srv.abort();
+
+        // Part 2: Cancelling startup right after `user_data_dir` creation while async pre-spawn resolution
+        // is in progress MUST clean up the newly created profile directory.
+        let stub_dir = std::env::temp_dir().join(format!("imcodes_browser_cancel_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let fake_browser = stub_dir.join("chrome");
+        std::fs::write(&fake_browser, b"#!/bin/sh\nsleep 5\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let before_dirs: std::collections::HashSet<PathBuf> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let is_browser = e
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("imcodes-browser-"));
+                is_browser.then(|| e.path())
+            })
+            .collect();
+
+        let ctrl = Arc::new(Mutex::new(BrowserController {
+            test_pre_spawn_delay: Some(Duration::from_millis(800)),
+            ..BrowserController::default()
+        }));
+        let tracker = BrowserCleanupTracker::default();
+        let (cancel_tx, cancel_rx) = watch::channel(0u64);
+        let mut args = Map::new();
+        args.insert("executablePath".to_string(), json!(fake_browser.to_string_lossy()));
+        let ctrl_c = Arc::clone(&ctrl);
+        let tracker_c = tracker.clone();
+        let run_handle = tokio::spawn(async move {
+            let mut guard = ctrl_c.lock().await;
+            guard
+                .run(
+                    "browser_open",
+                    &args,
+                    Instant::now() + Duration::from_secs(5),
+                    None,
+                    &tracker_c,
+                    cancel_rx,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = cancel_tx.send(1);
+        let res = tokio::time::timeout(Duration::from_secs(2), run_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res.error.as_deref(), Some("authority_revoked"));
+        tracker.drain_all(Duration::from_secs(2)).await;
+
+        let after_dirs: Vec<PathBuf> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let is_browser = e
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("imcodes-browser-"));
+                is_browser.then(|| e.path())
+            })
+            .filter(|p| !before_dirs.contains(p))
+            .collect();
+        assert!(after_dirs.is_empty(), "early-cancelled browser profile dirs leaked: {after_dirs:?}");
+        let _ = std::fs::remove_dir_all(&stub_dir);
     }
 }
