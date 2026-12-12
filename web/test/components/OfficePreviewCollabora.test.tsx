@@ -870,4 +870,278 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
       Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
     }
   });
+
+  it('runs branding-pre.js before global.js cleanly, hides Collabora chrome in mobile readonly mode, toggles edit mode, and auto-fits mobile Writer page width once', () => {
+    const brandingPreJs = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-pre.js'), 'utf8');
+    const brandingJs = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.js'), 'utf8');
+    const brandingCss = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.css'), 'utf8');
+
+    // 1. branding-pre.js intercepts window.mode BEFORE global.js initializes BrowserProperties on mobile
+    const runPreScript = (opts: { search: string; innerWidth: number; userAgent: string }) => {
+      const classes = new Set<string>();
+      const win: Record<string, unknown> = {
+        location: { search: opts.search },
+        innerWidth: opts.innerWidth,
+        screen: { width: opts.innerWidth, height: 844 },
+      };
+      const ctx = {
+        window: win,
+        navigator: { userAgent: opts.userAgent },
+        URLSearchParams,
+        document: {
+          documentElement: {
+            classList: {
+              add: (c: string) => classes.add(c),
+              remove: (c: string) => classes.delete(c),
+              contains: (c: string) => classes.has(c),
+            },
+          },
+        },
+      };
+      vm.runInNewContext(brandingPreJs, ctx);
+      // Simulate global.js assigning window.mode synchronously after branding-pre.js
+      win.mode = {
+        isSmallScreenDevice: () => true,
+        isTablet: () => false,
+        getDeviceFormFactor: () => 'mobile',
+      };
+      return {
+        mode: win.mode as {
+          isSmallScreenDevice: () => boolean;
+          isTablet: () => boolean;
+          getDeviceFormFactor: () => string;
+        },
+        classes: [...classes],
+      };
+    };
+
+    const preMobileRo = runPreScript({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile',
+    });
+    expect(preMobileRo.mode.isSmallScreenDevice()).toBe(false);
+    expect(preMobileRo.mode.isTablet()).toBe(true);
+    expect(preMobileRo.mode.getDeviceFormFactor()).toBe('tablet');
+    expect(preMobileRo.classes).toContain('imcodes-collabora-mobile');
+    expect(preMobileRo.classes).toContain('imcodes-collabora-readonly');
+
+    // Desktop untouched by branding-pre.js
+    const preDesktop = runPreScript({
+      search: '?WOPISrc=test',
+      innerWidth: 1440,
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/130.0',
+    });
+    expect(preDesktop.mode.isSmallScreenDevice()).toBe(true); // global.js object left unmodified
+    expect(preDesktop.mode.getDeviceFormFactor()).toBe('mobile');
+    expect(preDesktop.classes).toEqual([]);
+
+    // 2. CSS mobile readonly chrome hiding stays inside @media (max-width: 768px) and desktop CSS stays clean
+    const mobileCssIdx = brandingCss.indexOf('@media (max-width: 768px)');
+    expect(mobileCssIdx).toBeGreaterThan(-1);
+    const desktopCss = brandingCss.slice(0, mobileCssIdx);
+    const mobileCss = brandingCss.slice(mobileCssIdx);
+    expect(desktopCss).not.toContain('imcodes-collabora-readonly');
+    expect(mobileCss).toContain('html.imcodes-collabora-mobile.imcodes-collabora-readonly #toolbar-wrapper');
+    expect(mobileCss).toContain('html.imcodes-collabora-mobile.imcodes-collabora-readonly nav.main-nav');
+    expect(mobileCss).toContain('html.imcodes-collabora-mobile.imcodes-collabora-readonly #toolbar-down');
+    expect(mobileCss).toContain('html.imcodes-collabora-mobile.imcodes-collabora-readonly #document-container');
+
+    // 3. branding-custom.js runtime readonly toggling + mobile Writer initial fit-width zoom vs Calc/Impress/desktop/pinch
+    const runFullScript = (opts: {
+      search: string;
+      innerWidth: number;
+      browserMobile: boolean;
+      docType: 'text' | 'spreadsheet' | 'presentation';
+      initialZoom?: number;
+      availW?: number;
+      pagesW?: number;
+      userChoseView?: boolean;
+      triggerTwoFingerPinchBeforeTimeout?: boolean;
+    }) => {
+      const classes = new Set<string>();
+      const eventHandlers = new Map<string, Array<(ev: unknown) => void>>();
+      const mapHandlers = new Map<string, Array<(ev: unknown) => void>>();
+      const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const appliedZooms: number[] = [];
+      const setZoomCalls: number[] = [];
+      const scheduledTimers: Array<() => void> = [];
+      let currentZoom = opts.initialZoom ?? 6;
+
+      const win: Record<string, unknown> = {
+        location: { search: opts.search, origin: 'https://im.example.com' },
+        innerWidth: opts.innerWidth,
+        screen: { width: opts.innerWidth },
+        L: { Browser: { mobile: opts.browserMobile } },
+        mode: {
+          isSmallScreenDevice: () => opts.browserMobile && opts.innerWidth <= 768,
+          isTablet: () => false,
+          getDeviceFormFactor: () => (opts.browserMobile && opts.innerWidth <= 768 ? 'mobile' : 'desktop'),
+        },
+        prefs: { _localStorageCache: {} as Record<string, string> },
+        addEventListener: () => {},
+        app: {
+          dpiScale: 1,
+          file: { permission: opts.search.includes('permission=readonly') ? 'readonly' : 'edit' },
+          isReadOnly: () => opts.search.includes('permission=readonly'),
+          events: {
+            on: (name: string, fn: (ev: unknown) => void) => {
+              const list = eventHandlers.get(name) ?? [];
+              list.push(fn);
+              eventHandlers.set(name, list);
+            },
+          },
+          activeDocument: {
+            getScaleZoom: (ratio: number) => currentZoom + Math.log(ratio) / Math.log(1.2),
+            activeLayout: {
+              type: 'ViewLayoutWriter',
+              theUserChoseTheView: Boolean(opts.userChoseView),
+              getDocumentAnchorSection: () => ({ size: [opts.availW ?? 390, 800] }),
+              getPagesWidth: () => opts.pagesW ?? 470,
+              applyZoom: (z: number) => {
+                appliedZooms.push(z);
+                currentZoom = z;
+              },
+            },
+          },
+          map: {
+            _docLoaded: true,
+            _permission: opts.search.includes('permission=readonly') ? 'readonly' : 'edit',
+            isReadOnlyMode() { return this._permission === 'readonly'; },
+            getMinZoom: () => 1,
+            getMaxZoom: () => 18,
+            getDocType: () => opts.docType,
+            on: (name: string, fn: (ev: unknown) => void) => {
+              const list = mapHandlers.get(name) ?? [];
+              list.push(fn);
+              mapHandlers.set(name, list);
+            },
+            setZoom: (z: number) => {
+              setZoomCalls.push(z);
+              currentZoom = z;
+            },
+            _docLayer: {
+              _docType: opts.docType,
+            },
+            wopi: { UserCanWrite: !opts.search.includes('permission=readonly'), _appLoaded: true },
+          },
+        },
+      };
+
+      const ctx = {
+        window: win,
+        URLSearchParams,
+        URL,
+        Event,
+        setTimeout: (fn: () => void) => {
+          scheduledTimers.push(fn);
+          return scheduledTimers.length;
+        },
+        clearTimeout: () => {},
+        setInterval: () => 1,
+        clearInterval: () => {},
+        document: {
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener: (name: string, fn: (ev: unknown) => void) => {
+            const list = docListeners.get(name) ?? [];
+            list.push(fn);
+            docListeners.set(name, list);
+          },
+          documentElement: {
+            classList: {
+              add: (c: string) => classes.add(c),
+              remove: (c: string) => classes.delete(c),
+              contains: (c: string) => classes.has(c),
+            },
+          },
+        },
+      };
+
+      vm.runInNewContext(brandingJs, ctx);
+      if (opts.triggerTwoFingerPinchBeforeTimeout) {
+        for (const fn of docListeners.get('touchstart') ?? []) {
+          fn({ touches: [{}, {}] });
+        }
+      }
+      for (const fn of scheduledTimers) {
+        fn();
+      }
+      return {
+        classes,
+        appliedZooms,
+        setZoomCalls,
+        emitPermission: (perm: string) => {
+          for (const fn of eventHandlers.get('updatepermission') ?? []) {
+            fn({ detail: { perm } });
+          }
+        },
+      };
+    };
+
+    // 3a. Mobile Writer readonly: sets imcodes-collabora-readonly AND fits page width smoothly (un-floored)
+    const writerMobile = runFullScript({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      docType: 'text',
+      initialZoom: 6,
+      availW: 390,
+      pagesW: 470,
+    });
+    expect(writerMobile.classes.has('imcodes-collabora-mobile')).toBe(true);
+    expect(writerMobile.classes.has('imcodes-collabora-readonly')).toBe(true);
+    expect(writerMobile.appliedZooms).toHaveLength(1);
+    expect(writerMobile.appliedZooms[0]).toBeLessThan(6);
+    expect(writerMobile.appliedZooms[0]).toBeGreaterThan(4.5);
+
+    // 3b. Mobile Edit mode: no imcodes-collabora-readonly initially; updatepermission toggles it cleanly
+    const writerEdit = runFullScript({
+      search: '?WOPISrc=test&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      docType: 'text',
+    });
+    expect(writerEdit.classes.has('imcodes-collabora-readonly')).toBe(false);
+    writerEdit.emitPermission('readonly');
+    expect(writerEdit.classes.has('imcodes-collabora-readonly')).toBe(true);
+    writerEdit.emitPermission('edit');
+    expect(writerEdit.classes.has('imcodes-collabora-readonly')).toBe(false);
+
+    // 3c. Skips Calc, Impress, Desktop, and user pinch-zoom
+    const calcMobile = runFullScript({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      docType: 'spreadsheet',
+    });
+    expect(calcMobile.appliedZooms).toEqual([]);
+
+    const impressMobile = runFullScript({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      docType: 'presentation',
+    });
+    expect(impressMobile.appliedZooms).toEqual([]);
+
+    const writerDesktop = runFullScript({
+      search: '?WOPISrc=test',
+      innerWidth: 1440,
+      browserMobile: false,
+      docType: 'text',
+    });
+    expect(writerDesktop.classes.size).toBe(0);
+    expect(writerDesktop.appliedZooms).toEqual([]);
+
+    const writerPinched = runFullScript({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      docType: 'text',
+      triggerTwoFingerPinchBeforeTimeout: true,
+    });
+    expect(writerPinched.appliedZooms).toEqual([]);
+  });
 });

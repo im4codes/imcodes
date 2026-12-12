@@ -130,18 +130,88 @@ var brandProductFAQURL = '';
 		}
 		try {
 			if (document && document.documentElement && document.documentElement.classList) {
-				document.documentElement.classList.add('imcodes-collabora-mobile');
+				if (typeof document.documentElement.classList.add === 'function') {
+					document.documentElement.classList.add('imcodes-collabora-mobile');
+					if (isReadOnlyRequested) {
+						document.documentElement.classList.add('imcodes-collabora-readonly');
+					}
+				}
 			}
 		} catch (e) {
 			// ignore
 		}
+
+		var setMobileReadOnlyClass = function(isReadOnly) {
+			try {
+				var cls = document && document.documentElement ? document.documentElement.classList : null;
+				if (!cls) return;
+				if (isReadOnly) {
+					if (typeof cls.add === 'function') cls.add('imcodes-collabora-readonly');
+				} else {
+					if (typeof cls.remove === 'function') cls.remove('imcodes-collabora-readonly');
+				}
+			} catch (e) {
+				// ignore
+			}
+		};
+
+		var autoEditCompleted = false;
+		var isWaitingAutoEditTransition = function() {
+			if (isReadOnlyRequested || autoEditCompleted) return false;
+			try {
+				var appObj = window.app;
+				var mapObj = appObj && appObj.map;
+				if (!appObj || !mapObj || !mapObj.wopi) return false;
+				if (appObj.file && appObj.file.permission === 'readonly') return false;
+				if (mapObj.wopi.UserCanWrite === false) return false;
+				if (typeof appObj.isReadOnly === 'function' && appObj.isReadOnly()) return false;
+				return true;
+			} catch (e) {
+				return false;
+			}
+		};
+
+		var syncMobileReadOnlyClass = function(permHint) {
+			if (permHint === 'edit') {
+				autoEditCompleted = true;
+				setMobileReadOnlyClass(false);
+				return;
+			}
+			if (permHint === 'readonly' || permHint === 'view') {
+				if (!isWaitingAutoEditTransition()) {
+					setMobileReadOnlyClass(true);
+				}
+				return;
+			}
+			try {
+				var appObj = window.app;
+				var mapObj = appObj && appObj.map;
+				if (!appObj || !mapObj) {
+					if (isReadOnlyRequested) setMobileReadOnlyClass(true);
+					return;
+				}
+				if (isReadOnlyRequested || (typeof appObj.isReadOnly === 'function' && appObj.isReadOnly()) || (mapObj.wopi && mapObj.wopi.UserCanWrite === false)) {
+					setMobileReadOnlyClass(true);
+					return;
+				}
+				var isCurrentlyReadonly = typeof mapObj.isReadOnlyMode === 'function'
+					? mapObj.isReadOnlyMode()
+					: mapObj._permission === 'readonly';
+				if (!isCurrentlyReadonly) {
+					setMobileReadOnlyClass(false);
+				} else if (!isWaitingAutoEditTransition()) {
+					setMobileReadOnlyClass(true);
+				}
+			} catch (e) {
+				// ignore
+			}
+		};
 
 		// Collabora's tablet/mobile setPermission() always starts view-first readonly with
 		// #mobile-edit-button even when mode=edit and WOPI UserCanWrite=true. When edit mode is
 		// explicitly permitted and not readonly, transition once into editable compact mode so users
 		// do not face an extra modal lock step; strictly never trigger in readonly sessions.
 		if (!isReadOnlyRequested && typeof document !== 'undefined') {
-			var autoEditCompleted = false;
 			var lastClickAt = 0;
 			var observer = null;
 			var pollTimer = null;
@@ -164,6 +234,7 @@ var brandProductFAQURL = '';
 					var searchNow = window.location ? window.location.search : '';
 					if (searchNow && typeof URLSearchParams === 'function' && new URLSearchParams(searchNow).get('permission') === 'readonly') {
 						autoEditCompleted = true;
+						syncMobileReadOnlyClass('readonly');
 						stopAutoEditWatcher();
 						return;
 					}
@@ -171,15 +242,31 @@ var brandProductFAQURL = '';
 					var mapObj = appObj && appObj.map;
 					if (!appObj || !mapObj || !mapObj.wopi) return;
 					if (mapObj._docLoaded !== true || mapObj.wopi._appLoaded !== true) return;
-					if (appObj.file && appObj.file.permission !== 'edit') return;
-					if (mapObj.wopi.UserCanWrite !== true) return;
-					if (typeof appObj.isReadOnly === 'function' && appObj.isReadOnly()) return;
+					if (appObj.file && appObj.file.permission !== 'edit') {
+						autoEditCompleted = true;
+						syncMobileReadOnlyClass();
+						stopAutoEditWatcher();
+						return;
+					}
+					if (mapObj.wopi.UserCanWrite !== true) {
+						autoEditCompleted = true;
+						syncMobileReadOnlyClass('readonly');
+						stopAutoEditWatcher();
+						return;
+					}
+					if (typeof appObj.isReadOnly === 'function' && appObj.isReadOnly()) {
+						autoEditCompleted = true;
+						syncMobileReadOnlyClass('readonly');
+						stopAutoEditWatcher();
+						return;
+					}
 					if (typeof mapObj._shouldStartReadOnly === 'function' && mapObj._shouldStartReadOnly()) return;
 					var isCurrentlyReadonly = typeof mapObj.isReadOnlyMode === 'function'
 						? mapObj.isReadOnlyMode()
 						: mapObj._permission === 'readonly';
 					if (!isCurrentlyReadonly) {
 						autoEditCompleted = true;
+						setMobileReadOnlyClass(false);
 						stopAutoEditWatcher();
 						return;
 					}
@@ -195,6 +282,7 @@ var brandProductFAQURL = '';
 					} else if (typeof mapObj._switchToEditMode === 'function') {
 						mapObj._switchToEditMode();
 					}
+					setMobileReadOnlyClass(false);
 				} catch (e) {
 					// ignore
 				}
@@ -224,9 +312,23 @@ var brandProductFAQURL = '';
 		}
 	}
 
-	// 4. Viewport capture & restore bridge for seamless double-buffered reloads
+	// 4. Mobile Writer auto fit-width + Viewport capture & restore bridge for seamless double-buffered reloads
 	if (window.__imcodesViewportBridgeInstalled) return;
 	window.__imcodesViewportBridgeInstalled = true;
+
+	var hasRestoredViewport = false;
+	var userInteractedZoom = false;
+	var initialFitWidthApplied = false;
+	var applyingAutoFitZoom = false;
+	var fitWidthTimer = null;
+	var fitWidthRetries = 0;
+
+	function clearScheduledFitWidth() {
+		if (fitWidthTimer !== null) {
+			clearTimeout(fitWidthTimer);
+			fitWidthTimer = null;
+		}
+	}
 
 	function resolveAllowedOrigins() {
 		var origins = [];
@@ -695,6 +797,8 @@ var brandProductFAQURL = '';
 			}
 
 			if (msg.type === 'imcodes_restore_viewport') {
+				hasRestoredViewport = true;
+				clearScheduledFitWidth();
 				var targetSnap = msg.snapshot && typeof msg.snapshot === 'object' ? msg.snapshot : {};
 				var zoomChanged = applyZoomFirst(targetSnap);
 				var partRestored = false;
@@ -734,4 +838,211 @@ var brandProductFAQURL = '';
 			// Fail soft; never disrupt Collabora UI
 		}
 	});
+
+	if (shouldUseTabletCompact) {
+		var clampZoomValue = function(mapObj, z) {
+			var minZ = 1;
+			var maxZ = 13;
+			try {
+				if (mapObj && typeof mapObj.getMinZoom === 'function') {
+					var mMin = Number(mapObj.getMinZoom());
+					if (isFinite(mMin) && mMin > 0) minZ = Math.max(0.5, mMin);
+				}
+				if (mapObj && typeof mapObj.getMaxZoom === 'function') {
+					var mMax = Number(mapObj.getMaxZoom());
+					if (isFinite(mMax) && mMax > minZ) maxZ = Math.min(13, mMax);
+				}
+			} catch (e) {}
+			return Math.round(Math.min(maxZ, Math.max(minZ, z)) * 100) / 100;
+		};
+
+		var applyMobileWriterFitWidthOnce = function() {
+			fitWidthTimer = null;
+			if (initialFitWidthApplied || hasRestoredViewport || userInteractedZoom) return;
+			try {
+				var appObj = window.app;
+				var mapObj = appObj && appObj.map ? appObj.map : null;
+				if (!appObj || !mapObj) return;
+				var docType = getDocType();
+				if (!docType && typeof mapObj.getDocType === 'function') {
+					docType = mapObj.getDocType() || '';
+				}
+				if (docType !== 'text') {
+					if (docType) initialFitWidthApplied = true;
+					return;
+				}
+
+				var activeLayout = appObj.activeDocument && appObj.activeDocument.activeLayout
+					? appObj.activeDocument.activeLayout
+					: null;
+				if (activeLayout && (activeLayout.type === 'ViewLayoutMultiPage' || activeLayout.theUserChoseTheView === true)) {
+					initialFitWidthApplied = true;
+					return;
+				}
+
+				var targetZoom = null;
+				var needsLayoutWait = false;
+				var canScale = appObj.activeDocument && typeof appObj.activeDocument.getScaleZoom === 'function';
+
+				if (
+					activeLayout
+					&& typeof activeLayout.getPagesWidth === 'function'
+					&& typeof activeLayout.getDocumentAnchorSection === 'function'
+					&& canScale
+				) {
+					var anchor = activeLayout.getDocumentAnchorSection();
+					var dpr = Number(appObj.dpiScale) || 1;
+					var availW = anchor && Array.isArray(anchor.size) ? Number(anchor.size[0]) - Math.round(8 * dpr) : 0;
+					var pagesW = Number(activeLayout.getPagesWidth()) || 0;
+					if (availW > 0 && pagesW > 0) {
+						var ratio = availW / pagesW;
+						if (Math.abs(ratio - 1) > 0.02) {
+							targetZoom = clampZoomValue(mapObj, appObj.activeDocument.getScaleZoom(ratio));
+						} else {
+							initialFitWidthApplied = true;
+							return;
+						}
+					} else {
+						needsLayoutWait = true;
+					}
+				} else if (typeof mapObj.getDocSize === 'function' && canScale) {
+					var docSize = mapObj.getDocSize();
+					var sc = getScrollContainer();
+					var cw = sc && Number(sc.clientWidth) > 0 ? Number(sc.clientWidth) : (Number(window.innerWidth) || 0);
+					if (docSize && Number(docSize.x) > 0 && cw > 16) {
+						var fallbackRatio = (cw - 8) / Number(docSize.x);
+						if (Math.abs(fallbackRatio - 1) > 0.02) {
+							targetZoom = clampZoomValue(mapObj, appObj.activeDocument.getScaleZoom(fallbackRatio));
+						} else {
+							initialFitWidthApplied = true;
+							return;
+						}
+					} else {
+						needsLayoutWait = true;
+					}
+				}
+
+				if (targetZoom !== null && isValidZoomLevel(targetZoom)) {
+					applyingAutoFitZoom = true;
+					try {
+						if (activeLayout && typeof activeLayout.applyZoom === 'function') {
+							activeLayout.applyZoom(targetZoom);
+						} else if (typeof mapObj.setZoom === 'function') {
+							mapObj.setZoom(targetZoom, { animate: false });
+						}
+					} finally {
+						applyingAutoFitZoom = false;
+					}
+					initialFitWidthApplied = true;
+					return;
+				}
+
+				if (needsLayoutWait && fitWidthRetries < 15) {
+					fitWidthRetries += 1;
+					fitWidthTimer = setTimeout(applyMobileWriterFitWidthOnce, 100);
+					return;
+				}
+
+				if (
+					mapObj.uiManager
+					&& mapObj.uiManager.actionsMap
+					&& typeof mapObj.uiManager.actionsMap.fitwidthzoom === 'function'
+				) {
+					applyingAutoFitZoom = true;
+					try {
+						mapObj.uiManager.actionsMap.fitwidthzoom();
+					} finally {
+						applyingAutoFitZoom = false;
+					}
+					initialFitWidthApplied = true;
+				}
+			} catch (e) {
+				// Fail soft
+			}
+		};
+
+		var scheduleMobileWriterFitWidth = function() {
+			if (initialFitWidthApplied || hasRestoredViewport || userInteractedZoom) return;
+			if (fitWidthTimer !== null) return;
+			fitWidthTimer = setTimeout(applyMobileWriterFitWidthOnce, 80);
+		};
+
+		if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+			document.addEventListener('touchstart', function(ev) {
+				if (ev && ev.touches && ev.touches.length >= 2) {
+					userInteractedZoom = true;
+					clearScheduledFitWidth();
+				}
+			}, { passive: true, capture: true });
+			document.addEventListener('wheel', function(ev) {
+				if (ev && ev.ctrlKey) {
+					userInteractedZoom = true;
+					clearScheduledFitWidth();
+				}
+			}, { passive: true, capture: true });
+		}
+
+		var eventsBound = false;
+		var mapBound = false;
+		var runtimeBindAttempts = 0;
+		var runtimeBindTimer = null;
+
+		var bindRuntimeHooks = function() {
+			var appObj = window.app;
+			if (!appObj) return;
+
+			if (!eventsBound && appObj.events && typeof appObj.events.on === 'function') {
+				eventsBound = true;
+				appObj.events.on('updatepermission', function(ev) {
+					var perm = ev && ev.detail && typeof ev.detail.perm === 'string'
+						? ev.detail.perm
+						: (ev && typeof ev.perm === 'string' ? ev.perm : undefined);
+					if (typeof syncMobileReadOnlyClass === 'function') {
+						syncMobileReadOnlyClass(perm);
+					}
+				});
+			}
+
+			var mapObj = appObj.map;
+			if (!mapBound && mapObj && typeof mapObj.on === 'function') {
+				mapBound = true;
+				mapObj.on('zoomstart', function() {
+					if (!applyingAutoFitZoom && mapObj._docLoaded === true) {
+						userInteractedZoom = true;
+						clearScheduledFitWidth();
+					}
+				});
+				mapObj.on('docloaded', function() {
+					if (typeof syncMobileReadOnlyClass === 'function') {
+						syncMobileReadOnlyClass();
+					}
+					scheduleMobileWriterFitWidth();
+				});
+			}
+
+			if (mapObj && mapObj._docLoaded === true) {
+				if (typeof syncMobileReadOnlyClass === 'function') {
+					syncMobileReadOnlyClass();
+				}
+				scheduleMobileWriterFitWidth();
+			}
+
+			if (eventsBound && mapBound && runtimeBindTimer !== null) {
+				clearInterval(runtimeBindTimer);
+				runtimeBindTimer = null;
+			}
+		};
+
+		bindRuntimeHooks();
+		if (!eventsBound || !mapBound) {
+			runtimeBindTimer = setInterval(function() {
+				runtimeBindAttempts += 1;
+				bindRuntimeHooks();
+				if (runtimeBindAttempts >= 150 && runtimeBindTimer !== null) {
+					clearInterval(runtimeBindTimer);
+					runtimeBindTimer = null;
+				}
+			}, 100);
+		}
+	}
 })();

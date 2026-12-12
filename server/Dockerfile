@@ -148,6 +148,7 @@ COPY shared/controlled-node-abi-profiles.json ./shared/controlled-node-abi-profi
 COPY scripts/remote-desktop-worker-artifacts.mjs ./scripts/remote-desktop-worker-artifacts.mjs
 COPY shared/remote-desktop-macos-identity.json ./shared/remote-desktop-macos-identity.json
 COPY shared/remote-desktop-native-pins.json ./shared/remote-desktop-native-pins.json
+COPY deploy/collabora/branding-pre.js ./deploy/collabora/branding-pre.js
 
 # Copy landing page
 COPY landing/ ./landing/

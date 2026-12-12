@@ -132,6 +132,45 @@
 		white-space: nowrap !important;
 	}
 
+	/* Neutralize Collabora mobile bar styling if device-mobile.css ever loads before/alongside tablet overrides */
+	html.imcodes-collabora-mobile #toolbar-wrapper.mobile #toolbar-row,
+	#toolbar-wrapper.mobile #toolbar-row {
+		background-color: var(--color-background-lighter, #f8fafc) !important;
+		color: var(--color-main-text, #1e293b) !important;
+		border-bottom: 1px solid var(--color-border, rgba(0, 0, 0, 0.08)) !important;
+	}
+
+	html.imcodes-collabora-mobile #toolbar-wrapper.mobile #toolbar-row .main-menu-btn-icon,
+	html.imcodes-collabora-mobile #toolbar-wrapper.mobile #toolbar-row .main-menu-btn-icon::before,
+	html.imcodes-collabora-mobile #toolbar-wrapper.mobile #toolbar-row .main-menu-btn-icon::after {
+		background: var(--color-main-text, #1e293b) !important;
+	}
+
+	/* In mobile read-only mode (IM.codes unified header owns top bar), hide Collabora's redundant chrome cleanly */
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #toolbar-wrapper,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly nav.main-nav,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #toolbar-down,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #mobile-edit-button {
+		display: none !important;
+		height: 0 !important;
+		min-height: 0 !important;
+		padding: 0 !important;
+		margin: 0 !important;
+		border: none !important;
+	}
+
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #main-document-content,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #document-and-notes,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #document-container,
+	html.imcodes-collabora-mobile.imcodes-collabora-readonly #document-container.readonly.mobile {
+		position: relative !important;
+		top: 0 !important;
+		bottom: 0 !important;
+		height: 100% !important;
+		padding: 0 !important;
+		margin: 0 !important;
+	}
+
 	/* Bottom formatting bar & mobile wizard safe-area clearance above virtual keyboard / Home Indicator */
 	#toolbar-down {
 		padding-bottom: env(safe-area-inset-bottom, 0px) !important;

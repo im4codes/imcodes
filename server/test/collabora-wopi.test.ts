@@ -29,6 +29,10 @@ import {
   wopiLockManager,
 } from '../src/services/collabora-wopi.js';
 import { commitServerFileFromWopi, resetOnlyOfficeDocumentKeyCacheForTests, writeFileToDaemon } from '../src/routes/onlyoffice.js';
+import {
+  clearCollaboraBrandingProxyCacheForTests,
+  rewriteCollaboraCoolHtml,
+} from '../src/routes/collabora-proxy.js';
 import { CLOUD_DOC_ERROR_CODES, CLOUD_DOCS_MAX_UPLOAD_BYTES } from '../../shared/cloud-docs.js';
 import { FS_CONDITIONAL_WRITE_CAPABILITY_V1, resolveOfficeEngine } from '../../shared/office-engine.js';
 import { P2P_WORKFLOW_MSG } from '../../shared/p2p-workflow-messages.js';
@@ -2542,6 +2546,152 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     expect(parsedSrvUrl.searchParams.get('imcodes_mobile')).toBe('1');
     expect(parsedSrvUrl.searchParams.get('permission')).toBeNull();
     } finally {
+      fs.rmSync(tmpStorageDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rewrites cool.html with content-hash cache-busting query params, serves CSP-safe branding-pre.js, and bypasses 128-day stale asset cache', async () => {
+    const sampleHtml = [
+      '<!DOCTYPE html><html><head>',
+      '<link rel="stylesheet" href="/collabora/browser/38e5d6ebeb/bundle.css" />',
+      '<link rel="stylesheet" href="/collabora/browser/38e5d6ebeb/branding.css">',
+      '</head><body>',
+      '<script type="text/javascript" src="/collabora/browser/38e5d6ebeb/global.js"></script>',
+      '<script src="/collabora/browser/38e5d6ebeb/bundle.js" defer></script>',
+      '<script src="/collabora/browser/38e5d6ebeb/branding.js"></script>',
+      '</body></html>',
+    ].join('\n');
+
+    const rewritten = rewriteCollaboraCoolHtml(sampleHtml, {
+      cssHash: 'css111aaa222',
+      jsHash: 'js333bbb444',
+      preHash: 'pre555ccc666',
+    });
+    expect(rewritten).toContain('href="/collabora/browser/38e5d6ebeb/branding.css?v=css111aaa222"');
+    expect(rewritten).toContain('src="/collabora/browser/38e5d6ebeb/branding.js?v=js333bbb444"');
+    expect(rewritten).toContain('src="/collabora/browser/38e5d6ebeb/branding-pre.js?v=pre555ccc666"');
+    expect(rewritten.indexOf('branding-pre.js?v=pre555ccc666')).toBeLessThan(rewritten.indexOf('global.js'));
+    // Zero inline <script> or <style> tags (strict CSP compliance)
+    expect(rewritten).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/i);
+    expect(rewritten).not.toMatch(/<style\b/i);
+    // Idempotent if re-run
+    expect(rewriteCollaboraCoolHtml(rewritten, {
+      cssHash: 'css111aaa222',
+      jsHash: 'js333bbb444',
+      preHash: 'pre555ccc666',
+    })).toBe(rewritten);
+
+    // Live proxy route verification against local mock coolwsd
+    clearCollaboraBrandingProxyCacheForTests();
+    let cssBody = '/* v1 */';
+    let jsBody = 'window.__v = 1;';
+    let receivedPostBody = '';
+    let receivedQuery = '';
+    const mockCoolwsd = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      if (reqUrl.pathname === '/collabora/browser/38e5d6ebeb/branding.css') {
+        res.writeHead(200, {
+          'Content-Type': 'text/css',
+          'Cache-Control': 'max-age=11059200',
+          'ETag': '"38e5d6ebeb"',
+        });
+        res.end(cssBody);
+        return;
+      }
+      if (reqUrl.pathname === '/collabora/browser/38e5d6ebeb/branding.js') {
+        res.writeHead(200, {
+          'Content-Type': 'application/javascript',
+          'Cache-Control': 'max-age=11059200',
+          'ETag': '"38e5d6ebeb"',
+        });
+        res.end(jsBody);
+        return;
+      }
+      if (reqUrl.pathname === '/collabora/browser/38e5d6ebeb/cool.html') {
+        receivedQuery = reqUrl.search;
+        const chunks: Buffer[] = [];
+        req.on('data', (chunk: Buffer) => chunks.push(chunk));
+        req.on('end', () => {
+          receivedPostBody = Buffer.concat(chunks).toString('utf8');
+          res.writeHead(200, {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'Content-Security-Policy': "style-src 'self'; script-src 'self' 'unsafe-eval'; default-src 'none'",
+          });
+          res.end(sampleHtml);
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end('not found');
+    });
+
+    await new Promise<void>((resolve) => mockCoolwsd.listen(0, '127.0.0.1', resolve));
+    const addr = mockCoolwsd.address() as { port: number };
+    const { db } = createWopiTestDb();
+    const tmpStorageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wopi-proxy-test-'));
+    try {
+      const app = buildApp(
+        makeEnv(db, tmpStorageDir, {
+          COLLABORA_INTERNAL_URL: `http://127.0.0.1:${addr.port}`,
+          COLLABORA_PUBLIC_URL: 'https://im.example.com/collabora',
+        }),
+      );
+
+      // 1. POST cool.html forwards token body + query and injects versioned asset query strings
+      const res1 = await app.request('/collabora/browser/38e5d6ebeb/cool.html?WOPISrc=test&permission=readonly&imcodes_mobile=1', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: 'access_token=tok_123&access_token_ttl=999999',
+      });
+      expect(res1.status).toBe(200);
+      expect(receivedQuery).toBe('?WOPISrc=test&permission=readonly&imcodes_mobile=1');
+      expect(receivedPostBody).toBe('access_token=tok_123&access_token_ttl=999999');
+      expect(res1.headers.get('cache-control')).toBe('no-store');
+      expect(res1.headers.get('content-security-policy')).toContain("script-src 'self' 'unsafe-eval'");
+      const html1 = await res1.text();
+      const expectedCssHash1 = sha256Hex(Buffer.from('/* v1 */')).slice(0, 12);
+      const expectedJsHash1 = sha256Hex(Buffer.from('window.__v = 1;')).slice(0, 12);
+      expect(html1).toContain(`branding.css?v=${expectedCssHash1}`);
+      expect(html1).toContain(`branding.js?v=${expectedJsHash1}`);
+      expect(html1).toMatch(/branding-pre\.js\?v=[0-9a-f]{12}/);
+
+      // 2. Updating mounted branding files changes ?v=<hash> even though coolwsd ETag stays "38e5d6ebeb"
+      cssBody = '/* v2 updated */';
+      jsBody = 'window.__v = 2;';
+      clearCollaboraBrandingProxyCacheForTests();
+      const res2 = await app.request('/collabora/browser/38e5d6ebeb/cool.html?WOPISrc=test');
+      expect(res2.status).toBe(200);
+      const html2 = await res2.text();
+      const expectedCssHash2 = sha256Hex(Buffer.from('/* v2 updated */')).slice(0, 12);
+      const expectedJsHash2 = sha256Hex(Buffer.from('window.__v = 2;')).slice(0, 12);
+      expect(expectedCssHash2).not.toBe(expectedCssHash1);
+      expect(expectedJsHash2).not.toBe(expectedJsHash1);
+      expect(html2).toContain(`branding.css?v=${expectedCssHash2}`);
+      expect(html2).toContain(`branding.js?v=${expectedJsHash2}`);
+
+      // 3. Serves branding-pre.js with no-cache & rejects invalid version path traversal
+      const preRes = await app.request('/collabora/browser/38e5d6ebeb/branding-pre.js');
+      expect(preRes.status).toBe(200);
+      expect(preRes.headers.get('cache-control')).toBe('no-cache, must-revalidate');
+      expect(await preRes.text()).toContain('imcodes-collabora-mobile');
+
+      const badRes = await app.request('/collabora/browser/..%2Fetc/cool.html');
+      expect(badRes.status).toBe(404);
+
+      // 4. Returns 404 when Collabora is disabled
+      const disabledApp = buildApp(
+        makeEnv(db, tmpStorageDir, {
+          OFFICE_ENGINE: 'onlyoffice',
+          COLLABORA_ENABLED: 'false',
+          ONLYOFFICE_ENABLED: 'true',
+        }),
+      );
+      const disabledRes = await disabledApp.request('/collabora/browser/38e5d6ebeb/cool.html');
+      expect(disabledRes.status).toBe(404);
+    } finally {
+      clearCollaboraBrandingProxyCacheForTests();
+      await new Promise<void>((resolve) => mockCoolwsd.close(() => resolve()));
       fs.rmSync(tmpStorageDir, { recursive: true, force: true });
     }
   });

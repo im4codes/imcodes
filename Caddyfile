@@ -21,10 +21,34 @@
 			header_up X-Forwarded-Prefix /onlyoffice
 		}
 	}
+	@collabora_cool_html {
+		path /collabora/browser/*/cool.html
+	}
+	@collabora_branding_pre {
+		path /collabora/browser/*/branding-pre.js
+	}
+	@collabora_branding {
+		path /collabora/browser/*/branding*.css /collabora/browser/*/branding*.js
+	}
 	handle /collabora/* {
-		reverse_proxy collabora:9980 {
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Forwarded-Host {host}
+		handle @collabora_cool_html {
+			reverse_proxy server:19138 {
+				header_up X-Forwarded-Proto {scheme}
+				header_up X-Forwarded-Host {host}
+			}
+		}
+		handle @collabora_branding_pre {
+			reverse_proxy server:19138
+		}
+		handle {
+			header @collabora_branding {
+				match status 2xx 304
+				>Cache-Control "no-cache, must-revalidate"
+			}
+			reverse_proxy collabora:9980 {
+				header_up X-Forwarded-Proto {scheme}
+				header_up X-Forwarded-Host {host}
+			}
 		}
 	}
 	reverse_proxy server:19138

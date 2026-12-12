@@ -461,7 +461,7 @@ export function clearCollaboraDiscoveryCache(): void {
   discoveryInflight.clear();
 }
 
-function resolveCandidateDiscoveryPrefixes(internalUrl: string, publicUrl: string): string[] {
+export function resolveCandidateDiscoveryPrefixes(internalUrl: string, publicUrl: string): string[] {
   try {
     const internalPath = new URL(internalUrl).pathname.replace(/\/+$/, '');
     if (internalPath) {

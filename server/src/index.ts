@@ -130,6 +130,7 @@ import { tabSharingRoutes } from './routes/tab-sharing.js';
 import { onlyofficeRoutes } from './routes/onlyoffice.js';
 import { createCloudDocsRoutes, registerCloudDocSummaryRuntimeDeps } from './routes/cloud-docs.js';
 import { createWopiRoutes } from './routes/wopi.js';
+import { createCollaboraBrowserProxyRoutes } from './routes/collabora-proxy.js';
 import {
   LocalCloudDocStorage,
   resolveCloudDocsStorageDir,
@@ -947,6 +948,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   });
   app.route('/api', createCloudDocsRoutes(cloudDocStorage, activeHub));
   app.route('/api/wopi', createWopiRoutes(cloudDocStorage, undefined, { hub: activeHub }));
+  app.route('/collabora/browser', createCollaboraBrowserProxyRoutes());
   app.route('/api', documentSharingRoutes);
   app.route('/api', tokenUsageRoutes);
   // Pod-sticky memory routes: serverId is read from the `?serverId=` query

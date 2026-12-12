@@ -63,6 +63,10 @@ describe('Dual Office Engine (ONLYOFFICE + Collabora) deployment config', () => 
     const caddy = readFileSync(join(repoRoot, 'Caddyfile'), 'utf8');
     expect(caddy).toContain('handle_path /onlyoffice/*');
     expect(caddy).toContain('handle /collabora/*');
+    expect(caddy).toContain('@collabora_cool_html');
+    expect(caddy).toContain('@collabora_branding_pre');
+    expect(caddy).toContain('@collabora_branding');
+    expect(caddy).toContain('>Cache-Control "no-cache, must-revalidate"');
     expect(caddy).toContain('reverse_proxy collabora:9980');
 
     const envExample = readFileSync(join(repoRoot, 'server/.env.example'), 'utf8');
@@ -515,6 +519,7 @@ exit 0
       const collabComposePath = join(project, 'docker-compose.collabora.yml');
       const brandingCssPath = join(project, 'deploy/collabora/branding-custom.css');
       const brandingJsPath = join(project, 'deploy/collabora/branding-custom.js');
+      const brandingPreJsPath = join(project, 'deploy/collabora/branding-pre.js');
 
       // 1. Fresh install in project directory
       writeFileSync(
@@ -535,6 +540,46 @@ exit 0
       expect(resFresh.status, resFresh.stderr).toBe(0);
       expect(existsSync(brandingCssPath)).toBe(true);
       expect(existsSync(brandingJsPath)).toBe(true);
+      expect(existsSync(brandingPreJsPath)).toBe(true);
+      const freshCaddy = readFileSync(caddyPath, 'utf8');
+      expect(freshCaddy).toContain('@collabora_cool_html');
+      expect(freshCaddy).toContain('@collabora_branding_pre');
+      expect(freshCaddy).toContain('@collabora_branding');
+      expect(freshCaddy).toContain('>Cache-Control "no-cache, must-revalidate"');
+
+      // 1b. Legacy Caddyfile with basic handle /collabora/* block is upgraded in-place & idempotently
+      const legacyCaddy = `office.example.com {
+\thandle /collabora/* {
+\t\treverse_proxy collabora:9980 {
+\t\t\theader_up X-Forwarded-Proto {scheme}
+\t\t\theader_up X-Forwarded-Host {host}
+\t\t}
+\t}
+\treverse_proxy server:19138
+}
+`;
+      writeFileSync(caddyPath, legacyCaddy);
+      const legacyCaddyInode = statSync(caddyPath).ino;
+      const resUpgradeCaddy = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resUpgradeCaddy.status, resUpgradeCaddy.stderr).toBe(0);
+      expect(statSync(caddyPath).ino).toBe(legacyCaddyInode);
+      const upgradedCaddy = readFileSync(caddyPath, 'utf8');
+      expect(upgradedCaddy).toContain('@collabora_cool_html');
+      expect(upgradedCaddy).toContain('@collabora_branding_pre');
+      expect(upgradedCaddy).toContain('@collabora_branding');
+      expect(upgradedCaddy).toContain('reverse_proxy server:19138');
+      expect(upgradedCaddy).toContain('reverse_proxy collabora:9980');
+      const resUpgradeCaddyRerun = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resUpgradeCaddyRerun.status, resUpgradeCaddyRerun.stderr).toBe(0);
+      expect(readFileSync(caddyPath, 'utf8')).toBe(upgradedCaddy);
 
       const parsedFresh = parse(readFileSync(collabComposePath, 'utf8')) as {
         services: {

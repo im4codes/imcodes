@@ -895,7 +895,7 @@ if [ "$COLLABORA_WOPI_INTERNAL_HOST" = "0.0.0.0" ]; then
 fi
 
 mkdir -p "$TARGET_DIR/deploy/collabora"
-for asset in branding-custom.css branding-custom.js; do
+for asset in branding-custom.css branding-custom.js branding-pre.js; do
   if [ -f "$REPO_ROOT/deploy/collabora/$asset" ]; then
     if [ "$TARGET_DIR" != "$REPO_ROOT" ] || [ ! -f "$TARGET_DIR/deploy/collabora/$asset" ]; then
       cp "$REPO_ROOT/deploy/collabora/$asset" "$TARGET_DIR/deploy/collabora/$asset"
@@ -914,32 +914,58 @@ else
   upgrade_collabora_compose "$COLLABORA_COMPOSE_FILE" "$COMPOSE_FILE" "$ENV_FILE"
 fi
 
-if [ ! -f "$CADDY_FILE" ]; then
-  cat > "$CADDY_FILE" <<EOF
-${CLEAN_DOMAIN} {
+emit_collabora_caddy_block() {
+  cat <<'CADDY_COLLAB_EOF'
+	@collabora_cool_html {
+		path /collabora/browser/*/cool.html
+	}
+	@collabora_branding_pre {
+		path /collabora/browser/*/branding-pre.js
+	}
+	@collabora_branding {
+		path /collabora/browser/*/branding*.css /collabora/browser/*/branding*.js
+	}
 	handle /collabora/* {
-		reverse_proxy collabora:9980 {
-			header_up X-Forwarded-Proto {scheme}
-			header_up X-Forwarded-Host {host}
+		handle @collabora_cool_html {
+			reverse_proxy server:19138 {
+				header_up X-Forwarded-Proto {scheme}
+				header_up X-Forwarded-Host {host}
+			}
+		}
+		handle @collabora_branding_pre {
+			reverse_proxy server:19138
+		}
+		handle {
+			header @collabora_branding {
+				match status 2xx 304
+				>Cache-Control "no-cache, must-revalidate"
+			}
+			reverse_proxy collabora:9980 {
+				header_up X-Forwarded-Proto {scheme}
+				header_up X-Forwarded-Host {host}
+			}
 		}
 	}
-	reverse_proxy server:19138
+CADDY_COLLAB_EOF
 }
-EOF
+
+if [ ! -f "$CADDY_FILE" ]; then
+  {
+    printf '%s {\n' "${CLEAN_DOMAIN}"
+    emit_collabora_caddy_block
+    printf '\treverse_proxy server:19138\n'
+    printf '}\n'
+  } > "$CADDY_FILE"
 elif ! grep -q "handle[[:space:]]\+/collabora/\*" "$CADDY_FILE"; then
   TMP_CADDY="$(mktemp)"
-  if awk '
+  COLLAB_BLOCK="$(emit_collabora_caddy_block)"
+  if awk -v block="$COLLAB_BLOCK" '
     BEGIN { inserted = 0 }
     {
       trimmed = $0
       sub(/^[[:space:]]+/, "", trimmed)
       if (trimmed ~ /^reverse_proxy([[:space:]]|$)/ && trimmed ~ /19138/ && !inserted) {
-        print "\thandle /collabora/* {"
-        print "\t\treverse_proxy collabora:9980 {"
-        print "\t\t\theader_up X-Forwarded-Proto {scheme}"
-        print "\t\t\theader_up X-Forwarded-Host {host}"
-        print "\t\t}"
-        print "\t}"
+        print block
         inserted = 1
       }
       print $0
@@ -951,6 +977,56 @@ elif ! grep -q "handle[[:space:]]\+/collabora/\*" "$CADDY_FILE"; then
   else
     rm -f "$TMP_CADDY"
     echo "Error: could not locate server upstream reverse_proxy (:19138) in $CADDY_FILE." >&2
+    exit 1
+  fi
+elif ! grep -q "@collabora_cool_html" "$CADDY_FILE" || ! grep -q "@collabora_branding_pre" "$CADDY_FILE" || ! grep -q "@collabora_branding" "$CADDY_FILE"; then
+  TMP_CADDY="$(mktemp)"
+  COLLAB_BLOCK="$(emit_collabora_caddy_block)"
+  if awk -v block="$COLLAB_BLOCK" '
+    function count_delta(str,    s, o, c) {
+      s = str
+      o = gsub(/\{/, "{", s)
+      s = str
+      c = gsub(/\}/, "}", s)
+      return o - c
+    }
+    BEGIN {
+      replaced = 0
+      skip_depth = 0
+      in_skip = 0
+    }
+    {
+      if (in_skip) {
+        skip_depth += count_delta($0)
+        if (skip_depth <= 0) {
+          in_skip = 0
+          skip_depth = 0
+        }
+        next
+      }
+      trimmed = $0
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (trimmed ~ /^@(collabora_cool_html|collabora_branding_pre|collabora_branding)([[:space:]]|\{|$)/) {
+        skip_depth = count_delta($0)
+        if (skip_depth > 0) in_skip = 1
+        next
+      }
+      if (!replaced && trimmed ~ /^handle[[:space:]]+\/collabora\/\*[[:space:]]*\{/) {
+        print block
+        replaced = 1
+        skip_depth = count_delta($0)
+        if (skip_depth > 0) in_skip = 1
+        next
+      }
+      print $0
+    }
+    END { if (!replaced) exit 2 }
+  ' "$CADDY_FILE" > "$TMP_CADDY"; then
+    cat "$TMP_CADDY" > "$CADDY_FILE"
+    rm -f "$TMP_CADDY"
+  else
+    rm -f "$TMP_CADDY"
+    echo "Error: failed to upgrade /collabora/* block in $CADDY_FILE." >&2
     exit 1
   fi
 fi
