@@ -88,4 +88,16 @@ describe('windows release publisher trust script', () => {
     expect(() => buildWindowsReleasePublisherTrustScriptForVariable('x; iex(1)', SIGNER))
       .toThrow('invalid_windows_release_publisher_path_variable');
   });
+
+  it('accepts valid Microsoft-rooted Azure Artifact Signing certificates without touching certificate stores', () => {
+    const code = buildWindowsReleasePublisherTrustScript('C:\\Program Files\\IM.codes\\imcodes-node.exe', SIGNER);
+    expect(code).toContain('Test-ImcodesAzureArtifactSigningCert $signer');
+    const azureCheckIndex = code.indexOf('Test-ImcodesAzureArtifactSigningCert $signer');
+    const legacyElseIndex = code.indexOf('throw \'release signer does not match the compiled trust anchor\'');
+    const storeWriteIndex = code.indexOf('Add-AnchoredCertificateToStore $storeName $signer');
+    expect(azureCheckIndex).toBeGreaterThan(-1);
+    expect(azureCheckIndex).toBeLessThan(legacyElseIndex);
+    expect(legacyElseIndex).toBeLessThan(storeWriteIndex);
+    expect(code).not.toContain('LocalMachine\\Root');
+  });
 });

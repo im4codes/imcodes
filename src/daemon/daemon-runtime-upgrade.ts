@@ -1008,6 +1008,9 @@ function verifyUnifiedReleaseAlignment(
     ...(manifest.artifact.authenticodeSignerSha256
       ? { authenticodeSignerSha256: manifest.artifact.authenticodeSignerSha256 }
       : {}),
+    ...(manifest.artifact.authenticodeSignerIdentity
+      ? { authenticodeSignerIdentity: manifest.artifact.authenticodeSignerIdentity }
+      : {}),
   });
   if (!check.ok) {
     throw new Error(`desktop_release_manifest_mismatch:${check.reason}`);

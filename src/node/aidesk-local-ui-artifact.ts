@@ -28,13 +28,14 @@ import {
 import { AIDESK_LOCAL_UI_EXECUTABLE_NAME } from '../../shared/aidesk-product.js';
 import { MACOS_REMOTE_DESKTOP_RESPONSIBLE_APP_PATH } from './macos-remote-desktop-responsible-spawn.js';
 import { WINDOWS_COMPILED_RELEASE_SIGNER_SHA256, verifyWindowsAuthenticodeSigners } from './windows-artifact-trust.js';
+import { isTrustedWindowsSignerManifestEntry } from '../../shared/windows-artifact-publisher.js';
 
 export interface AideskLocalUiVerifyDeps {
   platform: NodeJS.Platform;
   arch: string;
   execPath: string;
   trustedWindowsSignerSha256: string;
-  verifySigners: (paths: readonly string[], signerSha256: string) => Promise<boolean>;
+  verifySigners: typeof verifyWindowsAuthenticodeSigners;
   /** macOS: does the code signature of this helper (inside the app) verify? */
   codesignVerifies: (path: string) => Promise<boolean>;
   readFile: (path: string) => Buffer;
@@ -132,7 +133,10 @@ export async function resolveVerifiedAideskLocalUiDetailed(overrides: Partial<Ai
     const manifest = validateAideskLocalUiManifest(JSON.parse(deps.readFile(manifestPath).toString('utf8')), { os, arch });
     if (!manifest || manifest.size !== executableStat.size) return undefined;
     const trusted = deps.trustedWindowsSignerSha256;
-    if (os === 'win32' && (!/^[a-f0-9]{64}$/u.test(trusted) || manifest.signerSha256 !== trusted)) return undefined;
+    if (os === 'win32' && !isTrustedWindowsSignerManifestEntry(
+      { signerSha256: manifest.signerSha256, signerIdentity: manifest.signerIdentity },
+      trusted,
+    )) return undefined;
     const mtimeMs = Math.floor(executableStat.mtimeMs);
     const covered = (record: AideskLocalUiVerifiedRecord | null): boolean => record !== null && aideskLocalUiVerifiedRecordCovers(record, {
       manifest, size: executableStat.size, mtimeMs: executableStat.mtimeMs, ...(os === 'win32' ? { trustedSignerSha256: trusted } : {}),
@@ -145,7 +149,14 @@ export async function resolveVerifiedAideskLocalUiDetailed(overrides: Partial<Ai
       if (covered(record)) return { path: executable, sha256: manifest.sha256, size: executableStat.size, mtimeMs, source: 'record' };
     }
     if (await deps.hashFile(executable) !== manifest.sha256) return undefined;
-    if (os === 'win32' && !await deps.verifySigners([executable], trusted)) return undefined;
+    if (os === 'win32') {
+      const authentic = manifest.signerSha256 === trusted
+        ? await deps.verifySigners([executable], trusted)
+        : await deps.verifySigners([executable], trusted, undefined, {
+            expectedManifestSignerSha256: manifest.signerSha256,
+          });
+      if (!authentic) return undefined;
+    }
     // The file may have been swapped while it was being checked: the proof is only written for the very file that was looked at.
     const after = deps.lstat(executable);
     if (!isRegularFile(after) || after.size !== executableStat.size || Math.floor(after.mtimeMs) !== mtimeMs) return undefined;
@@ -155,7 +166,12 @@ export async function resolveVerifiedAideskLocalUiDetailed(overrides: Partial<Ai
         sha256: manifest.sha256,
         size: executableStat.size,
         mtimeMs,
-        ...(os === 'win32' ? { signerSha256: trusted } : {}),
+        ...(os === 'win32'
+          ? {
+              signerSha256: trusted,
+              ...(manifest.signerIdentity ? { signerIdentity: manifest.signerIdentity } : {}),
+            }
+          : {}),
         verifiedAtMs: deps.now(),
       });
     } catch { /* the proof is a cache: failing to leave it only means the next open verifies again */ }

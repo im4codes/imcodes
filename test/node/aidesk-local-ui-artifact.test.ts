@@ -19,6 +19,7 @@ import {
   validateAideskLocalUiManifest,
 } from '../../shared/aidesk-local-ui-artifact.js';
 import { lstatFileIdentity, resolveVerifiedAideskLocalUi, resolveVerifiedAideskLocalUiDetailed } from '../../src/node/aidesk-local-ui-artifact.js';
+import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID } from '../../shared/windows-artifact-publisher.js';
 // @ts-expect-error plain .mjs build script
 import * as artifactScript from '../../scripts/aidesk-ui-artifact.mjs';
 // @ts-expect-error plain .mjs build script
@@ -30,14 +31,30 @@ const SIGNER = 'ab'.repeat(32);
 const noRecord = { writeVerifiedRecord: () => undefined };
 
 /** <execDir>/aidesk-local-ui/<os>-<arch>/ with an executable and a manifest written by the real script. */
-function install(os: 'linux' | 'win32', arch: 'x64' | 'arm64' = 'x64', content = 'MZ-fake-executable') {
+function install(
+  os: 'linux' | 'win32',
+  arch: 'x64' | 'arm64' = 'x64',
+  content = 'MZ-fake-executable',
+  winSigner: { signerSha256?: string; signerIdentity?: string } = {},
+) {
   const execDir = temp();
   const directory = join(execDir, aideskLocalUiArtifactRelativeDirectory(os, arch));
   mkdirSync(directory, { recursive: true });
   const executable = join(directory, aideskLocalUiExecutableFileName(os));
   writeFileSync(executable, content);
   chmodSync(executable, 0o755);
-  artifactScript.writeManifest({ dir: directory, os, arch, version: '2026.10.1', ...(os === 'win32' ? { signerSha256: SIGNER } : {}) });
+  artifactScript.writeManifest({
+    dir: directory,
+    os,
+    arch,
+    version: '2026.10.1',
+    ...(os === 'win32'
+      ? {
+          signerSha256: winSigner.signerSha256 ?? SIGNER,
+          ...(winSigner.signerIdentity ? { signerIdentity: winSigner.signerIdentity } : {}),
+        }
+      : {}),
+  });
   return { execDir, directory, executable, execPath: join(execDir, os === 'win32' ? 'imcodes-node.exe' : 'imcodes-node-linux') };
 }
 
@@ -285,5 +302,87 @@ describe('a file\'s write time is the same whole milliseconds for the node and f
     expect(identity.size).toBe(1);
     expect(identity.isFile()).toBe(true);
     expect(lstatFileIdentity(join(dir, 'missing'))).toBeUndefined();
+  });
+});
+
+describe('Azure Artifact Signing dual-trust for Windows aiDesk UI', () => {
+  const ROTATED_AZURE_LEAF = 'cd'.repeat(32);
+
+  it('accepts a rotated Azure leaf with pinned signerIdentity, passes manifest binding to verifySigners, and caches signerIdentity', async () => {
+    const installed = install('win32', 'x64', 'MZ-azure-ui', {
+      signerSha256: ROTATED_AZURE_LEAF,
+      signerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+    });
+    expect(artifactScript.verifyManifest({ dir: installed.directory, os: 'win32', arch: 'x64', version: '2026.10.1' }))
+      .toMatchObject({ signerSha256: ROTATED_AZURE_LEAF, signerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID });
+
+    const calls: unknown[][] = [];
+    const first = await resolveVerifiedAideskLocalUiDetailed({
+      platform: 'win32',
+      arch: 'x64',
+      execPath: installed.execPath,
+      trustedWindowsSignerSha256: SIGNER,
+      verifySigners: async (...args) => {
+        calls.push(args);
+        return true;
+      },
+    });
+    expect(first?.source).toBe('full');
+    expect(calls).toEqual([[
+      [installed.executable],
+      SIGNER,
+      undefined,
+      { expectedManifestSignerSha256: ROTATED_AZURE_LEAF },
+    ]]);
+
+    // Second lookup hits the cached record with matching signerIdentity and skips verifySigners.
+    let calledAgain = false;
+    const second = await resolveVerifiedAideskLocalUiDetailed({
+      platform: 'win32',
+      arch: 'x64',
+      execPath: installed.execPath,
+      trustedWindowsSignerSha256: SIGNER,
+      verifySigners: async () => { calledAgain = true; return true; },
+    });
+    expect(second?.source).toBe('record');
+    expect(calledAgain).toBe(false);
+
+    // Stripping signerIdentity from the manifest fails closed even if the verified record still exists on disk.
+    const manifestPath = join(installed.directory, AIDESK_LOCAL_UI_MANIFEST_FILENAME);
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    delete manifest.signerIdentity;
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    expect(await resolveVerifiedAideskLocalUi({
+      platform: 'win32',
+      arch: 'x64',
+      execPath: installed.execPath,
+      trustedWindowsSignerSha256: SIGNER,
+      verifySigners: async () => true,
+    })).toBeUndefined();
+  });
+
+  it('rejects bogus signerIdentity and empty compiled anchors', async () => {
+    const installed = install('win32', 'x64', 'MZ-azure-ui', {
+      signerSha256: ROTATED_AZURE_LEAF,
+      signerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+    });
+    expect(await resolveVerifiedAideskLocalUi({
+      platform: 'win32',
+      arch: 'x64',
+      execPath: installed.execPath,
+      trustedWindowsSignerSha256: '',
+      verifySigners: async () => true,
+    })).toBeUndefined();
+    expect(validateAideskLocalUiManifest({
+      schemaVersion: 1,
+      artifact: 'aidesk-local-ui.exe',
+      os: 'win32',
+      arch: 'x64',
+      version: '2026.10.1',
+      size: 10,
+      sha256: 'a'.repeat(64),
+      signerSha256: ROTATED_AZURE_LEAF,
+      signerIdentity: 'azure:untrusted',
+    }, { os: 'win32', arch: 'x64' })).toBeNull();
   });
 });

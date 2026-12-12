@@ -55,6 +55,7 @@ export const PINNED_LIBWEBRTC_REVISION = nativePins.libwebrtcRevision;
 export const PINNED_DEPOT_TOOLS_REVISION = nativePins.depotToolsRevision;
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
+const AZURE_ARTIFACT_SIGNING_PUBLISHER_ID = 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69';
 const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/;
 const MACOS_VERSION_RE = /^(?:1[0-9]|[2-9][0-9])\.[0-9]{1,2}(?:\.[0-9]{1,2})?$/;
 const APPLE_TEAM_ID_RE = /^[A-Z0-9]{10}$/;
@@ -66,8 +67,8 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function exactKeys(value, keys) {
-  const expected = new Set(keys);
+function exactKeys(value, keys, optional = []) {
+  const expected = new Set([...keys, ...optional]);
   return keys.every((key) => Object.prototype.hasOwnProperty.call(value, key))
     && Object.keys(value).every((key) => expected.has(key));
 }
@@ -199,7 +200,7 @@ function validateWindowsRemoteDesktopWorkerReleaseManifest(value, expectedVersio
       'manifestVersion', 'workerVersion', 'protocolVersion', 'ipcVersion', 'os', 'arch',
       'fileName', 'size', 'sha256', 'authenticodeSignerSha256', 'libwebrtcRevision',
       'virtualDisplay', 'toolchain',
-    ])
+    ], ['authenticodeSignerIdentity'])
     || value.manifestVersion !== 2
     || typeof value.workerVersion !== 'string' || !VERSION_RE.test(value.workerVersion)
     || (expectedVersion !== undefined && value.workerVersion !== expectedVersion)
@@ -212,6 +213,7 @@ function validateWindowsRemoteDesktopWorkerReleaseManifest(value, expectedVersio
     || typeof value.sha256 !== 'string' || !SHA256_RE.test(value.sha256)
     || typeof value.authenticodeSignerSha256 !== 'string'
     || !SHA256_RE.test(value.authenticodeSignerSha256)
+    || (value.authenticodeSignerIdentity !== undefined && value.authenticodeSignerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID)
     || value.libwebrtcRevision !== PINNED_LIBWEBRTC_REVISION
     || !isRecord(value.virtualDisplay)
     || !exactKeys(value.virtualDisplay, [

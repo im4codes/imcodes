@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 
 export const NODE_EXE_MANIFEST_SCHEMA_VERSION = 1;
 export const NODE_EXE_MANIFEST_SUFFIX = '.manifest.json';
+export const AZURE_ARTIFACT_SIGNING_PUBLISHER_ID = 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69';
 
 const SHA256_RE = /^[a-f0-9]{64}$/;
 const SUPPORTED_PLATFORMS = new Set(['linux', 'darwin', 'win32']);
@@ -103,6 +104,7 @@ export async function createNodeExeManifest({
   helperPath,
   helperRelativePath,
   authenticodeSignerSha256,
+  authenticodeSignerIdentity,
   abiProfile,
   nodeProvider,
   nodeBinarySha256,
@@ -134,11 +136,15 @@ export async function createNodeExeManifest({
       size: helper.size,
       sha256: await sha256File(helperPath),
       ...(authenticodeSignerSha256 ? { authenticodeSignerSha256 } : {}),
+      ...(authenticodeSignerIdentity ? { authenticodeSignerIdentity } : {}),
     };
   }
   if (authenticodeSignerSha256 !== undefined
     && (typeof authenticodeSignerSha256 !== 'string' || !SHA256_RE.test(authenticodeSignerSha256))) {
     throw new Error('invalid Authenticode signer SHA-256');
+  }
+  if (authenticodeSignerIdentity !== undefined && authenticodeSignerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) {
+    throw new Error('invalid Authenticode signer identity');
   }
   const manifest = {
     schemaVersion: NODE_EXE_MANIFEST_SCHEMA_VERSION,
@@ -150,6 +156,7 @@ export async function createNodeExeManifest({
       sha256: await sha256File(artifactPath),
       ...(abiProfile !== undefined ? { abiProfile } : {}),
       ...(authenticodeSignerSha256 ? { authenticodeSignerSha256 } : {}),
+      ...(authenticodeSignerIdentity ? { authenticodeSignerIdentity } : {}),
     },
     ...(computerUseHelper ? { computerUseHelper } : {}),
     toolchain: {
@@ -188,6 +195,8 @@ function assertManifestShape(value, manifestPath) {
   if (typeof artifact.sha256 !== 'string' || !SHA256_RE.test(artifact.sha256)) fail('artifact.sha256 must be lowercase SHA-256 hex');
   if (artifact.authenticodeSignerSha256 !== undefined
     && (typeof artifact.authenticodeSignerSha256 !== 'string' || !SHA256_RE.test(artifact.authenticodeSignerSha256))) fail('artifact.authenticodeSignerSha256 is invalid');
+  if (artifact.authenticodeSignerIdentity !== undefined
+    && artifact.authenticodeSignerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) fail('artifact.authenticodeSignerIdentity is invalid');
   if (computerUseHelper !== undefined) {
     if (!computerUseHelper || typeof computerUseHelper !== 'object' || Array.isArray(computerUseHelper)) fail('computerUseHelper must be an object');
     if (typeof computerUseHelper.relativePath !== 'string' || computerUseHelper.relativePath.length === 0
@@ -197,6 +206,8 @@ function assertManifestShape(value, manifestPath) {
     if (typeof computerUseHelper.sha256 !== 'string' || !SHA256_RE.test(computerUseHelper.sha256)) fail('computerUseHelper.sha256 is invalid');
     if (computerUseHelper.authenticodeSignerSha256 !== undefined
       && (typeof computerUseHelper.authenticodeSignerSha256 !== 'string' || !SHA256_RE.test(computerUseHelper.authenticodeSignerSha256))) fail('computerUseHelper.authenticodeSignerSha256 is invalid');
+    if (computerUseHelper.authenticodeSignerIdentity !== undefined
+      && computerUseHelper.authenticodeSignerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) fail('computerUseHelper.authenticodeSignerIdentity is invalid');
   }
   if (!toolchain || typeof toolchain !== 'object' || Array.isArray(toolchain)) fail('toolchain must be an object');
   if (typeof toolchain.nodeVersion !== 'string' || !/^v\d+\.\d+\.\d+$/.test(toolchain.nodeVersion)) fail('toolchain.nodeVersion is invalid');
@@ -293,7 +304,10 @@ export async function verifyNodeExeManifestSet(artifactDirectory, expectedFileNa
       }
       if (manifest.artifact.os === 'win32') {
         const signer = manifest.artifact.authenticodeSignerSha256;
-        if (!signer || manifest.computerUseHelper.authenticodeSignerSha256 !== signer) {
+        const helperSigner = manifest.computerUseHelper?.authenticodeSignerSha256;
+        const bothAzure = manifest.artifact.authenticodeSignerIdentity === AZURE_ARTIFACT_SIGNING_PUBLISHER_ID
+          && manifest.computerUseHelper?.authenticodeSignerIdentity === AZURE_ARTIFACT_SIGNING_PUBLISHER_ID;
+        if (!signer || !helperSigner || (helperSigner !== signer && !bothAzure)) {
           throw new Error('Windows controlled-node executable and Computer Use helper do not share one Authenticode signer');
         }
       }

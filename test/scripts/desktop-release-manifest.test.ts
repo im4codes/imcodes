@@ -9,9 +9,11 @@ import {
   desktopReleaseTargetManifestFilename,
   mergeDesktopReleaseManifests,
   safeValidateDesktopReleaseManifest,
+  validateDaemonRuntimeManifest,
   validateDesktopReleaseManifest,
   verifyDesktopReleaseComponentIdentity,
 } from '../../shared/desktop-release-manifest.js';
+import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID } from '../../shared/windows-artifact-publisher.js';
 import {
   buildDesktopReleaseManifest,
   verifyDesktopReleaseManifest,
@@ -271,5 +273,54 @@ describe('desktop release manifest', () => {
     const signerBroken = JSON.parse(JSON.stringify(manifest));
     signerBroken.targets['win32-x64'].components['remote-desktop'].compat.authenticodeSignerSha256 = 'e'.repeat(64);
     expect(safeValidateDesktopReleaseManifest(signerBroken).ok).toBe(false);
+  });
+
+  it('allows rotated Windows leaf hashes across components when every component carries the pinned Azure identity, and rejects partial/invalid identities', async () => {
+    const version = '2026.5.3000';
+    const gitSha = '1234567890abcdef';
+    const winDir = makeTempDir('drm-azure-');
+    seedTargetArtifacts(winDir, 'win32-x64', version);
+    const baseManifest = await buildDesktopReleaseManifest({
+      distDir: winDir,
+      target: 'win32-x64',
+      releaseVersion: version,
+      gitSha,
+    });
+
+    const azureRotated = JSON.parse(JSON.stringify(baseManifest));
+    const leaves = ['1'.repeat(64), '2'.repeat(64), '3'.repeat(64), '4'.repeat(64)] as const;
+    const names = ['imcodes-node', 'remote-desktop', 'open-computer-use', 'daemon-runtime'] as const;
+    names.forEach((name, idx) => {
+      azureRotated.targets['win32-x64'].components[name].compat.authenticodeSignerSha256 = leaves[idx];
+      azureRotated.targets['win32-x64'].components[name].compat.authenticodeSignerIdentity = AZURE_ARTIFACT_SIGNING_PUBLISHER_ID;
+    });
+    expect(safeValidateDesktopReleaseManifest(azureRotated).ok).toBe(true);
+    expect(verifyDesktopReleaseComponentIdentity(azureRotated, 'win32-x64', 'daemon-runtime', {
+      authenticodeSignerSha256: leaves[3],
+      authenticodeSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+    }).ok).toBe(true);
+    expect(verifyDesktopReleaseComponentIdentity(azureRotated, 'win32-x64', 'daemon-runtime', {
+      authenticodeSignerSha256: leaves[3],
+      authenticodeSignerIdentity: 'azure:wrong',
+    })).toEqual({ ok: false, reason: 'daemon-runtime_signer_identity_mismatch' });
+
+    // Missing Azure identity on one rotated component must still fail cross-component validation.
+    const partialAzure = JSON.parse(JSON.stringify(azureRotated));
+    delete partialAzure.targets['win32-x64'].components['open-computer-use'].compat.authenticodeSignerIdentity;
+    expect(safeValidateDesktopReleaseManifest(partialAzure).ok).toBe(false);
+
+    // Unknown identity value fails schema validation.
+    const bogusAzure = JSON.parse(JSON.stringify(azureRotated));
+    bogusAzure.targets['win32-x64'].components['imcodes-node'].compat.authenticodeSignerIdentity = 'azure:unknown';
+    expect(safeValidateDesktopReleaseManifest(bogusAzure).ok).toBe(false);
+
+    // Daemon runtime manifest validator preserves and checks authenticodeSignerIdentity.
+    const drManifest = JSON.parse(readFileSync(join(winDir, 'daemon-runtime/daemon-runtime-win32-x64.manifest.json'), 'utf8'));
+    drManifest.artifact.authenticodeSignerIdentity = AZURE_ARTIFACT_SIGNING_PUBLISHER_ID;
+    expect(validateDaemonRuntimeManifest(drManifest, 'win32-x64').artifact.authenticodeSignerIdentity)
+      .toBe(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
+    drManifest.artifact.authenticodeSignerIdentity = 'azure:wrong';
+    expect(() => validateDaemonRuntimeManifest(drManifest, 'win32-x64'))
+      .toThrow('daemon_runtime_manifest_invalid:authenticodeSignerIdentity');
   });
 });

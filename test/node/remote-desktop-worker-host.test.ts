@@ -40,9 +40,11 @@ import {
 import {
   RemoteDesktopWorkerHost,
   verifyRemoteDesktopWorkerArtifact,
+  verifyRemoteDesktopWorkerArtifactForLaunch,
   verifyWindowsAuthenticodeSigners,
   type VerifiedRemoteDesktopWorkerArtifact,
 } from '../../src/node/remote-desktop-worker-host.js';
+import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID } from '../../shared/windows-artifact-publisher.js';
 import {
   REMOTE_DESKTOP_WORKER_DIAGNOSTIC_EVENT,
   type RemoteDesktopWorkerDiagnosticEvent,
@@ -428,6 +430,85 @@ describe('remote desktop worker artifact and IPC host', () => {
       executablePath,
       manifest.authenticodeSignerSha256,
     )).toBeNull();
+  });
+
+  it('accepts rotated Azure Artifact Signing worker and virtual-display leaves with pinned identities and rejects tampered leaves without identity', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'imcodes-rd-azure-trust-'));
+    cleanup.push(() => rm(root, { recursive: true, force: true }));
+    const platform = join(root, 'win32-x64');
+    const virtualDisplay = join(platform, 'virtual-display');
+    await mkdir(virtualDisplay, { recursive: true });
+    const executablePath = join(platform, REMOTE_DESKTOP_WORKER_FILENAME);
+    const workerBytes = Buffer.from('azure-signed-worker');
+    const archiveBytes = Buffer.from('azure-signed-vd-zip');
+    await writeFile(executablePath, workerBytes);
+    await writeFile(join(platform, 'imcodes-virtual-display.zip'), archiveBytes);
+    const virtualFiles = REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES.map((name) => ({
+      name,
+      bytes: Buffer.from(`azure-pkg:${name}`),
+    }));
+    for (const file of virtualFiles) await writeFile(join(virtualDisplay, file.name), file.bytes);
+
+    const anchor = manifest.authenticodeSignerSha256;
+    const workerLeaf = '1'.repeat(64);
+    const dllLeaf = '2'.repeat(64);
+    const catLeaf = '3'.repeat(64);
+    const vdManifestPath = join(virtualDisplay, REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME);
+    const writeVdManifest = async (extra: Record<string, unknown>) => {
+      await writeFile(vdManifestPath, JSON.stringify({
+        manifestVersion: 1,
+        hardwareId: 'ImcodesVirtualDisplay',
+        dllSignerSha256: dllLeaf,
+        catalogSignerSha256: catLeaf,
+        ...extra,
+        files: virtualFiles.map((file) => ({
+          name: file.name,
+          size: file.bytes.length,
+          sha256: createHash('sha256').update(file.bytes).digest('hex'),
+        })),
+      }));
+    };
+
+    const onDiskManifest = {
+      ...manifest,
+      size: workerBytes.length,
+      sha256: createHash('sha256').update(workerBytes).digest('hex'),
+      authenticodeSignerSha256: workerLeaf,
+      authenticodeSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+      virtualDisplay: {
+        ...manifest.virtualDisplay,
+        size: archiveBytes.length,
+        sha256: createHash('sha256').update(archiveBytes).digest('hex'),
+      },
+    };
+    await writeFile(`${executablePath}.manifest.json`, JSON.stringify(onDiskManifest));
+
+    // Reject if dll/catalog leaf differs from worker leaf without explicit Azure identity.
+    await writeVdManifest({});
+    expect(verifyRemoteDesktopWorkerArtifact(executablePath, anchor)).toBeNull();
+
+    // Accept when explicit Azure identities are present, and verify launch binds all 3 leaves.
+    await writeVdManifest({
+      dllSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+      catalogSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+    });
+    const verified = verifyRemoteDesktopWorkerArtifact(executablePath, anchor);
+    expect(verified).toMatchObject({ executablePath, manifest: { authenticodeSignerSha256: workerLeaf } });
+    expect(verifyRemoteDesktopWorkerArtifact(executablePath, '')).toBeNull();
+
+    const verifySigners = vi.fn(async () => true);
+    const launched = await verifyRemoteDesktopWorkerArtifactForLaunch(verified!, anchor, verifySigners as never);
+    expect(launched).toMatchObject({ executablePath });
+    expect(verifySigners).toHaveBeenCalledWith(
+      [
+        executablePath,
+        join(virtualDisplay, 'imcodes-virtual-display.dll'),
+        join(virtualDisplay, 'imcodes-virtual-display.cat'),
+      ],
+      anchor,
+      undefined,
+      { expectedManifestSignerSha256: [workerLeaf, dllLeaf, catLeaf] },
+    );
   });
 
   it('checks Authenticode status and the compiled signer without a shell command', async () => {

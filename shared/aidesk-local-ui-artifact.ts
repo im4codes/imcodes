@@ -10,6 +10,8 @@
  */
 import { AIDESK_LOCAL_UI_EXECUTABLE_NAME } from './aidesk-product.js';
 
+import { isValidWindowsSignerIdentity } from './windows-artifact-publisher.js';
+
 export const AIDESK_LOCAL_UI_ARTIFACT_DIRECTORY = 'aidesk-local-ui' as const;
 export const AIDESK_LOCAL_UI_MANIFEST_FILENAME = 'aidesk-local-ui.manifest.json' as const;
 export const AIDESK_LOCAL_UI_MANIFEST_SCHEMA_VERSION = 1 as const;
@@ -42,6 +44,8 @@ export interface AideskLocalUiManifest {
   sha256: string;
   /** Windows only: the Authenticode signer (sha256 of its certificate) the executable must carry. */
   signerSha256?: string;
+  /** Windows only: pinned publisher identity when verified by root+subject+EKU (e.g. Azure Artifact Signing). */
+  signerIdentity?: string;
 }
 
 export function aideskLocalUiExecutableFileName(os: AideskLocalUiPlatform): string {
@@ -65,7 +69,7 @@ export function validateAideskLocalUiManifest(
 ): AideskLocalUiManifest | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const candidate = value as Record<string, unknown>;
-  if (!exactKeys(candidate, ['schemaVersion', 'artifact', 'os', 'arch', 'version', 'size', 'sha256'], ['signerSha256'])) return null;
+  if (!exactKeys(candidate, ['schemaVersion', 'artifact', 'os', 'arch', 'version', 'size', 'sha256'], ['signerSha256', 'signerIdentity'])) return null;
   if (candidate.schemaVersion !== AIDESK_LOCAL_UI_MANIFEST_SCHEMA_VERSION) return null;
   if (candidate.os !== expected.os || candidate.arch !== expected.arch) return null;
   if (candidate.artifact !== aideskLocalUiExecutableFileName(expected.os)) return null;
@@ -73,6 +77,7 @@ export function validateAideskLocalUiManifest(
   if (typeof candidate.size !== 'number' || !Number.isSafeInteger(candidate.size) || candidate.size <= 0 || candidate.size > AIDESK_LOCAL_UI_MAX_BYTES) return null;
   if (typeof candidate.sha256 !== 'string' || !SHA256_RE.test(candidate.sha256)) return null;
   if (candidate.signerSha256 !== undefined && (typeof candidate.signerSha256 !== 'string' || !SHA256_RE.test(candidate.signerSha256))) return null;
+  if (candidate.signerIdentity !== undefined && !isValidWindowsSignerIdentity(candidate.signerIdentity)) return null;
   // Windows executables must name the signer they were signed by; the others have no signature of their own to name.
   if (expected.os === 'win32' && candidate.signerSha256 === undefined) return null;
   return candidate as unknown as AideskLocalUiManifest;
@@ -99,19 +104,22 @@ export interface AideskLocalUiVerifiedRecord {
   mtimeMs: number;
   /** The Authenticode signer (Windows) it was verified against; absent where there is no signature of its own. */
   signerSha256?: string;
+  /** Pinned publisher identity (Windows) when verified under dual-trust (e.g. Azure Artifact Signing). */
+  signerIdentity?: string;
   verifiedAtMs: number;
 }
 
 export function validateAideskLocalUiVerifiedRecord(value: unknown): AideskLocalUiVerifiedRecord | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const candidate = value as Record<string, unknown>;
-  if (!exactKeys(candidate, ['schemaVersion', 'sha256', 'size', 'mtimeMs', 'verifiedAtMs'], ['signerSha256'])) return null;
+  if (!exactKeys(candidate, ['schemaVersion', 'sha256', 'size', 'mtimeMs', 'verifiedAtMs'], ['signerSha256', 'signerIdentity'])) return null;
   if (candidate.schemaVersion !== AIDESK_LOCAL_UI_VERIFIED_SCHEMA_VERSION) return null;
   if (typeof candidate.sha256 !== 'string' || !SHA256_RE.test(candidate.sha256)) return null;
   if (typeof candidate.size !== 'number' || !Number.isSafeInteger(candidate.size) || candidate.size <= 0 || candidate.size > AIDESK_LOCAL_UI_MAX_BYTES) return null;
   if (typeof candidate.mtimeMs !== 'number' || !Number.isSafeInteger(candidate.mtimeMs) || candidate.mtimeMs < 0) return null;
   if (typeof candidate.verifiedAtMs !== 'number' || !Number.isSafeInteger(candidate.verifiedAtMs) || candidate.verifiedAtMs < 0) return null;
   if (candidate.signerSha256 !== undefined && (typeof candidate.signerSha256 !== 'string' || !SHA256_RE.test(candidate.signerSha256))) return null;
+  if (candidate.signerIdentity !== undefined && !isValidWindowsSignerIdentity(candidate.signerIdentity)) return null;
   return candidate as unknown as AideskLocalUiVerifiedRecord;
 }
 
@@ -124,7 +132,8 @@ export function aideskLocalUiVerifiedRecordCovers(
     && record.size === current.manifest.size
     && record.size === current.size
     && record.mtimeMs === Math.floor(current.mtimeMs)
-    && record.signerSha256 === (current.trustedSignerSha256 ?? current.manifest.signerSha256);
+    && record.signerSha256 === (current.trustedSignerSha256 ?? current.manifest.signerSha256)
+    && record.signerIdentity === current.manifest.signerIdentity;
 }
 
 /**

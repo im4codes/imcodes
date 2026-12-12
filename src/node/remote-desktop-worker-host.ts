@@ -70,6 +70,7 @@ import {
   WINDOWS_COMPILED_RELEASE_SIGNER_SHA256,
   verifyWindowsAuthenticodeSigners,
 } from './windows-artifact-trust.js';
+import { isTrustedWindowsSignerManifestEntry } from '../../shared/windows-artifact-publisher.js';
 import { REMOTE_DESKTOP_LOCAL_WORKER_MSG } from '../../shared/remote-desktop-local-management.js';
 export { verifyWindowsAuthenticodeSigners } from './windows-artifact-trust.js';
 
@@ -169,7 +170,10 @@ export function verifyRemoteDesktopWorkerArtifact(
     const manifest = validateRemoteDesktopWorkerManifest(rawManifest)
       ?? upgradeLegacyRemoteDesktopWorkerManifest(rawManifest, expectedWorkerVersion);
     if (!manifest || executableStat.size !== manifest.size
-      || manifest.authenticodeSignerSha256 !== trustedSignerSha256) return null;
+      || !isTrustedWindowsSignerManifestEntry(
+        { signerSha256: manifest.authenticodeSignerSha256, signerIdentity: manifest.authenticodeSignerIdentity },
+        trustedSignerSha256,
+      )) return null;
     const digest = createHash('sha256').update(readFileSync(executablePath)).digest('hex');
     if (digest !== manifest.sha256) return null;
     if (!virtualDisplayArchiveStat.isFile() || virtualDisplayArchiveStat.isSymbolicLink()
@@ -186,12 +190,21 @@ export function verifyRemoteDesktopWorkerArtifact(
       ...(virtualDisplayManifest?.files.map((file) => file.name) ?? []),
     ]);
     const virtualDisplayEntries = readdirSync(virtualDisplayDirectory, { withFileTypes: true });
+    const virtualDisplayFileTrusted = (signerSha256: string, explicitIdentity?: string): boolean => {
+      if (explicitIdentity !== undefined) {
+        return isTrustedWindowsSignerManifestEntry(
+          { signerSha256, signerIdentity: explicitIdentity },
+          trustedSignerSha256,
+        );
+      }
+      return signerSha256 === manifest.authenticodeSignerSha256;
+    };
     if (!virtualDisplayManifest
       || virtualDisplayEntries.length !== expectedVirtualDisplayEntries.size
       || virtualDisplayEntries.some((entry) => !entry.isFile()
         || !expectedVirtualDisplayEntries.has(entry.name))
-      || virtualDisplayManifest.dllSignerSha256 !== trustedSignerSha256
-      || virtualDisplayManifest.catalogSignerSha256 !== trustedSignerSha256) return null;
+      || !virtualDisplayFileTrusted(virtualDisplayManifest.dllSignerSha256, virtualDisplayManifest.dllSignerIdentity)
+      || !virtualDisplayFileTrusted(virtualDisplayManifest.catalogSignerSha256, virtualDisplayManifest.catalogSignerIdentity)) return null;
     for (const file of virtualDisplayManifest.files) {
       const path = join(virtualDisplayDirectory, file.name);
       const fileStat = lstatSync(path);
@@ -214,11 +227,29 @@ export async function verifyRemoteDesktopWorkerArtifactForLaunch(
     trustedSignerSha256,
   );
   if (!current) return null;
-  const authentic = await verifySigners([
+  let vdManifest: ReturnType<typeof validateRemoteDesktopVirtualDisplayPackageManifest> = null;
+  try {
+    vdManifest = validateRemoteDesktopVirtualDisplayPackageManifest(
+      JSON.parse(readFileSync(join(current.virtualDisplayDirectory, REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME), 'utf8')),
+    );
+  } catch {
+    return null;
+  }
+  if (!vdManifest) return null;
+  const manifestSigners = [
+    current.manifest.authenticodeSignerSha256,
+    vdManifest.dllSignerSha256,
+    vdManifest.catalogSignerSha256,
+  ] as const;
+  const paths = [
     current.executablePath,
     join(current.virtualDisplayDirectory, 'imcodes-virtual-display.dll'),
     join(current.virtualDisplayDirectory, 'imcodes-virtual-display.cat'),
-  ], trustedSignerSha256);
+  ] as const;
+  const needsManifestLeafBinding = manifestSigners.some((signer) => signer !== trustedSignerSha256);
+  const authentic = needsManifestLeafBinding
+    ? await verifySigners(paths, trustedSignerSha256, undefined, { expectedManifestSignerSha256: manifestSigners })
+    : await verifySigners(paths, trustedSignerSha256);
   return authentic ? current : null;
 }
 

@@ -66,6 +66,7 @@ function addStaticFileEntry(artifacts, artifactsDir, stageDir, spec) {
     ...(spec.arch ? { arch: spec.arch } : {}),
     ...(spec.abiProfile && spec.abiProfile !== 'modern' ? { abiProfile: spec.abiProfile } : {}),
     ...(spec.authenticodeSignerSha256 ? { authenticodeSignerSha256: spec.authenticodeSignerSha256 } : {}),
+    ...(spec.authenticodeSignerIdentity ? { authenticodeSignerIdentity: spec.authenticodeSignerIdentity } : {}),
   };
   artifacts[key] = entry;
   stageAsset(artifactsDir, stageDir, spec.relativePath, spec.assetFilename);
@@ -202,6 +203,9 @@ export function generateControlledNodeReleaseManifest({
     const signer = typeof art.authenticodeSignerSha256 === 'string' && /^[0-9a-f]{64}$/i.test(art.authenticodeSignerSha256)
       ? art.authenticodeSignerSha256.toLowerCase()
       : undefined;
+    const signerIdentity = typeof art.authenticodeSignerIdentity === 'string' && art.authenticodeSignerIdentity
+      ? art.authenticodeSignerIdentity
+      : undefined;
     const key = entryKey('node', spec.os, spec.arch, spec.abiProfile);
     artifacts[key] = {
       asset: 'node',
@@ -214,6 +218,7 @@ export function generateControlledNodeReleaseManifest({
       arch: spec.arch,
       ...(spec.abiProfile !== 'modern' ? { abiProfile: spec.abiProfile } : {}),
       ...(signer ? { authenticodeSignerSha256: signer } : {}),
+      ...(signerIdentity ? { authenticodeSignerIdentity: signerIdentity } : {}),
     };
     stageAsset(absDir, absStageDir, spec.filename, spec.filename);
   }
@@ -331,6 +336,9 @@ export function generateControlledNodeReleaseManifest({
       const signer = typeof rtManifest.artifact.authenticodeSignerSha256 === 'string'
         ? rtManifest.artifact.authenticodeSignerSha256.toLowerCase()
         : undefined;
+      const signerIdentity = typeof rtManifest.artifact.authenticodeSignerIdentity === 'string'
+        ? rtManifest.artifact.authenticodeSignerIdentity
+        : undefined;
       addStaticFileEntry(artifacts, absDir, absStageDir, {
         asset: 'daemon-runtime-manifest',
         os: rt.os,
@@ -339,6 +347,7 @@ export function generateControlledNodeReleaseManifest({
         assetFilename: basename(manifestRel),
         version: rtVersion,
         ...(signer ? { authenticodeSignerSha256: signer } : {}),
+        ...(signerIdentity ? { authenticodeSignerIdentity: signerIdentity } : {}),
       });
       const archiveName = basename(rtManifest.artifact.fileName);
       const archiveRel = `daemon-runtime/${archiveName}`;
@@ -350,6 +359,7 @@ export function generateControlledNodeReleaseManifest({
         assetFilename: archiveName,
         version: rtVersion,
         ...(signer ? { authenticodeSignerSha256: signer } : {}),
+        ...(signerIdentity ? { authenticodeSignerIdentity: signerIdentity } : {}),
       });
       if (!daemonRuntimeEntry) {
         throw new Error(`missing_daemon_runtime_archive:${archiveRel}`);

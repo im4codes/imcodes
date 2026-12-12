@@ -64,6 +64,7 @@ import {
   REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
   decodeRemoteDesktopMacosComponentSetPrefix,
   remoteDesktopMacosComponentSetFilename,
+  validateRemoteDesktopVirtualDisplayPackageManifest,
   validateRemoteDesktopWorkerManifest,
   validateRemoteDesktopWorkerReleaseManifest,
   validateRemoteDesktopLinuxWorkerManifest,
@@ -89,8 +90,14 @@ import { windowsManifestBackupScript, windowsManifestRestoreScript } from './upg
 import { readUpgradeResult, reconcilePreviousUpgrade, removeStalePosixUpgradeFiles, type PreviousUpgradeFailure } from './upgrade-result.js';
 import { DAEMON_VERSION } from '../util/version.js';
 import { loadInstallJournal, INSTALL_JOURNAL_VERSION } from './install-journal.js';
-import { WINDOWS_COMPILED_RELEASE_SIGNER_SHA256 } from './windows-artifact-trust.js';
+import { WINDOWS_COMPILED_RELEASE_SIGNER_SHA256, verifyWindowsAuthenticodeSigners } from './windows-artifact-trust.js';
 import { verifyRemoteDesktopWorkerArtifact } from './remote-desktop-worker-host.js';
+import {
+  AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+  buildWindowsArtifactPublisherPowerShellHelpers,
+  isTrustedWindowsSignerManifestEntry,
+  isValidWindowsSignerIdentity,
+} from '../../shared/windows-artifact-publisher.js';
 import logger from '../util/logger.js';
 
 export const CONTROLLED_NODE_UPGRADE_DIR_PREFIX = 'imcodes-node-upgrade-';
@@ -253,6 +260,10 @@ export interface ControlledNodeRemoteDesktopWorkerRefreshDeps {
   commitFence?: ControlledNodeRemoteDesktopWorkerCommitFence;
   /** Reload/start the new worker while the commit fence remains held. */
   afterCommit?: (targetVersion: string) => Promise<void> | void;
+  /** Compiled Windows release trust anchor override for tests; defaults to WINDOWS_COMPILED_RELEASE_SIGNER_SHA256. */
+  trustedWindowsSignerSha256?: string;
+  /** PowerShell Authenticode verifier override for tests; defaults to verifyWindowsAuthenticodeSigners. */
+  verifyWindowsSigners?: typeof verifyWindowsAuthenticodeSigners;
 }
 
 async function defaultFreeBytes(path: string): Promise<number | null> {
@@ -968,6 +979,16 @@ async function downloadArtifact(input: {
         metadataHeaders,
         CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_SHA256,
       )?.trim().toLowerCase();
+      const rawSignerIdentity = readHeader(
+        metadataHeaders,
+        CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_IDENTITY,
+      )?.trim();
+      const authenticodeSignerIdentity = rawSignerIdentity && isValidWindowsSignerIdentity(rawSignerIdentity)
+        ? rawSignerIdentity
+        : undefined;
+      if (rawSignerIdentity && !authenticodeSignerIdentity) {
+        throw new Error('invalid_artifact_authenticode_signer_identity');
+      }
       const releaseManifestSha256 = readHeader(
         metadataHeaders,
         CONTROLLED_NODE_ARTIFACT_HEADERS.RELEASE_MANIFEST_SHA256,
@@ -1033,6 +1054,7 @@ async function downloadArtifact(input: {
           size: downloaded.sizeBytes,
           sha256: downloaded.sha256,
           ...(authenticodeSignerSha256 ? { authenticodeSignerSha256 } : {}),
+          ...(authenticodeSignerIdentity ? { authenticodeSignerIdentity } : {}),
         },
         build: {
           source: 'controlled-node-self-upgrade',
@@ -1713,16 +1735,19 @@ export function buildWindowsControlledNodeUpgradeScript(input: {
     + WINDOWS_POWERSHELL_UTILITY_MODULE_PREFLIGHT;
   const releaseArtifactPreflight = `$trustedReleaseSigner = ${psQuote(WINDOWS_COMPILED_RELEASE_SIGNER_SHA256)}\r\n`
     + `if ($trustedReleaseSigner -cnotmatch '^[a-f0-9]{64}$') { throw 'controlled node build has no Windows release trust anchor' }\r\n`
-    + `$verifyReleaseArtifact = { param([string]$path)\r\n`
+    + buildWindowsArtifactPublisherPowerShellHelpers().replace(/\r?\n/g, '\r\n')
+    + `$verifyReleaseArtifact = { param([string]$path, [string]$expectedManifestSigner = '')\r\n`
     + `  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'signed Windows release artifact is missing' }\r\n`
     + `  $signature = Get-AuthenticodeSignature -LiteralPath $path; if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $signature.SignerCertificate) { throw 'Windows release artifact Authenticode verification failed' }\r\n`
-    + `  $sha256 = [System.Security.Cryptography.SHA256]::Create(); try { $signer = [BitConverter]::ToString($sha256.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256.Dispose() }; if ($signer -cne $trustedReleaseSigner) { throw 'Windows release artifact signer mismatch' }\r\n`
+    + `  $sha256 = [System.Security.Cryptography.SHA256]::Create(); try { $signer = [BitConverter]::ToString($sha256.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256.Dispose() }; if (-not (Test-ImcodesTrustedReleaseSigner $signature $trustedReleaseSigner $expectedManifestSigner)) { throw 'Windows release artifact signer mismatch' }\r\n`
     + `}\r\n`
     + `& $verifyReleaseArtifact $src\r\n`
     + `if (-not (Test-Path -LiteralPath $srcManifest -PathType Leaf)) { throw 'controlled node release manifest is missing' }\r\n`
     + `$srcNodeManifest = Get-Content -LiteralPath $srcManifest -Encoding UTF8 -Raw | ConvertFrom-Json\r\n`
     + `$srcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $src).Hash.ToLowerInvariant()\r\n`
-    + `if ([int]$srcNodeManifest.schemaVersion -ne 1 -or [string]$srcNodeManifest.artifact.fileName -cne 'imcodes-node.exe' -or [string]$srcNodeManifest.artifact.os -cne 'win32' -or [string]$srcNodeManifest.artifact.arch -cne 'x64' -or [int64]$srcNodeManifest.artifact.size -ne (Get-Item -LiteralPath $src).Length -or [string]$srcNodeManifest.artifact.sha256 -cne $srcHash -or [string]$srcNodeManifest.artifact.authenticodeSignerSha256 -cne $trustedReleaseSigner) { throw ${psQuote(CONTROLLED_NODE_WINDOWS_RELEASE_MANIFEST_PREFLIGHT_FAILURE)} }\r\n`
+    + `$srcMainSignature = Get-AuthenticodeSignature -LiteralPath $src\r\n`
+    + `$srcMainSignerSha256 = if ($null -ne $srcMainSignature.SignerCertificate) { Get-ImcodesCertificateSha256 $srcMainSignature.SignerCertificate } else { '' }\r\n`
+    + `if ([int]$srcNodeManifest.schemaVersion -ne 1 -or [string]$srcNodeManifest.artifact.fileName -cne 'imcodes-node.exe' -or [string]$srcNodeManifest.artifact.os -cne 'win32' -or [string]$srcNodeManifest.artifact.arch -cne 'x64' -or [int64]$srcNodeManifest.artifact.size -ne (Get-Item -LiteralPath $src).Length -or [string]$srcNodeManifest.artifact.sha256 -cne $srcHash -or [string]$srcNodeManifest.artifact.authenticodeSignerSha256 -cne $srcMainSignerSha256 -or (-not [string]::IsNullOrEmpty([string]$srcNodeManifest.artifact.authenticodeSignerIdentity) -and [string]$srcNodeManifest.artifact.authenticodeSignerIdentity -cne ${psQuote(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID)})) { throw ${psQuote(CONTROLLED_NODE_WINDOWS_RELEASE_MANIFEST_PREFLIGHT_FAILURE)} }\r\n`
     + `if (${psQuote(input.artifactSha256 ?? '')} -and $srcHash -cne ${psQuote(input.artifactSha256 ?? '')}) { throw 'controlled node staged artifact hash differs from upgrade authority' }\r\n`
     + `$srcManifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $srcManifest).Hash.ToLowerInvariant()\r\n`
     + `$mainArtifactVerified = $true\r\n`
@@ -1747,7 +1772,8 @@ export function buildWindowsControlledNodeUpgradeScript(input: {
       + `$srcRemoteDesktopSha256Algorithm = [System.Security.Cryptography.SHA256]::Create()\r\n`
       + `try { $srcRemoteDesktopSignerSha256 = [BitConverter]::ToString($srcRemoteDesktopSha256Algorithm.ComputeHash($srcRemoteDesktopSignature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $srcRemoteDesktopSha256Algorithm.Dispose() }\r\n`
       + `if ($srcRemoteDesktopSignerSha256 -ne [string]$srcRemoteDesktopManifest.authenticodeSignerSha256) { throw 'remote desktop worker signer mismatch' }\r\n`
-      + `if ($srcRemoteDesktopSignerSha256 -cne ${psQuote(WINDOWS_COMPILED_RELEASE_SIGNER_SHA256)}) { throw 'remote desktop worker signer is not trusted by this controlled node build' }\r\n`
+      + `if (-not [string]::IsNullOrEmpty([string]$srcRemoteDesktopManifest.authenticodeSignerIdentity) -and [string]$srcRemoteDesktopManifest.authenticodeSignerIdentity -cne ${psQuote(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID)}) { throw 'remote desktop worker signer is not trusted by this controlled node build' }\r\n`
+      + `if (-not (Test-ImcodesTrustedReleaseSigner $srcRemoteDesktopSignature $trustedReleaseSigner)) { throw 'remote desktop worker signer is not trusted by this controlled node build' }\r\n`
       + `$srcVirtualDisplayArchive = Join-Path $srcRemoteDesktopPlatform ${psQuote(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME)}\r\n`
       + `if (-not (Test-Path -LiteralPath $srcVirtualDisplayArchive) -or [int64]$srcRemoteDesktopManifest.virtualDisplay.size -ne (Get-Item -LiteralPath $srcVirtualDisplayArchive).Length) { throw 'virtual display archive identity mismatch' }\r\n`
       + `$srcVirtualDisplayHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $srcVirtualDisplayArchive).Hash.ToLowerInvariant()\r\n`
@@ -1762,17 +1788,17 @@ export function buildWindowsControlledNodeUpgradeScript(input: {
       + `$expectedVirtualDisplayFiles = @('imcodes-virtual-display.dll','imcodes-virtual-display.inf','imcodes-virtual-display.cat','LICENSE.microsoft.txt','THIRD_PARTY_NOTICES.webrtc.md')\r\n`
       + `if (@($srcVirtualDisplayManifest.files).Count -ne $expectedVirtualDisplayFiles.Count) { throw 'virtual display package file count mismatch' }\r\n`
       + `foreach ($expectedVirtualDisplayFile in $expectedVirtualDisplayFiles) { $entry = @($srcVirtualDisplayManifest.files | Where-Object { [string]$_.name -ceq $expectedVirtualDisplayFile }); if ($entry.Count -ne 1) { throw 'virtual display package file identity mismatch' }; $path = Join-Path $srcVirtualDisplay $expectedVirtualDisplayFile; if (-not (Test-Path -LiteralPath $path) -or [int64]$entry[0].size -ne (Get-Item -LiteralPath $path).Length -or [string]$entry[0].sha256 -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()) { throw 'virtual display package file verification failed' } }\r\n`
-      + `foreach ($signedVirtualDisplayFile in @('imcodes-virtual-display.dll','imcodes-virtual-display.cat')) { $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $srcVirtualDisplay $signedVirtualDisplayFile); if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $signature.SignerCertificate) { throw 'virtual display Authenticode verification failed' }; $sha256Algorithm = [System.Security.Cryptography.SHA256]::Create(); try { $signerSha256 = [BitConverter]::ToString($sha256Algorithm.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256Algorithm.Dispose() }; if ($signerSha256 -ne $srcRemoteDesktopSignerSha256) { throw 'virtual display signer mismatch' } }\r\n`
+      + `foreach ($signedVirtualDisplayFile in @('imcodes-virtual-display.dll','imcodes-virtual-display.cat')) { $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $srcVirtualDisplay $signedVirtualDisplayFile); if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $signature.SignerCertificate) { throw 'virtual display Authenticode verification failed' }; $sha256Algorithm = [System.Security.Cryptography.SHA256]::Create(); try { $signerSha256 = [BitConverter]::ToString($sha256Algorithm.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256Algorithm.Dispose() }; $expectedPkgSigner = if ($signedVirtualDisplayFile -ceq 'imcodes-virtual-display.dll') { [string]$srcVirtualDisplayManifest.dllSignerSha256 } else { [string]$srcVirtualDisplayManifest.catalogSignerSha256 }; $expectedPkgIdentity = if ($signedVirtualDisplayFile -ceq 'imcodes-virtual-display.dll') { [string]$srcVirtualDisplayManifest.dllSignerIdentity } else { [string]$srcVirtualDisplayManifest.catalogSignerIdentity }; if ((-not [string]::IsNullOrEmpty($expectedPkgIdentity) -and $expectedPkgIdentity -cne ${psQuote(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID)}) -or $signerSha256 -cne $expectedPkgSigner -or (-not (Test-ImcodesTrustedReleaseSigner $signature $trustedReleaseSigner)) -or (($signerSha256 -cne $srcRemoteDesktopSignerSha256) -and -not ((Test-ImcodesAzureArtifactSigningCert $srcRemoteDesktopSignature.SignerCertificate) -and (Test-ImcodesAzureArtifactSigningCert $signature.SignerCertificate)))) { throw 'virtual display signer mismatch' } }\r\n`
       + `$srcRemoteDesktopManifestHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $srcRemoteDesktopManifestPath).Hash.ToLowerInvariant()\r\n`
       + `$verifyRemoteDesktopArtifactSet = { param([string]$root,[string]$workerHash,[string]$manifestHash,[string]$archiveHash,[string]$trustedSigner)\r\n`
       + `  $rootEntries = @(Get-ChildItem -LiteralPath $root -Force); if ($rootEntries.Count -ne 1 -or $rootEntries[0].Name -cne 'win32-x64' -or -not $rootEntries[0].PSIsContainer -or ($rootEntries[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'remote desktop artifact root contains unexpected entries' }\r\n`
       + `  $platform = Join-Path $root 'win32-x64'; $exe = Join-Path $platform ${psQuote(REMOTE_DESKTOP_WORKER_FILENAME)}; $manifestPath = "$exe${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}"; $archive = Join-Path $platform ${psQuote(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME)}; $virtualDisplay = Join-Path $platform 'virtual-display'\r\n`
       + `  $platformEntries = @(Get-ChildItem -LiteralPath $platform -Force); $expectedPlatformEntries = @(${psQuote(REMOTE_DESKTOP_WORKER_FILENAME)},${psQuote(`${REMOTE_DESKTOP_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`)},${psQuote(REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME)},'virtual-display'); if ($platformEntries.Count -ne $expectedPlatformEntries.Count) { throw 'remote desktop platform directory contains unexpected entries' }; foreach ($expected in $expectedPlatformEntries) { if (@($platformEntries | Where-Object { $_.Name -ceq $expected }).Count -ne 1) { throw 'remote desktop platform entry mismatch' } }\r\n`
       + `  if ((Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant() -cne $workerHash -or (Get-FileHash -Algorithm SHA256 -LiteralPath $manifestPath).Hash.ToLowerInvariant() -cne $manifestHash -or (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant() -cne $archiveHash) { throw 'remote desktop copied artifact hash mismatch' }\r\n`
-      + `  $workerSignature = Get-AuthenticodeSignature -LiteralPath $exe; if ($workerSignature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $workerSignature.SignerCertificate) { throw 'remote desktop copied worker Authenticode verification failed' }; $workerSha256 = [System.Security.Cryptography.SHA256]::Create(); try { $workerSigner = [BitConverter]::ToString($workerSha256.ComputeHash($workerSignature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $workerSha256.Dispose() }; if ($workerSigner -cne $trustedSigner) { throw 'remote desktop copied worker signer mismatch' }\r\n`
+      + `  $workerSignature = Get-AuthenticodeSignature -LiteralPath $exe; if ($workerSignature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $workerSignature.SignerCertificate) { throw 'remote desktop copied worker Authenticode verification failed' }; $workerSha256 = [System.Security.Cryptography.SHA256]::Create(); try { $workerSigner = [BitConverter]::ToString($workerSha256.ComputeHash($workerSignature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $workerSha256.Dispose() }; $expectedWorkerManifest = if ($trustedSigner -ceq $trustedReleaseSigner) { '' } else { $trustedSigner }; if (-not (Test-ImcodesTrustedReleaseSigner $workerSignature $trustedReleaseSigner $expectedWorkerManifest)) { throw 'remote desktop copied worker signer mismatch' }\r\n`
       + `  $packageManifestPath = Join-Path $virtualDisplay ${psQuote(REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME)}; $packageManifest = Get-Content -LiteralPath $packageManifestPath -Encoding UTF8 -Raw | ConvertFrom-Json; if ([int]$packageManifest.manifestVersion -ne 1 -or [string]$packageManifest.hardwareId -cne 'ImcodesVirtualDisplay') { throw 'virtual display copied package identity mismatch' }; $expectedFiles = @('imcodes-virtual-display.dll','imcodes-virtual-display.inf','imcodes-virtual-display.cat','LICENSE.microsoft.txt','THIRD_PARTY_NOTICES.webrtc.md'); if (@($packageManifest.files).Count -ne $expectedFiles.Count) { throw 'virtual display copied package manifest count mismatch' }; $packageEntries = @(Get-ChildItem -LiteralPath $virtualDisplay -Force); if ($packageEntries.Count -ne ($expectedFiles.Count + 1)) { throw 'virtual display package contains unexpected entries' }; foreach ($expected in @($expectedFiles + ${psQuote(REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME)})) { $actual = @($packageEntries | Where-Object { $_.Name -ceq $expected }); if ($actual.Count -ne 1 -or $actual[0].PSIsContainer -or ($actual[0].Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'virtual display copied package entry mismatch' } }\r\n`
       + `  foreach ($expected in $expectedFiles) { $entry = @($packageManifest.files | Where-Object { [string]$_.name -ceq $expected }); $path = Join-Path $virtualDisplay $expected; if ($entry.Count -ne 1 -or [int64]$entry[0].size -ne (Get-Item -LiteralPath $path).Length -or [string]$entry[0].sha256 -cne (Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash.ToLowerInvariant()) { throw 'virtual display copied package file verification failed' } }\r\n`
-      + `  foreach ($signed in @('imcodes-virtual-display.dll','imcodes-virtual-display.cat')) { $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $virtualDisplay $signed); if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $signature.SignerCertificate) { throw 'virtual display copied Authenticode verification failed' }; $sha256 = [System.Security.Cryptography.SHA256]::Create(); try { $signer = [BitConverter]::ToString($sha256.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256.Dispose() }; if ($signer -cne $trustedSigner) { throw 'virtual display copied signer mismatch' } }\r\n`
+      + `  foreach ($signed in @('imcodes-virtual-display.dll','imcodes-virtual-display.cat')) { $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $virtualDisplay $signed); if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $signature.SignerCertificate) { throw 'virtual display copied Authenticode verification failed' }; $sha256 = [System.Security.Cryptography.SHA256]::Create(); try { $signer = [BitConverter]::ToString($sha256.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256.Dispose() }; $pkgSigner = if ($signed -ceq 'imcodes-virtual-display.dll') { [string]$packageManifest.dllSignerSha256 } else { [string]$packageManifest.catalogSignerSha256 }; if ($signer -cne $pkgSigner -or (-not (Test-ImcodesTrustedReleaseSigner $signature $trustedReleaseSigner)) -or (($signer -cne $workerSigner) -and -not ((Test-ImcodesAzureArtifactSigningCert $workerSignature.SignerCertificate) -and (Test-ImcodesAzureArtifactSigningCert $signature.SignerCertificate)))) { throw 'virtual display copied signer mismatch' } }\r\n`
       + `}\r\n`
       + `& $verifyRemoteDesktopArtifactSet $srcRemoteDesktop $srcRemoteDesktopHash $srcRemoteDesktopManifestHash $srcVirtualDisplayHash $srcRemoteDesktopSignerSha256\r\n`
       + `$remoteDesktopArtifactVerified = $true\r\n`
@@ -2425,18 +2451,41 @@ export async function refreshControlledNodeRemoteDesktopWorker(
     const versionCheck = evaluateWorkerVersionUpgrade(installedVersion, targetVersion, downloaded.sha256);
     if (versionCheck) return versionCheck;
     if (platform === 'win32') {
-      const target = validateRemoteDesktopWorkerManifest(targetManifest);
-      if (!target || !installedSigner || target.authenticodeSignerSha256 !== installedSigner) {
+      const targetManifestParsed = validateRemoteDesktopWorkerManifest(targetManifest);
+      const trustAnchor = input.trustedWindowsSignerSha256 ?? (WINDOWS_COMPILED_RELEASE_SIGNER_SHA256 || installedSigner || '');
+      if (!targetManifestParsed || !isTrustedWindowsSignerManifestEntry({
+        signerSha256: targetManifestParsed.authenticodeSignerSha256,
+        signerIdentity: targetManifestParsed.authenticodeSignerIdentity,
+      }, trustAnchor)) {
         return { updated: false, installedVersion, targetVersion, artifactSha256: downloaded.sha256, reason: 'worker_signer_mismatch' };
       }
       await (input.extractVirtualDisplay ?? extractWindowsRemoteDesktopVirtualDisplay)(
         join(downloaded.workerDir, REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME),
         join(downloaded.workerDir, 'virtual-display'),
       );
-      if (!verifyRemoteDesktopWorkerArtifact(
-        join(downloaded.workerDir, REMOTE_DESKTOP_WORKER_FILENAME),
-        installedSigner,
-      )) return { updated: false, installedVersion, targetVersion, artifactSha256: downloaded.sha256, reason: 'worker_verification_failed' };
+      const downloadedWorkerExe = join(downloaded.workerDir, REMOTE_DESKTOP_WORKER_FILENAME);
+      const verifiedWorker = verifyRemoteDesktopWorkerArtifact(downloadedWorkerExe, trustAnchor, targetVersion);
+      if (!verifiedWorker) {
+        return { updated: false, installedVersion, targetVersion, artifactSha256: downloaded.sha256, reason: 'worker_verification_failed' };
+      }
+      const vdManifest = validateRemoteDesktopVirtualDisplayPackageManifest(
+        JSON.parse(await readFile(join(verifiedWorker.virtualDisplayDirectory, REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME), 'utf8')),
+      );
+      const verifyWinSigners = input.verifyWindowsSigners ?? verifyWindowsAuthenticodeSigners;
+      const manifestLeaves = vdManifest
+        ? [verifiedWorker.manifest.authenticodeSignerSha256, vdManifest.dllSignerSha256, vdManifest.catalogSignerSha256]
+        : [verifiedWorker.manifest.authenticodeSignerSha256];
+      const signerPaths = [
+        verifiedWorker.executablePath,
+        join(verifiedWorker.virtualDisplayDirectory, 'imcodes-virtual-display.dll'),
+        join(verifiedWorker.virtualDisplayDirectory, 'imcodes-virtual-display.cat'),
+      ];
+      const authentic = manifestLeaves.some((s) => s !== trustAnchor)
+        ? await verifyWinSigners(signerPaths, trustAnchor, undefined, { expectedManifestSignerSha256: manifestLeaves })
+        : await verifyWinSigners(signerPaths, trustAnchor);
+      if (!authentic) {
+        return { updated: false, installedVersion, targetVersion, artifactSha256: downloaded.sha256, reason: 'worker_verification_failed' };
+      }
     }
     // Acquire synchronously before the final admission check. Once held,
     // runtime PREPARE handlers wait, so no session can appear between the
@@ -2626,7 +2675,7 @@ async function verifyUniversalComponentsAgainstReleaseManifest(input: {
   releaseManifest: DesktopReleaseManifest;
   releaseTarget: NonNullable<ReturnType<typeof releaseTargetFromRuntime>>;
   downloaded: { version?: string; filename: string; sha256: string; sizeBytes: number };
-  downloadedNodeManifest: { artifact?: { authenticodeSignerSha256?: string } };
+  downloadedNodeManifest: { artifact?: { authenticodeSignerSha256?: string; authenticodeSignerIdentity?: string } };
   helper?: { sha256: string; sizeBytes: number };
   destinationPath: string;
   target: ControlledNodeArtifactTarget;
@@ -2638,6 +2687,9 @@ async function verifyUniversalComponentsAgainstReleaseManifest(input: {
     sizeBytes: input.downloaded.sizeBytes,
     ...(input.downloadedNodeManifest.artifact?.authenticodeSignerSha256
       ? { authenticodeSignerSha256: input.downloadedNodeManifest.artifact.authenticodeSignerSha256 }
+      : {}),
+    ...(input.downloadedNodeManifest.artifact?.authenticodeSignerIdentity
+      ? { authenticodeSignerIdentity: input.downloadedNodeManifest.artifact.authenticodeSignerIdentity }
       : {}),
   });
   if (!nodeCheck.ok) throw new Error(`release_manifest_${nodeCheck.reason}`);
@@ -2784,7 +2836,7 @@ export async function startControlledNodeSelfUpgrade(
           arch: platform === 'darwin' && (arch === 'x64' || arch === 'arm64') ? arch : target.arch,
         };
         const downloadedNodeManifest = JSON.parse(await readFile(downloaded.manifestPath, 'utf8')) as {
-          artifact?: { authenticodeSignerSha256?: string };
+          artifact?: { authenticodeSignerSha256?: string; authenticodeSignerIdentity?: string };
         };
         let releaseManifest: DesktopReleaseManifest | undefined;
         try {
@@ -2882,6 +2934,7 @@ export async function startControlledNodeSelfUpgrade(
             workerVersion?: string;
             protocolVersion?: number;
             authenticodeSignerSha256?: string;
+            authenticodeSignerIdentity?: string;
             build?: { version?: string };
           };
           const rdStat = await stat(remoteDesktopWorker.artifactPath);
@@ -2893,6 +2946,9 @@ export async function startControlledNodeSelfUpgrade(
             ...(typeof rdManifest.protocolVersion === 'number' ? { protocolVersion: rdManifest.protocolVersion } : {}),
             ...(rdManifest.authenticodeSignerSha256
               ? { authenticodeSignerSha256: rdManifest.authenticodeSignerSha256 }
+              : {}),
+            ...(rdManifest.authenticodeSignerIdentity
+              ? { authenticodeSignerIdentity: rdManifest.authenticodeSignerIdentity }
               : {}),
           });
           if (!rdCheck.ok) throw new Error(`release_manifest_${rdCheck.reason}`);

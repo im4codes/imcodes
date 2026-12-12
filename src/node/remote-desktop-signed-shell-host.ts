@@ -13,6 +13,10 @@ import {
   WINDOWS_COMPILED_RELEASE_SIGNER_SHA256,
   verifyWindowsAuthenticodeSigners,
 } from './windows-artifact-trust.js';
+import {
+  isTrustedWindowsSignerManifestEntry,
+  isValidWindowsSignerIdentity,
+} from '../../shared/windows-artifact-publisher.js';
 
 export const REMOTE_DESKTOP_ACCOUNT_SHELL_FILENAME =
   'imcodes-remote-desktop-account-shell.exe';
@@ -27,6 +31,7 @@ export interface RemoteDesktopAccountShellManifest {
   size: number;
   sha256: string;
   signerSha256: string;
+  signerIdentity?: string;
   nativeClient: 'imcodes-controlled-shell-v1';
 }
 
@@ -36,9 +41,10 @@ export interface VerifiedRemoteDesktopAccountShellArtifact {
   manifest: RemoteDesktopAccountShellManifest;
 }
 
-function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-  return Object.keys(value).length === keys.length
-    && keys.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+function exactKeys(value: Record<string, unknown>, keys: readonly string[], optional: readonly string[] = []): boolean {
+  const wanted = new Set([...keys, ...optional]);
+  return keys.every((key) => Object.prototype.hasOwnProperty.call(value, key))
+    && Object.keys(value).every((key) => wanted.has(key));
 }
 
 export function validateRemoteDesktopAccountShellManifest(
@@ -48,13 +54,14 @@ export function validateRemoteDesktopAccountShellManifest(
   const candidate = value as Record<string, unknown>;
   if (!exactKeys(candidate, [
     'schemaVersion', 'artifact', 'size', 'sha256', 'signerSha256', 'nativeClient',
-  ])
+  ], ['signerIdentity'])
     || candidate.schemaVersion !== 1
     || candidate.artifact !== REMOTE_DESKTOP_ACCOUNT_SHELL_FILENAME
     || typeof candidate.size !== 'number' || !Number.isSafeInteger(candidate.size)
     || candidate.size <= 0
     || typeof candidate.sha256 !== 'string' || !SHA256_RE.test(candidate.sha256)
     || typeof candidate.signerSha256 !== 'string' || !SHA256_RE.test(candidate.signerSha256)
+    || (candidate.signerIdentity !== undefined && !isValidWindowsSignerIdentity(candidate.signerIdentity))
     || candidate.nativeClient !== 'imcodes-controlled-shell-v1') return null;
   return candidate as unknown as RemoteDesktopAccountShellManifest;
 }
@@ -73,7 +80,11 @@ export function verifyRemoteDesktopAccountShellArtifact(
     const manifest = validateRemoteDesktopAccountShellManifest(
       JSON.parse(readFileSync(manifestPath, 'utf8')),
     );
-    if (!manifest || manifest.signerSha256 !== trustedSignerSha256
+    if (!manifest
+      || !isTrustedWindowsSignerManifestEntry(
+        { signerSha256: manifest.signerSha256, signerIdentity: manifest.signerIdentity },
+        trustedSignerSha256,
+      )
       || executable.size !== manifest.size
       || createHash('sha256').update(readFileSync(executablePath)).digest('hex')
         !== manifest.sha256) return null;
@@ -126,7 +137,14 @@ export function createRemoteDesktopSignedShellLauncher(
         artifact.executablePath,
         trustedSignerSha256,
       );
-      if (!current || !await verifySigners([current.executablePath], trustedSignerSha256)) {
+      const authentic = current
+        ? (current.manifest.signerSha256 === trustedSignerSha256
+          ? await verifySigners([current.executablePath], trustedSignerSha256)
+          : await verifySigners([current.executablePath], trustedSignerSha256, undefined, {
+              expectedManifestSignerSha256: current.manifest.signerSha256,
+            }))
+        : false;
+      if (!current || !authentic) {
         throw new Error('remote_desktop_account_shell_authenticity_failed');
       }
       launch(

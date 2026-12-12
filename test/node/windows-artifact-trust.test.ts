@@ -180,6 +180,37 @@ describe('Windows release artifact trust', () => {
     await expect(installWindowsReleasePublisherTrust('C:\\x.exe', '', run as never))
       .resolves.toEqual({ ok: false, detail: 'no compiled release trust anchor' });
     await expect(verifyWindowsAuthenticodeSigners(['C:\\x.exe'], 'bad', run as never)).resolves.toBe(false);
+    await expect(
+      verifyWindowsAuthenticodeSigners(['C:\\x.exe'], 'a'.repeat(64), run as never, {
+        expectedManifestSignerSha256: 'not-a-sha256',
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      verifyWindowsAuthenticodeSigners(['C:\\x.exe', 'C:\\y.dll'], 'a'.repeat(64), run as never, {
+        expectedManifestSignerSha256: ['b'.repeat(64)],
+      }),
+    ).resolves.toBe(false);
     expect(run).not.toHaveBeenCalled();
+  });
+
+  it('supports dual-trust PowerShell verification and per-path manifest leaf binding', async () => {
+    const anchor = 'a'.repeat(64);
+    const rotated = 'b'.repeat(64);
+    const scripts: string[] = [];
+    const run = ((_file: string, args: readonly string[], _opts: unknown, cb: (err: null, out: string, errOut: string) => void) => {
+      const encoded = args[args.indexOf('-EncodedCommand') + 1]!;
+      scripts.push(Buffer.from(encoded, 'base64').toString('utf16le'));
+      cb(null, '', '');
+    }) as unknown as typeof import('node:child_process').execFile;
+
+    await expect(
+      verifyWindowsAuthenticodeSigners(['C:\\worker.exe', 'C:\\vd.dll'], anchor, run, {
+        expectedManifestSignerSha256: [rotated, anchor],
+      }),
+    ).resolves.toBe(true);
+    expect(scripts).toHaveLength(1);
+    expect(scripts[0]).toContain('Test-ImcodesTrustedReleaseSigner $signature $expected $expectedManifest');
+    expect(scripts[0]).toContain(Buffer.from(JSON.stringify([rotated, anchor]), 'utf8').toString('base64'));
+    expect(scripts[0]).toContain('SignerCertificate.RawData');
   });
 });

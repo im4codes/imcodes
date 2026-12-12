@@ -271,6 +271,7 @@ export const CONTROLLED_NODE_ARTIFACT_HEADERS = {
   ABI_PROFILE: 'x-imcodes-node-artifact-abi-profile',
   RUNTIME_ARCH: 'x-imcodes-node-runtime-arch',
   AUTHENTICODE_SIGNER_SHA256: 'x-imcodes-node-artifact-authenticode-signer-sha256',
+  AUTHENTICODE_SIGNER_IDENTITY: 'x-imcodes-node-artifact-authenticode-signer-identity',
   REMOTE_DESKTOP_PROTOCOL_VERSION: 'x-imcodes-remote-desktop-protocol-version',
   RELEASE_MANIFEST_SHA256: 'x-imcodes-node-release-manifest-sha256',
   EXTERNAL_REDIRECT: 'x-imcodes-external-artifact-redirect',
@@ -309,6 +310,7 @@ export interface ControlledNodeReleaseArtifactEntry {
   arch?: string;
   abiProfile?: ControlledNodeAbiProfile;
   authenticodeSignerSha256?: string;
+  authenticodeSignerIdentity?: string;
 }
 
 export interface ControlledNodeReleaseArtifactsManifest {

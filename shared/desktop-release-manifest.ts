@@ -4,6 +4,10 @@ import {
 } from './controlled-node-abi.js';
 import { compareImcodesVersions } from './imcodes-version.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from './remote-desktop.js';
+import {
+  areConsistentWindowsSignerManifestEntries,
+  isValidWindowsSignerIdentity,
+} from './windows-artifact-publisher.js';
 
 export const DESKTOP_RELEASE_MANIFEST_SCHEMA_VERSION = 1 as const;
 export const DESKTOP_RELEASE_MANIFEST_FILENAME = 'desktop-release.manifest.json' as const;
@@ -54,6 +58,7 @@ export interface DesktopReleaseComponentCompat {
   protocolVersion?: number;
   nodeVersion?: string;
   authenticodeSignerSha256?: string;
+  authenticodeSignerIdentity?: string;
   macosSigningIdentitySha1?: string;
 }
 
@@ -333,6 +338,12 @@ function validateComponentEntry(
     throw new Error(`${ctx}.compat.authenticodeSignerSha256 is invalid`);
   }
   if (
+    compat.authenticodeSignerIdentity !== undefined
+    && !isValidWindowsSignerIdentity(compat.authenticodeSignerIdentity)
+  ) {
+    throw new Error(`${ctx}.compat.authenticodeSignerIdentity is invalid`);
+  }
+  if (
     compat.macosSigningIdentitySha1 !== undefined
     && (typeof compat.macosSigningIdentitySha1 !== 'string' || !/^[0-9a-f]{40}$/.test(compat.macosSigningIdentitySha1))
   ) {
@@ -356,6 +367,9 @@ function validateComponentEntry(
       ...(compat.nodeVersion !== undefined ? { nodeVersion: compat.nodeVersion } : {}),
       ...(compat.authenticodeSignerSha256 !== undefined
         ? { authenticodeSignerSha256: compat.authenticodeSignerSha256 }
+        : {}),
+      ...(compat.authenticodeSignerIdentity !== undefined
+        ? { authenticodeSignerIdentity: compat.authenticodeSignerIdentity }
         : {}),
       ...(compat.macosSigningIdentitySha1 !== undefined
         ? { macosSigningIdentitySha1: compat.macosSigningIdentitySha1 }
@@ -460,12 +474,14 @@ export function validateDesktopReleaseManifest(raw: unknown): DesktopReleaseMani
       );
     }
 
-    // Cross-component publisher consistency on Windows: every signed Windows binary present must share one signer.
+    // Cross-component publisher consistency on Windows: every signed Windows binary present must share one signer
+    // leaf SHA-256 or carry the pinned Azure Artifact Signing publisher identity across all rotated leaves.
     if (targetInfo.os === 'win32') {
-      const signers = DESKTOP_RELEASE_COMPONENTS
-        .map((c) => components[c].compat.authenticodeSignerSha256)
-        .filter((s): s is string => typeof s === 'string');
-      if (signers.length > 0 && new Set(signers).size > 1) {
+      const signerEntries = DESKTOP_RELEASE_COMPONENTS.map((c) => ({
+        signerSha256: components[c].compat.authenticodeSignerSha256,
+        signerIdentity: components[c].compat.authenticodeSignerIdentity,
+      }));
+      if (!areConsistentWindowsSignerManifestEntries(signerEntries)) {
         throw new Error(`targets.${key} components have inconsistent Authenticode signers`);
       }
     }
@@ -510,6 +526,7 @@ export function verifyDesktopReleaseComponentIdentity(
     sizeBytes?: number;
     fileName?: string;
     authenticodeSignerSha256?: string;
+    authenticodeSignerIdentity?: string;
     protocolVersion?: number;
   },
 ): { ok: true; entry: DesktopReleaseComponentEntry } | { ok: false; reason: string } {
@@ -552,6 +569,13 @@ export function verifyDesktopReleaseComponentIdentity(
     && actual.authenticodeSignerSha256.toLowerCase() !== entry.compat.authenticodeSignerSha256
   ) {
     return { ok: false, reason: `${component}_signer_mismatch` };
+  }
+  if (
+    actual.authenticodeSignerIdentity !== undefined
+    && entry.compat.authenticodeSignerIdentity !== undefined
+    && actual.authenticodeSignerIdentity !== entry.compat.authenticodeSignerIdentity
+  ) {
+    return { ok: false, reason: `${component}_signer_identity_mismatch` };
   }
   if (
     actual.protocolVersion !== undefined
@@ -636,6 +660,7 @@ export interface DaemonRuntimeManifest {
     size: number;
     sha256: string;
     authenticodeSignerSha256?: string;
+    authenticodeSignerIdentity?: string;
     macosSigningIdentitySha1?: string;
   };
   entrypoint: {
@@ -718,6 +743,13 @@ export function validateDaemonRuntimeManifest(
       throw new Error('daemon_runtime_manifest_invalid:authenticodeSignerSha256');
     }
     authenticodeSignerSha256 = a.authenticodeSignerSha256;
+  }
+  let authenticodeSignerIdentity: string | undefined;
+  if (a.authenticodeSignerIdentity !== undefined) {
+    if (!isValidWindowsSignerIdentity(a.authenticodeSignerIdentity)) {
+      throw new Error('daemon_runtime_manifest_invalid:authenticodeSignerIdentity');
+    }
+    authenticodeSignerIdentity = a.authenticodeSignerIdentity;
   }
   let macosSigningIdentitySha1: string | undefined;
   if (a.macosSigningIdentitySha1 !== undefined) {
@@ -814,6 +846,7 @@ export function validateDaemonRuntimeManifest(
       size: a.size,
       sha256: a.sha256,
       ...(authenticodeSignerSha256 ? { authenticodeSignerSha256 } : {}),
+      ...(authenticodeSignerIdentity ? { authenticodeSignerIdentity } : {}),
       ...(macosSigningIdentitySha1 ? { macosSigningIdentitySha1 } : {}),
     },
     entrypoint: {

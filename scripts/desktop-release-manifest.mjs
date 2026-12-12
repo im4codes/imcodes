@@ -106,6 +106,10 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
     typeof nodeSidecar?.json?.artifact?.authenticodeSignerSha256 === 'string'
       ? nodeSidecar.json.artifact.authenticodeSignerSha256.toLowerCase()
       : undefined;
+  const nodeSignerIdentity =
+    typeof nodeSidecar?.json?.artifact?.authenticodeSignerIdentity === 'string'
+      ? nodeSidecar.json.artifact.authenticodeSignerIdentity
+      : undefined;
 
   const nodeEntry = {
     component: 'imcodes-node',
@@ -120,6 +124,7 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
       arch: os === 'darwin' ? 'universal' : arch,
       abiProfile: nodeSidecar?.json?.artifact?.abiProfile ?? 'modern',
       ...(nodeSigner ? { authenticodeSignerSha256: nodeSigner } : {}),
+      ...(nodeSignerIdentity ? { authenticodeSignerIdentity: nodeSignerIdentity } : {}),
     },
   };
 
@@ -129,6 +134,7 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
   let rdVersion;
   let rdProtocolVersion;
   let rdSigner;
+  let rdSignerIdentity;
   if (os === 'win32') {
     rdCandidate = resolveFileCandidate(distDir, ['remote-desktop-worker/win32-x64/imcodes-remote-desktop-worker.exe']);
     rdSidecar = await readOptionalSidecarManifest(
@@ -143,6 +149,10 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
     rdSigner =
       typeof rdSidecar.json.authenticodeSignerSha256 === 'string'
         ? rdSidecar.json.authenticodeSignerSha256.toLowerCase()
+        : undefined;
+    rdSignerIdentity =
+      typeof rdSidecar.json.authenticodeSignerIdentity === 'string'
+        ? rdSidecar.json.authenticodeSignerIdentity
         : undefined;
   } else if (os === 'darwin') {
     rdCandidate = resolveFileCandidate(distDir, [`remote-desktop-worker/darwin-${arch}/imcodes-remote-desktop-worker`]);
@@ -184,6 +194,7 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
       arch,
       ...(typeof rdProtocolVersion === 'number' ? { protocolVersion: rdProtocolVersion } : {}),
       ...(rdSigner ? { authenticodeSignerSha256: rdSigner } : {}),
+      ...(rdSignerIdentity ? { authenticodeSignerIdentity: rdSignerIdentity } : {}),
     },
   };
 
@@ -206,6 +217,10 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
     typeof cuSidecar?.json?.artifact?.authenticodeSignerSha256 === 'string'
       ? cuSidecar.json.artifact.authenticodeSignerSha256.toLowerCase()
       : undefined;
+  const cuSignerIdentity =
+    typeof cuSidecar?.json?.artifact?.authenticodeSignerIdentity === 'string'
+      ? cuSidecar.json.artifact.authenticodeSignerIdentity
+      : undefined;
   const cuStat = statSync(cuCandidate.absPath);
   const cuEntry = {
     component: 'open-computer-use',
@@ -219,6 +234,7 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
       os,
       arch: os === 'darwin' ? 'universal' : arch,
       ...(cuSigner ? { authenticodeSignerSha256: cuSigner } : {}),
+      ...(cuSignerIdentity ? { authenticodeSignerIdentity: cuSignerIdentity } : {}),
     },
   };
 
@@ -243,6 +259,10 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
     typeof drManifest.artifact.authenticodeSignerSha256 === 'string'
       ? drManifest.artifact.authenticodeSignerSha256.toLowerCase()
       : undefined;
+  const drSignerIdentity =
+    typeof drManifest.artifact.authenticodeSignerIdentity === 'string'
+      ? drManifest.artifact.authenticodeSignerIdentity
+      : undefined;
   const drEntry = {
     component: 'daemon-runtime',
     version: normalizeNodeExeBuildVersion(drManifest.build.version),
@@ -257,6 +277,7 @@ async function buildTargetBundle({ distDir, target, releaseVersion }) {
       arch,
       nodeVersion: drManifest.toolchain.nodeVersion,
       ...(drSigner ? { authenticodeSignerSha256: drSigner } : {}),
+      ...(drSignerIdentity ? { authenticodeSignerIdentity: drSignerIdentity } : {}),
       ...(drManifest.artifact.macosSigningIdentitySha1
         ? { macosSigningIdentitySha1: drManifest.artifact.macosSigningIdentitySha1 }
         : {}),

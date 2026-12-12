@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { buildWindowsArtifactPublisherPowerShellHelpers } from '../../shared/windows-artifact-publisher.js';
 import { WINDOWS_POWERSHELL_SECURITY_MODULE_PREFLIGHT } from '../../shared/windows-powershell-modules.js';
 import { buildWindowsReleasePublisherTrustScript } from '../../shared/windows-release-publisher-trust.js';
 
@@ -118,29 +119,53 @@ function runWindowsTrustScriptWithDetail(
   });
 }
 
-/** Re-establish Windows trust-chain and exact release-signer identity. */
+export interface VerifyWindowsAuthenticodeSignersOptions {
+  /** Optional manifest leaf SHA-256 (single or per-path) when verifying rotated Azure Artifact Signing leaves. */
+  expectedManifestSignerSha256?: string | readonly string[];
+}
+
+/** Re-establish Windows trust-chain and release-signer identity (compiled anchor or Azure Artifact Signing). */
 export function verifyWindowsAuthenticodeSigners(
   paths: readonly string[],
   expectedSignerSha256: string,
   run: typeof execFile = execFile,
+  options?: VerifyWindowsAuthenticodeSignersOptions,
 ): Promise<boolean> {
   if (!SHA256_RE.test(expectedSignerSha256) || paths.length === 0) {
     return Promise.resolve(false);
   }
+  let manifestSigners: string[];
+  const rawExpectedManifest = options?.expectedManifestSignerSha256;
+  if (rawExpectedManifest === undefined) {
+    manifestSigners = paths.map(() => '');
+  } else if (typeof rawExpectedManifest === 'string') {
+    if (!SHA256_RE.test(rawExpectedManifest)) return Promise.resolve(false);
+    manifestSigners = paths.map(() => rawExpectedManifest);
+  } else {
+    if (rawExpectedManifest.length !== paths.length || rawExpectedManifest.some((s) => !SHA256_RE.test(s))) {
+      return Promise.resolve(false);
+    }
+    manifestSigners = [...rawExpectedManifest];
+  }
   const pathsBase64 = Buffer.from(JSON.stringify(paths), 'utf8').toString('base64');
+  const manifestsBase64 = Buffer.from(JSON.stringify(manifestSigners), 'utf8').toString('base64');
   const script = `$ErrorActionPreference = 'Stop'\r\n`
     + WINDOWS_POWERSHELL_SECURITY_MODULE_PREFLIGHT
+    + buildWindowsArtifactPublisherPowerShellHelpers()
     + String.raw`
 $paths = @((ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__PATHS64__')))))
+$expectedManifests = @((ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__MANIFESTS64__')))))
 $expected = '__SIGNER_SHA256__'
-foreach ($path in $paths) {
-  $signature = Get-AuthenticodeSignature -LiteralPath ([string]$path)
+for ($i = 0; $i -lt $paths.Length; $i++) {
+  $path = [string]$paths[$i]
+  $expectedManifest = if ($i -lt $expectedManifests.Length) { [string]$expectedManifests[$i] } else { '' }
+  $signature = Get-AuthenticodeSignature -LiteralPath $path
   if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid -or $null -eq $signature.SignerCertificate) { throw 'invalid Authenticode signature' }
   $sha256 = [System.Security.Cryptography.SHA256]::Create()
   try { $actual = [BitConverter]::ToString($sha256.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '').ToLowerInvariant() } finally { $sha256.Dispose() }
-  if ($actual -cne $expected) { throw 'unexpected Authenticode signer' }
+  if (-not (Test-ImcodesTrustedReleaseSigner $signature $expected $expectedManifest)) { throw 'unexpected Authenticode signer' }
 }
-`.replace('__PATHS64__', pathsBase64).replace('__SIGNER_SHA256__', expectedSignerSha256);
+`.replace('__PATHS64__', pathsBase64).replace('__MANIFESTS64__', manifestsBase64).replace('__SIGNER_SHA256__', expectedSignerSha256);
   return runWindowsTrustScript(script, run);
 }
 

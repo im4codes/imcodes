@@ -10,6 +10,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CONTROLLED_NODE_UPGRADE_HEALTH } from '../../shared/controlled-node-service.js';
 import { DAEMON_UPGRADE_BLOCK_REASON } from '../../shared/daemon-upgrade.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
+import {
+  AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+  AZURE_ARTIFACT_SIGNING_ROOT_SHA256,
+} from '../../shared/windows-artifact-publisher.js';
 import { REMOTE_DESKTOP_PROTOCOL_VERSION } from '../../shared/remote-desktop.js';
 import {
   CONTROLLED_NODE_ARTIFACT_ASSETS,
@@ -53,7 +57,10 @@ import {
   REMOTE_DESKTOP_WORKER_SIDECAR_DIR,
   REMOTE_DESKTOP_WORKER_FILENAME,
   REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
+  REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES,
+  REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME,
 } from '../../shared/remote-desktop-worker.js';
+import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
 import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from '../../shared/remote-desktop-qualification.js';
 
 const dirs: string[] = [];
@@ -1790,6 +1797,11 @@ describe('controlled-node self-upgrade', () => {
     expect(script).toContain("$dstRemoteDesktop = 'C:\\ProgramData\\imcodes-node\\remote-desktop-worker'");
     expect(script).toContain('remote-desktop-worker\\win32-x64\\imcodes-remote-desktop-worker.exe');
     expect(script).toContain('Get-AuthenticodeSignature -LiteralPath $srcRemoteDesktopExe');
+    expect(script).toContain('Test-ImcodesAzureArtifactSigningCert');
+    expect(script).toContain('Test-ImcodesTrustedReleaseSigner');
+    expect(script).toContain(AZURE_ARTIFACT_SIGNING_ROOT_SHA256);
+    expect(script).toContain(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
+    expect(script).toContain('$srcMainSignerSha256');
     expect(script).toContain("Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1'");
     expect(script).toContain('Import-Module -Name $securityModulePath -ErrorAction Stop');
     expect(script).toContain("Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1'");
@@ -3611,5 +3623,217 @@ describe('controlled-node download request and chunk-idle timeouts', () => {
       streamIdleTimeoutMs: 20,
       fetchImpl: (async () => new Promise<Response>(() => {})) as unknown as typeof fetch,
     })).rejects.toThrow('download_timeout');
+  });
+
+  it('persists optional Azure authenticodeSignerIdentity header in downloaded node manifests and rejects forged identities', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-node-azure-header-'));
+    dirs.push(dir);
+    const payload = Buffer.from('win-azure-node-payload');
+    const sha = createHash('sha256').update(payload).digest('hex');
+
+    const ok = await downloadControlledNodeExecutable({
+      credential,
+      target: { os: 'win', arch: 'x64' },
+      dir,
+      fetchImpl: (async () => new Response(payload, {
+        status: 200,
+        headers: {
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES]: String(payload.length),
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME]: 'imcodes-node.exe',
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '2026.12.1',
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_SHA256]: 'b'.repeat(64),
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_IDENTITY]: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+        },
+      })) as unknown as typeof fetch,
+    });
+    expect(ok).toBeTruthy();
+    const manifestJson = JSON.parse(await readFile(`${ok!.artifactPath}.manifest.json`, 'utf8')) as {
+      artifact?: { authenticodeSignerSha256?: string; authenticodeSignerIdentity?: string };
+    };
+    expect(manifestJson.artifact?.authenticodeSignerSha256).toBe('b'.repeat(64));
+    expect(manifestJson.artifact?.authenticodeSignerIdentity).toBe(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
+
+    const badDir = await mkdtemp(join(tmpdir(), 'imcodes-node-bad-id-'));
+    dirs.push(badDir);
+    await expect(downloadControlledNodeExecutable({
+      credential,
+      target: { os: 'win', arch: 'x64' },
+      dir: badDir,
+      fetchImpl: (async () => new Response(payload, {
+        status: 200,
+        headers: {
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.SHA256]: sha,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.SIZE_BYTES]: String(payload.length),
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.FILENAME]: 'imcodes-node.exe',
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION]: '2026.12.1',
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_SHA256]: 'b'.repeat(64),
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.AUTHENTICODE_SIGNER_IDENTITY]: 'azure:forged',
+        },
+      })) as unknown as typeof fetch,
+    })).rejects.toThrow('invalid_artifact_authenticode_signer_identity');
+  });
+
+  it('refreshControlledNodeRemoteDesktopWorker accepts rotated Azure worker leaves via dual-trust while rejecting untrusted leaves and dev anchors', async () => {
+    const legacyAnchor = 'a'.repeat(64);
+    const azureLeaf = 'b'.repeat(64);
+    const rogueLeaf = 'c'.repeat(64);
+    const seedInstalledWorker = async (root: string, version: string) => {
+      const workerDir = join(root, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, 'win32-x64');
+      await mkdir(workerDir, { recursive: true });
+      const workerBytes = Buffer.from(`installed-${version}`);
+      const vdBytes = Buffer.from(`vd-${version}`);
+      await writeFile(join(workerDir, REMOTE_DESKTOP_WORKER_FILENAME), workerBytes);
+      await writeFile(join(workerDir, `${REMOTE_DESKTOP_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`), JSON.stringify({
+        manifestVersion: 2,
+        workerVersion: version,
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        ipcVersion: 1,
+        os: 'win32',
+        arch: 'x64',
+        fileName: REMOTE_DESKTOP_WORKER_FILENAME,
+        size: workerBytes.length,
+        sha256: createHash('sha256').update(workerBytes).digest('hex'),
+        authenticodeSignerSha256: legacyAnchor,
+        libwebrtcRevision: WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.libwebrtcRevision,
+        virtualDisplay: {
+          archiveFileName: 'imcodes-virtual-display.zip',
+          packageManifestFileName: 'imcodes-virtual-display.manifest.json',
+          size: vdBytes.length,
+          sha256: createHash('sha256').update(vdBytes).digest('hex'),
+        },
+        toolchain: {
+          msvc: '14.44',
+          windowsSdk: '10.0.26100.0',
+          cmake: 'not-used-gn',
+          ninja: '1.13.1',
+          depotTools: WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.depotToolsRevision,
+        },
+      }));
+    };
+
+    const makeStageDownloader = (leaf: string, identity?: string) => async ({ dir }: { dir: string }) => {
+      const workerDir = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, 'win32-x64');
+      const vdDir = join(workerDir, 'virtual-display');
+      await mkdir(vdDir, { recursive: true });
+      const workerBytes = Buffer.from(`new-worker-${leaf}`);
+      const vdZipBytes = Buffer.from(`new-vd-${leaf}`);
+      const artifactPath = join(workerDir, REMOTE_DESKTOP_WORKER_FILENAME);
+      const manifestPath = `${artifactPath}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`;
+      await writeFile(artifactPath, workerBytes);
+      await writeFile(join(workerDir, 'imcodes-virtual-display.zip'), vdZipBytes);
+      const vdFiles = REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES.map((name) => ({ name, bytes: Buffer.from(`vd-file:${name}`) }));
+      for (const f of vdFiles) await writeFile(join(vdDir, f.name), f.bytes);
+      await writeFile(join(vdDir, REMOTE_DESKTOP_VIRTUAL_DISPLAY_MANIFEST_FILENAME), JSON.stringify({
+        manifestVersion: 1,
+        hardwareId: 'ImcodesVirtualDisplay',
+        dllSignerSha256: leaf,
+        catalogSignerSha256: leaf,
+        files: vdFiles.map((f) => ({ name: f.name, size: f.bytes.length, sha256: createHash('sha256').update(f.bytes).digest('hex') })),
+      }));
+      await writeFile(manifestPath, JSON.stringify({
+        manifestVersion: 2,
+        workerVersion: '2026.12.2',
+        protocolVersion: REMOTE_DESKTOP_PROTOCOL_VERSION,
+        ipcVersion: 1,
+        os: 'win32',
+        arch: 'x64',
+        fileName: REMOTE_DESKTOP_WORKER_FILENAME,
+        size: workerBytes.length,
+        sha256: createHash('sha256').update(workerBytes).digest('hex'),
+        authenticodeSignerSha256: leaf,
+        ...(identity ? { authenticodeSignerIdentity: identity } : {}),
+        libwebrtcRevision: WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.libwebrtcRevision,
+        virtualDisplay: {
+          archiveFileName: 'imcodes-virtual-display.zip',
+          packageManifestFileName: 'imcodes-virtual-display.manifest.json',
+          size: vdZipBytes.length,
+          sha256: createHash('sha256').update(vdZipBytes).digest('hex'),
+        },
+        toolchain: {
+          msvc: '14.44',
+          windowsSdk: '10.0.26100.0',
+          cmake: 'not-used-gn',
+          ninja: '1.13.1',
+          depotTools: WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.depotToolsRevision,
+        },
+      }));
+      return {
+        workerDir,
+        artifactPath,
+        manifestPath,
+        sha256: createHash('sha256').update(workerBytes).digest('hex'),
+      };
+    };
+
+    const rootOk = await mkdtemp(join(tmpdir(), 'imcodes-win-rd-azure-ok-'));
+    dirs.push(rootOk);
+    await seedInstalledWorker(rootOk, '2026.12.1');
+    const verifyWinSigners = vi.fn(async () => true);
+    const updated = await refreshControlledNodeRemoteDesktopWorker({
+      credential,
+      platform: 'win32',
+      arch: 'x64',
+      root: rootOk,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: verifyWinSigners as never,
+      extractVirtualDisplay: async () => {},
+      downloadWindowsWorker: makeStageDownloader(azureLeaf, AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) as never,
+    });
+    expect(updated).toMatchObject({ updated: true, targetVersion: '2026.12.2' });
+    expect(verifyWinSigners).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.stringContaining(REMOTE_DESKTOP_WORKER_FILENAME)]),
+      legacyAnchor,
+      undefined,
+      { expectedManifestSignerSha256: [azureLeaf, azureLeaf, azureLeaf] },
+    );
+
+    // Non-Azure mismatched leaf is rejected before extraction.
+    const rootMismatch = await mkdtemp(join(tmpdir(), 'imcodes-win-rd-mismatch-'));
+    dirs.push(rootMismatch);
+    await seedInstalledWorker(rootMismatch, '2026.12.1');
+    const mismatch = await refreshControlledNodeRemoteDesktopWorker({
+      credential,
+      platform: 'win32',
+      arch: 'x64',
+      root: rootMismatch,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: vi.fn(async () => true) as never,
+      extractVirtualDisplay: async () => {},
+      downloadWindowsWorker: makeStageDownloader(rogueLeaf) as never,
+    });
+    expect(mismatch).toMatchObject({ updated: false, reason: 'worker_signer_mismatch' });
+
+    // Empty / dev trust anchor fails closed even when Azure identity is present.
+    const rootDev = await mkdtemp(join(tmpdir(), 'imcodes-win-rd-dev-'));
+    dirs.push(rootDev);
+    await seedInstalledWorker(rootDev, '2026.12.1');
+    const devBlocked = await refreshControlledNodeRemoteDesktopWorker({
+      credential,
+      platform: 'win32',
+      arch: 'x64',
+      root: rootDev,
+      trustedWindowsSignerSha256: '',
+      verifyWindowsSigners: vi.fn(async () => true) as never,
+      extractVirtualDisplay: async () => {},
+      downloadWindowsWorker: makeStageDownloader(azureLeaf, AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) as never,
+    });
+    expect(devBlocked).toMatchObject({ updated: false, reason: 'worker_signer_mismatch' });
+
+    // Authenticode PowerShell check failure rejects swap cleanly.
+    const rootPsFail = await mkdtemp(join(tmpdir(), 'imcodes-win-rd-psfail-'));
+    dirs.push(rootPsFail);
+    await seedInstalledWorker(rootPsFail, '2026.12.1');
+    const psFailed = await refreshControlledNodeRemoteDesktopWorker({
+      credential,
+      platform: 'win32',
+      arch: 'x64',
+      root: rootPsFail,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: vi.fn(async () => false) as never,
+      extractVirtualDisplay: async () => {},
+      downloadWindowsWorker: makeStageDownloader(azureLeaf, AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) as never,
+    });
+    expect(psFailed).toMatchObject({ updated: false, reason: 'worker_verification_failed' });
   });
 });

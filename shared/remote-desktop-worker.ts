@@ -2,6 +2,7 @@ import { REMOTE_DESKTOP_PROTOCOL_VERSION } from './remote-desktop.js';
 import { WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN } from './remote-desktop-qualification.js';
 import macosIdentity from './remote-desktop-macos-identity.json' with { type: 'json' };
 import { appleDesignatedRequirement } from './macos-code-requirement.js';
+import { isValidWindowsSignerIdentity } from './windows-artifact-publisher.js';
 
 export const REMOTE_DESKTOP_WORKER_IPC_VERSION = 1 as const;
 // Nodes already deployed with remote-desktop protocol v1 request upgrade
@@ -97,6 +98,7 @@ export interface RemoteDesktopWindowsWorkerManifest {
   size: number;
   sha256: string;
   authenticodeSignerSha256: string;
+  authenticodeSignerIdentity?: string;
   libwebrtcRevision: string;
   virtualDisplay: {
     archiveFileName: typeof REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME;
@@ -327,7 +329,9 @@ export interface RemoteDesktopVirtualDisplayPackageManifest {
   manifestVersion: 1;
   hardwareId: 'ImcodesVirtualDisplay';
   dllSignerSha256: string;
+  dllSignerIdentity?: string;
   catalogSignerSha256: string;
+  catalogSignerIdentity?: string;
   files: Array<{
     name: typeof REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES[number];
     size: number;
@@ -454,11 +458,13 @@ export function validateRemoteDesktopVirtualDisplayPackageManifest(
     || !exactKeys(value, [
       'manifestVersion', 'hardwareId', 'dllSignerSha256',
       'catalogSignerSha256', 'files',
-    ])
+    ], ['dllSignerIdentity', 'catalogSignerIdentity'])
     || value.manifestVersion !== 1
     || value.hardwareId !== 'ImcodesVirtualDisplay'
     || typeof value.dllSignerSha256 !== 'string' || !SHA256_RE.test(value.dllSignerSha256)
+    || (value.dllSignerIdentity !== undefined && !isValidWindowsSignerIdentity(value.dllSignerIdentity))
     || typeof value.catalogSignerSha256 !== 'string' || !SHA256_RE.test(value.catalogSignerSha256)
+    || (value.catalogSignerIdentity !== undefined && !isValidWindowsSignerIdentity(value.catalogSignerIdentity))
     || !Array.isArray(value.files)
     || value.files.length !== REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES.length) return null;
   const expected = new Set<string>(REMOTE_DESKTOP_VIRTUAL_DISPLAY_FILES);
@@ -481,7 +487,7 @@ function validateWindowsRemoteDesktopWorkerManifest(
       'manifestVersion', 'workerVersion', 'protocolVersion', 'ipcVersion', 'os', 'arch',
       'fileName', 'size', 'sha256', 'authenticodeSignerSha256', 'libwebrtcRevision',
       'virtualDisplay', 'toolchain',
-    ])
+    ], ['authenticodeSignerIdentity'])
     || value.manifestVersion !== 2
     || typeof value.workerVersion !== 'string' || !VERSION_RE.test(value.workerVersion)
     || value.protocolVersion !== REMOTE_DESKTOP_PROTOCOL_VERSION
@@ -493,6 +499,7 @@ function validateWindowsRemoteDesktopWorkerManifest(
     || typeof value.sha256 !== 'string' || !SHA256_RE.test(value.sha256)
     || typeof value.authenticodeSignerSha256 !== 'string'
     || !SHA256_RE.test(value.authenticodeSignerSha256)
+    || (value.authenticodeSignerIdentity !== undefined && !isValidWindowsSignerIdentity(value.authenticodeSignerIdentity))
     || value.libwebrtcRevision !== WINDOWS_REMOTE_DESKTOP_QUALIFICATION_PLAN.mediaStackDecision.libwebrtcRevision
     || !record(value.virtualDisplay)
     || !exactKeys(value.virtualDisplay, [

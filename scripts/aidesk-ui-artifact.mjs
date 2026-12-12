@@ -20,6 +20,7 @@ const EXECUTABLE_BASE_NAME = 'aidesk-local-ui';
 const OS = ['win32', 'darwin', 'linux'];
 const ARCH = ['x64', 'arm64'];
 const SHA256_RE = /^[a-f0-9]{64}$/u;
+const AZURE_ARTIFACT_SIGNING_PUBLISHER_ID = 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69';
 
 export function executableFileName(os) { return os === 'win32' ? `${EXECUTABLE_BASE_NAME}.exe` : EXECUTABLE_BASE_NAME; }
 
@@ -27,12 +28,15 @@ function checkTarget(os, arch) {
   if (!OS.includes(os) || !ARCH.includes(arch)) throw new Error(`invalid target: ${os} ${arch}`);
 }
 
-export function buildManifest({ dir, os, arch, version, signerSha256 }) {
+export function buildManifest({ dir, os, arch, version, signerSha256, signerIdentity }) {
   checkTarget(os, arch);
   const path = join(dir, executableFileName(os));
   const stat = lstatSync(path);
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error(`${path} is not a regular file`);
   if (os === 'win32' && !(typeof signerSha256 === 'string' && SHA256_RE.test(signerSha256))) throw new Error('a Windows executable needs the sha256 of its signer');
+  if (signerIdentity !== undefined && signerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) {
+    throw new Error('invalid Windows signer identity');
+  }
   return {
     schemaVersion: AIDESK_LOCAL_UI_MANIFEST_SCHEMA_VERSION,
     artifact: executableFileName(os),
@@ -42,6 +46,7 @@ export function buildManifest({ dir, os, arch, version, signerSha256 }) {
     size: stat.size,
     sha256: createHash('sha256').update(readFileSync(path)).digest('hex'),
     ...(os === 'win32' ? { signerSha256 } : {}),
+    ...(os === 'win32' && signerIdentity ? { signerIdentity } : {}),
   };
 }
 
@@ -54,7 +59,14 @@ export function writeManifest(input) {
 export function verifyManifest({ dir, os, arch, version }) {
   checkTarget(os, arch);
   const manifest = JSON.parse(readFileSync(join(dir, AIDESK_LOCAL_UI_MANIFEST_FILENAME), 'utf8'));
-  const actual = buildManifest({ dir, os, arch, version: manifest.version, signerSha256: manifest.signerSha256 });
+  const actual = buildManifest({
+    dir,
+    os,
+    arch,
+    version: manifest.version,
+    signerSha256: manifest.signerSha256,
+    signerIdentity: manifest.signerIdentity,
+  });
   if (JSON.stringify(actual) !== JSON.stringify(manifest)) throw new Error('aidesk-local-ui manifest does not match the executable');
   if (version !== undefined && manifest.version !== version) throw new Error(`aidesk-local-ui version ${manifest.version} is not ${version}`);
   return manifest;

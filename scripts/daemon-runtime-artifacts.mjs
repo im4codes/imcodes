@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep, win32 as win32Path } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { normalizeNodeExeBuildVersion, sha256File } from './node-exe-artifacts.mjs';
+import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID, normalizeNodeExeBuildVersion, sha256File } from './node-exe-artifacts.mjs';
 
 export const DAEMON_RUNTIME_MANIFEST_SCHEMA_VERSION = 1;
 export const DAEMON_RUNTIME_FILES_FILENAME = 'daemon-runtime.files.json';
@@ -503,6 +503,7 @@ export async function createDaemonRuntimeManifest({
   buildCommit,
   buildVersion,
   authenticodeSignerSha256,
+  authenticodeSignerIdentity,
   macosSigningIdentitySha1,
   filesDocument: precomputedFilesDocument,
 }) {
@@ -510,6 +511,9 @@ export async function createDaemonRuntimeManifest({
   if (authenticodeSignerSha256 !== undefined
     && (typeof authenticodeSignerSha256 !== 'string' || !SHA256_RE.test(authenticodeSignerSha256))) {
     throw new Error('invalid Authenticode signer SHA-256');
+  }
+  if (authenticodeSignerIdentity !== undefined && authenticodeSignerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) {
+    throw new Error('invalid Authenticode signer identity');
   }
   if (macosSigningIdentitySha1 !== undefined
     && (typeof macosSigningIdentitySha1 !== 'string' || !/^[a-f0-9]{40}$/i.test(macosSigningIdentitySha1))) {
@@ -561,6 +565,7 @@ export async function createDaemonRuntimeManifest({
       size: archiveStat.size,
       sha256: await sha256File(archivePath),
       ...(authenticodeSignerSha256 ? { authenticodeSignerSha256 } : {}),
+      ...(authenticodeSignerIdentity ? { authenticodeSignerIdentity } : {}),
       ...(macosSigningIdentitySha1 ? { macosSigningIdentitySha1: macosSigningIdentitySha1.toLowerCase() } : {}),
     },
     entrypoint: filesDocument.entrypoint,
@@ -597,6 +602,10 @@ export function assertDaemonRuntimeManifestShape(value, context = 'manifest') {
   if (artifact.authenticodeSignerSha256 !== undefined
     && (typeof artifact.authenticodeSignerSha256 !== 'string' || !SHA256_RE.test(artifact.authenticodeSignerSha256))) {
     fail('artifact.authenticodeSignerSha256 is invalid');
+  }
+  if (artifact.authenticodeSignerIdentity !== undefined
+    && artifact.authenticodeSignerIdentity !== AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) {
+    fail('artifact.authenticodeSignerIdentity is invalid');
   }
   if (artifact.macosSigningIdentitySha1 !== undefined
     && (typeof artifact.macosSigningIdentitySha1 !== 'string' || !/^[a-f0-9]{40}$/.test(artifact.macosSigningIdentitySha1))) {
