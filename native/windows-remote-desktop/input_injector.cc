@@ -260,6 +260,22 @@ bool WindowsSendInputBackend::PrepareKeyDown(std::string_view key) {
   return true;
 }
 
+bool WindowsSendInputBackend::TemporarilyReleaseKey(std::string_view key) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  const std::string token(key);
+  if (!SupportsKey(token) || !emitted_keys_.contains(token) ||
+      pending_key_releases_.contains(token)) {
+    return false;
+  }
+  if (!SendKeyLocked(token, false)) {
+    // Key remains physically held and still has an owner in InputLedger, so
+    // never record a pending permanent release on a temporary lift failure.
+    return false;
+  }
+  emitted_keys_.erase(token);
+  return true;
+}
+
 bool WindowsSendInputBackend::PrepareButtonDown(std::string_view button) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::string token(button);
@@ -496,6 +512,12 @@ bool WindowsSendInputBackend::IsKeyEmitted(
   return emitted_keys_.contains(std::string(key));
 }
 
+bool WindowsSendInputBackend::IsKeyPendingRelease(
+    std::string_view key) const noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return pending_key_releases_.contains(std::string(key));
+}
+
 bool WindowsSendInputBackend::IsButtonEmitted(
     std::string_view button) const noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -727,6 +749,11 @@ bool InputArbiter::ClipboardShortcut(const std::string& owner,
   std::lock_guard<std::mutex> lock(mutex_);
   if (owner.empty() || !backend_.SupportsKey(key)) return false;
 
+  // Flush any prior unowned pending releases before inspecting held modifiers.
+  if (backend_.HasPendingReleases()) {
+    (void)backend_.RetryPendingReleases();
+  }
+
   // Lift held Shift/Alt modifiers around the synthetic Ctrl+C / Ctrl+V chord
   // (e.g. when the operator triggers Ctrl+Shift+V while Shift is held) without
   // altering InputLedger ownership, then restore them cleanly afterward.
@@ -735,11 +762,18 @@ bool InputArbiter::ClipboardShortcut(const std::string& owner,
   };
   std::vector<std::string_view> temporarily_released;
   for (const std::string_view modifier : kConflictingModifiers) {
-    if (!backend_.IsKeyEmitted(modifier)) continue;
-    if (!backend_.EmitKey(modifier, false)) {
+    if (!backend_.IsKeyEmitted(modifier) ||
+        backend_.IsKeyPendingRelease(modifier)) {
+      continue;
+    }
+    if (!backend_.TemporarilyReleaseKey(modifier)) {
       for (auto it = temporarily_released.rbegin();
            it != temporarily_released.rend(); ++it) {
-        (void)backend_.PrepareKeyDown(*it);
+        if (!backend_.PrepareKeyDown(*it)) {
+          ledger_.ReleaseAll();
+          legacy_stamps_.clear();
+          break;
+        }
       }
       return false;
     }
@@ -747,12 +781,18 @@ bool InputArbiter::ClipboardShortcut(const std::string& owner,
   }
 
   auto restore_modifiers = [&]() -> bool {
-    bool restored = true;
     for (auto it = temporarily_released.rbegin();
          it != temporarily_released.rend(); ++it) {
-      if (!backend_.PrepareKeyDown(*it)) restored = false;
+      if (!backend_.PrepareKeyDown(*it)) {
+        // Cannot restore a previously lifted modifier while InputLedger still
+        // holds ownership; drop ledger + remaining OS state fail-closed so
+        // subsequent key presses and releases remain consistent.
+        ledger_.ReleaseAll();
+        legacy_stamps_.clear();
+        return false;
+      }
     }
-    return restored;
+    return true;
   };
 
   auto apply_legacy = [&](std::string_view code, bool pressed) -> bool {

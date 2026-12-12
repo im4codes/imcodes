@@ -403,7 +403,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
       ?? (mainWindow && !mainWindow.isDestroyed() ? (mainWindow.webContents as TrustedShortcutWebContentsLike) : null);
     if (!target) return;
     if (typeof target.isDestroyed === 'function' && target.isDestroyed()) return;
-    const isMain = Boolean(mainWindow && mainWindow.webContents === target);
+    const isMain = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === target);
     const ignored = (isMain && shortcutRecordingActive) || remoteDesktopCaptureWebContents.has(target);
     try {
       target.setIgnoreMenuShortcuts?.(ignored);
@@ -416,6 +416,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     syncMenuShortcutSuppression();
   };
   const applyRemoteDesktopCaptureState = (wc: TrustedShortcutWebContentsLike, active: boolean) => {
+    if (typeof wc.isDestroyed === 'function' && wc.isDestroyed()) {
+      remoteDesktopCaptureWebContents.delete(wc);
+      return;
+    }
     if (active) {
       remoteDesktopCaptureWebContents.add(wc);
     } else {
@@ -802,10 +806,10 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     const sender = event?.sender as TrustedShortcutWebContentsLike | undefined;
     if (!sender || typeof sender !== 'object') return null;
     if (typeof sender.isDestroyed === 'function' && sender.isDestroyed()) return null;
-    const isMain = mainWindow?.webContents === sender;
-    if (isMain) {
-      if (!mainWindow || mainWindow.isDestroyed()) return null;
-    } else if (!trustedWindowWebContents.has(sender)) {
+    const isMain = Boolean(
+      mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents === sender,
+    );
+    if (!isMain && !trustedWindowWebContents.has(sender)) {
       return null;
     }
     if (!controller.currentTrustedOrigin()) return null;
@@ -1006,10 +1010,13 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         : { ...MAIN_WINDOW_WEB_PREFERENCES, backgroundThrottling: false },
     });
     mainWindow = win;
+    // Capture the live WebContents reference before close/destroy because Electron's
+    // BrowserWindow#webContents getter throws "Object has been destroyed" inside 'closed'.
+    const mainWebContents = win.webContents;
 
     attachWindowSecurityGuards({
-      webContents: win.webContents,
-      session: win.webContents.session,
+      webContents: mainWebContents,
+      session: mainWebContents.session,
       getActiveOrigin: () => controller.getActiveOrigin(),
       getTrustedOrigins: () => controller.trustedOrigins(),
       getCurrentTrustedOrigin: () => controller.currentTrustedOrigin(),
@@ -1023,7 +1030,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         allowedDownloadWebContents.add(wc);
         const shortcutWc = wc as TrustedShortcutWebContentsLike;
         trustedWindowWebContents.add(shortcutWc);
-        if (!captureListenersAttached.has(shortcutWc) && shortcutWc !== mainWindow?.webContents) {
+        if (!captureListenersAttached.has(shortcutWc) && shortcutWc !== mainWebContents) {
           captureListenersAttached.add(shortcutWc);
           shortcutWc.on?.('did-navigate', () => {
             applyRemoteDesktopCaptureState(shortcutWc, false);
@@ -1227,6 +1234,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     win.webContents.on('did-navigate', () => {
       altGraphDown = false;
       resetMenuShortcutSuppression();
+      trustedWindowWebContents.clear();
       controller.notifyDidNavigate();
       deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
@@ -1243,6 +1251,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
       altGraphDown = false;
       resetMenuShortcutSuppression();
+      trustedWindowWebContents.clear();
       deepLinkController.clearRendererReady();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void authController.dispose('renderer_gone');
@@ -1348,8 +1357,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     win.on('closed', () => {
       altGraphDown = false;
       shortcutRecordingActive = false;
-      trustedWindowWebContents.delete(win.webContents);
-      remoteDesktopCaptureWebContents.delete(win.webContents);
+      trustedWindowWebContents.delete(mainWebContents);
+      remoteDesktopCaptureWebContents.delete(mainWebContents);
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();
@@ -1410,6 +1419,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
       }
       resetMenuShortcutSuppression();
+      trustedWindowWebContents.clear();
     })();
     return disposePromise;
   };

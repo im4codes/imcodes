@@ -103,7 +103,10 @@ export async function startPcApp(): Promise<void> {
   let globalVoice: PcAppGlobalVoiceController | null = null;
   const voiceHud = createPcAppVoiceHud({
     getLocale: () => shellInstance?.getLocale() ?? app.getLocale(),
-    getWebContents: () => shellInstance?.getMainWindow()?.webContents ?? null,
+    getWebContents: () => {
+      const win = shellInstance?.getMainWindow();
+      return win && !win.isDestroyed() ? win.webContents : null;
+    },
   });
   const autoUpdaterController = createPcAppAutoUpdater({
     isPackaged: app.isPackaged,

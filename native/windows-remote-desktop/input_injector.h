@@ -59,12 +59,14 @@ class WindowsSendInputBackend final : public common::InputAdapter {
   [[nodiscard]] bool SupportsKey(std::string_view key) const;
   [[nodiscard]] bool SupportsButton(std::string_view button) const;
   bool PrepareKeyDown(std::string_view key);
+  bool TemporarilyReleaseKey(std::string_view key);
   bool PrepareButtonDown(std::string_view button);
   bool EmitKeyRepeat(std::string_view key);
   bool EmitClick(std::string_view button);
   bool RetryPendingReleases() noexcept;
   [[nodiscard]] bool HasPendingReleases() const noexcept;
   [[nodiscard]] bool IsKeyEmitted(std::string_view key) const noexcept;
+  [[nodiscard]] bool IsKeyPendingRelease(std::string_view key) const noexcept;
   [[nodiscard]] bool IsButtonEmitted(std::string_view button) const noexcept;
 
  private:

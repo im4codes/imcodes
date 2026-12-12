@@ -2133,4 +2133,187 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
 
     await shell.voice.dispose();
   });
+
+  it('completes mainWindow closed cleanup and reopens cleanly even when win.webContents throws after destruction', async () => {
+    const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
+    const windows: Array<{
+      win: ReturnType<typeof createFakeShellWindow>;
+      close: () => void;
+    }> = [];
+
+    const shell = createPcAppShell({
+      platform: 'linux',
+      appName: 'IM.codes',
+      userDataDir: tempDir,
+      ipcMain: {
+        handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
+          ipcHandlers.set(channel, handler);
+        },
+        removeHandler: (channel: string) => {
+          ipcHandlers.delete(channel);
+        },
+      },
+      createMainWindow: (opts) => {
+        const inner = createFakeShellWindow({ webPreferences: opts.webPreferences });
+        const liveWebContents = inner.webContents;
+        let destroyed = false;
+        const electronLikeWin: ReturnType<typeof createFakeShellWindow> = {
+          ...inner,
+          isDestroyed: () => destroyed,
+          get webContents() {
+            if (destroyed) {
+              throw new Error('Object has been destroyed');
+            }
+            return liveWebContents;
+          },
+          close: () => {
+            destroyed = true;
+            inner.emitter.emit('closed');
+            inner.webContentsEmitter.emit('destroyed');
+          },
+        };
+        windows.push({
+          win: inner,
+          close: () => electronLikeWin.close?.(),
+        });
+        return electronLikeWin;
+      },
+      createPromptWindow: () => {
+        throw new Error('unused');
+      },
+      promptAddServer: async () => null,
+      setApplicationMenu: () => {},
+      openExternal: () => {},
+      showSaveDialogSync: () => undefined,
+      showMessageBox: async () => ({ response: 0 }),
+    });
+
+    await shell.ensureWindow();
+    await shell.addAndSelectServer('https://deck.example.com', 'Main Server');
+    const first = windows[0]!;
+    const firstTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    firstTopFrame.top = firstTopFrame;
+    first.win.webContents.mainFrame = firstTopFrame;
+
+    // Arm remote desktop capture and verify child capture guard stays safe even across main window close.
+    const setRemoteDesktopCaptureHandler = ipcHandlers.get(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
+    expect(setRemoteDesktopCaptureHandler).toBeTypeOf('function');
+    expect(await setRemoteDesktopCaptureHandler!({ sender: first.win.webContents, senderFrame: firstTopFrame }, true)).toBe(true);
+    expect(first.win.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // Register a child window so we can verify isTrustedTopLevelWindowSender never touches destroyed mainWindow.webContents.
+    const childEmitter = new EventEmitter();
+    const childTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/remote-desktop-standalone',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    childTopFrame.top = childTopFrame;
+    const childWebContents = Object.assign(childEmitter, {
+      getURL: () => childTopFrame.url,
+      mainFrame: childTopFrame,
+      isDestroyed: () => false,
+      setWindowOpenHandler: vi.fn(),
+      setIgnoreMenuShortcuts: vi.fn(),
+    });
+    first.win.webContentsEmitter.emit('did-create-window', { webContents: childWebContents });
+
+    const clearSpy = vi.spyOn(shell.deepLink, 'clearRendererReady');
+    const voiceSpy = vi.spyOn(shell.voice, 'stopRemoteSession');
+    const tunnelSpy = vi.spyOn(shell.tcpTunnel, 'closeAll');
+
+    // Simulate closing when webContents is destroyed before BrowserWindow 'closed' runs.
+    let closedThrow: unknown = null;
+    try {
+      first.close();
+    } catch (err) {
+      closedThrow = err;
+    }
+    expect(closedThrow).toBeNull();
+    expect(shell.getMainWindow()).toBeNull();
+    expect(clearSpy).toHaveBeenCalledOnce();
+    expect(voiceSpy).toHaveBeenCalledWith({ sessionId: '*', abort: true });
+    expect(tunnelSpy).toHaveBeenCalledOnce();
+
+    // Stale main/child capture calls after mainWindow closed fail closed without throwing.
+    expect(await setRemoteDesktopCaptureHandler!({ sender: first.win.webContents, senderFrame: firstTopFrame }, true)).toBe(false);
+    expect(await setRemoteDesktopCaptureHandler!({ sender: childWebContents, senderFrame: childTopFrame }, true)).toBe(false);
+
+    // Reopening creates a fresh live main window and restores capture IPC cleanly.
+    const reopened = await shell.ensureWindow();
+    expect(shell.getMainWindow()).toBe(reopened);
+    expect(windows).toHaveLength(2);
+    await shell.selectServer('https://deck.example.com');
+    const second = windows[1]!;
+    const secondTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    secondTopFrame.top = secondTopFrame;
+    second.win.webContents.mainFrame = secondTopFrame;
+    expect(await setRemoteDesktopCaptureHandler!({ sender: second.win.webContents, senderFrame: secondTopFrame }, true)).toBe(true);
+    expect(second.win.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // Verify isTrustedTopLevelWindowSender never reads mainWindow.webContents when mainWindow
+    // is already destroyed but not yet nulled (closing race before 'closed' fires).
+    const raceChildEmitter = new EventEmitter();
+    const raceChildTopFrame: {
+      url: string;
+      detached: boolean;
+      parent: null;
+      top?: unknown;
+      isDestroyed: () => boolean;
+    } = {
+      url: 'https://deck.example.com/remote-desktop-standalone',
+      detached: false,
+      parent: null,
+      isDestroyed: () => false,
+    };
+    raceChildTopFrame.top = raceChildTopFrame;
+    const raceChildWebContents = Object.assign(raceChildEmitter, {
+      getURL: () => raceChildTopFrame.url,
+      mainFrame: raceChildTopFrame,
+      isDestroyed: () => false,
+      setWindowOpenHandler: vi.fn(),
+      setIgnoreMenuShortcuts: vi.fn(),
+    });
+    second.win.webContentsEmitter.emit('did-create-window', { webContents: raceChildWebContents });
+    let capturedBeforeNullResult: boolean | undefined;
+    // Spy via isDestroyed flipping before 'closed': once 'closed' runs it completes cleanly too.
+    second.close();
+    capturedBeforeNullResult = await setRemoteDesktopCaptureHandler!(
+      { sender: raceChildWebContents, senderFrame: raceChildTopFrame },
+      true,
+    );
+    expect(capturedBeforeNullResult).toBe(false);
+    expect(shell.getMainWindow()).toBeNull();
+
+    await shell.dispose();
+  });
 });
