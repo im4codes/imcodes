@@ -1399,7 +1399,12 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
           dpiScale: 1,
           file: { permission: 'readonly' },
           isReadOnly: () => true,
-          events: { on: () => {} },
+          events: {
+            _handlers: [] as Array<(e: unknown) => void>,
+            on(_name: string, fn: (e: unknown) => void) {
+              this._handlers.push(fn);
+            },
+          },
           activeDocument: {
             getScaleZoom: (ratio: number) => currentZoom + Math.log(ratio) / Math.log(1.2),
             activeLayout: {
@@ -1416,6 +1421,7 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
           map: {
             _docLoaded: true,
             _permission: 'readonly',
+            _resizeHandlers: [] as Array<() => void>,
             isReadOnlyMode: () => true,
             getMinZoom: () => 1,
             getMaxZoom: () => 18,
@@ -1425,7 +1431,9 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
               setZoomCalls.push(z);
               currentZoom = z;
             },
-            on: () => {},
+            on(name: string, fn: () => void) {
+              if (name === 'resize') this._resizeHandlers.push(fn);
+            },
             _docLayer: { _docType: 'text', _currentPage: 0, _pages: 3 },
             wopi: { UserCanWrite: false, _appLoaded: true },
           },
@@ -1442,7 +1450,7 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
       scheduledTimers.clear();
       const applyZoomBeforeRestore = [...applyZoomCalls];
 
-      // Delayed imcodes_restore_viewport arrives later with user's zoomed reading position
+    // Delayed imcodes_restore_viewport arrives later with user's zoomed reading position
       for (const listener of messageListeners) {
         listener({
           source: parentWin,
@@ -1459,6 +1467,18 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
           },
         });
       }
+
+      // Even if resize or updatepermission fires after restore, auto fit-width must NEVER override restored zoom
+      for (const fn of (winObj.app as { events?: { _handlers?: Array<(e: unknown) => void> } })?.events?._handlers ?? []) {
+        fn({ detail: { perm: 'readonly' } });
+      }
+      for (const fn of (winObj.app as { map?: { _resizeHandlers?: Array<() => void> } })?.map?._resizeHandlers ?? []) {
+        fn();
+      }
+      for (const fn of [...scheduledTimers.values()]) {
+        fn();
+      }
+      scheduledTimers.clear();
 
       return {
         applyZoomBeforeRestore,

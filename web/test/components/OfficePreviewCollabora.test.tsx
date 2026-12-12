@@ -1145,6 +1145,275 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     expect(writerPinched.appliedZooms).toEqual([]);
   });
 
+  it('measures real ViewLayoutWriter pageRectangleList width, caps vertical getCenteringOffset near top, and resists Collabora post-load _fitWidthZoom integer shrink', () => {
+    const brandingJs = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.js'), 'utf8');
+
+    const runRealisticWriter = (opts: {
+      search: string;
+      innerWidth: number;
+      browserMobile: boolean;
+      dpr?: number;
+      pageRectangleList?: number[][];
+      twipsToPixelsBase?: number;
+      fileSizePx?: number;
+      docSizeX?: number;
+      withGetPagesWidth?: number;
+      withSectionRefresh?: boolean;
+      withRebuildView?: boolean;
+    }) => {
+      const eventHandlers = new Map<string, Array<(ev: unknown) => void>>();
+      const mapHandlers = new Map<string, Array<(ev: unknown) => void>>();
+      const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const scheduledTimers = new Map<number, () => void>();
+      let nextTimerId = 1;
+      const dpr = opts.dpr ?? 3;
+      let anchorW = opts.innerWidth * dpr;
+      let currentZoom = 6;
+      const applyZoomCalls: number[] = [];
+      let origFitWidthCalled = 0;
+      let refreshCalls = 0;
+      let rebuildCalls = 0;
+      let requestReDrawCalls = 0;
+
+      const emitMap = (name: string) => {
+        for (const fn of mapHandlers.get(name) ?? []) {
+          fn({});
+        }
+      };
+
+      const activeLayout: Record<string, unknown> = {
+        type: 'ViewLayoutWriter',
+        theUserChoseTheView: false,
+        getDocumentAnchorSection: () => ({ size: [anchorW, 800 * dpr] }),
+        getCenteringOffset: () => [50, 180 * dpr],
+        applyZoom: (z: number) => {
+          applyZoomCalls.push(z);
+          currentZoom = z;
+          emitMap('zoomstart');
+        },
+      };
+      if (typeof opts.withGetPagesWidth === 'number') {
+        activeLayout.getPagesWidth = () => opts.withGetPagesWidth;
+      }
+      if (opts.withSectionRefresh !== false) {
+        activeLayout.refreshVisibleAreaRectangle = () => { refreshCalls += 1; };
+      }
+      if (opts.withRebuildView) {
+        activeLayout.rebuildSingleWindowView = () => { rebuildCalls += 1; };
+      }
+
+      const appObj: Record<string, unknown> = {
+        dpiScale: dpr,
+        get twipsToPixels() {
+          const base = opts.twipsToPixelsBase ?? 0.08;
+          return base * Math.pow(1.2, currentZoom - 6);
+        },
+        file: {
+          permission: opts.search.includes('permission=readonly') ? 'readonly' : 'edit',
+          writer: opts.pageRectangleList !== undefined ? { pageRectangleList: opts.pageRectangleList } : undefined,
+        },
+        isReadOnly: () => opts.search.includes('permission=readonly'),
+        events: {
+          on: (name: string, fn: (ev: unknown) => void) => {
+            const list = eventHandlers.get(name) ?? [];
+            list.push(fn);
+            eventHandlers.set(name, list);
+          },
+        },
+        activeDocument: {
+          ...(typeof opts.fileSizePx === 'number' ? { fileSize: { pX: opts.fileSizePx } } : {}),
+          getScaleZoom: (ratio: number) => currentZoom + Math.log(ratio) / Math.log(1.2),
+          activeLayout,
+        },
+        ...(opts.withSectionRefresh !== false ? { sectionContainer: { requestReDraw: () => { requestReDrawCalls += 1; } } } : {}),
+        map: {
+          _docLoaded: true,
+          _permission: opts.search.includes('permission=readonly') ? 'readonly' : 'edit',
+          isReadOnlyMode() { return this._permission === 'readonly'; },
+          getMinZoom: () => 1,
+          getMaxZoom: () => 18,
+          getDocType: () => 'text',
+          getZoom: () => currentZoom,
+          getDocSize: () => ({ x: opts.docSizeX ?? 500 }),
+          setZoom: (z: number) => {
+            currentZoom = z;
+            emitMap('zoomstart');
+          },
+          on: (name: string, fn: (ev: unknown) => void) => {
+            const list = mapHandlers.get(name) ?? [];
+            list.push(fn);
+            mapHandlers.set(name, list);
+          },
+          _docLayer: {
+            _docType: 'text',
+            _fitWidthZoom: () => {
+              origFitWidthCalled += 1;
+              currentZoom = Math.floor(currentZoom - 0.5);
+              emitMap('zoomstart');
+            },
+          },
+          wopi: { UserCanWrite: !opts.search.includes('permission=readonly'), _appLoaded: true },
+        },
+      };
+
+      const win: Record<string, unknown> = {
+        location: { search: opts.search, origin: 'https://im.example.com' },
+        innerWidth: opts.innerWidth,
+        screen: { width: opts.innerWidth },
+        L: { Browser: { mobile: opts.browserMobile } },
+        mode: {
+          isSmallScreenDevice: () => opts.browserMobile && opts.innerWidth <= 768,
+          isTablet: () => false,
+          getDeviceFormFactor: () => (opts.browserMobile && opts.innerWidth <= 768 ? 'mobile' : 'desktop'),
+        },
+        prefs: { _localStorageCache: {} as Record<string, string> },
+        addEventListener: () => {},
+        app: appObj,
+      };
+
+      const ctx = {
+        window: win,
+        URLSearchParams,
+        URL,
+        Event,
+        setTimeout: (fn: () => void) => {
+          const id = nextTimerId++;
+          scheduledTimers.set(id, fn);
+          return id;
+        },
+        clearTimeout: (id: number) => {
+          scheduledTimers.delete(id);
+        },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        document: {
+          getElementById: () => null,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener: (name: string, fn: (ev: unknown) => void) => {
+            const list = docListeners.get(name) ?? [];
+            list.push(fn);
+            docListeners.set(name, list);
+          },
+          documentElement: { classList: { add: () => {}, remove: () => {}, contains: () => false } },
+        },
+      };
+
+      vm.runInNewContext(brandingJs, ctx);
+      const flushTimers = () => {
+        for (const fn of [...scheduledTimers.values()]) {
+          scheduledTimers.clear();
+          fn();
+        }
+      };
+      flushTimers();
+
+      return {
+        appObj,
+        activeLayout,
+        getCenteringOffset: () => (activeLayout.getCenteringOffset as () => number[])(),
+        getCurrentZoom: () => currentZoom,
+        applyZoomCalls,
+        getOrigFitWidthCalled: () => origFitWidthCalled,
+        getRefreshCalls: () => refreshCalls,
+        getRebuildCalls: () => rebuildCalls,
+        getRequestReDrawCalls: () => requestReDrawCalls,
+        setAnchorCssWidth: (w: number) => { anchorW = w * dpr; },
+        emitDocLoaded: () => { emitMap('docloaded'); flushTimers(); },
+        emitResize: () => { emitMap('resize'); flushTimers(); },
+        emitPermission: (perm: string) => {
+          for (const fn of eventHandlers.get('updatepermission') ?? []) fn({ detail: { perm } });
+          flushTimers();
+        },
+        runNativeFitWidthZoom: () => {
+          ((appObj.map as Record<string, unknown>)._docLayer as { _fitWidthZoom: () => void })._fitWidthZoom();
+          flushTimers();
+        },
+        triggerPinch: () => {
+          for (const fn of docListeners.get('touchstart') ?? []) fn({ touches: [{}, {}] });
+        },
+      };
+    };
+
+    // 1. Mobile Preview without getPagesWidth(): uses pageRectangleList * twipsToPixels, NOT docSize.x (which has margins),
+    //    caps vertical getCenteringOffset to <= Math.round(8 * dpr), and keeps xOffset intact.
+    const preview = runRealisticWriter({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      dpr: 3,
+      pageRectangleList: [[284, 284, 11906, 16838]],
+      twipsToPixelsBase: 0.08, // 11906 * 0.08 = 952.48 core px vs avail = 390*3 - 24 = 1146 -> zoom > 6 (narrow docSize would shrink!)
+      docSizeX: 500, // misleading outer docSize (382 / 500 would zoom OUT instead of IN!)
+      withSectionRefresh: true,
+      withRebuildView: true,
+    });
+    const zoomAfterInit = preview.getCurrentZoom();
+    expect(zoomAfterInit).toBeGreaterThan(6.9); // fills ~97.9% of 390px viewport cleanly
+    expect(preview.getCenteringOffset()).toEqual([50, 24]); // 8 * dpr=3; horizontal 50 preserved
+    expect(preview.getRefreshCalls()).toBeGreaterThan(0);
+    expect(preview.getRebuildCalls()).toBeGreaterThan(0);
+    expect(preview.getRequestReDrawCalls()).toBeGreaterThan(0);
+
+    // 2. Repeated docloaded/updatepermission does not double-wrap getCenteringOffset and resists _fitWidthZoom floor shrink
+    const wrappedFnRef = preview.activeLayout.getCenteringOffset;
+    preview.emitDocLoaded();
+    preview.emitPermission('readonly');
+    expect(preview.activeLayout.getCenteringOffset).toBe(wrappedFnRef);
+    preview.runNativeFitWidthZoom();
+    expect(preview.getOrigFitWidthCalled()).toBe(0);
+    expect(preview.getCurrentZoom()).toBe(zoomAfterInit);
+
+    // 3. Resize changes available width (>2%): re-applies exact fractional zoom cleanly; then user pinch stops further auto-fits
+    preview.setAnchorCssWidth(430);
+    preview.emitResize();
+    const zoomAfterResize = preview.getCurrentZoom();
+    expect(zoomAfterResize).toBeGreaterThan(zoomAfterInit);
+
+    preview.triggerPinch();
+    preview.setAnchorCssWidth(320);
+    preview.emitResize();
+    expect(preview.getCurrentZoom()).toBe(zoomAfterResize);
+
+    // 4. Mobile Edit mode also gets real pageRectangleList measurement & top anchor
+    const edit = runRealisticWriter({
+      search: '?WOPISrc=test&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      dpr: 2,
+      pageRectangleList: [[284, 284, 11906, 16838]],
+      twipsToPixelsBase: 0.08,
+      withSectionRefresh: false, // boundary check: missing sectionContainer & refreshVisibleAreaRectangle never throws
+    });
+    expect(edit.getCurrentZoom()).toBeLessThan(6);
+    expect(edit.getCurrentZoom()).toBeGreaterThan(4.5);
+    expect(edit.getCenteringOffset()).toEqual([50, 16]); // Math.round(8 * dpr=2)
+
+    // 5. Fallback chain when pageRectangleList is empty or twipsToPixels <= 0 -> fileSize.pX fallback (without getPagesWidth)
+    const fallbackPx = runRealisticWriter({
+      search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
+      innerWidth: 390,
+      browserMobile: true,
+      dpr: 2,
+      pageRectangleList: [],
+      twipsToPixelsBase: 0,
+      fileSizePx: 1000, // availCoreW = 390*2 - 16 = 764 -> ratio = 0.764 -> fractional zoom < 6
+    });
+    expect(fallbackPx.getCurrentZoom()).toBeLessThan(6);
+    expect(fallbackPx.getCurrentZoom()).toBeGreaterThan(4);
+
+    // 6. Desktop viewport leaves getCenteringOffset & zoom completely untouched
+    const desktop = runRealisticWriter({
+      search: '?WOPISrc=test&permission=readonly',
+      innerWidth: 1440,
+      browserMobile: false,
+      dpr: 2,
+      pageRectangleList: [[284, 284, 11906, 16838]],
+    });
+    expect(desktop.applyZoomCalls).toEqual([]);
+    expect(desktop.getCenteringOffset()).toEqual([50, 360]);
+  });
+
   it('appends valid native clientOrigin to config requests, accepts native postMessage origins in branding-custom.js, and removes 420px/480px minHeight in compact landscape', async () => {
     // 1. fetchCloudDocOnlyOfficeConfig & fetchOnlyOfficeConfig pass native clientOrigin when available
     const api = await import('../../src/api.js');
