@@ -6,6 +6,7 @@ import {
   type ControlledNodeAbiProfile,
 } from '../../../shared/controlled-node-abi.js';
 import type { ControlledNodeArtifactArch } from '../../../shared/controlled-node-artifacts.js';
+import { replaceLiteralPlaceholders } from '../../../shared/template-replace.js';
 
 /** Runs before any executable download. Linux only; macOS/Windows keep their original paths. */
 export function linuxControlledNodeAbiDetectionScript(
@@ -32,7 +33,7 @@ export function linuxControlledNodeAbiDetectionScript(
 `;
   }
   const { GLIBC217: compat, MODERN: modern } = CONTROLLED_NODE_ABI_PROFILES;
-  return String.raw`
+  return replaceLiteralPlaceholders(String.raw`
   imcodes_abi='__MODERN__'
   if [ "$imcodes_host_os" = linux ]; then
     [ "$(uname -m)" = x86_64 ] || { echo "IM.codes: Linux controlled nodes require x86_64." >&2; exit 1; }
@@ -78,14 +79,15 @@ export function linuxControlledNodeAbiDetectionScript(
       }
     fi
   fi
-`
-    .replace('__FORCE_COMPAT__', forcedProfile === CONTROLLED_NODE_ABI_GLIBC217 ? `imcodes_abi='${CONTROLLED_NODE_ABI_GLIBC217}'` : '')
-    .replace(/__MODERN__/g, CONTROLLED_NODE_ABI_MODERN)
-    .replace(/__COMPAT__/g, CONTROLLED_NODE_ABI_GLIBC217)
-    .replace(/__MIN_GLIBC__/g, compat.minimumGlibc)
-    .replace(/__MIN_KERNEL__/g, compat.minimumKernel)
-    .replace(/__MIN_GLIBCXX__/g, compat.minimumGlibcxx)
-    .replace(/__MODERN_GLIBC__/g, modern.minimumGlibc)
-    .replace(/__MODERN_KERNEL__/g, modern.minimumKernel)
-    .replace(/__MODERN_GLIBCXX__/g, modern.minimumGlibcxx);
+`, [
+    ['__FORCE_COMPAT__', forcedProfile === CONTROLLED_NODE_ABI_GLIBC217 ? `imcodes_abi='${CONTROLLED_NODE_ABI_GLIBC217}'` : ''],
+    ['__MODERN__', CONTROLLED_NODE_ABI_MODERN],
+    ['__COMPAT__', CONTROLLED_NODE_ABI_GLIBC217],
+    ['__MIN_GLIBC__', compat.minimumGlibc],
+    ['__MIN_KERNEL__', compat.minimumKernel],
+    ['__MIN_GLIBCXX__', compat.minimumGlibcxx],
+    ['__MODERN_GLIBC__', modern.minimumGlibc],
+    ['__MODERN_KERNEL__', modern.minimumKernel],
+    ['__MODERN_GLIBCXX__', modern.minimumGlibcxx],
+  ]);
 }

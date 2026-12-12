@@ -1,4 +1,5 @@
 import { linuxControlledNodeAbiDetectionScript } from './controlled-node-abi-detection.js';
+import { replaceLiteralPlaceholders } from '../../../shared/template-replace.js';
 import {
   CONTROLLED_NODE_ABI_GLIBC217,
   CONTROLLED_NODE_ABI_MODERN,
@@ -131,7 +132,7 @@ function renderShellScript(
   // bounded hop-by-hop loop with `--max-redirect=0` and validates every
   // `Location` target (HTTPS-only, no embedded credentials) before following it.
   // This mirrors the PowerShell `-MaximumRedirection 0` policy.
-  return String.raw`#!/bin/sh
+  return replaceLiteralPlaceholders(String.raw`#!/bin/sh
 # IM.codes controlled-node installer.
 imcodes_check_https_url() {
   case "$1" in
@@ -493,25 +494,26 @@ __INSTALL_EXECUTION_LINE__ || imcodes_rc=$?
 }
 
 imcodes_install
-`
-    .replace('__INSTALL_EXECUTION_LINE__', installExecutionLine)
-    .replace('__ABI_DETECTION__', linuxControlledNodeAbiDetectionScript(abiProfile, arch))
-    .replace(/__ABI_FIELD__/g, CONTROLLED_NODE_ABI_PROFILE_FIELD)
-    .replace(/__MODERN_ABI__/g, CONTROLLED_NODE_ABI_MODERN)
-    .replace(/__COMPAT_ABI__/g, CONTROLLED_NODE_ABI_GLIBC217)
-    .replace(/__SERVER_URL__/g, serverUrl)
-    .replace(/__INSTALL_CODE__/g, installCode)
-    .replace(/__EXPECT_OS__/g, expectOs)
-    .replace(/__CURL_PROTOCOL_FLAGS__/g, curlProtocolFlags)
-    .replace(/__HTTPS_ARTIFACT_CURL_FLAGS__/g, httpsCurlProtocolFlags)
-    .replace(/__SCRIPT_CURL_TIMEOUT_FLAGS__/g, SCRIPT_CURL_TIMEOUT_FLAGS)
-    .replace(/__ARTIFACT_CURL_TIMEOUT_FLAGS__/g, '--connect-timeout 15 --speed-time 45 --speed-limit 1024 --max-time 600')
-    .replace('__PAYLOAD_DOWNLOAD_TIMEOUT__', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD)
-    .replace('__BINARY_DOWNLOAD_TIMEOUT__', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY)
-    .replace(/__PAYLOAD_PATH__/g, CONTROLLED_NODE_INSTALL_PAYLOAD_PATH)
-    .replace(/__TICKET_FIELD__/g, CONTROLLED_NODE_INSTALL_TICKET_FIELD)
-    .replace(/__INSTALL_SUBCMD__/g, CONTROLLED_NODE_INSTALL_SUBCOMMAND)
-    .replace(/__ENROLL_STDIN_FLAG__/g, CONTROLLED_NODE_ENROLL_STDIN_FLAG);
+`, [
+    ['__INSTALL_EXECUTION_LINE__', installExecutionLine],
+    ['__ABI_DETECTION__', linuxControlledNodeAbiDetectionScript(abiProfile, arch)],
+    ['__ABI_FIELD__', CONTROLLED_NODE_ABI_PROFILE_FIELD],
+    ['__MODERN_ABI__', CONTROLLED_NODE_ABI_MODERN],
+    ['__COMPAT_ABI__', CONTROLLED_NODE_ABI_GLIBC217],
+    ['__SERVER_URL__', serverUrl],
+    ['__INSTALL_CODE__', installCode],
+    ['__EXPECT_OS__', expectOs],
+    ['__CURL_PROTOCOL_FLAGS__', curlProtocolFlags],
+    ['__HTTPS_ARTIFACT_CURL_FLAGS__', httpsCurlProtocolFlags],
+    ['__SCRIPT_CURL_TIMEOUT_FLAGS__', SCRIPT_CURL_TIMEOUT_FLAGS],
+    ['__ARTIFACT_CURL_TIMEOUT_FLAGS__', '--connect-timeout 15 --speed-time 45 --speed-limit 1024 --max-time 600'],
+    ['__PAYLOAD_DOWNLOAD_TIMEOUT__', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.PAYLOAD],
+    ['__BINARY_DOWNLOAD_TIMEOUT__', CONTROLLED_NODE_INSTALL_DOWNLOAD_TIMEOUT_MESSAGE.BINARY],
+    ['__PAYLOAD_PATH__', CONTROLLED_NODE_INSTALL_PAYLOAD_PATH],
+    ['__TICKET_FIELD__', CONTROLLED_NODE_INSTALL_TICKET_FIELD],
+    ['__INSTALL_SUBCMD__', CONTROLLED_NODE_INSTALL_SUBCOMMAND],
+    ['__ENROLL_STDIN_FLAG__', CONTROLLED_NODE_ENROLL_STDIN_FLAG],
+  ]);
 }
 
 /**
@@ -546,13 +548,15 @@ function renderPowerShellScript(
     'binary',
     expectedSignerSha256,
   ) + String.raw`
-foreach ($requiredStoreName in @('TrustedPeople', 'TrustedPublisher')) {
-  if (-not (Test-AnchoredCertificateInStore $requiredStoreName)) {
-    throw ('release publisher trust installation did not anchor ' + $requiredStoreName)
+if (-not (($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid) -and (Test-ImcodesAzureArtifactSigningCert $signer))) {
+  foreach ($requiredStoreName in @('TrustedPeople', 'TrustedPublisher')) {
+    if (-not (Test-AnchoredCertificateInStore $requiredStoreName)) {
+      throw ('release publisher trust installation did not anchor ' + $requiredStoreName)
+    }
   }
 }
 `;
-  return String.raw`# IM.codes controlled-node installer.
+  return replaceLiteralPlaceholders(String.raw`# IM.codes controlled-node installer.
 $script:ImcodesNonInteractive = ($args -contains '-ImcodesNonInteractive')
 function Exit-ImcodesFailure {
   param([int]$Code = 1)
@@ -730,18 +734,19 @@ __PUBLISHER_TRUST_SCRIPT__
 }
 
 Invoke-ImcodesInstall
-`
-    .replace(/__SERVER_URL__/g, serverUrl)
-    .replace(/__INSTALL_CODE__/g, installCode)
-    .replace(/__EXPECT_ARCH__/g, expectArch)
-    .replace('__PUBLISHER_TRUST_SCRIPT__', publisherTrustScript)
-    .replace('__PAYLOAD_POST_BODY__', payloadPostBody)
-    .replace('__RESPONSE_ABI_CHECK__', responseAbiCheck)
-    .replace(/__ABI_FIELD__/g, CONTROLLED_NODE_ABI_PROFILE_FIELD)
-    .replace(/__PAYLOAD_PATH__/g, CONTROLLED_NODE_INSTALL_PAYLOAD_PATH)
-    .replace(/__TICKET_FIELD__/g, CONTROLLED_NODE_INSTALL_TICKET_FIELD)
-    .replace(/__INSTALL_SUBCMD__/g, CONTROLLED_NODE_INSTALL_SUBCOMMAND)
-    .replace(/__ENROLL_STDIN_FLAG__/g, CONTROLLED_NODE_ENROLL_STDIN_FLAG);
+`, [
+    ['__SERVER_URL__', serverUrl],
+    ['__INSTALL_CODE__', installCode],
+    ['__EXPECT_ARCH__', expectArch],
+    ['__PUBLISHER_TRUST_SCRIPT__', publisherTrustScript],
+    ['__PAYLOAD_POST_BODY__', payloadPostBody],
+    ['__RESPONSE_ABI_CHECK__', responseAbiCheck],
+    ['__ABI_FIELD__', CONTROLLED_NODE_ABI_PROFILE_FIELD],
+    ['__PAYLOAD_PATH__', CONTROLLED_NODE_INSTALL_PAYLOAD_PATH],
+    ['__TICKET_FIELD__', CONTROLLED_NODE_INSTALL_TICKET_FIELD],
+    ['__INSTALL_SUBCMD__', CONTROLLED_NODE_INSTALL_SUBCOMMAND],
+    ['__ENROLL_STDIN_FLAG__', CONTROLLED_NODE_ENROLL_STDIN_FLAG],
+  ]);
 }
 
 /**

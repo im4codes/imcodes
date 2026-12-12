@@ -1,3 +1,4 @@
+import { replaceLiteralPlaceholders } from './template-replace.js';
 import { buildWindowsArtifactPublisherPowerShellHelpers } from './windows-artifact-publisher.js';
 import { WINDOWS_POWERSHELL_SECURITY_MODULE_PREFLIGHT } from './windows-powershell-modules.js';
 
@@ -35,7 +36,7 @@ function publisherTrustBody(expectedSignerSha256: string): string {
   if (!SHA256_RE.test(expectedSignerSha256)) throw new Error('invalid_windows_release_signer_sha256');
   const storeList = ANCHOR_STORE_NAMES.map((name) => `'${name}'`).join(', ');
   const publisherHelpers = buildWindowsArtifactPublisherPowerShellHelpers();
-  return publisherHelpers + String.raw`
+  return replaceLiteralPlaceholders(publisherHelpers + String.raw`
 $expected = '__SIGNER_SHA256__'
 $signature = Get-AuthenticodeSignature -LiteralPath $path
 if ($null -eq $signature.SignerCertificate) { throw 'release signer certificate is missing' }
@@ -85,8 +86,10 @@ if (($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid
   $trustedActual = Get-CertificateSha256 $trusted.SignerCertificate
   if ($trustedActual -cne $expected) { throw 'trusted release signer changed during installation' }
 }
-`.replace('__SIGNER_SHA256__', expectedSignerSha256)
-    .replace('__STORE_NAMES__', storeList);
+`, [
+    ['__SIGNER_SHA256__', expectedSignerSha256],
+    ['__STORE_NAMES__', storeList],
+  ]);
 }
 
 export function buildWindowsReleasePublisherTrustScript(

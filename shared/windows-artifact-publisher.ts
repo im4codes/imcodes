@@ -6,6 +6,8 @@
  * issued for Lei Sun under the Microsoft Identity Verification Root CA 2020.
  */
 
+import { replaceLiteralPlaceholders } from './template-replace.js';
+
 export const WINDOWS_SIGNER_SHA256_RE = /^[a-f0-9]{64}$/u;
 
 export const AZURE_ARTIFACT_SIGNING_PUBLISHER_ID = 'azure:e4fb3774-a811-4ea7-a5ff-e64fa131fd69';
@@ -153,14 +155,15 @@ function Test-ImcodesTrustedReleaseSigner(
 `;
 
 export function buildWindowsArtifactPublisherPowerShellHelpers(): string {
-  return POWERSHELL_HELPERS_TEMPLATE
-    .replace('__AZURE_SUBJECT_CN__', AZURE_ARTIFACT_SIGNING_SUBJECT.CN)
-    .replace('__AZURE_SUBJECT_O__', AZURE_ARTIFACT_SIGNING_SUBJECT.O)
-    .replace('__AZURE_SUBJECT_L__', AZURE_ARTIFACT_SIGNING_SUBJECT.L)
-    .replace('__AZURE_SUBJECT_S__', AZURE_ARTIFACT_SIGNING_SUBJECT.S)
-    .replace('__AZURE_SUBJECT_C__', AZURE_ARTIFACT_SIGNING_SUBJECT.C)
-    .replace('__CODE_SIGNING_EKU__', WINDOWS_CODE_SIGNING_EKU_OID)
-    .replace('__AZURE_EKU__', AZURE_ARTIFACT_SIGNING_EKU_OID)
-    .replace('__AZURE_ROOT_SHA256__', AZURE_ARTIFACT_SIGNING_ROOT_SHA256)
-    .replace('__AZURE_PUBLISHER_ID__', AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
+  return replaceLiteralPlaceholders(POWERSHELL_HELPERS_TEMPLATE, [
+    ['__AZURE_SUBJECT_CN__', AZURE_ARTIFACT_SIGNING_SUBJECT.CN],
+    ['__AZURE_SUBJECT_O__', AZURE_ARTIFACT_SIGNING_SUBJECT.O],
+    ['__AZURE_SUBJECT_L__', AZURE_ARTIFACT_SIGNING_SUBJECT.L],
+    ['__AZURE_SUBJECT_S__', AZURE_ARTIFACT_SIGNING_SUBJECT.S],
+    ['__AZURE_SUBJECT_C__', AZURE_ARTIFACT_SIGNING_SUBJECT.C],
+    ['__CODE_SIGNING_EKU__', WINDOWS_CODE_SIGNING_EKU_OID],
+    ['__AZURE_EKU__', AZURE_ARTIFACT_SIGNING_EKU_OID],
+    ['__AZURE_ROOT_SHA256__', AZURE_ARTIFACT_SIGNING_ROOT_SHA256],
+    ['__AZURE_PUBLISHER_ID__', AZURE_ARTIFACT_SIGNING_PUBLISHER_ID],
+  ]);
 }

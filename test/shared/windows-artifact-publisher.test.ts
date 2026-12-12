@@ -11,6 +11,7 @@ import {
   isValidWindowsSignerIdentity,
   isValidWindowsSignerSha256,
 } from '../../shared/windows-artifact-publisher.js';
+import { replaceLiteralPlaceholders } from '../../shared/template-replace.js';
 // @ts-expect-error plain .mjs build script
 import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID as NODE_EXE_AZURE_PUBLISHER_ID } from '../../scripts/node-exe-artifacts.mjs';
 
@@ -128,5 +129,18 @@ describe('windows-artifact-publisher dual-trust helpers', () => {
     expect(identityIdx).toBeGreaterThan(manifestIdx);
     expect(legacyIdx).toBeGreaterThan(identityIdx);
     expect(ps).not.toContain('LocalMachine\\Root');
+    expect(ps).toContain("if ($expectedLegacySha256 -notmatch '^[a-f0-9]{64}$') { return $false }");
+  });
+
+  it('replaces multiple placeholders and $ metacharacters literally without RegExp replacement expansion', () => {
+    const rendered = replaceLiteralPlaceholders('HEAD:__T__:MID:__T__:TAIL', [
+      ['__T__', "$' $& $` $0 $1 $_"],
+    ]);
+    expect(rendered).toBe("HEAD:$' $& $` $0 $1 $_:MID:$' $& $` $0 $1 $_:TAIL");
+
+    const regexRendered = replaceLiteralPlaceholders('A:__X__:B:__X__:C', [
+      [/__X__/g, "$' $& $` $1"],
+    ]);
+    expect(regexRendered).toBe("A:$' $& $` $1:B:$' $& $` $1:C");
   });
 });

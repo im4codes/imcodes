@@ -231,6 +231,33 @@ describe('rendered installer script', () => {
     expect(signerPin).toBeGreaterThan(unblock);
     expect(finalValidation).toBeGreaterThan(signerPin);
     expect(execute).toBeGreaterThan(finalValidation);
+
+    // $' inside PowerShell regex literal must never trigger JS String.replace expansion
+    expect(win).not.toContain('__PUBLISHER_TRUST_SCRIPT__');
+    expect(win).toContain("if ($expectedLegacySha256 -notmatch '^[a-f0-9]{64}$') { return $false }");
+    expect(win.match(/Write-Host 'IM\.codes: installing\.\.\.'/g)?.length).toBe(1);
+    const helperPos = win.indexOf("if ($expectedLegacySha256 -notmatch '^[a-f0-9]{64}$')");
+    expect(helperPos).toBeGreaterThan(-1);
+    expect(helperPos).toBeLessThan(signerPin);
+  });
+
+  it('guards legacy TrustedPeople/TrustedPublisher store verification so fresh Azure Artifact Signing installs skip else-scoped helpers', () => {
+    const win = renderControlledNodeInstallScript({
+      serverUrl: SERVER_URL,
+      installCode: code,
+      os: 'win',
+      arch: 'x64',
+      windowsAuthenticodeSignerSha256: WINDOWS_SIGNER_SHA256,
+    }).body;
+
+    const guardStart = win.indexOf(
+      'if (-not (($signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid) -and (Test-ImcodesAzureArtifactSigningCert $signer))) {\n  foreach ($requiredStoreName in @(\'TrustedPeople\', \'TrustedPublisher\')) {',
+    );
+    const storeCheckIdx = win.indexOf('Test-AnchoredCertificateInStore $requiredStoreName', guardStart);
+    const installEchoIdx = win.indexOf("Write-Host 'IM.codes: installing...'");
+    expect(guardStart).toBeGreaterThan(-1);
+    expect(storeCheckIdx).toBeGreaterThan(guardStart);
+    expect(installEchoIdx).toBeGreaterThan(storeCheckIdx);
   });
 
   it('fails closed when a Windows signer pin is absent or non-canonical', () => {
