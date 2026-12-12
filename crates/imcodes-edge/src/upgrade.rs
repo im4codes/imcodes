@@ -2888,6 +2888,7 @@ pub struct UpgradeCoordinator {
     ack_fifo: Arc<std::sync::Mutex<VecDeque<String>>>,
     post_upgrade_exit_delay: Duration,
     exit_handler: Arc<dyn Fn(i32) + Send + Sync>,
+    instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
 }
 
 async fn wait_auth_revoked(auth_rx: &mut watch::Receiver<bool>) {
@@ -2924,7 +2925,20 @@ impl UpgradeCoordinator {
             ack_fifo: Arc::new(std::sync::Mutex::new(VecDeque::new())),
             post_upgrade_exit_delay: POST_UPGRADE_HARD_EXIT_TIMEOUT,
             exit_handler,
+            instance_lock: None,
         }
+    }
+
+    pub fn with_instance_lock(
+        mut self,
+        instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
+    ) -> Self {
+        self.instance_lock = instance_lock;
+        self
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        *self.in_flight_rx.borrow()
     }
 
     #[cfg(test)]
@@ -2940,6 +2954,9 @@ impl UpgradeCoordinator {
     }
 
     fn trigger_post_upgrade_shutdown(&self, shutdown_tx: &watch::Sender<bool>) {
+        if let Some(ref lock) = self.instance_lock {
+            lock.release();
+        }
         let _ = shutdown_tx.send(true);
         let delay = self.post_upgrade_exit_delay;
         let exit_fn = Arc::clone(&self.exit_handler);
@@ -3455,6 +3472,12 @@ impl UpgradeCoordinator {
             let res_path = self.cfg.upgrade_result_path();
             let systemd_exec_handoff =
                 self.cfg.binary_path.is_none() && crate::service::is_running_under_linux_systemd();
+            let current_exe_for_reacquire = current_exe.clone();
+            if !systemd_exec_handoff {
+                if let Some(ref lock) = self.instance_lock {
+                    lock.release();
+                }
+            }
             let spawn_args_owned = [
                 "--headless".to_string(),
                 "--credential".to_string(),
@@ -3486,6 +3509,11 @@ impl UpgradeCoordinator {
             })
             .await
             .map_err(|e| {
+                if !systemd_exec_handoff {
+                    if let Some(ref lock) = self.instance_lock {
+                        lock.reacquire_best_effort(&self.cfg, &current_exe_for_reacquire);
+                    }
+                }
                 self.bridge.cancel_upgrade_shutdown();
                 ExecuteUpgradeError::Blocked {
                     target_version: target_ver_for_err.clone(),
@@ -3500,6 +3528,11 @@ impl UpgradeCoordinator {
                     Ok(())
                 }
                 Err(failure) => {
+                    if !systemd_exec_handoff {
+                        if let Some(ref lock) = self.instance_lock {
+                            lock.reacquire_best_effort(&self.cfg, &current_exe_for_reacquire);
+                        }
+                    }
                     self.bridge.cancel_upgrade_shutdown();
                     Err(ExecuteUpgradeError::Blocked {
                         target_version: target_ver_for_err,
@@ -6158,11 +6191,14 @@ sleep 2\n"
         let exit_codes_cb = exit_codes.clone();
         let cfg = make_test_edge_config(&dir, Some(target_exe.clone()));
         let cred = make_test_cred(format!("http://{addr}"));
+        let lock_handle =
+            crate::instance_lock::acquire_daemon_instance_lock(&cfg, &target_exe).unwrap();
         let coord = UpgradeCoordinator::new(
             cfg.clone(),
             Arc::new(Mutex::new(cred)),
             Arc::new(AllowUpgradeBridge),
         )
+        .with_instance_lock(Some(lock_handle))
         .with_exit_watchdog_for_test(
             Duration::from_millis(40),
             Arc::new(move |code| {
@@ -6206,6 +6242,10 @@ sleep 2\n"
         coord.wait_idle().await;
         assert!(*shutdown_rx.borrow(), "shutdown_tx must be true on handoff success");
         assert!(!stale_deleted.exists(), "stale (deleted) artifact must be cleaned");
+        // Handoff success must release the state_dir instance lock so replacement acquires cleanly.
+        let lock_after =
+            crate::instance_lock::acquire_daemon_instance_lock(&cfg, &target_exe).unwrap();
+        lock_after.release();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {

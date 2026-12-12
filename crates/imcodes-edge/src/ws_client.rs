@@ -27,7 +27,76 @@ pub const SILENCE_TIMEOUT_MS: u64 = 30_000;
 pub const WS_SEND_TIMEOUT_MS: u64 = SILENCE_TIMEOUT_MS;
 pub const INITIAL_BACKOFF_MS: u64 = 500;
 pub const MAX_BACKOFF_MS: u64 = 30_000;
+pub const HTTP_429_MIN_BACKOFF_MS: u64 = 12_000;
+pub const HTTP_429_MAX_BACKOFF_MS: u64 = 60_000;
+const SUPERSEDED_EXE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 pub const MAX_AUTH_CAPABILITIES: usize = 32;
+
+pub fn parse_retry_after_ms(raw: Option<&str>) -> Option<u64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let secs = trimmed.parse::<u64>().ok()?;
+    Some(secs.saturating_mul(1_000).min(HTTP_429_MAX_BACKOFF_MS))
+}
+
+fn extract_ws_rate_limit(err: &tokio_tungstenite::tungstenite::Error) -> (bool, Option<u64>) {
+    if let tokio_tungstenite::tungstenite::Error::Http(resp) = err {
+        if resp.status().as_u16() == 429 {
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok());
+            return (true, parse_retry_after_ms(retry_after));
+        }
+    }
+    (false, None)
+}
+
+pub fn compute_ws_connect_failure_backoff(
+    current_backoff_ms: u64,
+    is_rate_limited_429: bool,
+    retry_after_ms: Option<u64>,
+    jitter_pct: u64,
+) -> (u64, u64) {
+    let jitter_pct = jitter_pct.clamp(75, 125);
+    if is_rate_limited_429 {
+        let floor = HTTP_429_MIN_BACKOFF_MS
+            .max(retry_after_ms.unwrap_or(0))
+            .min(HTTP_429_MAX_BACKOFF_MS);
+        let effective = current_backoff_ms
+            .max(floor)
+            .min(HTTP_429_MAX_BACKOFF_MS);
+        let sleep_ms = ((effective * jitter_pct) / 100).max(floor);
+        let next_backoff = effective
+            .saturating_mul(2)
+            .clamp(HTTP_429_MIN_BACKOFF_MS, HTTP_429_MAX_BACKOFF_MS);
+        return (sleep_ms, next_backoff);
+    }
+    let sleep_ms = (current_backoff_ms * jitter_pct) / 100;
+    let next_backoff = current_backoff_ms.saturating_mul(2).min(MAX_BACKOFF_MS);
+    (sleep_ms, next_backoff)
+}
+
+pub fn should_exit_superseded_exe_with<F>(
+    is_probe: bool,
+    upgrade_in_flight: bool,
+    check_exe: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    !is_probe && !upgrade_in_flight && check_exe()
+}
+
+fn should_exit_superseded_exe(upgrader: &UpgradeCoordinator) -> bool {
+    should_exit_superseded_exe_with(
+        crate::service::is_upgrade_probe_process(),
+        upgrader.is_in_flight(),
+        crate::instance_lock::current_exe_is_superseded,
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionExitReason {
@@ -462,6 +531,31 @@ pub async fn run_ws_loop_with_state(
         cred_watch_tx,
         ws_state_tx,
         HEARTBEAT_INTERVAL_MS,
+        None,
+    )
+    .await
+}
+
+pub async fn run_ws_loop_with_state_and_lock(
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    bridge: Arc<dyn RemoteDesktopBridge>,
+    shutdown_rx: watch::Receiver<bool>,
+    shutdown_tx: watch::Sender<bool>,
+    cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
+    ws_state_tx: Option<watch::Sender<String>>,
+    instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
+) -> ConnectionExitReason {
+    run_ws_loop_with_heartbeat(
+        cfg,
+        cred_shared,
+        bridge,
+        shutdown_rx,
+        shutdown_tx,
+        cred_watch_tx,
+        ws_state_tx,
+        HEARTBEAT_INTERVAL_MS,
+        instance_lock,
     )
     .await
 }
@@ -570,6 +664,7 @@ where
     );
     hb_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_inbound = Instant::now();
+    let mut last_superseded_check = Instant::now();
     let mut session_auth = SessionAuthState::default();
     let mut permanent_close: Option<ConnectionExitReason> = None;
     let mut authority_revoked = false;
@@ -729,6 +824,18 @@ where
             }
             _ = hb_interval.tick() => {
                 let _ = write_liveness_lease(cfg);
+                if last_superseded_check.elapsed() >= SUPERSEDED_EXE_CHECK_INTERVAL {
+                    last_superseded_check = Instant::now();
+                    if should_exit_superseded_exe(upgrader) {
+                        eprintln!(
+                            "imcodes-edge: current executable is superseded (.upgrade-old / deleted); yielding WS connection"
+                        );
+                        let _ = auth_tx.send(false);
+                        let _ = shutdown_tx.send(true);
+                        is_shutdown = true;
+                        break;
+                    }
+                }
                 if last_inbound.elapsed() > Duration::from_millis(SILENCE_TIMEOUT_MS) {
                     eprintln!("imcodes-edge: ws silence timeout, reconnecting");
                     let _ = auth_tx.send(false);
@@ -841,6 +948,7 @@ async fn run_ws_loop_with_heartbeat(
     cred_watch_tx: Option<watch::Sender<ControlledNodeCredential>>,
     ws_state_tx: Option<watch::Sender<String>>,
     heartbeat_interval_ms: u64,
+    instance_lock: Option<crate::instance_lock::InstanceLockHandle>,
 ) -> ConnectionExitReason {
     #[allow(deprecated)] // ring avoids aws-lc-rs CMake/NASM build requirements across musl/Windows targets
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -855,12 +963,19 @@ async fn run_ws_loop_with_heartbeat(
         initial_cred.server_url.clone(),
         cfg.clone(),
     ));
-    let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+    let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone())
+        .with_instance_lock(instance_lock);
 
     let mut backoff_ms = INITIAL_BACKOFF_MS;
 
     loop {
         if *shutdown_rx.borrow() {
+            return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader).await;
+        }
+        if should_exit_superseded_exe(&upgrader) {
+            eprintln!(
+                "imcodes-edge: current executable is superseded (.upgrade-old / deleted); exiting WS loop"
+            );
             return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader).await;
         }
         if let Some(ref tx) = ws_state_tx {
@@ -1061,7 +1176,39 @@ async fn run_ws_loop_with_heartbeat(
                 }
             }
             Err(err) => {
-                eprintln!("imcodes-edge: ws connect failed: {err}");
+                if should_exit_superseded_exe(&upgrader) {
+                    eprintln!(
+                        "imcodes-edge: current executable is superseded (.upgrade-old / deleted) on ws connect failure; exiting WS loop"
+                    );
+                    return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                        .await;
+                }
+                let (is_429, retry_after_ms) = extract_ws_rate_limit(&err);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos();
+                let jitter_pct = 75 + (nanos % 51) as u64;
+                let (sleep_ms, next_backoff) = compute_ws_connect_failure_backoff(
+                    backoff_ms,
+                    is_429,
+                    retry_after_ms,
+                    jitter_pct,
+                );
+                if is_429 {
+                    eprintln!(
+                        "imcodes-edge: ws connect rate-limited (HTTP 429), cooling down {}ms: {err}",
+                        sleep_ms
+                    );
+                } else {
+                    eprintln!("imcodes-edge: ws connect failed: {err}");
+                }
+                if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
+                    return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                        .await;
+                }
+                backoff_ms = next_backoff;
+                continue;
             }
         }
 
@@ -1071,11 +1218,12 @@ async fn run_ws_loop_with_heartbeat(
             .unwrap_or_default()
             .subsec_nanos();
         let jitter_pct = 75 + (nanos % 51) as u64;
-        let sleep_ms = (backoff_ms * jitter_pct) / 100;
+        let (sleep_ms, next_backoff) =
+            compute_ws_connect_failure_backoff(backoff_ms, false, None, jitter_pct);
         if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
             return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader).await;
         }
-        backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
+        backoff_ms = next_backoff;
     }
 }
 
@@ -2571,6 +2719,7 @@ mod tests {
             None,
             None,
             80,
+            None,
         ));
 
         let (tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
@@ -2738,6 +2887,7 @@ mod tests {
             None,
             None,
             80,
+            None,
         ));
 
         let (tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
@@ -2946,6 +3096,7 @@ mod tests {
             None,
             None,
             80,
+            None,
         ));
 
         // Connection 1
@@ -4767,5 +4918,65 @@ Connection: close\r\n\r\n"
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_429_enforces_cooldown_backoff_and_respects_retry_after() {
+        // Without 429: normal 500ms exponential backoff up to MAX_BACKOFF_MS (30s).
+        assert_eq!(
+            compute_ws_connect_failure_backoff(INITIAL_BACKOFF_MS, false, None, 100),
+            (500, 1_000)
+        );
+
+        // With 429 and no Retry-After: floor is >= 12_000ms even at minimum 75% jitter,
+        // and next_backoff doubles toward 60_000ms.
+        let (sleep_min, next_1) =
+            compute_ws_connect_failure_backoff(INITIAL_BACKOFF_MS, true, None, 75);
+        assert!(sleep_min >= HTTP_429_MIN_BACKOFF_MS);
+        assert_eq!(next_1, 24_000);
+
+        let (sleep_max_jitter, _) =
+            compute_ws_connect_failure_backoff(INITIAL_BACKOFF_MS, true, None, 125);
+        assert_eq!(sleep_max_jitter, 15_000);
+
+        // With 429 and Retry-After: respects Retry-After seconds (clamped to 60s max).
+        assert_eq!(parse_retry_after_ms(Some("25")), Some(25_000));
+        assert_eq!(parse_retry_after_ms(Some("120")), Some(HTTP_429_MAX_BACKOFF_MS));
+        assert_eq!(parse_retry_after_ms(Some("not-a-number")), None);
+
+        let (sleep_ra, next_ra) =
+            compute_ws_connect_failure_backoff(INITIAL_BACKOFF_MS, true, Some(25_000), 75);
+        assert_eq!(sleep_ra, 25_000);
+        assert_eq!(next_ra, 50_000);
+
+        // Scales up cleanly to 60s cap.
+        let (sleep_cap, next_cap) =
+            compute_ws_connect_failure_backoff(50_000, true, None, 125);
+        assert_eq!(sleep_cap, 62_500);
+        assert_eq!(next_cap, HTTP_429_MAX_BACKOFF_MS);
+
+        // tungstenite Error::Http(429) extraction
+        let resp_429 = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(429)
+            .header("retry-after", "19")
+            .body(None)
+            .unwrap();
+        let err_429 = tokio_tungstenite::tungstenite::Error::Http(resp_429);
+        assert_eq!(extract_ws_rate_limit(&err_429), (true, Some(19_000)));
+
+        let resp_503 = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(503)
+            .body(None)
+            .unwrap();
+        let err_503 = tokio_tungstenite::tungstenite::Error::Http(resp_503);
+        assert_eq!(extract_ws_rate_limit(&err_503), (false, None));
+    }
+
+    #[test]
+    fn superseded_exe_guard_skips_probe_and_in_flight_upgrades() {
+        assert!(should_exit_superseded_exe_with(false, false, || true));
+        assert!(!should_exit_superseded_exe_with(false, false, || false));
+        assert!(!should_exit_superseded_exe_with(true, false, || true));
+        assert!(!should_exit_superseded_exe_with(false, true, || true));
     }
 }

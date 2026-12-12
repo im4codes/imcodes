@@ -173,6 +173,23 @@ fn run_command_stdout_with_timeout(
     }
 }
 
+#[cfg(unix)]
+fn parse_systemctl_show_property(stdout: &[u8], prop: &str) -> String {
+    let prefix = format!("{prop}=");
+    let text = String::from_utf8_lossy(stdout);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(val) = trimmed.strip_prefix(&prefix) {
+            return val.trim().to_string();
+        }
+        return trimmed.to_string();
+    }
+    String::new()
+}
+
 #[cfg(target_os = "linux")]
 fn current_systemd_main_pid_unit_with(
     systemctl_bin: &Path,
@@ -183,7 +200,9 @@ fn current_systemd_main_pid_unit_with(
     expected_pid: u32,
     timeout: Duration,
 ) -> Option<(String, bool)> {
-    if !has_invocation {
+    // systemd < 232 (e.g. CentOS 7 systemd 219) does not set INVOCATION_ID,
+    // so accept cgroup unit or NOTIFY_SOCKET/WATCHDOG_USEC and verify MainPID below.
+    if !has_invocation && cgroup_unit.is_none() && !has_notify_or_watchdog {
         return None;
     }
     let (unit_name, is_user) = match cgroup_unit {
@@ -196,13 +215,12 @@ fn current_systemd_main_pid_unit_with(
     if is_user {
         cmd.arg("--user");
     }
-    cmd.args(["show", "-p", "MainPID", "--value", &unit_name]);
+    cmd.args(["show", "-p", "MainPID", &unit_name]);
     let stdout = match run_command_stdout_with_timeout(&mut cmd, timeout) {
         SystemdCommandOutput::Ok(buf) => buf,
         SystemdCommandOutput::Failed | SystemdCommandOutput::TimedOut => return None,
     };
-    let main_pid = String::from_utf8_lossy(&stdout)
-        .trim()
+    let main_pid = parse_systemctl_show_property(&stdout, "MainPID")
         .parse::<u32>()
         .ok()?;
     if main_pid != 0 && main_pid == expected_pid {
@@ -1451,7 +1469,7 @@ fn resolve_systemd_unit_fragment_path(
     if is_user {
         cmd.arg("--user");
     }
-    cmd.args(["show", "-p", "FragmentPath", "--value", unit_name])
+    cmd.args(["show", "-p", "FragmentPath", unit_name])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let out = cmd
@@ -1464,7 +1482,7 @@ fn resolve_systemd_unit_fragment_path(
             out.status
         ));
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let raw = parse_systemctl_show_property(&out.stdout, "FragmentPath");
     if raw.is_empty() || raw == "/dev/null" {
         return Err("missing_fragment_path".to_string());
     }
@@ -2707,7 +2725,8 @@ exit 0
         assert!(hardened.contains("TasksMax=2048\n"));
         assert!(hardened.contains("OOMPolicy=continue\n"));
         let log_text = fs::read_to_string(&log).unwrap();
-        assert!(log_text.contains("show -p FragmentPath --value custom-edge-ctl.service"));
+        assert!(log_text.contains("show -p FragmentPath custom-edge-ctl.service"));
+        assert!(!log_text.contains("--value"));
         assert!(log_text.contains("daemon-reload"));
 
         // Idempotent second call returns Ok(false) without another reload.
@@ -3423,5 +3442,104 @@ exit 0
         assert_eq!(parsed_show.len(), 2);
         assert_eq!(parsed_show[0].get("MainPID").map(String::as_str), Some("4242"));
         assert_eq!(parsed_show[1].get("MemoryCurrent").map(String::as_str), Some("[not set]"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_219_main_pid_detection_works_without_invocation_id_or_value_flag() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_sd219_ctl_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("ctl.log");
+        let ctl = dir.join("mock-systemctl-219");
+        let self_pid = current_pid();
+        let script = format!(
+            "#!/bin/sh
+printf '%s\\n' \"$*\" >> \"{log}\"
+for a in \"$@\"; do
+  if [ \"$a\" = \"--value\" ]; then
+    echo \"systemctl: unrecognized option '--value'\" >&2
+    exit 1
+  fi
+done
+printf 'MainPID=%s\\n' \"{pid}\"
+",
+            log = log_path.display(),
+            pid = self_pid,
+        );
+        fs::write(&ctl, script).unwrap();
+        let mut perms = fs::metadata(&ctl).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&ctl, perms).unwrap();
+
+        // CentOS 7 / systemd 219: no INVOCATION_ID, cgroup + WATCHDOG_USEC/NOTIFY_SOCKET present.
+        assert_eq!(
+            current_systemd_main_pid_unit_with(
+                &ctl,
+                Some(("edge-ctl.service".to_string(), false)),
+                false,
+                true,
+                true,
+                self_pid,
+                Duration::from_millis(500),
+            ),
+            Some(("edge-ctl.service".to_string(), false))
+        );
+        // Without cgroup_unit, notify/watchdog alone falls back to edge-ctl.service.
+        assert_eq!(
+            current_systemd_main_pid_unit_with(
+                &ctl,
+                None,
+                false,
+                true,
+                true,
+                self_pid,
+                Duration::from_millis(500),
+            ),
+            Some(("edge-ctl.service".to_string(), false))
+        );
+        // Non-MainPID sibling/child inside same unit must still return None.
+        assert_eq!(
+            current_systemd_main_pid_unit_with(
+                &ctl,
+                Some(("edge-ctl.service".to_string(), false)),
+                false,
+                true,
+                true,
+                self_pid + 99,
+                Duration::from_millis(500),
+            ),
+            None
+        );
+        // Non-systemd invocation (no INVOCATION_ID, no cgroup, no notify/watchdog) returns None.
+        assert_eq!(
+            current_systemd_main_pid_unit_with(
+                &ctl,
+                None,
+                false,
+                false,
+                true,
+                self_pid,
+                Duration::from_millis(500),
+            ),
+            None
+        );
+
+        let log_text = fs::read_to_string(&log_path).unwrap();
+        assert!(log_text.contains("show -p MainPID edge-ctl.service"));
+        assert!(!log_text.contains("--value"));
+
+        // FragmentPath parser also handles systemd 219 `FragmentPath=<path>` output.
+        assert_eq!(
+            parse_systemctl_show_property(b"FragmentPath=/etc/systemd/system/edge-ctl.service\n", "FragmentPath"),
+            "/etc/systemd/system/edge-ctl.service"
+        );
+        assert_eq!(
+            parse_systemctl_show_property(b"FragmentPath=\n", "FragmentPath"),
+            ""
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

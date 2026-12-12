@@ -4,6 +4,7 @@ mod exec;
 mod extension;
 mod file_transfer;
 mod install_report;
+mod instance_lock;
 mod local_panel;
 mod local_panel_window;
 mod port_forward;
@@ -39,7 +40,7 @@ use crate::port_forward::crypto::{
     PORT_FORWARD_TRUSTED_PEERS_BASENAME,
 };
 use crate::service::install_service_definition;
-use crate::ws_client::{run_ws_loop_with_state, ConnectionExitReason};
+use crate::ws_client::{run_ws_loop_with_state_and_lock, ConnectionExitReason};
 use std::future::Future;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -1416,6 +1417,29 @@ async fn main() {
         cfg.binary_path.as_deref().unwrap_or(&current_exe),
     );
 
+    let instance_lock = if !service::is_upgrade_probe_process() {
+        if instance_lock::is_superseded_exe_path(&current_exe) {
+            eprintln!(
+                "imcodes-edge: refusing to run from superseded executable {}",
+                current_exe.display()
+            );
+            std::process::exit(0);
+        }
+        match instance_lock::acquire_daemon_instance_lock(&cfg, &current_exe) {
+            Ok(handle) => Some(handle),
+            Err(conflict) => {
+                eprintln!(
+                    "imcodes-edge: another active daemon holds lock for {} (pid={:?}); exiting",
+                    cfg.state_dir.display(),
+                    conflict.holder.as_ref().map(|h| h.pid),
+                );
+                std::process::exit(0);
+            }
+        }
+    } else {
+        None
+    };
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_tx = shutdown_tx.clone();
     tokio::spawn(async move {
@@ -1539,7 +1563,7 @@ async fn main() {
     });
     let shutdown_tx_cleanup = shutdown_tx.clone();
     let bridge_cleanup = Arc::clone(&dyn_bridge);
-    match run_ws_loop_with_state(
+    match run_ws_loop_with_state_and_lock(
         cfg,
         cred_shared,
         dyn_bridge,
@@ -1547,6 +1571,7 @@ async fn main() {
         shutdown_tx,
         Some(cred_watch_tx),
         Some(ws_state_tx),
+        instance_lock.clone(),
     )
     .await
     {
@@ -1565,6 +1590,9 @@ async fn main() {
                 let (_rd_res, (), ()) = tokio::join!(rd, panel, sidecar);
             })
             .await;
+            if let Some(ref lock) = instance_lock {
+                lock.release();
+            }
             // Exit explicitly instead of falling into tokio Runtime::drop(), which would block
             // indefinitely on any lingering spawn_blocking worker thread.
             std::process::exit(0);
@@ -1579,6 +1607,9 @@ async fn main() {
             let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), panel_task).await;
             if let Some(task) = sidecar_task {
                 let _ = tokio::time::timeout(tokio::time::Duration::from_secs(2), task).await;
+            }
+            if let Some(ref lock) = instance_lock {
+                lock.release();
             }
             eprintln!("imcodes-edge: permanent ws close {code}: {reason}");
             std::process::exit(3);
