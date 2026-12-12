@@ -2834,12 +2834,13 @@ export class WsBridge {
             this.daemonWs === ws
             && this.daemonGeneration === connectionGeneration
             && this.authenticated
-            && this.authPromise === null
             && WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion) === hbVersionNorm
           ) {
             this.syncControlledNodeArtifactAvailability(availability);
-            this.maybeAutoUpgradeDaemon();
-            this.flushPendingDaemonUpgrade(ws);
+            if (this.authPromise === null) {
+              this.maybeAutoUpgradeDaemon();
+              this.flushPendingDaemonUpgrade(ws);
+            }
           }
         }
       });
@@ -7375,6 +7376,24 @@ export class WsBridge {
             // BEFORE publishing this connection as upgrade-ready.
             const persistedOk = await authHeartbeatPersist;
             if (!isCurrentAuthConnection()) return;
+            if (WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion) !== authPersistTargetVersion) {
+              // A newer heartbeat version superseded this auth write while it was in flight.
+              // If this stale write still reported success (e.g. same-millisecond tie), do
+              // not leave the newer version falsely confirmed against a possibly overwritten DB row.
+              if (persistedOk) {
+                if (this.controlledNodeTransitionConfirmedSync?.generation === connectionGeneration) {
+                  this.controlledNodeTransitionConfirmedSync = null;
+                }
+                this.controlledNodeTransitionDbWritePendingGeneration = connectionGeneration;
+                this.controlledNodeTransitionVersionSyncUnproven = true;
+                this.syncControlledNodeArtifactAvailability({
+                  configured: true,
+                  available: false,
+                  reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+                });
+              }
+              return;
+            }
             if (!persistedOk) {
               if (this.controlledNodeTransitionConfirmedSync?.generation === connectionGeneration) {
                 this.controlledNodeTransitionConfirmedSync = null;
@@ -7386,9 +7405,6 @@ export class WsBridge {
                 available: false,
                 reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
               });
-              return;
-            }
-            if (WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion) !== authPersistTargetVersion) {
               return;
             }
             if (this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration) {

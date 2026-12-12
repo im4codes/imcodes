@@ -1671,7 +1671,9 @@ describe('Windows controlled-node transitional version routing and fail-closed g
         }
         if (sql.includes('UPDATE servers SET last_heartbeat_at')) {
           if (holdNextHeartbeatWrite) {
-            await holdNextHeartbeatWrite;
+            const gate = holdNextHeartbeatWrite;
+            holdNextHeartbeatWrite = null;
+            await gate;
           }
           if (failNextDbWrite) {
             failNextDbWrite = false;
@@ -1684,6 +1686,14 @@ describe('Windows controlled-node transitional version routing and fail-closed g
           const serverId = params[4];
           const nextVer = typeof params[2] === 'string' ? params[2] : null;
           const target = rows.find((r) => r.id === serverId);
+          if (
+            target
+            && typeof params[0] === 'number'
+            && typeof target.last_heartbeat_at === 'number'
+            && target.last_heartbeat_at > params[0]
+          ) {
+            return { changes: 0 };
+          }
           if (target) {
             if (typeof params[0] === 'number') target.last_heartbeat_at = params[0];
             target.status = 'online';
@@ -1982,15 +1992,17 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     winLastHeartbeatAt = Date.now();
     zeroRowNextDbWrite = true;
     vi.useFakeTimers();
+    const winRecoverBridge = WsBridge.get(winId);
+    bridgesToCleanup.push(winRecoverBridge);
     const wsWinRecover = new MockWs();
-    winZeroRowBridge.handleDaemonConnection(wsWinRecover as never, mockDb, wsEnv);
+    winRecoverBridge.handleDaemonConnection(wsWinRecover as never, mockDb, wsEnv);
     wsWinRecover.emit('message', Buffer.from(JSON.stringify({
       type: 'auth',
       serverId: winId,
       token: winToken,
       capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
     })));
-    await waitForPostAuthUpgradeArmed(winZeroRowBridge);
+    await waitForPostAuthUpgradeArmed(winRecoverBridge);
     await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(winId) + 30);
     vi.useRealTimers();
     expect(wsWinRecover.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
@@ -2000,13 +2012,13 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     await new Promise((resolve) => setTimeout(resolve, 25));
     expect(winDbVer).toBeNull();
     expect(winAuthGen).toBeNull();
-    expect(winZeroRowBridge.isControlledNodeTransitionVersionUnproven()).toBe(false);
+    expect(winRecoverBridge.isControlledNodeTransitionVersionUnproven()).toBe(false);
     const afterRetryUpgrades = wsWinRecover.sentMessages().filter((m) => m.type === 'daemon.upgrade');
     expect(afterRetryUpgrades).toHaveLength(1);
     expect(afterRetryUpgrades[0]?.targetVersion).toBe('0.2.0');
 
     // Verify disconnected replica reading DB now sees null -> serves transitional 0.2.0 (not latest 0.3.0).
-    winZeroRowBridge.dispose();
+    winRecoverBridge.dispose();
     const postDisconnectRes = await app.request(
       `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
       { headers: { authorization: `Bearer ${winToken}` } },
@@ -2241,6 +2253,61 @@ describe('Windows controlled-node transitional version routing and fail-closed g
       expect(hbUpgradeRecoveredRes.status).toBe(200);
       expect(hbUpgradeRecoveredRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
       if (method === 'GET') await hbUpgradeRecoveredRes.arrayBuffer();
+    }
+
+    // (g) Concurrent interleaving: auth(A) DB write suspended while authPromise is open;
+    // heartbeat(B) commits version B and publishes availability during auth without sending WS upgrade yet;
+    // once auth(A) completes, WS dispatches B's exact upgrade target WITHOUT requiring a reconnect!
+    winWindowBridge.dispose();
+    for (const [authVer, hbVer, expectedTarget] of [
+      ['0.1.9', '0.2.0', '0.3.0'],
+      ['0.2.0', '0.1.9', '0.2.0'],
+    ] as const) {
+      winDbVer = null;
+      winStatus = 'offline';
+      winLastHeartbeatAt = 0;
+      winAuthGen = null;
+      let releaseInterleavedAuthWrite!: () => void;
+      holdNextHeartbeatWrite = new Promise<void>((resolve) => {
+        releaseInterleavedAuthWrite = resolve;
+      });
+      const interleaveBridge = WsBridge.get(winId);
+      bridgesToCleanup.push(interleaveBridge);
+      const wsInterleave = new MockWs();
+      interleaveBridge.handleDaemonConnection(wsInterleave as never, mockDb, wsEnv);
+      wsInterleave.emit('message', Buffer.from(JSON.stringify({
+        type: 'auth',
+        serverId: winId,
+        token: winToken,
+        daemonVersion: authVer,
+        capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+      })));
+      // Wait until auth(A) enters authHeartbeatPersist (blocked on holdNextHeartbeatWrite, authPromise still pending).
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(interleaveBridge.isDaemonConnected()).toBe(true);
+      expect(interleaveBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
+
+      // Early heartbeat with version B commits DB (with newer timestamp > auth's timestamp) during authPromise.
+      wsInterleave.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: hbVer })));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(winDbVer).toBe(hbVer);
+      expect(interleaveBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
+      // No WS daemon.upgrade may be emitted before authPromise finishes.
+      expect(wsInterleave.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
+
+      // Now switch to fake timers, release auth(A)'s suspended DB write (which yields 0 rows because hbVer is newer),
+      // await post-auth completion, advance stagger timer, and verify B's exact target is dispatched!
+      vi.useFakeTimers();
+      releaseInterleavedAuthWrite();
+      await waitForPostAuthUpgradeArmed(interleaveBridge);
+      await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(winId) + 30);
+      vi.useRealTimers();
+      expect(winDbVer).toBe(hbVer);
+      expect(interleaveBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
+      const interleavedUpgrades = wsInterleave.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+      expect(interleavedUpgrades).toHaveLength(1);
+      expect(interleavedUpgrades[0]?.targetVersion).toBe(expectedTarget);
+      interleaveBridge.dispose();
     }
   });
 });
