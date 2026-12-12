@@ -1,6 +1,7 @@
 use crate::config::{now_epoch_ms, EdgeConfig};
 use crate::enrollment::ControlledNodeCredential;
 use crate::extension::{LocalRemoteDesktopStatusSnapshot, RemoteDesktopBridge};
+use crate::local_panel_window::{open_local_panel_window_for_server, LocalPanelWindowReason};
 use crate::remote_desktop::artifact::{
     discover_installed_worker_state, install_or_refresh_platform_worker_cancellable,
     verify_worker_executable_for_launch, WorkerInstallCancelContext, WorkerInstallOutcome,
@@ -25,26 +26,33 @@ use crate::remote_desktop::{
     validate_daemon_message, REMOTE_DESKTOP_MSG_ANSWER, REMOTE_DESKTOP_TRAFFIC_WORKER_MSG,
 };
 use crate::remote_desktop::{
-    is_remote_desktop_feature_enabled, validate_auto_unlock_command, validate_daemon_command,
-    validate_node_authority_context, ControlledNodeAutoUnlockCommand, NodeAuthorityContextUpdate,
-    CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED,
-    CONTROLLED_NODE_AUTO_UNLOCK_MSG, CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG,
-    CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST, CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS,
-    REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY, REMOTE_DESKTOP_ACCESS_STATE_FILE,
-    REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY, REMOTE_DESKTOP_CONFIGURING_CAPABILITY,
+    is_remote_desktop_feature_enabled, is_valid_consent_decision,
+    is_valid_local_password_policy, is_valid_rd_id, validate_auto_unlock_command,
+    validate_consent_cancel, validate_consent_request, validate_daemon_command,
+    validate_local_password_secret, validate_local_password_state,
+    validate_node_authority_context, ControlledNodeAutoUnlockCommand, LocalPanelConsentRequest,
+    LocalPanelPasswordState, NodeAuthorityContextUpdate, ValidatedLocalPasswordState,
+    CONTROLLED_NODE_AUTO_UNLOCK_ERROR_UNSUPPORTED, CONTROLLED_NODE_AUTO_UNLOCK_MSG,
+    CONTROLLED_NODE_AUTO_UNLOCK_RESULT_MSG, CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST,
+    CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS, REMOTE_DESKTOP_ACCESS_PAUSED_CAPABILITY,
+    REMOTE_DESKTOP_ACCESS_STATE_FILE, REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY,
+    REMOTE_DESKTOP_CONFIGURING_CAPABILITY, REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+    REMOTE_DESKTOP_CONSENT_MSG_REQUEST, REMOTE_DESKTOP_CONSENT_MSG_RESULT,
     REMOTE_DESKTOP_INSTALLABLE_CAPABILITY, REMOTE_DESKTOP_INSTALL_ERROR_DOWNLOAD_FAILED,
     REMOTE_DESKTOP_INSTALL_ERROR_UNSUPPORTED_PLATFORM,
     REMOTE_DESKTOP_INSTALL_ERROR_VERIFICATION_FAILED, REMOTE_DESKTOP_INSTALL_MSG_REQUEST,
     REMOTE_DESKTOP_INSTALL_MSG_STATE, REMOTE_DESKTOP_INSTALL_STATE_DOWNLOADING,
     REMOTE_DESKTOP_INSTALL_STATE_FAILED, REMOTE_DESKTOP_INSTALL_STATE_INSTALLED,
-    REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG, REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
+    REMOTE_DESKTOP_LOCAL_ACCESS_STATE_MSG, REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_CLEAR,
+    REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY, REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_SET,
+    REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE, REMOTE_DESKTOP_MACOS_INSTALLABLE_CAPABILITY,
     REMOTE_DESKTOP_MSG_CANCEL, REMOTE_DESKTOP_MSG_PREPARE, REMOTE_DESKTOP_MSG_STOP,
     REMOTE_DESKTOP_MSG_TERMINAL, REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
     REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE, REMOTE_DESKTOP_PERMISSION_MSG_REQUEST,
-    REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED,
-    REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE, REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED,
-    REMOTE_DESKTOP_TERMINAL_WORKER_FAILED, WORKER_REFRESH_PHASE_DEFERRED,
-    WORKER_REFRESH_PHASE_FAILED, WORKER_REFRESH_PHASE_STARTED, WORKER_REFRESH_PHASE_SUCCEEDED,
+    REMOTE_DESKTOP_TERMINAL_AUTHORITY_REVOKED, REMOTE_DESKTOP_TERMINAL_CAPABILITY_UNAVAILABLE,
+    REMOTE_DESKTOP_TERMINAL_DAEMON_REPLACED, REMOTE_DESKTOP_TERMINAL_WORKER_FAILED,
+    WORKER_REFRESH_PHASE_DEFERRED, WORKER_REFRESH_PHASE_FAILED, WORKER_REFRESH_PHASE_STARTED,
+    WORKER_REFRESH_PHASE_SUCCEEDED,
 };
 use rand::RngCore;
 use serde_json::{json, Value};
@@ -101,6 +109,41 @@ pub struct NodeAuthorityContext {
     pub generation_replacements: u64,
 }
 
+type LocalPanelOpener = Arc<
+    dyn Fn(&Path) -> futures_util::future::BoxFuture<'static, Result<LocalPanelWindowReason, String>>
+        + Send
+        + Sync,
+>;
+
+#[derive(Debug, Clone)]
+struct PendingConsentEntry {
+    approval_id: String,
+    host_id: String,
+    mode: String,
+    requester_label: String,
+    created_at: u64,
+    deadline_at: u64,
+    daemon_generation: u64,
+    origin_epoch: u64,
+}
+
+#[derive(Default)]
+struct ConsentCoordinatorState {
+    pending: Vec<PendingConsentEntry>,
+    last_local_ui_poll_ms: u64,
+}
+
+#[derive(Default)]
+struct LocalPasswordCoordinatorState {
+    state: Option<LocalPanelPasswordState>,
+    synced_generation: Option<u64>,
+    queried_generation: Option<u64>,
+    inflight: HashMap<String, tokio::sync::oneshot::Sender<Result<ValidatedLocalPasswordState, String>>>,
+}
+
+const LOCAL_UI_ACTIVE_POLL_GRACE_MS: u64 = 5_000;
+const LOCAL_PASSWORD_RPC_TIMEOUT_MS: u64 = 8_000;
+
 #[derive(Clone)]
 pub struct EdgeRemoteDesktopBridge {
     inner: Arc<BridgeInner>,
@@ -138,6 +181,9 @@ struct BridgeInner {
     fence_clear_rx: watch::Receiver<u64>,
     access_paused: AtomicBool,
     pause_mutation_lock: Mutex<()>,
+    consent: StdMutex<ConsentCoordinatorState>,
+    local_password: StdMutex<LocalPasswordCoordinatorState>,
+    local_panel_opener: StdMutex<LocalPanelOpener>,
 }
 
 impl EdgeRemoteDesktopBridge {
@@ -166,6 +212,14 @@ impl EdgeRemoteDesktopBridge {
             Arc::new(move || caps_read.lock().unwrap().clone()),
         ));
         let has_worker = state.executable_path.is_some();
+        let opener: LocalPanelOpener = Arc::new(|state_dir: &Path| {
+            let dir = state_dir.to_path_buf();
+            Box::pin(async move {
+                open_local_panel_window_for_server(&dir)
+                    .await
+                    .map(|outcome| outcome.reason)
+            })
+        });
 
         Self::with_components(
             cfg,
@@ -177,6 +231,7 @@ impl EdgeRemoteDesktopBridge {
             state.installable,
             has_worker,
             platform_launcher,
+            opener,
             true,
             Duration::from_millis(DEFAULT_PREPARE_READY_TIMEOUT_MS),
             Duration::from_millis(DEFAULT_OFFER_ANSWER_TIMEOUT_MS),
@@ -201,6 +256,9 @@ impl EdgeRemoteDesktopBridge {
         } else {
             Vec::new()
         };
+        let opener: LocalPanelOpener = Arc::new(|_state_dir: &Path| {
+            Box::pin(async { Ok(LocalPanelWindowReason::OpenedAppMode) })
+        });
         Self::with_components(
             cfg,
             cred,
@@ -211,6 +269,7 @@ impl EdgeRemoteDesktopBridge {
             false,
             has_runnable_worker,
             launcher,
+            opener,
             false,
             prepare_timeout,
             offer_timeout,
@@ -229,6 +288,7 @@ impl EdgeRemoteDesktopBridge {
         installable: bool,
         has_runnable_worker: bool,
         launcher: Arc<dyn WorkerLauncher>,
+        local_panel_opener: LocalPanelOpener,
         has_platform_launcher: bool,
         prepare_timeout: Duration,
         offer_timeout: Duration,
@@ -274,6 +334,9 @@ impl EdgeRemoteDesktopBridge {
                 fence_clear_rx,
                 access_paused: AtomicBool::new(initial_paused),
                 pause_mutation_lock: Mutex::new(()),
+                consent: StdMutex::new(ConsentCoordinatorState::default()),
+                local_password: StdMutex::new(LocalPasswordCoordinatorState::default()),
+                local_panel_opener: StdMutex::new(local_panel_opener),
             }),
         };
         bridge.spawn_watchdog_loop();
@@ -426,34 +489,81 @@ impl EdgeRemoteDesktopBridge {
         let Ok(update) = validate_node_authority_context(payload) else {
             return;
         };
-        let mut ctx = self.inner.node_context.lock().unwrap();
-        if origin_epoch == 0
-            || self.inner.shutting_down.load(Ordering::Acquire)
-            || self.inner.auth_epoch.load(Ordering::Acquire) != origin_epoch
+        let replaced_context;
+        let mut new_current_ctx: Option<(String, u64)> = None;
         {
-            return;
-        }
-        match update {
-            NodeAuthorityContextUpdate::Unavailable { daemon_generation } => {
-                let replaced = !ctx.authoritative_host_id.is_empty()
-                    || ctx.daemon_generation != Some(daemon_generation);
-                ctx.authoritative_host_id.clear();
-                ctx.daemon_generation = Some(daemon_generation);
-                if replaced {
-                    ctx.generation_replacements = ctx.generation_replacements.saturating_add(1);
+            let mut ctx = self.inner.node_context.lock().unwrap();
+            if origin_epoch == 0
+                || self.inner.shutting_down.load(Ordering::Acquire)
+                || self.inner.auth_epoch.load(Ordering::Acquire) != origin_epoch
+            {
+                return;
+            }
+            match update {
+                NodeAuthorityContextUpdate::Unavailable { daemon_generation } => {
+                    let replaced = !ctx.authoritative_host_id.is_empty()
+                        || ctx.daemon_generation != Some(daemon_generation);
+                    ctx.authoritative_host_id.clear();
+                    ctx.daemon_generation = Some(daemon_generation);
+                    if replaced {
+                        ctx.generation_replacements = ctx.generation_replacements.saturating_add(1);
+                    }
+                    replaced_context = replaced;
+                }
+                NodeAuthorityContextUpdate::Current {
+                    host_id,
+                    daemon_generation,
+                } => {
+                    let replaced = ctx.authoritative_host_id != host_id
+                        || ctx.daemon_generation != Some(daemon_generation);
+                    ctx.authoritative_host_id = host_id.clone();
+                    ctx.daemon_generation = Some(daemon_generation);
+                    if replaced {
+                        ctx.generation_replacements = ctx.generation_replacements.saturating_add(1);
+                    }
+                    replaced_context = replaced;
+                    new_current_ctx = Some((host_id, daemon_generation));
                 }
             }
-            NodeAuthorityContextUpdate::Current {
-                host_id,
-                daemon_generation,
-            } => {
-                let replaced = ctx.authoritative_host_id != host_id
-                    || ctx.daemon_generation != Some(daemon_generation);
-                ctx.authoritative_host_id = host_id;
-                ctx.daemon_generation = Some(daemon_generation);
-                if replaced {
-                    ctx.generation_replacements = ctx.generation_replacements.saturating_add(1);
-                }
+        }
+        if replaced_context {
+            let stale_approvals: Vec<String> = {
+                let mut consent = self.inner.consent.lock().unwrap();
+                let mut cancelled = Vec::new();
+                consent.pending.retain(|entry| {
+                    let keep = match &new_current_ctx {
+                        Some((hid, gen)) => {
+                            entry.origin_epoch == origin_epoch
+                                && entry.host_id == *hid
+                                && entry.daemon_generation == *gen
+                        }
+                        None => false,
+                    };
+                    if !keep {
+                        cancelled.push(entry.approval_id.clone());
+                    }
+                    keep
+                });
+                cancelled
+            };
+            for approval_id in stale_approvals {
+                send_current_outbound(
+                    &self.inner,
+                    json!({
+                        "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                        "approvalId": approval_id,
+                        "reason": "daemon_generation_changed",
+                    }),
+                );
+            }
+            let mut lpw = self.inner.local_password.lock().unwrap();
+            let gen_matches = new_current_ctx
+                .as_ref()
+                .is_some_and(|(_, gen)| lpw.synced_generation == Some(*gen));
+            if !gen_matches {
+                lpw.state = None;
+                lpw.synced_generation = None;
+                lpw.queried_generation = None;
             }
         }
     }
@@ -653,6 +763,7 @@ impl EdgeRemoteDesktopBridge {
         let _guard = self.inner.pause_mutation_lock.lock().await;
         if paused {
             pause_and_stop_all_locked(&self.inner).await;
+            dismiss_pending_consents_for_pause(&self.inner);
             persist_access_paused(&self.inner.cfg.state_dir, true)?;
         } else {
             persist_access_paused(&self.inner.cfg.state_dir, false)?;
@@ -685,11 +796,609 @@ impl EdgeRemoteDesktopBridge {
 
     pub async fn status_snapshot(&self) -> LocalRemoteDesktopStatusSnapshot {
         let core = self.inner.core.lock().await;
+        let now = now_epoch_ms();
+        let pending_consents = {
+            let consent = self.inner.consent.lock().unwrap();
+            consent
+                .pending
+                .iter()
+                .filter(|entry| entry.deadline_at > now)
+                .map(|entry| LocalPanelConsentRequest {
+                    approval_id: entry.approval_id.clone(),
+                    requester_label: entry.requester_label.clone(),
+                    mode: entry.mode.clone(),
+                    created_at: entry.created_at,
+                    deadline_at: entry.deadline_at,
+                    remaining_ms: entry.deadline_at.saturating_sub(now),
+                })
+                .collect()
+        };
+        let local_password = {
+            let lpw = self.inner.local_password.lock().unwrap();
+            let busy = !lpw.inflight.is_empty();
+            match lpw.state.clone() {
+                Some(mut st) => {
+                    st.busy = busy;
+                    Some(st)
+                }
+                None if busy => Some(LocalPanelPasswordState {
+                    busy: true,
+                    ..Default::default()
+                }),
+                None => None,
+            }
+        };
         LocalRemoteDesktopStatusSnapshot {
             paused: self.inner.access_paused.load(Ordering::Acquire),
             connections: core.active_connections_snapshot(),
             traffic: core.traffic_snapshot(),
+            pending_consents,
+            local_password,
         }
+    }
+
+    pub fn record_local_ui_poll_impl(&self) {
+        let now = now_epoch_ms().max(1);
+        {
+            let mut consent = self.inner.consent.lock().unwrap();
+            consent.last_local_ui_poll_ms = now;
+        }
+        let ctx = self.inner.node_context.lock().unwrap().clone();
+        let Some(daemon_gen) = ctx.daemon_generation else {
+            return;
+        };
+        if ctx.authoritative_host_id.is_empty() {
+            return;
+        }
+        let should_query = {
+            let mut lpw = self.inner.local_password.lock().unwrap();
+            if lpw.synced_generation == Some(daemon_gen)
+                || lpw.queried_generation == Some(daemon_gen)
+            {
+                false
+            } else {
+                lpw.queried_generation = Some(daemon_gen);
+                true
+            }
+        };
+        if should_query {
+            send_current_outbound(
+                &self.inner,
+                json!({
+                    "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY,
+                    "daemonGeneration": daemon_gen,
+                }),
+            );
+        }
+    }
+
+    pub async fn respond_local_consent_impl(
+        &self,
+        approval_id: &str,
+        decision: &str,
+    ) -> Result<bool, String> {
+        if !is_valid_rd_id(approval_id) {
+            return Err("invalid_approval_id".to_string());
+        }
+        if !is_valid_consent_decision(decision) {
+            return Err("invalid_decision".to_string());
+        }
+        let entry = {
+            let mut consent = self.inner.consent.lock().unwrap();
+            let Some(pos) = consent
+                .pending
+                .iter()
+                .position(|item| item.approval_id == approval_id)
+            else {
+                return Ok(false);
+            };
+            consent.pending.remove(pos)
+        };
+        if self.inner.access_paused.load(Ordering::Acquire) {
+            send_current_outbound(
+                &self.inner,
+                json!({
+                    "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                    "approvalId": entry.approval_id,
+                    "reason": "daemon_generation_changed",
+                }),
+            );
+            return Err("access_paused".to_string());
+        }
+        let now = now_epoch_ms();
+        if now >= entry.deadline_at {
+            send_current_outbound(
+                &self.inner,
+                json!({
+                    "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                    "approvalId": entry.approval_id,
+                    "reason": "timeout",
+                }),
+            );
+            return Err("consent_expired".to_string());
+        }
+        let ctx = self.inner.node_context.lock().unwrap().clone();
+        if ctx.authoritative_host_id != entry.host_id
+            || ctx.daemon_generation != Some(entry.daemon_generation)
+        {
+            send_current_outbound(
+                &self.inner,
+                json!({
+                    "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                    "approvalId": entry.approval_id,
+                    "reason": "daemon_generation_changed",
+                }),
+            );
+            return Err("daemon_generation_changed".to_string());
+        }
+        if !send_to_exact_epoch_if_active(
+            &self.inner,
+            entry.origin_epoch,
+            json!({
+                "type": REMOTE_DESKTOP_CONSENT_MSG_RESULT,
+                "approvalId": entry.approval_id,
+                "decision": decision,
+                "daemonGeneration": entry.daemon_generation,
+            }),
+        ) {
+            return Err("offline".to_string());
+        }
+        Ok(true)
+    }
+
+    pub async fn set_local_password_impl(
+        &self,
+        password: String,
+        policy: String,
+    ) -> Result<LocalPanelPasswordState, String> {
+        validate_local_password_secret(&password).map_err(|e| e.to_string())?;
+        if !is_valid_local_password_policy(&policy) {
+            return Err("invalid_policy".to_string());
+        }
+        let (host_id, daemon_generation) = {
+            let ctx = self.inner.node_context.lock().unwrap();
+            (ctx.authoritative_host_id.clone(), ctx.daemon_generation)
+        };
+        let Some(daemon_gen) = daemon_generation.filter(|&g| g > 0 && !host_id.is_empty()) else {
+            return Err("not_ready".to_string());
+        };
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err("offline".to_string());
+        }
+        let request_id = format!("lpw-{}", Uuid::new_v4());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut lpw = self.inner.local_password.lock().unwrap();
+            lpw.inflight.insert(request_id.clone(), tx);
+        }
+        let sent = send_current_outbound_checked(
+            &self.inner,
+            json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_SET,
+                "requestId": request_id,
+                "hostId": host_id,
+                "daemonGeneration": daemon_gen,
+                "password": password,
+                "policy": policy,
+            }),
+        );
+        drop(password);
+        if !sent {
+            self.inner.local_password.lock().unwrap().inflight.remove(&request_id);
+            return Err("offline".to_string());
+        }
+        self.await_local_password_reply(&request_id, rx).await
+    }
+
+    pub async fn clear_local_password_impl(&self) -> Result<LocalPanelPasswordState, String> {
+        let (host_id, daemon_generation) = {
+            let ctx = self.inner.node_context.lock().unwrap();
+            (ctx.authoritative_host_id.clone(), ctx.daemon_generation)
+        };
+        let Some(daemon_gen) = daemon_generation.filter(|&g| g > 0 && !host_id.is_empty()) else {
+            return Err("not_ready".to_string());
+        };
+        if self.inner.shutting_down.load(Ordering::Acquire) {
+            return Err("offline".to_string());
+        }
+        let request_id = format!("lpw-{}", Uuid::new_v4());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut lpw = self.inner.local_password.lock().unwrap();
+            lpw.inflight.insert(request_id.clone(), tx);
+        }
+        let sent = send_current_outbound_checked(
+            &self.inner,
+            json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_CLEAR,
+                "requestId": request_id,
+                "hostId": host_id,
+                "daemonGeneration": daemon_gen,
+            }),
+        );
+        if !sent {
+            self.inner.local_password.lock().unwrap().inflight.remove(&request_id);
+            return Err("offline".to_string());
+        }
+        self.await_local_password_reply(&request_id, rx).await
+    }
+
+    async fn await_local_password_reply(
+        &self,
+        request_id: &str,
+        rx: tokio::sync::oneshot::Receiver<Result<ValidatedLocalPasswordState, String>>,
+    ) -> Result<LocalPanelPasswordState, String> {
+        match tokio::time::timeout(Duration::from_millis(LOCAL_PASSWORD_RPC_TIMEOUT_MS), rx).await {
+            Ok(Ok(Ok(reply))) => {
+                if reply.ok {
+                    Ok(LocalPanelPasswordState {
+                        enabled: reply.enabled,
+                        policy: reply.policy,
+                        expires_at: reply.expires_at,
+                        generation: reply.generation,
+                        claimed: reply.claimed,
+                        last_error: None,
+                        busy: false,
+                    })
+                } else {
+                    Err(reply
+                        .error
+                        .unwrap_or_else(|| "local_password_failed".to_string()))
+                }
+            }
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => {
+                self.inner.local_password.lock().unwrap().inflight.remove(request_id);
+                Err("disconnected".to_string())
+            }
+            Err(_) => {
+                self.inner.local_password.lock().unwrap().inflight.remove(request_id);
+                Err("timeout".to_string())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_local_panel_opener_for_test(&self, opener: LocalPanelOpener) {
+        *self.inner.local_panel_opener.lock().unwrap() = opener;
+    }
+
+    fn handle_consent_request(
+        &self,
+        payload: &Value,
+        origin_epoch: u64,
+        auth_rx: watch::Receiver<bool>,
+        out_tx: mpsc::UnboundedSender<Value>,
+    ) {
+        let maybe_approval_id = payload
+            .get("approvalId")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_valid_rd_id(s))
+            .map(str::to_string);
+
+        if !self.inner.feature_enabled || self.inner.access_paused.load(Ordering::Acquire) {
+            if let Some(approval_id) = maybe_approval_id {
+                send_to_origin_if_active(
+                    &self.inner,
+                    origin_epoch,
+                    &auth_rx,
+                    &out_tx,
+                    json!({
+                        "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                        "approvalId": approval_id,
+                        "reason": "local_ui_failed",
+                    }),
+                );
+            }
+            return;
+        }
+
+        let req = match validate_consent_request(payload) {
+            Ok(req) => req,
+            Err(err) => {
+                if let Some(approval_id) = maybe_approval_id {
+                    let reason = if err == "consent_mode" {
+                        "mode_mismatch"
+                    } else {
+                        "local_ui_failed"
+                    };
+                    send_to_origin_if_active(
+                        &self.inner,
+                        origin_epoch,
+                        &auth_rx,
+                        &out_tx,
+                        json!({
+                            "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                            "approvalId": approval_id,
+                            "reason": reason,
+                        }),
+                    );
+                }
+                return;
+            }
+        };
+
+        let ctx = self.inner.node_context.lock().unwrap().clone();
+        if ctx.daemon_generation != Some(req.daemon_generation) {
+            send_to_origin_if_active(
+                &self.inner,
+                origin_epoch,
+                &auth_rx,
+                &out_tx,
+                json!({
+                    "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                    "approvalId": req.approval_id,
+                    "reason": "daemon_generation_changed",
+                }),
+            );
+            return;
+        }
+        if ctx.authoritative_host_id.is_empty() || ctx.authoritative_host_id != req.host_id {
+            send_to_origin_if_active(
+                &self.inner,
+                origin_epoch,
+                &auth_rx,
+                &out_tx,
+                json!({
+                    "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                    "approvalId": req.approval_id,
+                    "reason": "host_mismatch",
+                }),
+            );
+            return;
+        }
+
+        if req.deadline_at <= now_epoch_ms() {
+            send_to_origin_if_active(
+                &self.inner,
+                origin_epoch,
+                &auth_rx,
+                &out_tx,
+                json!({
+                    "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                    "approvalId": req.approval_id,
+                    "reason": "timeout",
+                }),
+            );
+            return;
+        }
+
+        {
+            let mut consent = self.inner.consent.lock().unwrap();
+            if consent
+                .pending
+                .iter()
+                .any(|item| item.approval_id == req.approval_id && item.origin_epoch == origin_epoch)
+            {
+                return;
+            }
+            consent.pending.push(PendingConsentEntry {
+                approval_id: req.approval_id.clone(),
+                host_id: req.host_id,
+                mode: req.mode,
+                requester_label: req.requester_label,
+                created_at: req.created_at,
+                deadline_at: req.deadline_at,
+                daemon_generation: req.daemon_generation,
+                origin_epoch,
+            });
+        }
+
+        let inner = Arc::clone(&self.inner);
+        let approval_id = req.approval_id;
+        let deadline_at = req.deadline_at;
+        let opener = { inner.local_panel_opener.lock().unwrap().clone() };
+        tokio::spawn(async move {
+            let state_dir = inner.cfg.state_dir.clone();
+            let open_res = opener(&state_dir).await;
+            if !is_consent_still_pending(&inner, &approval_id, origin_epoch) {
+                return;
+            }
+            let interactive_gui = matches!(
+                open_res,
+                Ok(
+                    LocalPanelWindowReason::OpenedNative
+                        | LocalPanelWindowReason::OpenedAppMode
+                        | LocalPanelWindowReason::OpenedDefaultBrowser
+                        | LocalPanelWindowReason::FocusedExisting
+                        | LocalPanelWindowReason::KeptExisting
+                        | LocalPanelWindowReason::LaunchInProgress
+                )
+            );
+            if !interactive_gui && !has_recent_local_ui_poll(&inner) {
+                if remove_pending_consent(&inner, &approval_id, origin_epoch).is_some() {
+                    send_to_origin_if_active(
+                        &inner,
+                        origin_epoch,
+                        &auth_rx,
+                        &out_tx,
+                        json!({
+                            "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                            "approvalId": approval_id,
+                            "reason": "non_interactive_session",
+                        }),
+                    );
+                }
+                return;
+            }
+            let remaining_ms = deadline_at.saturating_sub(now_epoch_ms());
+            if remaining_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
+            }
+            if remove_pending_consent(&inner, &approval_id, origin_epoch).is_some() {
+                send_to_origin_if_active(
+                    &inner,
+                    origin_epoch,
+                    &auth_rx,
+                    &out_tx,
+                    json!({
+                        "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                        "approvalId": approval_id,
+                        "reason": "timeout",
+                    }),
+                );
+            }
+        });
+    }
+
+    fn handle_consent_cancel(&self, payload: &Value) {
+        let Ok(cancel) = validate_consent_cancel(payload) else {
+            return;
+        };
+        let mut consent = self.inner.consent.lock().unwrap();
+        consent
+            .pending
+            .retain(|entry| entry.approval_id != cancel.approval_id);
+    }
+
+    fn handle_local_password_state(&self, payload: &Value, origin_epoch: u64) {
+        if origin_epoch == 0
+            || self.inner.shutting_down.load(Ordering::Acquire)
+            || self.inner.auth_epoch.load(Ordering::Acquire) != origin_epoch
+        {
+            return;
+        }
+        let Ok(parsed) = validate_local_password_state(payload) else {
+            return;
+        };
+        let ctx = self.inner.node_context.lock().unwrap().clone();
+        if let Some(expected_gen) = ctx.daemon_generation {
+            if expected_gen != parsed.daemon_generation {
+                return;
+            }
+        }
+        if let Some(ref hid) = parsed.host_id {
+            if !ctx.authoritative_host_id.is_empty() && hid != &ctx.authoritative_host_id {
+                return;
+            }
+        }
+        let mut lpw = self.inner.local_password.lock().unwrap();
+        if parsed.ok {
+            lpw.state = Some(LocalPanelPasswordState {
+                enabled: parsed.enabled,
+                policy: parsed.policy.clone(),
+                expires_at: parsed.expires_at,
+                generation: parsed.generation,
+                claimed: parsed.claimed,
+                last_error: None,
+                busy: false,
+            });
+            lpw.synced_generation = Some(parsed.daemon_generation);
+            lpw.queried_generation = Some(parsed.daemon_generation);
+        } else if parsed.request_id.is_none() {
+            let err_msg = parsed.error.clone();
+            if let Some(ref mut st) = lpw.state {
+                st.last_error = err_msg;
+            } else {
+                lpw.state = Some(LocalPanelPasswordState {
+                    enabled: parsed.enabled,
+                    policy: parsed.policy.clone(),
+                    expires_at: parsed.expires_at,
+                    generation: parsed.generation,
+                    claimed: parsed.claimed,
+                    last_error: err_msg,
+                    busy: false,
+                });
+            }
+        }
+        if let Some(ref rid) = parsed.request_id {
+            if let Some(tx) = lpw.inflight.remove(rid) {
+                let _ = tx.send(Ok(parsed));
+            }
+        }
+    }
+}
+
+fn send_current_outbound_checked(inner: &BridgeInner, msg: Value) -> bool {
+    if inner.shutting_down.load(Ordering::Acquire) {
+        return false;
+    }
+    let guard = inner.outbound.lock().unwrap();
+    if let Some(ref b) = *guard {
+        if inner.auth_epoch.load(Ordering::Acquire) == b.epoch && *b.auth_rx.borrow() {
+            return b.tx.send(msg).is_ok();
+        }
+    }
+    false
+}
+
+fn send_to_exact_epoch_if_active(inner: &BridgeInner, expected_epoch: u64, msg: Value) -> bool {
+    if expected_epoch == 0 || inner.shutting_down.load(Ordering::Acquire) {
+        return false;
+    }
+    let guard = inner.outbound.lock().unwrap();
+    if let Some(ref b) = *guard {
+        if b.epoch == expected_epoch
+            && inner.auth_epoch.load(Ordering::Acquire) == expected_epoch
+            && *b.auth_rx.borrow()
+        {
+            return b.tx.send(msg).is_ok();
+        }
+    }
+    false
+}
+
+fn is_consent_still_pending(inner: &BridgeInner, approval_id: &str, origin_epoch: u64) -> bool {
+    let consent = inner.consent.lock().unwrap();
+    consent
+        .pending
+        .iter()
+        .any(|entry| entry.approval_id == approval_id && entry.origin_epoch == origin_epoch)
+}
+
+fn remove_pending_consent(
+    inner: &BridgeInner,
+    approval_id: &str,
+    origin_epoch: u64,
+) -> Option<PendingConsentEntry> {
+    let mut consent = inner.consent.lock().unwrap();
+    let pos = consent
+        .pending
+        .iter()
+        .position(|entry| entry.approval_id == approval_id && entry.origin_epoch == origin_epoch)?;
+    Some(consent.pending.remove(pos))
+}
+
+fn has_recent_local_ui_poll(inner: &BridgeInner) -> bool {
+    let last_poll_ms = inner.consent.lock().unwrap().last_local_ui_poll_ms;
+    if last_poll_ms == 0 {
+        return false;
+    }
+    now_epoch_ms().saturating_sub(last_poll_ms) <= LOCAL_UI_ACTIVE_POLL_GRACE_MS
+}
+
+fn dismiss_pending_consents_for_pause(inner: &BridgeInner) {
+    let drained: Vec<PendingConsentEntry> = {
+        let mut consent = inner.consent.lock().unwrap();
+        consent.pending.drain(..).collect()
+    };
+    for entry in drained {
+        send_to_exact_epoch_if_active(
+            inner,
+            entry.origin_epoch,
+            json!({
+                "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+                "approvalId": entry.approval_id,
+                "reason": "daemon_generation_changed",
+            }),
+        );
+    }
+}
+
+fn clear_consent_and_password_state(inner: &BridgeInner, disconnect_reason: &str) {
+    {
+        let mut consent = inner.consent.lock().unwrap();
+        consent.pending.clear();
+    }
+    let waiters: Vec<tokio::sync::oneshot::Sender<Result<ValidatedLocalPasswordState, String>>> = {
+        let mut lpw = inner.local_password.lock().unwrap();
+        lpw.state = None;
+        lpw.synced_generation = None;
+        lpw.queried_generation = None;
+        lpw.inflight.drain().map(|(_, tx)| tx).collect()
+    };
+    for tx in waiters {
+        let _ = tx.send(Err(disconnect_reason.to_string()));
     }
 }
 
@@ -2790,6 +3499,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
         });
         drop(outbound);
         clear_node_context(&self.inner);
+        clear_consent_and_password_state(&self.inner, "reauthenticated");
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let mut core = inner.core.lock().await;
@@ -2804,6 +3514,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             *outbound = None;
         }
         clear_node_context(&self.inner);
+        clear_consent_and_password_state(&self.inner, "disconnected");
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let mut core = inner.core.lock().await;
@@ -2818,6 +3529,7 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             *outbound = None;
         }
         clear_node_context(&self.inner);
+        clear_consent_and_password_state(&self.inner, "auth_revoked");
         {
             let mut state = self.inner.fence.lock().unwrap();
             if !state.prepare_counts.is_empty()
@@ -2926,6 +3638,18 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
             return true;
         }
         if msg_type == REMOTE_DESKTOP_PERMISSION_MSG_REQUEST {
+            return true;
+        }
+        if msg_type == REMOTE_DESKTOP_CONSENT_MSG_REQUEST {
+            self.handle_consent_request(payload, origin_epoch, auth_rx.clone(), out_tx.clone());
+            return true;
+        }
+        if msg_type == REMOTE_DESKTOP_CONSENT_MSG_CANCEL {
+            self.handle_consent_cancel(payload);
+            return true;
+        }
+        if msg_type == REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE {
+            self.handle_local_password_state(payload, origin_epoch);
             return true;
         }
         if !msg_type.starts_with("remote_desktop.") {
@@ -3063,6 +3787,37 @@ impl RemoteDesktopBridge for EdgeRemoteDesktopBridge {
     ) -> futures_util::future::BoxFuture<'_, Result<bool, String>> {
         let public_id = public_id.to_string();
         Box::pin(async move { self.disconnect(&public_id).await })
+    }
+
+    fn record_local_ui_poll(&self) {
+        self.record_local_ui_poll_impl();
+    }
+
+    fn respond_local_consent(
+        &self,
+        approval_id: &str,
+        decision: &str,
+    ) -> futures_util::future::BoxFuture<'_, Result<bool, String>> {
+        let approval_id = approval_id.to_string();
+        let decision = decision.to_string();
+        Box::pin(async move {
+            self.respond_local_consent_impl(&approval_id, &decision)
+                .await
+        })
+    }
+
+    fn set_local_password(
+        &self,
+        password: String,
+        policy: String,
+    ) -> futures_util::future::BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+        Box::pin(async move { self.set_local_password_impl(password, policy).await })
+    }
+
+    fn clear_local_password(
+        &self,
+    ) -> futures_util::future::BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+        Box::pin(async move { self.clear_local_password_impl().await })
     }
 }
 
@@ -7359,6 +8114,351 @@ mod tests {
         ] {
             assert!(!log_text.contains(forbidden_secret), "secret leaked in {log_text}");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn consent_request_fail_closed_headless_timeout_and_pause_lifecycle() {
+        let dir = std::env::temp_dir().join(format!("rd_br_consent_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+        let opener_calls = Arc::new(AtomicUsize::new(0));
+        let opener_calls_hook = Arc::clone(&opener_calls);
+        bridge.set_local_panel_opener_for_test(Arc::new(move |_dir| {
+            opener_calls_hook.fetch_add(1, Ordering::AcqRel);
+            Box::pin(async { Ok(LocalPanelWindowReason::OpenedNative) })
+        }));
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_alpha",
+                "daemonGeneration": 9,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+
+        let now = crate::config::now_epoch_ms();
+        // 1. Host mismatch fails closed immediately.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+            &json!({
+                "type": REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+                "approvalId": "appr_wrong_host",
+                "hostId": "host_other",
+                "mode": "view",
+                "requesterLabel": "Bob",
+                "createdAt": now,
+                "deadlineAt": now + 30_000,
+                "daemonGeneration": 9,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let cancel_host = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancel_host["type"], REMOTE_DESKTOP_CONSENT_MSG_CANCEL);
+        assert_eq!(cancel_host["approvalId"], "appr_wrong_host");
+        assert_eq!(cancel_host["reason"], "host_mismatch");
+
+        // 2. Generation mismatch fails closed immediately.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+            &json!({
+                "type": REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+                "approvalId": "appr_wrong_gen",
+                "hostId": "host_alpha",
+                "mode": "view",
+                "requesterLabel": "Bob",
+                "createdAt": now,
+                "deadlineAt": now + 30_000,
+                "daemonGeneration": 8,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let cancel_gen = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancel_gen["reason"], "daemon_generation_changed");
+
+        // 3. Valid request opens local panel & approves cleanly.
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+            &json!({
+                "type": REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+                "approvalId": "appr_ok_1",
+                "hostId": "host_alpha",
+                "mode": "control",
+                "requesterLabel": "Alice",
+                "createdAt": now,
+                "deadlineAt": now + 30_000,
+                "daemonGeneration": 9,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(opener_calls.load(Ordering::Acquire), 1);
+        let snap = bridge.status_snapshot().await;
+        assert_eq!(snap.pending_consents.len(), 1);
+        assert_eq!(snap.pending_consents[0].approval_id, "appr_ok_1");
+        assert_eq!(snap.pending_consents[0].requester_label, "Alice");
+
+        assert_eq!(
+            bridge
+                .respond_local_consent("appr_ok_1", "approved")
+                .await
+                .unwrap(),
+            true
+        );
+        let res_msg = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res_msg["type"], REMOTE_DESKTOP_CONSENT_MSG_RESULT);
+        assert_eq!(res_msg["approvalId"], "appr_ok_1");
+        assert_eq!(res_msg["decision"], "approved");
+        assert_eq!(res_msg["daemonGeneration"], 9);
+        assert!(bridge.status_snapshot().await.pending_consents.is_empty());
+
+        // 4. Short deadline auto-cancels with timeout.
+        let now_short = crate::config::now_epoch_ms();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+            &json!({
+                "type": REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+                "approvalId": "appr_timeout_1",
+                "hostId": "host_alpha",
+                "mode": "view",
+                "requesterLabel": "Tim",
+                "createdAt": now_short.saturating_sub(100),
+                "deadlineAt": now_short + 60,
+                "daemonGeneration": 9,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let cancel_to = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancel_to["approvalId"], "appr_timeout_1");
+        assert_eq!(cancel_to["reason"], "timeout");
+
+        // 5. Headless opener without recent poll cancels as non_interactive_session.
+        bridge.set_local_panel_opener_for_test(Arc::new(|_dir| {
+            Box::pin(async { Ok(LocalPanelWindowReason::NoDesktop) })
+        }));
+        let now_hl = crate::config::now_epoch_ms();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+            &json!({
+                "type": REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+                "approvalId": "appr_headless",
+                "hostId": "host_alpha",
+                "mode": "view",
+                "requesterLabel": "Headless",
+                "createdAt": now_hl,
+                "deadlineAt": now_hl + 30_000,
+                "daemonGeneration": 9,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let cancel_hl = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancel_hl["approvalId"], "appr_headless");
+        assert_eq!(cancel_hl["reason"], "non_interactive_session");
+
+        // 6. Headless opener WITH active UI poll keeps pending, then pause cancels it.
+        bridge.record_local_ui_poll();
+        // consume automatic local_password.query triggered by first poll
+        let query_msg = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(query_msg["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY);
+
+        let now_hl2 = crate::config::now_epoch_ms();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+            &json!({
+                "type": REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+                "approvalId": "appr_polled",
+                "hostId": "host_alpha",
+                "mode": "view",
+                "requesterLabel": "Poller",
+                "createdAt": now_hl2,
+                "deadlineAt": now_hl2 + 30_000,
+                "daemonGeneration": 9,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(bridge.status_snapshot().await.pending_consents.len(), 1);
+
+        bridge.set_paused(true).await.unwrap();
+        let cancel_pause = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancel_pause["approvalId"], "appr_polled");
+        assert_eq!(cancel_pause["reason"], "daemon_generation_changed");
+        assert!(!bridge
+            .capabilities()
+            .iter()
+            .any(|c| c == crate::remote_desktop::REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_password_bridge_set_clear_push_and_disconnect_safety() {
+        let dir = std::env::temp_dir().join(format!("rd_br_lpw_{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let launcher = Arc::new(DuplexTestLauncher::new(
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(StdMutex::new(Vec::new())),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let bridge = EdgeRemoteDesktopBridge::with_test_launcher(
+            test_cfg(&dir),
+            Arc::new(Mutex::new(test_cred())),
+            true,
+            false,
+            launcher,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        );
+
+        // Before auth / node context -> not_ready without leaking.
+        assert_eq!(
+            bridge
+                .set_local_password("strong-pass-1234".to_string(), "once".to_string())
+                .await
+                .unwrap_err(),
+            "not_ready"
+        );
+        assert_eq!(
+            bridge
+                .set_local_password("short".to_string(), "once".to_string())
+                .await
+                .unwrap_err(),
+            "password_too_short"
+        );
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        bridge.on_authenticated(out_tx.clone(), auth_rx.clone());
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+            &json!({
+                "type": REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT,
+                "hostId": "host_pw",
+                "daemonGeneration": 4,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+
+        let b_clone = bridge.clone();
+        let set_task = tokio::spawn(async move {
+            b_clone
+                .set_local_password("MySuperSecretPass!23".to_string(), "once".to_string())
+                .await
+        });
+
+        let outbound = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outbound["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_SET);
+        assert_eq!(outbound["hostId"], "host_pw");
+        assert_eq!(outbound["daemonGeneration"], 4);
+        assert_eq!(outbound["policy"], "once");
+        assert_eq!(outbound["password"], "MySuperSecretPass!23");
+        let rid = outbound["requestId"].as_str().unwrap().to_string();
+
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "requestId": rid,
+                "ok": true,
+                "hostId": "host_pw",
+                "daemonGeneration": 4,
+                "enabled": true,
+                "policy": "once",
+                "generation": 1,
+                "claimed": false,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let st = set_task.await.unwrap().unwrap();
+        assert!(st.enabled);
+        assert_eq!(st.policy.as_deref(), Some("once"));
+        assert_eq!(st.claimed, Some(false));
+
+        let snap_json = serde_json::to_string(&bridge.status_snapshot().await.local_password).unwrap();
+        assert!(!snap_json.contains("MySuperSecretPass!23"));
+
+        // Clear password round-trip.
+        let b_clear = bridge.clone();
+        let clear_task = tokio::spawn(async move { b_clear.clear_local_password().await });
+        let out_clr = tokio::time::timeout(Duration::from_secs(1), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out_clr["type"], REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_CLEAR);
+        let clr_rid = out_clr["requestId"].as_str().unwrap().to_string();
+        assert!(bridge.dispatch_command(
+            REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            &json!({
+                "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+                "requestId": clr_rid,
+                "ok": true,
+                "hostId": "host_pw",
+                "daemonGeneration": 4,
+                "enabled": false,
+            }),
+            &out_tx,
+            &auth_rx,
+        ));
+        let cleared = clear_task.await.unwrap().unwrap();
+        assert!(!cleared.enabled);
+
+        bridge.on_disconnected();
+        assert!(bridge.status_snapshot().await.local_password.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

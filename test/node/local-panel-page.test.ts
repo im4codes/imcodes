@@ -177,4 +177,26 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
       }
     }
   });
+
+  it('includes local password controls and consent authorization modal across all 7 locales', () => {
+    expect(page).toContain('id="localPwCard"');
+    expect(page).toContain('id="localPwPolicy"');
+    expect(page).toContain('id="localPwInput"');
+    expect(page).toContain('id="localPwGenBtn"');
+    expect(page).toContain('id="localPwCopyBtn"');
+    expect(page).toContain('id="consentModal"');
+    expect(page).toContain('id="consentAllowBtn"');
+    expect(page).toContain('id="consentDenyBtn"');
+    expect(LOCAL_PANEL_PAGE_SCRIPT).toContain('renderLocalPassword');
+    expect(LOCAL_PANEL_PAGE_SCRIPT).toContain('renderConsentModal');
+    expect(LOCAL_PANEL_PAGE_SCRIPT).not.toMatch(/consentRequester'\)\.innerHTML/u);
+    for (const locale of UI_LOCALES) {
+      for (const key of [
+        'localPwTitle', 'localPwPolicyOnce', 'localPwPolicy1h', 'localPwPolicy1d', 'localPwPolicyPermanent',
+        'localPwGenerate', 'localPwCopyPair', 'consentTitle', 'consentAllow', 'consentDeny',
+      ] as const) {
+        expect(LOCAL_PANEL_STRINGS[locale][key].length, `${locale}.${key}`).toBeGreaterThan(1);
+      }
+    }
+  });
 });

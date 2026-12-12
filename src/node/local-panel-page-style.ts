@@ -111,8 +111,17 @@ h1,h2,h3{margin:0}
 .setup-note{margin:0;font-size:12px;color:var(--muted)}
 .setup-step{margin:0;font-size:12px;font-weight:600;color:var(--brand)}
 .setup-manual{border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:12px}
-input[type=url]{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-height:34px;width:100%;font:inherit;color:var(--text)}
-input[type=url]:hover{border-color:var(--muted)}
+input[type=url],input[type=password],input[type=text]{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-height:34px;width:100%;font:inherit;color:var(--text)}
+input[type=url]:hover,input[type=password]:hover,input[type=text]:hover{border-color:var(--muted)}
+.local-pw{padding:14px 16px;display:flex;flex-direction:column;gap:10px;flex:none}
+.local-pw-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.local-pw-head h2{font-size:14px}
+.local-pw-grid{display:grid;grid-template-columns:minmax(150px,220px) minmax(0,1fr);gap:10px;align-items:end}
+.local-pw-input-row{display:flex;gap:8px;align-items:center;min-width:0}
+.local-pw-input-row input{flex:1;min-width:0}
+.local-pw-err{margin:0;color:var(--danger);font-size:12px;font-weight:600}
+.consent-kv{margin:10px 0 8px}
+.consent-timer{font-size:12px;color:var(--warn);font-weight:600;font-variant-numeric:tabular-nums;margin:0 0 14px}
 .logs-dialog{max-width:720px}
 .logs-pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-height:52vh;min-height:140px;overflow:auto;background:var(--surface-2);border:1px solid var(--line);border-radius:8px;padding:10px;font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;margin:0 0 14px;color:var(--text)}
 .section{display:flex;flex-direction:column;min-height:0;flex:1}
@@ -165,6 +174,7 @@ select:hover{border-color:var(--muted)}
 .nav{flex-direction:row;padding:6px 10px;font-size:12px;gap:6px}
 .badge{position:static;margin-left:2px}
 .page{padding:14px 14px 8px}
+.local-pw-grid{grid-template-columns:minmax(0,1fr)}
 .id{font-size:24px}
 .footer{padding:6px 14px 10px}
 }

@@ -6610,6 +6610,8 @@ mod tests {
                         permissions: None,
                         server_connection: None,
                         daemon: None,
+                        pending_consents: Vec::new(),
+                        local_password: None,
                     }
                 })
             }

@@ -1,4 +1,7 @@
-use crate::remote_desktop::{LocalPanelConnection, LocalTrafficBytes, LocalTrafficHistory};
+use crate::remote_desktop::{
+    LocalPanelConnection, LocalPanelConsentRequest, LocalPanelPasswordState, LocalTrafficBytes,
+    LocalTrafficHistory,
+};
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
@@ -8,6 +11,8 @@ pub struct LocalRemoteDesktopStatusSnapshot {
     pub paused: bool,
     pub connections: Vec<LocalPanelConnection>,
     pub traffic: LocalTrafficHistory,
+    pub pending_consents: Vec<LocalPanelConsentRequest>,
+    pub local_password: Option<LocalPanelPasswordState>,
 }
 
 impl Default for LocalRemoteDesktopStatusSnapshot {
@@ -23,6 +28,8 @@ impl Default for LocalRemoteDesktopStatusSnapshot {
                 connections: Vec::new(),
                 persistence_error: None,
             },
+            pending_consents: Vec::new(),
+            local_password: None,
         }
     }
 }
@@ -115,6 +122,28 @@ pub trait RemoteDesktopBridge: Send + Sync {
     }
 
     fn disconnect_local_session(&self, _public_id: &str) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn record_local_ui_poll(&self) {}
+
+    fn respond_local_consent(
+        &self,
+        _approval_id: &str,
+        _decision: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn set_local_password(
+        &self,
+        _password: String,
+        _policy: String,
+    ) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn clear_local_password(&self) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
 }

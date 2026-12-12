@@ -87,6 +87,15 @@ function pageBody(): string {
 </div></section>
 <section class="card perms" id="permsCard" hidden aria-labelledby="permsTitle"><h2 id="permsTitle" data-t="permissions"></h2><div id="permRows"></div></section>
 </div>
+<section class="card local-pw" id="localPwCard" hidden aria-labelledby="localPwTitle">
+<div class="local-pw-head"><h2 id="localPwTitle" data-t="localPwTitle"></h2><span class="pill" id="localPwPill"><i class="dot"></i><span id="localPwStatusText"></span></span></div>
+<div class="local-pw-grid">
+<div class="field"><label for="localPwPolicy" data-t="localPwPolicyLabel"></label><select id="localPwPolicy"><option value="once" data-t="localPwPolicyOnce"></option><option value="1h" data-t="localPwPolicy1h"></option><option value="1d" data-t="localPwPolicy1d"></option><option value="permanent" data-t="localPwPolicyPermanent"></option></select></div>
+<div class="field"><label for="localPwInput" data-t="localPwInputLabel"></label><div class="local-pw-input-row"><input id="localPwInput" type="password" minlength="12" maxlength="256" autocomplete="new-password" spellcheck="false" data-t-placeholder="localPwPlaceholder"><button class="btn small" id="localPwToggleBtn" type="button" data-t="localPwShow"></button><button class="btn small" id="localPwGenBtn" type="button" data-t="localPwGenerate"></button></div></div>
+</div>
+<p class="local-pw-err" id="localPwErr" hidden></p>
+<div class="actions"><button class="btn primary" id="localPwSetBtn" type="button" data-t="localPwSet"></button><button class="btn" id="localPwCopyBtn" type="button" hidden data-t="localPwCopyPair"></button><button class="btn danger" id="localPwClearBtn" type="button" hidden data-t="localPwClear"></button></div>
+</section>
 <section class="card daemon" id="daemonCard" hidden aria-labelledby="daemonTitle">
 <div class="daemon-head">
 <div class="daemon-title-wrap"><h2 id="daemonTitle" data-t="daemonTitle"></h2><span class="pill" id="daemonPill"><i class="dot"></i><span id="daemonStatusText"></span></span><span class="chip" id="daemonSourceBadge" hidden></span><span class="chip" id="daemonConnBadge" hidden></span></div>
@@ -121,6 +130,7 @@ function pageBody(): string {
 <div class="modal" id="modal" hidden><div class="dialog" id="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmText"><h2 id="confirmTitle"></h2><p id="confirmText"></p><div class="actions"><button class="btn" id="cancel" type="button" data-t="cancel"></button><button class="btn danger" id="confirmAction" type="button" data-t="confirm"></button></div></div></div>
 <div class="modal" id="daemonBindModal" hidden><form class="dialog" id="daemonBindForm" role="dialog" aria-modal="true" aria-labelledby="daemonBindTitle"><h2 id="daemonBindTitle" data-t="daemonBindTitle"></h2><p data-t="daemonBindHelp"></p><div class="field"><label for="daemonBindInput" data-t="daemonBindLabel"></label><input id="daemonBindInput" type="url" autocomplete="off" spellcheck="false" data-t-placeholder="daemonBindPlaceholder"><span class="hint daemon-err" id="daemonBindErr" hidden></span></div><div class="actions" style="margin-top:14px"><button class="btn" id="daemonBindCancel" type="button" data-t="cancel"></button><button class="btn primary" id="daemonBindSubmit" type="submit" data-t="daemonBindSubmit"></button></div></form></div>
 <div class="modal" id="daemonLogsModal" hidden><div class="dialog logs-dialog" id="daemonLogsDialog" role="dialog" aria-modal="true" aria-labelledby="daemonLogsTitle"><h2 id="daemonLogsTitle" data-t="daemonLogsTitle"></h2><p class="hint" id="daemonLogsMeta" style="margin-bottom:6px"></p><pre class="logs-pre" id="daemonLogsPre"></pre><div class="actions"><button class="btn" id="daemonLogsRefresh" type="button" data-t="daemonLogsRefresh"></button><button class="btn primary" id="daemonLogsClose" type="button" data-t="close"></button></div></div></div>
+<div class="modal" id="consentModal" hidden><div class="dialog" id="consentDialog" role="alertdialog" aria-modal="true" aria-labelledby="consentTitle"><h2 id="consentTitle" data-t="consentTitle"></h2><dl class="kv consent-kv"><dt data-t="consentRequester"></dt><dd id="consentRequester"></dd><dt data-t="consentMode"></dt><dd><span class="chip" id="consentModeBadge"></span></dd></dl><p class="consent-timer" id="consentTimer"></p><div class="actions"><button class="btn danger" id="consentDenyBtn" type="button" data-t="consentDeny"></button><button class="btn primary" id="consentAllowBtn" type="button" data-t="consentAllow"></button></div></div></div>
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>`;
 }
 

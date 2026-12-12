@@ -2572,6 +2572,7 @@ pub fn macos_verified_capabilities() -> Vec<String> {
         REMOTE_DESKTOP_ENCODER_H264.to_string(),
         REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY.to_string(),
         REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT.to_string(),
         REMOTE_DESKTOP_ADAPTER_CANONICAL_BRANDING.to_string(),
         REMOTE_DESKTOP_ADAPTER_CAPTURE_PRIVACY.to_string(),
         REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
@@ -2590,6 +2591,7 @@ pub fn linux_verified_capabilities() -> Vec<String> {
         REMOTE_DESKTOP_ENCODER_H264.to_string(),
         REMOTE_DESKTOP_EXPLICIT_CLIPBOARD_CAPABILITY.to_string(),
         REMOTE_DESKTOP_ADAPTER_LOCAL_DISCLOSURE.to_string(),
+        REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT.to_string(),
         REMOTE_DESKTOP_ADAPTER_INPUT.to_string(),
         CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY.to_string(),
         REMOTE_DESKTOP_RELAY_CAP_CAPABILITY.to_string(),
@@ -5278,6 +5280,25 @@ mod tests {
         assert!(!linux_verified_capabilities()
             .iter()
             .any(|c| c == REMOTE_DESKTOP_AUTO_UNLOCK_CAPABILITY));
+    }
+
+    #[test]
+    fn verified_capability_sets_include_local_consent_across_all_platforms() {
+        for (name, caps) in [
+            ("windows", windows_verified_capabilities()),
+            ("macos", macos_verified_capabilities()),
+            ("linux", linux_verified_capabilities()),
+        ] {
+            assert!(
+                caps.iter().any(|c| c == REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT),
+                "{name} must advertise {REMOTE_DESKTOP_ADAPTER_LOCAL_CONSENT}"
+            );
+            assert!(
+                caps.len() <= 24,
+                "{name} capability count {} exceeds 24",
+                caps.len()
+            );
+        }
     }
 
     #[cfg(unix)]

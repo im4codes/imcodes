@@ -29,6 +29,13 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   var wasInSetup = false;
   var loadSeq = 0;
   var appliedLoadSeq = 0;
+  var localPwBusy = false;
+  var localPwVisible = false;
+  var localPwErrorKey = '';
+  var localPwServerError = '';
+  var lastSetLocalPassword = '';
+  var consentBusy = false;
+  var activeConsentId = '';
   var SESSION_RELOAD_KEY = 'aidesk-local-session-reload';
   var SESSION_RELOAD_COOLDOWN_MS = 5000;
   var HISTORY_RELOAD_FIELD = '__imcodesPanelReloadAt';
@@ -453,13 +460,97 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     $('setupBindSubmitBtn').disabled = Boolean(inProgress);
   }
 
+  function renderLocalPassword() {
+    var card = $('localPwCard');
+    if (!card) return;
+    if (!state || state.setup) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    var lp = state.localPassword || null;
+    var enabled = Boolean(lp && lp.enabled);
+    var busy = localPwBusy || Boolean(lp && lp.busy);
+    var pill = $('localPwPill');
+    var statusEl = $('localPwStatusText');
+    if (!enabled) {
+      pill.className = 'pill';
+      statusEl.textContent = T('localPwInactive');
+      lastSetLocalPassword = '';
+    } else if (lp.policy === 'once') {
+      pill.className = lp.claimed ? 'pill busy' : 'pill online';
+      statusEl.textContent = T(lp.claimed ? 'localPwOnceClaimed' : 'localPwOncePending');
+    } else if (lp.policy === 'permanent') {
+      pill.className = 'pill online';
+      statusEl.textContent = T('localPwPermanentActive');
+    } else {
+      pill.className = 'pill online';
+      var pLabel = lp.policy === '1h' ? T('localPwPolicy1h') : lp.policy === '1d' ? T('localPwPolicy1d') : String(lp.policy || '');
+      var rem = lp.expiresAt ? fmtDuration(Math.max(0, Number(lp.expiresAt) - Date.now())) : '00:00';
+      statusEl.textContent = T('localPwTimedActive', { policy: pLabel, remaining: rem });
+    }
+    if (lp && lp.policy && !$('localPwInput').value && !busy) {
+      $('localPwPolicy').value = lp.policy;
+    }
+    var errText = '';
+    if (localPwErrorKey) errText = T(localPwErrorKey);
+    else if (localPwServerError) errText = localPwServerError;
+    else if (lp && lp.lastError) errText = lp.lastError;
+    $('localPwErr').hidden = !errText;
+    $('localPwErr').textContent = errText;
+    $('localPwToggleBtn').textContent = T(localPwVisible ? 'localPwHide' : 'localPwShow');
+    $('localPwInput').type = localPwVisible ? 'text' : 'password';
+    $('localPwSetBtn').textContent = T(enabled ? 'localPwUpdate' : 'localPwSet');
+    $('localPwSetBtn').disabled = busy || offline;
+    $('localPwGenBtn').disabled = busy;
+    $('localPwClearBtn').hidden = !enabled;
+    $('localPwClearBtn').disabled = busy || offline;
+    $('localPwCopyBtn').hidden = !(enabled && lastSetLocalPassword);
+    $('localPwCopyBtn').disabled = busy;
+  }
+
+  function renderConsentModal() {
+    var modal = $('consentModal');
+    if (!modal) return;
+    var list = state && Array.isArray(state.pendingConsents) ? state.pendingConsents : [];
+    var current = list.length ? list[0] : null;
+    if (!current) {
+      if (!modal.hidden) {
+        modal.hidden = true;
+        activeConsentId = '';
+        if (lastFocus && lastFocus.focus) lastFocus.focus();
+      }
+      return;
+    }
+    $('consentRequester').textContent = String(current.requesterLabel || '');
+    var isCtl = current.mode === B.modes.CONTROL;
+    var badge = $('consentModeBadge');
+    badge.className = isCtl ? 'chip ctl' : 'chip';
+    badge.textContent = T(isCtl ? 'consentModeControl' : 'consentModeView');
+    var timer = $('consentTimer');
+    var deadline = Number(current.deadlineAt || (Date.now() + Number(current.remainingMs || 0)));
+    timer.setAttribute('data-consent-deadline', String(deadline));
+    timer.textContent = T('consentRemaining', { remaining: fmtDuration(Math.max(0, deadline - Date.now())) });
+    $('consentAllowBtn').disabled = consentBusy;
+    $('consentDenyBtn').disabled = consentBusy;
+    var openedNew = modal.hidden || activeConsentId !== current.approvalId;
+    activeConsentId = current.approvalId;
+    if (openedNew) {
+      if (modal.hidden) lastFocus = document.activeElement;
+      modal.hidden = false;
+      $('consentDenyBtn').focus();
+    }
+  }
+
   function renderAll() {
     renderSetup();
     renderStatus();
     renderPermissions();
+    renderLocalPassword();
     renderDaemon();
     renderConnections();
     renderTraffic();
+    renderConsentModal();
   }
   function hasActiveDom() {
     return typeof document !== 'undefined' && Boolean(document) && Boolean(document.body);
@@ -468,6 +559,14 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     if (!hasActiveDom()) return;
     var nodes = document.querySelectorAll('[data-since]');
     for (var i = 0; i < nodes.length; i += 1) nodes[i].textContent = fmtDuration(Date.now() - Number(nodes[i].getAttribute('data-since')));
+    var cTimer = $('consentTimer');
+    if (cTimer && $('consentModal') && !$('consentModal').hidden) {
+      var dl = Number(cTimer.getAttribute('data-consent-deadline') || 0);
+      cTimer.textContent = T('consentRemaining', { remaining: fmtDuration(Math.max(0, dl - Date.now())) });
+    }
+    if (state && state.localPassword && state.localPassword.enabled && state.localPassword.expiresAt) {
+      renderLocalPassword();
+    }
   }
 
   // ---- talking to the node ----------------------------------------------
@@ -641,13 +740,14 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
 
   // ---- confirm & daemon modals -----------------------------------------
   function activeModal() {
+    if ($('consentModal') && !$('consentModal').hidden) return { modal: $('consentModal'), box: $('consentDialog'), close: function () {} };
     if (!$('modal').hidden) return { modal: $('modal'), box: $('dialog'), close: closeModal };
     if (!$('daemonBindModal').hidden) return { modal: $('daemonBindModal'), box: $('daemonBindForm'), close: closeBindModal };
     if (!$('daemonLogsModal').hidden) return { modal: $('daemonLogsModal'), box: $('daemonLogsDialog'), close: closeLogsModal };
     return null;
   }
   function focusables(box) {
-    return (box || $('dialog')).querySelectorAll('button,input');
+    return (box || $('dialog')).querySelectorAll('button,input,select');
   }
   function ask(action, id) {
     pendingAction = { action: action, id: id };
@@ -690,13 +790,14 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   }
 
   // ---- copy -------------------------------------------------------------
-  function copyId() {
-    var text = B.publicNodeId;
+  function copyTextToClipboard(text, button, okToastKey) {
     var done = function () {
-      var button = $('copy');
-      button.className = 'icon-btn done';
-      toast(T('copied'));
-      setTimeout(function () { button.className = 'icon-btn'; }, 1200);
+      if (button) {
+        var base = button.className.replace(/\bdone\b/g, '').trim();
+        button.className = base ? base + ' done' : 'done';
+        setTimeout(function () { button.className = base; }, 1200);
+      }
+      toast(T(okToastKey || 'copied'));
     };
     var fallback = function () {
       var area = document.createElement('textarea');
@@ -713,6 +814,57 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     };
     if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
     else fallback();
+  }
+  function copyId() {
+    copyTextToClipboard(B.publicNodeId, $('copy'), 'copied');
+  }
+  function utf8ByteLength(str) {
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str).length;
+    return String(str).length;
+  }
+  function generateRandomPassword() {
+    if (!window.crypto || typeof window.crypto.getRandomValues !== 'function') return '';
+    var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*';
+    var out = '';
+    var buf = new Uint32Array(1);
+    var limit = Math.floor(0x100000000 / chars.length) * chars.length;
+    while (out.length < 14) {
+      window.crypto.getRandomValues(buf);
+      if (buf[0] < limit) out += chars.charAt(buf[0] % chars.length);
+    }
+    return out;
+  }
+  function mapLocalPwError(code) {
+    if (code === 'password_too_short') return T('localPwTooShort');
+    if (code === 'password_too_long') return T('localPwTooLong');
+    if (code === 'password_invalid_chars') return T('localPwInvalidChars');
+    if (code === 'not_ready' || code === 'offline' || code === 'disconnected') return T('localPwErrorNotReady');
+    if (code === 'timeout') return T('localPwErrorTimeout');
+    return T('actionFailed');
+  }
+  function respondConsent(decision) {
+    if (consentBusy || !activeConsentId) return;
+    var approvalId = activeConsentId;
+    consentBusy = true;
+    renderConsentModal();
+    var reloading = false;
+    post(B.actionPath, { action: 'consent_decision', approvalId: approvalId, decision: decision }).then(function (response) {
+      if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
+      if (!response.ok) {
+        return response.json().catch(function () { return null; }).then(function (data) {
+          var code = data && data.error ? data.error : '';
+          if (response.status === 404 || code === 'consent_expired') toast(T('consentExpired'));
+          else toast(T('actionFailed'));
+        });
+      }
+      return null;
+    }).catch(function () {
+      toast(T('actionFailed'));
+    }).then(function () {
+      consentBusy = false;
+      if (reloading) return;
+      return load();
+    });
   }
 
   // ---- navigation -------------------------------------------------------
@@ -738,6 +890,110 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     var navs = document.querySelectorAll('.nav');
     for (var i = 0; i < navs.length; i += 1) navs[i].onclick = showPage.bind(null, navs[i].getAttribute('data-page'));
     $('copy').onclick = copyId;
+    if ($('consentAllowBtn')) $('consentAllowBtn').onclick = function () { respondConsent('approved'); };
+    if ($('consentDenyBtn')) $('consentDenyBtn').onclick = function () { respondConsent('denied'); };
+    if ($('localPwToggleBtn')) {
+      $('localPwToggleBtn').onclick = function () {
+        localPwVisible = !localPwVisible;
+        renderLocalPassword();
+      };
+    }
+    if ($('localPwGenBtn')) {
+      $('localPwGenBtn').onclick = function () {
+        if (localPwBusy) return;
+        var pw = generateRandomPassword();
+        if (!pw) { toast(T('actionFailed')); return; }
+        $('localPwInput').value = pw;
+        localPwErrorKey = '';
+        localPwServerError = '';
+        localPwVisible = true;
+        renderLocalPassword();
+      };
+    }
+    if ($('localPwCopyBtn')) {
+      $('localPwCopyBtn').onclick = function () {
+        if (!lastSetLocalPassword) return;
+        var msg = T('localPwCopyTemplate', { id: fmtId(B.publicNodeId), password: lastSetLocalPassword });
+        copyTextToClipboard(msg, $('localPwCopyBtn'), 'copied');
+      };
+    }
+    if ($('localPwSetBtn')) {
+      $('localPwSetBtn').onclick = function () {
+        if (localPwBusy) return;
+        var pw = String($('localPwInput').value || '');
+        var bytes = utf8ByteLength(pw);
+        localPwErrorKey = '';
+        localPwServerError = '';
+        if (bytes < 12) {
+          localPwErrorKey = 'localPwTooShort';
+          renderLocalPassword();
+          $('localPwInput').focus();
+          return;
+        }
+        if (bytes > 256) {
+          localPwErrorKey = 'localPwTooLong';
+          renderLocalPassword();
+          $('localPwInput').focus();
+          return;
+        }
+        if (/[\u0000-\u001f\u007f]/.test(pw)) {
+          localPwErrorKey = 'localPwInvalidChars';
+          renderLocalPassword();
+          $('localPwInput').focus();
+          return;
+        }
+        var policy = $('localPwPolicy').value || 'once';
+        localPwBusy = true;
+        renderLocalPassword();
+        var reloading = false;
+        post(B.actionPath, { action: 'local_password_set', password: pw, policy: policy }).then(function (response) {
+          if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
+          if (response.ok) {
+            lastSetLocalPassword = pw;
+            $('localPwInput').value = '';
+            return null;
+          }
+          return response.json().catch(function () { return null; }).then(function (data) {
+            var code = data && data.error ? data.error : '';
+            localPwServerError = mapLocalPwError(code);
+          });
+        }).catch(function () {
+          localPwServerError = T('actionFailed');
+        }).then(function () {
+          localPwBusy = false;
+          if (reloading) return;
+          return load();
+        });
+      };
+    }
+    if ($('localPwClearBtn')) {
+      $('localPwClearBtn').onclick = function () {
+        if (localPwBusy) return;
+        localPwBusy = true;
+        localPwErrorKey = '';
+        localPwServerError = '';
+        renderLocalPassword();
+        var reloading = false;
+        post(B.actionPath, { action: 'local_password_clear' }).then(function (response) {
+          if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
+          if (response.ok) {
+            lastSetLocalPassword = '';
+            $('localPwInput').value = '';
+            return null;
+          }
+          return response.json().catch(function () { return null; }).then(function (data) {
+            var code = data && data.error ? data.error : '';
+            localPwServerError = mapLocalPwError(code);
+          });
+        }).catch(function () {
+          localPwServerError = T('actionFailed');
+        }).then(function () {
+          localPwBusy = false;
+          if (reloading) return;
+          return load();
+        });
+      };
+    }
     $('allowSwitch').onclick = function () {
       if (!state || isRemoteBusy()) return;
       remoteAct(state.paused ? B.actions.RESUME : B.actions.PAUSE);

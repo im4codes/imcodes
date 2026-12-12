@@ -1,7 +1,11 @@
 use crate::config::DAEMON_VERSION;
 use crate::enrollment::{is_valid_node_id, ControlledNodeCredential};
 use crate::extension::RemoteDesktopBridge;
-use crate::remote_desktop::{constant_time_eq, LocalPanelConnection, LocalTrafficHistory};
+use crate::remote_desktop::{
+    constant_time_eq, is_valid_consent_decision, is_valid_local_password_policy, is_valid_rd_id,
+    validate_local_password_secret, LocalPanelConnection, LocalPanelConsentRequest,
+    LocalPanelPasswordState, LocalTrafficHistory,
+};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use futures_util::future::BoxFuture;
 use rand::RngCore;
@@ -102,6 +106,10 @@ pub struct LocalPanelState {
     pub server_connection: Option<ServerConnectionWarning>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_consents: Vec<LocalPanelConsentRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_password: Option<LocalPanelPasswordState>,
 }
 
 pub trait LocalPanelCallbacks: Send + Sync {
@@ -134,6 +142,26 @@ pub trait LocalPanelCallbacks: Send + Sync {
         _bind_url: Option<&str>,
     ) -> BoxFuture<'_, Result<(), OpenError>> {
         Box::pin(async { Err(OpenError::NotImplemented) })
+    }
+
+    fn respond_local_consent(
+        &self,
+        _approval_id: &str,
+        _decision: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn set_local_password(
+        &self,
+        _password: String,
+        _policy: String,
+    ) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn clear_local_password(&self) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
 }
 
@@ -194,6 +222,7 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             .map(|u| u.origin().ascii_serialization());
         let bridge = Arc::clone(&self.bridge);
         Box::pin(async move {
+            bridge.record_local_ui_poll();
             let snap = bridge.local_status_snapshot().await;
             let mut daemon = json!({
                 "available": true,
@@ -227,6 +256,8 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                 permissions: None,
                 server_connection: None,
                 daemon: Some(daemon),
+                pending_consents: snap.pending_consents,
+                local_password: snap.local_password,
             }
         })
     }
@@ -245,6 +276,31 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
         let bridge = Arc::clone(&self.bridge);
         let id = id.to_string();
         Box::pin(async move { bridge.disconnect_local_session(&id).await })
+    }
+
+    fn respond_local_consent(
+        &self,
+        approval_id: &str,
+        decision: &str,
+    ) -> BoxFuture<'_, Result<bool, String>> {
+        let bridge = Arc::clone(&self.bridge);
+        let approval_id = approval_id.to_string();
+        let decision = decision.to_string();
+        Box::pin(async move { bridge.respond_local_consent(&approval_id, &decision).await })
+    }
+
+    fn set_local_password(
+        &self,
+        password: String,
+        policy: String,
+    ) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+        let bridge = Arc::clone(&self.bridge);
+        Box::pin(async move { bridge.set_local_password(password, policy).await })
+    }
+
+    fn clear_local_password(&self) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+        let bridge = Arc::clone(&self.bridge);
+        Box::pin(async move { bridge.clear_local_password().await })
     }
 
     fn daemon_logs(&self) -> BoxFuture<'_, Result<LocalDaemonLogs, OpenError>> {
@@ -1454,7 +1510,128 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 }
             }
         }
+        "consent_decision" => {
+            let Some(approval_id) = obj
+                .get("approvalId")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_rd_id(s))
+            else {
+                reply_text(&mut stream, 400, "invalid_action").await;
+                return;
+            };
+            let Some(decision) = obj
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_consent_decision(s))
+            else {
+                reply_text(&mut stream, 400, "invalid_action").await;
+                return;
+            };
+            match state
+                .callbacks
+                .respond_local_consent(approval_id, decision)
+                .await
+            {
+                Ok(true) => reply_json(&mut stream, 200, &json!({ "ok": true })).await,
+                Ok(false) => reply_text(&mut stream, 404, "not_found").await,
+                Err(err) => {
+                    let safe = sanitize_local_action_error(&err);
+                    let status = match safe.as_str() {
+                        "consent_expired" | "daemon_generation_changed" | "access_paused"
+                        | "offline" => 409,
+                        "unsupported_in_edge_build" => 501,
+                        _ => 500,
+                    };
+                    reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+                }
+            }
+        }
+        "local_password_set" => {
+            let Some(password) = obj.get("password").and_then(|v| v.as_str()) else {
+                reply_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "password_too_short" }),
+                )
+                .await;
+                return;
+            };
+            if let Err(err) = validate_local_password_secret(password) {
+                reply_json(&mut stream, 400, &json!({ "ok": false, "error": err })).await;
+                return;
+            }
+            let Some(policy) = obj
+                .get("policy")
+                .and_then(|v| v.as_str())
+                .filter(|s| is_valid_local_password_policy(s))
+            else {
+                reply_json(
+                    &mut stream,
+                    400,
+                    &json!({ "ok": false, "error": "invalid_policy" }),
+                )
+                .await;
+                return;
+            };
+            match state
+                .callbacks
+                .set_local_password(password.to_string(), policy.to_string())
+                .await
+            {
+                Ok(lpw) => {
+                    reply_json(
+                        &mut stream,
+                        200,
+                        &json!({ "ok": true, "localPassword": lpw }),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    let safe = sanitize_local_action_error(&err);
+                    let status = local_password_error_http_status(&safe);
+                    reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+                }
+            }
+        }
+        "local_password_clear" => match state.callbacks.clear_local_password().await {
+            Ok(lpw) => {
+                reply_json(
+                    &mut stream,
+                    200,
+                    &json!({ "ok": true, "localPassword": lpw }),
+                )
+                .await;
+            }
+            Err(err) => {
+                let safe = sanitize_local_action_error(&err);
+                let status = local_password_error_http_status(&safe);
+                reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+            }
+        },
         _ => reply_text(&mut stream, 400, "invalid_action").await,
+    }
+}
+
+fn sanitize_local_action_error(err: &str) -> String {
+    let safe = redact_remote_desktop_local_secrets(err, false)
+        .chars()
+        .take(120)
+        .collect::<String>();
+    if safe.is_empty() {
+        "action_failed".to_string()
+    } else {
+        safe
+    }
+}
+
+fn local_password_error_http_status(err: &str) -> u16 {
+    match err {
+        "password_too_short" | "password_too_long" | "password_invalid_chars"
+        | "invalid_policy" => 400,
+        "offline" | "not_ready" | "disconnected" => 503,
+        "timeout" => 504,
+        "unsupported_in_edge_build" => 501,
+        _ => 500,
     }
 }
 
@@ -1604,6 +1781,8 @@ mod tests {
                     permissions: None,
                     server_connection: None,
                     daemon: None,
+                    pending_consents: Vec::new(),
+                    local_password: None,
                 }
             })
         }
@@ -2369,6 +2548,8 @@ mod tests {
                         permissions: None,
                         server_connection: None,
                         daemon: None,
+                        pending_consents: Vec::new(),
+                        local_password: None,
                     }
                 })
             }
@@ -2459,6 +2640,223 @@ mod tests {
         assert_eq!(code, 500);
         assert!(!body.contains("secret_bind_99"));
         assert!(body.contains("/bind/[REDACTED]"));
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn consent_and_local_password_actions_enforce_csrf_and_redact_secrets() {
+        struct AuthPwCallbacks {
+            consent_result: StdMutex<Result<bool, String>>,
+        }
+        impl LocalPanelCallbacks for AuthPwCallbacks {
+            fn public_node_id(&self) -> Option<String> {
+                Some("1234567890".into())
+            }
+            fn server_url(&self) -> String {
+                "https://im.example.test/".into()
+            }
+            fn status(&self) -> BoxFuture<'_, LocalPanelState> {
+                Box::pin(async {
+                    LocalPanelState {
+                        public_node_id: "1234567890".into(),
+                        paused: false,
+                        connections: vec![],
+                        traffic: None,
+                        device_name: None,
+                        version: None,
+                        permissions: None,
+                        server_connection: None,
+                        daemon: None,
+                        pending_consents: vec![LocalPanelConsentRequest {
+                            approval_id: "appr_ui_1".into(),
+                            requester_label: "Carol".into(),
+                            mode: "control".into(),
+                            created_at: 1_700_000_000_000,
+                            deadline_at: 1_700_000_030_000,
+                            remaining_ms: 30_000,
+                        }],
+                        local_password: Some(LocalPanelPasswordState {
+                            enabled: true,
+                            policy: Some("once".into()),
+                            expires_at: None,
+                            generation: Some(1),
+                            claimed: Some(false),
+                            last_error: None,
+                            busy: false,
+                        }),
+                    }
+                })
+            }
+            fn set_paused(&self, _paused: bool) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn stop_all(&self) -> BoxFuture<'_, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn disconnect(&self, _id: &str) -> BoxFuture<'_, Result<bool, String>> {
+                Box::pin(async { Ok(false) })
+            }
+            fn respond_local_consent(
+                &self,
+                _approval_id: &str,
+                _decision: &str,
+            ) -> BoxFuture<'_, Result<bool, String>> {
+                let res = self.consent_result.lock().unwrap().clone();
+                Box::pin(async move { res })
+            }
+            fn set_local_password(
+                &self,
+                password: String,
+                policy: String,
+            ) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+                Box::pin(async move {
+                    if password.contains("leak_err") {
+                        return Err(format!("bad password={password}"));
+                    }
+                    Ok(LocalPanelPasswordState {
+                        enabled: true,
+                        policy: Some(policy),
+                        expires_at: None,
+                        generation: Some(2),
+                        claimed: Some(false),
+                        last_error: None,
+                        busy: false,
+                    })
+                })
+            }
+            fn clear_local_password(
+                &self,
+            ) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
+                Box::pin(async {
+                    Ok(LocalPanelPasswordState {
+                        enabled: false,
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let callbacks = Arc::new(AuthPwCallbacks {
+            consent_result: StdMutex::new(Ok(true)),
+        });
+        let (_tx, rx) = watch::channel(false);
+        let server = start_local_panel(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            callbacks.clone(),
+            rx,
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (_, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // /api/state exposes consent metadata and password policy without secret
+        let (code, _, state_body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(state_body.contains("\"approvalId\":\"appr_ui_1\""));
+        assert!(state_body.contains("\"localPassword\""));
+        assert!(!state_body.contains("\"password\""));
+
+        // Missing CSRF on local_password_set -> 403
+        let set_ok = r#"{"action":"local_password_set","password":"valid_secret_123","policy":"1h"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\nContent-Length: {}\r\n\r\n{set_ok}",
+                set_ok.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 403);
+
+        // Short password rejected with 400
+        let short_pw = r#"{"action":"local_password_set","password":"short","policy":"once"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{short_pw}",
+                short_pw.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 400);
+        assert!(body.contains("password_too_short"));
+
+        // Valid set -> 200 without echoing password
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{set_ok}",
+                set_ok.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(!body.contains("valid_secret_123"));
+        assert!(body.contains("\"policy\":\"1h\""));
+
+        // Error password redaction
+        let leak_pw = r#"{"action":"local_password_set","password":"leak_err_secret_99","policy":"once"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{leak_pw}",
+                leak_pw.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 500);
+        assert!(!body.contains("leak_err_secret_99"));
+        assert!(body.contains("password=[REDACTED]"));
+
+        // Valid clear -> 200
+        let clr = r#"{"action":"local_password_clear"}"#;
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{clr}",
+                clr.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(body.contains("\"enabled\":false"));
+
+        // Valid consent decision -> 200, then expired -> 409
+        let dec = r#"{"action":"consent_decision","approvalId":"appr_ui_1","decision":"approved"}"#;
+        let (code, _, _) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{dec}",
+                dec.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+
+        *callbacks.consent_result.lock().unwrap() = Err("consent_expired".into());
+        let (code, _, body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{dec}",
+                dec.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 409);
+        assert!(body.contains("consent_expired"));
 
         server.shutdown().await;
     }

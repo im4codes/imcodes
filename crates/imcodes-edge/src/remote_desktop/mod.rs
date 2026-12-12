@@ -79,6 +79,18 @@ pub const REMOTE_DESKTOP_NODE_CONTEXT_MSG_CURRENT: &str = "remote_desktop.node_c
 pub const REMOTE_DESKTOP_NODE_CONTEXT_MSG_UNAVAILABLE: &str =
     "remote_desktop.node_context.unavailable";
 
+pub const REMOTE_DESKTOP_CONSENT_MSG_REQUEST: &str = "remote_desktop.consent.request";
+pub const REMOTE_DESKTOP_CONSENT_MSG_RESULT: &str = "remote_desktop.consent.result";
+pub const REMOTE_DESKTOP_CONSENT_MSG_CANCEL: &str = "remote_desktop.consent.cancel";
+pub const REMOTE_DESKTOP_CONSENT_REQUESTER_LABEL_BYTES: usize = 128;
+
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_SET: &str = "remote_desktop.local_password.set";
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_CLEAR: &str = "remote_desktop.local_password.clear";
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_QUERY: &str = "remote_desktop.local_password.query";
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE: &str = "remote_desktop.local_password.state";
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MIN_BYTES: usize = 12;
+pub const REMOTE_DESKTOP_LOCAL_PASSWORD_MAX_BYTES: usize = 256;
+
 pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_REQUEST: &str =
     "controlled_node.worker_refresh_request";
 pub const CONTROLLED_NODE_WORKER_REFRESH_MSG_STATUS: &str =
@@ -1030,6 +1042,302 @@ pub struct LocalPanelConnection {
     pub traffic: Option<LocalTrafficBytes>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPanelConsentRequest {
+    pub approval_id: String,
+    pub requester_label: String,
+    pub mode: String,
+    pub created_at: u64,
+    pub deadline_at: u64,
+    pub remaining_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPanelPasswordState {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claimed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedConsentRequest {
+    pub approval_id: String,
+    pub host_id: String,
+    pub mode: String,
+    pub requester_label: String,
+    pub created_at: u64,
+    pub deadline_at: u64,
+    pub daemon_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedConsentCancel {
+    pub approval_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedLocalPasswordState {
+    pub request_id: Option<String>,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub host_id: Option<String>,
+    pub daemon_generation: u64,
+    pub enabled: bool,
+    pub policy: Option<String>,
+    pub expires_at: Option<u64>,
+    pub generation: Option<u64>,
+    pub claimed: Option<bool>,
+}
+
+pub fn is_valid_consent_decision(decision: &str) -> bool {
+    matches!(decision, "approved" | "denied")
+}
+
+pub fn is_valid_local_password_policy(policy: &str) -> bool {
+    matches!(policy, "once" | "1h" | "1d" | "permanent")
+}
+
+pub fn validate_local_password_secret(password: &str) -> Result<(), &'static str> {
+    let len = password.len();
+    if len < REMOTE_DESKTOP_LOCAL_PASSWORD_MIN_BYTES {
+        return Err("password_too_short");
+    }
+    if len > REMOTE_DESKTOP_LOCAL_PASSWORD_MAX_BYTES {
+        return Err("password_too_long");
+    }
+    if password.chars().any(char::is_control) {
+        return Err("password_invalid_chars");
+    }
+    Ok(())
+}
+
+pub fn validate_consent_request(value: &Value) -> Result<ValidatedConsentRequest, &'static str> {
+    let obj = value.as_object().ok_or("consent_object")?;
+    if !has_exact_keys(
+        obj,
+        &[
+            "type",
+            "approvalId",
+            "hostId",
+            "mode",
+            "requesterLabel",
+            "createdAt",
+            "deadlineAt",
+            "daemonGeneration",
+        ],
+        &[],
+    ) {
+        return Err("consent_shape");
+    }
+    if obj.get("type").and_then(|v| v.as_str()) != Some(REMOTE_DESKTOP_CONSENT_MSG_REQUEST) {
+        return Err("consent_type");
+    }
+    let approval_id = obj
+        .get("approvalId")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_rd_id(s))
+        .ok_or("consent_approval_id")?;
+    let host_id = obj
+        .get("hostId")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_rd_id(s))
+        .ok_or("consent_host_id")?;
+    if !is_access_mode(obj.get("mode")) {
+        return Err("consent_mode");
+    }
+    let mode = obj.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let requester_label = obj
+        .get("requesterLabel")
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            !s.trim().is_empty()
+                && s.len() <= REMOTE_DESKTOP_CONSENT_REQUESTER_LABEL_BYTES
+                && !s.chars().any(char::is_control)
+        })
+        .ok_or("consent_requester_label")?;
+    let created_at = obj
+        .get("createdAt")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0 && n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+        .ok_or("consent_created_at")?;
+    let deadline_at = obj
+        .get("deadlineAt")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > created_at && n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+        .ok_or("consent_deadline_at")?;
+    let daemon_generation = obj
+        .get("daemonGeneration")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0 && n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+        .ok_or("consent_daemon_generation")?;
+    Ok(ValidatedConsentRequest {
+        approval_id: approval_id.to_string(),
+        host_id: host_id.to_string(),
+        mode: mode.to_string(),
+        requester_label: requester_label.to_string(),
+        created_at,
+        deadline_at,
+        daemon_generation,
+    })
+}
+
+pub fn validate_consent_cancel(value: &Value) -> Result<ValidatedConsentCancel, &'static str> {
+    let obj = value.as_object().ok_or("consent_cancel_object")?;
+    if !has_exact_keys(obj, &["type", "approvalId", "reason"], &[]) {
+        return Err("consent_cancel_shape");
+    }
+    if obj.get("type").and_then(|v| v.as_str()) != Some(REMOTE_DESKTOP_CONSENT_MSG_CANCEL) {
+        return Err("consent_cancel_type");
+    }
+    let approval_id = obj
+        .get("approvalId")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_rd_id(s))
+        .ok_or("consent_cancel_approval_id")?;
+    let reason = obj
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        })
+        .ok_or("consent_cancel_reason")?;
+    Ok(ValidatedConsentCancel {
+        approval_id: approval_id.to_string(),
+        reason: reason.to_string(),
+    })
+}
+
+fn opt_non_null_field<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+) -> Option<&'a Value> {
+    match obj.get(key) {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v),
+    }
+}
+
+pub fn validate_local_password_state(
+    value: &Value,
+) -> Result<ValidatedLocalPasswordState, &'static str> {
+    let obj = value.as_object().ok_or("local_password_state_object")?;
+    if !has_exact_keys(
+        obj,
+        &["type", "ok", "daemonGeneration", "enabled"],
+        &[
+            "requestId",
+            "error",
+            "hostId",
+            "policy",
+            "expiresAt",
+            "generation",
+            "claimed",
+        ],
+    ) {
+        return Err("local_password_state_shape");
+    }
+    if obj.get("type").and_then(|v| v.as_str()) != Some(REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE) {
+        return Err("local_password_state_type");
+    }
+    let request_id = match opt_non_null_field(obj, "requestId") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| is_valid_rd_id(s))
+                .ok_or("local_password_state_request_id")?
+                .to_string(),
+        ),
+    };
+    let ok = obj
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .ok_or("local_password_state_ok")?;
+    let error = match opt_non_null_field(obj, "error") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+                .ok_or("local_password_state_error")?
+                .to_string(),
+        ),
+    };
+    let host_id = match opt_non_null_field(obj, "hostId") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| is_valid_rd_id(s))
+                .ok_or("local_password_state_host_id")?
+                .to_string(),
+        ),
+    };
+    let daemon_generation = obj
+        .get("daemonGeneration")
+        .and_then(|v| v.as_u64())
+        .filter(|&n| n > 0 && n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+        .ok_or("local_password_state_daemon_generation")?;
+    let enabled = obj
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .ok_or("local_password_state_enabled")?;
+    let policy = match opt_non_null_field(obj, "policy") {
+        None => None,
+        Some(v) => Some(
+            v.as_str()
+                .filter(|s| is_valid_local_password_policy(s))
+                .ok_or("local_password_state_policy")?
+                .to_string(),
+        ),
+    };
+    let expires_at = match opt_non_null_field(obj, "expiresAt") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|&n| n > 0 && n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+                .ok_or("local_password_state_expires_at")?,
+        ),
+    };
+    let generation = match opt_non_null_field(obj, "generation") {
+        None => None,
+        Some(v) => Some(
+            v.as_u64()
+                .filter(|&n| n <= REMOTE_DESKTOP_MAX_SAFE_INTEGER)
+                .ok_or("local_password_state_generation")?,
+        ),
+    };
+    let claimed = match opt_non_null_field(obj, "claimed") {
+        None => None,
+        Some(v) => Some(v.as_bool().ok_or("local_password_state_claimed")?),
+    };
+    Ok(ValidatedLocalPasswordState {
+        request_id,
+        ok,
+        error,
+        host_id,
+        daemon_generation,
+        enabled,
+        policy,
+        expires_at,
+        generation,
+        claimed,
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedWorkerTraffic {
     pub request_id: String,
@@ -1358,5 +1666,71 @@ mod tests {
             validate_daemon_message(&half_display),
             Err("status_display_pair")
         );
+    }
+
+    #[test]
+    fn consent_and_local_password_validators_enforce_wire_contracts() {
+        let valid_req = json!({
+            "type": REMOTE_DESKTOP_CONSENT_MSG_REQUEST,
+            "approvalId": "appr_1",
+            "hostId": "host_alpha",
+            "mode": "control",
+            "requesterLabel": "Alice (MacBook)",
+            "createdAt": 1_700_000_000_000u64,
+            "deadlineAt": 1_700_000_060_000u64,
+            "daemonGeneration": 7,
+        });
+        let parsed = validate_consent_request(&valid_req).expect("valid consent request");
+        assert_eq!(parsed.approval_id, "appr_1");
+        assert_eq!(parsed.mode, "control");
+
+        let mut bad_deadline = valid_req.clone();
+        bad_deadline["deadlineAt"] = json!(1_700_000_000_000u64);
+        assert_eq!(validate_consent_request(&bad_deadline), Err("consent_deadline_at"));
+
+        let mut bad_mode = valid_req.clone();
+        bad_mode["mode"] = json!("admin");
+        assert_eq!(validate_consent_request(&bad_mode), Err("consent_mode"));
+
+        let mut extra_key = valid_req.clone();
+        extra_key["extra"] = json!(1);
+        assert_eq!(validate_consent_request(&extra_key), Err("consent_shape"));
+
+        assert!(validate_consent_cancel(&json!({
+            "type": REMOTE_DESKTOP_CONSENT_MSG_CANCEL,
+            "approvalId": "appr_1",
+            "reason": "timeout",
+        }))
+        .is_ok());
+
+        assert_eq!(validate_local_password_secret("11bytes_abc"), Err("password_too_short"));
+        assert!(validate_local_password_secret("12bytes_abcd").is_ok());
+        assert!(validate_local_password_secret(&"a".repeat(256)).is_ok());
+        assert_eq!(
+            validate_local_password_secret(&"a".repeat(257)),
+            Err("password_too_long")
+        );
+        assert_eq!(
+            validate_local_password_secret("valid_pass_\n_ctrl"),
+            Err("password_invalid_chars")
+        );
+
+        let null_opt_state = json!({
+            "type": REMOTE_DESKTOP_LOCAL_PASSWORD_MSG_STATE,
+            "requestId": null,
+            "ok": true,
+            "error": null,
+            "hostId": "host_alpha",
+            "daemonGeneration": 3,
+            "enabled": false,
+            "policy": null,
+            "expiresAt": null,
+            "generation": 2,
+            "claimed": false,
+        });
+        let parsed_state = validate_local_password_state(&null_opt_state).expect("valid state");
+        assert!(parsed_state.ok);
+        assert!(!parsed_state.enabled);
+        assert!(parsed_state.policy.is_none());
     }
 }
