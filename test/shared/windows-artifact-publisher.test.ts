@@ -142,5 +142,13 @@ describe('windows-artifact-publisher dual-trust helpers', () => {
       [/__X__/g, "$' $& $` $1"],
     ]);
     expect(regexRendered).toBe("A:$' $& $` $1:B:$' $& $` $1:C");
+
+    // Empty string pattern must be a no-op (never split characters) and
+    // overlapping/self-containing replacements must not re-scan inserted text.
+    expect(replaceLiteralPlaceholders('abc', [['', 'X']])).toBe('abc');
+    expect(replaceLiteralPlaceholders('aaa', [['aa', 'b']])).toBe('ba');
+    expect(
+      replaceLiteralPlaceholders('__T__:__T__', [['__T__', '__T__$1']]),
+    ).toBe('__T__$1:__T__$1');
   });
 });

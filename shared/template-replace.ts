@@ -1,9 +1,10 @@
 /**
  * Replace template placeholders with literal strings.
  *
- * Uses a replacer callback `() => value` so `$` sequences inside substituted code
- * or values (`$'`, `$&`, `` $` ``, `$1`, etc.) never expand as RegExp replacement
- * patterns.
+ * Uses `split(pattern).join(value)` for string patterns (ES2020-compatible,
+ * non-overlapping) and a replacer callback `() => value` for RegExp patterns
+ * so `$` sequences inside substituted code or values (`$'`, `$&`, `` $` ``,
+ * `$1`, etc.) never expand as RegExp replacement patterns.
  */
 export function replaceLiteralPlaceholders(
   template: string,
@@ -11,9 +12,11 @@ export function replaceLiteralPlaceholders(
 ): string {
   let result = template;
   for (const [pattern, value] of replacements) {
-    result = typeof pattern === 'string'
-      ? result.replaceAll(pattern, () => value)
-      : result.replace(pattern, () => value);
+    if (typeof pattern === 'string') {
+      result = pattern.length === 0 ? result : result.split(pattern).join(value);
+    } else {
+      result = result.replace(pattern, () => value);
+    }
   }
   return result;
 }
