@@ -1007,18 +1007,55 @@ else
   COLLAB_BLOCK="$(emit_collabora_caddy_block)"
   AWK_STATUS=0
   awk -v block="$COLLAB_BLOCK" '
-    function count_delta(str,    s, o, c) {
-      s = str
-      o = gsub(/\{/, "{", s)
-      s = str
-      c = gsub(/\}/, "}", s)
-      return o - c
+    function scan_caddy_line(str, state, res,    len, k, ch, prev, esc, out, delta) {
+      len = length(str)
+      esc = 0
+      out = ""
+      delta = 0
+      for (k = 1; k <= len; k++) {
+        ch = substr(str, k, 1)
+        prev = k > 1 ? substr(str, k - 1, 1) : ""
+        if (state["in_backtick"]) {
+          out = out ch
+          if (ch == "`") state["in_backtick"] = 0
+          continue
+        }
+        if (state["in_dquote"]) {
+          out = out ch
+          if (esc) {
+            esc = 0
+          } else if (ch == "\\") {
+            esc = 1
+          } else if (ch == "\"") {
+            state["in_dquote"] = 0
+          }
+          continue
+        }
+        if (ch == "#" && (k == 1 || prev ~ /[ \t]/)) {
+          break
+        }
+        out = out ch
+        if (ch == "\"") {
+          state["in_dquote"] = 1
+          esc = 0
+        } else if (ch == "`") {
+          state["in_backtick"] = 1
+        } else if (ch == "{") {
+          delta++
+        } else if (ch == "}") {
+          delta--
+        }
+      }
+      sub(/^[[:space:]]+/, "", out)
+      sub(/[[:space:]]+$/, "", out)
+      res["code"] = out
+      res["delta"] = delta
     }
     function is_stock_body_line(t) {
-      if (t == "" || t ~ /^#/ || t == "}") return 1
-      if (t ~ /^reverse_proxy[[:space:]]+collabora:9980([[:space:]]*\{)?[[:space:]]*$/) return 1
-      if (t ~ /^header_up[[:space:]]+X-Forwarded-Proto[[:space:]]+\{scheme\}[[:space:]]*$/) return 1
-      if (t ~ /^header_up[[:space:]]+X-Forwarded-Host[[:space:]]+\{host\}[[:space:]]*$/) return 1
+      if (t == "" || t == "}") return 1
+      if (t ~ /^reverse_proxy[[:space:]]+collabora:9980([[:space:]]*\{)?$/) return 1
+      if (t ~ /^header_up[[:space:]]+X-Forwarded-Proto[[:space:]]+\{scheme\}$/) return 1
+      if (t ~ /^header_up[[:space:]]+X-Forwarded-Host[[:space:]]+\{host\}$/) return 1
       return 0
     }
     BEGIN {
@@ -1031,16 +1068,19 @@ else
       handle_start = 0
       handle_end = 0
       handle_is_stock = 1
+      lex_state["in_dquote"] = 0
+      lex_state["in_backtick"] = 0
+      unbalanced = 0
     }
     {
       lines[NR] = $0
       raw = $0
-      trimmed = raw
-      sub(/^[[:space:]]+/, "", trimmed)
-      sub(/[[:space:]]+$/, "", trimmed)
-      delta = count_delta(raw)
+      delete scan_res
+      scan_caddy_line(raw, lex_state, scan_res)
+      trimmed = scan_res["code"]
+      delta = scan_res["delta"]
 
-      if (depth == 0 && delta > 0 && trimmed !~ /^#/) {
+      if (depth == 0 && delta > 0 && trimmed != "") {
         site_id++
         in_site = 1
       }
@@ -1061,11 +1101,12 @@ else
           if (handle_depth <= 0) {
             site_handle_start[handle_site] = handle_start
             site_handle_end[handle_site] = NR
-            site_handle_stock[handle_site] = (trimmed ~ /^handle[[:space:]]+\/collabora\/\*[[:space:]]*\{[[:space:]]*reverse_proxy[[:space:]]+collabora:9980[[:space:]]*\}[[:space:]]*$/) ? 1 : 0
+            site_handle_stock[handle_site] = (trimmed ~ /^handle[[:space:]]+\/collabora\/\*[[:space:]]*\{[[:space:]]*reverse_proxy[[:space:]]+collabora:9980[[:space:]]*\}$/) ? 1 : 0
             in_handle = 0
             handle_depth = 0
           }
           depth += delta
+          if (depth < 0) unbalanced = 1
           if (depth <= 0) { depth = 0; in_site = 0 }
           next
         }
@@ -1085,12 +1126,16 @@ else
       }
 
       depth += delta
+      if (depth < 0) unbalanced = 1
       if (depth <= 0) {
         depth = 0
         in_site = 0
       }
     }
     END {
+      if (unbalanced || depth != 0 || in_handle || lex_state["in_dquote"] || lex_state["in_backtick"]) {
+        exit 3
+      }
       any_changed = 0
       has_custom_unmigrated = 0
       for (s = 1; s <= site_id; s++) {

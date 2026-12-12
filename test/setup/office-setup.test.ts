@@ -661,6 +661,66 @@ legacy.example.com {
       expect(resMultiSiteRerun.status, resMultiSiteRerun.stderr).toBe(0);
       expect(readFileSync(caddyPath, 'utf8')).toBe(multiSiteAfter);
 
+      // 1f. Comment braces (`# }`) and quoted braces inside custom /collabora/* handler do NOT corrupt brace depth;
+      // custom block stays byte-identical while a sibling stock site in the same Caddyfile still upgrades cleanly.
+      const commentAndQuotedBraceCaddy = `custom.example.com {
+\thandle /collabora/* {
+\t\treverse_proxy collabora:9980
+\t\t# }
+\t\theader X-Brace "foo } bar"
+\t\theader X-Local setting
+\t}
+\treverse_proxy server:19138
+}
+stock.example.com {
+\thandle /collabora/* {
+\t\treverse_proxy collabora:9980 {
+\t\t\theader_up X-Forwarded-Proto {scheme}
+\t\t\theader_up X-Forwarded-Host {host}
+\t\t}
+\t}
+\treverse_proxy server:19138
+}
+`;
+      writeFileSync(caddyPath, commentAndQuotedBraceCaddy);
+      const commentBraceInode = statSync(caddyPath).ino;
+      const resCommentBrace = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resCommentBrace.status, resCommentBrace.stderr).toBe(0);
+      expect(statSync(caddyPath).ino).toBe(commentBraceInode);
+      expect(resCommentBrace.stderr).toContain('preserved custom /collabora/* handler');
+      const commentBraceAfter = readFileSync(caddyPath, 'utf8');
+      expect(commentBraceAfter).toContain('# }');
+      expect(commentBraceAfter).toContain('header X-Brace "foo } bar"');
+      expect(commentBraceAfter).toContain('header X-Local setting');
+      expect(commentBraceAfter.match(/^\s*@collabora_cool_html\s*\{/gm)?.length).toBe(1);
+      expect(commentBraceAfter.slice(0, commentBraceAfter.indexOf('stock.example.com'))).toBe(
+        commentAndQuotedBraceCaddy.slice(0, commentAndQuotedBraceCaddy.indexOf('stock.example.com')),
+      );
+
+      // Standalone custom handler with `# }` only is preserved completely byte-for-byte
+      const standaloneCustomWithCommentBrace = `custom-only.example.com {
+\thandle /collabora/* {
+\t\treverse_proxy collabora:9980
+\t\t# }
+\t\theader X-Local setting
+\t}
+\treverse_proxy server:19138
+}
+`;
+      writeFileSync(caddyPath, standaloneCustomWithCommentBrace);
+      const resStandaloneCommentBrace = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resStandaloneCommentBrace.status, resStandaloneCommentBrace.stderr).toBe(0);
+      expect(readFileSync(caddyPath, 'utf8')).toBe(standaloneCustomWithCommentBrace);
+      expect(resStandaloneCommentBrace.stderr).toContain('preserved custom /collabora/* handler');
+
       const parsedFresh = parse(readFileSync(collabComposePath, 'utf8')) as {
         services: {
           collabora: { environment: Record<string, string>; volumes: string[] };
