@@ -697,11 +697,11 @@ describe('low-coverage page and component surfaces', () => {
     const view = render(<DashboardPage {...props} />);
 
     expect(await screen.findByText('Shared Conversation')).toBeTruthy();
-    expect(screen.queryByText('Connect a Device')).toBeNull();
+    expect(screen.queryByText('getting_started.title')).toBeNull();
     fireEvent.click(screen.getByText('Shared Conversation'));
     expect(onOpenSharedEntry).toHaveBeenCalledWith(sharedEntry);
 
     view.rerender(<DashboardPage {...props} sharedEntries={[]} />);
-    expect(await screen.findByText('Connect a Device')).toBeTruthy();
+    expect(await screen.findByText('getting_started.title')).toBeTruthy();
   });
 });
