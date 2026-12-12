@@ -884,13 +884,13 @@ fn usage_text() -> String {
 USAGE:\n\
   imcodes-edge --version\n\
   imcodes-edge --pty-host [--max-sessions N]\n\
-  imcodes-edge --open-local-panel [--state-dir DIR]\n\
+  imcodes-edge --open-local-panel [--state-dir DIR] [--anonymous [--server-url URL]]\n\
   imcodes-edge --health-watchdog [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge install [--enroll-stdin | --enroll-file PATH | --anonymous [--server-url URL]] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--with-remote-desktop | --no-remote-desktop] [--no-os-register] [--json]\n\
   imcodes-edge setup-qr [--server-url URL] [--credential PATH] [--state-dir DIR] [--timeout-secs N] [--json]\n\
   imcodes-edge port-forward <identity | trust <list|add|remove>> [--state-dir DIR] [--credential PATH] [--json]\n\
-  imcodes-edge [--headless] [--credential PATH] [--state-dir DIR]"
+  imcodes-edge [--headless] [--anonymous [--server-url URL]] [--credential PATH] [--state-dir DIR]"
     )
 }
 
@@ -1362,6 +1362,103 @@ fn dir_appears_writable_for_lock(dir: &Path) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeMissingCredentialPlan {
+    AnonymousEnroll { server_url: String },
+    FailMissingCredential,
+}
+
+/// Decides whether a non-`install` runtime startup with no `credential.json` should enroll
+/// anonymously or fail fast as a missing credential.
+pub fn resolve_runtime_missing_credential_plan(
+    cred_exists: bool,
+    explicit_anonymous: bool,
+    explicit_headless: bool,
+    interactive_tty: bool,
+    open_local_panel_fallback: bool,
+    server_url: Option<&str>,
+) -> RuntimeMissingCredentialPlan {
+    if cred_exists {
+        return RuntimeMissingCredentialPlan::FailMissingCredential;
+    }
+    if explicit_anonymous || open_local_panel_fallback || (!explicit_headless && interactive_tty) {
+        let resolved_url = server_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_ANONYMOUS_SERVER_URL)
+            .to_string();
+        return RuntimeMissingCredentialPlan::AnonymousEnroll {
+            server_url: resolved_url,
+        };
+    }
+    RuntimeMissingCredentialPlan::FailMissingCredential
+}
+
+/// Returns `true` when `--open-local-panel` finds no running local panel and no credential exists
+/// yet (unless `--headless` was explicitly requested without `--anonymous`), so it can bootstrap
+/// an anonymous local daemon + panel and open the window cleanly.
+pub fn should_fallback_open_local_panel_to_runtime(
+    reason: local_panel_window::LocalPanelWindowReason,
+    cred_exists: bool,
+    explicit_anonymous: bool,
+    explicit_headless: bool,
+) -> bool {
+    reason == local_panel_window::LocalPanelWindowReason::NoPanel
+        && !cred_exists
+        && (!explicit_headless || explicit_anonymous)
+}
+
+async fn resolve_runtime_credential_with<FAnon, FutAnon, FPersist>(
+    cred_path: &Path,
+    explicit_anonymous: bool,
+    explicit_headless: bool,
+    interactive_tty: bool,
+    open_local_panel_fallback: bool,
+    server_url: Option<&str>,
+    anon_enroll: FAnon,
+    persist_cred: FPersist,
+) -> Result<(ControlledNodeCredential, bool), String>
+where
+    FAnon: FnOnce(String) -> FutAnon,
+    FutAnon: Future<Output = Result<ControlledNodeCredential, String>>,
+    FPersist: FnOnce(&ControlledNodeCredential) -> Result<(), String>,
+{
+    if cred_path.exists() {
+        return load_credential(cred_path)
+            .map(|c| (c, false))
+            .map_err(|e| format!("credential error at {}: {e}", cred_path.display()));
+    }
+    match resolve_runtime_missing_credential_plan(
+        false,
+        explicit_anonymous,
+        explicit_headless,
+        interactive_tty,
+        open_local_panel_fallback,
+        server_url,
+    ) {
+        RuntimeMissingCredentialPlan::AnonymousEnroll {
+            server_url: anon_origin,
+        } => {
+            let mut cred = anon_enroll(anon_origin)
+                .await
+                .map_err(|e| format!("anonymous enrollment failed: {e}"))?;
+            if cred.bound_user.is_none() {
+                cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
+            }
+            persist_cred(&cred)
+                .map_err(|e| format!("failed to persist credential: {e}"))?;
+            Ok((cred, true))
+        }
+        RuntimeMissingCredentialPlan::FailMissingCredential => {
+            let err = load_credential(cred_path)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "missing credential file".to_string());
+            Err(format!("credential error at {}: {err}", cred_path.display()))
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1426,8 +1523,9 @@ async fn main() {
     let health_watchdog = args.iter().any(|a| a == "--health-watchdog");
     let with_remote_desktop = args.iter().any(|a| a == "--with-remote-desktop");
     let no_remote_desktop = args.iter().any(|a| a == "--no-remote-desktop");
+    let explicit_headless = args.iter().any(|a| a == "--headless");
     let headless =
-        args.iter().any(|a| a == "--headless") || (!is_install_cmd && !health_watchdog && !open_local_panel);
+        explicit_headless || (!is_install_cmd && !health_watchdog && !open_local_panel);
 
     let mut state_dir: Option<PathBuf> = None;
     let mut credential_path: Option<PathBuf> = None;
@@ -1524,7 +1622,8 @@ async fn main() {
         }
     }
 
-    if open_local_panel {
+    let mut open_local_panel_fallback = false;
+    let (resolved_state, resolved_cred) = if open_local_panel {
         if is_install_cmd {
             eprintln!("imcodes-edge: --open-local-panel cannot be combined with install");
             std::process::exit(2);
@@ -1537,7 +1636,7 @@ async fn main() {
         let is_service = false;
         let user_state = resolve_open_local_panel_cli_state_dir_with(
             state_dir,
-            credential_path,
+            credential_path.clone(),
             cfg!(windows),
             is_service,
             local_app_data.as_deref(),
@@ -1545,11 +1644,24 @@ async fn main() {
             |p| p.is_file(),
             dir_appears_writable_for_lock,
         );
-        let _outcome = local_panel_window::open_local_panel_cli(&user_state).await;
-        return;
-    }
-
-    let (resolved_state, resolved_cred) = resolve_default_edge_paths(state_dir, credential_path);
+        let user_cred = credential_path
+            .clone()
+            .unwrap_or_else(|| default_credential_path(&user_state));
+        let outcome = local_panel_window::open_local_panel_cli(&user_state).await;
+        if should_fallback_open_local_panel_to_runtime(
+            outcome.reason,
+            user_cred.is_file(),
+            anonymous,
+            explicit_headless,
+        ) {
+            open_local_panel_fallback = true;
+            (user_state, user_cred)
+        } else {
+            return;
+        }
+    } else {
+        resolve_default_edge_paths(state_dir, credential_path)
+    };
     if health_watchdog {
         if is_install_cmd {
             eprintln!("imcodes-edge: --health-watchdog cannot be combined with install");
@@ -1612,6 +1724,11 @@ async fn main() {
     } else {
         String::new()
     };
+
+    if anonymous && (enroll_stdin || enroll_file.is_some()) {
+        eprintln!("imcodes-edge: --anonymous cannot be combined with --enroll-stdin or --enroll-file");
+        std::process::exit(2);
+    }
 
     let explicit_payload = if enroll_stdin || enroll_file.is_some() {
         match read_explicit_enrollment_payload(enroll_stdin, enroll_file.as_ref()) {
@@ -1832,16 +1949,31 @@ async fn main() {
         return;
     }
 
-    let mut cred = match load_credential(&cfg.credential_path) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!(
-                "imcodes-edge: credential error at {}: {e}",
-                cfg.credential_path.display()
-            );
+    let (mut cred, enrolled_anonymously) = match resolve_runtime_credential_with(
+        &cfg.credential_path,
+        anonymous,
+        explicit_headless,
+        std::io::stdout().is_terminal(),
+        open_local_panel_fallback,
+        server_url.as_deref(),
+        |origin| async move { anonymous_enroll(&origin, None, None, None).await },
+        |cred| persist_credential_and_identity(&cfg, cred),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(msg) => {
+            eprintln!("imcodes-edge: {msg}");
             std::process::exit(1);
         }
     };
+    if enrolled_anonymously {
+        eprintln!(
+            "imcodes-edge: enrolled anonymously (unclaimed); nodeId={} serverUrl={}",
+            cred.node_id.as_deref().unwrap_or("-"),
+            cred.server_url
+        );
+    }
     let _ = enrollment::resolve_or_backfill_bound_user(&cfg, &mut cred);
     let _ = upgrade::cleanup_stale_deleted_upgrade_artifacts(
         cfg.binary_path.as_deref().unwrap_or(&current_exe),
@@ -1942,6 +2074,11 @@ async fn main() {
         current_exe.clone(),
         shutdown_rx.clone(),
     );
+    let panel_open_state_dir = if open_local_panel_fallback {
+        Some(cfg.state_dir.clone())
+    } else {
+        None
+    };
     let mut panel_shutdown_rx = shutdown_rx.clone();
     let panel_task = tokio::spawn(async move {
         // Wait until a validated public nodeId is available (matching Node's startLocalManagement
@@ -1982,6 +2119,11 @@ async fn main() {
         {
             Ok(server) => {
                 eprintln!("imcodes-edge: local panel listening on {}", server.url());
+                if let Some(panel_state_dir) = panel_open_state_dir {
+                    tokio::spawn(async move {
+                        let _ = local_panel_window::open_local_panel_cli(&panel_state_dir).await;
+                    });
+                }
                 server
             }
             Err(err) => {
@@ -3457,6 +3599,158 @@ mod tests {
         );
 
         server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_missing_credential_plan_covers_anonymous_interactive_open_panel_and_headless() {
+        assert_eq!(
+            resolve_runtime_missing_credential_plan(false, false, false, true, false, None),
+            RuntimeMissingCredentialPlan::AnonymousEnroll {
+                server_url: DEFAULT_ANONYMOUS_SERVER_URL.to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_runtime_missing_credential_plan(
+                false,
+                true,
+                true,
+                false,
+                false,
+                Some("https://custom.im.codes"),
+            ),
+            RuntimeMissingCredentialPlan::AnonymousEnroll {
+                server_url: "https://custom.im.codes".to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_runtime_missing_credential_plan(false, false, false, false, true, None),
+            RuntimeMissingCredentialPlan::AnonymousEnroll {
+                server_url: DEFAULT_ANONYMOUS_SERVER_URL.to_string(),
+            }
+        );
+        assert_eq!(
+            resolve_runtime_missing_credential_plan(false, false, true, false, false, None),
+            RuntimeMissingCredentialPlan::FailMissingCredential
+        );
+        assert_eq!(
+            resolve_runtime_missing_credential_plan(false, false, true, true, false, None),
+            RuntimeMissingCredentialPlan::FailMissingCredential
+        );
+        assert_eq!(
+            resolve_runtime_missing_credential_plan(true, true, false, true, true, None),
+            RuntimeMissingCredentialPlan::FailMissingCredential
+        );
+    }
+
+    #[test]
+    fn open_local_panel_fallback_decides_cleanly_for_no_panel_and_preserves_existing_cred() {
+        use local_panel_window::LocalPanelWindowReason;
+        assert!(should_fallback_open_local_panel_to_runtime(
+            LocalPanelWindowReason::NoPanel,
+            false,
+            false,
+            false,
+        ));
+        assert!(should_fallback_open_local_panel_to_runtime(
+            LocalPanelWindowReason::NoPanel,
+            false,
+            true,
+            true,
+        ));
+        assert!(!should_fallback_open_local_panel_to_runtime(
+            LocalPanelWindowReason::NoPanel,
+            true,
+            false,
+            false,
+        ));
+        assert!(!should_fallback_open_local_panel_to_runtime(
+            LocalPanelWindowReason::NoPanel,
+            false,
+            false,
+            true,
+        ));
+        assert!(!should_fallback_open_local_panel_to_runtime(
+            LocalPanelWindowReason::FocusedExisting,
+            false,
+            true,
+            false,
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_runtime_credential_with_enrolls_anonymously_and_preserves_existing_credential() {
+        let dir = std::env::temp_dir().join(format!("imcodes_rt_anon_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cred_path = default_credential_path(&dir);
+
+        // 1. Headless without --anonymous fails without triggering anonymous enroll.
+        let headless_err = resolve_runtime_credential_with(
+            &cred_path,
+            false,
+            true,
+            false,
+            false,
+            None,
+            |_| async { panic!("headless must not call anonymous enroll") },
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert!(headless_err.contains("credential error at"));
+        assert!(!cred_path.exists());
+
+        // 2. Interactive / --anonymous / --open-local-panel missing credential enrolls anonymously & persists.
+        let cfg = EdgeConfig {
+            credential_path: cred_path.clone(),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let (enrolled, did_enroll) = resolve_runtime_credential_with(
+            &cred_path,
+            true,
+            false,
+            false,
+            false,
+            Some("https://anon.example.com"),
+            |origin| async move {
+                assert_eq!(origin, "https://anon.example.com");
+                let mut c = sample_cred();
+                c.server_url = origin;
+                c.claim_state = Some("unclaimed".to_string());
+                Ok(c)
+            },
+            |cred| persist_credential_and_identity(&cfg, cred),
+        )
+        .await
+        .unwrap();
+        assert!(did_enroll);
+        assert!(enrolled.is_unclaimed());
+        assert!(cred_path.is_file());
+
+        // 3. Existing credential is always preserved even if --anonymous or --open-local-panel is passed.
+        let mut claimed = sample_cred();
+        claimed.server_id = "srv_existing_claimed".to_string();
+        claimed.claim_state = Some("claimed".to_string());
+        persist_credential_and_identity(&cfg, &claimed).unwrap();
+        let (loaded, did_enroll_existing) = resolve_runtime_credential_with(
+            &cred_path,
+            true,
+            false,
+            true,
+            true,
+            Some("https://should-not-use.example.com"),
+            |_| async { panic!("existing credential must never be overwritten") },
+            |_| panic!("existing credential must not be re-persisted"),
+        )
+        .await
+        .unwrap();
+        assert!(!did_enroll_existing);
+        assert_eq!(loaded.server_id, "srv_existing_claimed");
+        assert!(!loaded.is_unclaimed());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
