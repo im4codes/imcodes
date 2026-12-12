@@ -1168,7 +1168,9 @@ const WINDOWS_CMD_BOOTSTRAP_ENV: &str = "IMCODES_EDGE_CMD";
 fn build_windows_cmd_bootstrap_raw_arg() -> String {
     let chcp = crate::user_context::trusted_windows_chcp_path();
     let cmd = crate::user_context::trusted_windows_cmd_path();
-    format!(r#""{chcp}" 65001 >nul 2>&1 & "{cmd}" /d /s /c "!IMCODES_EDGE_CMD!""#)
+    // Wrap the entire compound command in one explicit outer quote pair for `cmd.exe /d /v:on /s /c`
+    // so `/s` strips only the outer pair and leaves inner path quotes intact.
+    format!(r#"" "{chcp}" 65001 >nul 2>&1 & "{cmd}" /d /s /c "!IMCODES_EDGE_CMD!" ""#)
 }
 
 #[cfg(unix)]
@@ -1428,7 +1430,7 @@ fn build_shell_command_with_user(
                     return Err("invalid_command".to_string());
                 }
                 let mut c = Command::new(crate::user_context::trusted_windows_cmd_path());
-                c.args(["/d", "/v:on", "/c"]);
+                c.args(["/d", "/v:on", "/s", "/c"]);
                 c.raw_arg(build_windows_cmd_bootstrap_raw_arg());
                 c.env(WINDOWS_CMD_BOOTSTRAP_ENV, command);
                 c.creation_flags(CREATE_NO_WINDOW);
@@ -3063,10 +3065,18 @@ mod tests {
 
         assert_eq!(WINDOWS_CMD_BOOTSTRAP_ENV, "IMCODES_EDGE_CMD");
         let raw_arg = build_windows_cmd_bootstrap_raw_arg();
-        assert!(raw_arg.contains(&crate::user_context::trusted_windows_chcp_path()));
-        assert!(raw_arg.contains(&crate::user_context::trusted_windows_cmd_path()));
-        assert!(raw_arg.contains(r#"65001 >nul 2>&1"#));
-        assert!(raw_arg.contains(r#"/d /s /c "!IMCODES_EDGE_CMD!""#));
+        assert!(raw_arg.starts_with('"') && raw_arg.ends_with('"'));
+        let stripped = raw_arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .expect("outer quote pair")
+            .trim();
+        let expected_inner = format!(
+            r#""{}" 65001 >nul 2>&1 & "{}" /d /s /c "!IMCODES_EDGE_CMD!""#,
+            crate::user_context::trusted_windows_chcp_path(),
+            crate::user_context::trusted_windows_cmd_path()
+        );
+        assert_eq!(stripped, expected_inner);
         assert_eq!(
             build_shell_command(default_shell(), "echo ok\0bad", None).unwrap_err(),
             "invalid_command"
@@ -4225,6 +4235,7 @@ mod tests {
             vec![
                 "/d".to_string(),
                 "/v:on".to_string(),
+                "/s".to_string(),
                 "/c".to_string(),
                 build_windows_cmd_bootstrap_raw_arg()
             ]
@@ -4261,6 +4272,41 @@ mod tests {
             .last()
             .unwrap()
             .contains("$global:LASTEXITCODE = 0;"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_executes_quoted_args_with_spaces_and_exit_code() {
+        let worker = MachineExecWorker::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_auth_tx, auth_rx) = watch::channel(true);
+        worker
+            .dispatch(
+                json!({
+                    "type": "machine.exec",
+                    "correlationId": "corr-win-cmd-quotes",
+                    "shell": "cmd",
+                    "command": "echo \"hello world\" & exit /b 7",
+                    "timeoutMs": 10_000
+                }),
+                tx,
+                auth_rx,
+            )
+            .await;
+
+        let mut final_msg = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            if msg["type"] == "machine.exec_result" {
+                final_msg = Some(msg);
+                break;
+            }
+        }
+        let res = final_msg.expect("cmd exec_result timeout");
+        assert_eq!(res["ok"], true, "res={res:?}");
+        assert_eq!(res["exitCode"], 7, "res={res:?}");
+        let stdout = res["stdout"].as_str().unwrap_or("");
+        assert!(stdout.contains("\"hello world\""), "stdout={stdout:?}");
     }
 
     #[cfg(unix)]
