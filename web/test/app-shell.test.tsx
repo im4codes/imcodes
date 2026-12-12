@@ -245,6 +245,8 @@ vi.mock('../src/api.js', () => {
       apiConfigState.baseUrl = (baseUrl || 'http://localhost').replace(/\/$/, '');
     }),
     configureExpectedUserId: vi.fn(),
+    getExpectedUserId: vi.fn(() => null),
+    subscribeAuthIdentityChange: vi.fn(() => () => {}),
     configureApiKey: (...args: unknown[]) => configureApiKeyMock(...args),
     discoverSharedEntries: (...args: unknown[]) => discoverSharedEntriesMock(...args),
     fetchMe: (...args: unknown[]) => fetchMeMock(...args),
