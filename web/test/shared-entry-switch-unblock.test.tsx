@@ -683,6 +683,12 @@ describe('shared entry open bounded timeout & cancellation (api contract)', () =
     let telemetryPaused = false;
     let releaseTelemetry!: (val: { bundle: { id: string; version: string } }) => void;
 
+    vi.stubGlobal('Capacitor', { getPlatform: () => 'ios' });
+    vi.doMock('@capacitor/app', () => ({
+      App: {
+        getInfo: async () => ({ version: '1.0.0' }),
+      },
+    }));
     vi.doMock('@capgo/capacitor-updater', () => ({
       CapacitorUpdater: {
         current: () => {
@@ -752,6 +758,7 @@ describe('shared entry open bounded timeout & cancellation (api contract)', () =
       expect(newSwitchFetchCalls).toBe(1);
     } finally {
       releaseTelemetry?.({ bundle: { id: 'builtin', version: '0.0.0' } });
+      vi.doUnmock('@capacitor/app');
       vi.doUnmock('@capgo/capacitor-updater');
       vi.unstubAllGlobals();
     }
