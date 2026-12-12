@@ -158,26 +158,49 @@ var brandProductFAQURL = '';
 		};
 
 		// On phone (<768px) classic-tablet mode, Collabora may hide or omit the hamburger label inside #toolbar-hamburger.
-		// Ensure a single crisp toggle label bound to #main-menu-state lives inside #toolbar-hamburger and closes on outside tap.
-		var ensurePhoneMenuHamburger = function() {
+		// Sync a dedicated proxy label inside #toolbar-hamburger reactively across the 767px/768px breakpoint without moving nav.main-nav's own button.
+		var isNarrowPhoneViewport = function() {
+			try {
+				if (typeof window.matchMedia === 'function') {
+					var mql = window.matchMedia('(max-width: 767px)');
+					if (mql && typeof mql.matches === 'boolean') return mql.matches;
+				}
+			} catch (e) {
+				// ignore
+			}
+			try {
+				var vw = Number(window.innerWidth) || (document.documentElement && Number(document.documentElement.clientWidth)) || 0;
+				return vw > 0 && vw <= 767;
+			} catch (e) {
+				return false;
+			}
+		};
+
+		var syncPhoneMenuHamburger = function() {
 			try {
 				if (typeof document === 'undefined' || !document.getElementById) return;
-				var vw = Number(window.innerWidth) || (document.documentElement && Number(document.documentElement.clientWidth)) || 0;
-				if (vw > 767) return;
 				var menuState = document.getElementById('main-menu-state');
 				var hamburgerHost = document.getElementById('toolbar-hamburger');
+				if (!isNarrowPhoneViewport()) {
+					if (hamburgerHost && typeof hamburgerHost.querySelectorAll === 'function') {
+						var injected = hamburgerHost.querySelectorAll('.imcodes-mobile-menu-btn');
+						for (var hi = 0; hi < injected.length; hi++) {
+							var node = injected[hi];
+							if (node && typeof node.remove === 'function') {
+								node.remove();
+							} else if (node && node.parentNode && typeof node.parentNode.removeChild === 'function') {
+								node.parentNode.removeChild(node);
+							}
+						}
+					}
+					if (menuState && menuState.checked) menuState.checked = false;
+					return;
+				}
 				if (!menuState || !hamburgerHost) return;
 				var existing = typeof hamburgerHost.querySelector === 'function'
 					? hamburgerHost.querySelector('.main-menu-btn, #main-menu-btn')
 					: null;
 				if (existing) return;
-				var navBtn = typeof document.querySelector === 'function'
-					? document.querySelector('nav.main-nav .main-menu-btn[for="main-menu-state"], nav.main-nav #main-menu-btn')
-					: null;
-				if (navBtn && typeof hamburgerHost.appendChild === 'function') {
-					hamburgerHost.appendChild(navBtn);
-					return;
-				}
 				if (typeof document.createElement === 'function' && typeof hamburgerHost.appendChild === 'function') {
 					var label = document.createElement('label');
 					label.className = 'main-menu-btn imcodes-mobile-menu-btn';
@@ -194,10 +217,29 @@ var brandProductFAQURL = '';
 			}
 		};
 
+		if (typeof window.matchMedia === 'function') {
+			try {
+				var phoneMenuMql = window.matchMedia('(max-width: 767px)');
+				if (phoneMenuMql) {
+					if (typeof phoneMenuMql.addEventListener === 'function') {
+						phoneMenuMql.addEventListener('change', syncPhoneMenuHamburger);
+					} else if (typeof phoneMenuMql.addListener === 'function') {
+						phoneMenuMql.addListener(syncPhoneMenuHamburger);
+					}
+				}
+			} catch (e) {
+				// ignore
+			}
+		}
+		if (typeof window.addEventListener === 'function') {
+			window.addEventListener('resize', syncPhoneMenuHamburger);
+		}
+
 		if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-			document.addEventListener('DOMContentLoaded', ensurePhoneMenuHamburger);
+			document.addEventListener('DOMContentLoaded', syncPhoneMenuHamburger);
 			document.addEventListener('click', function(ev) {
 				try {
+					if (!isNarrowPhoneViewport()) return;
 					var menuState = typeof document.getElementById === 'function' ? document.getElementById('main-menu-state') : null;
 					if (!menuState || !menuState.checked) return;
 					var target = ev && ev.target;
@@ -210,8 +252,8 @@ var brandProductFAQURL = '';
 					// ignore
 				}
 			}, true);
-			setTimeout(ensurePhoneMenuHamburger, 0);
-			setTimeout(ensurePhoneMenuHamburger, 400);
+			setTimeout(syncPhoneMenuHamburger, 0);
+			setTimeout(syncPhoneMenuHamburger, 400);
 		}
 
 		var autoEditCompleted = false;
@@ -234,7 +276,7 @@ var brandProductFAQURL = '';
 			if (permHint === 'edit') {
 				autoEditCompleted = true;
 				setMobileReadOnlyClass(false);
-				ensurePhoneMenuHamburger();
+				syncPhoneMenuHamburger();
 				return;
 			}
 			if (permHint === 'readonly' || permHint === 'view') {
@@ -259,7 +301,7 @@ var brandProductFAQURL = '';
 					: mapObj._permission === 'readonly';
 				if (!isCurrentlyReadonly) {
 					setMobileReadOnlyClass(false);
-					ensurePhoneMenuHamburger();
+					syncPhoneMenuHamburger();
 				} else if (!isWaitingAutoEditTransition()) {
 					setMobileReadOnlyClass(true);
 				}

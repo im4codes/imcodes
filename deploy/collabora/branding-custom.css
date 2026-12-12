@@ -381,3 +381,9 @@
 		display: none !important;
 	}
 }
+
+@media (min-width: 768px) {
+	#toolbar-hamburger .imcodes-mobile-menu-btn {
+		display: none !important;
+	}
+}

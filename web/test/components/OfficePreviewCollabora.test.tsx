@@ -1308,26 +1308,34 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     expect(phoneCss).toContain('.main-menu-btn-icon');
     expect(phoneCss).toContain('html.imcodes-collabora-mobile.imcodes-collabora-readonly #main-menu');
 
-    // 2. branding-custom.js moves/creates .main-menu-btn inside #toolbar-hamburger on <=767px and dismisses menu on outside click
-    const setupDom = (innerWidth: number) => {
+    // 2. branding-custom.js reactively syncs proxy .imcodes-mobile-menu-btn across 767px/768px resizes without stealing nav.main-nav button
+    const setupDom = (initialWidth: number) => {
       const docListeners = new Map<string, Array<(ev: unknown) => void>>();
-      const navChildren: Array<{ tagName: string; id: string; className: string; attrs: Record<string, string>; removed: boolean }> = [];
-      const hamburgerChildren: Array<unknown> = [];
+      const winListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const mqlListeners: Array<() => void> = [];
+      let currentWidth = initialWidth;
+      const hamburgerChildren: Array<{ className: string; remove: () => void }> = [];
       const menuState = { id: 'main-menu-state', checked: false, closest: () => null };
       const navBtn = {
         tagName: 'LABEL',
         id: 'main-menu-btn',
         className: 'main-menu-btn',
         attrs: { for: 'main-menu-state' },
-        removed: false,
         closest: () => null,
       };
-      navChildren.push(navBtn);
       const hamburgerHost = {
         id: 'toolbar-hamburger',
         children: hamburgerChildren,
         querySelector: () => hamburgerChildren[0] ?? null,
-        appendChild: (el: unknown) => {
+        querySelectorAll: (sel: string) =>
+          sel.includes('imcodes-mobile-menu-btn')
+            ? hamburgerChildren.filter((c) => c.className.includes('imcodes-mobile-menu-btn'))
+            : [],
+        appendChild: (el: { className: string; remove: () => void }) => {
+          el.remove = () => {
+            const idx = hamburgerChildren.indexOf(el);
+            if (idx >= 0) hamburgerChildren.splice(idx, 1);
+          };
           hamburgerChildren.push(el);
           return el;
         },
@@ -1346,6 +1354,7 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
           className: '',
           attrs: {} as Record<string, string>,
           children: [] as unknown[],
+          remove: () => {},
           setAttribute(k: string, v: string) { this.attrs[k] = v; },
           appendChild(c: unknown) { this.children.push(c); return c; },
         }),
@@ -1355,18 +1364,28 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
           docListeners.set(name, list);
         },
         documentElement: {
-          clientWidth: innerWidth,
+          get clientWidth() { return currentWidth; },
           classList: { add: () => {}, remove: () => {}, contains: () => false },
         },
       };
       const fakeWin: Record<string, unknown> = {
         location: { search: '?WOPISrc=test&imcodes_mobile=1', origin: 'https://im.example.com', href: 'https://im.example.com/collabora/browser/abc/cool.html' },
-        innerWidth,
-        screen: { width: innerWidth },
-        L: { Browser: { mobile: innerWidth <= 768 } },
+        get innerWidth() { return currentWidth; },
+        screen: { width: initialWidth },
+        L: { Browser: { mobile: true } },
         mode: { isSmallScreenDevice: () => false, isTablet: () => true, getDeviceFormFactor: () => 'tablet' },
         prefs: { _localStorageCache: {} },
-        addEventListener: () => {},
+        matchMedia: (q: string) => ({
+          get matches() { return q.includes('max-width: 767px') ? currentWidth <= 767 : false; },
+          media: q,
+          addEventListener: (_: string, fn: () => void) => { mqlListeners.push(fn); },
+          removeEventListener: () => {},
+        }),
+        addEventListener: (name: string, fn: (ev: unknown) => void) => {
+          const list = winListeners.get(name) ?? [];
+          list.push(fn);
+          winListeners.set(name, list);
+        },
       };
       vm.runInNewContext(brandingJs, {
         window: fakeWin,
@@ -1379,20 +1398,40 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
         setInterval: () => 1,
         clearInterval: () => {},
       });
-      return { hamburgerChildren, menuState, docListeners };
+      const resizeTo = (nextW: number) => {
+        currentWidth = nextW;
+        for (const fn of mqlListeners) fn();
+        for (const fn of winListeners.get('resize') ?? []) fn({});
+      };
+      return { hamburgerChildren, menuState, docListeners, resizeTo };
     };
 
-    // Phone 390px -> places .main-menu-btn inside #toolbar-hamburger and closes open menu on outside tap
-    const phone = setupDom(390);
-    expect(phone.hamburgerChildren.length).toBe(1);
-    phone.menuState.checked = true;
-    for (const fn of phone.docListeners.get('click') ?? []) {
+    // Same initialized session crossing 768 -> 390 -> 768 -> 390 updates proxy hamburger & preserves nav button
+    const session = setupDom(768);
+    expect(session.hamburgerChildren.length).toBe(0);
+
+    // Wide -> narrow after load installs proxy toggle and closes on outside tap
+    session.resizeTo(390);
+    expect(session.hamburgerChildren.length).toBe(1);
+    session.menuState.checked = true;
+    for (const fn of session.docListeners.get('click') ?? []) {
       fn({ target: { id: 'document-canvas', closest: () => null } });
     }
-    expect(phone.menuState.checked).toBe(false);
+    expect(session.menuState.checked).toBe(false);
 
-    // iPad 768px -> does NOT move .main-menu-btn into #toolbar-hamburger (classic tablet menubar preserved)
-    const tablet = setupDom(768);
-    expect(tablet.hamburgerChildren.length).toBe(0);
+    // Narrow -> wide removes proxy toggle, resets open state, and ignores outside clicks at >=768px
+    session.menuState.checked = true;
+    session.resizeTo(768);
+    expect(session.hamburgerChildren.length).toBe(0);
+    expect(session.menuState.checked).toBe(false);
+    session.menuState.checked = true;
+    for (const fn of session.docListeners.get('click') ?? []) {
+      fn({ target: { id: 'document-canvas', closest: () => null } });
+    }
+    expect(session.menuState.checked).toBe(true);
+
+    // Wide -> narrow again re-installs proxy toggle cleanly
+    session.resizeTo(390);
+    expect(session.hamburgerChildren.length).toBe(1);
   });
 });
