@@ -37,12 +37,6 @@ import {
 } from '../../src/daemon/session-file-read-grants.js';
 import * as sessionStore from '../../src/store/session-store.js';
 
-const flushAsync = async () => {
-  for (let i = 0; i < 6; i += 1) {
-    await new Promise<void>((r) => setTimeout(r, 15));
-  }
-};
-
 function makeParticipantActor(origin: 'shared-tab' | 'shared-server'): SharedActorEnvelope {
   return {
     actorUserId: 'usr-guest',
@@ -127,6 +121,27 @@ describe('daemon file API participant privacy guard', () => {
       sendBinary: vi.fn(),
     };
   });
+
+  async function waitForSent(expected: {
+    requestIds?: readonly string[];
+    uploadIds?: readonly string[];
+    downloadIds?: readonly string[];
+  }): Promise<void> {
+    const requestIds = expected.requestIds ?? [];
+    const uploadIds = expected.uploadIds ?? [];
+    const downloadIds = expected.downloadIds ?? [];
+    await vi.waitFor(() => {
+      for (const id of requestIds) {
+        expect(sent.some((m) => m.requestId === id)).toBe(true);
+      }
+      for (const id of uploadIds) {
+        expect(sent.some((m) => m.uploadId === id)).toBe(true);
+      }
+      for (const id of downloadIds) {
+        expect(sent.some((m) => m.downloadId === id)).toBe(true);
+      }
+    }, { timeout: 5000, interval: 10 });
+  }
 
   afterEach(async () => {
     vi.restoreAllMocks();
@@ -359,7 +374,11 @@ describe('daemon file API participant privacy guard', () => {
       path: path.join(projectDir, 'cert.pem'),
     }, serverLink as never);
 
-    await flushAsync();
+    await waitForSent({
+      requestIds: ['write-priv', 'mkdir-priv', 'rename-priv', 'delete-priv', 'read-owner-cert'],
+      uploadIds: ['upload-priv'],
+      downloadIds: ['dl-priv'],
+    });
 
     expect(sent.find((m) => m.requestId === 'write-priv')).toMatchObject({
       type: 'fs.write_response',
@@ -445,7 +464,9 @@ describe('daemon file API participant privacy guard', () => {
       sharedActor,
     }, serverLink as never);
 
-    await flushAsync();
+    await waitForSent({
+      requestIds: ['del-symlink-dir', 'ren-npmrc-dir', 'del-npmrc-dir-participant', 'del-clean-file'],
+    });
 
     expect(sent.find((m) => m.requestId === 'del-symlink-dir')).toMatchObject({
       type: 'fs.delete_response',
@@ -480,7 +501,7 @@ describe('daemon file API participant privacy guard', () => {
       sessionName: 'deck_priv_test',
       path: npmrcDir,
     }, serverLink as never);
-    await flushAsync();
+    await waitForSent({ requestIds: ['del-npmrc-dir-owner'] });
     expect(sent.find((m) => m.requestId === 'del-npmrc-dir-owner')).toMatchObject({
       type: 'fs.delete_response',
       status: 'ok',
@@ -1074,7 +1095,7 @@ describe('daemon file API participant privacy guard', () => {
       sharedActor: tabParticipant,
     }, serverLink as never);
 
-    await flushAsync();
+    await waitForSent({ uploadIds: ['up-dot-npmrc-srv', 'up-fetch-netrc-tab'] });
 
     expect(sent.find((m) => m.uploadId === 'up-dot-npmrc-srv')).toMatchObject({
       type: 'file.upload_error',
@@ -1200,9 +1221,10 @@ describe('daemon file API participant privacy guard', () => {
       allowedRoot: targetFile,
     }, serverLink as never);
 
-    await flushAsync();
+    const blockedUploadIds = ['fetch-outside-root', 'fetch-wrong-file-target', 'upload-spoof-stage-name'] as const;
+    await waitForSent({ uploadIds: blockedUploadIds });
 
-    for (const id of ['fetch-outside-root', 'fetch-wrong-file-target', 'upload-spoof-stage-name']) {
+    for (const id of blockedUploadIds) {
       expect(sent.find((m) => m.uploadId === id)).toMatchObject({
         type: 'file.upload_error',
         error: FS_READ_ERROR_CODES.FORBIDDEN_PATH,
@@ -1349,9 +1371,7 @@ describe('daemon file API participant privacy guard', () => {
       sharedActor: serverParticipant,
     }, serverLink as never);
 
-    await flushAsync();
-
-    for (const id of [
+    const blockedRequestIds = [
       'unconfined-read-imcodes',
       'unconfined-read-key',
       'unconfined-read-aws',
@@ -1366,7 +1386,13 @@ describe('daemon file API participant privacy guard', () => {
       'unconfined-git-diff-imcodes',
       'unconfined-rename-aws',
       'unconfined-delete-imcodes',
-    ]) {
+    ] as const;
+
+    await waitForSent({
+      requestIds: [...blockedRequestIds, 'unconfined-read-safe', 'unconfined-mkdir-safe', 'unconfined-write-safe'],
+    });
+
+    for (const id of blockedRequestIds) {
       expect(sent.find((m) => m.requestId === id)).toMatchObject({
         status: 'error',
         error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
@@ -1507,9 +1533,10 @@ describe('daemon file API participant privacy guard', () => {
       sharedActor: makeParticipantActor('shared-server'),
     }, serverLink as never);
 
-    await flushAsync();
+    const blockedRenameIds = ['ren-nested-cwd-tab', 'ren-nested-cwd-allowed-root', 'ren-nested-cwd-projected-config'] as const;
+    await waitForSent({ requestIds: blockedRenameIds });
 
-    for (const id of ['ren-nested-cwd-tab', 'ren-nested-cwd-allowed-root', 'ren-nested-cwd-projected-config']) {
+    for (const id of blockedRenameIds) {
       expect(sent.find((m) => m.requestId === id)).toMatchObject({
         type: 'fs.rename_response',
         status: 'error',
@@ -1675,10 +1702,31 @@ describe('daemon file API participant privacy guard', () => {
       sharedActor: serverParticipant,
     }, serverLink as never);
 
-    await flushAsync();
+    const blockedAliasUploadIds = ['rel-upload-into-alias', 'rel-fetch-into-alias'] as const;
+    const blockedAliasRequestIds = [
+      'rel-ls-alias',
+      'rel-git-status-alias',
+      'rel-git-diff-alias',
+      'rel-mkdir-alias',
+      'rel-write-alias',
+      'rel-rename-from-alias',
+      'rel-rename-into-alias',
+      'rel-delete-upload-file',
+      'rel-delete-wrapper-with-alias',
+    ] as const;
+
+    await waitForSent({
+      uploadIds: blockedAliasUploadIds,
+      requestIds: [
+        'rel-search-alias',
+        ...blockedAliasRequestIds,
+        'rel-ls-parent-filters-alias',
+        'rel-read-registered-ok',
+      ],
+    });
 
     expect(fetchSpy).not.toHaveBeenCalled();
-    for (const id of ['rel-upload-into-alias', 'rel-fetch-into-alias']) {
+    for (const id of blockedAliasUploadIds) {
       expect(sent.find((m) => m.uploadId === id)).toMatchObject({
         type: 'file.upload_error',
         error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
@@ -1689,17 +1737,7 @@ describe('daemon file API participant privacy guard', () => {
       results: [],
       error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
     });
-    for (const id of [
-      'rel-ls-alias',
-      'rel-git-status-alias',
-      'rel-git-diff-alias',
-      'rel-mkdir-alias',
-      'rel-write-alias',
-      'rel-rename-from-alias',
-      'rel-rename-into-alias',
-      'rel-delete-upload-file',
-      'rel-delete-wrapper-with-alias',
-    ]) {
+    for (const id of blockedAliasRequestIds) {
       expect(sent.find((m) => m.requestId === id)).toMatchObject({
         status: 'error',
         error: FS_GENERIC_ERROR_CODES.SENSITIVE_PATH_FORBIDDEN,
@@ -1770,7 +1808,9 @@ describe('daemon file API participant privacy guard', () => {
       sharedActor: serverParticipant,
     }, serverLink as never);
 
-    await flushAsync();
+    await waitForSent({
+      requestIds: ['phys-wrapper-delete', 'phys-wrapper-rename', 'phys-wrapper-search', 'phys-wrapper-ls'],
+    });
 
     expect(sent.find((m) => m.requestId === 'phys-wrapper-delete')).toMatchObject({
       type: 'fs.delete_response',
