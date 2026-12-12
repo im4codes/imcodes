@@ -125,7 +125,7 @@ fn is_non_daemon_cmdline(args: &[String]) -> bool {
         return true;
     }
     for (idx, arg) in args.iter().enumerate() {
-        if idx == 1 && arg == "install" {
+        if idx == 1 && matches!(arg.as_str(), "install" | "setup-qr" | "port-forward") {
             return true;
         }
         if matches!(
@@ -981,6 +981,91 @@ pub fn acquire_daemon_instance_lock(
         cleanup_stale_linux_siblings_after_lock(cfg, current_exe);
     }
 
+    Ok(InstanceLockHandle {
+        inner: Arc::new(Mutex::new(Some(guard))),
+    })
+}
+
+/// Acquires an OS-level exclusive lock protecting first-time credential enrollment and updates
+/// for `cred_path` so concurrent `imcodes-edge` / `setup-qr` / `install --anonymous` launches
+/// cannot register duplicate identities or overwrite each other.
+pub async fn acquire_credential_enroll_lock(cred_path: &Path) -> Result<InstanceLockGuard, String> {
+    acquire_credential_enroll_lock_with_timeout(cred_path, Duration::from_secs(30)).await
+}
+
+pub async fn acquire_credential_enroll_lock_with_timeout(
+    cred_path: &Path,
+    timeout: Duration,
+) -> Result<InstanceLockGuard, String> {
+    let lock_dir = cred_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(lock_dir).map_err(|e| format!("create_enroll_lock_dir:{e}"))?;
+    let cred_name = cred_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("credential.json");
+    let lock_path = lock_dir.join(format!(".{cred_name}.enroll.lock"));
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match InstanceLockGuard::try_acquire_os(&lock_path) {
+            Ok(guard) => return Ok(guard),
+            Err(AcquireLockOutcome::WouldBlock) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "credential_enroll_lock_timeout:{}",
+                        lock_path.display()
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(AcquireLockOutcome::Error(err)) => return Err(err),
+            Err(AcquireLockOutcome::Acquired) => {
+                return Err("unexpected_enroll_lock_outcome".to_string());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn try_acquire_test_instance_lock_handle(
+    state_dir: &Path,
+    retry_window: Duration,
+) -> Result<InstanceLockHandle, InstanceLockConflict> {
+    fs::create_dir_all(state_dir).map_err(|err| InstanceLockConflict {
+        holder: None,
+        error: Some(format!("create_state_dir:{err}")),
+    })?;
+    let lock_path = state_dir.join(EDGE_DAEMON_LOCK_FILE);
+    let self_pid = std::process::id();
+    let mut acquired_guard: Option<InstanceLockGuard> = None;
+    acquire_lock_loop_with(
+        self_pid,
+        Path::new("imcodes-edge"),
+        retry_window,
+        Duration::from_millis(10),
+        || match InstanceLockGuard::try_acquire_os(&lock_path) {
+            Ok(g) => {
+                acquired_guard = Some(g);
+                AcquireLockOutcome::Acquired
+            }
+            Err(outcome) => outcome,
+        },
+        || read_instance_lock_record(&lock_path),
+        || false,
+        |_| false,
+    )?;
+    let mut guard = acquired_guard.ok_or_else(|| InstanceLockConflict {
+        holder: None,
+        error: Some("missing_os_lock_guard".to_string()),
+    })?;
+    let _ = guard.write_record(&InstanceLockRecord {
+        pid: self_pid,
+        exe: "imcodes-edge".to_string(),
+        started_at: now_epoch_ms(),
+    });
     Ok(InstanceLockHandle {
         inner: Arc::new(Mutex::new(Some(guard))),
     })

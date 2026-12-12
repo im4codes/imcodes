@@ -768,12 +768,21 @@ where
             redeemed_cred = Some(cred);
         }
     } else if anonymous_server_url.is_some() && !cfg.credential_path.exists() {
-        let cred = anon_enroll()
+        let _enroll_lock = instance_lock::acquire_credential_enroll_lock(&cfg.credential_path)
             .await
             .map_err(InstallError::classified)?;
-        persist_cred(&cred)
-            .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
-        redeemed_cred = Some(cred);
+        if cfg.credential_path.exists() {
+            if let Ok(existing) = load_cred() {
+                redeemed_cred = Some(existing);
+            }
+        } else {
+            let cred = anon_enroll()
+                .await
+                .map_err(InstallError::classified)?;
+            persist_cred(&cred)
+                .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
+            redeemed_cred = Some(cred);
+        }
     }
 
     copy_bin()
@@ -1101,16 +1110,12 @@ where
     FOnReady: FnMut(&ControlledNodeCredential, &crate::enrollment::QrAuthCreateResult),
     FStop: std::future::Future<Output = ()>,
 {
-    let mut cred = if cfg.credential_path.exists() {
-        load_credential(&cfg.credential_path)?
-    } else {
-        let mut enrolled = anonymous_enroll(server_url, None, None, None).await?;
-        if enrolled.bound_user.is_none() {
-            enrolled.bound_user = enrollment::resolve_binding_user_for_enrollment();
-        }
-        persist_credential_and_identity(cfg, &enrolled)?;
-        enrolled
-    };
+    let (mut cred, _) = ensure_anonymous_or_load_credential_with(
+        &cfg.credential_path,
+        || anonymous_enroll(server_url, None, None, None),
+        |enrolled| persist_credential_and_identity(cfg, enrolled),
+    )
+    .await?;
 
     if !cred.is_unclaimed() {
         return Ok(SetupQrOutcome::AlreadyClaimed {
@@ -1139,6 +1144,15 @@ where
         match poll.status.as_str() {
             "pending" => continue,
             "confirmed" => {
+                let _enroll_lock =
+                    instance_lock::acquire_credential_enroll_lock(&cfg.credential_path).await?;
+                if cfg.credential_path.exists() {
+                    if let Ok(latest) = load_credential(&cfg.credential_path) {
+                        if latest.server_id == cred.server_id {
+                            cred = latest;
+                        }
+                    }
+                }
                 cred.claim_state = Some("claimed".to_string());
                 persist_credential_and_identity(cfg, &cred)?;
                 return Ok(SetupQrOutcome::Claimed {
@@ -1408,6 +1422,38 @@ pub fn should_fallback_open_local_panel_to_runtime(
         && (!explicit_headless || explicit_anonymous)
 }
 
+async fn ensure_anonymous_or_load_credential_with<FAnon, FutAnon, FPersist>(
+    cred_path: &Path,
+    anon_enroll: FAnon,
+    persist_cred: FPersist,
+) -> Result<(ControlledNodeCredential, bool), String>
+where
+    FAnon: FnOnce() -> FutAnon,
+    FutAnon: Future<Output = Result<ControlledNodeCredential, String>>,
+    FPersist: FnOnce(&ControlledNodeCredential) -> Result<(), String>,
+{
+    if cred_path.exists() {
+        return load_credential(cred_path)
+            .map(|c| (c, false))
+            .map_err(|e| format!("credential error at {}: {e}", cred_path.display()));
+    }
+    let _enroll_lock = instance_lock::acquire_credential_enroll_lock(cred_path).await?;
+    if cred_path.exists() {
+        return load_credential(cred_path)
+            .map(|c| (c, false))
+            .map_err(|e| format!("credential error at {}: {e}", cred_path.display()));
+    }
+    let mut cred = anon_enroll()
+        .await
+        .map_err(|e| format!("anonymous enrollment failed: {e}"))?;
+    if cred.bound_user.is_none() {
+        cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
+    }
+    persist_cred(&cred)
+        .map_err(|e| format!("failed to persist credential: {e}"))?;
+    Ok((cred, true))
+}
+
 async fn resolve_runtime_credential_with<FAnon, FutAnon, FPersist>(
     cred_path: &Path,
     explicit_anonymous: bool,
@@ -1439,15 +1485,12 @@ where
         RuntimeMissingCredentialPlan::AnonymousEnroll {
             server_url: anon_origin,
         } => {
-            let mut cred = anon_enroll(anon_origin)
-                .await
-                .map_err(|e| format!("anonymous enrollment failed: {e}"))?;
-            if cred.bound_user.is_none() {
-                cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
-            }
-            persist_cred(&cred)
-                .map_err(|e| format!("failed to persist credential: {e}"))?;
-            Ok((cred, true))
+            ensure_anonymous_or_load_credential_with(
+                cred_path,
+                || anon_enroll(anon_origin),
+                persist_cred,
+            )
+            .await
         }
         RuntimeMissingCredentialPlan::FailMissingCredential => {
             let err = load_credential(cred_path)
@@ -1457,6 +1500,70 @@ where
             Err(format!("credential error at {}: {err}", cred_path.display()))
         }
     }
+}
+
+/// Acquires the daemon single-instance lock BEFORE checking/enrolling credentials so concurrent
+/// first-time launches on the same `state_dir` cannot register duplicate anonymous identities
+/// or leave the running daemon and on-disk credential diverged.
+#[allow(clippy::too_many_arguments)]
+async fn bootstrap_runtime_lock_and_credential_with<FLock, FAnon, FutAnon, FPersist>(
+    cfg: &EdgeConfig,
+    is_upgrade_probe: bool,
+    is_superseded: bool,
+    explicit_anonymous: bool,
+    explicit_headless: bool,
+    interactive_tty: bool,
+    open_local_panel_fallback: bool,
+    server_url: Option<&str>,
+    acquire_lock: FLock,
+    anon_enroll: FAnon,
+    persist_cred: FPersist,
+) -> Result<
+    Option<(
+        Option<instance_lock::InstanceLockHandle>,
+        ControlledNodeCredential,
+        bool,
+    )>,
+    String,
+>
+where
+    FLock: FnOnce() -> Result<instance_lock::InstanceLockHandle, instance_lock::InstanceLockConflict>,
+    FAnon: FnOnce(String) -> FutAnon,
+    FutAnon: Future<Output = Result<ControlledNodeCredential, String>>,
+    FPersist: FnOnce(&ControlledNodeCredential) -> Result<(), String>,
+{
+    let instance_lock = if !is_upgrade_probe {
+        if is_superseded {
+            return Ok(None);
+        }
+        match acquire_lock() {
+            Ok(handle) => Some(handle),
+            Err(conflict) => {
+                eprintln!(
+                    "imcodes-edge: another active daemon holds lock for {} (pid={:?}); exiting",
+                    cfg.state_dir.display(),
+                    conflict.holder.as_ref().map(|h| h.pid),
+                );
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
+
+    let (cred, enrolled_anonymously) = resolve_runtime_credential_with(
+        &cfg.credential_path,
+        explicit_anonymous,
+        explicit_headless,
+        interactive_tty,
+        open_local_panel_fallback,
+        server_url,
+        anon_enroll,
+        persist_cred,
+    )
+    .await?;
+
+    Ok(Some((instance_lock, cred, enrolled_anonymously)))
 }
 
 #[tokio::main]
@@ -1949,19 +2056,32 @@ async fn main() {
         return;
     }
 
-    let (mut cred, enrolled_anonymously) = match resolve_runtime_credential_with(
-        &cfg.credential_path,
+    let is_superseded = instance_lock::is_superseded_exe_path(&current_exe);
+    let (instance_lock, mut cred, enrolled_anonymously) = match bootstrap_runtime_lock_and_credential_with(
+        &cfg,
+        service::is_upgrade_probe_process(),
+        is_superseded,
         anonymous,
         explicit_headless,
         std::io::stdout().is_terminal(),
         open_local_panel_fallback,
         server_url.as_deref(),
+        || instance_lock::acquire_daemon_instance_lock(&cfg, &current_exe),
         |origin| async move { anonymous_enroll(&origin, None, None, None).await },
         |cred| persist_credential_and_identity(&cfg, cred),
     )
     .await
     {
-        Ok(res) => res,
+        Ok(Some(res)) => res,
+        Ok(None) => {
+            if is_superseded {
+                eprintln!(
+                    "imcodes-edge: refusing to run from superseded executable {}",
+                    current_exe.display()
+                );
+            }
+            std::process::exit(0);
+        }
         Err(msg) => {
             eprintln!("imcodes-edge: {msg}");
             std::process::exit(1);
@@ -1978,29 +2098,6 @@ async fn main() {
     let _ = upgrade::cleanup_stale_deleted_upgrade_artifacts(
         cfg.binary_path.as_deref().unwrap_or(&current_exe),
     );
-
-    let instance_lock = if !service::is_upgrade_probe_process() {
-        if instance_lock::is_superseded_exe_path(&current_exe) {
-            eprintln!(
-                "imcodes-edge: refusing to run from superseded executable {}",
-                current_exe.display()
-            );
-            std::process::exit(0);
-        }
-        match instance_lock::acquire_daemon_instance_lock(&cfg, &current_exe) {
-            Ok(handle) => Some(handle),
-            Err(conflict) => {
-                eprintln!(
-                    "imcodes-edge: another active daemon holds lock for {} (pid={:?}); exiting",
-                    cfg.state_dir.display(),
-                    conflict.holder.as_ref().map(|h| h.pid),
-                );
-                std::process::exit(0);
-            }
-        }
-    } else {
-        None
-    };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_tx = shutdown_tx.clone();
@@ -3750,6 +3847,165 @@ mod tests {
         assert!(!did_enroll_existing);
         assert_eq!(loaded.server_id, "srv_existing_claimed");
         assert!(!loaded.is_unclaimed());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_runtime_first_launch_enrolls_once_and_disk_matches_running_identity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_rt_race_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+
+        let enroll_calls = Arc::new(AtomicUsize::new(0));
+        let entered_enroll = Arc::new(tokio::sync::Notify::new());
+
+        let cfg1 = cfg.clone();
+        let calls1 = Arc::clone(&enroll_calls);
+        let entered1 = Arc::clone(&entered_enroll);
+        let fut1 = async move {
+            bootstrap_runtime_lock_and_credential_with(
+                &cfg1,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                Some("https://anon.example.com"),
+                || {
+                    instance_lock::try_acquire_test_instance_lock_handle(
+                        &cfg1.state_dir,
+                        Duration::from_millis(50),
+                    )
+                },
+                |_origin| async move {
+                    let seq = calls1.fetch_add(1, Ordering::SeqCst) + 1;
+                    entered1.notify_one();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let mut c = sample_cred();
+                    c.server_id = format!("srv_race_{seq}");
+                    c.node_id = Some(format!("400000000{seq}"));
+                    c.claim_state = Some("unclaimed".to_string());
+                    Ok(c)
+                },
+                |cred| persist_credential_and_identity(&cfg1, cred),
+            )
+            .await
+        };
+
+        let cfg2 = cfg.clone();
+        let calls2 = Arc::clone(&enroll_calls);
+        let entered2 = Arc::clone(&entered_enroll);
+        let fut2 = async move {
+            // Start caller 2 right as caller 1 enters network anonymous_enroll (credential still absent!).
+            entered2.notified().await;
+            assert!(!cfg2.credential_path.exists());
+            bootstrap_runtime_lock_and_credential_with(
+                &cfg2,
+                false,
+                false,
+                true,
+                false,
+                false,
+                false,
+                Some("https://anon.example.com"),
+                || {
+                    instance_lock::try_acquire_test_instance_lock_handle(
+                        &cfg2.state_dir,
+                        Duration::from_millis(20),
+                    )
+                },
+                |_origin| async move {
+                    let seq = calls2.fetch_add(1, Ordering::SeqCst) + 1;
+                    let mut c = sample_cred();
+                    c.server_id = format!("srv_race_{seq}");
+                    c.node_id = Some(format!("400000000{seq}"));
+                    c.claim_state = Some("unclaimed".to_string());
+                    Ok(c)
+                },
+                |cred| persist_credential_and_identity(&cfg2, cred),
+            )
+            .await
+        };
+
+        let (res1, res2) = tokio::join!(fut1, fut2);
+        let winner = res1.unwrap().expect("winner must hold lock and enroll");
+        let loser = res2.unwrap();
+        assert!(loser.is_none(), "second concurrent runtime must exit cleanly on lock conflict");
+        assert_eq!(enroll_calls.load(Ordering::SeqCst), 1);
+
+        let disk = load_credential(&cfg.credential_path).unwrap();
+        assert_eq!(disk.server_id, winner.1.server_id);
+        assert_eq!(disk.node_id, winner.1.node_id);
+        assert_eq!(disk.server_id, "srv_race_1");
+        assert!(disk.is_unclaimed());
+
+        drop(winner.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_anonymous_entry_points_share_credential_lock_and_never_overwrite() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_cred_lock_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+
+        let enroll_calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+        let run_entry = |cfg_c: EdgeConfig, calls_c: Arc<AtomicUsize>, bar_c: Arc<tokio::sync::Barrier>| async move {
+            bar_c.wait().await;
+            ensure_anonymous_or_load_credential_with(
+                &cfg_c.credential_path,
+                || async move {
+                    let seq = calls_c.fetch_add(1, Ordering::SeqCst) + 1;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let mut c = sample_cred();
+                    c.server_id = format!("srv_shared_{seq}");
+                    c.node_id = Some(format!("500000000{seq}"));
+                    c.claim_state = Some("unclaimed".to_string());
+                    Ok(c)
+                },
+                |cred| persist_credential_and_identity(&cfg_c, cred),
+            )
+            .await
+        };
+
+        let (a, b) = tokio::join!(
+            run_entry(cfg.clone(), Arc::clone(&enroll_calls), Arc::clone(&barrier)),
+            run_entry(cfg.clone(), Arc::clone(&enroll_calls), Arc::clone(&barrier)),
+        );
+        let (cred_a, enrolled_a) = a.unwrap();
+        let (cred_b, enrolled_b) = b.unwrap();
+
+        assert_eq!(enroll_calls.load(Ordering::SeqCst), 1);
+        assert_ne!(enrolled_a, enrolled_b);
+        assert_eq!(cred_a.server_id, "srv_shared_1");
+        assert_eq!(cred_b.server_id, "srv_shared_1");
+        assert_eq!(cred_a.node_id, cred_b.node_id);
+
+        let disk = load_credential(&cfg.credential_path).unwrap();
+        assert_eq!(disk.server_id, "srv_shared_1");
+        assert_eq!(disk.node_id.as_deref(), Some("5000000001"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
