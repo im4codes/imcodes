@@ -35,56 +35,157 @@ export function clearCollaboraBrandingProxyCacheForTests(): void {
   cachedPreScript = null;
 }
 
+const EXPLICIT_HOST_LABEL_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+const EXPLICIT_IPV4_RE =
+  /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+const EXPLICIT_IPV6_RE = /^\[[0-9A-Fa-f:]+\]$/;
+const SCHEMELESS_HOST_PORT_RE = /^([^/:@?#]+?)(?::(\*|[1-9]\d{0,4}))?$/;
+
+function isSafeExplicitHost(host: string): boolean {
+  if (!host || host.includes('*') || host.length > 253) return false;
+  return EXPLICIT_IPV4_RE.test(host) || EXPLICIT_IPV6_RE.test(host) || EXPLICIT_HOST_LABEL_RE.test(host);
+}
+
+/**
+ * Validate a single upstream CSP frame-ancestors source token.
+ * Accepts only explicit non-wildcard http/https origins or schemeless explicit host[:port|:*] sources;
+ * drops bare schemes (e.g. https:), host wildcards (*, https://*, *.example.com), 'none', and malformed tokens.
+ */
+function normalizeSafeUpstreamAncestorSource(token: string): string | null {
+  const trimmed = token.trim();
+  if (!trimmed || trimmed === '*') return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === "'none'" || lower === "'self'") return null;
+  if (/^['"]/.test(trimmed) || /[\s,;?#]/.test(trimmed)) return null;
+
+  if (trimmed.includes('://')) {
+    if (!/^https?:\/\//i.test(trimmed)) return null;
+    const hasWildcardPort = trimmed.endsWith(':*');
+    const urlToParse = hasWildcardPort ? trimmed.slice(0, -2) : trimmed;
+    let parsed: URL;
+    try {
+      parsed = new URL(urlToParse);
+    } catch {
+      return null;
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (parsed.pathname && parsed.pathname !== '/') return null;
+    if (hasWildcardPort && parsed.port) return null;
+    if (parsed.port === '0') return null;
+    if (parsed.hostname.toLowerCase() === 'localhost' || !isSafeExplicitHost(parsed.hostname)) return null;
+    return hasWildcardPort ? `${parsed.protocol}//${parsed.hostname.toLowerCase()}:*` : parsed.origin;
+  }
+
+  // Bare scheme sources (https:, http:, data:, etc.) or paths/userinfo are unsafe/invalid as host sources
+  if (trimmed.includes('/') || trimmed.includes('@')) return null;
+  const match = SCHEMELESS_HOST_PORT_RE.exec(trimmed);
+  if (!match) return null;
+  const host = match[1] ?? '';
+  const port = match[2];
+  if (host.toLowerCase() === 'localhost' || !isSafeExplicitHost(host)) return null;
+  if (port && port !== '*') {
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
+  }
+  return port ? `${host.toLowerCase()}:${port}` : host.toLowerCase();
+}
+
+function splitCspPolicies(cspHeader: string): string[] {
+  const policies: string[] = [];
+  let current = '';
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < cspHeader.length; i += 1) {
+    const ch = cspHeader[i]!;
+    if ((ch === "'" || ch === '"') && cspHeader[i - 1] !== '\\') {
+      quote = quote === ch ? null : quote === null ? ch : quote;
+      current += ch;
+      continue;
+    }
+    if (ch === ',' && quote === null) {
+      const trimmed = current.trim();
+      if (trimmed) policies.push(trimmed);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  const tail = current.trim();
+  if (tail) policies.push(tail);
+  return policies;
+}
+
 /**
  * Rewrite upstream Collabora cool.html Content-Security-Policy frame-ancestors
- * to allow trusted web deployments and native mobile container origins while
- * preserving all other CSP directives verbatim.
+ * per independent comma-separated policy to allow trusted web deployments and
+ * explicit native mobile container origins while dropping wildcard/bare-scheme
+ * upstream sources and preserving all other CSP directives verbatim.
  */
 export function rewriteCollaboraCspHeader(
   cspHeader: string | null | undefined,
   env: Pick<Env, 'SERVER_URL' | 'COLLABORA_PUBLIC_URL' | 'ALLOWED_ORIGINS'>,
 ): string {
-  const directives = (cspHeader ?? '')
-    .split(';')
-    .map((part) => part.trim())
+  const trustedConfiguredOrigins = resolveCollaboraTrustedOrigins(env);
+  const buildFrameAncestorsDirective = (upstreamTokens: string[]): string => {
+    const ancestors = new Set<string>(["'self'"]);
+    for (const token of upstreamTokens) {
+      const safe = normalizeSafeUpstreamAncestorSource(token);
+      if (safe) ancestors.add(safe);
+    }
+    for (const origin of trustedConfiguredOrigins) {
+      ancestors.add(origin);
+    }
+    for (const nativeOrigin of CSP_TRUSTED_NATIVE_FRAME_ANCESTORS) {
+      ancestors.add(nativeOrigin);
+    }
+    return `frame-ancestors ${Array.from(ancestors).join(' ')}`;
+  };
+
+  const policies = splitCspPolicies(cspHeader ?? '');
+  if (policies.length === 0) {
+    return buildFrameAncestorsDirective([]);
+  }
+
+  let anyPolicyHadFrameAncestors = false;
+  const rewrittenPolicies = policies
+    .map((policy) => {
+      const directives = policy
+        .split(';')
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const upstreamTokens: string[] = [];
+      const nextDirectives: string[] = [];
+      let frameAncestorsIndex = -1;
+
+      for (const directive of directives) {
+        const tokens = directive.split(/\s+/).filter(Boolean);
+        const name = tokens[0]?.toLowerCase();
+        if (name === 'frame-ancestors') {
+          anyPolicyHadFrameAncestors = true;
+          if (frameAncestorsIndex === -1) {
+            frameAncestorsIndex = nextDirectives.length;
+            nextDirectives.push('');
+          }
+          upstreamTokens.push(...tokens.slice(1));
+          continue;
+        }
+        nextDirectives.push(directive);
+      }
+
+      if (frameAncestorsIndex >= 0) {
+        nextDirectives[frameAncestorsIndex] = buildFrameAncestorsDirective(upstreamTokens);
+      }
+      return nextDirectives.join('; ');
+    })
     .filter(Boolean);
 
-  const ancestors = new Set<string>(["'self'"]);
-  const nextDirectives: string[] = [];
-  let frameAncestorsIndex = -1;
-
-  for (const directive of directives) {
-    const tokens = directive.split(/\s+/).filter(Boolean);
-    const name = tokens[0]?.toLowerCase();
-    if (name === 'frame-ancestors') {
-      if (frameAncestorsIndex === -1) {
-        frameAncestorsIndex = nextDirectives.length;
-        nextDirectives.push('');
-      }
-      for (const token of tokens.slice(1)) {
-        const lower = token.toLowerCase();
-        if (lower === "'none'" || token === '*' || lower === "'self'") continue;
-        ancestors.add(token);
-      }
-      continue;
-    }
-    nextDirectives.push(directive);
+  if (rewrittenPolicies.length === 0) {
+    return buildFrameAncestorsDirective([]);
   }
-
-  for (const origin of resolveCollaboraTrustedOrigins(env)) {
-    ancestors.add(origin);
+  if (!anyPolicyHadFrameAncestors) {
+    rewrittenPolicies[0] = `${rewrittenPolicies[0]}; ${buildFrameAncestorsDirective([])}`;
   }
-  for (const nativeOrigin of CSP_TRUSTED_NATIVE_FRAME_ANCESTORS) {
-    ancestors.add(nativeOrigin);
-  }
-
-  const rebuiltFrameAncestors = `frame-ancestors ${Array.from(ancestors).join(' ')}`;
-  if (frameAncestorsIndex >= 0) {
-    nextDirectives[frameAncestorsIndex] = rebuiltFrameAncestors;
-  } else {
-    nextDirectives.push(rebuiltFrameAncestors);
-  }
-  return nextDirectives.join('; ');
+  return rewrittenPolicies.join(', ');
 }
 
 function resolveBrandingPreScriptPath(): string | null {

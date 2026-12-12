@@ -2625,7 +2625,8 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
             'Content-Type': 'text/html; charset=utf-8',
             'Cache-Control': 'no-store',
             'X-Frame-Options': 'SAMEORIGIN',
-            'Content-Security-Policy': "style-src 'self'; script-src 'self' 'unsafe-eval'; frame-ancestors 'none' https://upstream.example.com *; default-src 'none'",
+            'Content-Security-Policy':
+              "style-src 'self'; script-src 'self' 'unsafe-eval'; frame-ancestors 'none' https://upstream.example.com imc.zhinet.work:* https: http: https://* http://*:* *.example.com https://*.evil.com https://%2A.evil.com localhost:* capacitor://evil.com *; default-src 'none'",
           });
           res.end(sampleHtml);
         });
@@ -2662,14 +2663,59 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
       expect(csp1).toContain("script-src 'self' 'unsafe-eval'");
       const frameAncestorsDirective = csp1.split(';').map((s) => s.trim()).find((s) => s.toLowerCase().startsWith('frame-ancestors ')) ?? '';
       expect(frameAncestorsDirective).toBeTruthy();
-      expect(frameAncestorsDirective).not.toContain("'none'");
-      expect(frameAncestorsDirective.split(/\s+/)).not.toContain('*');
-      expect(frameAncestorsDirective).toContain("'self'");
-      expect(frameAncestorsDirective).toContain('https://im.example.com');
-      expect(frameAncestorsDirective).toContain('https://upstream.example.com');
+      const ancestorTokens = frameAncestorsDirective.split(/\s+/).slice(1);
+      expect(ancestorTokens).not.toContain("'none'");
+      expect(ancestorTokens).not.toContain('*');
+      expect(ancestorTokens).not.toContain('https:');
+      expect(ancestorTokens).not.toContain('http:');
+      expect(ancestorTokens).not.toContain('https://*');
+      expect(ancestorTokens).not.toContain('http://*:*');
+      expect(ancestorTokens).not.toContain('*.example.com');
+      expect(ancestorTokens).not.toContain('https://*.evil.com');
+      expect(ancestorTokens).not.toContain('https://%2A.evil.com');
+      expect(ancestorTokens).not.toContain('localhost:*');
+      expect(ancestorTokens).not.toContain('capacitor://evil.com');
+      expect(ancestorTokens).toContain("'self'");
+      expect(ancestorTokens).toContain('https://im.example.com');
+      expect(ancestorTokens).toContain('https://upstream.example.com');
+      expect(ancestorTokens).toContain('imc.zhinet.work:*');
       for (const expectedNativeAncestor of CSP_TRUSTED_NATIVE_FRAME_ANCESTORS) {
-        expect(frameAncestorsDirective).toContain(expectedNativeAncestor);
+        expect(ancestorTokens).toContain(expectedNativeAncestor);
       }
+
+      // Multi-policy comma-separated CSP keeps policies isolated while filtering wildcards/schemes per policy
+      const multiPolicy = rewriteCollaboraCspHeader(
+        "style-src 'self' 'sha256-abc,def'; frame-ancestors https://a.example.com https: https://*, script-src 'self' 'unsafe-eval'; frame-ancestors 'none' https://b.example.com *.com http://*:*",
+        {
+          SERVER_URL: 'https://app.example.com',
+          COLLABORA_PUBLIC_URL: 'https://office.example.com/collabora',
+          ALLOWED_ORIGINS: 'https://extra.example.com',
+        },
+      );
+      const splitPolicies = multiPolicy.split(/,\s*(?=[a-z-]+\s)/i);
+      expect(splitPolicies).toHaveLength(2);
+      expect(splitPolicies[0]).toContain("style-src 'self' 'sha256-abc,def'");
+      expect(splitPolicies[0]).toContain('https://a.example.com');
+      expect(splitPolicies[0]).not.toContain('https://b.example.com');
+      expect(splitPolicies[0]).not.toMatch(/\shttps:(?:\s|;|$)/);
+      expect(splitPolicies[0]).not.toContain('https://*');
+      expect(splitPolicies[0]).toContain('capacitor://localhost');
+      expect(splitPolicies[1]).toContain("script-src 'self' 'unsafe-eval'");
+      expect(splitPolicies[1]).toContain('https://b.example.com');
+      expect(splitPolicies[1]).not.toContain('https://a.example.com');
+      expect(splitPolicies[1]).not.toContain('*.com');
+      expect(splitPolicies[1]).not.toContain('http://*:*');
+      expect(splitPolicies[1]).not.toContain("'none'");
+      expect(splitPolicies[1]).toContain('capacitor://localhost');
+
+      const partialMultiPolicy = rewriteCollaboraCspHeader(
+        "default-src 'self', script-src 'self' 'unsafe-eval'; frame-ancestors https://only-second.example.com https:",
+        { SERVER_URL: 'https://app.example.com' },
+      );
+      expect(partialMultiPolicy).toMatch(/^default-src 'self',\s*script-src 'self' 'unsafe-eval';\s*frame-ancestors /);
+      expect(partialMultiPolicy).toContain('https://only-second.example.com');
+      expect(partialMultiPolicy).not.toMatch(/\shttps:(?:\s|,|;|$)/);
+
       const noUpstreamCsp = rewriteCollaboraCspHeader(null, {
         SERVER_URL: 'https://app.example.com',
         COLLABORA_PUBLIC_URL: 'https://office.example.com/collabora',
