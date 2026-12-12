@@ -490,13 +490,8 @@ bool LinuxRemoteDesktopSession::ApplyViewerBitrateCeiling(
   return peer_->SetBitrate(settings).ok();
 }
 
-void LinuxRemoteDesktopSession::ApplyCaptureFrameRateForPreference(
-    const imcodes::rd::QualityPreference& preference, bool direct) {
-  const int effective_fps =
-      imcodes::rd::EffectiveMaxFps(preference.max_fps, direct);
-  const std::uint32_t target_fps =
-      effective_fps <= 0 ? 240u : static_cast<std::uint32_t>(effective_fps);
-  (void)native_capture_.SetFrameRate(target_fps);
+void LinuxRemoteDesktopSession::SyncCaptureFrameRate() {
+  (void)native_capture_.SetFrameRate(transport_core_.ResolveCaptureTargetFps());
 }
 
 void LinuxRemoteDesktopSession::OnIceSelectedCandidatePairChanged(
@@ -509,10 +504,9 @@ void LinuxRemoteDesktopSession::OnIceSelectedCandidatePairChanged(
                                    : TransportPath::kDirect)) {
     return;
   }
-  const auto& preference = transport_core_.viewer_preference();
-  ApplyCaptureFrameRateForPreference(preference, !relayed);
-  (void)ApplyViewerBitrateCeiling(
-      imcodes::rd::ViewerVideoBitrateCeiling(preference, !relayed));
+  SyncCaptureFrameRate();
+  (void)ApplyViewerBitrateCeiling(imcodes::rd::ViewerVideoBitrateCeiling(
+      transport_core_.viewer_preference(), !relayed));
 }
 
 bool LinuxRemoteDesktopSession::ApplyQuality(
@@ -1118,7 +1112,7 @@ void LinuxRemoteDesktopSession::HandleDataChannelMessage(
       return;
     }
     const bool direct = transport_core_.path() == TransportPath::kDirect;
-    ApplyCaptureFrameRateForPreference(*preference, direct);
+    SyncCaptureFrameRate();
     // The builtin encoder takes its bitrate from libwebrtc's estimate, so the
     // viewer's ceiling (Ultra/Unlimited on direct) bounds that estimate.
     if (!ApplyViewerBitrateCeiling(

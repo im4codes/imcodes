@@ -867,6 +867,110 @@ int main() {
   }
 
   {
+    // Counterexample for Linux/Windows capture FPS sync across route and
+    // preference switches: once a low-bandwidth rung is selected, switching
+    // to unlimited or upgrading to direct must preserve the bandwidth-selected
+    // FPS rather than overwriting capture with the 240 fps ceiling.
+    class RealLadderAdapter final : public common::QualityLadder {
+     public:
+      common::QualitySelection Select(
+          const common::QualityTarget& target) const noexcept override {
+        const imcodes::rd::QualitySelection selected = imcodes::rd::SelectQuality(
+            target.bitrate_bps, static_cast<int>(target.source_pixels.width),
+            static_cast<int>(target.source_pixels.height), target.preference);
+        return common::QualitySelection{
+            selected.id,
+            common::PixelSize{static_cast<std::uint32_t>(selected.width),
+                              static_cast<std::uint32_t>(selected.height)},
+            static_cast<std::uint32_t>(selected.fps),
+            selected.bitrate_bps,
+            0,
+            selected.meets_preference_floor,
+        };
+      }
+    };
+    class CaptureRecordingAdapter final : public common::TransportSessionAdapter {
+     public:
+      bool StartTransport(const common::RouteAuthority&) override { return true; }
+      bool AddRemoteIceCandidate(const common::IceCandidate&) override { return true; }
+      bool EmitLocalIceCandidate(const common::IceCandidate&) override { return true; }
+      bool ApplyQuality(const common::QualitySelection& selection) override {
+        last_capture_fps = selection.frame_rate;
+        return true;
+      }
+      void ReleaseControlAuthority(const common::RouteAuthorityIdentity&,
+                                   std::uint64_t) noexcept override {}
+      void CloseDataChannel(common::DataChannelKind) noexcept override {}
+      void CloseTransport() noexcept override {}
+      void PublishDiagnostics(const common::TransportDiagnostics&) noexcept override {}
+      void OnTerminal(common::TransportTerminalReason) noexcept override {}
+      std::uint32_t last_capture_fps = 0;
+    };
+
+    RealLadderAdapter real_ladder;
+    CaptureRecordingAdapter adapter;
+    common::TransportSessionCore core(adapter, real_ladder, Limits());
+    Require(core.Start(Authority(), At(0, 0)), "capture sync fixture starts");
+
+    // Before any quality selection exists, ResolveCaptureTargetFps follows the
+    // route-constrained preference ceiling (30 while not direct, 240 on direct).
+    imcodes::rd::QualityPreference unlimited;
+    unlimited.max_height = 0;
+    unlimited.max_fps = 0;
+    unlimited.max_bitrate_bps = 0;
+    Require(core.SetQualityPreference(unlimited), "accepts unlimited before selection");
+    Require(core.ResolveCaptureTargetFps() == 30,
+            "unselected capture stays capped at 30 fps before ICE proves direct");
+    Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                core.ResolveCaptureTargetFps() == 240,
+            "unselected capture unlocks 240 fps once ICE proves direct");
+
+    // Low bandwidth (4 Mbps on 1080p) selects 1080p15 -> capture FPS becomes 15.
+    Require(core.UpdateQualityTarget(
+                Stamp(), common::QualityTarget{4'000'000, {1920, 1080}}) &&
+                adapter.last_capture_fps == 15 &&
+                core.ResolveCaptureTargetFps() == 15,
+            "low bandwidth on direct selects 15 fps rung");
+
+    // Switching to Balanced and back to Unlimited while still at 4 Mbps keeps
+    // the bandwidth-selected 15 fps rather than overwriting with 240.
+    imcodes::rd::QualityPreference balanced;
+    balanced.max_height = 1440;
+    balanced.max_fps = 30;
+    balanced.max_bitrate_bps = 0;
+    Require(core.SetQualityPreference(balanced) &&
+                adapter.last_capture_fps == 15 &&
+                core.ResolveCaptureTargetFps() == 15,
+            "switching to balanced at 4 Mbps keeps 15 fps");
+    Require(core.SetQualityPreference(unlimited) &&
+                adapter.last_capture_fps == 15 &&
+                core.ResolveCaptureTargetFps() == 15,
+            "switching back to unlimited at 4 Mbps never overwrites capture with 240 fps");
+
+    // Route churn (direct -> relay -> direct) at 4 Mbps preserves 15 fps.
+    Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                adapter.last_capture_fps == 15 &&
+                core.ResolveCaptureTargetFps() == 15,
+            "route fallback to relay at 4 Mbps keeps 15 fps");
+    Require(core.OnTransportPath(Stamp(), common::TransportPath::kDirect) &&
+                adapter.last_capture_fps == 15 &&
+                core.ResolveCaptureTargetFps() == 15,
+            "route upgrade to direct at 4 Mbps keeps bandwidth-selected 15 fps");
+
+    // When bandwidth actually rises to 24 Mbps on 4K direct, capture climbs to 60 fps,
+    // and drops to 30 fps if routed back through a relay.
+    Require(core.UpdateQualityTarget(
+                Stamp(), common::QualityTarget{24'000'000, {3840, 2160}}) &&
+                adapter.last_capture_fps == 60 &&
+                core.ResolveCaptureTargetFps() == 60,
+            "high bandwidth on direct unlocks 2160p60");
+    Require(core.OnTransportPath(Stamp(), common::TransportPath::kRelay) &&
+                adapter.last_capture_fps == 30 &&
+                core.ResolveCaptureTargetFps() == 30,
+            "relay fallback caps 2160p60 down to 30 fps");
+  }
+
+  {
     FakeTransportAdapter adapter;
     common::TransportSessionCore core(adapter, ladder, Limits());
     Require(core.Start(Authority(common::TransportSessionMode::kControl, 7,

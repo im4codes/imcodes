@@ -58,8 +58,12 @@ QualityPreference NormalizeQualityPreference(QualityPreference preference) {
     preference.max_height =
         std::max(preference.max_height, kMinimumVideoHeight);
   }
-  if (preference.minimum_bitrate_bps == 0) {
-    preference.minimum_bitrate_bps = preference.max_bitrate_bps;
+  if (preference.enforce_bitrate_floor && preference.minimum_bitrate_bps == 0) {
+    if (preference.max_bitrate_bps == 0) {
+      preference.enforce_bitrate_floor = false;
+    } else {
+      preference.minimum_bitrate_bps = preference.max_bitrate_bps;
+    }
   }
   return preference;
 }
@@ -239,7 +243,8 @@ QualitySelection SelectQuality(uint32_t target_bitrate_bps,
   // preset table. The relay/aggregate cap may make that impossible; preserve
   // the diagnostic bit so the transport can reject it rather than silently
   // downgrading the selected rung.
-  const uint32_t requested_bitrate_floor = normalized.minimum_bitrate_bps;
+  const uint32_t requested_bitrate_floor =
+      normalized.enforce_bitrate_floor ? normalized.minimum_bitrate_bps : 0;
   const bool bitrate_floor_met = requested_bitrate_floor == 0 ||
                                  bounded_bitrate >= requested_bitrate_floor;
   // Ultra is the one named mode whose minimum resolution exceeds the global

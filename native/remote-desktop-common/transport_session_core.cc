@@ -472,11 +472,8 @@ bool TransportSessionCore::ApplyQualityTarget(const QualityTarget& target,
                                               bool* deferred) {
   if (deferred != nullptr) *deferred = false;
   QualityTarget effective = target;
-  effective.preference = viewer_preference_;
-  if (effective.preference.minimum_bitrate_bps == 0) {
-    effective.preference.minimum_bitrate_bps =
-        viewer_preference_.max_bitrate_bps;
-  }
+  effective.preference =
+      imcodes::rd::NormalizeQualityPreference(viewer_preference_);
   // A direct peer (or a relay without an explicit operator ceiling) can probe
   // up to the viewer's requested floor even when congestion feedback has
   // temporarily driven the current target lower. This keeps a quality change

@@ -565,6 +565,13 @@ bool PeerSession::ApplyTransportBitratePolicy(bool direct) {
   return true;
 }
 
+void PeerSession::SyncCaptureFrameRate() {
+  if (source_) {
+    source_->SetTargetFps(
+        static_cast<int>(transport_core_.ResolveCaptureTargetFps()));
+  }
+}
+
 void PeerSession::SetAudioEnabled(bool enabled) {
   const bool next = !closed_ && enabled;
   if (audio_track_) {
@@ -1161,6 +1168,7 @@ void PeerSession::OnIceSelectedCandidatePairChanged(
           return;
         }
         session->ApplyTransportBitratePolicy(!relayed);
+        session->SyncCaptureFrameRate();
         session->SendStatus(relayed ? "relayed" : "direct",
                             session->InputReady());
       }
@@ -1173,6 +1181,7 @@ void PeerSession::OnIceSelectedCandidatePairChanged(
     return;
   }
   ApplyTransportBitratePolicy(!relayed);
+  SyncCaptureFrameRate();
   SendStatus(relayed ? "relayed" : "direct", InputReady());
 }
 
@@ -1361,15 +1370,7 @@ void PeerSession::HandleControl(const std::string& channel,
     }
     const bool direct =
         transport_core_.path() == common::TransportPath::kDirect;
-    if (source_) {
-      if (const auto& selected = transport_core_.diagnostics().quality;
-          selected.has_value() && selected->frame_rate > 0) {
-        source_->SetTargetFps(static_cast<int>(selected->frame_rate));
-      } else {
-        const int effective_fps = EffectiveMaxFps(preference.max_fps, direct);
-        source_->SetTargetFps(effective_fps > 0 ? effective_fps : 240);
-      }
-    }
+    SyncCaptureFrameRate();
     const uint32_t ceiling = ViewerVideoBitrateCeiling(preference, direct);
     if (ceiling != viewer_bitrate_ceiling_bps_) {
       viewer_bitrate_ceiling_bps_ = ceiling;

@@ -41,6 +41,10 @@ struct QualityPreference {
   // Internal floor retained when a relay or aggregate cap tightens the
   // effective ceiling. It is never serialized; zero derives from max_bitrate.
   uint32_t minimum_bitrate_bps = 0;
+  // Explicit/preset bitrate ceilings double as a floor check, whereas an
+  // uncapped (max_bitrate_bps == 0) preference tightened for non-direct
+  // routes must not require that route cap as a minimum bitrate floor.
+  bool enforce_bitrate_floor = true;
 };
 
 // A normal desktop stream keeps at least one 1080p frame when the physical

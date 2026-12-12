@@ -319,5 +319,25 @@ TEST(QualityLadderTest, BacklogPressureRespectsTheMinimumQualityFloor) {
   EXPECT_EQ(pressured.height, kMinimumVideoHeight);
 }
 
+TEST(QualityLadderTest, UncappedPreferenceTightenedForRelayDoesNotRequireRelayCeilingAsFloor) {
+  QualityPreference preference;
+  preference.max_height = 0;
+  preference.max_fps = 0;
+  preference.max_bitrate_bps = 0;
+  preference = NormalizeQualityPreference(preference);
+  EXPECT_FALSE(preference.enforce_bitrate_floor);
+
+  preference.max_fps = EffectiveMaxFps(preference.max_fps, /*direct=*/false);
+  preference.max_bitrate_bps =
+      EffectiveBitrateCap(preference.max_bitrate_bps, 0, /*direct=*/false);
+  EXPECT_EQ(preference.max_fps, 30);
+  EXPECT_EQ(preference.max_bitrate_bps, kPerPeerVideoBitrateBps);
+
+  const QualitySelection low_bw =
+      SelectQuality(4'000'000, 1920, 1080, preference);
+  EXPECT_TRUE(low_bw.meets_preference_floor);
+  EXPECT_EQ(low_bw.fps, 15);
+}
+
 }  // namespace
 }  // namespace imcodes::rd

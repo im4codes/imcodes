@@ -300,8 +300,7 @@ class LinuxRemoteDesktopSession final
   // at the viewer's ceiling, tightened by the operator's relay ceiling while
   // the route is not proven direct; keeps the running estimate.
   bool ApplyViewerBitrateCeiling(std::uint32_t ceiling_bps);
-  void ApplyCaptureFrameRateForPreference(
-      const imcodes::rd::QualityPreference& preference, bool direct);
+  void SyncCaptureFrameRate();
   std::uint32_t viewer_bitrate_ceiling_bps_ =
       imcodes::rd::kPerPeerVideoBitrateBps;
   std::uint32_t relay_bitrate_cap_bps_ = 0;

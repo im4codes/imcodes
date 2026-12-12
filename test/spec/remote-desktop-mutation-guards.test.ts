@@ -808,6 +808,14 @@ const contracts: Contract[] = [
         path: 'native/windows-remote-desktop/peer_session.cc',
         needle: 'webrtc::DegradationPreference::MAINTAIN_RESOLUTION',
       },
+      {
+        path: 'native/linux-remote-desktop/linux_remote_desktop_session.cc',
+        needle: 'transport_core_.ResolveCaptureTargetFps()',
+      },
+      {
+        path: 'native/windows-remote-desktop/peer_session.cc',
+        needle: 'transport_core_.ResolveCaptureTargetFps()',
+      },
     ],
   },
   {
@@ -1734,6 +1742,18 @@ const mutations: Mutation[] = [
     contract: 'per-display fixed resolution switching',
     path: 'web/src/remote-desktop-client.ts',
     needle: 'kind: REMOTE_DESKTOP_CONTROL_KIND.SET_DISPLAY_MODE,',
+  },
+  {
+    name: 'bypass bandwidth-selected capture fps on Linux route or preference change',
+    contract: 'upstream WebRTC desktop quality allocation',
+    path: 'native/linux-remote-desktop/linux_remote_desktop_session.cc',
+    needle: 'transport_core_.ResolveCaptureTargetFps()',
+  },
+  {
+    name: 'bypass bandwidth-selected capture fps on Windows route or preference change',
+    contract: 'upstream WebRTC desktop quality allocation',
+    path: 'native/windows-remote-desktop/peer_session.cc',
+    needle: 'transport_core_.ResolveCaptureTargetFps()',
   },
   {
     name: 'remove bounded layout-transition timer',

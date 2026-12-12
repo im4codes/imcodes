@@ -183,6 +183,7 @@ class PeerSession final : public webrtc::PeerConnectionObserver,
   bool ChannelsReady() const;
   bool InputReady() const;
   bool ApplyTransportBitratePolicy(bool direct);
+  void SyncCaptureFrameRate();
   void SetAudioEnabled(bool enabled);
   bool ReleaseInput();
   bool RefreshCommonTopology();

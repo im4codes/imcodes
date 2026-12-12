@@ -240,6 +240,18 @@ class TransportSessionCore final {
       const noexcept {
     return viewer_preference_;
   }
+  // Effective capture target FPS: always returns the bandwidth-selected rung's
+  // frame_rate once a quality selection exists, falling back to the
+  // route-constrained viewer preference ceiling only before selection.
+  [[nodiscard]] std::uint32_t ResolveCaptureTargetFps() const noexcept {
+    if (quality_.has_value() && quality_->frame_rate > 0) {
+      return quality_->frame_rate;
+    }
+    const int effective_fps = imcodes::rd::EffectiveMaxFps(
+        viewer_preference_.max_fps, path_ == TransportPath::kDirect);
+    return effective_fps <= 0 ? 240u
+                              : static_cast<std::uint32_t>(effective_fps);
+  }
   [[nodiscard]] TransportTerminalReason terminal_reason() const noexcept {
     return terminal_reason_;
   }
