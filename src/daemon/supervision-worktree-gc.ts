@@ -352,25 +352,30 @@ function observeGitStart(subcommand: string, args: readonly string[], stdin?: st
   };
 }
 
-class AsyncSemaphore {
+export class AsyncSemaphore {
   private active = 0;
   private readonly waiters: Array<() => void> = [];
 
   constructor(private readonly limit: number) {}
 
   async run<T>(fn: () => Promise<T>): Promise<T> {
-    if (this.active >= this.limit) {
+    if (this.active < this.limit) {
+      this.active += 1;
+    } else {
       await new Promise<void>((resolveWait) => {
         this.waiters.push(resolveWait);
       });
+      // Released permit is handed off atomically to this waiter without dropping active below limit.
     }
-    this.active += 1;
     try {
       return await fn();
     } finally {
-      this.active -= 1;
       const next = this.waiters.shift();
-      if (next) next();
+      if (next) {
+        next();
+      } else {
+        this.active -= 1;
+      }
     }
   }
 }
@@ -1070,11 +1075,13 @@ async function checkRefsWithCherry(
 ): Promise<string[]> {
   let best = initialBest;
   if (refs.length === 0 || best.length === 0) return best;
-  const runLimitedCherry = (ref: string) => CHERRY_SEMAPHORE.run(() => runGit(repoPath, ['cherry', ref, head]));
+  // Pass each branch's immutable snapshot tip SHA rather than its mutable ref name so `git cherry`
+  // evaluates the exact branch state captured in `branchTipsDigest` without ref-mutation TOCTOU.
+  const runLimitedCherry = (tip: string) => CHERRY_SEMAPHORE.run(() => runGit(repoPath, ['cherry', tip, head]));
   const effectiveConcurrency = Math.max(1, Math.min(CHERRY_FALLBACK_CONCURRENCY, concurrency, refs.length));
   if (effectiveConcurrency <= 1) {
     for (const entry of refs) {
-      const cherry = await runLimitedCherry(entry.ref);
+      const cherry = await runLimitedCherry(entry.tip);
       if (!cherry.ok) continue;
       const unique = parseGitCherryUnique(cherry.stdout);
       const uniquePairCommits = hashes.filter((hash) => unique.has(hash));
@@ -1090,7 +1097,7 @@ async function checkRefsWithCherry(
       const currentIndex = index++;
       if (currentIndex >= refs.length) return;
       const entry = refs[currentIndex]!;
-      const cherry = await runLimitedCherry(entry.ref);
+      const cherry = await runLimitedCherry(entry.tip);
       if (stopped || !cherry.ok) continue;
       const unique = parseGitCherryUnique(cherry.stdout);
       const uniquePairCommits = hashes.filter((hash) => unique.has(hash));
@@ -1323,6 +1330,30 @@ async function resolveEffectivePatchAnchor(
   return undefined;
 }
 
+async function isHeadContainedInSnapshotRefs(
+  repoPath: string,
+  headSha: string,
+  containingBranches: readonly string[],
+  snapshotRefs: readonly TaskPairBranchRef[],
+): Promise<boolean> {
+  if (containingBranches.length === 0) return false;
+  const tipByRef = new Map<string, string>();
+  for (const entry of snapshotRefs) {
+    if (!tipByRef.has(entry.ref)) tipByRef.set(entry.ref, entry.tip);
+  }
+  const candidateTips = new Set<string>();
+  for (const ref of containingBranches) {
+    const tip = tipByRef.get(ref);
+    if (tip) candidateTips.add(tip);
+  }
+  for (const tip of candidateTips) {
+    if (tip === headSha) return true;
+    const ancestor = await runGit(repoPath, ['merge-base', '--is-ancestor', headSha, tip]);
+    if (ancestor.ok) return true;
+  }
+  return false;
+}
+
 /**
  * The executor commits after `baseRevision` that are not represented by any
  * local or remote branch. A cherry-picked equivalent is considered
@@ -1358,23 +1389,25 @@ export async function listTaskPairCommitsNotInAnyBranch(
     listing = await listTaskPairBranchRefsWithTruncation(repoPath, { limit: branchRefLimitForTests });
   }
   if (!listing) return undefined;
-  const { refs: listed, truncated } = listing;
+  let activeListing = listing;
 
   // When branch enumeration is truncated, branchTipsDigest omits older refs that unbounded
   // `for-each-ref --contains` checks, so disable result caching and run live reachability checks.
-  const canUseResultCache = !truncated;
-  const branchTipsDigest = canUseResultCache ? computeBranchRefsDigest(listed) : '';
-  const resultCacheKey = `${commonDir}\0${headSha}\0${baseSha}\0${branchTipsDigest}`;
+  const canUseResultCache = !activeListing.truncated;
+  const initialDigest = canUseResultCache ? computeBranchRefsDigest(activeListing.refs) : '';
+  const initialCacheKey = `${commonDir}\0${headSha}\0${baseSha}\0${initialDigest}`;
   if (canUseResultCache) {
-    const cachedResult = getCachedWorktreeResult(resultCacheKey);
+    const cachedResult = getCachedWorktreeResult(initialCacheKey);
     if (cachedResult !== undefined) return cachedResult;
 
-    const existingInFlight = inFlightCommitChecks.get(resultCacheKey);
+    const existingInFlight = inFlightCommitChecks.get(initialCacheKey);
     if (existingInFlight) {
       const shared = await existingInFlight;
       return shared ? [...shared] : undefined;
     }
   }
+
+  let effectiveListingForCache: TaskPairBranchRefListing = activeListing;
 
   const compute = async (): Promise<string[] | undefined> => {
     const [commits, containingBranches] = await Promise.all([
@@ -1384,11 +1417,35 @@ export async function listTaskPairCommitsNotInAnyBranch(
     if (!commits.ok) return undefined;
     const hashes = commits.stdout.trim().split(/\s+/u).filter(Boolean);
     if (hashes.length === 0) return [];
-    if (containingBranches?.length) return [];
+    if (containingBranches?.length) {
+      if (activeListing.truncated) {
+        return [];
+      }
+      // Verify `for-each-ref --contains` against the captured immutable tip snapshot so a branch
+      // created/moved after `listing` can never cache `[]` under an older digest that lacked it.
+      if (await isHeadContainedInSnapshotRefs(repoPath, headSha, containingBranches, activeListing.refs)) {
+        return [];
+      }
+      const refreshed = await listTaskPairBranchRefsWithTruncation(repoPath, { limit: branchRefLimitForTests });
+      if (!refreshed) return undefined;
+      activeListing = refreshed;
+      effectiveListingForCache = refreshed;
+      if (cache && !refreshed.truncated) {
+        cache.branchRefsByCommonDir.set(commonDir, Promise.resolve(refreshed));
+      }
+      if (refreshed.truncated) {
+        return [];
+      }
+      if (await isHeadContainedInSnapshotRefs(repoPath, headSha, containingBranches, refreshed.refs)) {
+        return [];
+      }
+      // Branch already disappeared between `--contains` and refresh (ABA): ignore stale `--contains`
+      // and continue evaluating against the refreshed immutable ref tips instead of returning `[]`.
+    }
 
     // Exclude ephemeral pair-private branches (`refs/heads/pair/*`) from cherry-pick integration targets
     // so sibling active/unmerged pair branches neither count as integrated nor cause O(W * B) cherry scans.
-    const integrationRefs = listed!.filter((entry) => !isEphemeralPairBranchRef(entry.ref));
+    const integrationRefs = activeListing.refs.filter((entry) => !isEphemeralPairBranchRef(entry.ref));
     if (integrationRefs.length === 0) return hashes;
 
     const { primaryRefs, remainingRefs } = dedupeBranchRefsByTip(integrationRefs);
@@ -1480,17 +1537,18 @@ export async function listTaskPairCommitsNotInAnyBranch(
   }
 
   const promise = compute().then((result) => {
-    if (result !== undefined) {
-      setCachedWorktreeResult(resultCacheKey, result);
+    if (result !== undefined && !effectiveListingForCache.truncated) {
+      const keyDigest = computeBranchRefsDigest(effectiveListingForCache.refs);
+      setCachedWorktreeResult(`${commonDir}\0${headSha}\0${baseSha}\0${keyDigest}`, result);
     }
     return result;
   });
-  inFlightCommitChecks.set(resultCacheKey, promise);
+  inFlightCommitChecks.set(initialCacheKey, promise);
   try {
     const result = await promise;
     return result ? [...result] : undefined;
   } finally {
-    inFlightCommitChecks.delete(resultCacheKey);
+    inFlightCommitChecks.delete(initialCacheKey);
   }
 }
 

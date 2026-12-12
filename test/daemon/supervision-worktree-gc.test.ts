@@ -5,6 +5,7 @@ import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AsyncSemaphore,
   SUPERVISION_WORKTREE_GC_MAX_ASSIGNMENTS,
   SUPERVISION_WORKTREE_GC_REASONS,
   countTaskPairCommitsNotInAnyBranch,
@@ -1667,5 +1668,126 @@ describe('bounded supervision worktree GC', () => {
     setTaskPairCacheBoundsForTests({ commitPatchIdMax: 3 });
 
     expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([]);
+  });
+
+  it('transfers AsyncSemaphore slots directly to queued waiters without microtask preemption exceeding limit', async () => {
+    const sem = new AsyncSemaphore(2);
+    let active = 0;
+    let maxActive = 0;
+    const completed: number[] = [];
+
+    const deferred = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((res) => { resolve = res; });
+      return { promise, resolve };
+    };
+
+    const d1 = deferred();
+    const d2 = deferred();
+    const d3 = deferred();
+    const d4 = deferred();
+
+    const runSlot = (id: number, gate: Promise<void>) => sem.run(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await gate;
+      active -= 1;
+      completed.push(id);
+    });
+
+    const p1 = runSlot(1, d1.promise);
+    const p2 = runSlot(2, d2.promise);
+    const p3 = runSlot(3, d3.promise);
+
+    expect(active).toBe(2);
+
+    let p4: Promise<void> | undefined;
+    d1.resolve();
+    // Attempt microtask preemption between release and waiter resumption.
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        p4 = runSlot(4, d4.promise);
+      });
+    });
+
+    await p1;
+    await new Promise((r) => setTimeout(r, 10));
+    expect(maxActive).toBe(2);
+    expect(active).toBe(2);
+
+    d2.resolve();
+    d3.resolve();
+    d4.resolve();
+    await Promise.all([p2, p3, p4!]);
+
+    expect(maxActive).toBe(2);
+    expect(completed.sort((a, b) => a - b)).toEqual([1, 2, 3, 4]);
+  });
+
+  it('never caches stale [] under old branchTipsDigest when a temporary ref appears between listing and --contains', async () => {
+    const repo = await makeRoot('supervision-worktree-gc-toctou-');
+    const git = (args: readonly string[], cwd = repo) => execFileSync('git', [...args], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+
+    git(['init', '-q', '-b', 'dev']);
+    git(['config', 'user.email', 'gc@example.test']);
+    git(['config', 'user.name', 'GC Test']);
+    await writeFile(join(repo, 'seed.txt'), 'seed\n');
+    git(['add', 'seed.txt']);
+    git(['commit', '-q', '-m', 'seed']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    const wt = join(repo, '.wt', 'toctou-wt');
+    git(['worktree', 'add', '--detach', '-q', wt, base]);
+    await writeFile(join(wt, 'w.txt'), 'detached work\n');
+    git(['add', 'w.txt'], wt);
+    git(['commit', '-q', '-m', 'detached work'], wt);
+    const wtCommit = git(['rev-parse', 'HEAD'], wt);
+
+    // Case A: temp ref created after listing and before --contains, then deleted before next sweep.
+    let injectedTemp = false;
+    setTaskPairGitObserverForTests((event) => {
+      if (
+        !injectedTemp
+        && event.phase === 'start'
+        && event.subcommand === 'for-each-ref'
+        && event.args.includes('--contains')
+      ) {
+        injectedTemp = true;
+        git(['branch', 'temp-holder', wtCommit]);
+      }
+    });
+
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([]);
+    expect(injectedTemp).toBe(true);
+
+    setTaskPairGitObserverForTests(undefined);
+    git(['branch', '-D', 'temp-holder']);
+
+    // Next sweep MUST miss cache and protect wtCommit rather than returning stale [].
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+
+    // Case B (ABA): temp ref created right before --contains and deleted right after --contains (before refresh).
+    let abaStarted = false;
+    let abaEnded = false;
+    setTaskPairGitObserverForTests((event) => {
+      if (event.subcommand === 'for-each-ref' && event.args.includes('--contains')) {
+        if (event.phase === 'start' && !abaStarted) {
+          abaStarted = true;
+          git(['branch', 'temp-aba', wtCommit]);
+        } else if (event.phase === 'end' && abaStarted && !abaEnded) {
+          abaEnded = true;
+          git(['branch', '-D', 'temp-aba']);
+        }
+      }
+    });
+
+    resetTaskPairCommitCacheForTests();
+    expect(await listTaskPairCommitsNotInAnyBranch(wt, base)).toEqual([wtCommit]);
+    expect(abaEnded).toBe(true);
   });
 });
