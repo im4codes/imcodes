@@ -959,44 +959,77 @@ if [ ! -f "$CADDY_FILE" ]; then
 elif ! grep -q "handle[[:space:]]\+/collabora/\*" "$CADDY_FILE"; then
   TMP_CADDY="$(mktemp)"
   BLOCK_FILE="$(mktemp)"
-  emit_collabora_caddy_block > "$BLOCK_FILE"
-  if awk -v block_file="$BLOCK_FILE" '
-    function emit_block_from_file(path,    bline) {
-      while ((getline bline < path) > 0) {
-        print bline
+  if ! emit_collabora_caddy_block > "$BLOCK_FILE" || [ ! -s "$BLOCK_FILE" ]; then
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
+    echo "Error: failed to generate Collabora Caddy block for $CADDY_FILE." >&2
+    exit 1
+  fi
+  AWK_STATUS=0
+  COLLAB_BLOCK_FILE="$BLOCK_FILE" awk '
+    function emit_loaded_block(    bi) {
+      for (bi = 1; bi <= block_count; bi++) {
+        print block_lines[bi]
       }
-      close(path)
     }
-    BEGIN { inserted = 0 }
+    BEGIN {
+      block_read_error = 0
+      block_count = 0
+      block_file = ENVIRON["COLLAB_BLOCK_FILE"]
+      if (block_file == "") {
+        block_read_error = 1
+        exit 6
+      }
+      while ((rc = (getline bline < block_file)) > 0) {
+        block_count++
+        block_lines[block_count] = bline
+      }
+      close(block_file)
+      if (rc < 0 || block_count == 0) {
+        block_read_error = 1
+        exit 6
+      }
+      inserted = 0
+    }
     {
       trimmed = $0
       sub(/^[[:space:]]+/, "", trimmed)
       if (trimmed ~ /^reverse_proxy([[:space:]]|$)/ && trimmed ~ /19138/ && !inserted) {
-        emit_block_from_file(block_file)
+        emit_loaded_block()
         inserted = 1
       }
       print $0
     }
-    END { if (!inserted) exit 2 }
-  ' "$CADDY_FILE" > "$TMP_CADDY"; then
+    END {
+      if (block_read_error) exit 6
+      if (!inserted) exit 2
+    }
+  ' "$CADDY_FILE" > "$TMP_CADDY" || AWK_STATUS=$?
+  if [ "$AWK_STATUS" -eq 0 ]; then
     cat "$TMP_CADDY" > "$CADDY_FILE"
     rm -f "$TMP_CADDY" "$BLOCK_FILE"
-  else
+  elif [ "$AWK_STATUS" -eq 2 ]; then
     rm -f "$TMP_CADDY" "$BLOCK_FILE"
     echo "Error: could not locate server upstream reverse_proxy (:19138) in $CADDY_FILE." >&2
+    exit 1
+  else
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
+    echo "Error: failed to inject /collabora/* block into $CADDY_FILE." >&2
     exit 1
   fi
 else
   TMP_CADDY="$(mktemp)"
   BLOCK_FILE="$(mktemp)"
-  emit_collabora_caddy_block > "$BLOCK_FILE"
+  if ! emit_collabora_caddy_block > "$BLOCK_FILE" || [ ! -s "$BLOCK_FILE" ]; then
+    rm -f "$TMP_CADDY" "$BLOCK_FILE"
+    echo "Error: failed to generate Collabora Caddy block for $CADDY_FILE." >&2
+    exit 1
+  fi
   AWK_STATUS=0
-  awk -v block_file="$BLOCK_FILE" '
-    function emit_block_from_file(path,    bline) {
-      while ((getline bline < path) > 0) {
-        print bline
+  COLLAB_BLOCK_FILE="$BLOCK_FILE" awk '
+    function emit_loaded_block(    bi) {
+      for (bi = 1; bi <= block_count; bi++) {
+        print block_lines[bi]
       }
-      close(path)
     }
     function scan_caddy_line(str, state, res,    len, k, ch, prev, esc, out, delta) {
       len = length(str)
@@ -1050,6 +1083,22 @@ else
       return 0
     }
     BEGIN {
+      block_read_error = 0
+      block_count = 0
+      block_file = ENVIRON["COLLAB_BLOCK_FILE"]
+      if (block_file == "") {
+        block_read_error = 1
+        exit 6
+      }
+      while ((rc = (getline bline < block_file)) > 0) {
+        block_count++
+        block_lines[block_count] = bline
+      }
+      close(block_file)
+      if (rc < 0 || block_count == 0) {
+        block_read_error = 1
+        exit 6
+      }
       depth = 0
       site_id = 0
       in_site = 0
@@ -1124,6 +1173,7 @@ else
       }
     }
     END {
+      if (block_read_error) exit 6
       if (unbalanced || depth != 0 || in_handle || lex_state["in_dquote"] || lex_state["in_backtick"]) {
         exit 3
       }
@@ -1151,7 +1201,7 @@ else
         if (i <= skip_until) continue
         s = line_site[i]
         if (s > 0 && migrate_site[s] && i == site_handle_start[s]) {
-          emit_block_from_file(block_file)
+          emit_loaded_block()
           skip_until = site_handle_end[s]
           continue
         }

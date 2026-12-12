@@ -795,6 +795,91 @@ exec "${realAwk}" "$@"
       expect(bsdUpgradeAfter).toContain('# keep backslash \\t literal comment');
       expect(bsdUpgradeAfter).toContain('@collabora_cool_html');
       expect(bsdUpgradeAfter).toContain('>Cache-Control "no-cache, must-revalidate"');
+
+      // 1h. Literal backslash in TMPDIR (no awk -v path unescaping) & fail-closed block read guard
+      const backslashTmpDir = join(tmpRoot, 'tmp\\tbackslash');
+      mkdirSync(backslashTmpDir, { recursive: true });
+
+      // 1h-i: Initial injection with literal \t in TMPDIR under strict BSD awk
+      writeFileSync(caddyPath, 'backslash.example.com {\n\treverse_proxy server:19138\n}\n');
+      chmodSync(caddyPath, 0o640);
+      const bsInjectInode = statSync(caddyPath).ino;
+      const resBsInject = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: backslashTmpDir },
+      });
+      expect(resBsInject.status, resBsInject.stderr).toBe(0);
+      expect(statSync(caddyPath).ino).toBe(bsInjectInode);
+      expect(statSync(caddyPath).mode & 0o777).toBe(0o640);
+      const bsInjectAfter = readFileSync(caddyPath, 'utf8');
+      expect(bsInjectAfter).toContain('@collabora_cool_html');
+      expect(bsInjectAfter).toContain('reverse_proxy collabora:9980');
+      expect(bsInjectAfter).toContain('reverse_proxy server:19138');
+
+      // 1h-ii: Legacy upgrade with literal \t in TMPDIR under strict BSD awk
+      writeFileSync(caddyPath, bsdLegacyCaddy);
+      chmodSync(caddyPath, 0o640);
+      const bsUpgradeInode = statSync(caddyPath).ino;
+      const resBsUpgrade = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: backslashTmpDir },
+      });
+      expect(resBsUpgrade.status, resBsUpgrade.stderr).toBe(0);
+      expect(statSync(caddyPath).ino).toBe(bsUpgradeInode);
+      expect(statSync(caddyPath).mode & 0o777).toBe(0o640);
+      const bsUpgradeAfter = readFileSync(caddyPath, 'utf8');
+      expect(bsUpgradeAfter).toContain('# keep backslash \\t literal comment');
+      expect(bsUpgradeAfter).toContain('@collabora_cool_html');
+      expect(bsUpgradeAfter).toContain('>Cache-Control "no-cache, must-revalidate"');
+      expect(bsUpgradeAfter).toContain('reverse_proxy collabora:9980');
+
+      // 1h-iii: Fail-closed guard when COLLAB_BLOCK_FILE is unreadable or empty (never overwrite Caddyfile)
+      const emptyBlockFile = join(tmpRoot, 'empty-block.caddy');
+      writeFileSync(emptyBlockFile, '');
+      writeFileSync(
+        bsdAwk,
+        `#!/usr/bin/env bash
+set -euo pipefail
+if [ -n "\${COLLAB_BLOCK_FILE:-}" ]; then
+  export COLLAB_BLOCK_FILE="\${TEST_OVERRIDE_BLOCK_FILE:-/nonexistent/missing-block-file}"
+fi
+exec "${realAwk}" "$@"
+`,
+      );
+      chmodSync(bsdAwk, 0o755);
+
+      const injectBeforeFail = 'failclosed.example.com {\n\treverse_proxy server:19138\n}\n';
+      for (const overridePath of [join(tmpRoot, 'nonexistent-block-file'), emptyBlockFile]) {
+        writeFileSync(caddyPath, injectBeforeFail);
+        const failInjectRes = spawnSync(scriptPath, ['--engine=collabora', project], {
+          encoding: 'utf8',
+          timeout: 10000,
+          env: {
+            ...process.env,
+            PATH: `${bin}:${process.env.PATH}`,
+            TEST_OVERRIDE_BLOCK_FILE: overridePath,
+          },
+        });
+        expect(failInjectRes.status).not.toBe(0);
+        expect(readFileSync(caddyPath, 'utf8')).toBe(injectBeforeFail);
+
+        writeFileSync(caddyPath, bsdLegacyCaddy);
+        const failUpgradeRes = spawnSync(scriptPath, ['--engine=collabora', project], {
+          encoding: 'utf8',
+          timeout: 10000,
+          env: {
+            ...process.env,
+            PATH: `${bin}:${process.env.PATH}`,
+            TEST_OVERRIDE_BLOCK_FILE: overridePath,
+          },
+        });
+        expect(failUpgradeRes.status).not.toBe(0);
+        expect(readFileSync(caddyPath, 'utf8')).toBe(bsdLegacyCaddy);
+      }
+
+      chmodSync(caddyPath, 0o644);
       rmSync(bsdAwk, { force: true });
 
       const parsedFresh = parse(readFileSync(collabComposePath, 'utf8')) as {
