@@ -39,6 +39,7 @@ import {
   readMachineTerminalWindowParams,
 } from '../src/machine-terminal-window.js';
 import { WsClient } from '../src/ws-client.js';
+import { resetRefreshStateForTesting } from '../src/api.js';
 
 class MockWebSocket {
   static CONNECTING = 0;
@@ -206,6 +207,7 @@ describe('WsClient machine terminal transport', () => {
     while (cleanups.length > 0) {
       cleanups.pop()?.();
     }
+    resetRefreshStateForTesting();
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
@@ -285,47 +287,112 @@ describe('WsClient machine terminal transport', () => {
 
   it('dispatches connect_error when ws-ticket fails with 401 or 403 so terminals do not hang in connecting', async () => {
     vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(
+      JSON.stringify({ error: 'unauthorized' }),
+      { status: 401, headers: { 'content-type': 'application/json' } },
+    )));
+    const client = trackClient(new WsClient('http://localhost:8787', 'srv-1'));
+    const events: Array<{ type: string; event?: string; reason?: string }> = [];
+    const unsub = trackUnsub(client.onSessionMessage('*', (msg) => {
+      if (msg.type === 'session.event') events.push(msg);
+    }));
     try {
-      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(
-        JSON.stringify({ error: 'unauthorized' }),
-        { status: 401, headers: { 'content-type': 'application/json' } },
-      )));
-      const client = trackClient(new WsClient('http://localhost:8787', 'srv-1'));
-      const events: Array<{ type: string; event?: string; reason?: string }> = [];
-      const unsub = trackUnsub(client.onSessionMessage('*', (msg) => {
-        if (msg.type === 'session.event') events.push(msg);
-      }));
-      try {
-        client.connect();
-        for (let i = 0; i < 20; i++) {
-          if (events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')) break;
-          await vi.advanceTimersByTimeAsync(200);
-        }
-        expect(events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')).toBe(true);
-      } finally {
-        unsub();
-        client.disconnect();
+      client.connect();
+      for (let i = 0; i < 20; i++) {
+        if (events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')) break;
+        await vi.advanceTimersByTimeAsync(200);
       }
-
-      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(
-        JSON.stringify({ error: 'forbidden' }),
-        { status: 403, headers: { 'content-type': 'application/json' } },
-      )));
-      const client403 = trackClient(new WsClient('http://localhost:8787', 'srv-2'));
-      const events403: Array<{ type: string; event?: string; reason?: string }> = [];
-      const unsub403 = trackUnsub(client403.onSessionMessage('*', (msg) => {
-        if (msg.type === 'session.event') events403.push(msg);
-      }));
-      try {
-        client403.connect();
-        await vi.advanceTimersByTimeAsync(10);
-        expect(events403.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_403')).toBe(true);
-      } finally {
-        unsub403();
-        client403.disconnect();
-      }
+      expect(events.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')).toBe(true);
     } finally {
-      vi.useRealTimers();
+      unsub();
+      client.disconnect();
+      resetRefreshStateForTesting();
+    }
+
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => new Response(
+      JSON.stringify({ error: 'forbidden' }),
+      { status: 403, headers: { 'content-type': 'application/json' } },
+    )));
+    const client403 = trackClient(new WsClient('http://localhost:8787', 'srv-2'));
+    const events403: Array<{ type: string; event?: string; reason?: string }> = [];
+    const unsub403 = trackUnsub(client403.onSessionMessage('*', (msg) => {
+      if (msg.type === 'session.event') events403.push(msg);
+    }));
+    try {
+      client403.connect();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(events403.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_403')).toBe(true);
+    } finally {
+      unsub403();
+      client403.disconnect();
+      resetRefreshStateForTesting();
+    }
+  });
+
+  it('aborts and clears in-flight shared auth refresh on teardown so delayed refresh cannot leak across tests', async () => {
+    vi.useFakeTimers();
+    let refreshCalls = 0;
+    const refreshSignals: Array<AbortSignal | undefined> = [];
+    let resolveStaleRefresh!: (res: Response) => void;
+    const staleRefreshPromise = new Promise<Response>((resolve) => {
+      resolveStaleRefresh = resolve;
+    });
+
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/auth/refresh')) {
+        refreshCalls += 1;
+        refreshSignals.push(init?.signal ?? undefined);
+        if (refreshCalls === 1) {
+          return staleRefreshPromise;
+        }
+        return new Response(JSON.stringify({ error: 'unauthorized' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: 'unauthorized' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      });
+    }));
+
+    const client1 = trackClient(new WsClient('http://localhost:8787', 'srv-leak-1'));
+    client1.connect();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(refreshCalls).toBe(1);
+    expect(refreshSignals[0]?.aborted).toBe(false);
+
+    // Disconnecting only aborts caller wait; resetRefreshStateForTesting aborts the shared HTTP refresh and rotates epoch.
+    client1.disconnect();
+    expect(refreshSignals[0]?.aborted).toBe(false);
+    resetRefreshStateForTesting();
+    expect(refreshSignals[0]?.aborted).toBe(true);
+
+    // Even if the stale delayed refresh later settles OK, a new test client starts its own fresh refresh and fails cleanly.
+    resolveStaleRefresh(new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }));
+    await Promise.resolve();
+
+    const client2 = trackClient(new WsClient('http://localhost:8787', 'srv-leak-2'));
+    const events2: Array<{ type: string; event?: string; reason?: string }> = [];
+    const unsub2 = trackUnsub(client2.onSessionMessage('*', (msg) => {
+      if (msg.type === 'session.event') events2.push(msg);
+    }));
+    try {
+      client2.connect();
+      for (let i = 0; i < 20; i++) {
+        if (events2.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')) break;
+        await vi.advanceTimersByTimeAsync(200);
+      }
+      expect(refreshCalls).toBeGreaterThan(1);
+      expect(events2.some((e) => e.event === 'connect_error' && e.reason === 'ws_auth_401')).toBe(true);
+    } finally {
+      unsub2();
+      client2.disconnect();
+      resetRefreshStateForTesting();
     }
   });
 
