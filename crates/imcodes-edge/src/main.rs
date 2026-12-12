@@ -763,6 +763,9 @@ where
             let cred = redeem(payload)
                 .await
                 .map_err(InstallError::classified)?;
+            let _enroll_lock = instance_lock::acquire_credential_enroll_lock(&cfg.credential_path)
+                .await
+                .map_err(InstallError::classified)?;
             persist_cred(&cred)
                 .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
             redeemed_cred = Some(cred);
@@ -1110,7 +1113,7 @@ where
     FOnReady: FnMut(&ControlledNodeCredential, &crate::enrollment::QrAuthCreateResult),
     FStop: std::future::Future<Output = ()>,
 {
-    let (mut cred, _) = ensure_anonymous_or_load_credential_with(
+    let (cred, _) = ensure_anonymous_or_load_credential_with(
         &cfg.credential_path,
         || anonymous_enroll(server_url, None, None, None),
         |enrolled| persist_credential_and_identity(cfg, enrolled),
@@ -1144,21 +1147,18 @@ where
         match poll.status.as_str() {
             "pending" => continue,
             "confirmed" => {
-                let _enroll_lock =
-                    instance_lock::acquire_credential_enroll_lock(&cfg.credential_path).await?;
-                if cfg.credential_path.exists() {
-                    if let Ok(latest) = load_credential(&cfg.credential_path) {
-                        if latest.server_id == cred.server_id {
-                            cred = latest;
-                        }
-                    }
-                }
-                cred.claim_state = Some("claimed".to_string());
-                persist_credential_and_identity(cfg, &cred)?;
+                let updated = enrollment::update_claimed_credential_under_lock(
+                    cfg,
+                    &cred.server_id,
+                    cred.node_id.as_deref(),
+                    "claimed",
+                    None,
+                )
+                .await?;
                 return Ok(SetupQrOutcome::Claimed {
-                    node_id: cred.node_id.clone(),
-                    server_id: cred.server_id.clone(),
-                    server_url: cred.server_url.clone(),
+                    node_id: updated.node_id.clone(),
+                    server_id: updated.server_id.clone(),
+                    server_url: updated.server_url.clone(),
                 });
             }
             other => return Err(format!("qr_auth_{other}")),
@@ -1870,7 +1870,7 @@ async fn main() {
             if cred.bound_user.is_none() {
                 cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
             }
-            if let Err(e) = persist_credential_and_identity(&cfg, &cred) {
+            if let Err(e) = enrollment::persist_credential_and_identity_under_lock(&cfg, &cred).await {
                 eprintln!("imcodes-edge: failed to persist credential: {e}");
                 std::process::exit(1);
             }
@@ -4006,6 +4006,167 @@ mod tests {
         let disk = load_credential(&cfg.credential_path).unwrap();
         assert_eq!(disk.server_id, "srv_shared_1");
         assert_eq!(disk.node_id.as_deref(), Some("5000000001"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn setup_qr_delayed_confirmation_rejects_replaced_or_deleted_credential_and_preserves_disk() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_qr_rebind_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_srv = origin.clone();
+        let replaced_signal = Arc::new(tokio::sync::Notify::new());
+        let replaced_waiter = Arc::clone(&replaced_signal);
+
+        let server_task = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = match idx {
+                    0 => {
+                        assert!(req.starts_with("POST /api/enroll/anonymous "), "{req}");
+                        (
+                            "201 Created",
+                            serde_json::json!({
+                                "serverId": "srv_qr_old",
+                                "token": "tok_qr_old",
+                                "nodeId": "3456789012",
+                                "serverUrl": origin_srv,
+                                "claimState": "unclaimed",
+                                "nodeRole": "controlled",
+                                "anonymousExpiresAt": 9999999999999u64,
+                            }),
+                        )
+                    }
+                    1 => {
+                        assert!(req.starts_with("POST /api/qr-auth/create "), "{req}");
+                        (
+                            "201 Created",
+                            serde_json::json!({
+                                "sessionId": "qr_rebind_sess_123456",
+                                "qrSecret": "qr_rebind_sec_abcdefghijklmnopqr",
+                                "pollSecret": "poll_rebind_sec_abcdefghijklmnop",
+                                "qrUrl": format!("{origin_srv}/qr-auth?s=qr_rebind_sess_123456&k=qr_rebind_sec_abcdefghijklmnopqr"),
+                                "qrDeepLink": "imcodes://qr-auth?s=qr_rebind_sess_123456&k=qr_rebind_sec_abcdefghijklmnopqr",
+                                "expiresAt": 9999999999999u64,
+                                "mode": "claim_only",
+                            }),
+                        )
+                    }
+                    _ => {
+                        assert!(req.starts_with("POST /api/qr-auth/poll "), "{req}");
+                        // Wait until concurrent re-enrollment writes a new credential on disk.
+                        replaced_waiter.notified().await;
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "status": "confirmed",
+                                "claimed": true,
+                                "serverId": "srv_qr_old",
+                                "nodeId": "3456789012",
+                                "teamId": "team_old",
+                            }),
+                        )
+                    }
+                };
+                let body_str = serde_json::to_string(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg_rebind = cfg.clone();
+        let notify_rebound = Arc::clone(&replaced_signal);
+        let ready_signal = Arc::new(tokio::sync::Notify::new());
+        let ready_waiter = Arc::clone(&ready_signal);
+
+        let rebind_task = tokio::spawn(async move {
+            ready_waiter.notified().await;
+            let mut new_cred = sample_cred();
+            new_cred.server_id = "srv_rebound_new".to_string();
+            new_cred.token = "tok_rebound_new".to_string();
+            new_cred.node_id = Some("9988776655".to_string());
+            new_cred.claim_state = Some("claimed".to_string());
+            enrollment::persist_credential_and_identity_under_lock(&cfg_rebind, &new_cred)
+                .await
+                .unwrap();
+            notify_rebound.notify_one();
+        });
+
+        let qr_res = run_setup_qr_with(
+            &cfg,
+            &origin,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+            |cred, _| {
+                assert_eq!(cred.server_id, "srv_qr_old");
+                ready_signal.notify_one();
+            },
+        )
+        .await;
+        rebind_task.await.unwrap();
+        server_task.await.unwrap();
+
+        let err = qr_res.expect_err("stale QR confirmation must fail when disk credential changed");
+        assert!(err.contains("qr_auth_credential_changed"), "{err}");
+
+        // Disk MUST retain srv_rebound_new untouched.
+        let on_disk = load_credential(&cfg.credential_path).unwrap();
+        assert_eq!(on_disk.server_id, "srv_rebound_new");
+        assert_eq!(on_disk.token, "tok_rebound_new");
+        assert_eq!(on_disk.node_id.as_deref(), Some("9988776655"));
+        assert!(!on_disk.is_unclaimed());
+
+        // Missing or unreadable credential on disk also refuses conditional claim write without recreating.
+        std::fs::remove_file(&cfg.credential_path).unwrap();
+        let missing_err = enrollment::update_claimed_credential_under_lock(
+            &cfg,
+            "srv_qr_old",
+            Some("3456789012"),
+            "claimed",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(missing_err.contains("qr_auth_credential_changed"), "{missing_err}");
+        assert!(!cfg.credential_path.exists());
+
+        std::fs::write(&cfg.credential_path, "{not-valid-json").unwrap();
+        let corrupt_err = enrollment::update_claimed_credential_under_lock(
+            &cfg,
+            "srv_qr_old",
+            Some("3456789012"),
+            "claimed",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(corrupt_err.contains("qr_auth_credential_changed"), "{corrupt_err}");
+        assert_eq!(
+            std::fs::read_to_string(&cfg.credential_path).unwrap(),
+            "{not-valid-json"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

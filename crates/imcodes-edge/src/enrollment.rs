@@ -821,6 +821,61 @@ pub fn persist_credential_and_identity(
     Ok(())
 }
 
+/// Persists a credential and its public identity atomically while holding the shared
+/// credential lock so explicit replacement/re-enrollment is mutually exclusive with concurrent
+/// anonymous enrollment and conditional QR claim confirmation updates.
+pub async fn persist_credential_and_identity_under_lock(
+    cfg: &EdgeConfig,
+    cred: &ControlledNodeCredential,
+) -> Result<(), String> {
+    let _enroll_lock =
+        crate::instance_lock::acquire_credential_enroll_lock(&cfg.credential_path).await?;
+    persist_credential_and_identity(cfg, cred)
+}
+
+/// Conditionally updates `claimState` (and optional `nodeId`/`displayName`) on disk ONLY when
+/// the credential currently on disk exists, parses cleanly, and matches `expected_server_id`
+/// (and `expected_node_id` when both sides specify one), serialized under the credential lock.
+pub async fn update_claimed_credential_under_lock(
+    cfg: &EdgeConfig,
+    expected_server_id: &str,
+    expected_node_id: Option<&str>,
+    next_claim_state: &str,
+    next_display_name: Option<&str>,
+) -> Result<ControlledNodeCredential, String> {
+    let _enroll_lock =
+        crate::instance_lock::acquire_credential_enroll_lock(&cfg.credential_path).await?;
+    if !cfg.credential_path.exists() {
+        return Err("qr_auth_credential_changed: credential missing on disk".to_string());
+    }
+    let mut disk = load_credential(&cfg.credential_path)
+        .map_err(|e| format!("qr_auth_credential_changed: failed to reload credential: {e}"))?;
+    if disk.server_id != expected_server_id {
+        return Err(format!(
+            "qr_auth_credential_changed: active credential {} differs from expected {}",
+            disk.server_id, expected_server_id
+        ));
+    }
+    if let (Some(disk_nid), Some(exp_nid)) = (disk.node_id.as_deref(), expected_node_id) {
+        if disk_nid != exp_nid {
+            return Err(format!(
+                "qr_auth_credential_changed: active nodeId {} differs from expected {}",
+                disk_nid, exp_nid
+            ));
+        }
+    } else if disk.node_id.is_none() {
+        if let Some(exp_nid) = expected_node_id {
+            disk.node_id = Some(exp_nid.to_string());
+        }
+    }
+    disk.claim_state = Some(next_claim_state.to_string());
+    if let Some(name) = next_display_name {
+        disk.display_name = Some(name.to_string());
+    }
+    persist_credential_and_identity(cfg, &disk)?;
+    Ok(disk)
+}
+
 pub fn load_credential(path: &Path) -> Result<ControlledNodeCredential, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("read_credential:{e}"))?;
     let mut cred: ControlledNodeCredential =

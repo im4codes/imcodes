@@ -488,6 +488,8 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             let session_id = created.session_id;
             let poll_secret = created.poll_secret;
             let server_url = cred.server_url.clone();
+            let expected_server_id = cred.server_id.clone();
+            let expected_node_id = cred.node_id.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -530,24 +532,51 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                         Ok(poll) => match poll.status.as_str() {
                             "pending" => continue,
                             "confirmed" => {
+                                let mut disk_changed = false;
                                 if let Some(ref sync) = cred_sync {
-                                    let updated = {
-                                        let mut cguard = sync.cred_shared.lock().await;
-                                        cguard.claim_state = Some("claimed".to_string());
-                                        let _ = persist_credential_and_identity(&sync.cfg, &cguard);
-                                        cguard.clone()
-                                    };
-                                    let _ = sync.cred_watch_tx.send(updated);
+                                    match crate::enrollment::update_claimed_credential_under_lock(
+                                        &sync.cfg,
+                                        &expected_server_id,
+                                        expected_node_id.as_deref(),
+                                        "claimed",
+                                        None,
+                                    )
+                                    .await
+                                    {
+                                        Ok(disk_cred) => {
+                                            let updated = {
+                                                let mut cguard = sync.cred_shared.lock().await;
+                                                if cguard.server_id == expected_server_id {
+                                                    cguard.claim_state = disk_cred.claim_state.clone();
+                                                    cguard.node_id = disk_cred.node_id.clone();
+                                                    Some(cguard.clone())
+                                                } else {
+                                                    None
+                                                }
+                                            };
+                                            if let Some(updated) = updated {
+                                                let _ = sync.cred_watch_tx.send(updated);
+                                            }
+                                        }
+                                        Err(_) => {
+                                            disk_changed = true;
+                                        }
+                                    }
                                 }
                                 let mut guard = lock.lock().await;
                                 if guard.session_id.as_deref() == Some(session_id.as_str()) {
-                                    guard.status = "confirmed".to_string();
+                                    if disk_changed {
+                                        guard.status = "error".to_string();
+                                        guard.error = Some("qr_auth_credential_changed".to_string());
+                                    } else {
+                                        guard.status = "confirmed".to_string();
+                                        guard.error = None;
+                                    }
                                     guard.session_id = None;
                                     guard.qr_url = None;
                                     guard.qr_size = None;
                                     guard.qr_path = None;
                                     guard.expires_at = None;
-                                    guard.error = None;
                                 }
                                 break;
                             }

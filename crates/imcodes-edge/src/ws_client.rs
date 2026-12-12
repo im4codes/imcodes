@@ -433,8 +433,8 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
             .and_then(|v| v.as_str())
             .filter(|s| is_valid_node_id(s));
 
-        let updated = {
-            let mut guard = cred_shared.lock().await;
+        let matched_ids = {
+            let guard = cred_shared.lock().await;
             if let Some(sid) = payload_server_id {
                 if sid != guard.server_id {
                     return InboundDecision::Continue;
@@ -444,17 +444,33 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                 if existing != incoming {
                     return InboundDecision::Continue;
                 }
-            } else if guard.node_id.is_none() {
-                if let Some(incoming) = payload_node_id {
-                    guard.node_id = Some(incoming.to_string());
+            }
+            (
+                guard.server_id.clone(),
+                guard.node_id.clone().or_else(|| payload_node_id.map(str::to_string)),
+            )
+        };
+        let persisted = crate::enrollment::update_claimed_credential_under_lock(
+            cfg,
+            &matched_ids.0,
+            matched_ids.1.as_deref(),
+            next_state,
+            payload_server_name.as_deref(),
+        )
+        .await;
+        let updated = match persisted {
+            Ok(disk_cred) => {
+                let mut guard = cred_shared.lock().await;
+                if guard.server_id == matched_ids.0 {
+                    guard.claim_state = disk_cred.claim_state.clone();
+                    guard.node_id = disk_cred.node_id.clone();
+                    guard.display_name = disk_cred.display_name.clone();
+                    Some(guard.clone())
+                } else {
+                    None
                 }
             }
-            guard.claim_state = Some(next_state.to_string());
-            if let Some(name) = payload_server_name {
-                guard.display_name = Some(name);
-            }
-            let _ = persist_credential_and_identity(cfg, &guard);
-            Some(guard.clone())
+            Err(_) => None,
         };
         if let (Some(tx), Some(cred)) = (cred_watch_tx, updated) {
             let _ = tx.send(cred);
