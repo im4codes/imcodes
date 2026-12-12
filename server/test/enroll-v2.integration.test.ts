@@ -15,7 +15,7 @@ import { CONTROLLED_NODE_ABI_EDGE, CONTROLLED_NODE_ABI_GLIBC217, CONTROLLED_NODE
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { Hono } from 'hono';
 import { runBootstrapPage } from './helpers/controlled-node-bootstrap.js';
-import { randomBytes, createHash } from 'node:crypto';
+import { randomBytes, createHash, createCipheriv } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { mkdtemp, readFile, writeFile, mkdir, rm, readdir, rename, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7952,5 +7952,117 @@ describe('remote_link stale/undecryptable key recovery (real PostgreSQL)', () =>
     const serializedErrors = JSON.stringify(errorSpy.mock.calls);
     expect(serializedErrors).not.toContain(TEST_ENCRYPTION_KEY);
     expect(serializedErrors).not.toContain('corrupt-ciphertext-after-mint');
+  });
+
+  function encryptRawJsonForTest(value: unknown, encryptionKey: string): string {
+    const key = createHash('sha256').update(encryptionKey, 'utf8').digest();
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+    return Buffer.concat([iv, ciphertext, cipher.getAuthTag()]).toString('base64');
+  }
+
+  it('recovers when issued_encrypted_ticket decrypts under current key to JSON null or non-object/non-string shape', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+
+    for (const badTicketPayload of [null, [], 'raw-string', { ticket: 12345 }] as const) {
+      await db.execute('DELETE FROM controlled_node_enrollments_v2 WHERE owner_user_id = $1', [userId]);
+      const staleTicket = hex(32);
+      const validEncCode = encryptBotConfig({
+        enrollCode: hex(32),
+        codeHash: sha256(hex(32)),
+        os: 'linux',
+        arch: 'x64',
+        serverUrl: 'http://localhost',
+      }, TEST_ENCRYPTION_KEY);
+      const badEncTicket = encryptRawJsonForTest(badTicketPayload, TEST_ENCRYPTION_KEY);
+
+      const poisoned = await db.queryOne<{ id: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+            encrypted_code, encrypted_ticket, delivery, consumed_count, max_consumes,
+            ticket_expires_at, expires_at, reusable, created_at, abi_profile, abi_variants, with_remote_desktop)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, 'remote_link', 0, NULL,
+                 NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb, FALSE)
+         RETURNING id`,
+        [sha256(staleTicket), sha256(hex(32)), userId, sha256(FAKE_BINARY), validEncCode, badEncTicket, Date.now()],
+      );
+
+      const res = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2,
+          abiProfile: CONTROLLED_NODE_ABI_MODERN,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json() as { ticketId: string; ticket: string };
+      expect(body.ticketId).not.toBe(poisoned!.id);
+
+      const oldRow = await db.queryOne<{ revoked_at: number | null }>(
+        'SELECT revoked_at FROM controlled_node_enrollments_v2 WHERE id = $1',
+        [poisoned!.id],
+      );
+      expect(oldRow?.revoked_at).toEqual(expect.any(Number));
+      expect((await app.request('/api/enroll/v2/download', {
+        headers: { authorization: `Bearer ${body.ticket}` },
+      })).status).toBe(200);
+    }
+  });
+
+  it('recovers when encrypted_code decrypts under current key to JSON null or non-object/non-string shape without checking synthetic code_hash', async () => {
+    const app = buildApp();
+    const userId = `u_${hex(4)}`;
+    await createUser(db, userId);
+    const o = await owner(userId);
+
+    for (const badCodePayload of [null, [], 42, { enrollCode: 12345 }, { enrollCode: '' }] as const) {
+      await db.execute('DELETE FROM controlled_node_enrollments_v2 WHERE owner_user_id = $1', [userId]);
+      const validTicket = hex(32);
+      const validEncTicket = encryptBotConfig({ ticket: validTicket }, TEST_ENCRYPTION_KEY);
+      const badEncCode = encryptRawJsonForTest(badCodePayload, TEST_ENCRYPTION_KEY);
+
+      const poisoned = await db.queryOne<{ id: string }>(
+        `INSERT INTO controlled_node_enrollments_v2
+           (ticket_hash, code_hash, owner_user_id, os, arch, artifact_sha256,
+            encrypted_code, encrypted_ticket, delivery, consumed_count, max_consumes,
+            ticket_expires_at, expires_at, reusable, created_at, abi_profile, abi_variants, with_remote_desktop)
+         VALUES ($1, $2, $3, 'linux', 'x64', $4, $5, $6, 'remote_link', 0, NULL,
+                 NULL, NULL, TRUE, $7, 'modern', '{}'::jsonb, FALSE)
+         RETURNING id`,
+        [sha256(validTicket), sha256(hex(32)), userId, sha256(FAKE_BINARY), badEncCode, validEncTicket, Date.now()],
+      );
+
+      const res = await app.request('/api/enroll/v2/ticket', {
+        method: 'POST',
+        headers: ticketHeaders(userId, o),
+        body: JSON.stringify({
+          version: 2,
+          abiProfile: CONTROLLED_NODE_ABI_MODERN,
+          os: 'linux',
+          arch: 'x64',
+          delivery: CONTROLLED_NODE_TICKET_DELIVERY.REMOTE_LINK,
+        }),
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json() as { ticketId: string; ticket: string };
+      expect(body.ticketId).not.toBe(poisoned!.id);
+
+      const oldRow = await db.queryOne<{ revoked_at: number | null }>(
+        'SELECT revoked_at FROM controlled_node_enrollments_v2 WHERE id = $1',
+        [poisoned!.id],
+      );
+      expect(oldRow?.revoked_at).toEqual(expect.any(Number));
+      expect((await app.request('/api/enroll/v2/download', {
+        headers: { authorization: `Bearer ${body.ticket}` },
+      })).status).toBe(200);
+    }
   });
 });

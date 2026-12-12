@@ -383,39 +383,65 @@ type InsertedTicketRow = {
   encrypted_code: string;
 };
 
+function decryptPlainRecord(
+  encrypted: string | null | undefined,
+  encryptionKey: string,
+  missingReason: string,
+  decryptFailedReason: string,
+  corruptReason: string,
+): { ok: true; record: Record<string, unknown> } | { ok: false; reason: string } {
+  if (!encrypted) {
+    return { ok: false, reason: missingReason };
+  }
+  let parsed: unknown;
+  try {
+    parsed = decryptBotConfig(encrypted, encryptionKey);
+  } catch {
+    return { ok: false, reason: decryptFailedReason };
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: corruptReason };
+  }
+  return { ok: true, record: parsed as Record<string, unknown> };
+}
+
 /**
  * Verify and unwrap an active `remote_link` row returned by `INSERT ... ON CONFLICT`.
- * Ensures both the encrypted bearer ticket (decryptable + matching `ticket_hash`)
- * and `encrypted_code` (decryptable with a non-empty `enrollCode`) are usable under
- * the current `BOT_ENCRYPTION_KEY`. Synthetic test `code_hash` values are left unchecked.
+ * Ensures both the encrypted bearer ticket (decryptable plain-object + 64-hex `ticket`
+ * matching `ticket_hash`) and `encrypted_code` (decryptable plain-object + non-empty string
+ * `enrollCode`) are usable under the current `BOT_ENCRYPTION_KEY`. Synthetic test `code_hash`
+ * values are left unchecked.
  */
 function verifyAndUnwrapRemoteLinkTicket(
   row: InsertedTicketRow,
   encryptionKey: string,
 ): { ok: true; ticket: string } | { ok: false; reason: string } {
-  if (!row.issued_encrypted_ticket) {
-    return { ok: false, reason: 'stable_remote_ticket_missing' };
+  const ticketPayload = decryptPlainRecord(
+    row.issued_encrypted_ticket,
+    encryptionKey,
+    'stable_remote_ticket_missing',
+    'stable_remote_ticket_decrypt_failed',
+    'stable_remote_ticket_corrupt',
+  );
+  if (!ticketPayload.ok) {
+    return ticketPayload;
   }
-  let decryptedTicket: Record<string, string>;
-  try {
-    decryptedTicket = decryptBotConfig(row.issued_encrypted_ticket, encryptionKey);
-  } catch {
-    return { ok: false, reason: 'stable_remote_ticket_decrypt_failed' };
-  }
-  const ticket = decryptedTicket.ticket ?? '';
-  if (!/^[a-f0-9]{64}$/.test(ticket) || sha256Hex(ticket) !== row.ticket_hash) {
+  const ticket = ticketPayload.record.ticket;
+  if (typeof ticket !== 'string' || !/^[a-f0-9]{64}$/.test(ticket) || sha256Hex(ticket) !== row.ticket_hash) {
     return { ok: false, reason: 'stable_remote_ticket_corrupt' };
   }
-  if (!row.encrypted_code) {
-    return { ok: false, reason: 'stable_remote_code_missing' };
+  const codePayload = decryptPlainRecord(
+    row.encrypted_code,
+    encryptionKey,
+    'stable_remote_code_missing',
+    'stable_remote_code_decrypt_failed',
+    'stable_remote_code_corrupt',
+  );
+  if (!codePayload.ok) {
+    return codePayload;
   }
-  let decryptedCode: Record<string, string>;
-  try {
-    decryptedCode = decryptBotConfig(row.encrypted_code, encryptionKey);
-  } catch {
-    return { ok: false, reason: 'stable_remote_code_decrypt_failed' };
-  }
-  if (typeof decryptedCode.enrollCode !== 'string' || decryptedCode.enrollCode.length === 0) {
+  const enrollCode = codePayload.record.enrollCode;
+  if (typeof enrollCode !== 'string' || enrollCode.length === 0) {
     return { ok: false, reason: 'stable_remote_code_corrupt' };
   }
   return { ok: true, ticket };
