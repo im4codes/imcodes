@@ -17,6 +17,7 @@ export interface DaemonInstallGuideCopyTargets {
 
 export interface DaemonInstallGuideProps {
   commands: DaemonBindCommands;
+  hasRealBindKey?: boolean;
   downloadBaseUrl?: string | null;
   canCopy?: boolean;
   copiedTarget: string | null;
@@ -48,6 +49,7 @@ interface DesktopInstallerOption {
  */
 export function DaemonInstallGuide({
   commands,
+  hasRealBindKey = true,
   downloadBaseUrl,
   canCopy = true,
   copiedTarget,
@@ -64,6 +66,13 @@ export function DaemonInstallGuide({
   const btnStyle = compactButtons
     ? { fontSize: 11, whiteSpace: 'nowrap' as const }
     : { whiteSpace: 'nowrap' as const };
+
+  const unixCmd = hasRealBindKey ? commands.unixInstallBind : commands.unixInstallOnly;
+  const winCmd = hasRealBindKey ? commands.windowsInstallBind : commands.windowsInstallOnly;
+  const npmCmd = hasRealBindKey ? commands.npmInstallBind : commands.npmFallback;
+  const unixLabelKey = hasRealBindKey ? unixCopyLabelKey : 'api_key.copy_install_unix';
+  const winLabelKey = hasRealBindKey ? 'api_key.copy_install_bind_win' : 'api_key.copy_install_win';
+  const npmLabelKey = hasRealBindKey ? 'api_key.copy_npm_install_bind' : 'api_key.copy_npm_install';
 
   const desktopOptions: DesktopInstallerOption[] = [
     {
@@ -104,22 +113,22 @@ export function DaemonInstallGuide({
         <div class="api-key-banner-hint daemon-guide-pending-hint">{pendingHint}</div>
       )}
 
-      {/* Option 1: One-line CLI install + bind */}
+      {/* Option 1: One-line CLI install (+ bind when key is available) */}
       <div class="daemon-guide-section">
         <div class="daemon-guide-section-title">{t('api_key.cli_install_section_title')}</div>
         <div class="daemon-guide-stack">
           <div>
             <div class="api-key-banner-label">{t('api_key.unix_install_bind_command')}</div>
             <div class="api-key-banner-row">
-              <code class="api-key-banner-code">{commands.unixInstallBind}</code>
+              <code class="api-key-banner-code">{unixCmd}</code>
               {canCopy && onCopy && (
                 <button
                   type="button"
                   class="btn btn-primary"
                   style={btnStyle}
-                  onClick={() => onCopy(copyTargets.unix, commands.unixInstallBind)}
+                  onClick={() => onCopy(copyTargets.unix, unixCmd)}
                 >
-                  {copiedTarget === copyTargets.unix ? t('api_key.copied') : t(unixCopyLabelKey)}
+                  {copiedTarget === copyTargets.unix ? t('api_key.copied') : t(unixLabelKey)}
                 </button>
               )}
             </div>
@@ -128,15 +137,15 @@ export function DaemonInstallGuide({
           <div>
             <div class="api-key-banner-label">{t('api_key.win_install_bind_command')}</div>
             <div class="api-key-banner-row">
-              <code class="api-key-banner-code">{commands.windowsInstallBind}</code>
+              <code class="api-key-banner-code">{winCmd}</code>
               {canCopy && onCopy && (
                 <button
                   type="button"
                   class="btn btn-secondary"
                   style={btnStyle}
-                  onClick={() => onCopy(copyTargets.win, commands.windowsInstallBind)}
+                  onClick={() => onCopy(copyTargets.win, winCmd)}
                 >
-                  {copiedTarget === copyTargets.win ? t('api_key.copied') : t('api_key.copy_install_bind_win')}
+                  {copiedTarget === copyTargets.win ? t('api_key.copied') : t(winLabelKey)}
                 </button>
               )}
             </div>
@@ -190,23 +199,28 @@ export function DaemonInstallGuide({
             </button>
           )}
         </div>
+        {!hasRealBindKey && (
+          <div class="api-key-banner-hint" style={{ marginTop: 6, marginBottom: 0 }}>
+            {t('api_key.bind_template_replace_hint')}
+          </div>
+        )}
       </div>
 
       {extraRows}
 
-      {/* Fallback: explicit manual npm install + bind */}
+      {/* Fallback: explicit manual npm install (+ bind when key is available) */}
       <div class="daemon-guide-section daemon-guide-fallback">
         <div class="api-key-banner-label">{t('api_key.npm_fallback_title')}</div>
         <div class="api-key-banner-row">
-          <code class="api-key-banner-code">{commands.npmInstallBind}</code>
+          <code class="api-key-banner-code">{npmCmd}</code>
           {canCopy && onCopy && (
             <button
               type="button"
               class="btn btn-secondary"
               style={btnStyle}
-              onClick={() => onCopy(copyTargets.npm, commands.npmInstallBind)}
+              onClick={() => onCopy(copyTargets.npm, npmCmd)}
             >
-              {copiedTarget === copyTargets.npm ? t('api_key.copied') : t('api_key.copy_npm_install_bind')}
+              {copiedTarget === copyTargets.npm ? t('api_key.copied') : t(npmLabelKey)}
             </button>
           )}
         </div>

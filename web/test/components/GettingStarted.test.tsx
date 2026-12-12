@@ -51,6 +51,8 @@ describe('GettingStarted and shared bind command contract', () => {
     const bindUrl = 'https://app.im.codes/bind/imc_bind_xyz';
     const cmds = buildDaemonBindCommands(bindUrl);
     expect(cmds.bindUrl).toBe(bindUrl);
+    expect(cmds.unixInstallOnly).toBe('curl -fsSL https://im.codes/install.sh | bash');
+    expect(cmds.windowsInstallOnly).toBe('irm https://im.codes/install.ps1 | iex');
     expect(cmds.unixInstallBind).toBe(`curl -fsSL https://im.codes/install.sh | bash && imcodes bind ${bindUrl}`);
     expect(cmds.windowsInstallBind).toBe(`irm https://im.codes/install.ps1 | iex; imcodes bind ${bindUrl}`);
     expect(cmds.bindOnly).toBe(`imcodes bind ${bindUrl}`);
@@ -61,7 +63,7 @@ describe('GettingStarted and shared bind command contract', () => {
     );
   });
 
-  it('renders localized headings, preview CLI/npm options, and all 5 desktop downloads before key generation', () => {
+  it('renders localized headings, copyable OS/npm install options, shell-safe bind template, and all 5 desktop downloads before key generation', () => {
     localStorage.setItem('rcc_auth', JSON.stringify({ baseUrl: 'https://self.example.com' }));
     render(<GettingStarted keys={[]} onKeyCreated={vi.fn()} onDeviceAppeared={vi.fn()} />);
 
@@ -70,19 +72,39 @@ describe('GettingStarted and shared bind command contract', () => {
     expect(screen.getByText('getting_started.step1_pending')).toBeTruthy();
     expect(screen.getByText('getting_started.step2_title')).toBeTruthy();
     expect(screen.getByText('getting_started.step2_generate_hint')).toBeTruthy();
+    expect(screen.getByText('api_key.bind_template_replace_hint')).toBeTruthy();
     expect(screen.getByText('getting_started.rebind_hint')).toBeTruthy();
 
-    // No hardcoded legacy English strings remain
+    // No hardcoded legacy English strings or angle-bracket shell-redirection placeholders
     expect(document.body.textContent).not.toContain('Connect a Device');
     expect(document.body.textContent).not.toContain('Step 2: Run this command');
     expect(document.body.textContent).not.toContain('Waiting for your device to appear');
+    expect(document.body.textContent).not.toContain('<api-key>');
+    expect(document.body.textContent).not.toContain('<your-api-key>');
 
-    // Preview commands and desktop direct download links are visible immediately
-    expect(screen.getByText('curl -fsSL https://im.codes/install.sh | bash && imcodes bind https://self.example.com/bind/<api-key>')).toBeTruthy();
-    expect(screen.getByText('irm https://im.codes/install.ps1 | iex; imcodes bind https://self.example.com/bind/<api-key>')).toBeTruthy();
-    expect(screen.getByText('imcodes bind https://self.example.com/bind/<api-key>')).toBeTruthy();
-    expect(screen.getByText('npm install -g imcodes && imcodes bind https://self.example.com/bind/<api-key>')).toBeTruthy();
+    // Copyable install-only commands + shell-safe bind template visible before key generation
+    const expectedUnixInstall = 'curl -fsSL https://im.codes/install.sh | bash';
+    const expectedWinInstall = 'irm https://im.codes/install.ps1 | iex';
+    const expectedBindTemplate = 'imcodes bind https://self.example.com/bind/YOUR_API_KEY';
+    const expectedNpmInstall = 'npm install -g imcodes';
+    expect(screen.getByText(expectedUnixInstall)).toBeTruthy();
+    expect(screen.getByText(expectedWinInstall)).toBeTruthy();
+    expect(screen.getByText(expectedBindTemplate)).toBeTruthy();
+    expect(screen.getByText(expectedNpmInstall)).toBeTruthy();
     expect(document.body.textContent).toContain('--registry=https://mirrors.cloud.tencent.com/npm/');
+
+    // One-click copy works BEFORE generating a key across all OS / npm / bind options
+    fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_install_unix' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expectedUnixInstall);
+
+    fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_install_win' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expectedWinInstall);
+
+    fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_bind_command' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expectedBindTemplate);
+
+    fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_npm_install' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith(expectedNpmInstall);
 
     for (const path of [
       CLIENT_DOWNLOAD_PATHS.macArm64,
@@ -93,6 +115,23 @@ describe('GettingStarted and shared bind command contract', () => {
     ]) {
       expect(document.querySelector(`a[href="https://self.example.com${path}"]`)).toBeTruthy();
     }
+  });
+
+  it('keeps install copy buttons active when an existing key is present without raw secret', () => {
+    localStorage.setItem('rcc_auth', JSON.stringify({ baseUrl: 'https://self.example.com' }));
+    render(
+      <GettingStarted
+        keys={[{ id: 'k-old', label: 'old', createdAt: 1_700_000_000_000, revokedAt: null }]}
+        onKeyCreated={vi.fn()}
+        onDeviceAppeared={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('getting_started.existing_key_note')).toBeTruthy();
+    expect(screen.getByText('api_key.bind_template_replace_hint')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_install_unix' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith('curl -fsSL https://im.codes/install.sh | bash');
+    fireEvent.click(screen.getByRole('button', { name: 'api_key.copy_npm_install' }));
+    expect(navigator.clipboard.writeText).toHaveBeenCalledWith('npm install -g imcodes');
   });
 
   it('fills generated bind URL across all 4 CLI/npm commands with copy actions and clipboard fallback hint', async () => {

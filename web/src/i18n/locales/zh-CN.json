@@ -1719,7 +1719,11 @@
     "bind_existing_title": "方式 3：已安装 Daemon 直接绑定",
     "npm_fallback_title": "兜底方式：npm 手动安装并绑定（当一键脚本无法运行时使用）",
     "copy_npm_install_bind": "复制 npm 兜底命令",
-    "npm_fallback_mirror_hint": "国内网络或拉取较慢时，可在 && 前追加镜像参数："
+    "npm_fallback_mirror_hint": "国内网络或拉取较慢时，可在 && 前追加镜像参数：",
+    "copy_install_unix": "复制 Linux/macOS 安装命令",
+    "copy_install_win": "复制 Windows 安装命令",
+    "copy_npm_install": "复制 npm 安装命令",
+    "bind_template_replace_hint": "模板命令：请将 YOUR_API_KEY 替换为你的 API Key，或在上方生成 Key 后直接复制完整安装并绑定命令。"
   },
   "getting_started": {
     "step1_pending": "步骤 1：生成 API Key",
@@ -1728,7 +1732,7 @@
     "subtitle": "通过命令行或桌面客户端安装 IM.codes 并绑定当前账号。",
     "step2_title": "步骤 2：在目标机器上选择任意方式安装并绑定",
     "step2_generate_hint": "先点击上方生成 API Key，即可自动填入专属绑定地址并启用一键复制；下方桌面版可直接安装使用。",
-    "existing_key_note": "将 <your-api-key> 替换为你的密钥，或前往 API Key 页面复制完整绑定命令。",
+    "existing_key_note": "可先复制下方命令安装 Daemon，再将绑定命令中的 YOUR_API_KEY 替换为你的密钥，或前往 API Key 页面复制完整命令。",
     "rebind_hint": "支持开机/登录自启（macOS / Linux）。在同一台机器上重复绑定会自动替换旧连接。",
     "waiting_device": "正在等待设备上线..."
   },

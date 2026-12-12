@@ -1719,7 +1719,11 @@
     "bind_existing_title": "Opción 3: ¿Ya tienes el Daemon CLI instalado? Vincula directamente",
     "npm_fallback_title": "Alternativa de respaldo: Instalar y vincular manualmente vía npm (si falla el script)",
     "copy_npm_install_bind": "Copiar comando npm",
-    "npm_fallback_mirror_hint": "Si la descarga desde npm es lenta, añade este parámetro de espejo antes de &&:"
+    "npm_fallback_mirror_hint": "Si la descarga desde npm es lenta, añade este parámetro de espejo antes de &&:",
+    "copy_install_unix": "Copiar instalación Linux/macOS",
+    "copy_install_win": "Copiar instalación Windows",
+    "copy_npm_install": "Copiar instalación npm",
+    "bind_template_replace_hint": "Plantilla: reemplaza YOUR_API_KEY con tu API Key o genera una clave arriba para copiar el comando completo."
   },
   "getting_started": {
     "step1_pending": "Paso 1: Genera una clave API",
@@ -1728,7 +1732,7 @@
     "subtitle": "Instala IM.codes en tu equipo mediante CLI o la app de escritorio y vincúlalo a tu cuenta.",
     "step2_title": "Paso 2: Elige un método de instalación y vinculación en tu equipo",
     "step2_generate_hint": "Genera una API Key en el Paso 1 para rellenar tu enlace de vinculación y copiarlo con un clic. La app de escritorio funciona directamente.",
-    "existing_key_note": "Reemplaza <your-api-key> con tu clave o copia el comando completo desde la pestaña API Keys.",
+    "existing_key_note": "Instala primero abajo o reemplaza YOUR_API_KEY con tu clave (o copia el comando completo desde la pestaña API Keys).",
     "rebind_hint": "Se inicia automáticamente al iniciar sesión (macOS / Linux). Volver a vincular en el mismo equipo reemplaza la conexión anterior.",
     "waiting_device": "Esperando a que aparezca tu dispositivo..."
   },

@@ -1719,7 +1719,11 @@
     "bind_existing_title": "方式 3：已安裝 Daemon 直接綁定",
     "npm_fallback_title": "兜底方式：npm 手動安裝並綁定（當一鍵腳本無法執行時使用）",
     "copy_npm_install_bind": "複製 npm 兜底命令",
-    "npm_fallback_mirror_hint": "網路較慢或國內環境可在 && 前加上鏡像參數："
+    "npm_fallback_mirror_hint": "網路較慢或國內環境可在 && 前加上鏡像參數：",
+    "copy_install_unix": "複製 Linux/macOS 安裝命令",
+    "copy_install_win": "複製 Windows 安裝命令",
+    "copy_npm_install": "複製 npm 安裝命令",
+    "bind_template_replace_hint": "範本命令：請將 YOUR_API_KEY 替換為你的 API Key，或在上方產生 Key 後直接複製完整安裝並綁定命令。"
   },
   "getting_started": {
     "step1_pending": "步驟 1：生成 API 金鑰",
@@ -1728,7 +1732,7 @@
     "subtitle": "透過命令列或桌面用戶端安裝 IM.codes 並綁定目前帳號。",
     "step2_title": "步驟 2：在目標機器上選擇任一方式安裝並綁定",
     "step2_generate_hint": "先點擊上方產生 API Key，即可自動填入專屬綁定網址並啟用一鍵複製；下方桌面版可直接安裝使用。",
-    "existing_key_note": "將 <your-api-key> 替換為你的金鑰，或前往 API Key 頁面複製完整綁定命令。",
+    "existing_key_note": "可先複製下方命令安裝 Daemon，再將綁定命令中的 YOUR_API_KEY 替換為你的金鑰，或前往 API Key 頁面複製完整命令。",
     "rebind_hint": "支援開機/登入自動啟動（macOS / Linux）。在同一台機器上重複綁定會自動替換舊連線。",
     "waiting_device": "正在等待裝置上線..."
   },

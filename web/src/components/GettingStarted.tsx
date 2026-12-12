@@ -86,9 +86,7 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
 
   const bindUrl = apiKey
     ? `${serverUrl}/bind/${apiKey}`
-    : existingKey
-      ? `${serverUrl}/bind/<your-api-key>`
-      : `${serverUrl}/bind/<api-key>`;
+    : `${serverUrl}/bind/YOUR_API_KEY`;
   const commands = buildDaemonBindCommands(bindUrl);
 
   const pendingHint = !hasBindUrl
@@ -127,8 +125,9 @@ export function GettingStarted({ keys, onKeyCreated, onDeviceAppeared }: Props) 
           )}
           <DaemonInstallGuide
             commands={commands}
+            hasRealBindKey={Boolean(apiKey)}
             downloadBaseUrl={serverUrl}
-            canCopy={Boolean(apiKey)}
+            canCopy={true}
             copiedTarget={copiedTarget}
             onCopy={handleCopy}
             unixCopyLabelKey="api_key.copy"

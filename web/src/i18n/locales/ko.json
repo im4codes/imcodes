@@ -1719,7 +1719,11 @@
     "bind_existing_title": "방법 3: 이미 Daemon이 설치된 경우 바로 바인딩",
     "npm_fallback_title": "폴백 방식: npm 수동 설치 및 바인딩 (설치 스크립트를 실행할 수 없을 때 사용)",
     "copy_npm_install_bind": "npm 명령 복사",
-    "npm_fallback_mirror_hint": "네트워크가 느린 환경에서는 && 앞에 다음 미러 옵션을 추가하세요:"
+    "npm_fallback_mirror_hint": "네트워크가 느린 환경에서는 && 앞에 다음 미러 옵션을 추가하세요:",
+    "copy_install_unix": "Linux/macOS 설치 복사",
+    "copy_install_win": "Windows 설치 복사",
+    "copy_npm_install": "npm 설치 복사",
+    "bind_template_replace_hint": "템플릿: YOUR_API_KEY를 실제 API 키로 바꾸거나 위에서 키를 생성해 전체 설치+바인딩 명령을 복사하세요."
   },
   "getting_started": {
     "step1_pending": "1단계: API 키 생성",
@@ -1728,7 +1732,7 @@
     "subtitle": "CLI 또는 데스크톱 앱으로 IM.codes를 설치하고 계정에 연결하세요.",
     "step2_title": "2단계: 대상 기기에서 설치 및 바인딩 방법 선택",
     "step2_generate_hint": "1단계에서 API 키를 생성하면 전용 바인딩 URL이 자동 채워지고 원클릭 복사가 활성화됩니다. 데스크톱 앱은 바로 설치해 사용할 수 있습니다.",
-    "existing_key_note": "<your-api-key>를 실제 키로 바꾸거나 API 키 탭에서 전체 명령을 복사하세요.",
+    "existing_key_note": "먼저 아래 명령으로 설치한 뒤 YOUR_API_KEY를 실제 키로 바꾸거나 API 키 탭에서 전체 명령을 복사하세요.",
     "rebind_hint": "로그인 시 자동 실행됩니다 (macOS / Linux). 같은 기기에서 다시 바인딩하면 이전 연결을 대체합니다.",
     "waiting_device": "기기가 연결되기를 기다리는 중..."
   },

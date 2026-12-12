@@ -1572,6 +1572,10 @@ describe('generic i18n coverage guard', () => {
         'npm_fallback_title',
         'copy_npm_install_bind',
         'npm_fallback_mirror_hint',
+        'copy_install_unix',
+        'copy_install_win',
+        'copy_npm_install',
+        'bind_template_replace_hint',
       ]),
     );
     expect(enGettingStartedKeys).toEqual(

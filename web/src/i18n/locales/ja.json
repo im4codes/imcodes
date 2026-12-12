@@ -1719,7 +1719,11 @@
     "bind_existing_title": "方法 3：Daemon 導入済みの場合は直接紐付け",
     "npm_fallback_title": "フォールバック：npm 手動インストール＆紐付け（スクリプトが使えない場合）",
     "copy_npm_install_bind": "npm コマンドをコピー",
-    "npm_fallback_mirror_hint": "通信が遅い環境では && の前に以下のミラー指定を追加できます："
+    "npm_fallback_mirror_hint": "通信が遅い環境では && の前に以下のミラー指定を追加できます：",
+    "copy_install_unix": "Linux/macOS インストールをコピー",
+    "copy_install_win": "Windows インストールをコピー",
+    "copy_npm_install": "npm インストールをコピー",
+    "bind_template_replace_hint": "テンプレート：YOUR_API_KEY を実際の API キーに置き換えるか、上でキーを生成して完全なコマンドをコピーしてください。"
   },
   "getting_started": {
     "step1_pending": "ステップ1: APIキーを生成する",
@@ -1728,7 +1732,7 @@
     "subtitle": "CLI またはデスクトップアプリから IM.codes を導入し、アカウントに紐付けます。",
     "step2_title": "ステップ 2：対象マシンでインストール・紐付け方法を選択",
     "step2_generate_hint": "ステップ 1 で API キーを生成すると専用の紐付け URL が自動入力され、ワンクリックでコピーできます。デスクトップ版はそのまま導入可能です。",
-    "existing_key_note": "<your-api-key> をキーに置き換えるか、API キー画面から完全なコマンドをコピーしてください。",
+    "existing_key_note": "先に下のコマンドで導入し、紐付けコマンドの YOUR_API_KEY をキーに置き換えるか API キー画面から完全なコマンドをコピーしてください。",
     "rebind_hint": "ログイン時に自動起動します（macOS / Linux）。同じマシンで再紐付けすると以前の接続を置き換えます。",
     "waiting_device": "デバイスの接続を待っています..."
   },
