@@ -1,4 +1,5 @@
 import type { Database } from './client.js';
+import { ANONYMOUS_USER_ID } from '../../../shared/anonymous-qr-auth.js';
 
 export interface ResolvedUser {
   id: string;
@@ -20,8 +21,8 @@ export async function resolveUserByIdentifier(
   input: string,
 ): Promise<ResolvedUser | null> {
   const identifier = input.trim();
-  if (!identifier) return null;
-  return db.queryOne<ResolvedUser>(
+  if (!identifier || identifier === ANONYMOUS_USER_ID) return null;
+  const user = await db.queryOne<ResolvedUser>(
     `SELECT id, display_name, username
        FROM users
       WHERE id = $1 OR lower(username) = lower($1)
@@ -29,4 +30,5 @@ export async function resolveUserByIdentifier(
       LIMIT 1`,
     [identifier],
   );
+  return user && user.id === ANONYMOUS_USER_ID ? null : user;
 }

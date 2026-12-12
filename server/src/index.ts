@@ -95,6 +95,8 @@ import { adminRoutes } from './routes/admin.js';
 import { bindRoutes } from './routes/bind.js';
 import { downloadsRoutes } from './routes/downloads.js';
 import { enrollRoutes, runEnrollmentRetention } from './routes/enroll.js';
+import { qrAuthRoutes } from './routes/qr-auth.js';
+import { cleanupExpiredAnonymousServers } from './services/anonymous-enroll.js';
 import { controlledNodeInstallCommandRoutes } from './routes/controlled-node-install.js';
 import { CONTROLLED_NODE_INSTALL_COMMAND_PATH } from './services/controlled-node-install-command.js';
 import { REMOTE_EXEC_MAX_TIMEOUT_MS } from '../../shared/remote-exec.js';
@@ -904,6 +906,7 @@ export function buildApp(env: Env, options: BuildAppOptions = {}) {
   app.route('/api/bind', bindRoutes);
   app.route('/api/downloads', downloadsRoutes);
   app.route('/api/enroll', enrollRoutes);
+  app.route('/api/qr-auth', qrAuthRoutes);
   // Top-level and deliberately short: this URL is typed by hand, read off a
   // phone screen and dictated over the phone. It serves a script, never data.
   app.route(CONTROLLED_NODE_INSTALL_COMMAND_PATH, controlledNodeInstallCommandRoutes);
@@ -1991,6 +1994,13 @@ function scheduleCrons(env: Env) {
         if (rows > 0) logger.info({ rows }, 'Expired controlled-node enrollment rows removed');
       })
       .catch((err) => logger.error({ err }, 'Controlled-node enrollment retention failed'));
+    cleanupExpiredAnonymousServers(env.DB)
+      .then(({ deletedServers, expiredQrSessions }) => {
+        if (deletedServers > 0 || expiredQrSessions > 0) {
+          logger.info({ deletedServers, expiredQrSessions }, 'Expired anonymous servers and QR sessions cleaned up');
+        }
+      })
+      .catch((err) => logger.error({ err }, 'Anonymous server cleanup failed'));
   });
   cron.schedule('* * * * *', () => {
     jobDispatchCron(env).catch((err) => logger.error({ err }, 'Job dispatch cron failed'));

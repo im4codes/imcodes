@@ -22,6 +22,7 @@ import {
 import { logAudit } from '../security/audit.js';
 import { requireAuth } from '../security/authorization.js';
 import { USER_STATUS, isUserStatusActive, userStatusDenialCode } from '../../../shared/user-status.js';
+import { ANONYMOUS_USER_ID } from '../../../shared/anonymous-qr-auth.js';
 import { closeConnectionsOfInactiveUsers, revokeAccountEverywhere } from '../ws/account-watch.js';
 import { globalTaskHub } from '../services/global-task-hub.js';
 import { EmailServiceError, getEmailConfigStatus, sendEmail } from '../services/email.js';
@@ -65,6 +66,7 @@ adminRoutes.get('/users', async (c) => {
 
 adminRoutes.post('/users/:id/approve', async (c) => {
   const targetId = c.req.param('id');
+  if (targetId === ANONYMOUS_USER_ID) return c.json({ error: 'not_found' }, 404);
   const adminUserId = c.get('adminUserId' as never) as string;
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
   const plugin = getLoadedEnterpriseServerPlugin();
@@ -122,6 +124,7 @@ adminRoutes.post('/users/:id/approve', async (c) => {
 
 adminRoutes.post('/users/:id/disable', async (c) => {
   const targetId = c.req.param('id');
+  if (targetId === ANONYMOUS_USER_ID) return c.json({ error: 'not_found' }, 404);
   const adminUserId = c.get('adminUserId' as never) as string;
   if (targetId === adminUserId) return c.json({ error: 'cannot_modify_self' }, 403);
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
@@ -199,6 +202,7 @@ adminRoutes.post('/users/:id/disable', async (c) => {
 
 adminRoutes.delete('/users/:id', async (c) => {
   const targetId = c.req.param('id');
+  if (targetId === ANONYMOUS_USER_ID) return c.json({ error: 'not_found' }, 404);
   const adminUserId = c.get('adminUserId' as never) as string;
   if (targetId === adminUserId) return c.json({ error: 'cannot_modify_self' }, 403);
   const ip = c.get('clientIp' as never) as string ?? 'unknown';

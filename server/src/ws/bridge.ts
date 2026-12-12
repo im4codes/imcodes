@@ -73,7 +73,7 @@ import { performance } from 'node:perf_hooks';
 import { randomUUID, createHash } from 'node:crypto';
 import type { Database } from '../db/client.js';
 import { getPodIdentity } from '../util/pod-identity.js';
-import { DAEMON_REBALANCE_WS_CLOSE_CODE, DAEMON_REBALANCE_WS_CLOSE_REASON, daemonPodRebalancer } from './daemon-pod-rebalance.js';
+import { DAEMON_REBALANCE_WS_CLOSE_CODE, DAEMON_REBALANCE_WS_CLOSE_REASON, daemonPodRebalancer, setDefaultClaimStatePushHandler } from './daemon-pod-rebalance.js';
 import type { Env } from '../env.js';
 import { MemoryRateLimiter } from './rate-limiter.js';
 import { SHARE_MESSAGE_LANE, SHARE_MESSAGE_LANE_MAX_PENDING, shareBrowserMessageLane, type ShareMessageLane } from './share-lanes.js';
@@ -228,6 +228,12 @@ import {
   validateMachineDirectFetchResponse,
   validateMachineDirectUploadResponse,
 } from '../../../shared/machine-direct-file-transfer.js';
+import {
+  ANONYMOUS_USER_ID,
+  QR_AUTH_MSG,
+  SERVER_CLAIM_STATE,
+  type ServerClaimState,
+} from '../../../shared/anonymous-qr-auth.js';
 import {
   parseAdvertisedControlledNodeCapabilities,
   type ControlledNodeCapability,
@@ -2469,8 +2475,12 @@ export class WsBridge {
   static invalidRemoteDesktopPrivacyFramesDropped = 0;
   /** Count of malformed, stale or non-owning signed-shell lifecycle frames. */
   static invalidRemoteDesktopShellFramesDropped = 0;
+  /** Count of privileged inbound frames dropped while a node is in unclaimed anonymous state. */
+  static unclaimedInboundDropped = 0;
   /** DB-authoritative role of the connected daemon (controlled nodes are a restricted surface). */
   private daemonNodeRole: NodeRole = NODE_ROLE.FULL;
+  /** DB-authoritative claim state ('unclaimed' nodes are strictly restricted until QR-claimed). */
+  private daemonClaimState: ServerClaimState = SERVER_CLAIM_STATE.CLAIMED;
   private authenticated = false;
   private daemonAuthenticatedAt = 0;
   private rebalanceClosedWs = new WeakSet<WebSocket>();
@@ -2481,6 +2491,56 @@ export class WsBridge {
 
   setCliControlRuntimeStatus(status: CliControlRuntimeStatus | null): void {
     this.cliControlRuntimeStatus = status;
+  }
+
+  /**
+   * Transition a live connected anonymous node from `unclaimed` -> `claimed`
+   * without dropping its active WebSocket or remote-desktop routes.
+   */
+  applyClaimTransition(input: {
+    userId: string;
+    teamId?: string | null;
+    nodeId?: string;
+    serverName?: string;
+  }): boolean {
+    const prevClaimState = this.daemonClaimState;
+    this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
+    this.daemonOwnerUserId = input.userId;
+    if (typeof input.serverName === 'string' && input.serverName.trim()) {
+      this.serverName = input.serverName.trim();
+    }
+    this.remoteDesktopNodeContextCache = null;
+    const ws = this.daemonWs;
+    const generation = this.daemonGeneration;
+    if (!this.authenticated || !ws || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify({
+        type: QR_AUTH_MSG.CLAIMED,
+        claimState: SERVER_CLAIM_STATE.CLAIMED,
+        serverId: this.serverId,
+        userId: input.userId,
+        teamId: input.teamId ?? null,
+        ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+        ...(this.serverName ? { serverName: this.serverName } : {}),
+      }));
+    } catch {
+      return false;
+    }
+    if (prevClaimState === SERVER_CLAIM_STATE.UNCLAIMED && this.db) {
+      const db = this.db;
+      if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+        void this.sendRemoteDesktopNodeContext(db, ws, generation);
+      } else {
+        void this.sendCapabilitySnapshot(db, ws, generation).catch((err) => {
+          logger.warn({ err, serverId: this.serverId }, 'Post-claim capability snapshot failed');
+        });
+        this.sendToDaemon(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
+        void globalTaskHub.notifyServerState(db, this.serverId, true).catch(() => {});
+      }
+    }
+    return true;
   }
 
   private persistCliControlRuntimeStatus(status: CliControlRuntimeStatus): void {
@@ -7097,11 +7157,17 @@ export class WsBridge {
 
       // Handle binary raw PTY frames
       if (isBinary) {
-        // Binary PTY data is a FULL-daemon capability. Never route unauthenticated
-        // bytes, and never let a CONTROLLED credential bypass the text-frame
-        // allowlist by switching WebSocket opcode.
-        if (!this.authenticated || this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
-          if (this.authenticated) WsBridge.controlledInboundDropped++;
+        // Binary PTY data is a FULL-daemon claimed capability. Never route
+        // unauthenticated bytes, and never let a CONTROLLED or UNCLAIMED node
+        // bypass the text-frame allowlist by switching WebSocket opcode.
+        if (!this.authenticated || this.daemonNodeRole === NODE_ROLE.CONTROLLED || this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+          if (this.authenticated) {
+            if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+              WsBridge.controlledInboundDropped++;
+            } else {
+              WsBridge.unclaimedInboundDropped++;
+            }
+          }
           return;
         }
         this.routeBinaryFrame(data as Buffer);
@@ -7212,6 +7278,7 @@ export class WsBridge {
           arch?: string | null;
           node_id?: string | null;
           abi_profile?: unknown;
+          claim_state?: string | null;
           owner_status?: string | null;
           controlled_upgrade_status?: string | null;
           controlled_upgrade_target_version?: string | null;
@@ -7234,12 +7301,13 @@ export class WsBridge {
             arch?: string | null;
             node_id?: string | null;
             abi_profile?: unknown;
+            claim_state?: string | null;
             owner_status?: string | null;
             controlled_upgrade_status?: string | null;
             controlled_upgrade_target_version?: string | null;
             controlled_upgrade_reason?: string | null;
           }>(
-            `SELECT token_hash, user_id, name, node_role, revoked_at, os, arch, node_id, abi_profile,
+            `SELECT token_hash, user_id, name, node_role, revoked_at, os, arch, node_id, abi_profile, claim_state,
                     (SELECT u.status FROM users u WHERE u.id = servers.user_id) AS owner_status,
                     controlled_upgrade_status, controlled_upgrade_target_version, controlled_upgrade_reason,
                     controlled_worker_refresh_attempt_id, controlled_worker_refresh_phase,
@@ -7279,9 +7347,12 @@ export class WsBridge {
           return;
         }
 
-        // A daemon acts as its owner: when the owner's account is disabled (or still pending) the credential is refused, with the account's
-        // own error code as the close reason so the daemon can tell its user why (close 4003 backs off like a revoked credential: no storm).
-        if (!isUserStatusActive(server.owner_status)) {
+        // A daemon acts as its owner: when the owner's account is disabled (or still pending) the credential is refused,
+        // EXCEPT an anonymous self-enrolled `unclaimed` device owned by the non-loginable sentinel `ANONYMOUS_USER_ID`,
+        // which stays isolated to heartbeat + remote desktop signaling until claimed via QR auth.
+        const isUnclaimedAnonymous = server.claim_state === SERVER_CLAIM_STATE.UNCLAIMED
+          && server.user_id === ANONYMOUS_USER_ID;
+        if (!isUnclaimedAnonymous && !isUserStatusActive(server.owner_status)) {
           logger.warn({ serverId: this.serverId }, 'Daemon auth rejected: owner account is not active');
           ws.close(ACCOUNT_WS_CLOSE_CODE, userStatusDenialCode(server.owner_status ?? USER_STATUS.DISABLED));
           finishLocalAuth();
@@ -7459,9 +7530,17 @@ export class WsBridge {
         // in the auth frame is IGNORED (10.2). A controlled node's WS is only a
         // presence/heartbeat + MACHINE_EXEC_RESULT surface.
         this.daemonNodeRole = resolvedRole;
+        this.daemonClaimState = isUnclaimedAnonymous ? SERVER_CLAIM_STATE.UNCLAIMED : SERVER_CLAIM_STATE.CLAIMED;
         this.daemonControlledAbiProfile = resolvedControlledAbiProfile;
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
           this.closeAllTcpTunnels(1008, 'controlled_node_denied');
+        }
+        if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+          this.closeAllTcpTunnels(1008, 'server_unclaimed');
+          for (const bs of [...this.browserSockets]) {
+            try { bs.close(1008, 'server_unclaimed'); } catch { /* ignore */ }
+            this.browserSockets.delete(bs);
+          }
         }
         this.daemonOwnerUserId = typeof server.user_id === 'string' ? server.user_id : null;
         this.lastUserIdentityPublishAttemptPushed = 0;
@@ -7766,8 +7845,8 @@ export class WsBridge {
           }
         }
         // Full-daemon-only traffic (memory feature config + user identity) is NOT pushed to a
-        // controlled node — it is a restricted presence/exec-result surface (10.2).
-        if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED && typeof server.user_id === 'string' && server.user_id.trim()) {
+        // controlled node or an unclaimed anonymous node (10.2).
+        if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED && typeof server.user_id === 'string' && server.user_id.trim()) {
           const authUserId = server.user_id;
           postAuthTasks.push((async () => {
             try {
@@ -7831,7 +7910,7 @@ export class WsBridge {
             })());
           }
         }
-        if (this.daemonNodeRole === NODE_ROLE.FULL) {
+        if (this.daemonNodeRole === NODE_ROLE.FULL && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED) {
           postAuthTasks.push((async () => {
             try {
               await this.sendCapabilitySnapshot(db, ws, connectionGeneration);
@@ -8032,22 +8111,26 @@ export class WsBridge {
           const helloMsg = this.pendingPreAuthDaemonHello.msg;
           this.pendingPreAuthDaemonHello = null;
           this.handleDaemonP2pWorkflowHello(helloMsg);
-          try {
-            ws.send(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
-          } catch { /* ignore */ }
+          if (this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED) {
+            try {
+              ws.send(JSON.stringify({ type: SESSION_INCOGNITO_SERVER_READY }));
+            } catch { /* ignore */ }
+          }
         } else {
           this.pendingPreAuthDaemonHello = null;
         }
-        await this.replayInflightToDaemon(ws, connectionGeneration);
-        if (!isCurrentAuthConnection()) {
-          finishLocalAuth();
-          return;
-        }
-        this.broadcastToBrowsers(JSON.stringify({ type: MSG_DAEMON_ONLINE }));
-        if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
-          void globalTaskHub.notifyServerState(db, this.serverId, true).catch((err) =>
-            logger.warn({ err, serverId: this.serverId }, 'Global task server online notify failed'),
-          );
+        if (this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED) {
+          await this.replayInflightToDaemon(ws, connectionGeneration);
+          if (!isCurrentAuthConnection()) {
+            finishLocalAuth();
+            return;
+          }
+          this.broadcastToBrowsers(JSON.stringify({ type: MSG_DAEMON_ONLINE }));
+          if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
+            void globalTaskHub.notifyServerState(db, this.serverId, true).catch((err) =>
+              logger.warn({ err, serverId: this.serverId }, 'Global task server online notify failed'),
+            );
+          }
         }
         this.startAckHousekeepingIfNeeded();
 
@@ -8059,6 +8142,7 @@ export class WsBridge {
         finishLocalAuth();
         if (
           this.daemonNodeRole === NODE_ROLE.FULL
+          && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED
           && typeof server.user_id === 'string'
           && server.user_id.trim()
           && typeof getLoadedEnterpriseServerPlugin()?.composeEffectiveUserIdentity === 'function'
@@ -8070,34 +8154,36 @@ export class WsBridge {
         // reconnecting daemon, and its handler was waiting on authPromise. A
         // next-turn flush lets that persisted terminal blocker run first,
         // regardless of how long replayInflightToDaemon() made auth take.
-        const runPostAuthUpgrade = (autoTrigger: boolean) => {
+        if (this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED) {
+          const runPostAuthUpgrade = (autoTrigger: boolean) => {
+            if (
+              this.daemonWs !== ws
+              || this.daemonGeneration !== connectionGeneration
+              || !this.authenticated
+            ) return;
+            if (autoTrigger) this.maybeAutoUpgradeDaemon();
+            this.flushPendingDaemonUpgrade(ws);
+          };
+          // A new connection restarts the daemon's own opt-out evaluation and
+          // owns the retry schedule: a timer armed for an earlier socket must
+          // not keep this one from arming its own.
+          this.autoUpgradeDisabledOnDaemon = false;
+          this.clearAutoUpgradeRetryTimer();
+          // Per-daemon stagger: see CONTROLLED_NODE_UPGRADE_STAGGER_MAX_MS. A
+          // server restart reconnects everything at once; the automatic trigger
+          // is spread, while a request already pending (an offline manual
+          // upgrade) still flushes immediately on a full daemon.
+          const staggerTimer = setTimeout(() => runPostAuthUpgrade(true), controlledNodeUpgradeStaggerMs(this.serverId));
+          (staggerTimer as { unref?: () => void }).unref?.();
           if (
-            this.daemonWs !== ws
-            || this.daemonGeneration !== connectionGeneration
-            || !this.authenticated
-          ) return;
-          if (autoTrigger) this.maybeAutoUpgradeDaemon();
-          this.flushPendingDaemonUpgrade(ws);
-        };
-        // A new connection restarts the daemon's own opt-out evaluation and
-        // owns the retry schedule: a timer armed for an earlier socket must
-        // not keep this one from arming its own.
-        this.autoUpgradeDisabledOnDaemon = false;
-        this.clearAutoUpgradeRetryTimer();
-        // Per-daemon stagger: see CONTROLLED_NODE_UPGRADE_STAGGER_MAX_MS. A
-        // server restart reconnects everything at once; the automatic trigger
-        // is spread, while a request already pending (an offline manual
-        // upgrade) still flushes immediately on a full daemon.
-        const staggerTimer = setTimeout(() => runPostAuthUpgrade(true), controlledNodeUpgradeStaggerMs(this.serverId));
-        (staggerTimer as { unref?: () => void }).unref?.();
-        if (
-          this.daemonNodeRole !== NODE_ROLE.CONTROLLED
-          || (
-            this.daemonControlledAbiProfile === CONTROLLED_NODE_ABI_EDGE
-            && this.controlledNodeHeartbeatAckedGeneration === connectionGeneration
-          )
-        ) {
-          setImmediate(() => runPostAuthUpgrade(false));
+            this.daemonNodeRole !== NODE_ROLE.CONTROLLED
+            || (
+              this.daemonControlledAbiProfile === CONTROLLED_NODE_ABI_EDGE
+              && this.controlledNodeHeartbeatAckedGeneration === connectionGeneration
+            )
+          ) {
+            setImmediate(() => runPostAuthUpgrade(false));
+          }
         }
         return;
       }
@@ -8164,7 +8250,7 @@ export class WsBridge {
       // with signalling but are not signalling: the router below dropped them,
       // so an install's progress and outcome never reached the browser that
       // asked for it. Validated, then relayed to this daemon's browsers.
-      if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
+      if (this.daemonNodeRole !== NODE_ROLE.CONTROLLED && this.daemonClaimState !== SERVER_CLAIM_STATE.UNCLAIMED) {
         const installState = validateRemoteDesktopInstallStateMessage(msg)
           ?? validateRemoteDesktopLoginScreenStateMessage(msg);
         if (installState) {
@@ -8173,6 +8259,33 @@ export class WsBridge {
         }
       }
       if (this.remoteDesktopRouter.handleDaemon(msg, connectionGeneration)) {
+        return;
+      }
+      // Fail-closed isolation fence for anonymous `unclaimed` devices:
+      // only remote-desktop signaling (above), heartbeat, and full-node
+      // capability hello are admitted while unclaimed; every terminal, exec,
+      // file transfer, session, capability, port-forward, or browser broadcast
+      // message is dropped before reaching any privileged router.
+      if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+        if (msg.type === P2P_WORKFLOW_MSG.DAEMON_HELLO && this.daemonNodeRole !== NODE_ROLE.CONTROLLED) {
+          this.handleDaemonP2pWorkflowHello(msg);
+          return;
+        }
+        if (msg.type === 'heartbeat') {
+          if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
+            this.acknowledgeControlledNodeHeartbeat(msg, ws, db, connectionGeneration);
+          } else {
+            this.lastHeartbeatReceivedAt = Date.now();
+            const heartbeatDaemonVersion = typeof msg.daemonVersion === 'string'
+              ? msg.daemonVersion
+              : this.daemonVersion;
+            if (typeof heartbeatDaemonVersion === 'string') this.daemonVersion = heartbeatDaemonVersion;
+            void this.persistHeartbeatIfDue(db, connectionGeneration, heartbeatDaemonVersion);
+            try { ws.send(JSON.stringify(heartbeatAckWithClock(msg))); } catch { /* ignore */ }
+          }
+          return;
+        }
+        WsBridge.unclaimedInboundDropped++;
         return;
       }
       if (this.machineTerminalRouter.handleDaemon(msg, connectionGeneration)) {
@@ -8697,6 +8810,7 @@ export class WsBridge {
         this.controlledNodeTransitionDbWritePendingGeneration = null;
         this.controlledNodeTransitionAuthGenToken = null;
         this.daemonOwnerUserId = null;
+        this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
         this.serverName = null;
         this.lastCapabilityHeartbeatRefreshAt = 0;
         this.activeCapabilityOperations.clear();
@@ -9126,6 +9240,10 @@ export class WsBridge {
     standardGroupAuthorized = false,
     companion?: CompanionCredentialRecord,
   ): void {
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED || this.daemonOwnerUserId === ANONYMOUS_USER_ID) {
+      try { ws.close(1008, 'server_unclaimed'); } catch { /* ignore */ }
+      return;
+    }
     const isStandardGroupSocket = !controlledTarget && !this.browserShareStates.has(ws) && standardGroupAuthorized;
     if (isStandardGroupSocket && isEffectiveTeamMembershipPluginActive() && !machineGroupInvalidationReady(db)) {
       try { ws.close(1008, 'machine_group_authority_unavailable'); } catch { /* ignore */ }
@@ -13029,6 +13147,24 @@ export class WsBridge {
       sentAt,
       receivedAt: Date.now(),
     };
+    // Persist remote desktop / local-consent capabilities for FULL nodes so
+    // DB-only attended direct checks see them even while unclaimed.
+    if (this.db && this.daemonNodeRole === NODE_ROLE.FULL) {
+      const rdCaps = sortedCapabilities.filter(
+        (cap) => cap === REMOTE_DESKTOP_CAPABILITY
+          || cap === REMOTE_DESKTOP_LOCAL_CONSENT_CAPABILITY
+          || cap.startsWith('remote_desktop.'),
+      );
+      if (rdCaps.length > 0) {
+        void this.db.execute(
+          'UPDATE servers SET controlled_capabilities = $2 WHERE id = $1',
+          [this.serverId, JSON.stringify(rdCaps)],
+        ).catch(() => {});
+      }
+    }
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) {
+      return;
+    }
     // Forward a sanitized snapshot to all browsers connected to this serverId
     // so the web capability gate can react to missing/stale/downgraded caps.
     // Per the message registry this is `browserDelivery: 'broadcast'`.
@@ -14833,6 +14969,7 @@ export class WsBridge {
   }
 
   private broadcastToBrowsers(json: string, preParsedMsg?: Record<string, unknown>): void {
+    if (this.daemonClaimState === SERVER_CLAIM_STATE.UNCLAIMED) return;
     const filterForSocket = this.createShareFilter(json, preParsedMsg);
     this.controlledBrowserReads.broadcast(json);
     for (const bs of this.browserSockets) {
@@ -16865,6 +17002,7 @@ export class WsBridge {
       this.daemonControlledArch = null;
       this.daemonControlledNodeId = null;
       this.daemonOwnerUserId = null;
+      this.daemonClaimState = SERVER_CLAIM_STATE.CLAIMED;
       this.controlledNodeArtifactAvailable = true;
       this.controlledNodeArtifactUnavailableReason = null;
       this.resetLegacyUpgradeRescueForGeneration(this.daemonGeneration);
@@ -22232,3 +22370,15 @@ export class WsBridge {
     });
   }
 }
+
+setDefaultClaimStatePushHandler(async (_db, notification, findBridge) => {
+  const bridge = findBridge(notification.serverId);
+  if (bridge instanceof WsBridge) {
+    bridge.applyClaimTransition({
+      userId: notification.userId,
+      teamId: notification.teamId,
+      nodeId: notification.nodeId,
+      serverName: notification.serverName,
+    });
+  }
+});

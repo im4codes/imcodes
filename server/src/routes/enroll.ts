@@ -156,6 +156,7 @@ import {
 } from '../services/controlled-node-identity.js';
 import { parseControlledNodeId } from '../../../shared/controlled-node-identity.js';
 import { buildControlledNodeBootstrapPage } from './controlled-node-bootstrap-page.js';
+import { enrollAnonymousNode } from '../services/anonymous-enroll.js';
 
 function resolveTicketEncryptionKey(c: { env: Env }): string {
   const key = c.env.BOT_ENCRYPTION_KEY;
@@ -3590,6 +3591,61 @@ enrollRoutes.post('/v2/direct', requireAuth({ refuseDaemonCredential: true, refu
     idempotent: result.kind === 'idempotent',
     hostServerId: result.hostServerId,
   }, result.kind === 'created' ? 201 : 200);
+});
+
+const ANONYMOUS_ENROLL_BODY_SCHEMA = z.object({
+  os: z.string().min(1).max(32).optional(),
+  arch: z.string().min(1).max(32).optional(),
+  abiProfile: z.string().min(1).max(32).optional(),
+  nodeRole: z.enum([NODE_ROLE.CONTROLLED, NODE_ROLE.FULL]).optional(),
+  deviceName: z.string().min(1).max(64).optional(),
+  installId: z.string().min(1).max(128).optional(),
+}).strict();
+
+enrollRoutes.post('/anonymous', async (c) => {
+  const originCheck = checkOrigin(c);
+  if (!originCheck.ok) {
+    return c.json({ error: originCheck.reason }, 403);
+  }
+  const serverUrl = resolveCanonicalServerUrl(c);
+  if (!serverUrl) {
+    return c.json({ error: 'canonical_server_url_required' }, 403);
+  }
+
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = ANONYMOUS_ENROLL_BODY_SCHEMA.safeParse(rawBody ?? {});
+  if (!parsed.success) {
+    return c.json({ error: 'invalid_body' }, 400);
+  }
+
+  const clientIp = (c.get('clientIp' as never) as string | undefined) ?? 'unknown';
+  const result = await enrollAnonymousNode(c.env.DB, c.env, {
+    ...parsed.data,
+    clientIp,
+    serverUrl,
+  });
+  if (!result.ok) {
+    return c.json(
+      {
+        error: result.error,
+        ...(result.retryAfter !== undefined ? { retryAfter: result.retryAfter } : {}),
+      },
+      result.status,
+    );
+  }
+
+  return c.json(
+    {
+      serverId: result.serverId,
+      token: result.token,
+      nodeId: result.nodeId,
+      serverUrl: result.serverUrl,
+      claimState: result.claimState,
+      nodeRole: result.nodeRole,
+      anonymousExpiresAt: result.anonymousExpiresAt,
+    },
+    201,
+  );
 });
 
   return enrollRoutes;

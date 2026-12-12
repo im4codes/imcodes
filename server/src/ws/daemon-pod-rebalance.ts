@@ -28,6 +28,9 @@ export const SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL = 'imcodes_shared_cont
 /** PostgreSQL NOTIFY/LISTEN channel triggering cross-pod cli_control.policy pushes. */
 export const CLI_CONTROL_POLICY_NOTIFY_CHANNEL = 'imcodes_cli_control_policy';
 
+/** PostgreSQL NOTIFY/LISTEN channel triggering cross-pod daemon.claim_updated transitions. */
+export const CLAIM_STATE_NOTIFY_CHANNEL = 'imcodes_claim_state_push';
+
 /** PostgreSQL NOTIFY/LISTEN channel triggering cross-pod supervisor_defaults.changed pushes. */
 export const SUPERVISION_DEFAULTS_NOTIFY_CHANNEL = 'imcodes_supervision_defaults';
 
@@ -42,6 +45,7 @@ const REBALANCER_NOTIFY_CHANNELS = [
   SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
   SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
   CLI_CONTROL_POLICY_NOTIFY_CHANNEL,
+  CLAIM_STATE_NOTIFY_CHANNEL,
   SUPERVISION_DEFAULTS_NOTIFY_CHANNEL,
   CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
   CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
@@ -196,6 +200,22 @@ export interface CloudDocAutoSummaryPodAck {
   serverId?: string;
 }
 
+export interface ClaimStatePushPodNotification {
+  originPodId: string;
+  ts: number;
+  serverId: string;
+  userId: string;
+  teamId?: string | null;
+  nodeId?: string;
+  serverName?: string;
+}
+
+export type ClaimStatePushPodHandler = (
+  db: Database,
+  notification: ClaimStatePushPodNotification,
+  findBridge: (serverId: string) => RebalanceBridgeTarget | undefined,
+) => Promise<void> | void;
+
 export type RuntimeConfigPushPodHandler = (
   db: Database,
   notification: RuntimeConfigPushPodNotification,
@@ -228,6 +248,11 @@ let defaultRuntimeConfigPushHandler: RuntimeConfigPushPodHandler | null = null;
 let defaultCliControlPolicyPushHandler: CliControlPolicyPushPodHandler | null = null;
 let defaultSupervisionDefaultsPushHandler: SupervisionDefaultsPushPodHandler | null = null;
 let defaultCloudDocAutoSummaryHandler: CloudDocAutoSummaryPodHandler | null = null;
+let defaultClaimStatePushHandler: ClaimStatePushPodHandler | null = null;
+
+export function setDefaultClaimStatePushHandler(handler: ClaimStatePushPodHandler | null): void {
+  defaultClaimStatePushHandler = handler;
+}
 
 export function setDefaultRuntimeConfigPushHandler(handler: RuntimeConfigPushPodHandler | null): void {
   defaultRuntimeConfigPushHandler = handler;
@@ -997,6 +1022,29 @@ export class DaemonPodRebalancer {
     );
   }
 
+  /** Publish a compact cross-pod hint for live `daemon.claim_updated` transition on anonymous -> claimed nodes. */
+  async publishClaimStatePush(
+    db: QueryableDb | null | undefined,
+    input: { serverId: string; userId: string; teamId?: string | null; nodeId?: string; serverName?: string },
+  ): Promise<boolean> {
+    if (!input.serverId.trim() || !input.userId.trim()) return false;
+    const envelope: ClaimStatePushPodNotification = {
+      originPodId: this.getPodId(),
+      ts: this.getNow(),
+      serverId: input.serverId.trim(),
+      userId: input.userId.trim(),
+      ...(input.teamId !== undefined ? { teamId: input.teamId } : {}),
+      ...(input.nodeId ? { nodeId: input.nodeId } : {}),
+      ...(input.serverName ? { serverName: input.serverName } : {}),
+    };
+    return this.publishChannelMessage(
+      db,
+      CLAIM_STATE_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ userId: input.userId, serverId: input.serverId, err }, 'Failed to publish claim state push notify (non-fatal)'),
+    );
+  }
+
   /** Publish a compact cross-pod hint for `supervisor_defaults.changed` live pushes. */
   async publishSupervisionDefaultsPush(
     db: QueryableDb | null | undefined,
@@ -1221,6 +1269,51 @@ export class DaemonPodRebalancer {
     await handler(
       db,
       { originPodId: candidate.originPodId, ts: candidate.ts, userId: candidate.userId, serverId: candidate.serverId },
+      this.findBridge,
+    );
+    return true;
+  }
+
+  async handleClaimStatePayload(raw: string): Promise<boolean> {
+    if (typeof raw !== 'string' || raw.length === 0) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    const candidate = parsed as Partial<ClaimStatePushPodNotification>;
+    if (
+      typeof candidate.originPodId !== 'string'
+      || candidate.originPodId.length === 0
+      || candidate.originPodId === this.getPodId()
+      || typeof candidate.ts !== 'number'
+      || !Number.isFinite(candidate.ts)
+      || typeof candidate.userId !== 'string'
+      || candidate.userId.length === 0
+      || typeof candidate.serverId !== 'string'
+      || candidate.serverId.length === 0
+    ) {
+      return false;
+    }
+    if (this.getNow() - candidate.ts > Math.max(this.maxEventAgeMs, 5 * 60_000)) {
+      return false;
+    }
+    const db = this.fullDb;
+    const handler = defaultClaimStatePushHandler;
+    if (!db || !handler) return false;
+    await handler(
+      db,
+      {
+        originPodId: candidate.originPodId,
+        ts: candidate.ts,
+        serverId: candidate.serverId,
+        userId: candidate.userId,
+        ...(candidate.teamId !== undefined ? { teamId: candidate.teamId } : {}),
+        ...(typeof candidate.nodeId === 'string' ? { nodeId: candidate.nodeId } : {}),
+        ...(typeof candidate.serverName === 'string' ? { serverName: candidate.serverName } : {}),
+      },
       this.findBridge,
     );
     return true;
@@ -1515,6 +1608,10 @@ export class DaemonPodRebalancer {
       void this.handleCliControlPolicyPayload(payload).catch((err) => {
         logger.warn({ err }, `CLI control policy cross-pod ${sourceLabel} dispatch failed`);
       });
+    } else if (channel === CLAIM_STATE_NOTIFY_CHANNEL) {
+      void this.handleClaimStatePayload(payload).catch((err) => {
+        logger.warn({ err }, `Claim state cross-pod ${sourceLabel} dispatch failed`);
+      });
     } else if (channel === SUPERVISION_DEFAULTS_NOTIFY_CHANNEL) {
       void this.handleSupervisionDefaultsPayload(payload).catch((err) => {
         logger.warn({ err }, `Supervision defaults cross-pod ${sourceLabel} dispatch failed`);
@@ -1607,6 +1704,16 @@ export class DaemonPodRebalancer {
         client.query(`LISTEN ${CLI_CONTROL_POLICY_NOTIFY_CHANNEL}`),
         this.listenTimeoutMs,
         'cli_control_policy_pg_listen_timeout',
+      );
+      if (!this.isActiveClient(gen, client)) {
+        await this.retireClient(client);
+        return;
+      }
+
+      await withTimeout(
+        client.query(`LISTEN ${CLAIM_STATE_NOTIFY_CHANNEL}`),
+        this.listenTimeoutMs,
+        'claim_state_pg_listen_timeout',
       );
       if (!this.isActiveClient(gen, client)) {
         await this.retireClient(client);

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { parseSyncedPreference } from '../../../shared/synced-preference.js';
 import { USER_STATUS, type UserStatus } from '../../../shared/user-status.js';
+import { ANONYMOUS_USER_ID } from '../../../shared/anonymous-qr-auth.js';
 import type { Database } from './client.js';
 import type { ContextModelConfig } from '../../../shared/context-types.js';
 import type {
@@ -295,10 +296,12 @@ export async function getUserByVerifiedEmail(db: Database, email: string): Promi
 }
 
 export async function listAllUsers(db: Database): Promise<DbUser[]> {
-  return db.query<DbUser>('SELECT * FROM users ORDER BY created_at ASC');
+  const rows = await db.query<DbUser>('SELECT * FROM users ORDER BY created_at ASC');
+  return rows.filter((u) => u.id !== ANONYMOUS_USER_ID);
 }
 
 export async function updateUserStatus(db: Database, userId: string, status: UserStatus): Promise<void> {
+  if (userId === ANONYMOUS_USER_ID) return;
   await db.execute('UPDATE users SET status = $1 WHERE id = $2', [status, userId]);
 }
 
