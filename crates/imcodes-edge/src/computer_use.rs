@@ -375,6 +375,8 @@ pub struct ComputerUseManager {
     ocu_provision_lock: Arc<Mutex<()>>,
     state_dir: Option<PathBuf>,
     cred_shared: Option<Arc<Mutex<ControlledNodeCredential>>>,
+    #[cfg(test)]
+    test_allow_headless_linux_ocu: bool,
 }
 
 impl Default for ComputerUseManager {
@@ -396,6 +398,8 @@ impl ComputerUseManager {
             ocu_provision_lock: Arc::new(Mutex::new(())),
             state_dir: None,
             cred_shared: None,
+            #[cfg(test)]
+            test_allow_headless_linux_ocu: false,
         }
     }
 
@@ -791,6 +795,27 @@ impl ComputerUseManager {
         }
         if guard.is_none() {
             let bound_user = self.configured_bound_user().await;
+            #[cfg(test)]
+            let start_res = if self.test_allow_headless_linux_ocu {
+                OcuMcpClient::start_for_test_allow_headless_linux(
+                    binary.clone(),
+                    owner_key.to_string(),
+                    bound_user.as_deref(),
+                    deadline,
+                    &mut cancel_rx,
+                )
+                .await
+            } else {
+                OcuMcpClient::start(
+                    binary.clone(),
+                    owner_key.to_string(),
+                    bound_user.as_deref(),
+                    deadline,
+                    &mut cancel_rx,
+                )
+                .await
+            };
+            #[cfg(not(test))]
             let start_res = OcuMcpClient::start(
                 binary.clone(),
                 owner_key.to_string(),
@@ -4582,7 +4607,37 @@ impl OcuMcpClient {
         deadline: Instant,
         cancel_rx: &mut watch::Receiver<u64>,
     ) -> Result<Self, String> {
-        let mut client = Self::spawn(binary, owner_key, bound_user, deadline, cancel_rx).await?;
+        Self::start_inner(binary, owner_key, bound_user, deadline, cancel_rx, false).await
+    }
+
+    #[cfg(test)]
+    async fn start_for_test_allow_headless_linux(
+        binary: PathBuf,
+        owner_key: String,
+        bound_user: Option<&str>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+    ) -> Result<Self, String> {
+        Self::start_inner(binary, owner_key, bound_user, deadline, cancel_rx, true).await
+    }
+
+    async fn start_inner(
+        binary: PathBuf,
+        owner_key: String,
+        bound_user: Option<&str>,
+        deadline: Instant,
+        cancel_rx: &mut watch::Receiver<u64>,
+        allow_headless_linux_test: bool,
+    ) -> Result<Self, String> {
+        let mut client = Self::spawn(
+            binary,
+            owner_key,
+            bound_user,
+            deadline,
+            cancel_rx,
+            allow_headless_linux_test,
+        )
+        .await?;
         let init_res = tokio::select! {
             _ = wait_cancel_changed(cancel_rx) => Err("authority_revoked".to_string()),
             res = client.request(
@@ -4617,6 +4672,8 @@ impl OcuMcpClient {
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] bound_user: Option<&str>,
         deadline: Instant,
         cancel_rx: &mut watch::Receiver<u64>,
+        #[cfg_attr(not(all(target_os = "linux", test)), allow(unused_variables))]
+        allow_headless_linux_test: bool,
     ) -> Result<Self, String> {
         #[cfg(windows)]
         {
@@ -4713,9 +4770,26 @@ impl OcuMcpClient {
             let _ = cancel_rx;
             #[cfg(target_os = "linux")]
             let mut cmd = {
-                let ctx = resolve_linux_desktop_context(true, false, bound_user)
-                    .await
-                    .map_err(ToString::to_string)?;
+                let ctx = match resolve_linux_desktop_context(true, false, bound_user).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        #[cfg(test)]
+                        if allow_headless_linux_test
+                            && err == "linux_no_active_desktop_user"
+                            && !crate::config::is_effective_root()
+                        {
+                            LinuxDesktopContext {
+                                user: None,
+                                env: std::env::vars().collect(),
+                                has_graphical_display: false,
+                            }
+                        } else {
+                            return Err(err.to_string());
+                        }
+                        #[cfg(not(test))]
+                        return Err(err.to_string());
+                    }
+                };
                 let mut c = tokio::process::Command::new(&binary);
                 c.arg("mcp").env_clear();
                 for (k, v) in &ctx.env {
@@ -5152,7 +5226,10 @@ mod tests {
         assert_eq!(macos_required_helper_name(Some("24.1.0")), "OpenComputerUse");
 
         let cands = macos_open_computer_use_candidates(None, None, None);
-        let cand_strs: Vec<String> = cands.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let cand_strs: Vec<String> = cands
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
         // Always launch Contents/MacOS/aidesk-agent (TCC responsible process) — never Contents/Helpers/* directly!
         assert_eq!(
             cand_strs[0],
@@ -6195,20 +6272,26 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixListener;
-            let wl_root = std::env::temp_dir().join(format!("imcodes_wl_enum_{}", Uuid::new_v4()));
-            let u1000_dir = wl_root.join("1000");
-            let u1001_dir = wl_root.join("1001");
-            std::fs::create_dir_all(&u1000_dir).unwrap();
-            std::fs::create_dir_all(&u1001_dir).unwrap();
+            // Use ShortUdsTestDir (<=104B SUN_LEN guard) so macOS `/var/folders/.../T/` never overflows `sockaddr_un`.
+            let u1000_guard = crate::remote_desktop::ipc::ShortUdsTestDir::new(20);
+            let u1001_guard = crate::remote_desktop::ipc::ShortUdsTestDir::new(20);
+            let u1000_dir = u1000_guard.path();
+            let u1001_dir = u1001_guard.path();
             // Plain file + directory + lock in 1000 must NOT look like active sockets.
             std::fs::write(u1000_dir.join("wayland-0"), b"not-a-socket").unwrap();
             std::fs::create_dir_all(u1000_dir.join("wayland-1")).unwrap();
             std::fs::write(u1000_dir.join("wayland-2.lock"), b"lock").unwrap();
             // Real Unix socket in 1001.
-            let _sock = UnixListener::bind(u1001_dir.join("wayland-0")).unwrap();
+            let sock_path = u1001_dir.join("wayland-0");
+            assert!(
+                sock_path.to_string_lossy().len() < 100,
+                "socket path must fit within SUN_LEN: {}",
+                sock_path.display()
+            );
+            let _sock = UnixListener::bind(&sock_path).unwrap();
 
-            let s1000 = crate::local_panel_window::detect_wayland_sockets_in_dir(&u1000_dir);
-            let s1001 = crate::local_panel_window::detect_wayland_sockets_in_dir(&u1001_dir);
+            let s1000 = crate::local_panel_window::detect_wayland_sockets_in_dir(u1000_dir);
+            let s1001 = crate::local_panel_window::detect_wayland_sockets_in_dir(u1001_dir);
             assert!(s1000.is_empty(), "regular files/dirs must not enumerate as sockets: {s1000:?}");
             assert_eq!(s1001, vec!["wayland-0".to_string()]);
 
@@ -6307,8 +6390,6 @@ mod tests {
                 || None,
             );
             assert_eq!(conflict_abs, Err("linux_no_active_desktop_user"));
-
-            let _ = std::fs::remove_dir_all(&wl_root);
         }
     }
 
@@ -6379,16 +6460,29 @@ mod tests {
 
     #[test]
     fn release_signature_gate_rejects_unsigned_candidates_and_path_fallback() {
-        let abs_unsigned = PathBuf::from("/tmp/unsigned/open-computer-use");
-        let abs_signed = PathBuf::from("/Applications/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent");
+        #[cfg(windows)]
+        let (abs_unsigned_str, abs_signed_str, path_bin_str) = (
+            r"C:\tmp\unsigned\open-computer-use.exe",
+            r"C:\ProgramData\aidesk\aiDesk.to by IM.codes.app\Contents\MacOS\aidesk-agent.exe",
+            r"C:\usr\local\bin\open-computer-use.exe",
+        );
+        #[cfg(not(windows))]
+        let (abs_unsigned_str, abs_signed_str, path_bin_str) = (
+            "/tmp/unsigned/open-computer-use",
+            "/Applications/aiDesk.to by IM.codes.app/Contents/MacOS/aidesk-agent",
+            "/usr/local/bin/open-computer-use",
+        );
+
+        let abs_unsigned = PathBuf::from(abs_unsigned_str);
+        let abs_signed = PathBuf::from(abs_signed_str);
         let cands = vec![abs_unsigned.clone(), abs_signed.clone()];
 
         // Signed platform gate rejects unsigned explicit override and selects signed candidate.
         let picked = select_open_computer_use_binary_with(
             &cands,
             true,
-            Some("/tmp/unsigned/open-computer-use"),
-            Some(PathBuf::from("/usr/local/bin/open-computer-use")),
+            Some(abs_unsigned_str),
+            Some(PathBuf::from(path_bin_str)),
             |_| true,
             |p| {
                 if p == abs_signed {
@@ -6404,8 +6498,8 @@ mod tests {
         let failed = select_open_computer_use_binary_with(
             &[abs_unsigned.clone()],
             true,
-            Some("/tmp/unsigned/open-computer-use"),
-            Some(PathBuf::from("/usr/local/bin/open-computer-use")),
+            Some(abs_unsigned_str),
+            Some(PathBuf::from(path_bin_str)),
             |_| true,
             |_| Err("open_computer_use_helper_unavailable"),
         );
@@ -6415,7 +6509,7 @@ mod tests {
         let dev_picked = select_open_computer_use_binary_with(
             &[],
             false,
-            Some("/tmp/unsigned/open-computer-use"),
+            Some(abs_unsigned_str),
             None,
             |p| p == abs_unsigned,
             |_| unreachable!("dev mode skips release signature check"),
@@ -6429,14 +6523,25 @@ mod tests {
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let (_auth_tx, auth_rx) = watch::channel(true);
 
-        // 1. Subprocess spawns background `sleep 20` holding stdout open: must return near 1s, not 20s.
+        // 1. Subprocess spawns background descendant holding stdout open: must return near 1s, not 20s,
+        // and preserve live captured `started` output before deadline abort.
+        #[cfg(windows)]
+        let pipe_desc_args = json!({
+            "shell": "cmd",
+            "command": "echo started & start /b cmd /c ping -n 20 127.0.0.1 >nul & ping -n 20 127.0.0.1 >nul"
+        });
+        #[cfg(not(windows))]
+        let pipe_desc_args = json!({
+            "command": "sleep 20 & echo started; sleep 20"
+        });
+
         let t0 = Instant::now();
         mgr.dispatch(
             json!({
                 "type": "computer.use",
                 "correlationId": "corr_shell_pipe_desc",
                 "tool": "shell_session1",
-                "arguments": { "command": "sleep 20 & echo started; sleep 20" },
+                "arguments": pipe_desc_args,
                 "timeoutMs": 1000,
             }),
             out_tx.clone(),
@@ -6451,8 +6556,13 @@ mod tests {
         assert_eq!(res["timedOut"], true);
         let text = res["content"][0]["text"].as_str().unwrap_or("");
         assert!(text.contains("started"), "live captured stdout must survive deadline abort: {res}");
+        let max_elapsed = if cfg!(windows) {
+            Duration::from_millis(1800)
+        } else {
+            Duration::from_millis(1450)
+        };
         assert!(
-            t0.elapsed() < Duration::from_millis(1450),
+            t0.elapsed() < max_elapsed,
             "shell timeout exceeded deadline noticeably: {:?}",
             t0.elapsed()
         );
@@ -6499,10 +6609,10 @@ mod tests {
         }
 
         // 1. Direct OcuMcpClient::start checks timeout + child cleanup cleanly on both Linux & macOS
-        // without requiring a signed .app bundle for a mock shell script.
+        // without requiring a signed .app bundle for a mock shell script (and allowing headless CI runners).
         let (_cancel_tx, mut cancel_rx) = watch::channel(0u64);
         let t_client = Instant::now();
-        let err = match OcuMcpClient::start(
+        let err = match OcuMcpClient::start_for_test_allow_headless_linux(
             stub.clone(),
             "owner-direct".to_string(),
             None,
@@ -6525,14 +6635,17 @@ mod tests {
         }
         let _ = std::fs::remove_file(&pid_file);
 
-        // 2. End-to-end ComputerUseManager::dispatch with IMCODES_COMPUTER_USE_EXE on Linux.
+        // 2. End-to-end ComputerUseManager::dispatch with IMCODES_COMPUTER_USE_EXE on Linux
+        // (including headless CI containers without X11/Wayland sockets).
         #[cfg(target_os = "linux")]
         {
             let _env_guard = TEST_OCU_ENV_LOCK.lock().await;
             let prev = std::env::var_os("IMCODES_COMPUTER_USE_EXE");
             std::env::set_var("IMCODES_COMPUTER_USE_EXE", &stub);
 
-            let mgr = Arc::new(ComputerUseManager::new());
+            let mut mgr_inner = ComputerUseManager::new();
+            mgr_inner.test_allow_headless_linux_ocu = true;
+            let mgr = Arc::new(mgr_inner);
             let (out_tx, mut out_rx) = mpsc::unbounded_channel();
             let (_auth_tx, auth_rx) = watch::channel(true);
 
