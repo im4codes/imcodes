@@ -1163,9 +1163,9 @@ fn build_powershell_script(command: &str) -> String {
     )
 }
 
-const WINDOWS_CMD_BOOTSTRAP_ENV: &str = "IMCODES_EDGE_CMD";
+pub(crate) const WINDOWS_CMD_BOOTSTRAP_ENV: &str = "IMCODES_EDGE_CMD";
 
-fn build_windows_cmd_bootstrap_raw_arg() -> String {
+pub(crate) fn build_windows_cmd_bootstrap_raw_arg() -> String {
     let chcp = crate::user_context::trusted_windows_chcp_path();
     let cmd = crate::user_context::trusted_windows_cmd_path();
     // Wrap the entire compound command in one explicit outer quote pair for `cmd.exe /d /v:on /s /c`

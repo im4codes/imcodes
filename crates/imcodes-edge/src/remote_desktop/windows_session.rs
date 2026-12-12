@@ -643,6 +643,15 @@ pub fn quote_windows_arg(arg: &str) -> String {
     out
 }
 
+pub fn build_windows_command_line(executable: &Path, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(1 + args.len());
+    parts.push(quote_windows_arg(&executable.to_string_lossy()));
+    for arg in args {
+        parts.push(quote_windows_arg(arg));
+    }
+    parts.join(" ")
+}
+
 pub fn build_worker_command_line(
     worker_exe: &Path,
     pipe_path: &str,
@@ -702,6 +711,8 @@ mod win32 {
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
     const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
+    const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
+    const HANDLE_FLAG_INHERIT: DWORD = 0x0000_0001;
     const SW_HIDE: WORD = 0;
     const SW_SHOWNORMAL: WORD = 1;
     const INFINITE: DWORD = 0xFFFF_FFFF;
@@ -768,6 +779,13 @@ mod win32 {
         fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
         fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
         fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
+        fn CreatePipe(
+            hReadPipe: *mut HANDLE,
+            hWritePipe: *mut HANDLE,
+            lpPipeAttributes: *const SECURITY_ATTRIBUTES,
+            nSize: DWORD,
+        ) -> BOOL;
+        fn SetHandleInformation(hObject: HANDLE, dwMask: DWORD, dwFlags: DWORD) -> BOOL;
     }
 
     #[link(name = "advapi32")]
@@ -858,6 +876,48 @@ mod win32 {
 
         fn as_raw(&self) -> HANDLE {
             self.0 as HANDLE
+        }
+
+        pub fn terminate(&self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = TerminateProcess(self.as_raw(), 1);
+                }
+            }
+        }
+
+        pub fn try_wait_exit(&self) -> Option<i32> {
+            if self.0 == 0 {
+                return Some(1);
+            }
+            let rc = unsafe { WaitForSingleObject(self.as_raw(), 0) };
+            if rc != 0 {
+                return None;
+            }
+            let mut code: DWORD = 1;
+            let got = unsafe { GetExitCodeProcess(self.as_raw(), &mut code) };
+            if got != 0 {
+                Some(code as i32)
+            } else {
+                Some(1)
+            }
+        }
+
+        pub fn wait_exit(&self) -> Option<i32> {
+            if self.0 == 0 {
+                return Some(1);
+            }
+            let rc = unsafe { WaitForSingleObject(self.as_raw(), INFINITE) };
+            if rc != 0 {
+                return None;
+            }
+            let mut code: DWORD = 1;
+            let got = unsafe { GetExitCodeProcess(self.as_raw(), &mut code) };
+            if got != 0 {
+                Some(code as i32)
+            } else {
+                Some(1)
+            }
         }
     }
 
@@ -1483,6 +1543,225 @@ mod win32 {
         Ok((primary_token, user_sid))
     }
 
+    pub fn active_desktop_user_sid() -> Result<String, String> {
+        let (_token, user_sid) = prepare_active_user_primary_token()?;
+        Ok(user_sid)
+    }
+
+    pub struct ActiveUserPipedProcess {
+        pub process: OwnedHandle,
+        pub pid: u32,
+        pub user_sid: String,
+        pub stdin: Option<std::fs::File>,
+        pub stdout: std::fs::File,
+        pub stderr: std::fs::File,
+    }
+
+    fn build_unicode_env_block(
+        raw_base_env: LPVOID,
+        extra_env: &[(&str, &str)],
+    ) -> Option<Vec<u16>> {
+        if extra_env.is_empty() {
+            return None;
+        }
+        let mut entries: Vec<(String, String)> = Vec::new();
+        if !raw_base_env.is_null() {
+            let ptr = raw_base_env as *const u16;
+            let mut offset = 0usize;
+            const MAX_U16: usize = 128 * 1024;
+            while offset < MAX_U16 {
+                let first = unsafe { *ptr.add(offset) };
+                if first == 0 {
+                    break;
+                }
+                let mut end = offset + 1;
+                while end < MAX_U16 && unsafe { *ptr.add(end) } != 0 {
+                    end += 1;
+                }
+                let slice = unsafe { std::slice::from_raw_parts(ptr.add(offset), end - offset) };
+                let s = String::from_utf16_lossy(slice);
+                if let Some((k, v)) = s.split_once('=') {
+                    if !k.is_empty() {
+                        entries.push((k.to_string(), v.to_string()));
+                    }
+                }
+                offset = end + 1;
+            }
+        } else {
+            for (k, v) in std::env::vars_os() {
+                let ks = k.to_string_lossy().into_owned();
+                if !ks.is_empty() {
+                    entries.push((ks, v.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        for (ek, ev) in extra_env {
+            if let Some(pos) = entries.iter().position(|(k, _)| k.eq_ignore_ascii_case(ek)) {
+                entries[pos].1 = (*ev).to_string();
+            } else {
+                entries.push(((*ek).to_string(), (*ev).to_string()));
+            }
+        }
+        let mut wide = Vec::new();
+        for (k, v) in entries {
+            let line = format!("{k}={v}");
+            wide.extend(line.encode_utf16());
+            wide.push(0);
+        }
+        wide.push(0);
+        Some(wide)
+    }
+
+    fn create_inheritable_pipe() -> Result<(OwnedHandle, OwnedHandle), String> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        let mut read_h: HANDLE = ptr::null_mut();
+        let mut write_h: HANDLE = ptr::null_mut();
+        let ok = unsafe { CreatePipe(&mut read_h, &mut write_h, &sa, 0) };
+        if ok == 0 {
+            return Err(format!("create_pipe_failed:{}", io::Error::last_os_error()));
+        }
+        let read_owned = OwnedHandle::from_raw(read_h).ok_or_else(|| "create_pipe_null_read".to_string())?;
+        let write_owned = OwnedHandle::from_raw(write_h).ok_or_else(|| "create_pipe_null_write".to_string())?;
+        Ok((read_owned, write_owned))
+    }
+
+    fn clear_inherit_flag(handle: &OwnedHandle) -> Result<(), String> {
+        let ok = unsafe { SetHandleInformation(handle.as_raw(), HANDLE_FLAG_INHERIT, 0) };
+        if ok == 0 {
+            return Err(format!(
+                "set_handle_information_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(())
+    }
+
+    fn owned_handle_into_file(handle: OwnedHandle) -> std::fs::File {
+        use std::os::windows::io::FromRawHandle;
+        let raw = handle.0 as std::os::windows::io::RawHandle;
+        std::mem::forget(handle);
+        unsafe { std::fs::File::from_raw_handle(raw) }
+    }
+
+    pub fn spawn_piped_in_active_user_session(
+        executable: &Path,
+        command_line: &str,
+        working_dir: Option<&Path>,
+        hidden: bool,
+        pipe_stdin: bool,
+        extra_env: &[(&str, &str)],
+    ) -> Result<ActiveUserPipedProcess, String> {
+        let (primary_token, user_sid) = prepare_active_user_primary_token()?;
+        let mut raw_env: LPVOID = ptr::null_mut();
+        let env_ok = unsafe { CreateEnvironmentBlock(&mut raw_env, primary_token.as_raw(), 0) };
+        let env_guard = if env_ok != 0 && !raw_env.is_null() {
+            EnvBlockGuard(raw_env)
+        } else {
+            EnvBlockGuard(ptr::null_mut())
+        };
+        let custom_env_wide = build_unicode_env_block(env_guard.0, extra_env);
+        let env_ptr = if let Some(ref wide) = custom_env_wide {
+            wide.as_ptr() as LPVOID
+        } else {
+            env_guard.0
+        };
+
+        let (stdout_read, stdout_write) = create_inheritable_pipe()?;
+        clear_inherit_flag(&stdout_read)?;
+        let (stderr_read, stderr_write) = create_inheritable_pipe()?;
+        clear_inherit_flag(&stderr_read)?;
+        let stdin_pair = if pipe_stdin {
+            let (stdin_read, stdin_write) = create_inheritable_pipe()?;
+            clear_inherit_flag(&stdin_write)?;
+            Some((stdin_read, stdin_write))
+        } else {
+            None
+        };
+
+        let mut desktop_wide = to_wide_null(r"winsta0\default");
+        let app_wide = to_wide_null(&executable.to_string_lossy());
+        let mut cmd_wide = to_wide_null(command_line);
+        let resolved_cwd = working_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| executable.parent().filter(|p| !p.as_os_str().is_empty()));
+        let work_dir_wide = resolved_cwd.map(|p| to_wide_null(&p.to_string_lossy()));
+
+        let mut si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
+            lpReserved: ptr::null_mut(),
+            lpDesktop: desktop_wide.as_mut_ptr(),
+            lpTitle: ptr::null_mut(),
+            dwX: 0,
+            dwY: 0,
+            dwXSize: 0,
+            dwYSize: 0,
+            dwXCountChars: 0,
+            dwYCountChars: 0,
+            dwFillAttribute: 0,
+            dwFlags: STARTF_USESHOWWINDOW | STARTF_USESTDHANDLES,
+            wShowWindow: if hidden { SW_HIDE } else { SW_SHOWNORMAL },
+            cbReserved2: 0,
+            lpReserved2: ptr::null_mut(),
+            hStdInput: stdin_pair
+                .as_ref()
+                .map_or(ptr::null_mut(), |(r, _)| r.as_raw()),
+            hStdOutput: stdout_write.as_raw(),
+            hStdError: stderr_write.as_raw(),
+        };
+        let mut flags = if hidden { CREATE_NO_WINDOW } else { 0 };
+        if !env_ptr.is_null() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        let mut pi = PROCESS_INFORMATION {
+            hProcess: ptr::null_mut(),
+            hThread: ptr::null_mut(),
+            dwProcessId: 0,
+            dwThreadId: 0,
+        };
+        let ok = unsafe {
+            CreateProcessAsUserW(
+                primary_token.as_raw(),
+                app_wide.as_ptr(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                flags,
+                env_ptr,
+                work_dir_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                &mut si,
+                &mut pi,
+            )
+        };
+        drop(stdout_write);
+        drop(stderr_write);
+        let stdin_file = stdin_pair.map(|(r, w)| {
+            drop(r);
+            owned_handle_into_file(w)
+        });
+        if ok == 0 {
+            return Err(format!(
+                "create_user_process_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        let _thread_guard = OwnedHandle::from_raw(pi.hThread);
+        let proc_guard = OwnedHandle::from_raw(pi.hProcess)
+            .ok_or_else(|| "create_user_process_null_handle".to_string())?;
+        Ok(ActiveUserPipedProcess {
+            process: proc_guard,
+            pid: pi.dwProcessId,
+            user_sid,
+            stdin: stdin_file,
+            stdout: owned_handle_into_file(stdout_read),
+            stderr: owned_handle_into_file(stderr_read),
+        })
+    }
+
     pub fn spawn_in_active_user_session(
         executable: &Path,
         command_line: &str,
@@ -1645,10 +1924,13 @@ mod win32 {
 }
 
 #[cfg(windows)]
+#[allow(unused_imports)]
 pub(crate) use win32::{
-    create_process_as_user_raw, grant_path_access_to_user_sid, has_active_desktop_user_session,
-    is_service_process, launch_windows_user_host, prepare_system_session_launch,
-    spawn_in_active_user_session, OwnedHandle, WindowsHostLaunchOutcome,
+    active_desktop_user_sid, create_process_as_user_raw, grant_path_access_to_user_sid,
+    has_active_desktop_user_session, is_service_process, launch_windows_user_host,
+    prepare_system_session_launch, resolve_active_desktop_user_session_id,
+    spawn_in_active_user_session, spawn_piped_in_active_user_session, ActiveUserPipedProcess,
+    OwnedHandle, WindowsHostLaunchOutcome,
 };
 
 #[cfg(test)]

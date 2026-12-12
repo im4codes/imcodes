@@ -1,3 +1,4 @@
+use crate::computer_use::{ComputerUseManager, COMPUTER_USE_MSG};
 use crate::config::{now_epoch_ms, runtime_arch, ABI_PROFILE_EDGE, DAEMON_VERSION, EdgeConfig};
 use crate::enrollment::{
     is_valid_node_id, normalize_server_origin, persist_credential_and_identity,
@@ -129,6 +130,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type == "daemon.claim_updated"
         || msg_type == "controlled_node.worker_refresh_request"
         || msg_type == crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_MSG
+        || msg_type == COMPUTER_USE_MSG
         || msg_type.starts_with("machine.terminal.")
         || msg_type.starts_with("file.")
         || msg_type.starts_with("remote_desktop.")
@@ -143,11 +145,15 @@ async fn revoke_authority_for_bad_ack(
     terminal_manager: Option<&MachineTerminalManager>,
     pf_manager: &PortForwardManager,
     bridge: &Arc<dyn RemoteDesktopBridge>,
+    computer_use: Option<&Arc<ComputerUseManager>>,
 ) -> InboundDecision {
     eprintln!("imcodes-edge: {reason}");
     let _ = auth_tx.send(false);
     *session = SessionAuthState::default();
     exec_worker.cancel_all().await;
+    if let Some(cu) = computer_use {
+        cu.cancel_all().await;
+    }
     if let Some(tm) = terminal_manager {
         tm.close_all("authority_revoked").await;
     }
@@ -250,6 +256,48 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
     cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
     terminal_manager: Option<&MachineTerminalManager>,
 ) -> InboundDecision {
+    handle_inbound_text_frame_with_managers(
+        txt,
+        session,
+        auth_tx,
+        auth_rx,
+        cred_shared,
+        cfg,
+        exec_worker,
+        file_state,
+        pf_manager,
+        upgrader,
+        bridge,
+        out_tx,
+        shutdown_tx,
+        is_upgrade_probe,
+        cred_watch_tx,
+        terminal_manager,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_inbound_text_frame_with_managers(
+    txt: &str,
+    session: &mut SessionAuthState,
+    auth_tx: &watch::Sender<bool>,
+    auth_rx: &watch::Receiver<bool>,
+    cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
+    cfg: &EdgeConfig,
+    exec_worker: &MachineExecWorker,
+    file_state: &Arc<FileTransferState>,
+    pf_manager: &Arc<PortForwardManager>,
+    upgrader: &UpgradeCoordinator,
+    bridge: &Arc<dyn RemoteDesktopBridge>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    shutdown_tx: &watch::Sender<bool>,
+    is_upgrade_probe: bool,
+    cred_watch_tx: Option<&watch::Sender<ControlledNodeCredential>>,
+    terminal_manager: Option<&MachineTerminalManager>,
+    computer_use: Option<&Arc<ComputerUseManager>>,
+) -> InboundDecision {
     let parsed: Value = match serde_json::from_str(txt) {
         Ok(v) => v,
         Err(_) => return InboundDecision::Continue,
@@ -274,6 +322,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                 terminal_manager,
                 pf_manager,
                 bridge,
+                computer_use,
             )
             .await;
         }
@@ -291,6 +340,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                 terminal_manager,
                 pf_manager,
                 bridge,
+                computer_use,
             )
             .await;
         }
@@ -305,6 +355,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                     terminal_manager,
                     pf_manager,
                     bridge,
+                    computer_use,
                 )
                 .await;
             }
@@ -326,6 +377,7 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
                 terminal_manager,
                 pf_manager,
                 bridge,
+                computer_use,
             )
             .await;
         }
@@ -378,7 +430,18 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
         return InboundDecision::Continue;
     }
 
-    if msg_type == "machine.exec" {
+    if false {
+
+    } else if msg_type == COMPUTER_USE_MSG {
+        if let Some(cu) = computer_use {
+            cu.dispatch(parsed, out_tx.clone(), auth_rx.clone()).await;
+        } else {
+            let fallback = Arc::new(ComputerUseManager::new());
+            fallback
+                .dispatch(parsed, out_tx.clone(), auth_rx.clone())
+                .await;
+        }
+    } else if msg_type == "machine.exec" {
         exec_worker
             .dispatch(parsed, out_tx.clone(), auth_rx.clone())
             .await;
@@ -650,11 +713,13 @@ async fn close_all_terminals_checked(tm: &MachineTerminalManager, reason: &str) 
 async fn finish_shutdown(
     bridge: &Arc<dyn RemoteDesktopBridge>,
     exec_worker: &MachineExecWorker,
+    computer_use: &Arc<ComputerUseManager>,
     terminal_manager: &MachineTerminalManager,
     upgrader: &UpgradeCoordinator,
 ) -> ConnectionExitReason {
     bridge.shutdown();
     exec_worker.cancel_all().await;
+    computer_use.cancel_all().await;
     let _ = tokio::time::timeout(
         Duration::from_secs(2),
         close_all_terminals_checked(terminal_manager, "shutdown"),
@@ -690,6 +755,7 @@ async fn run_connected_ws_loop<S, R, SE, RE>(
     cred_shared: &Arc<Mutex<ControlledNodeCredential>>,
     bridge: &Arc<dyn RemoteDesktopBridge>,
     exec_worker: &MachineExecWorker,
+    computer_use: &Arc<ComputerUseManager>,
     terminal_manager: &Arc<MachineTerminalManager>,
     file_state: &Arc<FileTransferState>,
     pf_manager: &Arc<PortForwardManager>,
@@ -906,7 +972,7 @@ where
                     Some(Ok(Message::Text(txt))) => {
                         last_inbound = Instant::now();
                         let was_auth = session_auth.authenticated;
-                        let decision = handle_inbound_text_frame_with_cred_watch(
+                        let decision = handle_inbound_text_frame_with_managers(
                             &txt,
                             &mut session_auth,
                             auth_tx,
@@ -923,6 +989,7 @@ where
                             crate::service::is_upgrade_probe_process(),
                             cred_watch_tx,
                             Some(terminal_manager.as_ref()),
+                            Some(computer_use),
                         )
                         .await;
                         if !was_auth && session_auth.authenticated {
@@ -1012,6 +1079,10 @@ async fn run_ws_loop_with_heartbeat(
 
     let initial_cred = cred_shared.lock().await.clone();
     let exec_worker = MachineExecWorker::with_bound_user(initial_cred.bound_user.clone());
+    let computer_use = Arc::new(ComputerUseManager::with_provisioning(
+        cfg.state_dir.clone(),
+        cred_shared.clone(),
+    ));
     let terminal_manager = Arc::new(MachineTerminalManager::with_bound_user(
         initial_cred.bound_user.clone(),
     ));
@@ -1027,13 +1098,13 @@ async fn run_ws_loop_with_heartbeat(
 
     loop {
         if *shutdown_rx.borrow() {
-            return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader).await;
+            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
         }
         if should_exit_superseded_exe(&upgrader) {
             eprintln!(
                 "imcodes-edge: current executable is superseded (.upgrade-old / deleted); exiting WS loop"
             );
-            return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader).await;
+            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
         }
         if let Some(ref tx) = ws_state_tx {
             let _ = tx.send("connecting".to_string());
@@ -1045,7 +1116,7 @@ async fn run_ws_loop_with_heartbeat(
             Err(err) => {
                 eprintln!("imcodes-edge: invalid ws url: {err}");
                 if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms)).await {
-                    return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                         .await;
                 }
                 backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
@@ -1058,7 +1129,7 @@ async fn run_ws_loop_with_heartbeat(
         let connect_res = tokio::select! {
             res = tokio_tungstenite::connect_async(&ws_url) => res,
             _ = wait_for_shutdown(&mut shutdown_rx) => {
-                return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader).await;
+                return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
             }
         };
 
@@ -1082,6 +1153,7 @@ async fn run_ws_loop_with_heartbeat(
                             return finish_shutdown(
                                 &bridge,
                                 &exec_worker,
+                                &computer_use,
                                 &terminal_manager,
                                 &upgrader,
                             )
@@ -1102,7 +1174,7 @@ async fn run_ws_loop_with_heartbeat(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("shutdown").await;
-                        return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                             .await;
                     }
                     Some(Err(_)) => {
@@ -1117,6 +1189,7 @@ async fn run_ws_loop_with_heartbeat(
                             return finish_shutdown(
                                 &bridge,
                                 &exec_worker,
+                                &computer_use,
                                 &terminal_manager,
                                 &upgrader,
                             )
@@ -1140,7 +1213,7 @@ async fn run_ws_loop_with_heartbeat(
                         let _ = auth_tx.send(false);
                         bridge.on_disconnected();
                         pf_manager.close_all("shutdown").await;
-                        return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                             .await;
                     }
                     Some(Err(_)) => {
@@ -1152,13 +1225,7 @@ async fn run_ws_loop_with_heartbeat(
                         if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms))
                             .await
                         {
-                            return finish_shutdown(
-                                &bridge,
-                                &exec_worker,
-                                &terminal_manager,
-                                &upgrader,
-                            )
-                            .await;
+                            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
                         }
                         backoff_ms = (backoff_ms * 2).min(MAX_BACKOFF_MS);
                         continue;
@@ -1173,6 +1240,7 @@ async fn run_ws_loop_with_heartbeat(
                     &cred_shared,
                     &bridge,
                     &exec_worker,
+                    &computer_use,
                     &terminal_manager,
                     &file_state,
                     &pf_manager,
@@ -1197,7 +1265,7 @@ async fn run_ws_loop_with_heartbeat(
                 {
                     ConnectedLoopOutcome::Shutdown => {
                         pf_manager.close_all("shutdown").await;
-                        return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                        return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                             .await;
                     }
                     ConnectedLoopOutcome::Disconnected {
@@ -1212,9 +1280,11 @@ async fn run_ws_loop_with_heartbeat(
                 }
                 if permanent_close.is_some() {
                     bridge.on_auth_revoked();
+                    computer_use.cancel_all().await;
                     close_all_terminals_checked(&terminal_manager, "authority_revoked").await;
                     terminal_manager.clear_metered_sink();
                 } else if authority_revoked {
+                    computer_use.cancel_all().await;
                     close_all_terminals_checked(&terminal_manager, "authority_revoked").await;
                     terminal_manager.clear_metered_sink();
                 } else {
@@ -1224,7 +1294,7 @@ async fn run_ws_loop_with_heartbeat(
                 exec_worker.cancel_all().await;
                 pf_manager.close_all("ws_disconnected").await;
                 if *shutdown_rx.borrow() {
-                    return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                         .await;
                 }
                 if let Some(exit) = permanent_close {
@@ -1237,7 +1307,7 @@ async fn run_ws_loop_with_heartbeat(
                     eprintln!(
                         "imcodes-edge: current executable is superseded (.upgrade-old / deleted) on ws connect failure; exiting WS loop"
                     );
-                    return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                         .await;
                 }
                 let (is_429, retry_after_ms) = extract_ws_rate_limit(&err);
@@ -1261,7 +1331,7 @@ async fn run_ws_loop_with_heartbeat(
                     eprintln!("imcodes-edge: ws connect failed: {err}");
                 }
                 if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
-                    return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader)
+                    return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader)
                         .await;
                 }
                 backoff_ms = next_backoff;
@@ -1278,7 +1348,7 @@ async fn run_ws_loop_with_heartbeat(
         let (sleep_ms, next_backoff) =
             compute_ws_connect_failure_backoff(backoff_ms, false, None, jitter_pct);
         if sleep_or_shutdown(&mut shutdown_rx, Duration::from_millis(sleep_ms)).await {
-            return finish_shutdown(&bridge, &exec_worker, &terminal_manager, &upgrader).await;
+            return finish_shutdown(&bridge, &exec_worker, &computer_use, &terminal_manager, &upgrader).await;
         }
         backoff_ms = next_backoff;
     }
@@ -3819,6 +3889,7 @@ Connection: close\r\n\r\n"
             .unwrap();
 
         let tm_for_task = Arc::clone(&terminal_manager);
+        let cu_for_task = Arc::new(ComputerUseManager::new());
         let shutdown_tx_for_task = shutdown_tx.clone();
         let loop_handle = tokio::spawn(async move {
             let mut backoff_ms = INITIAL_BACKOFF_MS;
@@ -3829,6 +3900,7 @@ Connection: close\r\n\r\n"
                 &cred_shared,
                 &bridge,
                 &exec_worker,
+                &cu_for_task,
                 &tm_for_task,
                 &file_state,
                 &pf_manager,
@@ -5183,6 +5255,186 @@ Connection: close\r\n\r\n"
         assert!(!on_disk.is_unclaimed());
         assert_eq!(on_disk.node_id.as_deref(), Some("1234567890"));
         assert_eq!(on_disk.display_name.as_deref(), Some("Claimed Workstation"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn computer_use_is_privileged_dispatches_async_and_cancels_on_auth_revocation() {
+        assert!(is_privileged_command(COMPUTER_USE_MSG));
+
+        let dir = std::env::temp_dir().join(format!("imcodes_cu_ws_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_cu_ws".into(),
+            server_url: "https://example.invalid".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok_cu_ws".into(),
+            install_id: "inst_cu_ws".into(),
+            abi_profile: ABI_PROFILE_EDGE.into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: Some("claimed".into()),
+        };
+        let cred_shared = Arc::new(Mutex::new(cred));
+        let exec_worker = MachineExecWorker::new();
+        let computer_use = Arc::new(ComputerUseManager::new());
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_cu_ws".into(),
+            "https://example.invalid".into(),
+            cfg.clone(),
+        ));
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let ws_buf = Arc::new(AtomicUsize::new(0));
+        let pf_manager = Arc::new(
+            PortForwardManager::new(
+                dir.clone(),
+                out_tx.clone(),
+                ws_buf,
+                ManagerOptions::default(),
+            )
+            .unwrap(),
+        );
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let mut session = SessionAuthState::default();
+
+        // 1. Unauthenticated computer.use MUST be rejected
+        let shell_frame = json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "corr_ws_cu_01",
+            "tool": "shell_session1",
+            "arguments": { "command": "echo ws_cu_ok" },
+            "timeoutMs": 5000,
+        })
+        .to_string();
+        let dec = handle_inbound_text_frame_with_managers(
+            &shell_frame,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            Some(&computer_use),
+        )
+        .await;
+        assert_eq!(dec, InboundDecision::Continue);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(out_rx.try_recv().is_err(), "unauthenticated computer.use must not execute");
+
+        // 2. Authenticated computer.use dispatches asynchronously and emits computer.use_result
+        session.authenticated = true;
+        let _ = auth_tx.send(true);
+        let dec2 = handle_inbound_text_frame_with_managers(
+            &shell_frame,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            Some(&computer_use),
+        )
+        .await;
+        assert_eq!(dec2, InboundDecision::Continue);
+        let reply = tokio::time::timeout(Duration::from_secs(5), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["type"], crate::computer_use::COMPUTER_USE_RESULT_MSG);
+        assert_eq!(reply["correlationId"], "corr_ws_cu_01");
+        assert_eq!(reply["ok"], true, "{reply}");
+
+        // 3. Long-running shell_session1 is cancelled cleanly when heartbeat_ack revokes authority
+        let long_frame = json!({
+            "type": COMPUTER_USE_MSG,
+            "correlationId": "corr_ws_cu_revoke",
+            "tool": "shell_session1",
+            "arguments": { "command": "sleep 10" },
+            "timeoutMs": 15000,
+        })
+        .to_string();
+        let _ = handle_inbound_text_frame_with_managers(
+            &long_frame,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            Some(&computer_use),
+        )
+        .await;
+        let bad_ack = json!({
+            "type": "heartbeat_ack",
+            "abiProfile": "wrong",
+            "serverId": "srv_cu_ws",
+            "nodeId": "1234567890",
+        })
+        .to_string();
+        let revoke_dec = handle_inbound_text_frame_with_managers(
+            &bad_ack,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            None,
+            None,
+            Some(&computer_use),
+        )
+        .await;
+        assert_eq!(revoke_dec, InboundDecision::Reconnect);
+        assert!(!*auth_rx.borrow());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

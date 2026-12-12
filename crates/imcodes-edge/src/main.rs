@@ -1,4 +1,5 @@
 mod config;
+mod computer_use;
 mod enrollment;
 mod exec;
 mod extension;
@@ -450,7 +451,9 @@ async fn install_remote_desktop_on_install(
 ) -> Result<bool, String> {
     let install_state_dir = cfg.state_dir.clone();
     let discover_state_dir = cfg.state_dir.clone();
-    install_remote_desktop_on_install_with_desktop(
+    let cu_state_dir = cfg.state_dir.clone();
+    let cu_cred = cred.clone();
+    let rd_res = install_remote_desktop_on_install_with_desktop(
         cred,
         locale,
         interactive_console,
@@ -499,7 +502,17 @@ async fn install_remote_desktop_on_install(
             .executable_path
         },
     )
-    .await
+    .await;
+    if matches!(rd_res, Ok(true)) {
+        if let Some(ref c) = cu_cred {
+            if let Err(err) =
+                crate::computer_use::ensure_computer_use_helper_installed(&cu_state_dir, c).await
+            {
+                eprintln!("imcodes-edge: warning: computer-use helper provisioning failed ({err})");
+            }
+        }
+    }
+    rd_res
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

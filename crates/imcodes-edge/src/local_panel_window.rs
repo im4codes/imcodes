@@ -2953,7 +2953,7 @@ pub fn linux_which_in(name: &str, path_var: &str, extra_dirs: &[&str]) -> Option
 }
 
 #[cfg(target_os = "linux")]
-fn detect_wayland_socket_in_dir(dir: &Path) -> Option<String> {
+pub(crate) fn detect_wayland_socket_in_dir(dir: &Path) -> Option<String> {
     use std::os::unix::fs::FileTypeExt;
     let Ok(entries) = fs::read_dir(dir) else {
         return None;
