@@ -5008,7 +5008,12 @@ mod tests {
     where
         F: FnMut(&Value) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now()
+            + if cfg!(windows) {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(5)
+            };
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             let msg = tokio::time::timeout(rem, rx.recv())
@@ -5029,7 +5034,12 @@ mod tests {
     where
         F: FnMut(&Value) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now()
+            + if cfg!(windows) {
+                Duration::from_secs(10)
+            } else {
+                Duration::from_secs(5)
+            };
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             let msg = tokio::time::timeout(rem, async {
@@ -6873,6 +6883,122 @@ mod tests {
         reply
     }
 
+    fn resumable_io_timeout() -> Duration {
+        if cfg!(windows) {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(3)
+        }
+    }
+
+    fn resumable_ready_timeout() -> Duration {
+        if cfg!(windows) {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(5)
+        }
+    }
+
+    // Wait until the spawned shell finishes booting (including PowerShell CLR/PSReadLine
+    // cold startup on Windows ConPTY) and actually evaluates stdin before detaching or
+    // starting timed commands.
+    async fn wait_resumable_shell_ready(
+        mgr: &MachineTerminalManager,
+        terminal_id: &str,
+        ctrl_tx: &mpsc::UnboundedSender<Value>,
+        pty_rx: &mut mpsc::UnboundedReceiver<MeteredTerminalFrame>,
+        auth_rx: &watch::Receiver<bool>,
+    ) -> u64 {
+        let ready_prefix = "__SHELL_READY_";
+        let ready_suffix = "OK__";
+        let ready_marker = format!("{ready_prefix}{ready_suffix}");
+        let probe = resumable_command(
+            &format!("printf '%s%s\\n' '{ready_prefix}' '{ready_suffix}'"),
+            &format!("[Console]::WriteLine(('{ready_prefix}' + '{ready_suffix}'))"),
+        );
+
+        let mut max_seq = 0u64;
+        let mut live_text = String::new();
+        let deadline = tokio::time::Instant::now() + resumable_ready_timeout();
+
+        if cfg!(windows) {
+            // Wait for PowerShell's initial prompt ("PS ") so stdin is not discarded
+            // while PSReadLine / ConPTY initializes its console input mode.
+            let prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+            while !live_text.contains("PS ") && tokio::time::Instant::now() < prompt_deadline {
+                let rem = prompt_deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(rem, pty_rx.recv()).await {
+                    Ok(Some(item)) => {
+                        let frame = item.payload;
+                        if frame["type"] == "machine.terminal.output" {
+                            if let Some(s) = frame["seq"].as_u64() {
+                                max_seq = max_seq.max(s);
+                            }
+                            if let Some(data) = frame["data"].as_str() {
+                                live_text.push_str(&String::from_utf8_lossy(
+                                    &BASE64.decode(data).unwrap(),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(None) => panic!("pty_rx closed before {terminal_id} shell became ready"),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        loop {
+            mgr.dispatch(
+                "machine.terminal.input",
+                json!({
+                    "type": "machine.terminal.input",
+                    "terminalId": terminal_id,
+                    "data": BASE64.encode(probe.as_bytes()),
+                }),
+                ctrl_tx.clone(),
+                auth_rx.clone(),
+            )
+            .await;
+
+            let probe_deadline =
+                (tokio::time::Instant::now() + Duration::from_secs(3)).min(deadline);
+            while !live_text.contains(&ready_marker) {
+                let rem = probe_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, pty_rx.recv()).await {
+                    Ok(Some(item)) => {
+                        let frame = item.payload;
+                        if frame["type"] == "machine.terminal.output" {
+                            if let Some(s) = frame["seq"].as_u64() {
+                                max_seq = max_seq.max(s);
+                            }
+                            if let Some(data) = frame["data"].as_str() {
+                                live_text.push_str(&String::from_utf8_lossy(
+                                    &BASE64.decode(data).unwrap(),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        panic!("pty_rx closed while waiting for {terminal_id} ready marker")
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            if live_text.contains(&ready_marker) {
+                return max_seq;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for shell readiness on {terminal_id}; output={live_text:?}"
+                );
+            }
+        }
+    }
+
     // Wait for actual detached output (never a command echo) instead of assuming
     // how quickly a platform shell and its PTY render a command.
     async fn wait_detached_output(
@@ -6885,7 +7011,7 @@ mod tests {
             Some(SessionSlot::Active(handle)) => handle,
             _ => panic!("expected active resumable session {terminal_id}"),
         };
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(resumable_io_timeout(), async {
             loop {
                 {
                     let state = handle.state.lock().unwrap();
@@ -7044,6 +7170,8 @@ mod tests {
         let opened = recv_resumable_opened(&mut ctrl1_rx, &mut pty1_rx, "res-1", "open-res-1").await;
         assert_eq!(opened["resumable"], true);
         let initial_pid = opened["pid"].as_u64().unwrap();
+        let mut max_seq =
+            wait_resumable_shell_ready(mgr, "res-1", &ctrl1_tx, &mut pty1_rx, &auth1_rx).await;
 
         // Capture shell PID & change cwd
         let unix_path = expected_cwd.replace('\'', "'\\''");
@@ -7064,9 +7192,8 @@ mod tests {
         )
         .await;
 
-        let mut max_seq = 0u64;
         let mut live_text = String::new();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(resumable_io_timeout(), async {
             while !live_text.contains(&format!("PRE:{initial_pid}:{}", expected_cwd)) {
                 let frame = pty1_rx.recv().await.unwrap().payload;
                 if frame["type"] == "machine.terminal.output" {
@@ -7162,7 +7289,7 @@ mod tests {
         assert_eq!(att1["replayMode"], "delta");
 
         let mut delta_text = String::new();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(resumable_io_timeout(), async {
             while !delta_text.contains("DETACH1_BG_OK") {
                 let frame = pty2_rx.recv().await.unwrap().payload;
                 if frame["type"] == "machine.terminal.output" {
@@ -7271,7 +7398,7 @@ mod tests {
         )
         .await;
         let mut post_text = String::new();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(resumable_io_timeout(), async {
             while !post_text.contains(&format!("POST:{initial_pid}:{}", expected_cwd)) {
                 let frame = pty2_rx.recv().await.unwrap().payload;
                 if frame["type"] == "machine.terminal.output" {
@@ -7300,7 +7427,8 @@ mod tests {
             auth2_rx.clone(),
         )
         .await;
-        for _ in 0..40 {
+        let max_exit_polls = if cfg!(windows) { 200 } else { 40 };
+        for _ in 0..max_exit_polls {
             if mgr.active_count().await == 0 {
                 break;
             }
@@ -7398,6 +7526,7 @@ mod tests {
         .await;
         let opened = recv_resumable_opened(&mut ctrl_rx, &mut pty_rx, "res-bp", "open-bp").await;
         let pid = opened["pid"].as_u64().unwrap();
+        let _ = wait_resumable_shell_ready(mgr, "res-bp", &ctrl_tx, &mut pty_rx, &auth_rx).await;
 
         mgr.detach_transport("browser_detached").await;
         drop(pty_rx);
@@ -7486,7 +7615,7 @@ mod tests {
         )
         .await;
         let mut out_after = String::new();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(resumable_io_timeout(), async {
             while !out_after.contains(&format!("AFTER_BP={pid}")) {
                 let frame = pty2_rx.recv().await.unwrap().payload;
                 if frame["type"] == "machine.terminal.output" {
@@ -7542,6 +7671,8 @@ mod tests {
         .await;
         let opened = recv_resumable_opened(&mut ctrl1_rx, &mut pty1_rx, "res-sup", "open-sup").await;
         let pid = opened["pid"].as_u64().unwrap();
+        let _ =
+            wait_resumable_shell_ready(mgr, "res-sup", &ctrl1_tx, &mut pty1_rx, &auth1_rx).await;
 
         mgr.detach_transport("browser_detached").await;
         mgr.dispatch(
@@ -7641,7 +7772,7 @@ mod tests {
         )
         .await;
         let mut live_out = String::new();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(resumable_io_timeout(), async {
             while !live_out.contains(&format!("LIVE_AFTER_SUPERSEDE={pid}")) {
                 let frame = pty2_rx.recv().await.unwrap().payload;
                 assert_ne!(
