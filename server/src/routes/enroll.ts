@@ -2622,6 +2622,26 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
             || openedWorker.sizeBytes !== verifiedTransitionalBundle.worker.sizeBytes
           )
         )
+        || (
+          asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST
+          && (
+            openedWorker.rawManifestSha256 !== verifiedTransitionalBundle.workerManifest.sha256
+            || (
+              !legacyManifest
+              && (
+                openedWorker.sha256 !== verifiedTransitionalBundle.workerManifest.sha256
+                || openedWorker.sizeBytes !== verifiedTransitionalBundle.workerManifest.sizeBytes
+              )
+            )
+          )
+        )
+        || (
+          asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_VIRTUAL_DISPLAY
+          && (
+            openedWorker.sha256 !== verifiedTransitionalBundle.virtualDisplay.sha256
+            || openedWorker.sizeBytes !== verifiedTransitionalBundle.virtualDisplay.sizeBytes
+          )
+        )
       )
     ) {
       await openedWorker.close();

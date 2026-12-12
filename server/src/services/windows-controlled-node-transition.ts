@@ -34,7 +34,7 @@ export const WINDOWS_TRANSITION_SUBDIR = 'windows-transition';
 export const WINDOWS_TRANSITION_UNAVAILABLE_ERROR = 'transitional_artifact_unavailable';
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const MAX_SMALL_MANIFEST_BYTES = 1024 * 1024;
-const FORBIDDEN_TRANSITION_R2_PREFIXES = new Set(['master', 'dev', 'latest']);
+const FORBIDDEN_TRANSITION_R2_PREFIX_SEGMENTS = new Set(['master', 'dev', 'latest']);
 
 export interface WindowsTransitionConfig {
   enabled: boolean;
@@ -65,6 +65,8 @@ export interface VerifiedWindowsTransitionalBundle {
   node: WindowsTransitionalBundleComponentMeta;
   helper: WindowsTransitionalBundleComponentMeta;
   worker: WindowsTransitionalBundleComponentMeta;
+  workerManifest: WindowsTransitionalBundleComponentMeta;
+  virtualDisplay: WindowsTransitionalBundleComponentMeta;
   desktopManifest: WindowsTransitionalBundleComponentMeta;
 }
 
@@ -86,11 +88,43 @@ function isPinnedTransitionGitHubTag(tag: string, targetVersion: string): boolea
   return trimmed === `controlled-node-v${targetVersion}` || trimmed === `v${targetVersion}`;
 }
 
-function isPinnedTransitionR2Prefix(prefix: string): boolean {
-  const clean = prefix.trim().replace(/^\/+|\/+$/g, '').toLowerCase();
+/**
+ * Require the transitional R2 prefix to be a non-empty, version-pinned
+ * namespace (`<ns>/<version|v<version>|controlled-node-v<version>>`) that cannot
+ * overlap with the mutable regular release prefix or channel roots.
+ */
+function isPinnedTransitionR2Prefix(
+  prefix: string,
+  targetVersion: string,
+  regularR2Prefix?: string,
+): boolean {
+  const clean = prefix.trim().replace(/^\/+|\/+$/g, '');
   if (!clean) return false;
-  if (FORBIDDEN_TRANSITION_R2_PREFIXES.has(clean)) return false;
-  return true;
+  const segments = clean.split('/').filter(Boolean);
+  if (segments.length === 0) return false;
+  const firstSegLower = segments[0]!.toLowerCase();
+  if (FORBIDDEN_TRANSITION_R2_PREFIX_SEGMENTS.has(firstSegLower)) return false;
+
+  const cleanRegular = regularR2Prefix?.trim().replace(/^\/+|\/+$/g, '') ?? '';
+  if (cleanRegular) {
+    const cleanLower = clean.toLowerCase();
+    const regularLower = cleanRegular.toLowerCase();
+    if (
+      cleanLower === regularLower
+      || cleanLower.startsWith(`${regularLower}/master`)
+      || cleanLower.startsWith(`${regularLower}/dev`)
+      || regularLower.startsWith(`${cleanLower}/`)
+    ) {
+      return false;
+    }
+  }
+
+  return segments.some(
+    (seg) =>
+      seg === targetVersion
+      || seg === `v${targetVersion}`
+      || seg === `controlled-node-v${targetVersion}`,
+  );
 }
 
 export function parseWindowsTransitionConfig(
@@ -225,7 +259,7 @@ export async function resolveWindowsTransitionArtifactDir(
   const config = parseWindowsTransitionConfig(env);
   if (!config.enabled || config.configInvalid) return null;
   const trimmedMain = mainArtifactDir?.trim() || '';
-  const candidate = config.artifactDirOverride || (trimmedMain ? join(trimmedMain, WINDOWS_TRANSITION_SUBDIR) : '');
+  const candidate = config.artifactDirOverride || (trimmedMain ? join(mainArtifactDir!.trim(), WINDOWS_TRANSITION_SUBDIR) : '');
   if (!candidate) return null;
   if (trimmedMain && resolve(candidate) === resolve(trimmedMain)) {
     // Never allow transitional routing to point back at the `latest` artifact dir.
@@ -263,8 +297,8 @@ export function isValidTransitionalReleaseVersion(
 /**
  * Build an isolated distribution env for transitional redirects so they can
  * never target mutable `latest` R2 channel manifests or non-transition GitHub tags.
- * Wrong/unpinned GitHub tags or R2 prefixes disable external redirects so only
- * the verified local transitional archive may serve as fallback.
+ * Wrong/unpinned GitHub tags or overlapping/unversioned R2 prefixes disable external
+ * redirects so only the verified local transitional archive may serve as fallback.
  */
 export function buildWindowsTransitionDistributionEnv(
   baseEnv: Partial<EnvConfig>,
@@ -275,7 +309,8 @@ export function buildWindowsTransitionDistributionEnv(
   const pinnedVersion = config.targetVersion && isValidTransitionalReleaseVersion(transitionVersion, config.targetVersion)
     ? config.targetVersion
     : '';
-  const validR2Prefix = config.r2Prefix && pinnedVersion && isPinnedTransitionR2Prefix(config.r2Prefix)
+  const regularR2Prefix = baseEnv.CONTROLLED_NODE_ARTIFACT_R2_PREFIX ?? env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX;
+  const validR2Prefix = config.r2Prefix && pinnedVersion && isPinnedTransitionR2Prefix(config.r2Prefix, pinnedVersion, regularR2Prefix)
     ? config.r2Prefix
     : null;
   let resolvedTag: string | undefined;
@@ -342,12 +377,14 @@ async function readPinnedFileDigest(
 
 /**
  * Single shared integrity verifier for the Step 1 Windows transitional bundle.
- * Requires:
+ * Compatible with `scripts/generate-controlled-node-manifest.mjs` output:
  *  - `release-artifacts-manifest.json` pinned to exact `targetVersion`
- *  - Matching `node` (`servedAbiProfile`), `computer-use-helper`, `remote-desktop-worker` (+ virtual display),
- *    and `desktop-release` manifest entries + on-disk digests + versions + Authenticode signer bindings.
+ *  - Matching `node` (`servedAbiProfile`), `computer-use-helper` (optional entry.version; always verified
+ *    via digest/size + desktop manifest `open-computer-use` component), `remote-desktop-worker`,
+ *    `remote-desktop-worker-manifest`, `remote-desktop-virtual-display`, and `desktop-release`
+ *    manifest entries + on-disk digests + versions + Authenticode signer bindings.
  * Both WS availability checks and HTTP `/api/enroll/v2/node-artifact` invoke this verifier so neither
- * partial bundles, swapped helpers, nor unverified manifests can be dispatched or served.
+ * partial bundles, swapped helpers/worker manifests/virtual displays, nor unverified manifests pass.
  */
 export async function verifyWindowsTransitionalBundle(
   transitionDir: string,
@@ -390,6 +427,16 @@ export async function verifyWindowsTransitionalBundle(
     os: CONTROLLED_NODE_OS_WIN,
     arch: 'x64',
   });
+  const workerManifestKey = controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+    os: CONTROLLED_NODE_OS_WIN,
+    arch: 'x64',
+  });
+  const virtualDisplayKey = controlledNodeReleaseArtifactEntryKey({
+    asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_VIRTUAL_DISPLAY,
+    os: CONTROLLED_NODE_OS_WIN,
+    arch: 'x64',
+  });
   const desktopKeyScoped = controlledNodeReleaseArtifactEntryKey({
     asset: CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST,
     os: CONTROLLED_NODE_OS_WIN,
@@ -402,8 +449,11 @@ export async function verifyWindowsTransitionalBundle(
   const nodeEntry = manifest.artifacts[nodeKey];
   const helperEntry = manifest.artifacts[helperKey];
   const workerEntry = manifest.artifacts[workerKey];
-  const desktopEntry = manifest.artifacts[desktopKeyScoped] ?? manifest.artifacts[desktopKeyGlobal];
-  if (!nodeEntry || !helperEntry || !workerEntry || !desktopEntry) return fail();
+  const workerManifestEntry = manifest.artifacts[workerManifestKey];
+  const virtualDisplayEntry = manifest.artifacts[virtualDisplayKey];
+  if (!nodeEntry || !helperEntry || !workerEntry || !workerManifestEntry || !virtualDisplayEntry) {
+    return fail();
+  }
 
   if (
     !isValidTransitionalReleaseVersion(nodeEntry.version, targetVersion)
@@ -414,9 +464,14 @@ export async function verifyWindowsTransitionalBundle(
   ) {
     return fail();
   }
-  if (!isValidTransitionalReleaseVersion(helperEntry.version, targetVersion)) return fail();
+  // `scripts/generate-controlled-node-manifest.mjs` omits `entry.version` on computer-use-helper;
+  // validate it when explicitly present, while always verifying parent manifest + desktop component + digest.
+  if (helperEntry.version !== undefined && !isValidTransitionalReleaseVersion(helperEntry.version, targetVersion)) {
+    return fail();
+  }
   if (!isValidTransitionalReleaseVersion(workerEntry.version, targetVersion)) return fail();
-  if (!isValidTransitionalReleaseVersion(desktopEntry.version, targetVersion)) return fail();
+  if (!isValidTransitionalReleaseVersion(workerManifestEntry.version, targetVersion)) return fail();
+  if (!isValidTransitionalReleaseVersion(virtualDisplayEntry.version, targetVersion)) return fail();
 
   // Verify on-disk computer-use-helper against release-artifacts-manifest.json
   const helperPath = join(
@@ -434,14 +489,21 @@ export async function verifyWindowsTransitionalBundle(
     return fail();
   }
 
-  // Verify on-disk remote-desktop-worker + worker manifest + virtual display archive
+  // Verify on-disk remote-desktop-worker + worker manifest + virtual display archive against release entries
   const workerDir = join(transitionDir, 'remote-desktop-worker', 'win32-x64');
   const workerManifestPath = join(
     workerDir,
     `${REMOTE_DESKTOP_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`,
   );
   const workerManifestDigest = await readPinnedFileDigest(workerManifestPath, 64 * 1024);
-  if (!workerManifestDigest.ok || !workerManifestDigest.bytes) return fail();
+  if (
+    !workerManifestDigest.ok
+    || !workerManifestDigest.bytes
+    || workerManifestDigest.sha256 !== workerManifestEntry.sha256
+    || workerManifestDigest.sizeBytes !== workerManifestEntry.sizeBytes
+  ) {
+    return fail();
+  }
   let workerManifest;
   try {
     workerManifest = validateRemoteDesktopWorkerManifest(JSON.parse(workerManifestDigest.bytes.toString('utf8')));
@@ -456,6 +518,8 @@ export async function verifyWindowsTransitionalBundle(
     || workerManifest.size !== workerEntry.sizeBytes
     || (workerEntry.authenticodeSignerSha256
       && workerManifest.authenticodeSignerSha256 !== workerEntry.authenticodeSignerSha256)
+    || (workerManifestEntry.authenticodeSignerSha256
+      && workerManifest.authenticodeSignerSha256 !== workerManifestEntry.authenticodeSignerSha256)
   ) {
     return fail();
   }
@@ -470,25 +534,31 @@ export async function verifyWindowsTransitionalBundle(
   const vdDigest = await readPinnedFileDigest(join(workerDir, REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME));
   if (
     !vdDigest.ok
+    || vdDigest.sha256 !== virtualDisplayEntry.sha256
+    || vdDigest.sizeBytes !== virtualDisplayEntry.sizeBytes
     || vdDigest.sha256 !== workerManifest.virtualDisplay.sha256
     || vdDigest.sizeBytes !== workerManifest.virtualDisplay.size
   ) {
     return fail();
   }
 
-  // Verify required desktop-release manifest (`win32-x64` target) + all component bindings
+  // Verify the exact desktop-release manifest file `openDesktopReleaseManifestArtifact` opens (`win32-x64` target first, else global).
   let desktopDigest = await readPinnedFileDigest(
     join(transitionDir, desktopReleaseTargetManifestFilename('win32-x64')),
     MAX_SMALL_MANIFEST_BYTES,
   );
+  let desktopEntry = manifest.artifacts[desktopKeyScoped];
   if (!desktopDigest.ok) {
     desktopDigest = await readPinnedFileDigest(
       join(transitionDir, DESKTOP_RELEASE_MANIFEST_FILENAME),
       MAX_SMALL_MANIFEST_BYTES,
     );
+    desktopEntry = manifest.artifacts[desktopKeyGlobal];
   }
   if (
-    !desktopDigest.ok
+    !desktopEntry
+    || !isValidTransitionalReleaseVersion(desktopEntry.version, targetVersion)
+    || !desktopDigest.ok
     || !desktopDigest.bytes
     || desktopDigest.sha256 !== desktopEntry.sha256
     || desktopDigest.sizeBytes !== desktopEntry.sizeBytes
@@ -563,6 +633,16 @@ export async function verifyWindowsTransitionalBundle(
         ...(workerManifest.authenticodeSignerSha256
           ? { authenticodeSignerSha256: workerManifest.authenticodeSignerSha256 }
           : {}),
+      },
+      workerManifest: {
+        sha256: workerManifestEntry.sha256,
+        sizeBytes: workerManifestEntry.sizeBytes,
+        version: targetVersion,
+      },
+      virtualDisplay: {
+        sha256: virtualDisplayEntry.sha256,
+        sizeBytes: virtualDisplayEntry.sizeBytes,
+        version: targetVersion,
       },
       desktopManifest: {
         sha256: desktopEntry.sha256,

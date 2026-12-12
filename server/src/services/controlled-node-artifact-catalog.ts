@@ -793,6 +793,7 @@ export async function openRemoteDesktopWorkerArtifact(
   filename: string;
   sizeBytes: number;
   sha256: string;
+  rawManifestSha256?: string;
   version: string;
 } | null> {
   const workerDir = join(dir, 'remote-desktop-worker', 'win32-x64');
@@ -889,12 +890,14 @@ export async function openRemoteDesktopWorkerArtifact(
       executable = null;
       await virtualDisplayHandle.close();
       virtualDisplayHandle = null;
+      const rawManifestSha256 = createHash('sha256').update(rawManifest).digest('hex');
       return {
         bytes,
         close: async () => {},
         filename: manifestFilename,
         sizeBytes: bytes.length,
         sha256: createHash('sha256').update(bytes).digest('hex'),
+        rawManifestSha256,
         version: manifest.workerVersion,
       };
     }
@@ -921,10 +924,11 @@ export async function openRemoteDesktopWorkerArtifact(
     if (!requestedStat.isFile() || requestedStat.size !== requestedPathStat.size
       || requestedStat.mtimeMs !== requestedPathStat.mtimeMs
       || requestedStat.ctimeMs !== requestedPathStat.ctimeMs) return null;
+    const rawManifestSha256 = createHash('sha256').update(rawManifest).digest('hex');
     const requestedHash = asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
       ? manifest.sha256
       : asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST
-        ? createHash('sha256').update(rawManifest).digest('hex')
+        ? rawManifestSha256
         : manifest.virtualDisplay.sha256;
     let closed = false;
     const pinned = requested;
@@ -942,6 +946,7 @@ export async function openRemoteDesktopWorkerArtifact(
           ? manifestFilename : REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
       sizeBytes: requestedStat.size,
       sha256: requestedHash,
+      rawManifestSha256,
       version: manifest.workerVersion,
     };
   } catch {
@@ -965,6 +970,7 @@ export async function openLinuxRemoteDesktopWorkerArtifact(
   filename: string;
   sizeBytes: number;
   sha256: string;
+  rawManifestSha256?: string;
   version: string;
 } | null> {
   const workerDir = join(dir, REMOTE_DESKTOP_WORKER_SIDECAR_DIR, REMOTE_DESKTOP_LINUX_WORKER_PLATFORM_DIR);

@@ -36,6 +36,7 @@ import {
   REMOTE_DESKTOP_WORKER_IPC_VERSION,
   REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX,
 } from '../../shared/remote-desktop-worker.js';
+import { generateControlledNodeReleaseManifest } from '../../scripts/generate-controlled-node-manifest.mjs';
 import {
   CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY,
 } from '../../shared/controlled-node-service.js';
@@ -220,7 +221,7 @@ function writeFullWindowsBundle(
   const desktopManifestObj = {
     schemaVersion: 1,
     releaseVersion: version,
-    gitSha: 'deadbeef1234',
+    gitSha: 'deadbeef'.repeat(5),
     generatedAt: new Date().toISOString(),
     targets: {
       'win32-x64': {
@@ -320,6 +321,34 @@ function writeFullWindowsBundle(
           sizeBytes: workerBytes.length,
           version,
           authenticodeSignerSha256: signer,
+        },
+        [controlledNodeReleaseArtifactEntryKey({
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+        })]: {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+          assetFilename: workerManifestFilename,
+          relativePath: `remote-desktop-worker/win32-x64/${workerManifestFilename}`,
+          sha256: sha256(workerManifestBytes),
+          sizeBytes: workerManifestBytes.length,
+          version,
+        },
+        [controlledNodeReleaseArtifactEntryKey({
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_VIRTUAL_DISPLAY,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+        })]: {
+          asset: CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_VIRTUAL_DISPLAY,
+          os: CONTROLLED_NODE_OS_WIN,
+          arch: 'x64',
+          assetFilename: REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME,
+          relativePath: `remote-desktop-worker/win32-x64/${REMOTE_DESKTOP_VIRTUAL_DISPLAY_ARCHIVE_FILENAME}`,
+          sha256: sha256(vdBytes),
+          sizeBytes: vdBytes.length,
+          version,
         },
         [controlledNodeReleaseArtifactEntryKey({
           asset: CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST,
@@ -1376,5 +1405,296 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     );
     expect(newerRedirectRes.status).toBe(503);
     expect(await newerRedirectRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+  });
+
+  it('accepts real generateControlledNodeManifest output (no per-helper version), pins worker manifest + VD digests, rejects overlapping R2 prefixes, and scopes DB clear with retry', async () => {
+    const mainDir = makeTempDir();
+    writeFullWindowsBundle(mainDir, '0.3.0', { signer: LATEST_SIGNER });
+    const transitionDir = join(mainDir, WINDOWS_TRANSITION_SUBDIR);
+    const transBundle = writeFullWindowsBundle(transitionDir, '0.2.0', {
+      signer: TRANSITION_SIGNER,
+      includeReleaseArtifactsManifest: false,
+    });
+    // Generate release-artifacts-manifest.json using the real production generator!
+    const generated = generateControlledNodeReleaseManifest({
+      artifactsDir: transitionDir,
+      version: '0.2.0',
+    });
+    expect(generated.manifest.version).toBe('0.2.0');
+    expect(generated.manifest.artifacts['computer-use-helper:win:x64']?.version).toBeUndefined();
+    expect(generated.manifest.artifacts['remote-desktop-worker-manifest:win:x64']?.version).toBe('0.2.0');
+    expect(generated.manifest.artifacts['remote-desktop-virtual-display:win:x64']?.version).toBe('0.2.0');
+
+    process.env.IMCODES_NODE_EXE_DIR = mainDir;
+    process.env.APP_VERSION = '0.3.0';
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
+    process.env.CONTROLLED_NODE_ARTIFACT_GITHUB_REPO = 'im4codes/imcodes';
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL = 'https://dl.example.test';
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_PREFIX = 'releases';
+
+    const catalog = new ArtifactCatalog();
+    // 1. WS availability accepts real generator output where computer-use-helper omits entry.version.
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: true,
+      targetVersion: '0.2.0',
+      bridgedToEdge: false,
+    });
+
+    const winId = 'srv-gen-win';
+    const linuxId = 'srv-gen-linux';
+    const winToken = 'tok-gen-win';
+    const linuxToken = 'tok-gen-linux';
+    let winDbVer: string | null = '0.2.0';
+    let linuxDbVer: string | null = '0.2.0';
+    let failNextDbWrite = false;
+
+    const rows = [
+      {
+        id: winId,
+        user_id: 'owner-1',
+        node_id: '8899001122',
+        ref_name: 'gen-win',
+        display_name: 'Gen Win',
+        status: 'online',
+        token_hash: sha256Hex(winToken),
+        node_role: NODE_ROLE.CONTROLLED,
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_WIN,
+        arch: 'x64',
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        get daemon_version() { return winDbVer; },
+        set daemon_version(v: string | null) { winDbVer = v; },
+        owner_status: 'active',
+      },
+      {
+        id: linuxId,
+        user_id: 'owner-1',
+        node_id: '9900112233',
+        ref_name: 'gen-linux',
+        display_name: 'Gen Linux',
+        status: 'online',
+        token_hash: sha256Hex(linuxToken),
+        node_role: NODE_ROLE.CONTROLLED,
+        revoked_at: null,
+        os: CONTROLLED_NODE_OS_LINUX,
+        arch: 'x64',
+        abi_profile: CONTROLLED_NODE_ABI_MODERN,
+        get daemon_version() { return linuxDbVer; },
+        set daemon_version(v: string | null) { linuxDbVer = v; },
+        owner_status: 'active',
+      },
+    ];
+
+    const mockDb = {
+      query: async () => [],
+      queryOne: async (_sql: string, params: unknown[] = []) => (
+        rows.find((r) => params.includes(r.id)) ?? null
+      ),
+      execute: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('UPDATE servers SET last_heartbeat_at')) {
+          if (failNextDbWrite) {
+            failNextDbWrite = false;
+            throw new Error('transient_db_write_failure');
+          }
+          const serverId = params[4];
+          const nextVer = typeof params[2] === 'string' ? params[2] : null;
+          const target = rows.find((r) => r.id === serverId);
+          if (target) {
+            if (sql.includes('daemon_version = $3,')) {
+              target.daemon_version = nextVer;
+            } else if (nextVer !== null) {
+              target.daemon_version = nextVer;
+            }
+          }
+        }
+        return { changes: 1 };
+      },
+    } as unknown as Database;
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: mockDb } as unknown as Env;
+      await next();
+    });
+    app.route('/api/enroll', createEnrollRoutes(catalog));
+
+    // HTTP GET & HEAD succeed across all Windows assets generated by the real generator (including helper, VD, and legacy v1 worker manifest).
+    winDbVer = '0.1.0';
+    for (const method of ['GET', 'HEAD'] as const) {
+      for (const [asset, extraHeaders] of [
+        [CONTROLLED_NODE_ARTIFACT_ASSETS.NODE, {}],
+        [CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER, {}],
+        [CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER, { [CONTROLLED_NODE_ARTIFACT_HEADERS.REMOTE_DESKTOP_PROTOCOL_VERSION]: String(REMOTE_DESKTOP_PROTOCOL_VERSION) }],
+        [CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST, { [CONTROLLED_NODE_ARTIFACT_HEADERS.REMOTE_DESKTOP_PROTOCOL_VERSION]: String(REMOTE_DESKTOP_PROTOCOL_VERSION) }],
+        [CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST, {}],
+        [CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_VIRTUAL_DISPLAY, {}],
+        [CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST, {}],
+      ] as Array<[string, Record<string, string>]>) {
+        const res = await app.request(
+          `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${asset}`,
+          { method, headers: { authorization: `Bearer ${winToken}`, ...extraHeaders } },
+        );
+        expect(res.status).toBe(200);
+        if (method === 'GET') await res.arrayBuffer();
+      }
+    }
+
+    // 2. R2 prefix overlapping mutable release namespace (same 'releases' or unversioned) is rejected even when remote manifest claims 0.2.0!
+    setR2ManifestFetchForTests(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/master/release-artifacts-manifest.json')) {
+        return new Response(JSON.stringify({ version: '0.2.0' }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    for (const unsafePrefix of ['releases', 'master', 'dev', 'win-transition']) {
+      process.env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX = unsafePrefix;
+      const redir = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        {
+          headers: {
+            authorization: `Bearer ${winToken}`,
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+          },
+        },
+      );
+      expect(redir.status).toBe(302);
+      expect(redir.headers.get('location')).toBe(
+        'https://github.com/im4codes/imcodes/releases/download/controlled-node-v0.2.0/imcodes-node.exe',
+      );
+    }
+
+    // Version-pinned non-overlapping R2 prefix IS allowed.
+    process.env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX = 'transitions/controlled-node-v0.2.0';
+    const safeR2Redir = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+      {
+        headers: {
+          authorization: `Bearer ${winToken}`,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+        },
+      },
+    );
+    expect(safeR2Redir.status).toBe(302);
+    expect(safeR2Redir.headers.get('location')).toContain(
+      'https://dl.example.test/transitions/controlled-node-v0.2.0/master/imcodes-node.exe?v=',
+    );
+    delete process.env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX;
+
+    // 3. Parseable worker manifest + matching worker/VD digests, but differing from release-artifacts-manifest.json -> 503 for BOTH protocol header & v1 legacy view & VD!
+    const workerDir = join(transitionDir, 'remote-desktop-worker', 'win32-x64');
+    const workerManifestPath = join(
+      workerDir,
+      `${REMOTE_DESKTOP_WORKER_FILENAME}${REMOTE_DESKTOP_WORKER_MANIFEST_SUFFIX}`,
+    );
+    const parsedWm = JSON.parse(transBundle.workerManifestBytes.toString('utf8')) as Record<string, unknown>;
+    parsedWm.toolchain = { ...(parsedWm.toolchain as Record<string, unknown>), cmake: '3.30.1' };
+    writeFileSync(workerManifestPath, Buffer.from(JSON.stringify(parsedWm)));
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({ configured: true, available: false, reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+    for (const [asset, hdrs] of [
+      [CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST, { [CONTROLLED_NODE_ARTIFACT_HEADERS.REMOTE_DESKTOP_PROTOCOL_VERSION]: String(REMOTE_DESKTOP_PROTOCOL_VERSION) }],
+      [CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST, {}],
+      [CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_VIRTUAL_DISPLAY, {}],
+    ] as Array<[string, Record<string, string>]>) {
+      const mismatchRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${asset}`,
+        { headers: { authorization: `Bearer ${winToken}`, ...hdrs } },
+      );
+      expect(mismatchRes.status).toBe(503);
+      expect(await mismatchRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+    }
+    // Restore clean manifest so step 4 runs cleanly.
+    writeFileSync(workerManifestPath, transBundle.workerManifestBytes);
+
+    // 4. Scoped DB clear preservation & transient first-write failure retry:
+    const wsEnv = { JWT_SIGNING_KEY: JWT_KEY, BOT_ENCRYPTION_KEY: '0'.repeat(32) } as Env;
+    // (a) Linux controlled node reconnecting without daemonVersion preserves COALESCE DB version ('0.2.0').
+    const linuxBridge = WsBridge.get(linuxId);
+    bridgesToCleanup.push(linuxBridge);
+    const wsLinux = new MockWs();
+    linuxBridge.handleDaemonConnection(wsLinux as never, mockDb, wsEnv);
+    wsLinux.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: linuxId,
+      token: linuxToken,
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(linuxBridge);
+    expect(linuxDbVer).toBe('0.2.0');
+    linuxBridge.dispose();
+
+    // (b) Unconfigured Windows controlled node reconnecting without daemonVersion preserves DB version ('0.2.0').
+    delete process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION;
+    winDbVer = '0.2.0';
+    const winUnconfiguredBridge = WsBridge.get(winId);
+    bridgesToCleanup.push(winUnconfiguredBridge);
+    const wsWinUnconfigured = new MockWs();
+    winUnconfiguredBridge.handleDaemonConnection(wsWinUnconfigured as never, mockDb, wsEnv);
+    wsWinUnconfigured.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: winId,
+      token: winToken,
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(winUnconfiguredBridge);
+    expect(winDbVer).toBe('0.2.0');
+    winUnconfiguredBridge.dispose();
+
+    // (c) Enabled Windows controlled node: transient auth DB write failure keeps DB clear pending & holds upgrade until heartbeat retry clears DB!
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
+    winDbVer = '0.2.0';
+    failNextDbWrite = true;
+    const winRetryBridge = WsBridge.get(winId);
+    bridgesToCleanup.push(winRetryBridge);
+    vi.useFakeTimers();
+    const wsWinRetry = new MockWs();
+    winRetryBridge.handleDaemonConnection(wsWinRetry as never, mockDb, wsEnv);
+    wsWinRetry.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: winId,
+      token: winToken,
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(winRetryBridge);
+    expect(winDbVer).toBe('0.2.0'); // First write failed!
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(winId) + 30);
+    vi.useRealTimers();
+    // Must NOT dispatch upgrade while DB still holds stale '0.2.0'!
+    expect(wsWinRetry.sentMessages().filter((m) => m.type === 'daemon.upgrade')).toHaveLength(0);
+
+    // Next heartbeat retries clear, sets winDbVer = null, and immediately triggers Step 1 upgrade to 0.2.0!
+    wsWinRetry.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat' })));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(winDbVer).toBeNull();
+    const afterRetryUpgrades = wsWinRetry.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+    expect(afterRetryUpgrades).toHaveLength(1);
+    expect(afterRetryUpgrades[0]?.targetVersion).toBe('0.2.0');
+
+    // Verify disconnected replica reading DB now sees null -> serves transitional 0.2.0 (not latest 0.3.0).
+    winRetryBridge.dispose();
+    const postDisconnectRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+      { headers: { authorization: `Bearer ${winToken}` } },
+    );
+    expect(postDisconnectRes.status).toBe(200);
+    expect(postDisconnectRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    await postDisconnectRes.arrayBuffer();
   });
 });

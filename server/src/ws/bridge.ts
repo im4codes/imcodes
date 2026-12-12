@@ -607,6 +607,7 @@ import {
   WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
   evaluateWindowsControlledNodeTransition,
   hasWindowsControlledNodeTransitionConfig,
+  isWindowsControlledNodeOs,
   normalizeControlledNodeOsAlias,
 } from '../services/windows-controlled-node-transition.js';
 import type { DaemonUpgradeSource } from '../../../shared/daemon-upgrade.js';
@@ -2472,6 +2473,7 @@ export class WsBridge {
   private controlledNodeArtifactUnavailableReason: string | null = null;
   private controlledNodeArtifactTargetVersion: string | null = null;
   private controlledNodeBridgedToEdge = false;
+  private controlledNodeTransitionDbWritePendingGeneration: number | null = null;
   private controlledAbiPromotionSeq = 0;
   private controlledAbiPromotionCommitSeq = 0;
   private controlledAbiPromotionPromise: Promise<void> | null = null;
@@ -2524,7 +2526,7 @@ export class WsBridge {
       runtimeArch?: string | null;
       logLabel?: string;
     },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const normalizedVersion = typeof daemonVersion === 'string' && daemonVersion.trim()
       ? daemonVersion.trim()
       : null;
@@ -2544,7 +2546,7 @@ export class WsBridge {
       || this.lastHeartbeatDbWriteAt <= 0
       || needsControlledCapabilitiesPersist
       || (now - this.lastHeartbeatDbWriteAt) >= HEARTBEAT_DB_WRITE_INTERVAL_MS;
-    if (!isDue) return Promise.resolve();
+    if (!isDue) return Promise.resolve(true);
 
     const prevWriteAt = this.lastHeartbeatDbWriteAt;
     const prevVersion = this.lastHeartbeatDbVersion;
@@ -2569,21 +2571,25 @@ export class WsBridge {
       options?.clearDaemonVersion ? { clearDaemonVersion: true } : undefined,
     );
 
-    return writePromise.then(() => undefined).catch((err) => {
-      if (this.daemonGeneration === connectionGeneration) {
-        if (this.lastHeartbeatDbWriteAt === now) {
-          this.lastHeartbeatDbWriteAt = prevWriteAt;
-          this.lastHeartbeatDbVersion = prevVersion;
-          this.lastHeartbeatDbGeneration = prevGeneration;
-          this.lastHeartbeatDbStatus = prevStatus;
+    return writePromise.then(
+      () => true,
+      (err) => {
+        if (this.daemonGeneration === connectionGeneration) {
+          if (this.lastHeartbeatDbWriteAt === now) {
+            this.lastHeartbeatDbWriteAt = prevWriteAt;
+            this.lastHeartbeatDbVersion = prevVersion;
+            this.lastHeartbeatDbGeneration = prevGeneration;
+            this.lastHeartbeatDbStatus = prevStatus;
+          }
+          if (controlledCapabilities !== undefined
+            && this.lastHeartbeatDbCapabilitiesGeneration === connectionGeneration) {
+            this.lastHeartbeatDbCapabilitiesGeneration = prevCapabilitiesGeneration;
+          }
         }
-        if (controlledCapabilities !== undefined
-          && this.lastHeartbeatDbCapabilitiesGeneration === connectionGeneration) {
-          this.lastHeartbeatDbCapabilitiesGeneration = prevCapabilitiesGeneration;
-        }
-      }
-      logger.error({ err }, options?.logLabel ?? 'Failed to update heartbeat');
-    });
+        logger.error({ err }, options?.logLabel ?? 'Failed to update heartbeat');
+        return false;
+      },
+    );
   }
 
   invalidateRemoteDesktopNodeContext(): void {
@@ -2709,7 +2715,35 @@ export class WsBridge {
     this.lastHeartbeatReceivedAt = Date.now();
     const hbVersion = typeof msg.daemonVersion === 'string' ? msg.daemonVersion : this.daemonVersion;
     if (typeof hbVersion === 'string') this.daemonVersion = hbVersion;
-    this.persistHeartbeatIfDue(db, connectionGeneration, hbVersion);
+    const pendingTransitionSync = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration
+      && hasWindowsControlledNodeTransitionConfig()
+      && isWindowsControlledNodeOs(this.daemonControlledOs);
+    const heartbeatPersist = this.persistHeartbeatIfDue(
+      db,
+      connectionGeneration,
+      hbVersion,
+      pendingTransitionSync ? { force: true, clearDaemonVersion: true } : undefined,
+    );
+    if (pendingTransitionSync) {
+      void heartbeatPersist.then((persistedOk) => {
+        if (
+          persistedOk
+          && this.daemonGeneration === connectionGeneration
+          && this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration
+        ) {
+          this.controlledNodeTransitionDbWritePendingGeneration = null;
+          if (
+            this.daemonWs === ws
+            && this.authenticated
+            && this.authPromise === null
+          ) {
+            this.maybeAutoUpgradeDaemon();
+            this.flushPendingDaemonUpgrade(ws);
+          }
+        }
+      });
+    }
     let ackSent = false;
     try {
       ws.send(JSON.stringify(heartbeatAckWithClock(
@@ -7016,6 +7050,7 @@ export class WsBridge {
         this.controlledNodeArtifactUnavailableReason = null;
         this.controlledNodeArtifactTargetVersion = null;
         this.controlledNodeBridgedToEdge = false;
+        this.controlledNodeTransitionDbWritePendingGeneration = null;
         this.daemonControlledNodeId = this.daemonNodeRole === NODE_ROLE.CONTROLLED ? parseControlledNodeId(server.node_id) : null;
         const supportsUpgradeBlockedSync = this.daemonNodeRole === NODE_ROLE.FULL
           && msg[DAEMON_UPGRADE_BLOCKED_SYNC_PROTOCOL.AUTH_REVISION_FIELD]
@@ -7169,9 +7204,15 @@ export class WsBridge {
           && isControlledNodeArch(msg.runtimeArch)
           ? msg.runtimeArch
           : null;
+        const winTransitionAuthScope = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+          && hasWindowsControlledNodeTransitionConfig()
+          && isWindowsControlledNodeOs(this.daemonControlledOs);
+        if (winTransitionAuthScope) {
+          this.controlledNodeTransitionDbWritePendingGeneration = connectionGeneration;
+        }
         const authHeartbeatPersist = this.persistHeartbeatIfDue(db, connectionGeneration, this.daemonVersion, {
           force: true,
-          clearDaemonVersion: this.daemonNodeRole === NODE_ROLE.CONTROLLED,
+          clearDaemonVersion: winTransitionAuthScope,
           controlledCapabilities: this.daemonNodeRole === NODE_ROLE.CONTROLLED ? [...this.controlledNodeCapabilities] : undefined,
           // Validated before it is stored: this column is read by artifact
           // selection, and an unrecognised value is worse than the stale one
@@ -7180,8 +7221,20 @@ export class WsBridge {
           logLabel: 'Failed to update heartbeat on auth',
         });
         const postAuthTasks: Array<Promise<void>> = [];
+        if (winTransitionAuthScope) {
+          postAuthTasks.push(authHeartbeatPersist.then((persistedOk) => {
+            if (
+              persistedOk
+              && this.daemonGeneration === connectionGeneration
+              && this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration
+            ) {
+              this.controlledNodeTransitionDbWritePendingGeneration = null;
+            }
+          }));
+        } else {
+          void authHeartbeatPersist;
+        }
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
-          postAuthTasks.push(authHeartbeatPersist);
           if (process.env.IMCODES_NODE_EXE_DIR?.trim() || hasWindowsControlledNodeTransitionConfig()) {
             postAuthTasks.push((async () => {
               const availability = await resolveControlledNodeUpgradeArtifactAvailability({
@@ -7875,7 +7928,7 @@ export class WsBridge {
           ? msg.daemonVersion
           : this.daemonVersion;
         if (typeof heartbeatDaemonVersion === 'string') this.daemonVersion = heartbeatDaemonVersion;
-        this.persistHeartbeatIfDue(db, connectionGeneration, heartbeatDaemonVersion);
+        void this.persistHeartbeatIfDue(db, connectionGeneration, heartbeatDaemonVersion);
         // Ack heartbeat so daemon watchdog doesn't consider the connection dead
         try { ws.send(JSON.stringify(heartbeatAckWithClock(msg))); } catch { /* ignore */ }
         void this.refreshCapabilitySyncOnHeartbeat(db, ws, connectionGeneration).catch((error: unknown) => {
@@ -8032,6 +8085,7 @@ export class WsBridge {
         this.upgradeBlockedSyncRequiredGeneration = null;
         this.upgradeBlockedSyncCompleteGeneration = null;
         this.controlledNodeHeartbeatAckedGeneration = 0;
+        this.controlledNodeTransitionDbWritePendingGeneration = null;
         this.cliControlRuntimeStatus = null;
         if (!wasControlled) {
           this.persistCliControlRuntimeStatus('unconfirmed');
@@ -8093,6 +8147,7 @@ export class WsBridge {
         this.controlledNodeArtifactUnavailableReason = null;
         this.controlledNodeArtifactTargetVersion = null;
         this.controlledNodeBridgedToEdge = false;
+        this.controlledNodeTransitionDbWritePendingGeneration = null;
         this.daemonOwnerUserId = null;
         this.serverName = null;
         this.lastCapabilityHeartbeatRefreshAt = 0;
@@ -15022,6 +15077,13 @@ export class WsBridge {
       this.logAutoUpgradeWait(null, CONTROLLED_NODE_UPGRADE_WAIT_REASON.SERVER_VERSION_UNKNOWN);
       return null;
     }
+    if (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.controlledNodeTransitionDbWritePendingGeneration === this.daemonGeneration
+    ) {
+      this.logAutoUpgradeWait(targetVersion, CONTROLLED_NODE_UPGRADE_WAIT_REASON.DAEMON_VERSION_UNKNOWN);
+      return null;
+    }
     const transitionRequired = evaluateWindowsControlledNodeTransition({
       nodeRole: this.daemonNodeRole,
       os: this.daemonControlledOs,
@@ -15456,6 +15518,12 @@ export class WsBridge {
       this.clearControlledNodeUnavailableUpgradeState();
       return null;
     }
+    if (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.controlledNodeTransitionDbWritePendingGeneration === this.daemonGeneration
+    ) {
+      return null;
+    }
     const result = this.daemonUpgradeCoordinator.flushPending({
       skipPublicationGate: this.daemonNodeRole === NODE_ROLE.CONTROLLED,
       isDaemonReady: (context) => this.isDaemonReadyForUpgrade(context),
@@ -15519,6 +15587,12 @@ export class WsBridge {
   private daemonUpgradeNotReadyReason(options?: { force?: boolean }): string | null {
     if (!this.daemonWs || !this.authenticated || this.authPromise !== null) {
       return CONTROLLED_NODE_UPGRADE_WAIT_REASON.DAEMON_NOT_READY;
+    }
+    if (
+      this.daemonNodeRole === NODE_ROLE.CONTROLLED
+      && this.controlledNodeTransitionDbWritePendingGeneration === this.daemonGeneration
+    ) {
+      return CONTROLLED_NODE_UPGRADE_WAIT_REASON.DAEMON_VERSION_UNKNOWN;
     }
     const syncReady = this.upgradeBlockedSyncRequiredGeneration !== this.daemonGeneration
       || this.upgradeBlockedSyncCompleteGeneration === this.daemonGeneration;
