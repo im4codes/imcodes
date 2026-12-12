@@ -2571,75 +2571,158 @@ describe('WsClient', () => {
   });
 
   describe('eager probe on interaction (zombie-socket recovery)', () => {
+    const BASE_SYSTEM_TIME = 1_700_000_000_000;
     const hasPingFrame = (ws: MockWebSocket) =>
       ws.send.mock.calls.some(([raw]) => (JSON.parse(String(raw)) as { type?: string }).type === 'ping');
+    const connectWithFakeTimers = async (): Promise<WsClient> => {
+      vi.useFakeTimers();
+      vi.setSystemTime(BASE_SYSTEM_TIME);
+      const client = new WsClient('http://localhost:8787', 'srv-1');
+      client.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      lastWs!.emit('open');
+      return client;
+    };
 
     it('probes the socket when subscribing after the liveness window lapses', async () => {
-      const client = await connectClient();
-      const events: Array<{ event?: string }> = [];
-      client.onMessage((m) => events.push(m as { event?: string }));
-      // Saw a pong long ago, socket still reports OPEN → classic zombie.
-      (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers();
+      try {
+        const events: Array<{ event?: string }> = [];
+        client.onMessage((m) => events.push(m as { event?: string }));
+        // Saw a pong inside the [18s, 20s] soft-probe window, socket still reports OPEN → classic zombie.
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 19_000;
+        lastWs!.send.mockClear();
 
-      client.subscribeTerminal('deck_sub_zombie', false);
+        client.subscribeTerminal('deck_sub_zombie', false);
 
-      // A verification ping fires immediately instead of stalling until the
-      // heartbeat watchdog (~36s) or a manual tab switch.
-      expect(hasPingFrame(lastWs!)).toBe(true);
-      // And it's surfaced as a soft "probing", not a hard disconnect.
-      expect(events.some((e) => e?.event === 'probing')).toBe(true);
+        // A verification ping fires immediately instead of stalling until the
+        // heartbeat watchdog (~36s) or a manual tab switch.
+        expect(hasPingFrame(lastWs!)).toBe(true);
+        // And it's surfaced as a soft "probing", not a hard disconnect.
+        expect(events.some((e) => e?.event === 'probing')).toBe(true);
+        expect(lastWs!.readyState).toBe(MockWebSocket.OPEN);
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('does NOT probe when a recent pong already proved the socket alive', async () => {
-      const client = await connectClient();
-      const events: Array<{ event?: string }> = [];
-      client.onMessage((m) => events.push(m as { event?: string }));
-      (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now(); // fresh
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers();
+      try {
+        const events: Array<{ event?: string }> = [];
+        client.onMessage((m) => events.push(m as { event?: string }));
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now(); // fresh
+        lastWs!.send.mockClear();
 
-      client.subscribeTerminal('deck_sub_healthy', false);
+        client.subscribeTerminal('deck_sub_healthy', false);
 
-      expect(hasPingFrame(lastWs!)).toBe(false);
-      expect(events.some((e) => e?.event === 'probing')).toBe(false);
+        expect(hasPingFrame(lastWs!)).toBe(false);
+        expect(events.some((e) => e?.event === 'probing')).toBe(false);
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('does NOT probe immediately after connect (no pong observed yet)', async () => {
-      const client = await connectClient(); // _lastPongAt is still 0
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers(); // _lastPongAt is still 0
+      try {
+        lastWs!.send.mockClear();
 
-      client.subscribeTerminal('deck_sub_fresh', false);
+        client.subscribeTerminal('deck_sub_fresh', false);
 
-      expect(hasPingFrame(lastWs!)).toBe(false);
+        expect(hasPingFrame(lastWs!)).toBe(false);
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('holdTerminalRaw also recovers a stalled socket', async () => {
-      const client = await connectClient();
-      (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers();
+      try {
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 19_000;
+        lastWs!.send.mockClear();
 
-      const release = client.holdTerminalRaw('deck_sub_shell');
-      expect(hasPingFrame(lastWs!)).toBe(true);
-      release();
+        const release = client.holdTerminalRaw('deck_sub_shell');
+        expect(hasPingFrame(lastWs!)).toBe(true);
+        expect(lastWs!.readyState).toBe(MockWebSocket.OPEN);
+        release();
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('sendTimelineHistoryRequest also recovers a stalled socket', async () => {
-      const client = await connectClient();
-      (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
-      lastWs!.send.mockClear();
+      const client = await connectWithFakeTimers();
+      try {
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 19_000;
+        lastWs!.send.mockClear();
 
-      client.sendTimelineHistoryRequest('deck_sub_chat');
-      expect(hasPingFrame(lastWs!)).toBe(true);
+        client.sendTimelineHistoryRequest('deck_sub_chat');
+        expect(hasPingFrame(lastWs!)).toBe(true);
+        expect(lastWs!.readyState).toBe(MockWebSocket.OPEN);
 
-      client.disconnect();
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('enforces the [18_000, 20_000] soft-probe window and hard-reconnects past 20_000 ms without clock race', async () => {
+      const client = await connectWithFakeTimers();
+      try {
+        const events: Array<{ event?: string }> = [];
+        client.onMessage((m) => events.push(m as { event?: string }));
+        const sock1 = lastWs!;
+
+        // Just below INTERACTION_PROBE_STALE_MS (18_000): no probe.
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 17_999;
+        sock1.send.mockClear();
+        client.subscribeTerminal('deck_boundary_fresh', false);
+        expect(hasPingFrame(sock1)).toBe(false);
+        expect(events.some((e) => e?.event === 'probing')).toBe(false);
+
+        // At lower bound (18_000) and upper inclusive bound (20_000): soft-probes on the same socket.
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 18_000;
+        sock1.send.mockClear();
+        events.length = 0;
+        client.subscribeTerminal('deck_boundary_lower', false);
+        expect(hasPingFrame(sock1)).toBe(true);
+        expect(events.some((e) => e?.event === 'probing')).toBe(true);
+        expect(sock1.readyState).toBe(MockWebSocket.OPEN);
+
+        // Reset in-flight probe state, then check upper inclusive boundary (20_000) vs 1 ms past (20_001).
+        sock1.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
+        sock1.send.mockClear();
+        events.length = 0;
+        client.subscribeTerminal('deck_boundary_upper', false);
+        expect(hasPingFrame(sock1)).toBe(true);
+        expect(events.some((e) => e?.event === 'probing')).toBe(true);
+        expect(sock1.readyState).toBe(MockWebSocket.OPEN);
+
+        // Advancing 1 ms past 20_000 reaches age 20_001 > 2 * RESUME_FORCE_STALE_PONG_MS → immediate teardown.
+        sock1.emit('message', { data: JSON.stringify({ type: 'pong' }) });
+        (client as unknown as { _lastPongAt: number })._lastPongAt = Date.now() - 20_000;
+        vi.setSystemTime(Date.now() + 1);
+        sock1.send.mockClear();
+        events.length = 0;
+        client.subscribeTerminal('deck_boundary_past', false);
+        expect(hasPingFrame(sock1)).toBe(false);
+        expect(events.some((e) => e?.event === 'probing')).toBe(false);
+        expect(sock1.readyState).toBe(MockWebSocket.CLOSED);
+
+        client.disconnect();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('is a safe no-op when never connected', async () => {
