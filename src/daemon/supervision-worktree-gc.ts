@@ -328,6 +328,7 @@ export type TaskPairGitObserverEvent = {
   phase: 'start' | 'end';
   subcommand: string;
   args: readonly string[];
+  stdin?: string;
 };
 
 let taskPairGitObserverForTests: ((event: TaskPairGitObserverEvent) => void) | undefined;
@@ -339,15 +340,15 @@ export function setTaskPairGitObserverForTests(
   taskPairGitObserverForTests = observer;
 }
 
-function observeGitStart(subcommand: string, args: readonly string[]): () => void {
+function observeGitStart(subcommand: string, args: readonly string[], stdin?: string): () => void {
   const observer = taskPairGitObserverForTests;
   if (!observer) return () => {};
-  observer({ phase: 'start', subcommand, args });
+  observer({ phase: 'start', subcommand, args, ...(stdin !== undefined ? { stdin } : {}) });
   let ended = false;
   return () => {
     if (ended) return;
     ended = true;
-    observer({ phase: 'end', subcommand, args });
+    observer({ phase: 'end', subcommand, args, ...(stdin !== undefined ? { stdin } : {}) });
   };
 }
 
@@ -689,6 +690,32 @@ export function shortTaskPairBranchName(ref: string): string {
   return ref.replace(/^refs\/(?:heads|remotes)\//u, '');
 }
 
+interface TaskPairBranchRefListing {
+  refs: TaskPairBranchRef[];
+  truncated: boolean;
+}
+
+async function listTaskPairBranchRefsWithTruncation(
+  repoPath: string,
+  options: { limit?: number; run?: TaskPairGitRunner } = {},
+): Promise<TaskPairBranchRefListing | undefined> {
+  const limit = Math.max(1, Math.floor(options.limit ?? DEFAULT_TASK_PAIR_BRANCH_REF_LIMIT));
+  const run = options.run ?? runGit;
+  // Request limit + 1 so we know whether any lower-sorted local/remote refs were omitted.
+  const out = await run(repoPath, ['for-each-ref', '--sort=-committerdate', `--count=${limit + 1}`, '--format=%(objectname) %(refname)', 'refs/heads', 'refs/remotes']);
+  if (!out.ok) return undefined;
+  const lines = out.stdout.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  const truncated = lines.length > limit;
+  const refs: TaskPairBranchRef[] = [];
+  for (const line of lines) {
+    const match = /^([0-9a-f]{40,64}) (\S+)$/u.exec(line);
+    if (!match || /^refs\/remotes\/[^/]+\/HEAD$/u.test(match[2]!)) continue;
+    refs.push({ ref: match[2]!, tip: match[1]! });
+    if (refs.length >= limit) break;
+  }
+  return { refs, truncated };
+}
+
 /**
  * Every local and remote branch (newest commit first, at most `limit`; a remote's symbolic `HEAD` is left out, it only repeats another
  * branch). The one enumeration shared by the worktree GC and the integration reminder, so both read the same set of "branches".
@@ -698,16 +725,7 @@ export async function listTaskPairBranchRefs(
   repoPath: string,
   options: { limit?: number; run?: TaskPairGitRunner } = {},
 ): Promise<TaskPairBranchRef[] | undefined> {
-  const run = options.run ?? runGit;
-  const out = await run(repoPath, ['for-each-ref', '--sort=-committerdate', `--count=${options.limit ?? 2_000}`, '--format=%(objectname) %(refname)', 'refs/heads', 'refs/remotes']);
-  if (!out.ok) return undefined;
-  const refs: TaskPairBranchRef[] = [];
-  for (const line of out.stdout.split(/\r?\n/u)) {
-    const match = /^([0-9a-f]{40,64}) (\S+)$/u.exec(line.trim());
-    if (!match || /^refs\/remotes\/[^/]+\/HEAD$/u.test(match[2]!)) continue;
-    refs.push({ ref: match[2]!, tip: match[1]! });
-  }
-  return refs;
+  return (await listTaskPairBranchRefsWithTruncation(repoPath, options))?.refs;
 }
 
 /**
@@ -733,6 +751,7 @@ const PRIMARY_TASK_PAIR_INTEGRATION_REFS = [
   'refs/heads/master',
   'refs/remotes/origin/master',
 ] as const;
+const DEFAULT_TASK_PAIR_BRANCH_REF_LIMIT = 2_000;
 const PATCH_ID_STREAM_TIMEOUT_MS = 60_000;
 const CONTAINS_BATCH_SIZE = 64;
 const CHERRY_FALLBACK_CONCURRENCY = 2;
@@ -740,20 +759,35 @@ const PATCH_INDEX_MAX_SHARDS = 2;
 const PATCH_ID_BATCH_SIZE = 500;
 const PATCH_ID_SEMAPHORE = new AsyncSemaphore(PATCH_INDEX_MAX_SHARDS);
 const EMPTY_DIFF_PATCH_KEY = '__empty_diff__';
-const COMMIT_PATCH_ID_CACHE_MAX = 10_000;
+const DEFAULT_COMMIT_PATCH_ID_CACHE_MAX = 10_000;
 const WORKTREE_RESULT_CACHE_MAX = 512;
-const WORKTREE_RESULT_CACHE_TTL_MS = 10 * 60_000;
+// Exceeds both the 15-minute workspace-kept reminder retry cadence and the 60-minute hourly sweep.
+const WORKTREE_RESULT_CACHE_TTL_MS = 2 * 60 * 60_000;
 const EPHEMERAL_PAIR_REF_RE = /^refs\/(?:heads|remotes\/[^/]+)\/pair\//u;
+
+let commitPatchIdCacheMaxForTests = DEFAULT_COMMIT_PATCH_ID_CACHE_MAX;
+let branchRefLimitForTests = DEFAULT_TASK_PAIR_BRANCH_REF_LIMIT;
 
 const commitPatchIdCache = new Map<string, string>();
 const worktreeResultCache = new Map<string, { commits: string[]; at: number }>();
 const inFlightCommitChecks = new Map<string, Promise<string[] | undefined>>();
 
-/** Test helper to clear cross-sweep caches between isolated unit tests. */
+/** Test helper to bound LRU capacity / branch ref limit in counterexample tests. */
+export function setTaskPairCacheBoundsForTests(bounds?: {
+  commitPatchIdMax?: number;
+  branchRefLimit?: number;
+}): void {
+  commitPatchIdCacheMaxForTests = bounds?.commitPatchIdMax ?? DEFAULT_COMMIT_PATCH_ID_CACHE_MAX;
+  branchRefLimitForTests = bounds?.branchRefLimit ?? DEFAULT_TASK_PAIR_BRANCH_REF_LIMIT;
+}
+
+/** Test helper to clear cross-sweep caches and restore default bounds between isolated unit tests. */
 export function resetTaskPairCommitCacheForTests(): void {
   commitPatchIdCache.clear();
   worktreeResultCache.clear();
   inFlightCommitChecks.clear();
+  commitPatchIdCacheMaxForTests = DEFAULT_COMMIT_PATCH_ID_CACHE_MAX;
+  branchRefLimitForTests = DEFAULT_TASK_PAIR_BRANCH_REF_LIMIT;
 }
 
 function isEphemeralPairBranchRef(ref: string): boolean {
@@ -771,7 +805,8 @@ function getCachedCommitPatchId(sha: string): string | undefined {
 function setCachedCommitPatchId(sha: string, patchId: string): void {
   if (commitPatchIdCache.has(sha)) commitPatchIdCache.delete(sha);
   commitPatchIdCache.set(sha, patchId);
-  while (commitPatchIdCache.size > COMMIT_PATCH_ID_CACHE_MAX) {
+  const limit = Math.max(0, commitPatchIdCacheMaxForTests);
+  while (commitPatchIdCache.size > limit) {
     const oldest = commitPatchIdCache.keys().next().value;
     if (oldest === undefined) break;
     commitPatchIdCache.delete(oldest);
@@ -819,7 +854,7 @@ interface CommonDirPatchIndex {
 
 class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly commonDirPromises = new Map<string, Promise<string | undefined>>();
-  readonly branchRefsByCommonDir = new Map<string, Promise<TaskPairBranchRef[] | undefined>>();
+  readonly branchRefsByCommonDir = new Map<string, Promise<TaskPairBranchRefListing | undefined>>();
   readonly worktreeBlocksByCommonDir = new Map<string, Promise<Map<string, string> | undefined>>();
   readonly containsRefsByCommonDirKey = new Map<string, Promise<Set<string> | undefined>>();
   readonly patchIndexByCommonDir = new Map<string, CommonDirPatchIndex>();
@@ -865,7 +900,7 @@ function streamPatchIdPipeline(
   timeoutMs = PATCH_ID_STREAM_TIMEOUT_MS,
 ): Promise<Map<string, string> | undefined> {
   return new Promise((resolvePromise) => {
-    const endProducerObserve = observeGitStart(producerArgs[0] ?? 'diff-tree', producerArgs);
+    const endProducerObserve = observeGitStart(producerArgs[0] ?? 'diff-tree', producerArgs, stdinInput);
     const endPatchObserve = observeGitStart('patch-id', ['patch-id', '--stable']);
     const producerChild = spawn(
       'git',
@@ -965,11 +1000,14 @@ async function resolveCommitPatchIds(
 ): Promise<Map<string, string> | undefined> {
   const result = new Map<string, string>();
   const uncached: string[] = [];
+  const seenUncached = new Set<string>();
   for (const sha of commits) {
+    if (result.has(sha) || seenUncached.has(sha)) continue;
     const cached = getCachedCommitPatchId(sha);
     if (cached !== undefined) {
       result.set(sha, cached);
     } else {
+      seenUncached.add(sha);
       uncached.push(sha);
     }
   }
@@ -979,21 +1017,21 @@ async function resolveCommitPatchIds(
   for (let i = 0; i < uncached.length; i += PATCH_ID_BATCH_SIZE) {
     batches.push(uncached.slice(i, i + PATCH_ID_BATCH_SIZE));
   }
-  const batchMaps = await Promise.all(
+  const batchOk = await Promise.all(
     batches.map(async (batch) => {
       const map = await streamCommitPatchIdsFromList(repoPath, batch, timeoutMs);
-      if (!map) return undefined;
+      if (!map) return false;
+      // Write directly into this call's result map so LRU eviction during large or concurrent scans
+      // never turns already-computed commits into EMPTY_DIFF_PATCH_KEY.
       for (const sha of batch) {
         const patchId = map.get(sha) ?? EMPTY_DIFF_PATCH_KEY;
+        result.set(sha, patchId);
         setCachedCommitPatchId(sha, patchId);
       }
-      return map;
+      return true;
     }),
   );
-  if (batchMaps.some((map) => !map)) return undefined;
-  for (const sha of uncached) {
-    result.set(sha, getCachedCommitPatchId(sha) ?? EMPTY_DIFF_PATCH_KEY);
-  }
+  if (batchOk.some((ok) => !ok)) return undefined;
   return result;
 }
 
@@ -1093,9 +1131,10 @@ function streamGitNonMergeHashes(
     const args = [
       'rev-list',
       '--no-merges',
-      '--exclude=refs/heads/pair/*',
+      // Git matches --exclude relative to refs/heads for --branches and refs/remotes for --remotes.
+      '--exclude=pair/*',
       '--branches',
-      '--exclude=refs/remotes/*/pair/*',
+      '--exclude=*/pair/*',
       '--remotes',
       ...(anchor ? ['--not', anchor] : []),
     ];
@@ -1304,31 +1343,37 @@ export async function listTaskPairCommitsNotInAnyBranch(
   const { commonDir, headSha, baseSha } = resolved;
   if (headSha === baseSha) return [];
 
-  let listed: TaskPairBranchRef[] | undefined;
+  let listing: TaskPairBranchRefListing | undefined;
   if (cache) {
     if (!cache.commonDirPromises.has(repoPath)) {
       cache.commonDirPromises.set(repoPath, Promise.resolve(commonDir));
     }
     let refPromise = cache.branchRefsByCommonDir.get(commonDir);
     if (!refPromise) {
-      refPromise = listTaskPairBranchRefs(repoPath);
+      refPromise = listTaskPairBranchRefsWithTruncation(repoPath, { limit: branchRefLimitForTests });
       cache.branchRefsByCommonDir.set(commonDir, refPromise);
     }
-    listed = await refPromise;
+    listing = await refPromise;
   } else {
-    listed = await listTaskPairBranchRefs(repoPath);
+    listing = await listTaskPairBranchRefsWithTruncation(repoPath, { limit: branchRefLimitForTests });
   }
-  if (!listed) return undefined;
+  if (!listing) return undefined;
+  const { refs: listed, truncated } = listing;
 
-  const branchTipsDigest = computeBranchRefsDigest(listed);
+  // When branch enumeration is truncated, branchTipsDigest omits older refs that unbounded
+  // `for-each-ref --contains` checks, so disable result caching and run live reachability checks.
+  const canUseResultCache = !truncated;
+  const branchTipsDigest = canUseResultCache ? computeBranchRefsDigest(listed) : '';
   const resultCacheKey = `${commonDir}\0${headSha}\0${baseSha}\0${branchTipsDigest}`;
-  const cachedResult = getCachedWorktreeResult(resultCacheKey);
-  if (cachedResult !== undefined) return cachedResult;
+  if (canUseResultCache) {
+    const cachedResult = getCachedWorktreeResult(resultCacheKey);
+    if (cachedResult !== undefined) return cachedResult;
 
-  const existingInFlight = inFlightCommitChecks.get(resultCacheKey);
-  if (existingInFlight) {
-    const shared = await existingInFlight;
-    return shared ? [...shared] : undefined;
+    const existingInFlight = inFlightCommitChecks.get(resultCacheKey);
+    if (existingInFlight) {
+      const shared = await existingInFlight;
+      return shared ? [...shared] : undefined;
+    }
   }
 
   const compute = async (): Promise<string[] | undefined> => {
@@ -1429,6 +1474,10 @@ export async function listTaskPairCommitsNotInAnyBranch(
 
     return checkRefsWithCherry(repoPath, headSha, matchingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
   };
+
+  if (!canUseResultCache) {
+    return compute();
+  }
 
   const promise = compute().then((result) => {
     if (result !== undefined) {
