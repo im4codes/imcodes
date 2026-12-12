@@ -1441,6 +1441,9 @@ async fn main() {
         service::notify_systemd_ready();
         service::spawn_linux_systemd_watchdog(shutdown_rx.clone());
         service::spawn_self_rss_watchdog(shutdown_rx.clone());
+        tokio::task::spawn_blocking(|| {
+            let _ = service::systemd_transient_scope_config();
+        });
     }
 
     let cred_shared = Arc::new(tokio::sync::Mutex::new(cred.clone()));

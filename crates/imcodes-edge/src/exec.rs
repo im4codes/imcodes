@@ -271,6 +271,7 @@ const WINDOWS_CMD_BOOTSTRAP_ENV: &str = "IMCODES_EDGE_CMD";
 const WINDOWS_CMD_BOOTSTRAP_RAW_ARG: &str =
     r#"chcp.com 65001 >nul 2>&1 & cmd.exe /d /s /c "!IMCODES_EDGE_CMD!""#;
 
+#[cfg(test)]
 fn build_shell_command(shell: &str, command: &str, cwd: Option<&str>) -> Result<Command, String> {
     build_shell_command_with_scope(
         shell,
@@ -840,7 +841,8 @@ async fn execute_single_with_pipe_drain(
     let cwd = cmd.get("cwd").and_then(|v| v.as_str());
     let timeout_ms = clamp_timeout_ms(cmd.get("timeoutMs"));
 
-    let mut process_cmd = match build_shell_command(shell, command, cwd) {
+    let scope = crate::service::systemd_transient_scope_config_async().await;
+    let mut process_cmd = match build_shell_command_with_scope(shell, command, cwd, scope) {
         Ok(c) => c,
         Err(e) => return error_result(correlation_id, &e, started.elapsed().as_millis() as u64),
     };
@@ -1841,7 +1843,10 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn build_shell_command_wraps_with_systemd_scope_and_isolates_cgroup_and_pgid_kill() {
-        let sys = crate::service::SystemdTransientScopeConfig { is_user: false };
+        let sys = crate::service::SystemdTransientScopeConfig {
+            is_user: false,
+            expand_environment_no: true,
+        };
         let sys_cmd = build_shell_command_with_scope("bash", "echo hi", None, Some(&sys)).unwrap();
         assert_eq!(sys_cmd.as_std().get_program(), "systemd-run");
         let sys_args: Vec<String> = sys_cmd
@@ -1851,10 +1856,22 @@ mod tests {
             .collect();
         assert_eq!(
             sys_args,
-            vec!["--scope", "--quiet", "--collect", "--", "bash", "-c", "echo hi"]
+            vec![
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--expand-environment=no",
+                "--",
+                "bash",
+                "-c",
+                "echo hi",
+            ]
         );
 
-        let usr = crate::service::SystemdTransientScopeConfig { is_user: true };
+        let usr = crate::service::SystemdTransientScopeConfig {
+            is_user: true,
+            expand_environment_no: true,
+        };
         let usr_cmd = build_shell_command_with_scope("sh", "echo hi", None, Some(&usr)).unwrap();
         assert_eq!(usr_cmd.as_std().get_program(), "systemd-run");
         let usr_args: Vec<String> = usr_cmd
@@ -1864,7 +1881,17 @@ mod tests {
             .collect();
         assert_eq!(
             usr_args,
-            vec!["--user", "--scope", "--quiet", "--collect", "--", "sh", "-c", "echo hi"]
+            vec![
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--expand-environment=no",
+                "--",
+                "sh",
+                "-c",
+                "echo hi",
+            ]
         );
 
         let direct_cmd = build_shell_command_with_scope("sh", "echo hi", None, None).unwrap();
@@ -1873,7 +1900,17 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let probe_ok = std::process::Command::new("systemd-run")
-                .args(["--user", "--scope", "--quiet", "--collect", "--", "/bin/sh", "-c", ":"])
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--expand-environment=no",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    ":",
+                ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1881,6 +1918,21 @@ mod tests {
                 .map(|s| s.success())
                 .unwrap_or(false);
             if probe_ok {
+                // Compare direct vs scoped literal `${VAR}` preservation when VAR is exported.
+                let literal_cmd = r#"printf '%s' '${IMCODES_LITERAL_TEST}'"#;
+                let mut direct_lit =
+                    build_shell_command_with_scope("sh", literal_cmd, None, None).unwrap();
+                direct_lit.env("IMCODES_LITERAL_TEST", "mutated_by_env");
+                let direct_out = direct_lit.output().await.expect("direct literal shell");
+                assert!(direct_out.status.success());
+
+                let mut scoped_lit =
+                    build_shell_command_with_scope("sh", literal_cmd, None, Some(&usr)).unwrap();
+                scoped_lit.env("IMCODES_LITERAL_TEST", "mutated_by_env");
+                let scoped_out = scoped_lit.output().await.expect("scoped literal shell");
+                assert!(scoped_out.status.success());
+                assert_eq!(direct_out.stdout, b"${IMCODES_LITERAL_TEST}");
+                assert_eq!(scoped_out.stdout, direct_out.stdout);
                 let parent_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
                 let mut cmd = build_shell_command_with_scope(
                     "sh",

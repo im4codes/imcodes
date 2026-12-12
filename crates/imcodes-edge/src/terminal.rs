@@ -7869,8 +7869,14 @@ mod tests {
             env: Vec::new(),
             target_user: None,
         };
-        let sys_scope = crate::service::SystemdTransientScopeConfig { is_user: false };
-        let user_scope = crate::service::SystemdTransientScopeConfig { is_user: true };
+        let sys_scope = crate::service::SystemdTransientScopeConfig {
+            is_user: false,
+            expand_environment_no: true,
+        };
+        let user_scope = crate::service::SystemdTransientScopeConfig {
+            is_user: true,
+            expand_environment_no: true,
+        };
 
         assert_eq!(
             platform_pty::build_pty_command_spec(&plain_shell, None, None),
@@ -7885,6 +7891,7 @@ mod tests {
                     "--scope".to_string(),
                     "--quiet".to_string(),
                     "--collect".to_string(),
+                    "--expand-environment=no".to_string(),
                     "--".to_string(),
                     "/bin/sh".to_string(),
                     "-l".to_string(),
@@ -7913,6 +7920,7 @@ mod tests {
                     "--scope".to_string(),
                     "--quiet".to_string(),
                     "--collect".to_string(),
+                    "--expand-environment=no".to_string(),
                     "--uid=op".to_string(),
                     "--gid=1000".to_string(),
                     "--working-directory=/home/op".to_string(),
@@ -7927,7 +7935,17 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let probe_ok = std::process::Command::new("systemd-run")
-                .args(["--user", "--scope", "--quiet", "--collect", "--", "/bin/sh", "-c", ":"])
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--collect",
+                    "--expand-environment=no",
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    ":",
+                ])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -7938,9 +7956,15 @@ mod tests {
                 let parent_cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
                 let scoped_shell = ShellSpec {
                     executable: "/bin/sh".to_string(),
-                    args: vec!["-c".to_string(), "tty; cat /proc/self/cgroup".to_string()],
+                    args: vec![
+                        "-c".to_string(),
+                        r#"tty; cat /proc/self/cgroup; printf 'LIT=[%s]\n' '${IMCODES_PTY_DOLLAR}'"#.to_string(),
+                    ],
                     label: "sh".to_string(),
-                    env: Vec::new(),
+                    env: vec![(
+                        "IMCODES_PTY_DOLLAR".to_string(),
+                        "mutated_by_env".to_string(),
+                    )],
                     target_user: None,
                 };
                 let mut spawned = platform_pty::spawn_inner_with_scope(
@@ -7967,6 +7991,10 @@ mod tests {
                 assert!(
                     output.contains(".scope"),
                     "expected transient .scope cgroup in PTY output: {output:?}"
+                );
+                assert!(
+                    output.contains("LIT=[${IMCODES_PTY_DOLLAR}]"),
+                    "scoped PTY expanded literal dollar variable: {output:?}"
                 );
                 assert_ne!(output.trim(), parent_cgroup.trim());
             }

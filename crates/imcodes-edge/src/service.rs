@@ -236,7 +236,6 @@ pub fn spawn_linux_systemd_watchdog(mut shutdown_rx: tokio::sync::watch::Receive
 
 pub const SELF_RSS_MAX_PERCENT: u64 = 30;
 pub const SELF_RSS_MAX_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-pub const SELF_RSS_MIN_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
 pub const SELF_RSS_CONSECUTIVE_BREACH_THRESHOLD: u8 = 2;
 pub const SELF_RSS_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 pub const SELF_RSS_EXIT_CODE: i32 = 42;
@@ -262,11 +261,8 @@ pub fn compute_self_rss_limit_bytes(host_total_ram_bytes: u64) -> Option<u64> {
     }
     let pct_bytes = ((host_total_ram_bytes as u128 * SELF_RSS_MAX_PERCENT as u128) / 100)
         .min(u64::MAX as u128) as u64;
-    Some(
-        pct_bytes
-            .min(SELF_RSS_MAX_CAP_BYTES)
-            .max(SELF_RSS_MIN_LIMIT_BYTES),
-    )
+    let limit = pct_bytes.min(SELF_RSS_MAX_CAP_BYTES);
+    (limit > 0).then_some(limit)
 }
 
 #[derive(Debug, Default)]
@@ -473,8 +469,8 @@ pub fn read_host_total_ram_bytes() -> Option<u64> {
 }
 
 /// Periodically checks ONLY the `imcodes-edge` daemon's own RSS against
-/// `min(2 GiB, 30% of host RAM)` (with a 64 MiB floor). Two consecutive breaches exit cleanly
-/// with `SELF_RSS_EXIT_CODE` so the service manager restarts the daemon without throttling or
+/// `min(2 GiB, 30% of host RAM)`. Two consecutive breaches exit cleanly with
+/// `SELF_RSS_EXIT_CODE` so the service manager restarts the daemon without throttling or
 /// killing isolated user child workloads.
 pub fn spawn_self_rss_watchdog(mut shutdown_rx: tokio::sync::watch::Receiver<bool>) {
     tokio::spawn(async move {
@@ -531,15 +527,16 @@ pub fn is_running_under_linux_systemd() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SystemdTransientScopeConfig {
     pub is_user: bool,
+    pub expand_environment_no: bool,
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub const ENV_DISABLE_SYSTEMD_SCOPE: &str = "IMCODES_EDGE_DISABLE_SYSTEMD_SCOPE";
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn systemd_transient_scope_args(is_user: bool) -> Vec<String> {
-    let mut args = Vec::with_capacity(4);
-    if is_user {
+pub fn systemd_transient_scope_args(cfg: &SystemdTransientScopeConfig) -> Vec<String> {
+    let mut args = Vec::with_capacity(5);
+    if cfg.is_user {
         args.push("--user".to_string());
     }
     args.extend([
@@ -547,11 +544,15 @@ pub fn systemd_transient_scope_args(is_user: bool) -> Vec<String> {
         "--quiet".to_string(),
         "--collect".to_string(),
     ]);
+    if cfg.expand_environment_no {
+        args.push("--expand-environment=no".to_string());
+    }
     args
 }
 
-/// Wraps `(program, args)` in `systemd-run [--user] --scope --quiet --collect [extra...] -- <program> <args...>`
-/// so Linux child workloads run in an independent transient `.scope` outside the daemon cgroup.
+/// Wraps `(program, args)` in `systemd-run [--user] --scope --quiet --collect [--expand-environment=no] [extra...] -- <program> <args...>`
+/// so Linux child workloads run in an independent transient `.scope` outside the daemon cgroup
+/// without `systemd-run` pre-expanding `${VAR}` placeholders in shell commands/args.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn wrap_command_with_systemd_scope(
     scope: Option<&SystemdTransientScopeConfig>,
@@ -562,7 +563,7 @@ pub fn wrap_command_with_systemd_scope(
     let Some(cfg) = scope else {
         return (program.to_string(), args.to_vec());
     };
-    let mut out_args = systemd_transient_scope_args(cfg.is_user);
+    let mut out_args = systemd_transient_scope_args(cfg);
     out_args.extend(extra_scope_args.iter().cloned());
     out_args.push("--".to_string());
     out_args.push(program.to_string());
@@ -571,53 +572,159 @@ pub fn wrap_command_with_systemd_scope(
 }
 
 #[cfg(target_os = "linux")]
-fn probe_systemd_transient_scope_with<F>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SystemdProbeOutcome {
+    Matched,
+    MismatchOrFailed,
+    TimedOut,
+}
+
+#[cfg(target_os = "linux")]
+const SYSTEMD_SCOPE_PROBE_TIMEOUT: Duration = Duration::from_millis(1000);
+#[cfg(target_os = "linux")]
+const SYSTEMD_SCOPE_PROBE_ENV_KEY: &str = "IMCODES_SCOPE_PROBE_SENTINEL";
+#[cfg(target_os = "linux")]
+const SYSTEMD_SCOPE_PROBE_LITERAL: &str = "${IMCODES_SCOPE_PROBE_SENTINEL}";
+
+#[cfg(target_os = "linux")]
+fn run_probe_command_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+    expected_stdout: &[u8],
+) -> SystemdProbeOutcome {
+    use std::io::Read;
+    use std::time::Instant;
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return SystemdProbeOutcome::MismatchOrFailed,
+    };
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return SystemdProbeOutcome::MismatchOrFailed;
+                }
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.read_to_end(&mut buf);
+                }
+                return if buf == expected_stdout {
+                    SystemdProbeOutcome::Matched
+                } else {
+                    SystemdProbeOutcome::MismatchOrFailed
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return SystemdProbeOutcome::TimedOut;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return SystemdProbeOutcome::MismatchOrFailed;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn select_systemd_transient_scope_config<F>(
     unit_info: Option<(String, bool)>,
     disable_env: bool,
-    probe_runner: F,
+    mut probe_variant: F,
 ) -> Option<SystemdTransientScopeConfig>
 where
-    F: FnOnce(bool) -> bool,
+    F: FnMut(bool, bool) -> SystemdProbeOutcome,
 {
     if disable_env {
         return None;
     }
     let (_unit_name, is_user) = unit_info?;
-    if probe_runner(is_user) {
-        Some(SystemdTransientScopeConfig { is_user })
-    } else {
-        None
+    match probe_variant(is_user, true) {
+        SystemdProbeOutcome::Matched => Some(SystemdTransientScopeConfig {
+            is_user,
+            expand_environment_no: true,
+        }),
+        SystemdProbeOutcome::TimedOut => None,
+        SystemdProbeOutcome::MismatchOrFailed => match probe_variant(is_user, false) {
+            SystemdProbeOutcome::Matched => Some(SystemdTransientScopeConfig {
+                is_user,
+                expand_environment_no: false,
+            }),
+            SystemdProbeOutcome::MismatchOrFailed | SystemdProbeOutcome::TimedOut => None,
+        },
     }
 }
 
 #[cfg(target_os = "linux")]
+static SYSTEMD_TRANSIENT_SCOPE_CONFIG: std::sync::OnceLock<Option<SystemdTransientScopeConfig>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "linux")]
 pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScopeConfig> {
-    static CONFIG: std::sync::OnceLock<Option<SystemdTransientScopeConfig>> =
-        std::sync::OnceLock::new();
-    CONFIG
+    SYSTEMD_TRANSIENT_SCOPE_CONFIG
         .get_or_init(|| {
             let disable = std::env::var_os(ENV_DISABLE_SYSTEMD_SCOPE)
                 .is_some_and(|v| v == "1");
-            probe_systemd_transient_scope_with(
+            select_systemd_transient_scope_config(
                 current_systemd_main_pid_unit(),
                 disable,
-                |is_user| {
+                |is_user, expand_environment_no| {
+                    let cfg = SystemdTransientScopeConfig {
+                        is_user,
+                        expand_environment_no,
+                    };
                     let mut cmd = std::process::Command::new("systemd-run");
-                    cmd.args(systemd_transient_scope_args(is_user))
-                        .args(["--", "/bin/sh", "-c", ":"])
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null());
-                    cmd.status().map(|s| s.success()).unwrap_or(false)
+                    cmd.args(systemd_transient_scope_args(&cfg))
+                        .args([
+                            "--",
+                            "/bin/sh",
+                            "-c",
+                            "printf %s \"$1\"",
+                            "_",
+                            SYSTEMD_SCOPE_PROBE_LITERAL,
+                        ])
+                        .env(SYSTEMD_SCOPE_PROBE_ENV_KEY, "EXPANDED");
+                    run_probe_command_with_timeout(
+                        &mut cmd,
+                        SYSTEMD_SCOPE_PROBE_TIMEOUT,
+                        SYSTEMD_SCOPE_PROBE_LITERAL.as_bytes(),
+                    )
                 },
             )
         })
         .as_ref()
 }
 
+#[cfg(target_os = "linux")]
+pub async fn systemd_transient_scope_config_async() -> Option<&'static SystemdTransientScopeConfig> {
+    if let Some(cached) = SYSTEMD_TRANSIENT_SCOPE_CONFIG.get() {
+        return cached.as_ref();
+    }
+    tokio::task::spawn_blocking(systemd_transient_scope_config)
+        .await
+        .ok()
+        .flatten()
+}
+
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
 pub fn systemd_transient_scope_config() -> Option<&'static SystemdTransientScopeConfig> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+pub async fn systemd_transient_scope_config_async() -> Option<&'static SystemdTransientScopeConfig> {
     None
 }
 
@@ -2419,7 +2526,10 @@ exit 0
 
         assert_eq!(
             wrap_command_with_systemd_scope(
-                Some(&SystemdTransientScopeConfig { is_user: false }),
+                Some(&SystemdTransientScopeConfig {
+                    is_user: false,
+                    expand_environment_no: true,
+                }),
                 "bash",
                 &orig_args,
                 &[],
@@ -2430,6 +2540,7 @@ exit 0
                     "--scope".to_string(),
                     "--quiet".to_string(),
                     "--collect".to_string(),
+                    "--expand-environment=no".to_string(),
                     "--".to_string(),
                     "bash".to_string(),
                     "-c".to_string(),
@@ -2440,7 +2551,10 @@ exit 0
 
         assert_eq!(
             wrap_command_with_systemd_scope(
-                Some(&SystemdTransientScopeConfig { is_user: true }),
+                Some(&SystemdTransientScopeConfig {
+                    is_user: true,
+                    expand_environment_no: false,
+                }),
                 "/bin/sh",
                 &orig_args,
                 &["--uid=1000".to_string(), "--gid=1000".to_string()],
@@ -2465,51 +2579,122 @@ exit 0
         #[cfg(target_os = "linux")]
         {
             assert_eq!(
-                probe_systemd_transient_scope_with(None, false, |_| unreachable!()),
+                select_systemd_transient_scope_config(None, false, |_, _| unreachable!()),
                 None
             );
             assert_eq!(
-                probe_systemd_transient_scope_with(
+                select_systemd_transient_scope_config(
                     Some(("edge-ctl.service".to_string(), false)),
                     true,
-                    |_| unreachable!(),
+                    |_, _| unreachable!(),
                 ),
                 None
             );
+            // Modern systemd >= 254 accepts --expand-environment=no and preserves literals.
             assert_eq!(
-                probe_systemd_transient_scope_with(
-                    Some(("edge-ctl.service".to_string(), false)),
-                    false,
-                    |_| false,
-                ),
-                None
-            );
-            assert_eq!(
-                probe_systemd_transient_scope_with(
+                select_systemd_transient_scope_config(
                     Some(("edge-ctl.service".to_string(), true)),
                     false,
-                    |is_user| is_user,
+                    |is_user, expand_no| {
+                        assert!(is_user);
+                        assert!(expand_no);
+                        SystemdProbeOutcome::Matched
+                    },
                 ),
-                Some(SystemdTransientScopeConfig { is_user: true })
+                Some(SystemdTransientScopeConfig {
+                    is_user: true,
+                    expand_environment_no: true,
+                })
             );
+            // Older systemd (<254) rejects --expand-environment=no; falls back only if unflagged invocation preserves literals.
+            assert_eq!(
+                select_systemd_transient_scope_config(
+                    Some(("edge-ctl.service".to_string(), false)),
+                    false,
+                    |is_user, expand_no| {
+                        assert!(!is_user);
+                        if expand_no {
+                            SystemdProbeOutcome::MismatchOrFailed
+                        } else {
+                            SystemdProbeOutcome::Matched
+                        }
+                    },
+                ),
+                Some(SystemdTransientScopeConfig {
+                    is_user: false,
+                    expand_environment_no: false,
+                })
+            );
+            // If neither --expand-environment=no nor fallback preserves literals safely, fall back to None.
+            assert_eq!(
+                select_systemd_transient_scope_config(
+                    Some(("edge-ctl.service".to_string(), false)),
+                    false,
+                    |_, _| SystemdProbeOutcome::MismatchOrFailed,
+                ),
+                None
+            );
+            // A hung probe MUST immediately fail closed with None without waiting on a second attempt.
+            let mut calls = 0u8;
+            assert_eq!(
+                select_systemd_transient_scope_config(
+                    Some(("edge-ctl.service".to_string(), false)),
+                    false,
+                    |_, expand_no| {
+                        calls += 1;
+                        assert!(expand_no);
+                        SystemdProbeOutcome::TimedOut
+                    },
+                ),
+                None
+            );
+            assert_eq!(calls, 1);
+
+            // Real hanging child test: bounded deadline kills child cleanly and returns TimedOut quickly.
+            let mut slow = std::process::Command::new("/bin/sh");
+            slow.args(["-c", "sleep 30"]);
+            let started = std::time::Instant::now();
+            assert_eq!(
+                run_probe_command_with_timeout(&mut slow, Duration::from_millis(120), b""),
+                SystemdProbeOutcome::TimedOut
+            );
+            assert!(started.elapsed() < Duration::from_secs(2));
         }
     }
 
     #[test]
     fn self_rss_guard_evaluates_min_2gb_30pct_threshold_blip_reset_consecutive_and_failsafe() {
         let host_100mb = 100 * 1024 * 1024_u64;
+        let expected_100mb_30pct = (host_100mb * 30) / 100;
         let host_2gb = 2 * 1024 * 1024 * 1024_u64;
         let expected_2gb_30pct = (host_2gb * 30) / 100;
         let host_10gb = 10 * 1024 * 1024 * 1024_u64;
         let host_157gb = 157 * 1024 * 1024 * 1024_u64;
         assert_eq!(compute_self_rss_limit_bytes(0), None);
-        // Tiny host clamps at 64 MiB floor.
-        assert_eq!(compute_self_rss_limit_bytes(host_100mb), Some(SELF_RSS_MIN_LIMIT_BYTES));
-        // Small host uses 30% of host RAM.
+        // Low-RAM host enforces strict 30% limit (no artificial floor above 30%).
+        assert_eq!(compute_self_rss_limit_bytes(host_100mb), Some(expected_100mb_30pct));
         assert_eq!(compute_self_rss_limit_bytes(host_2gb), Some(expected_2gb_30pct));
         // Large hosts cap at 2 GiB even when 30% is larger.
         assert_eq!(compute_self_rss_limit_bytes(host_10gb), Some(SELF_RSS_MAX_CAP_BYTES));
         assert_eq!(compute_self_rss_limit_bytes(host_157gb), Some(SELF_RSS_MAX_CAP_BYTES));
+
+        let mut low_guard = SelfRssGuardState::new();
+        assert_eq!(
+            low_guard.evaluate(Some(expected_100mb_30pct + 1), Some(host_100mb)),
+            SelfRssCheckDecision::WarnBreach {
+                consecutive: 1,
+                rss_bytes: expected_100mb_30pct + 1,
+                limit_bytes: expected_100mb_30pct,
+            }
+        );
+        assert_eq!(
+            low_guard.evaluate(Some(expected_100mb_30pct + 2), Some(host_100mb)),
+            SelfRssCheckDecision::RestartRequired {
+                consecutive: 2,
+                rss_bytes: expected_100mb_30pct + 2,
+                limit_bytes: expected_100mb_30pct,
+            }
+        );
 
         let expected_limit = SELF_RSS_MAX_CAP_BYTES;
         let mut guard = SelfRssGuardState::new();
