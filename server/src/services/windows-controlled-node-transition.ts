@@ -107,6 +107,7 @@ export function resolveControlledNodeTransitionVersionAuthority(input: {
   liveBridge?: {
     isDaemonConnected?: () => boolean;
     getDaemonVersion?: () => string | null;
+    isControlledNodeTransitionVersionConfirmed?: () => boolean;
     isControlledNodeTransitionVersionUnproven?: () => boolean;
     isControlledNodeTransitionDbWritePending?: () => boolean;
   } | null;
@@ -136,8 +137,12 @@ export function resolveControlledNodeTransitionVersionAuthority(input: {
   }
 
   if (bridge?.isDaemonConnected?.()) {
+    const hasPositiveConfirm = typeof bridge.isControlledNodeTransitionVersionConfirmed === 'function'
+      ? bridge.isControlledNodeTransitionVersionConfirmed()
+      : false;
     if (
-      bridge.isControlledNodeTransitionVersionUnproven?.()
+      !hasPositiveConfirm
+      || bridge.isControlledNodeTransitionVersionUnproven?.()
       || bridge.isControlledNodeTransitionDbWritePending?.()
     ) {
       return {

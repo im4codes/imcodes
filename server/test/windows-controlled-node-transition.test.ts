@@ -1593,6 +1593,8 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     let failNextDbWrite = false;
     let zeroRowNextDbWrite = false;
     let failNextOfflineStatusWrite = false;
+    let holdRemoteDesktopContextQuery: Promise<void> | null = null;
+    let holdNextHeartbeatWrite: Promise<void> | null = null;
 
     const rows = [
       {
@@ -1643,9 +1645,13 @@ describe('Windows controlled-node transitional version routing and fail-closed g
 
     const mockDb = {
       query: async () => [],
-      queryOne: async (_sql: string, params: unknown[] = []) => (
-        rows.find((r) => params.includes(r.id)) ?? null
-      ),
+      queryOne: async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('remote_desktop_host_endpoints')) {
+          if (holdRemoteDesktopContextQuery) await holdRemoteDesktopContextQuery;
+          return null;
+        }
+        return rows.find((r) => params.includes(r.id)) ?? null;
+      },
       execute: async (sql: string, params: unknown[] = []) => {
         if (sql.includes('UPDATE servers SET status = $1')) {
           if (failNextOfflineStatusWrite) {
@@ -1664,6 +1670,9 @@ describe('Windows controlled-node transitional version routing and fail-closed g
           return { changes: 1 };
         }
         if (sql.includes('UPDATE servers SET last_heartbeat_at')) {
+          if (holdNextHeartbeatWrite) {
+            await holdNextHeartbeatWrite;
+          }
           if (failNextDbWrite) {
             failNextDbWrite = false;
             throw new Error('transient_db_write_failure');
@@ -2086,5 +2095,152 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     expect(afterCleanupOfflineRes.status).toBe(200);
     expect(afterCleanupOfflineRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
     await afterCleanupOfflineRes.arrayBuffer();
+
+    // (f) Pre-persist auth window & version-changing heartbeat write failure counterexamples:
+    // 1) While auth has already marked connected (`isDaemonConnected() === true` + `daemonVersion === '0.2.0'`)
+    //    but reconcile/context OR heartbeat DB write has not yet committed, GET and HEAD MUST return 503 (never latest).
+    winDbVer = '0.1.0';
+    winStatus = 'offline';
+    winAuthGen = null;
+    let releaseContextGate!: () => void;
+    holdRemoteDesktopContextQuery = new Promise<void>((resolve) => {
+      releaseContextGate = resolve;
+    });
+    let releaseHeartbeatWriteGate!: () => void;
+    holdNextHeartbeatWrite = new Promise<void>((resolve) => {
+      releaseHeartbeatWriteGate = resolve;
+    });
+    const winWindowBridge = WsBridge.get(winId);
+    bridgesToCleanup.push(winWindowBridge);
+    const wsWinWindow = new MockWs();
+    winWindowBridge.handleDaemonConnection(wsWinWindow as never, mockDb, wsEnv);
+    wsWinWindow.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: winId,
+      token: winToken,
+      daemonVersion: '0.2.0',
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    // Wait until credential lookup succeeded and connection entered sendRemoteDesktopNodeContext (connected=true, DB write not run yet).
+    const deadlinePrePersist = Date.now() + 2000;
+    while (!winWindowBridge.isDaemonConnected() && Date.now() < deadlinePrePersist) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(winWindowBridge.isDaemonConnected()).toBe(true);
+    expect(winWindowBridge.getDaemonVersion()).toBe('0.2.0');
+    expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
+    for (const method of ['GET', 'HEAD'] as const) {
+      const prePersistRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { method, headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(prePersistRes.status).toBe(503);
+      expect(prePersistRes.headers.get('retry-after')).toBe('5');
+      if (method === 'GET') {
+        expect(await prePersistRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+      }
+    }
+
+    // Release context gate -> enters authHeartbeatPersist (DB write still held in flight): GET & HEAD still return 503!
+    releaseContextGate();
+    holdRemoteDesktopContextQuery = null;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(winWindowBridge.isDaemonConnected()).toBe(true);
+    expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
+    expect(winDbVer).toBe('0.1.0');
+    for (const method of ['GET', 'HEAD'] as const) {
+      const inFlightDbRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { method, headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(inFlightDbRes.status).toBe(503);
+      expect(inFlightDbRes.headers.get('retry-after')).toBe('5');
+      if (method === 'GET') {
+        expect(await inFlightDbRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+      }
+    }
+
+    // Release real DB write -> confirmed sync matches (generation, '0.2.0') -> GET & HEAD now serve latest 0.3.0!
+    releaseHeartbeatWriteGate();
+    holdNextHeartbeatWrite = null;
+    await waitForPostAuthUpgradeArmed(winWindowBridge);
+    expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
+    expect(winDbVer).toBe('0.2.0');
+    for (const method of ['GET', 'HEAD'] as const) {
+      const afterCommitRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { method, headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(afterCommitRes.status).toBe(200);
+      expect(afterCommitRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
+      if (method === 'GET') await afterCommitRes.arrayBuffer();
+    }
+
+    // 2) Version-changing heartbeat DB write failures:
+    // (i) Confirmed '0.2.0' receives heartbeat changing version to '0.1.9', DB write fails -> loses positive confirmation -> 503 (never 0.3.0)!
+    failNextDbWrite = true;
+    wsWinWindow.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '0.1.9' })));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(winWindowBridge.getDaemonVersion()).toBe('0.1.9');
+    expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
+    expect(winDbVer).toBe('0.2.0');
+    for (const method of ['GET', 'HEAD'] as const) {
+      const hbDowngradeFailRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { method, headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(hbDowngradeFailRes.status).toBe(503);
+      expect(hbDowngradeFailRes.headers.get('retry-after')).toBe('5');
+      if (method === 'GET') {
+        expect(await hbDowngradeFailRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+      }
+    }
+    // Subsequent heartbeat retry persists '0.1.9' & clears auth gen -> confirmed, serves transitional 0.2.0!
+    wsWinWindow.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat' })));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(winDbVer).toBe('0.1.9');
+    expect(winAuthGen).toBeNull();
+    expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
+    const hbDowngradeRecoveredRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+      { headers: { authorization: `Bearer ${winToken}` } },
+    );
+    expect(hbDowngradeRecoveredRes.status).toBe(200);
+    expect(hbDowngradeRecoveredRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+    await hbDowngradeRecoveredRes.arrayBuffer();
+
+    // (ii) Confirmed '0.1.9' receives heartbeat changing version to '0.2.1', DB write fails -> 503 (never 0.3.0 until '0.2.1' commits)!
+    failNextDbWrite = true;
+    wsWinWindow.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat', daemonVersion: '0.2.1' })));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(winWindowBridge.getDaemonVersion()).toBe('0.2.1');
+    expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(false);
+    expect(winDbVer).toBe('0.1.9');
+    for (const method of ['GET', 'HEAD'] as const) {
+      const hbUpgradeFailRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { method, headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(hbUpgradeFailRes.status).toBe(503);
+      expect(hbUpgradeFailRes.headers.get('retry-after')).toBe('5');
+      if (method === 'GET') {
+        expect(await hbUpgradeFailRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+      }
+    }
+    // Retry heartbeat commits '0.2.1' & auth generation -> confirmed, GET & HEAD serve latest 0.3.0!
+    wsWinWindow.emit('message', Buffer.from(JSON.stringify({ type: 'heartbeat' })));
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(winDbVer).toBe('0.2.1');
+    expect(typeof winAuthGen).toBe('string');
+    expect(winWindowBridge.isControlledNodeTransitionVersionConfirmed()).toBe(true);
+    for (const method of ['GET', 'HEAD'] as const) {
+      const hbUpgradeRecoveredRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${winId}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { method, headers: { authorization: `Bearer ${winToken}` } },
+      );
+      expect(hbUpgradeRecoveredRes.status).toBe(200);
+      expect(hbUpgradeRecoveredRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.3.0');
+      if (method === 'GET') await hbUpgradeRecoveredRes.arrayBuffer();
+    }
   });
 });

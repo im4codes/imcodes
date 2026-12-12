@@ -2476,6 +2476,14 @@ export class WsBridge {
   private controlledNodeTransitionDbWritePendingGeneration: number | null = null;
   private controlledNodeTransitionVersionSyncUnproven = false;
   private controlledNodeTransitionAuthGenToken: string | null = null;
+  private controlledNodeTransitionConfirmedSync: {
+    generation: number;
+    version: string | null;
+  } | null = null;
+
+  private static normalizeTransitionDaemonVersion(version: string | null | undefined): string | null {
+    return typeof version === 'string' && version.trim() ? version.trim() : null;
+  }
   private controlledAbiPromotionSeq = 0;
   private controlledAbiPromotionCommitSeq = 0;
   private controlledAbiPromotionPromise: Promise<void> | null = null;
@@ -2732,12 +2740,36 @@ export class WsBridge {
     connectionGeneration: number,
   ): void {
     this.lastHeartbeatReceivedAt = Date.now();
+    const prevVersionNorm = WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion);
     const hbVersion = typeof msg.daemonVersion === 'string' ? msg.daemonVersion : this.daemonVersion;
+    const hbVersionNorm = WsBridge.normalizeTransitionDaemonVersion(hbVersion);
     if (typeof hbVersion === 'string') this.daemonVersion = hbVersion;
-    const pendingTransitionSync = this.daemonNodeRole === NODE_ROLE.CONTROLLED
-      && this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration
+    const winTransitionScope = this.daemonNodeRole === NODE_ROLE.CONTROLLED
       && hasWindowsControlledNodeTransitionConfig()
       && isWindowsControlledNodeOs(this.daemonControlledOs);
+    const hbVersionChanged = hbVersionNorm !== prevVersionNorm;
+    const pendingTransitionSync = winTransitionScope && (
+      this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration
+      || hbVersionChanged
+      || !this.isControlledNodeTransitionVersionConfirmed()
+    );
+    if (pendingTransitionSync) {
+      if (hbVersionChanged || !this.isControlledNodeTransitionVersionConfirmed()) {
+        this.controlledNodeTransitionConfirmedSync = null;
+        this.controlledNodeTransitionDbWritePendingGeneration = connectionGeneration;
+        this.controlledNodeTransitionVersionSyncUnproven = true;
+        if (this.authPromise === null) {
+          this.syncControlledNodeArtifactAvailability({
+            configured: true,
+            available: false,
+            reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+          });
+        }
+      }
+      if (!this.controlledNodeTransitionAuthGenToken) {
+        this.controlledNodeTransitionAuthGenToken = randomUUID();
+      }
+    }
     const needsTransitionRetry = pendingTransitionSync
       && evaluateWindowsControlledNodeTransition({
         nodeRole: this.daemonNodeRole,
@@ -2759,15 +2791,38 @@ export class WsBridge {
           }
         : undefined,
     );
-    if (pendingTransitionSync) {
+    if (winTransitionScope) {
       void heartbeatPersist.then(async (persistedOk) => {
         if (
-          persistedOk
-          && this.daemonGeneration === connectionGeneration
-          && this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration
+          this.daemonWs !== ws
+          || this.daemonGeneration !== connectionGeneration
+          || !this.authenticated
         ) {
-          this.controlledNodeTransitionDbWritePendingGeneration = null;
+          return;
+        }
+        if (!persistedOk) {
+          this.controlledNodeTransitionConfirmedSync = null;
+          this.controlledNodeTransitionDbWritePendingGeneration = connectionGeneration;
+          this.controlledNodeTransitionVersionSyncUnproven = true;
+          this.syncControlledNodeArtifactAvailability({
+            configured: true,
+            available: false,
+            reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+          });
+          return;
+        }
+        if (WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion) !== hbVersionNorm) {
+          return;
+        }
+        if (pendingTransitionSync) {
+          if (this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration) {
+            this.controlledNodeTransitionDbWritePendingGeneration = null;
+          }
           this.controlledNodeTransitionVersionSyncUnproven = false;
+          this.controlledNodeTransitionConfirmedSync = {
+            generation: connectionGeneration,
+            version: hbVersionNorm,
+          };
           const availability = await resolveControlledNodeUpgradeArtifactAvailability({
             os: this.daemonControlledOs,
             arch: this.daemonControlledArch,
@@ -2780,6 +2835,7 @@ export class WsBridge {
             && this.daemonGeneration === connectionGeneration
             && this.authenticated
             && this.authPromise === null
+            && WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion) === hbVersionNorm
           ) {
             this.syncControlledNodeArtifactAvailability(availability);
             this.maybeAutoUpgradeDaemon();
@@ -3647,6 +3703,15 @@ export class WsBridge {
 
   getDaemonVersion(): string | null {
     return this.daemonVersion;
+  }
+
+  isControlledNodeTransitionVersionConfirmed(): boolean {
+    const currentVersion = WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion);
+    return this.daemonWs !== null
+      && this.authenticated
+      && this.controlledNodeTransitionConfirmedSync !== null
+      && this.controlledNodeTransitionConfirmedSync.generation === this.daemonGeneration
+      && this.controlledNodeTransitionConfirmedSync.version === currentVersion;
   }
 
   isControlledNodeTransitionVersionUnproven(): boolean {
@@ -7099,12 +7164,26 @@ export class WsBridge {
               ? server.arch
               : null)
           : null;
-        this.controlledNodeArtifactAvailable = true;
-        this.controlledNodeArtifactUnavailableReason = null;
-        this.controlledNodeArtifactTargetVersion = null;
-        this.controlledNodeBridgedToEdge = false;
-        this.controlledNodeTransitionDbWritePendingGeneration = null;
+        const winTransitionAuthScope = this.daemonNodeRole === NODE_ROLE.CONTROLLED
+          && hasWindowsControlledNodeTransitionConfig()
+          && isWindowsControlledNodeOs(this.daemonControlledOs);
+        this.controlledNodeTransitionConfirmedSync = null;
         this.controlledNodeTransitionAuthGenToken = null;
+        if (winTransitionAuthScope) {
+          this.controlledNodeArtifactAvailable = false;
+          this.controlledNodeArtifactUnavailableReason = WINDOWS_TRANSITION_UNAVAILABLE_ERROR;
+          this.controlledNodeArtifactTargetVersion = null;
+          this.controlledNodeTransitionDbWritePendingGeneration = connectionGeneration;
+          this.controlledNodeTransitionVersionSyncUnproven = true;
+          this.controlledNodeTransitionAuthGenToken = randomUUID();
+        } else {
+          this.controlledNodeArtifactAvailable = true;
+          this.controlledNodeArtifactUnavailableReason = null;
+          this.controlledNodeArtifactTargetVersion = null;
+          this.controlledNodeTransitionDbWritePendingGeneration = null;
+          this.controlledNodeTransitionVersionSyncUnproven = false;
+        }
+        this.controlledNodeBridgedToEdge = false;
         this.daemonControlledNodeId = this.daemonNodeRole === NODE_ROLE.CONTROLLED ? parseControlledNodeId(server.node_id) : null;
         const supportsUpgradeBlockedSync = this.daemonNodeRole === NODE_ROLE.FULL
           && msg[DAEMON_UPGRADE_BLOCKED_SYNC_PROTOCOL.AUTH_REVISION_FIELD]
@@ -7258,27 +7337,25 @@ export class WsBridge {
           && isControlledNodeArch(msg.runtimeArch)
           ? msg.runtimeArch
           : null;
-        const winTransitionAuthScope = this.daemonNodeRole === NODE_ROLE.CONTROLLED
-          && hasWindowsControlledNodeTransitionConfig()
-          && isWindowsControlledNodeOs(this.daemonControlledOs);
+        const authPersistTargetVersion = WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion);
         let winTransitionAuthGenerationToken: string | null = null;
         if (winTransitionAuthScope) {
-          this.controlledNodeArtifactAvailable = false;
-          this.controlledNodeArtifactUnavailableReason = WINDOWS_TRANSITION_UNAVAILABLE_ERROR;
-          this.controlledNodeArtifactTargetVersion = null;
-          this.controlledNodeTransitionDbWritePendingGeneration = connectionGeneration;
-          this.controlledNodeTransitionVersionSyncUnproven = true;
-          this.controlledNodeTransitionAuthGenToken = randomUUID();
+          if (!this.isControlledNodeTransitionVersionConfirmed()) {
+            this.controlledNodeArtifactAvailable = false;
+            this.controlledNodeArtifactUnavailableReason = WINDOWS_TRANSITION_UNAVAILABLE_ERROR;
+            this.controlledNodeArtifactTargetVersion = null;
+            this.controlledNodeTransitionDbWritePendingGeneration = connectionGeneration;
+            this.controlledNodeTransitionVersionSyncUnproven = true;
+          }
+          if (!this.controlledNodeTransitionAuthGenToken) {
+            this.controlledNodeTransitionAuthGenToken = randomUUID();
+          }
           const needsTransition = evaluateWindowsControlledNodeTransition({
             nodeRole: this.daemonNodeRole,
             os: this.daemonControlledOs,
             daemonVersion: this.daemonVersion,
           }).required;
           winTransitionAuthGenerationToken = !needsTransition ? this.controlledNodeTransitionAuthGenToken : null;
-        } else {
-          this.controlledNodeTransitionDbWritePendingGeneration = null;
-          this.controlledNodeTransitionVersionSyncUnproven = false;
-          this.controlledNodeTransitionAuthGenToken = null;
         }
         const authHeartbeatPersist = this.persistHeartbeatIfDue(db, connectionGeneration, this.daemonVersion, {
           force: true,
@@ -7299,6 +7376,11 @@ export class WsBridge {
             const persistedOk = await authHeartbeatPersist;
             if (!isCurrentAuthConnection()) return;
             if (!persistedOk) {
+              if (this.controlledNodeTransitionConfirmedSync?.generation === connectionGeneration) {
+                this.controlledNodeTransitionConfirmedSync = null;
+              }
+              this.controlledNodeTransitionDbWritePendingGeneration = connectionGeneration;
+              this.controlledNodeTransitionVersionSyncUnproven = true;
               this.syncControlledNodeArtifactAvailability({
                 configured: true,
                 available: false,
@@ -7306,10 +7388,17 @@ export class WsBridge {
               });
               return;
             }
+            if (WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion) !== authPersistTargetVersion) {
+              return;
+            }
             if (this.controlledNodeTransitionDbWritePendingGeneration === connectionGeneration) {
               this.controlledNodeTransitionDbWritePendingGeneration = null;
             }
             this.controlledNodeTransitionVersionSyncUnproven = false;
+            this.controlledNodeTransitionConfirmedSync = {
+              generation: connectionGeneration,
+              version: authPersistTargetVersion,
+            };
             const availability = await resolveControlledNodeUpgradeArtifactAvailability({
               os: this.daemonControlledOs,
               arch: this.daemonControlledArch,
@@ -7317,7 +7406,12 @@ export class WsBridge {
               nodeRole: this.daemonNodeRole,
               daemonVersion: this.daemonVersion,
             });
-            if (!isCurrentAuthConnection()) return;
+            if (
+              !isCurrentAuthConnection()
+              || WsBridge.normalizeTransitionDaemonVersion(this.daemonVersion) !== authPersistTargetVersion
+            ) {
+              return;
+            }
             this.syncControlledNodeArtifactAvailability(availability);
           })());
         } else {
@@ -8236,6 +8330,7 @@ export class WsBridge {
         this.controlledNodeArtifactUnavailableReason = null;
         this.controlledNodeArtifactTargetVersion = null;
         this.controlledNodeBridgedToEdge = false;
+        this.controlledNodeTransitionConfirmedSync = null;
         this.controlledNodeTransitionDbWritePendingGeneration = null;
         this.controlledNodeTransitionAuthGenToken = null;
         this.daemonOwnerUserId = null;
