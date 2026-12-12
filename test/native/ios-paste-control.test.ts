@@ -54,6 +54,17 @@ describe('iOS NativePasteControlPlugin contract', () => {
     expect(pluginSrc).toContain('layer.cornerRadius =');
     expect(pluginSrc).toContain('CGAffineTransform(scaleX: scale, y: scale)');
     expect(pluginSrc).toContain('layoutPasteControl()');
+    expect(pluginSrc).toContain('hasSupportedPasteboardContent()');
+    const emptyGuardStart = pluginSrc.indexOf('private static func hasSupportedPasteboardContent()');
+    const emptyGuardEnd = pluginSrc.indexOf('@objc private func handleEmptyFallbackTap()');
+    expect(emptyGuardStart).toBeGreaterThan(0);
+    expect(emptyGuardEnd).toBeGreaterThan(emptyGuardStart);
+    const emptyGuardSlice = pluginSrc.slice(emptyGuardStart, emptyGuardEnd);
+    expect(emptyGuardSlice).toContain('pb.numberOfItems');
+    expect(emptyGuardSlice).toContain('pb.contains(pasteboardTypes: supportedTypeIdentifiers)');
+    expect(emptyGuardSlice).not.toContain('pb.string');
+    expect(emptyGuardSlice).not.toContain('pb.items');
+    expect(emptyGuardSlice).not.toContain('pb.image');
     const syncStart = pluginSrc.indexOf('@objc func syncOverlay(');
     const hideStart = pluginSrc.indexOf('@objc func hideOverlay(');
     expect(syncStart).toBeGreaterThan(0);

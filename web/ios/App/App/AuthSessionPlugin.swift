@@ -998,12 +998,22 @@ private final class NativePasteOverlayView: UIView, UIGestureRecognizerDelegate 
         layoutPasteControl()
     }
 
+    private static func hasSupportedPasteboardContent() -> Bool {
+        let pb = UIPasteboard.general
+        guard pb.numberOfItems > 0 else { return false }
+        return pb.hasStrings
+            || pb.hasImages
+            || pb.hasURLs
+            || pb.contains(pasteboardTypes: supportedTypeIdentifiers)
+    }
+
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard gestureRecognizer === emptyTapRecognizer else { return true }
-        // Only intercept taps when the clipboard has no pasteable items (iOS dims UIPasteControl
-        // and disables it, so absorbing the tap prevents WKWebView underneath from triggering
-        // navigator.clipboard.read() and popping the system Paste confirmation dialog).
-        return !jsDisabled && (pasteControl?.isEnabled == false)
+        // Only intercept taps when the clipboard has no pasteable items (so WKWebView underneath
+        // does not trigger navigator.clipboard.read() and pop the system Paste confirmation dialog).
+        // On iOS 26.5 UIPasteControl.isEnabled may stay true on an empty clipboard, so verify via
+        // non-prompting pasteboard metadata APIs (numberOfItems / has* / contains(pasteboardTypes:)).
+        return !jsDisabled && ((pasteControl?.isEnabled == false) || !Self.hasSupportedPasteboardContent())
     }
 
     @objc private func handleEmptyFallbackTap() {
