@@ -8,7 +8,10 @@ const ROOT = resolve(__dirname, '..', '..');
 const SOURCE_PATHS = [
   'native/macos-remote-desktop/macos_remote_desktop_worker_main.mm',
   'native/macos-remote-desktop/pinned_libwebrtc_transport_backend.cc',
+  'native/linux-remote-desktop/linux_native_video_source.cc',
+  'native/linux-remote-desktop/linux_native_video_source.h',
   'native/linux-remote-desktop/linux_remote_desktop_session.cc',
+  'native/remote-desktop-common/platform_interfaces.h',
   'shared/remote-desktop.ts',
   'server/src/ws/remote-desktop-router.ts',
   'server/src/routes/machines.ts',
@@ -2275,5 +2278,18 @@ describe('remote desktop load-bearing mutation guards', () => {
     );
     expect(unlockReplyDispatch).toContain('if (route->sink->terminal())');
     expect(unlockReplyDispatch).toContain('route->sink->CancelPendingUnlock()');
+  });
+
+  it('forwards dynamic capture FPS across LinuxNativeCaptureAdapter and NativeVideoSourceLease seams', () => {
+    const interfaces = sources['native/remote-desktop-common/platform_interfaces.h'];
+    expect(interfaces).toMatch(/class NativeVideoSourceLease \{[\s\S]*?virtual void SetTargetFps\(int fps\) \{ \(void\)fps; \}/);
+
+    const winAdapters = sources['native/windows-remote-desktop/windows_platform_adapters.cc'];
+    expect(winAdapters).toMatch(/class WindowsDxgiCaptureSourceLease final[\s\S]*?void SetTargetFps\(int fps\) override \{[\s\S]{0,80}source_->SetTargetFps\(fps\);/);
+
+    const linuxHeader = sources['native/linux-remote-desktop/linux_native_video_source.h'];
+    const linuxSource = sources['native/linux-remote-desktop/linux_native_video_source.cc'];
+    expect(linuxHeader).toMatch(/class LinuxNativeCaptureAdapter final[\s\S]*?bool SetFrameRate\(std::uint32_t fps\);/);
+    expect(linuxSource).toMatch(/bool LinuxNativeCaptureAdapter::SetFrameRate\(std::uint32_t fps\) \{\s*return capture_\.SetFrameRate\(fps\);\s*\}/);
   });
 });

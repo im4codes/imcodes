@@ -156,6 +156,47 @@ class FakeDisplay final : public common::DisplayAdapter {
   std::optional<common::DesktopTopology> topology;
 };
 
+class FakeMinimalNativeLease final : public common::NativeVideoSourceLease {
+ public:
+  bool Start() override { return true; }
+  bool WaitForFirstFrame(std::chrono::milliseconds) override { return true; }
+  webrtc::VideoTrackSourceInterface* source() const noexcept override {
+    return nullptr;
+  }
+  std::string_view display_id() const noexcept override { return "disp-1"; }
+  std::string_view source_identity() const noexcept override {
+    return "fake-minimal";
+  }
+  common::PixelSize encoded_pixels() const noexcept override {
+    return {1920, 1080};
+  }
+  std::uint64_t captured_frames() const noexcept override { return 0; }
+  std::uint64_t dropped_frames() const noexcept override { return 0; }
+  bool protected_content_masked() const noexcept override { return false; }
+};
+
+class FakeFpsTrackingNativeLease final : public common::NativeVideoSourceLease {
+ public:
+  bool Start() override { return true; }
+  bool WaitForFirstFrame(std::chrono::milliseconds) override { return true; }
+  webrtc::VideoTrackSourceInterface* source() const noexcept override {
+    return nullptr;
+  }
+  std::string_view display_id() const noexcept override { return "disp-2"; }
+  std::string_view source_identity() const noexcept override {
+    return "fake-tracking";
+  }
+  common::PixelSize encoded_pixels() const noexcept override {
+    return {1920, 1080};
+  }
+  std::uint64_t captured_frames() const noexcept override { return 0; }
+  std::uint64_t dropped_frames() const noexcept override { return 0; }
+  bool protected_content_masked() const noexcept override { return false; }
+  void SetTargetFps(int fps) override { target_fps = fps; }
+
+  int target_fps = 0;
+};
+
 class FakeDisclosure final : public common::DisclosureAdapter {
  public:
   common::ReadinessState ProbeReadiness() override { return readiness; }
@@ -819,6 +860,16 @@ int main() {
   Require(small_source.width < rd::kMinimumVideoWidth &&
               small_source.height < rd::kMinimumVideoHeight,
           "small physical source is not falsely upscaled");
+
+  FakeMinimalNativeLease minimal_lease;
+  common::NativeVideoSourceLease& minimal_base = minimal_lease;
+  minimal_base.SetTargetFps(120);
+
+  FakeFpsTrackingNativeLease tracking_lease;
+  common::NativeVideoSourceLease& tracking_base = tracking_lease;
+  tracking_base.SetTargetFps(120);
+  Require(tracking_lease.target_fps == 120,
+          "NativeVideoSourceLease forwards SetTargetFps to subclasses");
 
   return 0;
 }

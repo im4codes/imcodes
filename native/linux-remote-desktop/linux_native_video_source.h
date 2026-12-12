@@ -33,6 +33,7 @@ class LinuxNativeCaptureAdapter final : public common::NativeCaptureAdapter {
   [[nodiscard]] common::ReadinessState ProbeReadiness() override;
   [[nodiscard]] std::unique_ptr<common::NativeVideoSourceLease> Acquire(
       const common::DisplayTopology& display) override;
+  bool SetFrameRate(std::uint32_t fps);
 
  private:
   common::CaptureAdapter& capture_;

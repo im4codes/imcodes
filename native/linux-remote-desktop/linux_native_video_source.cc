@@ -295,4 +295,8 @@ LinuxNativeCaptureAdapter::Acquire(const DisplayTopology& display) {
   return std::make_unique<Lease>(capture_, display);
 }
 
+bool LinuxNativeCaptureAdapter::SetFrameRate(std::uint32_t fps) {
+  return capture_.SetFrameRate(fps);
+}
+
 }  // namespace imcodes::remote_desktop::linux_platform

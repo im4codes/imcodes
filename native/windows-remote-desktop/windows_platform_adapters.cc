@@ -70,6 +70,10 @@ class WindowsDxgiCaptureSourceLease final
     return source_ && source_->protected_content_masked();
   }
 
+  void SetTargetFps(int fps) override {
+    if (source_) source_->SetTargetFps(fps);
+  }
+
  private:
   webrtc::scoped_refptr<DxgiDesktopSource> source_;
   WindowsReleaseCaptureTrack release_;

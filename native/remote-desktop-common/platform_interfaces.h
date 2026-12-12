@@ -164,6 +164,7 @@ class NativeVideoSourceLease {
   [[nodiscard]] virtual std::uint64_t captured_frames() const noexcept = 0;
   [[nodiscard]] virtual std::uint64_t dropped_frames() const noexcept = 0;
   [[nodiscard]] virtual bool protected_content_masked() const noexcept = 0;
+  virtual void SetTargetFps(int fps) { (void)fps; }
 };
 
 class NativeCaptureAdapter {
