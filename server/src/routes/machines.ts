@@ -12,12 +12,12 @@ import { listMachineActionAudit } from '../security/machine-exec-audit.js';
 import {
   NODE_ROLE,
   MACHINE_LIST_MAX_ITEMS,
-  MACHINE_PRESENCE_STALENESS_MS,
   canonicalMachineOs,
   type MachineAccessRole,
   type MachineSummary,
   pickDaemonMachineListItem,
 } from '../../../shared/remote-exec.js';
+import { resolveEffectivePresenceBatch, resolveEffectivePresenceState } from '../util/presence-route.js';
 import {
   MACHINE_HOST_LINK_ERROR,
   MACHINE_HOST_LINK_ROUTE,
@@ -288,19 +288,28 @@ export async function listControlledMachines(
       availabilityByPlatformKey.set(key, availability);
     }));
   }
+  const presenceById = await resolveEffectivePresenceBatch(
+    page.map((r) => ({
+      serverId: r.id,
+      dbNodeId: r.node_id,
+      dbStatus: r.status,
+      dbLastHeartbeatAt: r.last_heartbeat_at,
+    })),
+    nowMs,
+  );
   const machines = page.map((r) => {
     if (!isControlledNodeId(r.node_id)) {
       throw new Error(`controlled_node_missing_canonical_node_id:${r.id}`);
     }
-    const online = r.status === 'online'
-      && typeof r.last_heartbeat_at === 'number'
-      && nowMs - r.last_heartbeat_at < MACHINE_PRESENCE_STALENESS_MS;
-    const onlineSinceMs = online ? r.last_online_at ?? r.last_heartbeat_at : undefined;
+    const effectivePresence = presenceById.get(r.id);
+    const online = effectivePresence?.online ?? false;
+    const effectiveLastHeartbeatAt = effectivePresence?.lastHeartbeatAt ?? r.last_heartbeat_at;
+    const onlineSinceMs = online ? r.last_online_at ?? effectiveLastHeartbeatAt : undefined;
     const lastOfflineAtMs = online
       ? r.last_offline_at
       : r.status === 'online'
-        ? r.last_heartbeat_at ?? r.last_offline_at
-        : r.last_offline_at ?? r.last_heartbeat_at;
+        ? effectiveLastHeartbeatAt ?? r.last_offline_at
+        : r.last_offline_at ?? effectiveLastHeartbeatAt;
     const capabilities = validateControlledNodeCapabilities(r.controlled_capabilities);
     // Only a parseable release is echoed back: the string arrives from the node
     // itself, so this keeps arbitrary reported text out of every consumer.
@@ -343,7 +352,7 @@ export async function listControlledMachines(
       : null;
     const offlineUpgradingExpired = !online
       && persistedUpgradeStatus === CONTROLLED_NODE_UPGRADE_STATUS.UPGRADING
-      && !isWithinControlledNodeReconnectWindow(r.last_heartbeat_at, nowMs);
+      && !isWithinControlledNodeReconnectWindow(effectiveLastHeartbeatAt, nowMs);
     const upgrade = !artifactAvailable
       ? null
       : persistedUpgradeStatus && !offlineUpgradingExpired
@@ -401,7 +410,7 @@ export async function listControlledMachines(
         : {}),
       ...(capabilities.ok && capabilities.value.length > 0 ? { capabilities: capabilities.value } : {}),
       ...(canonicalMachineOs(r.os) ? { os: canonicalMachineOs(r.os) } : {}),
-      ...(typeof r.last_heartbeat_at === 'number' ? { lastSeenMs: r.last_heartbeat_at } : {}),
+      ...(typeof effectiveLastHeartbeatAt === 'number' ? { lastSeenMs: effectiveLastHeartbeatAt } : {}),
       ...(typeof r.created_at === 'number' && Number.isFinite(r.created_at) ? { boundAtMs: r.created_at } : {}),
       ...(typeof onlineSinceMs === 'number' && Number.isFinite(onlineSinceMs) ? { onlineSinceMs } : {}),
       ...(typeof lastOfflineAtMs === 'number' && Number.isFinite(lastOfflineAtMs) ? { lastOfflineAtMs } : {}),
@@ -1066,9 +1075,14 @@ machinesRoutes.post('/:serverId/remote-desktop-permissions', requireAuth(), asyn
   const now = Date.now();
   // Presence is load-bearing rather than cosmetic: the dialog appears on the
   // machine, so asking an offline one produces nothing an operator can see.
-  if (owned.status !== 'online'
-    || typeof owned.last_heartbeat_at !== 'number'
-    || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+  const presence = await resolveEffectivePresenceState({
+    serverId,
+    dbNodeId: owned.node_id,
+    dbStatus: owned.status,
+    dbLastHeartbeatAt: owned.last_heartbeat_at,
+    now,
+  });
+  if (!presence.online) {
     if (!WsBridge.find(serverId)?.isDaemonConnected()) {
       daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     }
@@ -1100,9 +1114,14 @@ machinesRoutes.post('/:serverId/remote-desktop-worker', requireAuth({ allowBindO
     return c.json({ error: 'node_update_pending' }, 409);
   }
   const now = Date.now();
-  if (owned.status !== 'online'
-    || typeof owned.last_heartbeat_at !== 'number'
-    || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+  const presence = await resolveEffectivePresenceState({
+    serverId,
+    dbNodeId: owned.node_id,
+    dbStatus: owned.status,
+    dbLastHeartbeatAt: owned.last_heartbeat_at,
+    now,
+  });
+  if (!presence.online) {
     if (!WsBridge.find(serverId)?.isDaemonConnected()) {
       daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     }
@@ -1148,9 +1167,14 @@ machinesRoutes.post('/:serverId/remote-desktop-worker/refresh', requireAuth(), a
     return c.json({ error: 'remote_desktop_worker_refresh_unsupported' }, 409);
   }
   const now = Date.now();
-  if (owned.status !== 'online'
-    || typeof owned.last_heartbeat_at !== 'number'
-    || now - owned.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+  const presence = await resolveEffectivePresenceState({
+    serverId,
+    dbNodeId: owned.node_id,
+    dbStatus: owned.status,
+    dbLastHeartbeatAt: owned.last_heartbeat_at,
+    now,
+  });
+  if (!presence.online) {
     if (!WsBridge.find(serverId)?.isDaemonConnected()) {
       daemonPodRebalancer.requestDaemonRebalance(serverId, c.env.DB);
     }

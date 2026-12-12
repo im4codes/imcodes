@@ -1238,7 +1238,7 @@ async function authenticateUserWsTicketUpgrade(
     return null;
   }
   const jti = typeof payload.jti === 'string' ? payload.jti : '';
-  if (!jti || !rateLimiter.consumeJti(jti, 30_000)) {
+  if (!jti || !(await rateLimiter.consumeJtiAsync(jti, 30_000))) {
     socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
     socket.destroy();
     return null;
@@ -1836,7 +1836,7 @@ export function setupWebSocketUpgrade(server: import('node:http').Server, env: E
       }
 
       const jti = payload.jti as string;
-      if (!jti || !rateLimiter.consumeJti(jti, 30_000)) {
+      if (!jti || !(await rateLimiter.consumeJtiAsync(jti, 30_000))) {
         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n'); socket.destroy(); return;
       }
 

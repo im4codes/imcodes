@@ -814,11 +814,16 @@ export async function updateServerHeartbeat(
   options?: {
     clearDaemonVersion?: boolean;
     controlledTransitionAuthGeneration?: string | null;
+    heartbeatAtMs?: number;
+    preserveContinuousOnlineAt?: boolean;
   },
 ): Promise<boolean> {
-  const heartbeatAt = Date.now();
-  const staleCutoff = heartbeatAt - MACHINE_PRESENCE_STALENESS_MS;
+  const heartbeatAt = typeof options?.heartbeatAtMs === 'number' && Number.isFinite(options.heartbeatAtMs)
+    ? options.heartbeatAtMs
+    : Date.now();
   const clearDaemonVersion = options?.clearDaemonVersion === true;
+  const preserveContinuousOnlineAt = options?.preserveContinuousOnlineAt === true;
+  const staleCutoff = preserveContinuousOnlineAt ? null : heartbeatAt - MACHINE_PRESENCE_STALENESS_MS;
   const hasAuthGenOption = options?.controlledTransitionAuthGeneration !== undefined;
   const normalizedVersion = typeof daemonVersion === 'string' && daemonVersion.trim()
     ? daemonVersion.trim()
@@ -849,7 +854,7 @@ export async function updateServerHeartbeat(
     `UPDATE servers SET last_heartbeat_at = $1, status = $2,
          last_online_at = CASE
            WHEN status IS DISTINCT FROM $2 OR last_online_at IS NULL
-             OR last_heartbeat_at IS NULL OR last_heartbeat_at <= $7
+             OR ($7::bigint IS NOT NULL AND (last_heartbeat_at IS NULL OR last_heartbeat_at <= $7::bigint))
            THEN $1 ELSE last_online_at END,
          daemon_version = ${clearDaemonVersion ? '$3' : 'COALESCE($3, daemon_version)'},
          ${hasAuthGenOption ? 'controlled_transition_auth_generation = $8,' : ''}

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from '../db/client.js';
+import type { ClusterPubSubBus } from '../enterprise-contract.js';
+import { getClusterPubSubBus } from '../enterprise-host.js';
 import { getPodIdentity } from '../util/pod-identity.js';
 import logger from '../util/logger.js';
 import { WsBridge } from './bridge.js';
@@ -34,6 +36,17 @@ export const CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL = 'imcodes_cloud_doc_auto_sum
 
 /** PostgreSQL NOTIFY/LISTEN channel returning synchronous daemon accept/reject ACKs across pods. */
 export const CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL = 'imcodes_cloud_doc_auto_summary_ack';
+
+const REBALANCER_NOTIFY_CHANNELS = [
+  DAEMON_REBALANCE_NOTIFY_CHANNEL,
+  SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
+  SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
+  CLI_CONTROL_POLICY_NOTIFY_CHANNEL,
+  SUPERVISION_DEFAULTS_NOTIFY_CHANNEL,
+  CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
+  CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
+  MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL,
+] as const;
 
 const DEFAULT_ACL_POLL_MS = 1_000;
 const DEFAULT_ACL_RECEIVER_LEASE_MS = 300_000;
@@ -252,6 +265,7 @@ export interface DaemonPodRebalancerOptions {
   aclPollMs?: number;
   findBridge?: (serverId: string) => RebalanceBridgeTarget | undefined;
   pgClientFactory?: (connectionString: string) => PgListenerClient;
+  clusterPubSubBus?: ClusterPubSubBus;
   deliverSharedContextAcl?: (
     db: Database,
     payload: Record<string, unknown>,
@@ -332,6 +346,7 @@ export class DaemonPodRebalancer {
   private readonly aclPollMs: number;
   private readonly findBridge: (serverId: string) => RebalanceBridgeTarget | undefined;
   private readonly pgClientFactory?: (connectionString: string) => PgListenerClient;
+  private readonly clusterPubSubBusOption?: ClusterPubSubBus;
   private readonly deliverSharedContextAcl?: (
     db: Database,
     payload: Record<string, unknown>,
@@ -353,6 +368,12 @@ export class DaemonPodRebalancer {
   private running = false;
   private startGeneration = 0;
   private pgListening = false;
+  private clusterBusListening = false;
+  private activeClusterBus: ClusterPubSubBus | null = null;
+  private activeClusterBusGen: number | null = null;
+  private readonly pendingClusterBusStarts = new Map<number, ClusterPubSubBus>();
+  private readonly busStopInFlight = new WeakMap<ClusterPubSubBus, Promise<void>>();
+  private busUnsubscribers: Array<() => Promise<void> | void> = [];
   private connectionString: string | undefined;
   private db: QueryableDb | null = null;
   private fullDb: Database | null = null;
@@ -378,6 +399,7 @@ export class DaemonPodRebalancer {
     this.aclPollMs = options?.aclPollMs ?? DEFAULT_ACL_POLL_MS;
     this.findBridge = options?.findBridge ?? ((serverId) => WsBridge.find(serverId));
     this.pgClientFactory = options?.pgClientFactory;
+    this.clusterPubSubBusOption = options?.clusterPubSubBus;
     this.deliverSharedContextAcl = options?.deliverSharedContextAcl;
     this.deliverRuntimeConfigPush = options?.deliverRuntimeConfigPush;
     this.deliverCliControlPolicyPush = options?.deliverCliControlPolicyPush;
@@ -393,7 +415,15 @@ export class DaemonPodRebalancer {
   }
 
   isPgListening(): boolean {
-    return this.pgListening;
+    return this.pgListening || this.clusterBusListening;
+  }
+
+  isClusterBusListening(): boolean {
+    return this.clusterBusListening;
+  }
+
+  private resolveClusterBus(): ClusterPubSubBus | null {
+    return this.activeClusterBus ?? this.clusterPubSubBusOption ?? getClusterPubSubBus();
   }
 
   getPublishCooldownSize(): number {
@@ -427,13 +457,17 @@ export class DaemonPodRebalancer {
     this.reconnectAttempts = 0;
     this.aclNextCleanupAt = 0;
     const gen = this.startGeneration;
+    if (this.activeClusterBus || this.busUnsubscribers.length > 0) {
+      await this.teardownClusterBus();
+    }
     if (prevDb && prevDb !== db) {
       this.unregisterLocalReceiver(prevDb);
     }
     if (prevClient) {
       await this.retireClient(prevClient);
     }
-    if (!this.running || gen !== this.startGeneration || !isPostgresUrl(connectionString)) {
+    const clusterBus = this.clusterPubSubBusOption ?? getClusterPubSubBus();
+    if (!this.running || gen !== this.startGeneration || (!clusterBus && !isPostgresUrl(connectionString))) {
       return;
     }
     if (db && typeof db.execute === 'function' && typeof db.query === 'function') {
@@ -463,6 +497,10 @@ export class DaemonPodRebalancer {
       this.startAclPollTimer(gen);
       this.wakeSharedContextAclRecovery();
     }
+    if (clusterBus) {
+      await this.connectClusterBus(gen, clusterBus);
+      return;
+    }
     await this.connectPgListener(gen);
   }
 
@@ -476,6 +514,9 @@ export class DaemonPodRebalancer {
     this.fullDb = null;
     this.stopReconnectTimer();
     this.stopAclPollTimer();
+    if (this.activeClusterBus || this.busUnsubscribers.length > 0) {
+      await this.teardownClusterBus();
+    }
     const client = this.listenerClient;
     this.listenerClient = null;
     await this.retireClient(client);
@@ -507,7 +548,8 @@ export class DaemonPodRebalancer {
    */
   requestDaemonRebalance(serverId: string, dbOverride?: Partial<QueryableDb> | null): void {
     if (typeof serverId !== 'string' || serverId.length === 0) return;
-    if (!this.running || !isPostgresUrl(this.connectionString)) return;
+    const bus = this.resolveClusterBus();
+    if (!this.running || (!bus && !isPostgresUrl(this.connectionString))) return;
 
     const now = this.getNow();
     const lastPublished = this.publishCooldowns.get(serverId);
@@ -520,7 +562,7 @@ export class DaemonPodRebalancer {
       : (dbOverride && typeof dbOverride.query === 'function')
         ? (dbOverride as QueryableDb)
         : null;
-    if (!queryable) return;
+    if (!bus && !queryable) return;
 
     recordBoundedTimestamp(
       this.publishCooldowns,
@@ -537,10 +579,9 @@ export class DaemonPodRebalancer {
       ts: now,
     } satisfies DaemonRebalanceNotification);
 
-    void queryable
-      .query('SELECT pg_notify($1, $2)', [DAEMON_REBALANCE_NOTIFY_CHANNEL, payload])
+    void this.publishToBusOrPg(queryable, DAEMON_REBALANCE_NOTIFY_CHANNEL, payload)
       .catch((err) => {
-        logger.debug({ serverId, requesterPodId, err }, 'Failed to publish daemon rebalance pg_notify (non-fatal)');
+        logger.debug({ serverId, requesterPodId, err }, 'Failed to publish daemon rebalance notify (non-fatal)');
       });
   }
 
@@ -581,9 +622,9 @@ export class DaemonPodRebalancer {
     let bytes = overhead;
     const publish = async () => {
       try {
-        await db.query('SELECT pg_notify($1, $2)', [MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL, JSON.stringify(envelope)]);
+        await this.publishToBusOrPg(db, MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL, JSON.stringify(envelope));
       } catch (err) {
-        logger.warn({ err }, 'Machine execution stop PG NOTIFY failed');
+        logger.warn({ err }, 'Machine execution stop NOTIFY failed');
       }
     };
     // A global switch can cover more devices than a single NOTIFY payload holds.
@@ -882,12 +923,45 @@ export class DaemonPodRebalancer {
     return true;
   }
 
+  private async publishToBusOrPg(
+    db: QueryableDb | null | undefined,
+    channel: string,
+    payload: string,
+  ): Promise<void> {
+    const bus = this.resolveClusterBus();
+    if (bus) {
+      await bus.publish(channel, payload);
+      return;
+    }
+    if (!db || typeof db.query !== 'function') {
+      throw new Error('No ClusterPubSubBus or PG queryable db available');
+    }
+    await db.query('SELECT pg_notify($1, $2)', [channel, payload]);
+  }
+
+  private async publishChannelMessage(
+    db: QueryableDb | null | undefined,
+    channel: string,
+    envelope: unknown,
+    onError?: (err: unknown) => void,
+  ): Promise<boolean> {
+    const bus = this.resolveClusterBus();
+    if (!bus && (!db || typeof db.query !== 'function')) return false;
+    try {
+      await this.publishToBusOrPg(db, channel, JSON.stringify(envelope));
+      return true;
+    } catch (err) {
+      onError?.(err);
+      return false;
+    }
+  }
+
   /** Publish a compact cross-pod hint for `shared_context.runtime_config.apply` (zero large payloads in NOTIFY). */
   async publishSharedContextRuntimeConfigPush(
     db: QueryableDb | null | undefined,
     input: { userId: string; serverIds: string[] },
   ): Promise<boolean> {
-    if (!db || typeof db.query !== 'function' || input.serverIds.length === 0) return false;
+    if (input.serverIds.length === 0) return false;
     const envelope: RuntimeConfigPushPodNotification = {
       originPodId: this.getPodId(),
       ts: this.getNow(),
@@ -895,16 +969,12 @@ export class DaemonPodRebalancer {
       serverIds: [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))],
     };
     if (envelope.serverIds.length === 0) return false;
-    try {
-      await db.query('SELECT pg_notify($1, $2)', [
-        SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
-        JSON.stringify(envelope),
-      ]);
-      return true;
-    } catch (err) {
-      logger.debug({ userId: input.userId, err }, 'Failed to publish runtime config push pg_notify (non-fatal)');
-      return false;
-    }
+    return this.publishChannelMessage(
+      db,
+      SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ userId: input.userId, err }, 'Failed to publish runtime config push notify (non-fatal)'),
+    );
   }
 
   /** Publish a compact cross-pod hint for `cli_control.policy` revocation/update pushes. */
@@ -912,23 +982,19 @@ export class DaemonPodRebalancer {
     db: QueryableDb | null | undefined,
     input: { userId: string; serverId: string },
   ): Promise<boolean> {
-    if (!db || typeof db.query !== 'function' || !input.serverId.trim() || !input.userId.trim()) return false;
+    if (!input.serverId.trim() || !input.userId.trim()) return false;
     const envelope: CliControlPolicyPodNotification = {
       originPodId: this.getPodId(),
       ts: this.getNow(),
       userId: input.userId.trim(),
       serverId: input.serverId.trim(),
     };
-    try {
-      await db.query('SELECT pg_notify($1, $2)', [
-        CLI_CONTROL_POLICY_NOTIFY_CHANNEL,
-        JSON.stringify(envelope),
-      ]);
-      return true;
-    } catch (err) {
-      logger.debug({ userId: input.userId, serverId: input.serverId, err }, 'Failed to publish CLI control policy push pg_notify (non-fatal)');
-      return false;
-    }
+    return this.publishChannelMessage(
+      db,
+      CLI_CONTROL_POLICY_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ userId: input.userId, serverId: input.serverId, err }, 'Failed to publish CLI control policy push notify (non-fatal)'),
+    );
   }
 
   /** Publish a compact cross-pod hint for `supervisor_defaults.changed` live pushes. */
@@ -936,7 +1002,7 @@ export class DaemonPodRebalancer {
     db: QueryableDb | null | undefined,
     input: { userId: string; serverIds: string[]; sourceServerId?: string },
   ): Promise<boolean> {
-    if (!db || typeof db.query !== 'function' || !input.userId.trim() || input.serverIds.length === 0) return false;
+    if (!input.userId.trim() || input.serverIds.length === 0) return false;
     const serverIds = [...new Set(input.serverIds.filter((id) => typeof id === 'string' && id.trim().length > 0))];
     if (serverIds.length === 0) return false;
     const envelope: SupervisionDefaultsPushPodNotification = {
@@ -946,16 +1012,12 @@ export class DaemonPodRebalancer {
       serverIds,
       ...(input.sourceServerId?.trim() ? { sourceServerId: input.sourceServerId.trim() } : {}),
     };
-    try {
-      await db.query('SELECT pg_notify($1, $2)', [
-        SUPERVISION_DEFAULTS_NOTIFY_CHANNEL,
-        JSON.stringify(envelope),
-      ]);
-      return true;
-    } catch (err) {
-      logger.debug({ userId: input.userId, err }, 'Failed to publish supervision defaults push pg_notify (non-fatal)');
-      return false;
-    }
+    return this.publishChannelMessage(
+      db,
+      SUPERVISION_DEFAULTS_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ userId: input.userId, err }, 'Failed to publish supervision defaults push notify (non-fatal)'),
+    );
   }
 
   /** Publish a compact cross-pod hint for `cloud_doc.summary_request` (excerpt stays out of NOTIFY). */
@@ -974,7 +1036,7 @@ export class DaemonPodRebalancer {
       queueTimeoutMs?: number;
     },
   ): Promise<boolean> {
-    if (!db || typeof db.query !== 'function' || input.targetServerIds.length === 0) return false;
+    if (input.targetServerIds.length === 0) return false;
     const envelope: CloudDocAutoSummaryPodNotification = {
       originPodId: this.getPodId(),
       ts: this.getNow(),
@@ -992,16 +1054,12 @@ export class DaemonPodRebalancer {
         : {}),
     };
     if (envelope.targetServerIds.length === 0) return false;
-    try {
-      await db.query('SELECT pg_notify($1, $2)', [
-        CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
-        JSON.stringify(envelope),
-      ]);
-      return true;
-    } catch (err) {
-      logger.debug({ docId: input.docId, err }, 'Failed to publish cloud doc auto-summary pg_notify (non-fatal)');
-      return false;
-    }
+    return this.publishChannelMessage(
+      db,
+      CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL,
+      envelope,
+      (err) => logger.debug({ docId: input.docId, err }, 'Failed to publish cloud doc auto-summary notify (non-fatal)'),
+    );
   }
 
   /** Publish an accept/reject ACK for a correlated cross-pod `cloud_doc.summary_request`. */
@@ -1009,7 +1067,7 @@ export class DaemonPodRebalancer {
     db: QueryableDb | null | undefined,
     input: Omit<CloudDocAutoSummaryPodAck, 'originPodId' | 'ts'>,
   ): Promise<boolean> {
-    if (!db || typeof db.query !== 'function' || !input.requestId) return false;
+    if (!input.requestId) return false;
     const envelope: CloudDocAutoSummaryPodAck = {
       requestId: input.requestId,
       originPodId: this.getPodId(),
@@ -1018,15 +1076,7 @@ export class DaemonPodRebalancer {
       ...(input.reason ? { reason: input.reason } : {}),
       ...(input.serverId ? { serverId: input.serverId } : {}),
     };
-    try {
-      await db.query('SELECT pg_notify($1, $2)', [
-        CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL,
-        JSON.stringify(envelope),
-      ]);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.publishChannelMessage(db, CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL, envelope);
   }
 
   /** Dispatch cross-pod and wait up to `timeoutMs` for a correlated remote pod ACK (returns null if no ACK arrives). */
@@ -1329,6 +1379,155 @@ export class DaemonPodRebalancer {
     return this.running && gen === this.startGeneration && this.listenerClient === client;
   }
 
+  private async safeInvokeCallback(
+    fn: (() => Promise<void> | void) | undefined,
+    label: string,
+  ): Promise<void> {
+    if (!fn) return;
+    try {
+      await fn();
+    } catch (err) {
+      logger.debug({ err }, label);
+    }
+  }
+
+  private stopClusterBusTracked(bus: ClusterPubSubBus): Promise<void> {
+    const existingStop = this.busStopInFlight.get(bus);
+    if (existingStop) return existingStop;
+    const stopPromise = this.safeInvokeCallback(() => bus.stop?.(), 'ClusterPubSubBus stop error during cleanup')
+      .finally(() => {
+        if (this.busStopInFlight.get(bus) === stopPromise) {
+          this.busStopInFlight.delete(bus);
+        }
+      });
+    this.busStopInFlight.set(bus, stopPromise);
+    return stopPromise;
+  }
+
+  private isBusOwnedByNewerGeneration(bus: ClusterPubSubBus, gen: number): boolean {
+    if (this.activeClusterBus === bus && this.activeClusterBusGen !== null && this.activeClusterBusGen > gen) {
+      return true;
+    }
+    for (const [pendingGen, pendingBus] of this.pendingClusterBusStarts.entries()) {
+      if (pendingBus === bus && pendingGen > gen) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async connectClusterBus(gen: number, bus: ClusterPubSubBus): Promise<void> {
+    this.pendingClusterBusStarts.set(gen, bus);
+    const unsubscribers: Array<() => Promise<void> | void> = [];
+    const cleanup = async () => {
+      for (const unsub of unsubscribers) {
+        await this.safeInvokeCallback(unsub, 'ClusterPubSubBus unsubscribe error during cleanup');
+      }
+      if (!this.isBusOwnedByNewerGeneration(bus, gen)) {
+        await this.stopClusterBusTracked(bus);
+      }
+    };
+    try {
+      while (this.busStopInFlight.has(bus)) {
+        await this.busStopInFlight.get(bus);
+        if (!this.running || gen !== this.startGeneration) {
+          return;
+        }
+      }
+      await bus.start?.(this.getPodId());
+      if (!this.running || gen !== this.startGeneration) {
+        await cleanup();
+        return;
+      }
+      for (const channel of REBALANCER_NOTIFY_CHANNELS) {
+        if (!this.running || gen !== this.startGeneration) {
+          await cleanup();
+          return;
+        }
+        const unsub = await bus.subscribe(channel, (payload) => {
+          if (!this.running || gen !== this.startGeneration || this.activeClusterBusGen !== gen) return;
+          this.dispatchChannelNotification(channel, payload, 'ClusterPubSubBus');
+        });
+        unsubscribers.push(unsub);
+      }
+      if (!this.running || gen !== this.startGeneration) {
+        await cleanup();
+        return;
+      }
+      this.activeClusterBus = bus;
+      this.activeClusterBusGen = gen;
+      this.busUnsubscribers = unsubscribers;
+      this.clusterBusListening = true;
+      this.reconnectAttempts = 0;
+    } catch (err) {
+      await cleanup();
+      if (!this.running || gen !== this.startGeneration) {
+        return;
+      }
+      logger.warn({ err }, 'Daemon rebalance ClusterPubSubBus setup failed — scheduling bounded retry');
+      this.scheduleClusterBusReconnect(gen, bus);
+    } finally {
+      if (this.pendingClusterBusStarts.get(gen) === bus) {
+        this.pendingClusterBusStarts.delete(gen);
+      }
+    }
+  }
+
+  private async teardownClusterBus(): Promise<void> {
+    const bus = this.activeClusterBus;
+    const prevGen = this.activeClusterBusGen ?? 0;
+    const unsubscribers = this.busUnsubscribers;
+    this.activeClusterBus = null;
+    this.activeClusterBusGen = null;
+    this.busUnsubscribers = [];
+    this.clusterBusListening = false;
+    for (const unsub of unsubscribers) {
+      await this.safeInvokeCallback(unsub, 'ClusterPubSubBus unsubscribe error during teardown');
+    }
+    if (bus && !this.isBusOwnedByNewerGeneration(bus, prevGen)) {
+      await this.stopClusterBusTracked(bus);
+    }
+  }
+
+  private dispatchChannelNotification(
+    channel: string | undefined,
+    payload: string | undefined,
+    sourceLabel: string,
+  ): void {
+    if (typeof payload !== 'string' || payload.length === 0 || Buffer.byteLength(payload, 'utf8') > 65_536) {
+      return;
+    }
+    if (channel === DAEMON_REBALANCE_NOTIFY_CHANNEL) {
+      this.handleNotificationPayload(payload);
+    } else if (channel === MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL) {
+      void this.handleMachineStopExecutionPayload(payload).catch((err) => {
+        logger.warn({ err }, `Machine execution stop ${sourceLabel} dispatch failed`);
+      });
+    } else if (channel === SHARED_CONTEXT_ACL_NOTIFY_CHANNEL) {
+      void this.handleSharedContextAclPayload(payload).catch((err) => {
+        logger.warn({ err }, `Shared-context ACL invalidation ${sourceLabel} dispatch failed`);
+      });
+    } else if (channel === SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL) {
+      void this.handleSharedContextRuntimeConfigPayload(payload).catch((err) => {
+        logger.warn({ err }, `Shared-context runtime config cross-pod ${sourceLabel} dispatch failed`);
+      });
+    } else if (channel === CLI_CONTROL_POLICY_NOTIFY_CHANNEL) {
+      void this.handleCliControlPolicyPayload(payload).catch((err) => {
+        logger.warn({ err }, `CLI control policy cross-pod ${sourceLabel} dispatch failed`);
+      });
+    } else if (channel === SUPERVISION_DEFAULTS_NOTIFY_CHANNEL) {
+      void this.handleSupervisionDefaultsPayload(payload).catch((err) => {
+        logger.warn({ err }, `Supervision defaults cross-pod ${sourceLabel} dispatch failed`);
+      });
+    } else if (channel === CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL) {
+      void this.handleCloudDocAutoSummaryPayload(payload).catch((err) => {
+        logger.warn({ err }, `Cloud doc auto-summary cross-pod ${sourceLabel} dispatch failed`);
+      });
+    } else if (channel === CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL) {
+      this.handleCloudDocAutoSummaryAckPayload(payload);
+    }
+  }
+
   private async connectPgListener(gen: number): Promise<void> {
     if (!this.running || gen !== this.startGeneration || !isPostgresUrl(this.connectionString)) {
       return;
@@ -1344,36 +1543,7 @@ export class DaemonPodRebalancer {
 
       client.on('notification', (msg: { channel?: string; payload?: string }) => {
         if (!client || !this.isActiveClient(gen, client)) return;
-        if (!msg.payload) return;
-        if (msg.channel === DAEMON_REBALANCE_NOTIFY_CHANNEL) {
-          this.handleNotificationPayload(msg.payload);
-        } else if (msg.channel === MACHINE_STOP_EXECUTION_NOTIFY_CHANNEL) {
-          void this.handleMachineStopExecutionPayload(msg.payload).catch((err) => {
-            logger.warn({ err }, 'Machine execution stop PG NOTIFY dispatch failed');
-          });
-        } else if (msg.channel === SHARED_CONTEXT_ACL_NOTIFY_CHANNEL) {
-          void this.handleSharedContextAclPayload(msg.payload).catch((err) => {
-            logger.warn({ err }, 'Shared-context ACL invalidation PG NOTIFY dispatch failed');
-          });
-        } else if (msg.channel === SHARED_CONTEXT_RUNTIME_CONFIG_NOTIFY_CHANNEL) {
-          void this.handleSharedContextRuntimeConfigPayload(msg.payload).catch((err) => {
-            logger.warn({ err }, 'Shared-context runtime config cross-pod PG NOTIFY dispatch failed');
-          });
-        } else if (msg.channel === CLI_CONTROL_POLICY_NOTIFY_CHANNEL) {
-          void this.handleCliControlPolicyPayload(msg.payload).catch((err) => {
-            logger.warn({ err }, 'CLI control policy cross-pod PG NOTIFY dispatch failed');
-          });
-        } else if (msg.channel === SUPERVISION_DEFAULTS_NOTIFY_CHANNEL) {
-          void this.handleSupervisionDefaultsPayload(msg.payload).catch((err) => {
-            logger.warn({ err }, 'Supervision defaults cross-pod PG NOTIFY dispatch failed');
-          });
-        } else if (msg.channel === CLOUD_DOC_AUTO_SUMMARY_NOTIFY_CHANNEL) {
-          void this.handleCloudDocAutoSummaryPayload(msg.payload).catch((err) => {
-            logger.warn({ err }, 'Cloud doc auto-summary cross-pod PG NOTIFY dispatch failed');
-          });
-        } else if (msg.channel === CLOUD_DOC_AUTO_SUMMARY_ACK_CHANNEL) {
-          this.handleCloudDocAutoSummaryAckPayload(msg.payload);
-        }
+        this.dispatchChannelNotification(msg.channel, msg.payload, 'PG NOTIFY');
       });
 
       const onDisconnect = () => {
@@ -1494,6 +1664,22 @@ export class DaemonPodRebalancer {
       logger.warn({ err }, 'Daemon rebalance PG LISTEN setup failed — retrying');
       this.schedulePgReconnect(gen);
     }
+  }
+
+  private scheduleClusterBusReconnect(gen: number, bus: ClusterPubSubBus): void {
+    const maxRetries = 5;
+    if (!this.running || gen !== this.startGeneration || this.reconnectAttempts >= maxRetries) {
+      return;
+    }
+    if (this.reconnectTimer) return;
+    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_INITIAL_MS * Math.pow(2, this.reconnectAttempts));
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.running || gen !== this.startGeneration) return;
+      void this.connectClusterBus(gen, bus);
+    }, delay);
+    this.reconnectTimer.unref?.();
   }
 
   private schedulePgReconnect(gen: number): void {

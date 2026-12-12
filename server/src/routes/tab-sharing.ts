@@ -11,6 +11,7 @@ import {
   isEnterpriseSchemaGuardHttpError,
   withEnterpriseGuardedTransaction,
 } from '../enterprise-host.js';
+import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import { alignedSessionIssuedAt, evaluateUserAccess, loadUserAccess } from '../security/user-status.js';
 import { listServerPrivateDeviceBlocksForUser, pauseRevokedSharedCronJobs } from '../security/server-share-boundary.js';
 import { getDbSessionsByServer, getSubSessionsByServer } from '../db/queries.js';
@@ -189,6 +190,15 @@ async function recipientShareEntry(
     parentSessionName = row?.parent_session ?? null;
     serverStatus = row?.status ?? null;
     lastHeartbeatAt = row?.last_heartbeat_at ?? null;
+  }
+  if (serverStatus === 'online') {
+    const effective = await resolveEffectivePresenceState({
+      serverId: share.serverId,
+      dbStatus: serverStatus,
+      dbLastHeartbeatAt: lastHeartbeatAt,
+      now: Date.now(),
+    });
+    lastHeartbeatAt = effective.lastHeartbeatAt;
   }
   return {
     id: share.id,
@@ -402,6 +412,14 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
     });
   })();
 
+  const effectiveServerPresence = server.status === 'online'
+    ? await resolveEffectivePresenceState({
+      serverId: server.id,
+      dbStatus: server.status,
+      dbLastHeartbeatAt: server.last_heartbeat_at,
+      now: Date.now(),
+    })
+    : null;
   const openedRemark = sanitizeServerRemarkForRead(server.remark);
   return c.json({
     server: {
@@ -409,7 +427,7 @@ tabSharingRoutes.post('/shares/open', requireAuth(), async (c) => {
       name: server.name,
       ...(openedRemark ? { remark: openedRemark } : {}),
       status: server.status,
-      lastHeartbeatAt: server.last_heartbeat_at,
+      lastHeartbeatAt: effectiveServerPresence?.lastHeartbeatAt ?? server.last_heartbeat_at,
     },
     target: effectiveTarget,
     coverage,

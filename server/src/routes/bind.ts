@@ -37,7 +37,7 @@ bindRoutes.post('/initiate', requireAuth(), async (c) => {
 // POST /api/bind/confirm — daemon confirms the bind code and receives auth token
 bindRoutes.post('/confirm', async (c) => {
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
-  if (!rateLimiter.check(`bind-confirm:${ip}`, 20, 60_000)) {
+  if (!(await rateLimiter.checkAsync(`bind-confirm:${ip}`, 20, 60_000))) {
     return c.json({ error: 'rate_limited', retryAfter: 60 }, 429);
   }
 

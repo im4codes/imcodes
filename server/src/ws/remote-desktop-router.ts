@@ -8,10 +8,10 @@ import {
   type ControlledMachineAccessRow,
 } from '../share/machine-access.js';
 import {
-  MACHINE_PRESENCE_STALENESS_MS,
   NODE_ROLE,
   type MachineAccessRole,
 } from '../../../shared/remote-exec.js';
+import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import { validateControlledNodeCapabilities } from '../../../shared/controlled-node-capabilities.js';
 import {
   controlledNodeOsForRemoteDesktopPlatform,
@@ -1288,7 +1288,7 @@ export class RemoteDesktopRouter {
         this.sendError(socket, message.requestId, REMOTE_DESKTOP_ERROR.INVALID_AUTHORITY, false);
         return null;
       }
-      const accessError = this.admissionError(snapshot.access, this.now());
+      const accessError = await this.admissionError(snapshot.access, this.now());
       if (accessError) {
         abortPendingReattach(true);
         this.sendError(socket, message.requestId, accessError.error, accessError.retryable);
@@ -1795,7 +1795,7 @@ export class RemoteDesktopRouter {
       return;
     }
     const authorizedAt = this.now();
-    const accessError = this.admissionError(access, authorizedAt);
+    const accessError = await this.admissionError(access, authorizedAt);
     if (accessError) {
       this.reject(socket, start.requestId, accessError.error, accessError.retryable);
       return;
@@ -1870,7 +1870,7 @@ export class RemoteDesktopRouter {
     try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
     catch { snapshot = { ...snapshot, access: null }; }
     access = snapshot.access;
-    const changedAccessError = this.admissionError(access, this.now());
+    const changedAccessError = await this.admissionError(access, this.now());
     if (changedAccessError) {
       await this.routeRegistry.close(db, { ...registryIdentity, routeId: sessionId, now: this.now() }).catch(() => {});
       this.reject(socket, start.requestId, changedAccessError.error, changedAccessError.retryable);
@@ -1947,7 +1947,7 @@ export class RemoteDesktopRouter {
     try { snapshot = await this.refreshAccountAccess(db, userId, snapshot); }
     catch { snapshot = { ...snapshot, access: null }; }
     if (this.routesBySession.get(sessionId) !== route) return;
-    const terminalReason = this.revalidationFailure(snapshot.access);
+    const terminalReason = await this.revalidationFailure(snapshot.access);
     if (terminalReason) { this.failRoute(route, terminalReason, true); return; }
     const latestCeiling = this.accessModeCeiling(snapshot.access!);
     route.actor = { ...route.actor, modeCeiling: latestCeiling };
@@ -2184,10 +2184,10 @@ export class RemoteDesktopRouter {
    * something new — a daemon host was admitted and then terminated seconds later
    * by the revalidation copy, which still applied the controlled-node checks.
    */
-  private accessFault(
+  private async accessFault(
     access: ControlledMachineAccessRow | null,
     now: number,
-  ): RemoteDesktopAccessFault | null {
+  ): Promise<RemoteDesktopAccessFault | null> {
     if (!access) return 'denied';
     // Controlled nodes expose a read-only remote-desktop surface to an
     // explicit Viewer share. The browser WS is quarantined to the
@@ -2223,9 +2223,14 @@ export class RemoteDesktopRouter {
     if (controlledNode && !isRemoteDesktopSupportedControlledNodeOs(access.os)) {
       return 'unsupported_platform';
     }
-    if (access.status !== 'online'
-      || typeof access.last_heartbeat_at !== 'number'
-      || now - access.last_heartbeat_at >= MACHINE_PRESENCE_STALENESS_MS) {
+    const presence = await resolveEffectivePresenceState({
+      serverId: access.id,
+      dbNodeId: access.node_id,
+      dbStatus: access.status,
+      dbLastHeartbeatAt: access.last_heartbeat_at,
+      now,
+    });
+    if (!presence.online) {
       return 'offline';
     }
     if (controlledNode) {
@@ -2240,11 +2245,11 @@ export class RemoteDesktopRouter {
     return null;
   }
 
-  private admissionError(
+  private async admissionError(
     access: ControlledMachineAccessRow | null,
     now: number,
-  ): { error: string; retryable: boolean } | null {
-    switch (this.accessFault(access, now)) {
+  ): Promise<{ error: string; retryable: boolean } | null> {
+    switch (await this.accessFault(access, now)) {
       case 'denied': return { error: REMOTE_DESKTOP_ERROR.ACCESS_DENIED, retryable: false };
       case 'exec_disabled': return { error: REMOTE_DESKTOP_ERROR.EXECUTION_DISABLED, retryable: false };
       case 'unsupported_platform': return { error: REMOTE_DESKTOP_ERROR.UNSUPPORTED_PLATFORM, retryable: false };
@@ -2503,7 +2508,7 @@ export class RemoteDesktopRouter {
         // Fail closed below.
       }
       if (this.routesBySession.get(route.sessionId) !== route) return;
-      const terminalReason = this.revalidationFailure(access);
+      const terminalReason = await this.revalidationFailure(access);
       if (terminalReason) {
         this.failRoute(route, terminalReason, true);
         return;
@@ -2611,8 +2616,8 @@ export class RemoteDesktopRouter {
       ? snapshot : this.resolveStableAccountAccess(db, userId, this.now());
   }
 
-  private revalidationFailure(access: ControlledMachineAccessRow | null): RemoteDesktopTerminalReason | null {
-    switch (this.accessFault(access, this.now())) {
+  private async revalidationFailure(access: ControlledMachineAccessRow | null): Promise<RemoteDesktopTerminalReason | null> {
+    switch (await this.accessFault(access, this.now())) {
       case 'denied': return REMOTE_DESKTOP_TERMINAL_REASON.AUTHORITY_REVOKED;
       case 'exec_disabled': return REMOTE_DESKTOP_TERMINAL_REASON.EXECUTION_DISABLED;
       case 'unsupported_platform': return REMOTE_DESKTOP_TERMINAL_REASON.UNSUPPORTED_PLATFORM;

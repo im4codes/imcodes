@@ -7,7 +7,15 @@ import {
   MigrationLockTimeoutError,
   withSessionAdvisoryLock,
 } from './db/migrate.js';
-import type { CreateEnterprisePlugin, EnterpriseServerPlugin, TaskPairAuditEventContext } from './enterprise-contract.js';
+import type {
+  ClusterPubSubBus,
+  CreateEnterprisePlugin,
+  DistributedRateLimiter,
+  EnterpriseServerPlugin,
+  EphemeralTokenStore,
+  PresenceRouteStore,
+  TaskPairAuditEventContext,
+} from './enterprise-contract.js';
 import type { GlobalTaskSummaryRow } from '../../shared/global-task-mode.js';
 import logger from './util/logger.js';
 import { NODE_ROLE } from '../../shared/remote-exec.js';
@@ -78,6 +86,22 @@ export function getLoadedEnterpriseServerPlugin(): EnterpriseServerPlugin | null
 
 export function __setLoadedEnterpriseServerPluginForTests(plugin: EnterpriseServerPlugin | null): void {
   loadedEnterprisePlugin = plugin;
+}
+
+export function getClusterPubSubBus(): ClusterPubSubBus | null {
+  return loadedEnterprisePlugin?.clusterPubSubBus ?? null;
+}
+
+export function getPresenceRouteStore(): PresenceRouteStore | null {
+  return loadedEnterprisePlugin?.presenceRouteStore ?? null;
+}
+
+export function getDistributedRateLimiter(): DistributedRateLimiter | null {
+  return loadedEnterprisePlugin?.distributedRateLimiter ?? null;
+}
+
+export function getEphemeralTokenStore(): EphemeralTokenStore | null {
+  return loadedEnterprisePlugin?.ephemeralTokenStore ?? null;
 }
 
 export function isEnterpriseDrainRequested(): boolean {
@@ -151,7 +175,36 @@ function validateEnterpriseServerPlugin(candidate: unknown, source: string): Ent
       }
     }
   }
+  validateHookObject(plugin.name, source, 'clusterPubSubBus', plugin.clusterPubSubBus, ['publish', 'subscribe'], ['publishToPod', 'start', 'stop']);
+  validateHookObject(plugin.name, source, 'presenceRouteStore', plugin.presenceRouteStore, ['recordLease', 'getRoute'], ['clearLease']);
+  validateHookObject(plugin.name, source, 'distributedRateLimiter', plugin.distributedRateLimiter, ['checkWindow', 'consumeJtiOnce'], ['consumeLayeredBudgets']);
+  validateHookObject(plugin.name, source, 'ephemeralTokenStore', plugin.ephemeralTokenStore, ['put', 'get', 'consumeOnce', 'delete']);
   return plugin as EnterpriseServerPlugin;
+}
+
+function validateHookObject(
+  pluginName: string,
+  source: string,
+  field: string,
+  value: unknown,
+  requiredFns: readonly string[],
+  optionalFns: readonly string[] = [],
+): void {
+  if (value === undefined) return;
+  if (!value || typeof value !== 'object') {
+    throw new Error(`[enterprise-host] Invalid plugin "${pluginName}" from "${source}": "${field}" must be an object`);
+  }
+  const obj = value as Record<string, unknown>;
+  for (const fn of requiredFns) {
+    if (typeof obj[fn] !== 'function') {
+      throw new Error(`[enterprise-host] Invalid plugin "${pluginName}" from "${source}": "${field}.${fn}" must be a function`);
+    }
+  }
+  for (const fn of optionalFns) {
+    if (obj[fn] !== undefined && typeof obj[fn] !== 'function') {
+      throw new Error(`[enterprise-host] Invalid plugin "${pluginName}" from "${source}": "${field}.${fn}" must be a function`);
+    }
+  }
 }
 
 function resolvePluginFactory(mod: Record<string, unknown>, source: string): CreateEnterprisePlugin {

@@ -181,4 +181,58 @@ describe('server presence timestamps', () => {
       expect(picked).not.toHaveProperty('lastOfflineAtMs');
     }
   });
+
+  it('executes preserveContinuousOnlineAt compatibility heartbeats in real PostgreSQL with and without controlledTransitionAuthGeneration', async () => {
+    const ownerId = await newOwner();
+    const { id } = await newNode(ownerId);
+    const t0 = 1_700_000_000_000;
+
+    // 1. Initial auth heartbeat establishes last_online_at = t0
+    await expect(updateServerHeartbeat(db, id, '1.0.0', undefined, undefined, {
+      heartbeatAtMs: t0,
+    })).resolves.toBe(true);
+    expect(await state(id)).toMatchObject({ status: 'online', last_heartbeat_at: t0, last_online_at: t0 });
+
+    // 2. 5-minute continuous compat refresh (preserveContinuousOnlineAt: true) keeps last_online_at = t0
+    const t5m = t0 + 5 * 60_000;
+    await expect(updateServerHeartbeat(db, id, '1.0.0', undefined, undefined, {
+      heartbeatAtMs: t5m,
+      preserveContinuousOnlineAt: true,
+    })).resolves.toBe(true);
+    expect(await state(id)).toMatchObject({ status: 'online', last_heartbeat_at: t5m, last_online_at: t0 });
+
+    // 3. Combined preserveContinuousOnlineAt + controlledTransitionAuthGeneration binds $7::bigint & $8 cleanly
+    const t10m = t0 + 10 * 60_000;
+    await expect(updateServerHeartbeat(db, id, '1.0.1', ['remote_desktop_v1'], 'x64', {
+      heartbeatAtMs: t10m,
+      preserveContinuousOnlineAt: true,
+      controlledTransitionAuthGeneration: 'auth-gen-compat-1',
+    })).resolves.toBe(true);
+    const afterTransition = await db.queryOne<{
+      status: string;
+      last_heartbeat_at: number | null;
+      last_online_at: number | null;
+      daemon_version: string | null;
+      controlled_transition_auth_generation: string | null;
+    }>(
+      'SELECT status, last_heartbeat_at, last_online_at, daemon_version, controlled_transition_auth_generation FROM servers WHERE id = $1',
+      [id],
+    );
+    expect(afterTransition).toEqual({
+      status: 'online',
+      last_heartbeat_at: t10m,
+      last_online_at: t0,
+      daemon_version: '1.0.1',
+      controlled_transition_auth_generation: 'auth-gen-compat-1',
+    });
+
+    // 4. If DB drifted offline, preserveContinuousOnlineAt still heals status='online' and sets new last_online_at
+    await updateServerStatus(db, id, 'offline', t10m + 1_000);
+    const tRecover = t10m + 5_000;
+    await expect(updateServerHeartbeat(db, id, '1.0.1', undefined, undefined, {
+      heartbeatAtMs: tRecover,
+      preserveContinuousOnlineAt: true,
+    })).resolves.toBe(true);
+    expect(await state(id)).toMatchObject({ status: 'online', last_heartbeat_at: tRecover, last_online_at: tRecover });
+  });
 });

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { __setLoadedEnterpriseServerPluginForTests } from '../src/enterprise-host.js';
 import { MemoryRateLimiter } from '../src/ws/rate-limiter.js';
 
 describe('MemoryRateLimiter', () => {
@@ -9,6 +10,7 @@ describe('MemoryRateLimiter', () => {
     vi.useFakeTimers();
   });
   afterEach(() => {
+    __setLoadedEnterpriseServerPluginForTests(null);
     rl.stop();
     vi.useRealTimers();
   });
@@ -196,6 +198,59 @@ describe('MemoryRateLimiter', () => {
         setIntervalSpy.mockRestore();
         clearIntervalSpy.mockRestore();
       }
+    });
+  });
+
+  describe('async enterprise DistributedRateLimiter delegation', () => {
+    it('falls back to local MemoryRateLimiter.check / consumeJti when no enterprise plugin is registered', async () => {
+      await expect(rl.checkAsync('local-k', 2, 10_000)).resolves.toBe(true);
+      await expect(rl.checkAsync('local-k', 2, 10_000)).resolves.toBe(true);
+      await expect(rl.checkAsync('local-k', 2, 10_000)).resolves.toBe(false);
+
+      await expect(rl.consumeJtiAsync('local-jti', 10_000)).resolves.toBe(true);
+      await expect(rl.consumeJtiAsync('local-jti', 10_000)).resolves.toBe(false);
+    });
+
+    it('delegates checkAsync and consumeJtiAsync to DistributedRateLimiter when registered', async () => {
+      const checkWindow = vi.fn(async (key: string) => key !== 'blocked');
+      const consumeJtiOnce = vi.fn(async (jti: string) => jti === 'fresh-jti');
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'test-ee',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+        distributedRateLimiter: { checkWindow, consumeJtiOnce },
+        registerRoutes() {},
+      });
+
+      await expect(rl.checkAsync('allowed', 5, 60_000)).resolves.toBe(true);
+      await expect(rl.checkAsync('blocked', 5, 60_000)).resolves.toBe(false);
+      expect(checkWindow).toHaveBeenCalledWith('allowed', 5, 60_000);
+      expect(checkWindow).toHaveBeenCalledWith('blocked', 5, 60_000);
+      // Local in-memory bucket was not touched when distributed limiter succeeded.
+      expect(rl.windowCount()).toBe(0);
+
+      await expect(rl.consumeJtiAsync('fresh-jti', 30_000)).resolves.toBe(true);
+      await expect(rl.consumeJtiAsync('replayed-jti', 30_000)).resolves.toBe(false);
+      expect(consumeJtiOnce).toHaveBeenNthCalledWith(1, 'fresh-jti', 30_000);
+      expect(consumeJtiOnce).toHaveBeenNthCalledWith(2, 'replayed-jti', 30_000);
+    });
+
+    it('falls back to local window on transient checkWindow error, but fails closed on consumeJtiOnce error', async () => {
+      __setLoadedEnterpriseServerPluginForTests({
+        name: 'test-ee',
+        schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 0 },
+        distributedRateLimiter: {
+          checkWindow: async () => { throw new Error('store timeout'); },
+          consumeJtiOnce: async () => { throw new Error('store timeout'); },
+        },
+        registerRoutes() {},
+      });
+
+      // checkWindow transient failure keeps local window limiting active instead of failing all registrations
+      await expect(rl.checkAsync('fallback-k', 1, 10_000)).resolves.toBe(true);
+      await expect(rl.checkAsync('fallback-k', 1, 10_000)).resolves.toBe(false);
+
+      // consumeJtiOnce failure must fail closed so cross-pod replay protection cannot be bypassed
+      await expect(rl.consumeJtiAsync('never-seen-jti', 30_000)).resolves.toBe(false);
     });
   });
 });

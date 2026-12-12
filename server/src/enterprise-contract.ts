@@ -596,7 +596,93 @@ export interface EnterpriseServerPlugin {
   ) => Promise<boolean>;
   /** Return false for unknown paths; a claimed path must call accept or reject. */
   handleWsUpgrade?: (ctx: EnterpriseWsUpgradeContext) => Promise<boolean> | boolean;
+  /** Optional cross-pod pub/sub bus replacing/augmenting PG LISTEN/NOTIFY when supplied by an enterprise plugin. */
+  clusterPubSubBus?: ClusterPubSubBus;
+  /** Optional distributed online presence & pod-route lease store (allows skipping steady-state 30s PG heartbeats). */
+  presenceRouteStore?: PresenceRouteStore;
+  /** Optional distributed rate limiter & single-use JTI replay store. */
+  distributedRateLimiter?: DistributedRateLimiter;
+  /** Optional distributed short-lived token/nonce store. */
+  ephemeralTokenStore?: EphemeralTokenStore;
   registerRoutes: (app: Hono<{ Bindings: Env; Variables: any }>, deps: EnterpriseHostDeps) => void;
+}
+
+export interface ClusterPubSubBus {
+  publish: (channel: string, payload: string) => Promise<void> | void;
+  publishToPod?: (podId: string, channel: string, payload: string) => Promise<void> | void;
+  subscribe: (
+    channel: string,
+    handler: (payload: string) => void,
+  ) => Promise<() => Promise<void> | void> | (() => Promise<void> | void);
+  start?: (podId: string) => Promise<void> | void;
+  stop?: () => Promise<void> | void;
+}
+
+export interface PresenceRouteEntry {
+  serverId: string;
+  nodeId?: string;
+  podId: string;
+  generation: number;
+  status: 'online' | 'offline';
+  ttlMs: number;
+  updatedAt: number;
+}
+
+export interface PresenceRouteStore {
+  recordLease: (entry: PresenceRouteEntry) => Promise<void> | void;
+  getRoute: (serverIdOrNodeId: string) => Promise<PresenceRouteEntry | null>;
+  clearLease?: (serverId: string, expectedPodId: string, expectedGeneration: number) => Promise<void> | void;
+}
+
+export interface DistributedLayeredBudgetSpec {
+  scope: 'source' | 'target' | 'pair' | 'host' | 'global';
+  limit: number;
+  windowMs: number;
+}
+
+export interface DistributedLayeredBudgetEntry extends DistributedLayeredBudgetSpec {
+  keyHash: string;
+}
+
+export interface DistributedLayeredBudgetPolicy {
+  budgets: readonly DistributedLayeredBudgetSpec[];
+  cooldownBaseMs: number;
+  cooldownMaxMs: number;
+  dummyWorkCooldownMs: number;
+  retentionMs: number;
+}
+
+export interface DistributedLayeredBudgetDecision {
+  allowed: boolean;
+  dummyWorkAllowed: boolean;
+  cooldownUntil: number | null;
+}
+
+export interface DistributedRateLimiter {
+  checkWindow: (key: string, limit: number, windowMs: number) => Promise<boolean>;
+  consumeJtiOnce: (jti: string, ttlMs: number) => Promise<boolean>;
+  /**
+   * Optional atomic multi-budget + dummy-work rate-limit consume hook used by
+   * unattended-password and attended-direct admission when supplied by an enterprise plugin.
+   */
+  consumeLayeredBudgets?: (input: {
+    budgets: readonly DistributedLayeredBudgetEntry[];
+    dummyWorkKeyHash: string;
+    policy: DistributedLayeredBudgetPolicy;
+  }) => Promise<DistributedLayeredBudgetDecision>;
+}
+
+export interface EphemeralTokenStore {
+  put: (
+    namespace: string,
+    key: string,
+    valueJson: string,
+    ttlMs: number,
+    onlyIfAbsent?: boolean,
+  ) => Promise<boolean | void>;
+  get: (namespace: string, key: string) => Promise<string | null>;
+  consumeOnce: (namespace: string, key: string) => Promise<string | null>;
+  delete: (namespace: string, key: string) => Promise<void>;
 }
 
 export type CreateEnterprisePlugin = () => EnterpriseServerPlugin | Promise<EnterpriseServerPlugin>;

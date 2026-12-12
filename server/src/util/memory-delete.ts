@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { MEMORY_RETIREMENT_ALREADY_DELETED } from '../../../shared/memory-scope.js';
 import type { Database } from '../db/client.js';
-import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import { getClusterPubSubBus, getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
 import { isSharedProjectionScope } from '../memory/scope-policy.js';
 import { expandTeamWithDescendants } from '../security/effective-team-membership.js';
 import { getPodIdentity } from './pod-identity.js';
@@ -641,7 +641,8 @@ export async function broadcastSharedContextAclInvalidated(
     ? (options.preRecordedEventId ?? null)
     : await recordSharedContextAclInvalidation(db, payload, cleanExtraUserIds, cleanExtraTeamIds);
 
-  if (typeof db.query === 'function') {
+  const clusterBus = getClusterPubSubBus();
+  if (clusterBus || typeof db.query === 'function') {
     const podEnvelope: SharedContextAclPodNotification = {
       ...(eventId ? { eventId } : {}),
       originPodId: getPodIdentity(),
@@ -650,10 +651,15 @@ export async function broadcastSharedContextAclInvalidated(
       extraUserIds: cleanExtraUserIds,
       extraTeamIds: cleanExtraTeamIds,
     };
-    await db.query('SELECT pg_notify($1, $2)', [
-      SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
-      JSON.stringify(podEnvelope),
-    ]).catch(() => {});
+    const serialized = JSON.stringify(podEnvelope);
+    if (clusterBus) {
+      await Promise.resolve(clusterBus.publish(SHARED_CONTEXT_ACL_NOTIFY_CHANNEL, serialized)).catch(() => {});
+    } else if (typeof db.query === 'function') {
+      await db.query('SELECT pg_notify($1, $2)', [
+        SHARED_CONTEXT_ACL_NOTIFY_CHANNEL,
+        serialized,
+      ]).catch(() => {});
+    }
   }
 
   // Wake the single serialized local outbox consumer when registered on this pod & DB so

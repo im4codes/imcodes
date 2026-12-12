@@ -1,7 +1,11 @@
 /**
  * In-memory rate limiter: sliding window, JTI single-use, auth lockout.
- * Replaces the CF RateLimiter Durable Object.
+ * Replaces the CF RateLimiter Durable Object, and optionally delegates
+ * checkAsync / consumeJtiAsync to an enterprise DistributedRateLimiter.
  */
+
+import { getDistributedRateLimiter } from '../enterprise-host.js';
+import logger from '../util/logger.js';
 
 export interface LockoutResult {
   locked: boolean;
@@ -105,6 +109,22 @@ export class MemoryRateLimiter {
     return true;
   }
 
+  /**
+   * Async sliding window check. Delegates to DistributedRateLimiter when registered;
+   * falls back to local pod memory if unconfigured or if the distributed store errors.
+   */
+  async checkAsync(key: string, limit: number, windowMs: number): Promise<boolean> {
+    const distributed = getDistributedRateLimiter();
+    if (distributed) {
+      try {
+        return await distributed.checkWindow(key, limit, windowMs);
+      } catch (err) {
+        logger.warn({ err, key }, 'DistributedRateLimiter checkWindow failed; falling back to local MemoryRateLimiter');
+      }
+    }
+    return this.check(key, limit, windowMs);
+  }
+
   /** Reset one tracked window key or clear all tracked limiter state. */
   reset(key?: string): void {
     if (key !== undefined) {
@@ -139,6 +159,23 @@ export class MemoryRateLimiter {
     this.consumedJtis.set(jti, now + Math.max(0, ttlMs));
     this.ensureCleanupRunning();
     return true;
+  }
+
+  /**
+   * Async single-use JTI check. Delegates to DistributedRateLimiter when registered;
+   * fails closed if the distributed store throws so cross-pod replay protection holds.
+   */
+  async consumeJtiAsync(jti: string, ttlMs: number): Promise<boolean> {
+    const distributed = getDistributedRateLimiter();
+    if (distributed) {
+      try {
+        return await distributed.consumeJtiOnce(jti, ttlMs);
+      } catch (err) {
+        logger.warn({ err }, 'DistributedRateLimiter consumeJtiOnce failed; failing closed');
+        return false;
+      }
+    }
+    return this.consumeJti(jti, ttlMs);
   }
 
   /** Record an auth failure. Returns current lockout state. */

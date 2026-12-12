@@ -40,10 +40,8 @@ import {
   type RemoteDesktopPasswordPolicy,
 } from '../../../shared/remote-desktop-access.js';
 import { REMOTE_DESKTOP_ACCESS_MODE } from '../../../shared/remote-desktop.js';
-import {
-  MACHINE_PRESENCE_STALENESS_MS,
-  MACHINE_PRESENCE_STATUS,
-} from '../../../shared/remote-exec.js';
+import { getDistributedRateLimiter } from '../enterprise-host.js';
+import { resolveEffectivePresenceState } from '../util/presence-route.js';
 import {
   consumeActionBoundStepUpGrant,
   type AccountSession,
@@ -731,6 +729,24 @@ async function claimDistributedDummyWork(tx: Database, input: {
     ],
   );
   return true;
+}
+
+/**
+ * Production unattended-password / attended-direct rate-limit store factory.
+ * Delegates atomically to `DistributedRateLimiter.consumeLayeredBudgets` when
+ * registered by an enterprise plugin, preserving the PostgreSQL row-locked store otherwise.
+ */
+export function createUnattendedPasswordRateLimitStore(db: Database): UnattendedPasswordRateLimitStore {
+  const pgStore = new PostgresUnattendedPasswordRateLimitStore(db);
+  return {
+    async consume(input) {
+      const distributed = getDistributedRateLimiter();
+      if (distributed?.consumeLayeredBudgets) {
+        return distributed.consumeLayeredBudgets(input);
+      }
+      return pgStore.consume(input);
+    },
+  };
 }
 
 export class LayeredUnattendedPasswordRateLimiter {
@@ -1550,7 +1566,7 @@ export async function requestAttendedDirectProof(
 
   try {
     const rateLimiter = new LayeredUnattendedPasswordRateLimiter(
-      new PostgresUnattendedPasswordRateLimitStore(db),
+      createUnattendedPasswordRateLimitStore(db),
       rateSecret,
       input.rateLimitPolicy,
     );
@@ -1870,10 +1886,13 @@ export function createPostgresUnattendedPasswordHostAvailability(input: {
         [endpoint.serverId],
       );
       const now = (input.now ?? Date.now)();
-      const present = presence?.status === MACHINE_PRESENCE_STATUS.ONLINE
-        && typeof presence.last_heartbeat_at === 'number'
-        && now - presence.last_heartbeat_at < MACHINE_PRESENCE_STALENESS_MS;
-      if (!present) return UNATTENDED_PASSWORD_HOST_AVAILABILITY.OFFLINE;
+      const effectivePresence = await resolveEffectivePresenceState({
+        serverId: endpoint.serverId,
+        dbStatus: presence?.status,
+        dbLastHeartbeatAt: presence?.last_heartbeat_at,
+        now,
+      });
+      if (!effectivePresence.online) return UNATTENDED_PASSWORD_HOST_AVAILABILITY.OFFLINE;
       if (input.runtimeAuthorityAvailable
         && !await input.runtimeAuthorityAvailable(endpoint.serverId)) {
         return UNATTENDED_PASSWORD_HOST_AVAILABILITY.OFFLINE;
@@ -1911,7 +1930,7 @@ export async function createPostgresUnattendedPasswordProofService(
   const verifier = new RemoteDesktopUnattendedPasswordService({
     targets: new PostgresUnattendedPasswordTargetRepository(input.db, hostAvailability, input.now),
     rateLimiter: new LayeredUnattendedPasswordRateLimiter(
-      new PostgresUnattendedPasswordRateLimitStore(input.db),
+      createUnattendedPasswordRateLimitStore(input.db),
       input.serverSecret,
     ),
     peppers,

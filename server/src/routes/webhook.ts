@@ -111,7 +111,7 @@ webhookRoutes.post('/:platform/:botId', async (c) => {
 
   // Rate limit check (per user, 10 messages per 60s)
   const rateLimitKey = `msg:${platform}:${msg.userId}`;
-  const allowed = rateLimiter.check(rateLimitKey, 10, 60000);
+  const allowed = await rateLimiter.checkAsync(rateLimitKey, 10, 60000);
 
   if (!allowed) {
     return c.json({ error: 'rate_limited', retryAfter: 60 }, 429);

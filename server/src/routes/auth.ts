@@ -304,7 +304,7 @@ export async function initializeAuthNonceCleanup(db: Database): Promise<void> {
 // POST /api/auth/register — create a new user and issue initial API key
 authRoutes.post('/register', async (c) => {
   const ip = c.get('clientIp' as never) as string ?? 'unknown';
-  if (!rateLimiter.check(`auth-register:${ip}`, 20, 60_000)) {
+  if (!(await rateLimiter.checkAsync(`auth-register:${ip}`, 20, 60_000))) {
     return c.json({ error: AUTH_ERROR_CODES.TOO_MANY_ATTEMPTS, retryAfter: 60 }, 429);
   }
 

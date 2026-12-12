@@ -15,6 +15,7 @@ import {
   isEffectiveTeamMembershipPluginActive,
   resolveEffectiveTeamIds,
 } from '../security/effective-team-membership.js';
+import { resolveEffectivePresenceBatch } from '../util/presence-route.js';
 
 export interface RemoteDesktopWallHost {
   hostId: string;
@@ -86,8 +87,7 @@ async function resolveHost(
   const params = effectiveTeamIds !== null
     ? [userId, identity, now, NODE_ROLE.CONTROLLED, MACHINE_PRESENCE_STALENESS_MS, effectiveTeamIds]
     : [userId, identity, now, NODE_ROLE.CONTROLLED, MACHINE_PRESENCE_STALENESS_MS];
-  const row = await db.queryOne<HostRow>(
-    `SELECT h.id AS host_id, endpoint.server_id, s.node_id, s.ref_name, s.display_name,
+  const hostSelectSql = `SELECT h.id AS host_id, endpoint.server_id, s.node_id, s.ref_name, s.display_name,
             s.status, s.last_heartbeat_at, s.exec_enabled, s.os, s.node_role,
             s.controlled_capabilities,
             CASE WHEN s.user_id = $1 THEN 'owner' ELSE effective_access.role END AS access_role
@@ -129,11 +129,33 @@ async function resolveHost(
           AND s.last_heartbeat_at >= $3 - $5 THEN 0
         ELSE 1
       END,
-      CASE WHEN s.node_role = $4 THEN 0 ELSE 1 END, endpoint.server_id
-      LIMIT 1`,
-    params,
+      CASE WHEN s.node_role = $4 THEN 0 ELSE 1 END, endpoint.server_id`;
+  const rawCandidates = typeof db.query === 'function'
+    ? await db.query<HostRow>(hostSelectSql, params)
+    : await db.queryOne<HostRow>(`${hostSelectSql}\n      LIMIT 1`, params).then((row) => (row ? [row] : []));
+  const candidates = Array.isArray(rawCandidates) ? rawCandidates : (rawCandidates ? [rawCandidates] : []);
+  if (candidates.length === 0) return null;
+  const presenceById = await resolveEffectivePresenceBatch(
+    candidates.map((candidate) => ({
+      serverId: candidate.server_id,
+      dbNodeId: candidate.node_id,
+      dbStatus: candidate.status,
+      dbLastHeartbeatAt: candidate.last_heartbeat_at,
+    })),
+    now,
   );
+  const rankedCandidates = [...candidates].sort((a, b) => {
+    const aOnline = presenceById.get(a.server_id)?.online ? 0 : 1;
+    const bOnline = presenceById.get(b.server_id)?.online ? 0 : 1;
+    if (aOnline !== bOnline) return aOnline - bOnline;
+    const aRole = a.node_role === NODE_ROLE.CONTROLLED ? 0 : 1;
+    const bRole = b.node_role === NODE_ROLE.CONTROLLED ? 0 : 1;
+    if (aRole !== bRole) return aRole - bRole;
+    return a.server_id.localeCompare(b.server_id);
+  });
+  const row = rankedCandidates[0];
   if (!row || (row.node_role === NODE_ROLE.CONTROLLED && !isControlledNodeId(row.node_id))) return null;
+  const effectiveOnline = presenceById.get(row.server_id)?.online ?? false;
   const capabilities = validateControlledNodeCapabilities(row.controlled_capabilities);
   return {
     hostId: row.host_id,
@@ -142,9 +164,7 @@ async function resolveHost(
     refName: row.ref_name ?? '',
     displayName: row.display_name
       ?? (isControlledNodeId(row.node_id) ? row.node_id : MACHINE_IDENTITY_UNAVAILABLE),
-    online: row.status === 'online'
-      && typeof row.last_heartbeat_at === 'number'
-      && now - row.last_heartbeat_at < MACHINE_PRESENCE_STALENESS_MS,
+    online: effectiveOnline,
     execEnabled: row.exec_enabled === true && row.access_role !== 'viewer',
     accessRole: row.access_role,
     ...(row.os ? { os: row.os } : {}),

@@ -30,10 +30,7 @@ import {
   isProhibitedRemoteDesktopPublicIdPattern,
 } from '../../../shared/remote-desktop-access.js';
 import type { RemoteDesktopActorSource } from '../../../shared/remote-desktop-access.js';
-import {
-  MACHINE_PRESENCE_STALENESS_MS,
-  MACHINE_PRESENCE_STATUS,
-} from '../../../shared/remote-exec.js';
+import { resolveEffectivePresenceState } from '../util/presence-route.js';
 
 /** Inclusive lower bound of the public node ID range. */
 export const PUBLIC_NODE_ID_MIN = REMOTE_DESKTOP_PUBLIC_ID.MIN;
@@ -90,14 +87,19 @@ export function createPostgresRemoteDesktopEndpointEligibility(input: {
   now?: () => number;
 }): FullEndpointEligibility {
   return async (serverId) => {
-    const row = await input.db.queryOne<{ status: string | null; last_heartbeat_at: number | null }>(
-      'SELECT status, last_heartbeat_at FROM servers WHERE id = $1',
+    const row = await input.db.queryOne<{ status: string | null; last_heartbeat_at: number | null; node_id?: string | null }>(
+      'SELECT status, last_heartbeat_at, node_id FROM servers WHERE id = $1',
       [serverId],
     );
     const now = (input.now ?? Date.now)();
-    return row?.status === MACHINE_PRESENCE_STATUS.ONLINE
-      && typeof row.last_heartbeat_at === 'number'
-      && now - row.last_heartbeat_at < MACHINE_PRESENCE_STALENESS_MS;
+    const presence = await resolveEffectivePresenceState({
+      serverId,
+      dbNodeId: row?.node_id ?? null,
+      dbStatus: row?.status,
+      dbLastHeartbeatAt: row?.last_heartbeat_at,
+      now,
+    });
+    return presence.online;
   };
 }
 

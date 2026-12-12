@@ -3,6 +3,7 @@ import { authenticateDaemonServer, daemonAuthFailure } from '../security/daemon-
 import type { Env } from '../env.js';
 import { clampIntLimit } from '../util/clamp-int-limit.js';
 import { getLoadedEnterpriseServerPlugin } from '../enterprise-host.js';
+import { resolveEffectivePresenceBatch } from '../util/presence-route.js';
 import {
   lookupExactSharedProjectEnrollment,
   resolveAuthoritativeSharedNamespace,
@@ -879,8 +880,18 @@ serverRoutes.get('/', requireAuth(), async (c) => {
     ownedServerIds,
   );
 
+  const nowMs = Date.now();
+  const effectivePresenceById = await resolveEffectivePresenceBatch(
+    dbServers.map((s) => ({
+      serverId: s.id,
+      dbStatus: s.status,
+      dbLastHeartbeatAt: s.last_heartbeat_at,
+    })),
+    nowMs,
+  );
+
   const servers = dbServers.map((s) => {
-    let lastHeartbeatAt = s.last_heartbeat_at;
+    let lastHeartbeatAt = effectivePresenceById.get(s.id)?.lastHeartbeatAt ?? s.last_heartbeat_at;
     if (s.status !== 'offline') {
       const bridge = WsBridge.find(s.id);
       if (bridge?.isDaemonConnected()) {

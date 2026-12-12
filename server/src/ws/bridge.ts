@@ -366,8 +366,17 @@ import {
   isMemoryManagementResponseType,
 } from '../../../shared/memory-ws.js';
 import { SESSION_IDENTITY_WS, SESSION_IDENTITY_LOCAL_RPC_TIMEOUT_MS } from '../../../shared/session-identity-ws.js';
-import { getLoadedEnterpriseServerPlugin, notifyEnterpriseTaskPairSummaryUpdated } from '../enterprise-host.js';
-import type { EffectiveUserIdentityPayload, TaskPairAuditEventContext } from '../enterprise-contract.js';
+import {
+  getLoadedEnterpriseServerPlugin,
+  getPresenceRouteStore,
+  notifyEnterpriseTaskPairSummaryUpdated,
+} from '../enterprise-host.js';
+import type {
+  EffectiveUserIdentityPayload,
+  PresenceRouteEntry,
+  PresenceRouteStore,
+  TaskPairAuditEventContext,
+} from '../enterprise-contract.js';
 import {
   ENTERPRISE_DELEGATION_MSG,
   parseEnterpriseDelegationReceiptPayload,
@@ -2283,6 +2292,14 @@ const SHARE_INPUT_AUTHORITY_REUSE_MS = 30_000;
 const SHARE_AUDIT_MAX_PENDING = 500;
 /** Throttle periodic heartbeat DB writes well below MACHINE_PRESENCE_STALENESS_MS (90s) and cron timeout (10m). */
 const HEARTBEAT_DB_WRITE_INTERVAL_MS = 30_000;
+/** Online route-lease TTL when an enterprise PresenceRouteStore is registered (matches MACHINE_PRESENCE_STALENESS_MS). */
+const PRESENCE_LEASE_TTL_MS = 90_000;
+/**
+ * Bounded compatibility DB heartbeat ceiling when PresenceRouteStore is registered:
+ * still skips ~90% of steady-state 30s PG writes (well past 90s staleness) while
+ * keeping durable PG status < 10m healthCheckCron timeout and healing any DB drift.
+ */
+const COMPAT_HEARTBEAT_DB_WRITE_INTERVAL_MS = 5 * 60_000;
 /** Long fallback interval for cross-pod capability sync checks on heartbeat when no operations are active. */
 const CAPABILITY_HEARTBEAT_FALLBACK_INTERVAL_MS = 60_000;
 /** Cache controlled-node hostId resolution within a connection generation before periodic fallback recheck. */
@@ -2535,6 +2552,18 @@ export class WsBridge {
   private lastHeartbeatDbCapabilitiesGeneration: number | null = null;
   private lastHeartbeatDbStatus: 'online' | 'offline' | null = null;
   private controlledNodeRuntimeArch: string | null = null;
+  private heartbeatDbStateSeq = 0;
+  private lastPresenceLeaseSuccessAt = 0;
+  private presenceLeaseOwnerSeq = 0;
+  private presenceLeaseInFlight = false;
+  private pendingPresenceLeaseUpdate: {
+    seq: number;
+    ws: WebSocket | null;
+    generation: number;
+    entry: PresenceRouteEntry;
+    waiters: Array<(err: unknown | null) => void>;
+  } | null = null;
+  private pendingPresenceLeaseDisconnect: (() => Promise<void>) | null = null;
 
   private resetHeartbeatDbPersistenceState(status: 'online' | 'offline' | null = null): void {
     this.lastHeartbeatDbWriteAt = 0;
@@ -2542,8 +2571,106 @@ export class WsBridge {
     this.lastHeartbeatDbGeneration = null;
     this.lastHeartbeatDbCapabilitiesGeneration = null;
     this.lastHeartbeatDbStatus = status;
+    this.heartbeatDbStateSeq += 1;
     if (status === 'offline' || status === null) {
       this.lastHeartbeatReceivedAt = 0;
+      this.lastPresenceLeaseSuccessAt = 0;
+    }
+  }
+
+  private isCurrentAuthenticatedDaemon(ws: WebSocket | null | undefined, connectionGeneration: number): boolean {
+    return Boolean(
+      ws
+      && this.daemonWs === ws
+      && this.daemonGeneration === connectionGeneration
+      && this.authenticated,
+    );
+  }
+
+  private async safePresenceOp(op: () => Promise<void> | void): Promise<void> {
+    await op();
+  }
+
+  private enqueuePresenceLeaseUpdate(
+    presenceStore: PresenceRouteStore,
+    seq: number,
+    ws: WebSocket | null,
+    connectionGeneration: number,
+    entry: PresenceRouteEntry,
+  ): Promise<unknown | null> {
+    if (this.presenceLeaseInFlight) {
+      return new Promise<unknown | null>((resolve) => {
+        if (this.pendingPresenceLeaseUpdate && this.pendingPresenceLeaseUpdate.seq === seq) {
+          this.pendingPresenceLeaseUpdate.entry = entry;
+          this.pendingPresenceLeaseUpdate.ws = ws;
+          this.pendingPresenceLeaseUpdate.generation = connectionGeneration;
+          this.pendingPresenceLeaseUpdate.waiters.push(resolve);
+          return;
+        }
+        if (this.pendingPresenceLeaseUpdate) {
+          const stale = this.pendingPresenceLeaseUpdate;
+          this.pendingPresenceLeaseUpdate = null;
+          for (const w of stale.waiters) w(new Error('connection_closed'));
+        }
+        this.pendingPresenceLeaseUpdate = {
+          seq,
+          ws,
+          generation: connectionGeneration,
+          entry,
+          waiters: [resolve],
+        };
+      });
+    }
+
+    this.presenceLeaseInFlight = true;
+    return this.safePresenceOp(() => presenceStore.recordLease(entry))
+      .then(() => null, (err) => err)
+      .finally(() => {
+        void this.drainPresenceLeaseQueue(presenceStore);
+      });
+  }
+
+  private enqueuePresenceDisconnectCleanup(
+    presenceStore: PresenceRouteStore,
+    task: () => Promise<void>,
+  ): void {
+    this.pendingPresenceLeaseDisconnect = task;
+    if (!this.presenceLeaseInFlight) {
+      this.presenceLeaseInFlight = true;
+      void this.drainPresenceLeaseQueue(presenceStore);
+    }
+  }
+
+  private async drainPresenceLeaseQueue(presenceStore: PresenceRouteStore): Promise<void> {
+    try {
+      while (this.pendingPresenceLeaseDisconnect || this.pendingPresenceLeaseUpdate) {
+        if (this.pendingPresenceLeaseDisconnect) {
+          const disconnectTask = this.pendingPresenceLeaseDisconnect;
+          this.pendingPresenceLeaseDisconnect = null;
+          await disconnectTask();
+          continue;
+        }
+        const next = this.pendingPresenceLeaseUpdate;
+        if (!next) continue;
+        this.pendingPresenceLeaseUpdate = null;
+        if (
+          next.seq !== this.presenceLeaseOwnerSeq
+          || !this.isCurrentAuthenticatedDaemon(next.ws, next.generation)
+        ) {
+          const closedErr = new Error('connection_closed');
+          for (const waiter of next.waiters) waiter(closedErr);
+          continue;
+        }
+        let leaseErr: unknown | null = null;
+        try {
+          await presenceStore.recordLease(next.entry);
+        } catch (err) {
+          leaseErr = err;
+        }
+        for (const waiter of next.waiters) waiter(leaseErr);
+      }
+    } finally {
+      this.presenceLeaseInFlight = false;
     }
   }
 
@@ -2552,14 +2679,17 @@ export class WsBridge {
     connectionGeneration: number,
     daemonVersion: string | null | undefined,
     options?: {
+      ws?: WebSocket;
       force?: boolean;
       clearDaemonVersion?: boolean;
       controlledTransitionAuthGeneration?: string | null;
       controlledCapabilities?: ControlledNodeCapability[];
       runtimeArch?: string | null;
       logLabel?: string;
+      preserveContinuousOnlineAt?: boolean;
     },
   ): Promise<boolean> {
+    const expectedWs = options?.ws ?? this.daemonWs;
     const normalizedVersion = typeof daemonVersion === 'string' && daemonVersion.trim()
       ? daemonVersion.trim()
       : null;
@@ -2572,15 +2702,169 @@ export class WsBridge {
     const runtimeArch = options?.runtimeArch !== undefined
       ? options.runtimeArch
       : (needsControlledCapabilitiesPersist ? this.controlledNodeRuntimeArch : undefined);
-    const isDue = force
+    const presenceStore = getPresenceRouteStore();
+    const leaseGapExceeded = Boolean(
+      presenceStore
+      && this.lastPresenceLeaseSuccessAt > 0
+      && (now - this.lastPresenceLeaseSuccessAt) >= PRESENCE_LEASE_TTL_MS,
+    );
+    const compatDbDue = Boolean(
+      presenceStore
+      && (now - this.lastHeartbeatDbWriteAt) >= COMPAT_HEARTBEAT_DB_WRITE_INTERVAL_MS,
+    );
+    const mustPersistDb = force
       || this.lastHeartbeatDbStatus !== 'online'
       || this.lastHeartbeatDbGeneration !== connectionGeneration
       || this.lastHeartbeatDbVersion !== normalizedVersion
       || this.lastHeartbeatDbWriteAt <= 0
       || needsControlledCapabilitiesPersist
-      || (now - this.lastHeartbeatDbWriteAt) >= HEARTBEAT_DB_WRITE_INTERVAL_MS;
-    if (!isDue) return Promise.resolve(true);
+      || options?.clearDaemonVersion === true
+      || options?.controlledTransitionAuthGeneration !== undefined
+      || leaseGapExceeded
+      || compatDbDue;
+    const periodicDbDue = (now - this.lastHeartbeatDbWriteAt) >= HEARTBEAT_DB_WRITE_INTERVAL_MS;
 
+    if (presenceStore) {
+      if (!this.isCurrentAuthenticatedDaemon(expectedWs, connectionGeneration)) {
+        return Promise.resolve(false);
+      }
+      const leaseSeq = this.presenceLeaseOwnerSeq;
+      const leaseEntry: PresenceRouteEntry = {
+        serverId: this.serverId,
+        ...(this.daemonControlledNodeId ? { nodeId: this.daemonControlledNodeId } : {}),
+        podId: getPodIdentity(),
+        generation: connectionGeneration,
+        status: 'online',
+        ttlMs: PRESENCE_LEASE_TTL_MS,
+        updatedAt: now,
+      };
+      if (mustPersistDb) {
+        void this.enqueuePresenceLeaseUpdate(
+          presenceStore,
+          leaseSeq,
+          expectedWs,
+          connectionGeneration,
+          leaseEntry,
+        ).then((err) => {
+          if (err === null && this.isCurrentAuthenticatedDaemon(expectedWs, connectionGeneration)) {
+            this.lastPresenceLeaseSuccessAt = Math.max(this.lastPresenceLeaseSuccessAt, leaseEntry.updatedAt);
+          } else if (err && this.isCurrentAuthenticatedDaemon(expectedWs, connectionGeneration)) {
+            logger.warn({ err, serverId: this.serverId }, 'PresenceRouteStore recordLease failed during heartbeat DB write');
+          }
+        });
+        const preserveContinuousOnlineAt = !force
+          && this.lastHeartbeatDbStatus === 'online'
+          && this.lastHeartbeatDbGeneration === connectionGeneration
+          && !leaseGapExceeded
+          && compatDbDue;
+        return this.persistHeartbeatToDb(
+          db,
+          connectionGeneration,
+          normalizedVersion,
+          now,
+          controlledCapabilities,
+          runtimeArch,
+          preserveContinuousOnlineAt
+            ? { ...(options ?? {}), preserveContinuousOnlineAt: true }
+            : options,
+        );
+      }
+      if (!periodicDbDue) {
+        void this.enqueuePresenceLeaseUpdate(
+          presenceStore,
+          leaseSeq,
+          expectedWs,
+          connectionGeneration,
+          leaseEntry,
+        ).then((err) => {
+          if (err === null && this.isCurrentAuthenticatedDaemon(expectedWs, connectionGeneration)) {
+            this.lastPresenceLeaseSuccessAt = Math.max(this.lastPresenceLeaseSuccessAt, leaseEntry.updatedAt);
+          } else if (err && this.isCurrentAuthenticatedDaemon(expectedWs, connectionGeneration)) {
+            logger.warn({ err, serverId: this.serverId }, 'PresenceRouteStore recordLease failed');
+          }
+        });
+        return Promise.resolve(true);
+      }
+      const capturedDbStateSeq = this.heartbeatDbStateSeq;
+      // Steady-state >= 30s heartbeat: refresh lease and skip steady-state PG write when lease succeeds;
+      // fall back to PG write ONLY if this exact WebSocket is still current AND no newer DB heartbeat write ran.
+      return this.enqueuePresenceLeaseUpdate(
+        presenceStore,
+        leaseSeq,
+        expectedWs,
+        connectionGeneration,
+        leaseEntry,
+      ).then((leaseErr) => {
+        if (!this.isCurrentAuthenticatedDaemon(expectedWs, connectionGeneration)) {
+          return false;
+        }
+        if (leaseErr === null) {
+          this.lastPresenceLeaseSuccessAt = Math.max(this.lastPresenceLeaseSuccessAt, leaseEntry.updatedAt);
+          return true;
+        }
+        // If a newer heartbeat (e.g. a daemon_version bump) already wrote DB on this socket,
+        // never let the stale snapshot overwrite the newer DB state.
+        if (this.heartbeatDbStateSeq !== capturedDbStateSeq) {
+          return true;
+        }
+        logger.warn(
+          { err: leaseErr, serverId: this.serverId },
+          'PresenceRouteStore recordLease failed; falling back to heartbeat DB write',
+        );
+        const preserveContinuousOnlineAt = !force
+          && this.lastHeartbeatDbStatus === 'online'
+          && this.lastHeartbeatDbGeneration === connectionGeneration
+          && !leaseGapExceeded
+          && compatDbDue;
+        return this.persistHeartbeatToDb(
+          db,
+          connectionGeneration,
+          normalizedVersion,
+          now,
+          controlledCapabilities,
+          runtimeArch,
+          preserveContinuousOnlineAt
+            ? { ...(options ?? {}), preserveContinuousOnlineAt: true }
+            : options,
+        );
+      });
+    }
+
+    if (!mustPersistDb && !periodicDbDue) return Promise.resolve(true);
+
+    return this.persistHeartbeatToDb(
+      db,
+      connectionGeneration,
+      normalizedVersion,
+      now,
+      controlledCapabilities,
+      runtimeArch,
+      options,
+    );
+  }
+
+  private persistHeartbeatToDb(
+    db: Database,
+    connectionGeneration: number,
+    normalizedVersion: string | null,
+    now: number,
+    controlledCapabilities: ControlledNodeCapability[] | undefined,
+    runtimeArch: string | null | undefined,
+    options?: {
+      ws?: WebSocket;
+      force?: boolean;
+      clearDaemonVersion?: boolean;
+      controlledTransitionAuthGeneration?: string | null;
+      controlledCapabilities?: ControlledNodeCapability[];
+      runtimeArch?: string | null;
+      logLabel?: string;
+      preserveContinuousOnlineAt?: boolean;
+    },
+  ): Promise<boolean> {
+    if (options?.ws && !this.isCurrentAuthenticatedDaemon(options.ws, connectionGeneration)) {
+      return Promise.resolve(false);
+    }
+    this.heartbeatDbStateSeq += 1;
     const prevWriteAt = this.lastHeartbeatDbWriteAt;
     const prevVersion = this.lastHeartbeatDbVersion;
     const prevGeneration = this.lastHeartbeatDbGeneration;
@@ -2610,14 +2894,14 @@ export class WsBridge {
       }
     };
 
-    const heartbeatOptions = options?.clearDaemonVersion || options?.controlledTransitionAuthGeneration !== undefined
-      ? {
-          ...(options.clearDaemonVersion ? { clearDaemonVersion: true } : {}),
-          ...(options.controlledTransitionAuthGeneration !== undefined
-            ? { controlledTransitionAuthGeneration: options.controlledTransitionAuthGeneration }
-            : {}),
-        }
-      : undefined;
+    const heartbeatOptions = {
+      ...(options?.clearDaemonVersion ? { clearDaemonVersion: true } : {}),
+      ...(options?.controlledTransitionAuthGeneration !== undefined
+        ? { controlledTransitionAuthGeneration: options.controlledTransitionAuthGeneration }
+        : {}),
+      ...(options?.preserveContinuousOnlineAt ? { preserveContinuousOnlineAt: true } : {}),
+      heartbeatAtMs: now,
+    };
 
     const writePromise = updateServerHeartbeat(
       db,
@@ -2813,11 +3097,12 @@ export class WsBridge {
       hbVersion,
       pendingTransitionSync
         ? {
+            ws,
             force: true,
             clearDaemonVersion: true,
             controlledTransitionAuthGeneration: retryAuthGeneration,
           }
-        : undefined,
+        : { ws },
     );
     if (winTransitionScope) {
       void heartbeatPersist.then(async (persistedOk) => {
@@ -7388,6 +7673,7 @@ export class WsBridge {
           winTransitionAuthGenerationToken = !needsTransition ? this.controlledNodeTransitionAuthGenToken : null;
         }
         const authHeartbeatPersist = this.persistHeartbeatIfDue(db, connectionGeneration, this.daemonVersion, {
+          ws,
           force: true,
           clearDaemonVersion: winTransitionAuthScope,
           ...(winTransitionAuthScope ? { controlledTransitionAuthGeneration: winTransitionAuthGenerationToken } : {}),
@@ -8186,7 +8472,7 @@ export class WsBridge {
           ? msg.daemonVersion
           : this.daemonVersion;
         if (typeof heartbeatDaemonVersion === 'string') this.daemonVersion = heartbeatDaemonVersion;
-        void this.persistHeartbeatIfDue(db, connectionGeneration, heartbeatDaemonVersion);
+        void this.persistHeartbeatIfDue(db, connectionGeneration, heartbeatDaemonVersion, { ws });
         // Ack heartbeat so daemon watchdog doesn't consider the connection dead
         try { ws.send(JSON.stringify(heartbeatAckWithClock(msg))); } catch { /* ignore */ }
         void this.refreshCapabilitySyncOnHeartbeat(db, ws, connectionGeneration).catch((error: unknown) => {
@@ -8401,6 +8687,7 @@ export class WsBridge {
         this.controlledNodeRuntimeArch = null;
         this.daemonControlledOs = null;
         this.daemonControlledArch = null;
+        const disconnectedControlledNodeId = this.daemonControlledNodeId;
         this.daemonControlledNodeId = null;
         this.controlledNodeArtifactAvailable = true;
         this.controlledNodeArtifactUnavailableReason = null;
@@ -8445,6 +8732,38 @@ export class WsBridge {
               logger.warn({ err, serverId: this.serverId }, 'Global task server offline notify failed'),
             );
           }
+        }
+        this.presenceLeaseOwnerSeq += 1;
+        if (this.pendingPresenceLeaseUpdate) {
+          const pending = this.pendingPresenceLeaseUpdate;
+          this.pendingPresenceLeaseUpdate = null;
+          const closedErr = new Error('connection_closed');
+          for (const waiter of pending.waiters) waiter(closedErr);
+        }
+        const closeSeq = this.presenceLeaseOwnerSeq;
+        const presenceStore = getPresenceRouteStore();
+        if (presenceStore) {
+          this.enqueuePresenceDisconnectCleanup(presenceStore, async () => {
+            try {
+              await this.safePresenceOp(async () => {
+                if (presenceStore.clearLease) {
+                  await presenceStore.clearLease(this.serverId, getPodIdentity(), connectionGeneration);
+                } else if (!isRebalanceClose && this.presenceLeaseOwnerSeq === closeSeq) {
+                  await presenceStore.recordLease({
+                    serverId: this.serverId,
+                    ...(disconnectedControlledNodeId ? { nodeId: disconnectedControlledNodeId } : {}),
+                    podId: getPodIdentity(),
+                    generation: connectionGeneration,
+                    status: 'offline',
+                    ttlMs: PRESENCE_LEASE_TTL_MS,
+                    updatedAt: Date.now(),
+                  });
+                }
+              });
+            } catch (err) {
+              logger.warn({ err, serverId: this.serverId }, 'PresenceRouteStore disconnect lease cleanup failed');
+            }
+          });
         }
 
         // ── Ack reliability: start grace window, don't yet announce offline ──

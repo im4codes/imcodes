@@ -19,7 +19,11 @@ import {
   assertEnterpriseSchemaCompat,
   assertEnterpriseSchemaGuardInTx,
   checkEnterpriseSchemaAtStartup,
+  getClusterPubSubBus,
+  getDistributedRateLimiter,
+  getEphemeralTokenStore,
   getLoadedEnterpriseServerPlugin,
+  getPresenceRouteStore,
   isEnterpriseDrainRequested,
   loadEnterpriseServerPlugin,
   markEnterpriseDrainRequested,
@@ -427,5 +431,65 @@ describe('enterprise migration helpers & host loader', () => {
     expect(rolledBack).toBe(true);
     expect(sessionLockReleased).toBe(true);
     expect(ENTERPRISE_SCHEMA_LOCK_CONTENTION_CODE).toBe('enterprise_schema_migration_in_progress');
+  });
+
+  it('exposes cluster extension accessors cleanly when unconfigured or loaded, and rejects malformed hook shapes', async () => {
+    expect(getClusterPubSubBus()).toBeNull();
+    expect(getPresenceRouteStore()).toBeNull();
+    expect(getDistributedRateLimiter()).toBeNull();
+    expect(getEphemeralTokenStore()).toBeNull();
+
+    const pluginDir = createTempDir('imcodes-ee-cluster-hooks-');
+    cleanupDirs.push(pluginDir);
+
+    const validFile = join(pluginDir, 'valid-cluster.mjs');
+    writeFileSync(
+      validFile,
+      `export function createEnterprisePlugin() {
+        return {
+          name: 'test-cluster-ee',
+          schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 1 },
+          clusterPubSubBus: { publish: async () => {}, subscribe: async () => () => {} },
+          presenceRouteStore: { recordLease: async () => {}, getRoute: async () => null, clearLease: async () => {} },
+          distributedRateLimiter: { checkWindow: async () => true, consumeJtiOnce: async () => true },
+          ephemeralTokenStore: { put: async () => {}, get: async () => null, consumeOnce: async () => null, delete: async () => {} },
+          registerRoutes() {},
+        };
+      }\n`,
+    );
+    const loaded = await loadEnterpriseServerPlugin(validFile);
+    expect(loaded).not.toBeNull();
+    expect(getClusterPubSubBus()).toBe(loaded!.clusterPubSubBus);
+    expect(getPresenceRouteStore()).toBe(loaded!.presenceRouteStore);
+    expect(getDistributedRateLimiter()).toBe(loaded!.distributedRateLimiter);
+    expect(getEphemeralTokenStore()).toBe(loaded!.ephemeralTokenStore);
+
+    const badPubSubFile = join(pluginDir, 'bad-pubsub.mjs');
+    writeFileSync(
+      badPubSubFile,
+      `export function createEnterprisePlugin() {
+        return {
+          name: 'bad-pubsub',
+          schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 1 },
+          clusterPubSubBus: { publish: async () => {} },
+          registerRoutes() {},
+        };
+      }\n`,
+    );
+    await expect(loadEnterpriseServerPlugin(badPubSubFile)).rejects.toThrow(/clusterPubSubBus\.subscribe/);
+
+    const badTokenStoreFile = join(pluginDir, 'bad-token-store.mjs');
+    writeFileSync(
+      badTokenStoreFile,
+      `export function createEnterprisePlugin() {
+        return {
+          name: 'bad-token-store',
+          schemaCompat: { minRequiredEeMigration: 0, maxSupportedEeMigration: 1 },
+          ephemeralTokenStore: { put: async () => {}, get: async () => null, delete: async () => {} },
+          registerRoutes() {},
+        };
+      }\n`,
+    );
+    await expect(loadEnterpriseServerPlugin(badTokenStoreFile)).rejects.toThrow(/ephemeralTokenStore\.consumeOnce/);
   });
 });
