@@ -970,6 +970,8 @@ var brandProductFAQURL = '';
 		var lastAutoFitAvailW = 0;
 		var lastAutoFitSource = null;
 		var lastAutoFitPageW = 0;
+		var autoFitRefZoom = null;
+		var autoFitZoomStep = null;
 
 		var clampZoomValue = function(mapObj, z) {
 			var minZ = 1;
@@ -1182,10 +1184,50 @@ var brandProductFAQURL = '';
 
 			var rawRatio = ratio;
 			var currentMapZoom = typeof mapObj.getZoom === 'function' ? Number(mapObj.getZoom()) : NaN;
+			if (!isFinite(currentMapZoom)) {
+				try {
+					var zProbe = Number(appObj.activeDocument.getScaleZoom(1));
+					if (isFinite(zProbe)) currentMapZoom = zProbe;
+				} catch (e) {}
+			}
 			var currentFactor = (typeof mapObj.zoomToFactor === 'function' && isFinite(currentMapZoom))
 				? Number(mapObj.zoomToFactor(currentMapZoom))
-				: null;
-			var hasFactor = currentFactor !== null && isFinite(currentFactor) && currentFactor > 0;
+				: NaN;
+			var hasFactor = isFinite(currentFactor) && currentFactor > 0;
+			if (!hasFactor) {
+				try {
+					if (autoFitZoomStep === null) {
+						var z1 = Number(appObj.activeDocument.getScaleZoom(1));
+						var z2 = Number(appObj.activeDocument.getScaleZoom(2));
+						if (isFinite(z1) && isFinite(z2) && z2 - z1 > 1e-6) {
+							autoFitZoomStep = z2 - z1;
+						}
+					}
+					if (autoFitRefZoom !== null && isFinite(currentMapZoom) && autoFitZoomStep !== null) {
+						currentFactor = Math.pow(2, (currentMapZoom - autoFitRefZoom) / autoFitZoomStep);
+						hasFactor = isFinite(currentFactor) && currentFactor > 0;
+					} else {
+						var uiZoomInfo = captureCollaboraZoom(getDocLayer());
+						if (isValidZoomPercent(uiZoomInfo.zoomPercent)) {
+							currentFactor = uiZoomInfo.zoomPercent / 100;
+							hasFactor = true;
+							if (isFinite(currentMapZoom) && autoFitZoomStep !== null) {
+								autoFitRefZoom = currentMapZoom - (Math.log(currentFactor) / Math.LN2) * autoFitZoomStep;
+							}
+						} else if (isFinite(currentMapZoom) && autoFitZoomStep !== null) {
+							autoFitRefZoom = (
+								availCssW > 0
+								&& availCssW <= 540
+								&& currentMapZoom <= 7
+								&& rawRatio >= 0.88
+								&& rawRatio <= 1.08
+							) ? 10 : currentMapZoom;
+							currentFactor = Math.pow(2, (currentMapZoom - autoFitRefZoom) / autoFitZoomStep);
+							hasFactor = isFinite(currentFactor) && currentFactor > 0;
+						}
+					}
+				} catch (e) {}
+			}
 			var fullPageScale = hasFactor ? (currentFactor * rawRatio) : rawRatio;
 			var effectiveRatio = rawRatio;
 			var contentZoomed = false;

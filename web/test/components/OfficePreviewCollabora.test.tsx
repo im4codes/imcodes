@@ -1460,6 +1460,8 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
       deferInitialTimers?: boolean;
       throwOnScrollLeft?: boolean;
       omitContainer?: boolean;
+      omitZoomToFactor?: boolean;
+      uiZoomLabel?: string;
     }) => {
       const dpr = opts.dpr ?? 3;
       let innerWidth = opts.innerWidth;
@@ -1517,7 +1519,11 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
         document: {
           referrer: 'https://im.example.com/',
           getElementById: (id: string) => (!opts.omitContainer && id === 'document-container' ? docContainer : null),
-          querySelector: () => null,
+          querySelector: (sel: string) => (
+            opts.uiZoomLabel && sel.includes('#zoom-input')
+              ? { value: opts.uiZoomLabel, textContent: opts.uiZoomLabel }
+              : null
+          ),
           querySelectorAll: () => [],
           addEventListener: () => {},
           documentElement: { classList: { add: () => {}, remove: () => {} } },
@@ -1573,7 +1579,7 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
             getMaxZoom: () => 18,
             getDocType: () => opts.docType ?? 'text',
             getZoom: () => currentZoom,
-            zoomToFactor,
+            ...(opts.omitZoomToFactor ? {} : { zoomToFactor }),
             setZoom: (z: number) => {
               currentZoom = z;
             },
@@ -1722,6 +1728,29 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     delayedUser.setUserScrollLeft(75);
     delayedUser.flushTimers();
     expect(delayedUser.getScrollLeft()).toBe(75);
+
+    // 7. Fallback path when map.zoomToFactor is unavailable:
+    //    (a) Starting from zoom=10 (100%), zoom converges to ~70.8% and repeat resize / rotation does NOT re-shrink to ~51%
+    const noZtf10 = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 10, omitZoomToFactor: true });
+    expect(noZtf10.getFactor()).toBeCloseTo(p390.getFactor(), 2);
+    expect(noZtf10.getScrollLeft()).toBe(noZtf10.getExpectedCenter());
+    noZtf10.setViewport(390, 844);
+    expect(noZtf10.getFactor()).toBeCloseTo(p390.getFactor(), 2);
+    noZtf10.setViewport(844, 390);
+    expect(noZtf10.getFactor()).toBeGreaterThan(0.95);
+    noZtf10.setViewport(390, 844);
+    expect(noZtf10.getFactor()).toBeCloseTo(p390.getFactor(), 2);
+
+    //    (b) Starting from zoom=6 (~48% after Collabora _fitWidthZoom) WITHOUT zoomToFactor recovers to readable ~70.8% and stays stable on repeat resize
+    const noZtf6 = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 6, omitZoomToFactor: true });
+    expect(noZtf6.getFactor()).toBeCloseTo(p390.getFactor(), 2);
+    expect(noZtf6.getScrollLeft()).toBe(noZtf6.getExpectedCenter());
+    noZtf6.setViewport(390, 844);
+    expect(noZtf6.getFactor()).toBeCloseTo(p390.getFactor(), 2);
+
+    //    (c) Starting at ~72% (UI caption "72%") WITHOUT zoomToFactor stays at ~71% instead of double-shrinking to ~51%
+    const noZtf72 = runContentZoomWriter({ innerWidth: 390, dpr: 3, initialZoom: 8.2, omitZoomToFactor: true, uiZoomLabel: '72%' });
+    expect(noZtf72.getFactor()).toBeCloseTo(p390.getFactor(), 2);
   });
 
   it('appends valid native clientOrigin to config requests, accepts native postMessage origins in branding-custom.js, and removes 420px/480px minHeight in compact landscape', async () => {
