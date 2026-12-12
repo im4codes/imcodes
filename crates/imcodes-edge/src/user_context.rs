@@ -674,7 +674,7 @@ pub struct UnixRuntimeEnvPlan {
 /// (`target_user = None`, including root-only / systemd user services) Unix spawns.
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-pub fn resolve_unix_runtime_env_and_cwd_with(
+fn resolve_unix_runtime_env_and_cwd_inner(
     is_root: bool,
     target_user: Option<&UnixTargetUser>,
     effective_user: &UnixCurrentUser,
@@ -688,12 +688,13 @@ pub fn resolve_unix_runtime_env_and_cwd_with(
     existing_xdg_runtime_dir: Option<&str>,
     is_macos: bool,
     dir_exists: impl Fn(&str) -> bool,
+    target_cwd_resolver: impl Fn(Option<String>, &UnixTargetUser) -> Result<String, (&'static str, String)>,
 ) -> Result<UnixRuntimeEnvPlan, (&'static str, String)> {
     let mut env = Vec::with_capacity(5);
     let mut env_remove = Vec::new();
 
     if let Some(user) = target_user {
-        let cwd = resolve_target_user_cwd(explicit_cwd.map(str::to_string), user)?;
+        let cwd = target_cwd_resolver(explicit_cwd.map(str::to_string), user)?;
         let path = build_unix_baseline_path(existing_path, Some(&user.home_dir), is_macos);
         env.push(("HOME", user.home_dir.clone()));
         env.push(("USER", user.username.clone()));
@@ -796,6 +797,95 @@ pub fn resolve_unix_runtime_env_and_cwd_with(
     })
 }
 
+/// Computes Unix runtime environment and working directory using real filesystem checks
+/// (including `unix_path_allows_enter` permission checks for privilege-dropped target users).
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_unix_runtime_env_and_cwd(
+    is_root: bool,
+    target_user: Option<&UnixTargetUser>,
+    effective_user: &UnixCurrentUser,
+    explicit_cwd: Option<&str>,
+    shell_executable: &str,
+    existing_path: Option<&str>,
+    existing_home: Option<&str>,
+    existing_user: Option<&str>,
+    existing_logname: Option<&str>,
+    existing_shell: Option<&str>,
+    existing_xdg_runtime_dir: Option<&str>,
+    is_macos: bool,
+) -> Result<UnixRuntimeEnvPlan, (&'static str, String)> {
+    resolve_unix_runtime_env_and_cwd_inner(
+        is_root,
+        target_user,
+        effective_user,
+        explicit_cwd,
+        shell_executable,
+        existing_path,
+        existing_home,
+        existing_user,
+        existing_logname,
+        existing_shell,
+        existing_xdg_runtime_dir,
+        is_macos,
+        |d| Path::new(d).is_dir(),
+        resolve_target_user_cwd,
+    )
+}
+
+/// Pure testable variant of `resolve_unix_runtime_env_and_cwd` honoring the injected `dir_exists`
+/// predicate for both privilege-dropped (`target_user = Some`) and non-dropped (`None`) spawns.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn resolve_unix_runtime_env_and_cwd_with(
+    is_root: bool,
+    target_user: Option<&UnixTargetUser>,
+    effective_user: &UnixCurrentUser,
+    explicit_cwd: Option<&str>,
+    shell_executable: &str,
+    existing_path: Option<&str>,
+    existing_home: Option<&str>,
+    existing_user: Option<&str>,
+    existing_logname: Option<&str>,
+    existing_shell: Option<&str>,
+    existing_xdg_runtime_dir: Option<&str>,
+    is_macos: bool,
+    dir_exists: impl Fn(&str) -> bool,
+) -> Result<UnixRuntimeEnvPlan, (&'static str, String)> {
+    resolve_unix_runtime_env_and_cwd_inner(
+        is_root,
+        target_user,
+        effective_user,
+        explicit_cwd,
+        shell_executable,
+        existing_path,
+        existing_home,
+        existing_user,
+        existing_logname,
+        existing_shell,
+        existing_xdg_runtime_dir,
+        is_macos,
+        &dir_exists,
+        |explicit, user| match explicit {
+            Some(dir) => Ok(dir),
+            None => {
+                let trimmed = user.home_dir.trim();
+                if trimmed.is_empty() || !dir_exists(trimmed) {
+                    Err((
+                        "spawn_failed",
+                        format!(
+                            "bound user home directory '{}' is missing or inaccessible",
+                            user.home_dir
+                        ),
+                    ))
+                } else {
+                    Ok(trimmed.to_string())
+                }
+            }
+        },
+    )
+}
+
 /// Checks whether a login shell path from `/etc/passwd` represents a non-login / disabled shell.
 pub fn is_nologin_shell(shell: &str) -> bool {
     let trimmed = shell.trim();
@@ -844,6 +934,7 @@ pub fn select_unambiguous_linux_user_from_passwd(
         };
         let home_trimmed = home.trim();
         if home_trimmed.is_empty()
+            || !home_trimmed.starts_with('/')
             || home_trimmed == "/"
             || home_trimmed == "/nonexistent"
             || home_trimmed.starts_with("/var/")
@@ -852,7 +943,8 @@ pub fn select_unambiguous_linux_user_from_passwd(
         {
             continue;
         }
-        if is_nologin_shell(shell) || !Path::new(shell.trim()).is_absolute() {
+        let shell_trimmed = shell.trim();
+        if is_nologin_shell(shell_trimmed) || !shell_trimmed.starts_with('/') {
             continue;
         }
         if !matches.contains(&valid_name) {
@@ -2163,6 +2255,28 @@ bob:x:1001:1001::/home/bob:/bin/zsh
             select_unambiguous_linux_user_from_passwd(multi_user, |_| true),
             None
         );
+
+        let relative_shell = "k:x:1000:1000:K:/home/k:bin/bash\n";
+        assert_eq!(
+            select_unambiguous_linux_user_from_passwd(relative_shell, |_| true),
+            None
+        );
+
+        let nologin_shells = "\
+a:x:1000:1000::/home/a:/usr/sbin/nologin
+b:x:1001:1001::/home/b:/bin/false
+c:x:1002:1002::/home/c:/bin/sync
+";
+        assert_eq!(
+            select_unambiguous_linux_user_from_passwd(nologin_shells, |_| true),
+            None
+        );
+
+        let zsh_user = "k:x:1000:1000:K:/home/k:/usr/bin/zsh\n";
+        assert_eq!(
+            select_unambiguous_linux_user_from_passwd(zsh_user, |h| h == "/home/k"),
+            Some("k".to_string())
+        );
     }
 
     #[test]
@@ -2274,6 +2388,53 @@ bob:x:1001:1001::/home/bob:/bin/zsh
         assert!(non_root_plan.env.contains(&("USER", "alice".to_string())));
         assert!(non_root_plan.env.contains(&("LOGNAME", "alice".to_string())));
         assert!(non_root_plan.env.contains(&("SHELL", "/bin/zsh".to_string())));
+
+        // Privilege-dropped target_user honors injected dir_exists without touching real FS.
+        let target = UnixTargetUser {
+            username: "testuser".to_string(),
+            uid: 1002,
+            gid: 1002,
+            supplementary_gids: vec![1002],
+            home_dir: "/nonexistent_synthetic_home/testuser".to_string(),
+            login_shell: "/bin/bash".to_string(),
+        };
+        let target_plan = resolve_unix_runtime_env_and_cwd_with(
+            true,
+            Some(&target),
+            &current,
+            None,
+            "/bin/bash",
+            Some("/usr/bin:/bin"),
+            None,
+            None,
+            None,
+            None,
+            Some("/run/user/0"),
+            false,
+            |d| d == "/nonexistent_synthetic_home/testuser",
+        )
+        .unwrap();
+        assert_eq!(
+            target_plan.cwd.as_deref(),
+            Some("/nonexistent_synthetic_home/testuser")
+        );
+        let missing_err = resolve_unix_runtime_env_and_cwd_with(
+            true,
+            Some(&target),
+            &current,
+            None,
+            "/bin/bash",
+            Some("/usr/bin:/bin"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            |_| false,
+        )
+        .unwrap_err();
+        assert_eq!(missing_err.0, "spawn_failed");
     }
 
     #[cfg(unix)]

@@ -1306,7 +1306,7 @@ fn build_shell_command_with_user(
         let env_logname = std::env::var("LOGNAME").ok();
         let env_shell = std::env::var("SHELL").ok();
         let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-        let runtime_plan = crate::user_context::resolve_unix_runtime_env_and_cwd_with(
+        let runtime_plan = crate::user_context::resolve_unix_runtime_env_and_cwd(
             is_root,
             target_user.as_ref(),
             &effective_user,
@@ -1319,7 +1319,6 @@ fn build_shell_command_with_user(
             env_shell.as_deref(),
             env_xdg.as_deref(),
             cfg!(target_os = "macos"),
-            |d| Path::new(d).is_dir(),
         )
         .map_err(|(code, msg)| format!("{code}:{msg}"))?;
         let mut extra_scope_args: Vec<String> = match (scope, scope_unit) {
@@ -3179,22 +3178,22 @@ mod tests {
         assert!(!direct_args.iter().any(|a| a == "-i"));
 
         let target_user = crate::user_context::UnixTargetUser {
-            username: "k".to_string(),
+            username: "testuser".to_string(),
             uid: 1000,
             gid: 1000,
             supplementary_gids: vec![1000],
-            home_dir: "/home/k".to_string(),
+            home_dir: "/home/testuser".to_string(),
             login_shell: "/bin/bash".to_string(),
         };
         let (scope_args, delegated) =
-            build_unix_exec_scope_args(Some(&target_user), Some("/home/k"), Some(&sys));
+            build_unix_exec_scope_args(Some(&target_user), Some("/home/testuser"), Some(&sys));
         assert!(delegated);
         assert_eq!(
             scope_args,
-            vec!["--uid=k", "--gid=1000", "--working-directory=/home/k"]
+            vec!["--uid=testuser", "--gid=1000", "--working-directory=/home/testuser"]
         );
-        let worker_with_user = MachineExecWorker::with_bound_user(Some("k".to_string()));
-        assert_eq!(worker_with_user.bound_user.as_deref(), Some("k"));
+        let worker_with_user = MachineExecWorker::with_bound_user(Some("testuser".to_string()));
+        assert_eq!(worker_with_user.bound_user.as_deref(), Some("testuser"));
 
         // Delegated priv-drop (root systemd-run) isolates parent wrapper env from child user env.
         let eff_root = crate::user_context::UnixCurrentUser {
@@ -3217,7 +3216,7 @@ mod tests {
             None,
             Some("/run/user/0"),
             false,
-            |d| d == "/home/k",
+            |d| d == "/home/testuser",
         )
         .unwrap();
         let mut full_scope_args = crate::service::exec_scope_extra_args("imcodes-exec-k1.scope");
@@ -3260,11 +3259,11 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(delegated_args.contains(&crate::user_context::trusted_unix_env_bin().to_string()));
-        assert!(delegated_args.iter().any(|a| a == "HOME=/home/k"));
-        assert!(delegated_args.iter().any(|a| a == "USER=k"));
+        assert!(delegated_args.iter().any(|a| a == "HOME=/home/testuser"));
+        assert!(delegated_args.iter().any(|a| a == "USER=testuser"));
         assert!(delegated_args
             .iter()
-            .any(|a| a.starts_with("PATH=/home/k/.local/bin:")));
+            .any(|a| a.starts_with("PATH=/home/testuser/.local/bin:")));
         assert!(delegated_args.windows(3).any(|w| {
             w == [
                 crate::user_context::trusted_unix_shell_path("bash"),

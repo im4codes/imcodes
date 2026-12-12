@@ -3272,7 +3272,7 @@ fn is_valid_shell_hint(shell: &str) -> bool {
 #[cfg(unix)]
 use crate::user_context::{
     current_unix_user_info, is_nologin_shell, lookup_unix_user, resolve_bound_user_for_spawn_with,
-    resolve_target_user_cwd, resolve_unix_runtime_env_and_cwd_with, resolve_user_home_dir,
+    resolve_target_user_cwd, resolve_unix_runtime_env_and_cwd, resolve_user_home_dir,
     validate_non_root_target_uid, UnixCurrentUser, UnixTargetUser,
 };
 
@@ -3920,7 +3920,7 @@ mod platform_pty {
         let env_logname = std::env::var("LOGNAME").ok();
         let env_shell = std::env::var("SHELL").ok();
         let env_xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-        let runtime_plan = super::resolve_unix_runtime_env_and_cwd_with(
+        let runtime_plan = super::resolve_unix_runtime_env_and_cwd(
             is_root,
             shell.target_user.as_ref(),
             &effective_user,
@@ -3933,7 +3933,6 @@ mod platform_pty {
             env_shell.as_deref(),
             env_xdg.as_deref(),
             cfg!(target_os = "macos"),
-            |d| std::path::Path::new(d).is_dir(),
         )?;
 
         let resolved_target_cwd = if shell.target_user.is_some() {
@@ -7178,11 +7177,11 @@ mod tests {
         });
     }
 
-    // The Windows shell may echo more text than sh. Keep the replay snapshot
-    // deliverable at zero congestion, and saturate the same total limit below
-    // to exercise the actual backpressure failure rather than an oversized frame.
+    // Keep each single snapshot chunk (up to SNAPSHOT_CHUNK_RAW_BYTES base64 + 96 byte charge)
+    // deliverable at zero congestion across Unix/macOS/Windows shells, while saturating
+    // total_limit below to exercise the real backpressure failure rather than an oversized frame.
     fn resumable_pressure_limits() -> (usize, usize) {
-        if cfg!(windows) { (16 * 1024, 32 * 1024) } else { (512, 1024) }
+        (32 * 1024, 64 * 1024)
     }
 
     async fn recv_resumable_snapshot(
@@ -7704,8 +7703,17 @@ mod tests {
         assert_eq!(bp_err["code"], "output_backpressure");
         assert_eq!(mgr.active_count().await, 1, "PTY must stay alive after replay backpressure");
 
-        // Drain any frames already queued and clear congestion -> subsequent attach must recover cleanly
+        // Wait for the failed attach's replay worker to unwind, drain any queued frames/errors,
+        // and clear congestion -> subsequent attach must recover cleanly.
+        tokio::time::timeout(resumable_io_timeout(), async {
+            while mgr.active_replay_workers_for_test() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("backpressure replay worker must unwind before recovery attach");
         while pty2_rx.try_recv().is_ok() {}
+        while ctrl2_rx.try_recv().is_ok() {}
         ws_buf2.store(0, Ordering::Release);
         mgr.notify_ws_flushed();
 
