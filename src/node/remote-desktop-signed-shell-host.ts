@@ -138,11 +138,10 @@ export function createRemoteDesktopSignedShellLauncher(
         trustedSignerSha256,
       );
       const authentic = current
-        ? (current.manifest.signerSha256 === trustedSignerSha256
-          ? await verifySigners([current.executablePath], trustedSignerSha256)
-          : await verifySigners([current.executablePath], trustedSignerSha256, undefined, {
-              expectedManifestSignerSha256: current.manifest.signerSha256,
-            }))
+        ? await verifySigners([current.executablePath], trustedSignerSha256, undefined, {
+            expectedManifestSignerSha256: current.manifest.signerSha256,
+            ...(current.manifest.signerIdentity ? { expectedManifestSignerIdentity: current.manifest.signerIdentity } : {}),
+          })
         : false;
       if (!current || !authentic) {
         throw new Error('remote_desktop_account_shell_authenticity_failed');

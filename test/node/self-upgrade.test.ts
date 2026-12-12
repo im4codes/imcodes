@@ -1802,6 +1802,8 @@ describe('controlled-node self-upgrade', () => {
     expect(script).toContain(AZURE_ARTIFACT_SIGNING_ROOT_SHA256);
     expect(script).toContain(AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
     expect(script).toContain('$srcMainSignerSha256');
+    expect(script).toContain('$declaredWorkerSigner = [string]$workerManifest.authenticodeSignerSha256');
+    expect(script).toContain('Test-ImcodesTrustedReleaseSigner $workerSignature $trustedReleaseSigner $declaredWorkerSigner $declaredWorkerIdentity');
     expect(script).toContain("Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Security\\Microsoft.PowerShell.Security.psd1'");
     expect(script).toContain('Import-Module -Name $securityModulePath -ErrorAction Stop');
     expect(script).toContain("Join-Path $PSHOME 'Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1'");
@@ -3785,8 +3787,64 @@ describe('controlled-node download request and chunk-idle timeouts', () => {
       expect.arrayContaining([expect.stringContaining(REMOTE_DESKTOP_WORKER_FILENAME)]),
       legacyAnchor,
       undefined,
-      { expectedManifestSignerSha256: [azureLeaf, azureLeaf, azureLeaf] },
+      {
+        expectedManifestSignerSha256: [azureLeaf, azureLeaf, azureLeaf],
+        expectedManifestSignerIdentity: [
+          AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+          AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+          AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+        ],
+      },
     );
+
+    // Even when manifest declares the legacy anchor, verifyWindowsSigners still receives explicit per-file leaf bindings.
+    const rootLegacy = await mkdtemp(join(tmpdir(), 'imcodes-win-rd-legacy-bind-'));
+    dirs.push(rootLegacy);
+    await seedInstalledWorker(rootLegacy, '2026.12.1');
+    const verifyLegacySigners = vi.fn(async () => true);
+    const legacyUpdated = await refreshControlledNodeRemoteDesktopWorker({
+      credential,
+      platform: 'win32',
+      arch: 'x64',
+      root: rootLegacy,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: verifyLegacySigners as never,
+      extractVirtualDisplay: async () => {},
+      downloadWindowsWorker: makeStageDownloader(legacyAnchor) as never,
+    });
+    expect(legacyUpdated).toMatchObject({ updated: true, targetVersion: '2026.12.2' });
+    expect(verifyLegacySigners).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.stringContaining(REMOTE_DESKTOP_WORKER_FILENAME)]),
+      legacyAnchor,
+      undefined,
+      { expectedManifestSignerSha256: [legacyAnchor, legacyAnchor, legacyAnchor] },
+    );
+
+    // Dev/source build with empty compiled anchor (trustedWindowsSignerSha256 omitted) MUST reject both Azure and legacy
+    // sidecars even when the already-installed worker manifest contains a valid 64-hex authenticodeSignerSha256.
+    const rootUncompiledDev = await mkdtemp(join(tmpdir(), 'imcodes-win-rd-uncompiled-dev-'));
+    dirs.push(rootUncompiledDev);
+    await seedInstalledWorker(rootUncompiledDev, '2026.12.1');
+    const uncompiledAzureBlocked = await refreshControlledNodeRemoteDesktopWorker({
+      credential,
+      platform: 'win32',
+      arch: 'x64',
+      root: rootUncompiledDev,
+      verifyWindowsSigners: vi.fn(async () => true) as never,
+      extractVirtualDisplay: async () => {},
+      downloadWindowsWorker: makeStageDownloader(azureLeaf, AZURE_ARTIFACT_SIGNING_PUBLISHER_ID) as never,
+    });
+    expect(uncompiledAzureBlocked).toMatchObject({ updated: false, reason: 'worker_signer_mismatch' });
+    const uncompiledLegacyBlocked = await refreshControlledNodeRemoteDesktopWorker({
+      credential,
+      platform: 'win32',
+      arch: 'x64',
+      root: rootUncompiledDev,
+      verifyWindowsSigners: vi.fn(async () => true) as never,
+      extractVirtualDisplay: async () => {},
+      downloadWindowsWorker: makeStageDownloader(legacyAnchor) as never,
+    });
+    expect(uncompiledLegacyBlocked).toMatchObject({ updated: false, reason: 'worker_signer_mismatch' });
 
     // Non-Azure mismatched leaf is rejected before extraction.
     const rootMismatch = await mkdtemp(join(tmpdir(), 'imcodes-win-rd-mismatch-'));

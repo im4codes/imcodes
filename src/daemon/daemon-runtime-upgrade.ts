@@ -19,7 +19,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CONTROLLED_NODE_ARTIFACT_ASSETS,
@@ -44,6 +44,15 @@ import { compareImcodesVersions } from '../../shared/imcodes-version.js';
 import { xmlEscapeText } from '../../shared/macos-daemon-launch.js';
 import { isPathInsideGitCheckout } from '../node/desktop-installer-probe.js';
 import { windowsSchtasksExecutablePath } from '../node/installer.js';
+import {
+  WINDOWS_COMPILED_RELEASE_SIGNER_SHA256,
+  verifyWindowsAuthenticodeSigners,
+} from '../node/windows-artifact-trust.js';
+import {
+  isTrustedWindowsSignerManifestEntry,
+  isValidWindowsSignerIdentity,
+  isValidWindowsSignerSha256,
+} from '../../shared/windows-artifact-publisher.js';
 import { execFileOffMain } from '../util/exec-helper.js';
 import { fetchAndVerifyControlledNodeArtifactWithOriginFallback } from '../util/external-artifact-fetch.js';
 import { imcodesStateDir, imcodesStateDirForHome, IMCODES_HOME_ENV } from '../util/imcodes-state-dir.js';
@@ -237,6 +246,10 @@ export interface DaemonRuntimeUpgradeOptions {
     | { ok: false; reason: string; detail?: string };
   /** Called ONLY when detached handoff definitively aborts before any runner is spawned. */
   onDetachedHandoffAborted?: () => void;
+  /** Compiled/configured Windows release trust anchor override for Authenticode verification. */
+  trustedWindowsSignerSha256?: string;
+  /** PowerShell Authenticode verifier override for tests; defaults to verifyWindowsAuthenticodeSigners. */
+  verifyWindowsSigners?: typeof verifyWindowsAuthenticodeSigners;
   now?: () => number;
 }
 
@@ -1016,6 +1029,76 @@ function verifyUnifiedReleaseAlignment(
     throw new Error(`desktop_release_manifest_mismatch:${check.reason}`);
   }
   return rm;
+}
+
+function collectStagedWindowsPePaths(stagingDir: string, nodePath: string): string[] {
+  const collected = new Set<string>([resolve(nodePath)]);
+  const pkgRoot = join(stagingDir, 'package');
+  if (!existsSync(pkgRoot)) return [...collected];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const fullPath = join(dir, entry.name);
+      const st = lstatSync(fullPath);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        walk(fullPath);
+      } else if (st.isFile()) {
+        const ext = extname(entry.name).toLowerCase();
+        if (ext === '.exe' || ext === '.dll') {
+          collected.add(resolve(fullPath));
+        }
+      }
+    }
+  };
+  walk(pkgRoot);
+  return [...collected].sort();
+}
+
+async function verifyStagedWindowsDaemonRuntimeAuthenticode(input: {
+  stagingDir: string;
+  nodePath: string;
+  manifest: DaemonRuntimeManifest;
+  trustedWindowsSignerSha256?: string;
+  verifyWindowsSigners?: typeof verifyWindowsAuthenticodeSigners;
+}): Promise<void> {
+  const hasExplicitAnchor = input.trustedWindowsSignerSha256 !== undefined;
+  const anchorCandidate = input.trustedWindowsSignerSha256 ?? WINDOWS_COMPILED_RELEASE_SIGNER_SHA256;
+  if (hasExplicitAnchor && !isValidWindowsSignerSha256(anchorCandidate)) {
+    throw new Error('daemon_runtime_windows_signer_anchor_invalid');
+  }
+  const manifestSigner = input.manifest.artifact.authenticodeSignerSha256;
+  const manifestIdentity = input.manifest.artifact.authenticodeSignerIdentity;
+  if (manifestIdentity !== undefined && !isValidWindowsSignerIdentity(manifestIdentity)) {
+    throw new Error('daemon_runtime_windows_signer_untrusted');
+  }
+  if (isValidWindowsSignerSha256(anchorCandidate)) {
+    if (!manifestSigner) {
+      throw new Error('daemon_runtime_windows_signer_missing');
+    }
+    if (!isTrustedWindowsSignerManifestEntry(
+      { signerSha256: manifestSigner, signerIdentity: manifestIdentity },
+      anchorCandidate,
+    )) {
+      throw new Error('daemon_runtime_windows_signer_untrusted');
+    }
+  } else {
+    if (manifestIdentity !== undefined && !manifestSigner) {
+      throw new Error('daemon_runtime_windows_signer_missing');
+    }
+    if (!manifestSigner) {
+      return;
+    }
+  }
+  const pePaths = collectStagedWindowsPePaths(input.stagingDir, input.nodePath);
+  const verifySigners = input.verifyWindowsSigners ?? verifyWindowsAuthenticodeSigners;
+  const effectiveAnchor = isValidWindowsSignerSha256(anchorCandidate) ? anchorCandidate : manifestSigner;
+  const authentic = await verifySigners(pePaths, effectiveAnchor, undefined, {
+    expectedManifestSignerSha256: manifestSigner,
+    ...(manifestIdentity ? { expectedManifestSignerIdentity: manifestIdentity } : {}),
+  });
+  if (!authentic) {
+    throw new Error('daemon_runtime_windows_authenticity_failed');
+  }
 }
 
 function loadAndVerifyFromLocalDir(input: {
@@ -2234,6 +2317,16 @@ export async function upgradeBundledDaemonRuntime(
       requireFullEntries: options.requireFullEntries,
       manifestFiles: downloaded.manifest.files,
     });
+
+    if (platform === 'win32') {
+      await verifyStagedWindowsDaemonRuntimeAuthenticode({
+        stagingDir,
+        nodePath: verified.nodePath,
+        manifest: downloaded.manifest,
+        trustedWindowsSignerSha256: options.trustedWindowsSignerSha256,
+        verifyWindowsSigners: options.verifyWindowsSigners,
+      });
+    }
 
     if (options.healthCheck) {
       await options.healthCheck({

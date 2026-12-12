@@ -184,11 +184,22 @@ describe('the proof of a full verification (not repeated on every open)', () => 
 
   it('the first open verifies in full and leaves the proof; the next ones only compare size and last write time', async () => {
     const installed = install('win32');
-    const { calls, deps } = counters();
+    const calls = { hash: [] as string[], signer: 0, read: [] as string[], signerArgs: [] as unknown[][] };
+    const deps = {
+      hashFile: async (path: string) => { calls.hash.push(path); return createHash('sha256').update(readFileSync(path)).digest('hex'); },
+      verifySigners: async (...args: unknown[]) => { calls.signer += 1; calls.signerArgs.push(args); return true; },
+      readFile: (path: string) => { calls.read.push(path); return readFileSync(path); },
+    };
     const first = await resolveVerifiedAideskLocalUiDetailed({ ...win(installed), ...deps });
     expect(first).toMatchObject({ path: installed.executable, source: 'full', size: statSync(installed.executable).size });
     expect(calls.hash).toEqual([installed.executable]);
     expect(calls.signer).toBe(1);
+    expect(calls.signerArgs).toEqual([[
+      [installed.executable],
+      SIGNER,
+      undefined,
+      { expectedManifestSignerSha256: SIGNER },
+    ]]);
     const recordPath = join(installed.directory, AIDESK_LOCAL_UI_VERIFIED_FILENAME);
     expect(validateAideskLocalUiVerifiedRecord(JSON.parse(readFileSync(recordPath, 'utf8')))).toMatchObject({ signerSha256: SIGNER });
     for (let click = 0; click < 5; click += 1) {
@@ -332,7 +343,10 @@ describe('Azure Artifact Signing dual-trust for Windows aiDesk UI', () => {
       [installed.executable],
       SIGNER,
       undefined,
-      { expectedManifestSignerSha256: ROTATED_AZURE_LEAF },
+      {
+        expectedManifestSignerSha256: ROTATED_AZURE_LEAF,
+        expectedManifestSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+      },
     ]]);
 
     // Second lookup hits the cached record with matching signerIdentity and skips verifySigners.

@@ -507,7 +507,48 @@ describe('remote desktop worker artifact and IPC host', () => {
       ],
       anchor,
       undefined,
-      { expectedManifestSignerSha256: [workerLeaf, dllLeaf, catLeaf] },
+      {
+        expectedManifestSignerSha256: [workerLeaf, dllLeaf, catLeaf],
+        expectedManifestSignerIdentity: [
+          AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+          AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+          AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+        ],
+      },
+    );
+
+    // Even when manifest declares the legacy anchor directly, launch verification must still bind exact manifest leaves
+    // so an unrelated Azure-signed binary on disk cannot bypass manifest leaf equality.
+    await writeVdManifest({});
+    await writeFile(vdManifestPath, JSON.stringify({
+      manifestVersion: 1,
+      hardwareId: 'ImcodesVirtualDisplay',
+      dllSignerSha256: anchor,
+      catalogSignerSha256: anchor,
+      files: virtualFiles.map((file) => ({
+        name: file.name,
+        size: file.bytes.length,
+        sha256: createHash('sha256').update(file.bytes).digest('hex'),
+      })),
+    }));
+    await writeFile(`${executablePath}.manifest.json`, JSON.stringify({
+      ...onDiskManifest,
+      authenticodeSignerSha256: anchor,
+      authenticodeSignerIdentity: undefined,
+    }));
+    const legacyVerified = verifyRemoteDesktopWorkerArtifact(executablePath, anchor);
+    expect(legacyVerified).not.toBeNull();
+    const legacyVerifySigners = vi.fn(async () => true);
+    await verifyRemoteDesktopWorkerArtifactForLaunch(legacyVerified!, anchor, legacyVerifySigners as never);
+    expect(legacyVerifySigners).toHaveBeenCalledWith(
+      [
+        executablePath,
+        join(virtualDisplay, 'imcodes-virtual-display.dll'),
+        join(virtualDisplay, 'imcodes-virtual-display.cat'),
+      ],
+      anchor,
+      undefined,
+      { expectedManifestSignerSha256: [anchor, anchor, anchor] },
     );
   });
 

@@ -79,7 +79,12 @@ describe('remote desktop signed-shell artifact host', () => {
         endpointGeneration: 3,
       },
     });
-    expect(verifySigners).toHaveBeenCalledWith([built.executablePath], SIGNER);
+    expect(verifySigners).toHaveBeenCalledWith(
+      [built.executablePath],
+      SIGNER,
+      undefined,
+      { expectedManifestSignerSha256: SIGNER },
+    );
     expect(launch).toHaveBeenCalledWith(
       built.executablePath,
       expect.stringContaining('https://im.example'),
@@ -142,7 +147,10 @@ describe('remote desktop signed-shell artifact host', () => {
       [azureArtifact.executablePath],
       SIGNER,
       undefined,
-      { expectedManifestSignerSha256: ROTATED_AZURE_LEAF },
+      {
+        expectedManifestSignerSha256: ROTATED_AZURE_LEAF,
+        expectedManifestSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+      },
     );
 
     const bogusIdentity = await artifact({

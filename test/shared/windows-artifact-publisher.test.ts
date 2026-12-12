@@ -118,6 +118,15 @@ describe('windows-artifact-publisher dual-trust helpers', () => {
     expect(ps).toContain(AZURE_ARTIFACT_SIGNING_EKU_OID);
     expect(ps).toContain(AZURE_ARTIFACT_SIGNING_ROOT_SHA256);
     expect(ps).toContain('$chain.ChainPolicy.VerificationTime = $certificate.NotBefore.AddSeconds(1)');
+    expect(ps).toContain('[string]$expectedManifestIdentity = \'\'');
+    expect(ps).toContain(`if ($expectedManifestIdentity -cne '${AZURE_ARTIFACT_SIGNING_PUBLISHER_ID}') { return $false }`);
+    // Exact manifest leaf check and explicit identity check must precede the legacy SHA-256 early-return.
+    const manifestIdx = ps.indexOf('if ($actualSha256 -cne $expectedManifestSha256)');
+    const identityIdx = ps.indexOf('if (-not [string]::IsNullOrEmpty($expectedManifestIdentity))');
+    const legacyIdx = ps.indexOf('if ($actualSha256 -ceq $expectedLegacySha256)');
+    expect(manifestIdx).toBeGreaterThan(-1);
+    expect(identityIdx).toBeGreaterThan(manifestIdx);
+    expect(legacyIdx).toBeGreaterThan(identityIdx);
     expect(ps).not.toContain('LocalMachine\\Root');
   });
 });

@@ -246,10 +246,20 @@ export async function verifyRemoteDesktopWorkerArtifactForLaunch(
     join(current.virtualDisplayDirectory, 'imcodes-virtual-display.dll'),
     join(current.virtualDisplayDirectory, 'imcodes-virtual-display.cat'),
   ] as const;
-  const needsManifestLeafBinding = manifestSigners.some((signer) => signer !== trustedSignerSha256);
-  const authentic = needsManifestLeafBinding
-    ? await verifySigners(paths, trustedSignerSha256, undefined, { expectedManifestSignerSha256: manifestSigners })
-    : await verifySigners(paths, trustedSignerSha256);
+  const manifestIdentities = [
+    current.manifest.authenticodeSignerIdentity,
+    vdManifest.dllSignerIdentity ?? (vdManifest.dllSignerSha256 === current.manifest.authenticodeSignerSha256
+      ? current.manifest.authenticodeSignerIdentity
+      : undefined),
+    vdManifest.catalogSignerIdentity ?? (vdManifest.catalogSignerSha256 === current.manifest.authenticodeSignerSha256
+      ? current.manifest.authenticodeSignerIdentity
+      : undefined),
+  ] as const;
+  const hasExplicitIdentities = manifestIdentities.some((id) => id !== undefined);
+  const authentic = await verifySigners(paths, trustedSignerSha256, undefined, {
+    expectedManifestSignerSha256: manifestSigners,
+    ...(hasExplicitIdentities ? { expectedManifestSignerIdentity: manifestIdentities } : {}),
+  });
   return authentic ? current : null;
 }
 

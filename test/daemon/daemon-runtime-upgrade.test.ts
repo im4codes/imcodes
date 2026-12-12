@@ -6,6 +6,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -14,10 +15,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createDaemonRuntimeManifest } from '../../scripts/daemon-runtime-artifacts.mjs';
 import { openDaemonRuntimeArtifact } from '../../server/src/services/controlled-node-artifact-catalog.js';
+import {
+  AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+} from '../../shared/windows-artifact-publisher.js';
 import {
   CONTROLLED_NODE_ARTIFACT_ASSETS,
   CONTROLLED_NODE_ARTIFACT_HEADERS,
@@ -3032,5 +3036,218 @@ esac
     expect(hookSeenBeforeSpawn).toBe(true);
     expect(hookBlocked).toMatchObject({ status: 'blocked', reason: 'session_busy' });
     expect(spawnRunner).not.toHaveBeenCalled();
+  });
+
+  it('verifies Authenticode signatures on staged Windows PE binaries with dual-trust and exact manifest binding before activation', async () => {
+    const legacyAnchor = 'a'.repeat(64);
+    const azureLeaf = 'b'.repeat(64);
+    const rogueLeaf = 'c'.repeat(64);
+
+    const buildWinArchiveFeed = async ({
+      version,
+      signer,
+      signerIdentity,
+    }: {
+      version: string;
+      signer?: string;
+      signerIdentity?: string;
+    }) => {
+      const stageDir = makeTempDir('imcodes-win-rt-stage-');
+      const feedDir = makeTempDir('imcodes-win-rt-feed-');
+      writeFileSync(join(stageDir, 'node.exe'), Buffer.from(`win-node-${version}-${signer ?? 'unsigned'}`));
+      for (const rel of DAEMON_RUNTIME_CRITICAL_ENTRY_PATHS) {
+        const p = join(stageDir, rel);
+        mkdirSync(dirname(p), { recursive: true });
+        writeFileSync(p, rel.endsWith('package.json') ? JSON.stringify({ name: 'imcodes', version }) : '// entry\n');
+      }
+      const peHelper = join(stageDir, 'package', 'dist', 'computer-use-helper', 'win32-x64', 'open-computer-use.exe');
+      mkdirSync(dirname(peHelper), { recursive: true });
+      writeFileSync(peHelper, Buffer.from(`win-ocu-${version}`));
+
+      const archivePath = join(feedDir, 'daemon-runtime-win32-x64.zip');
+      writeFileSync(archivePath, Buffer.from(`zip-placeholder-${version}`));
+      const { manifest, filesDocument } = await createDaemonRuntimeManifest({
+        bundleRoot: stageDir,
+        archivePath,
+        os: 'win32',
+        arch: 'x64',
+        nodeVersion: 'v24.16.0',
+        nodeProvider: 'official-node',
+        nodeArchive: 'node-v24.16.0-win-x64.zip',
+        nodeArchiveSha256: 'd'.repeat(64),
+        buildCommit: '1234567890abcdef',
+        buildVersion: version,
+        ...(signer ? { authenticodeSignerSha256: signer } : {}),
+        ...(signerIdentity ? { authenticodeSignerIdentity: signerIdentity } : {}),
+      });
+      writeFileSync(join(stageDir, DAEMON_RUNTIME_FILES_FILENAME), JSON.stringify(filesDocument));
+      writeFileSync(join(feedDir, daemonRuntimeManifestFilename('win32-x64')), JSON.stringify(manifest, null, 2));
+
+      const extractArchive = ({ destDir }: { destDir: string }) => {
+        const copyTree = (src: string, dst: string) => {
+          mkdirSync(dst, { recursive: true });
+          for (const entry of readdirSync(src, { withFileTypes: true })) {
+            const s = join(src, entry.name);
+            const d = join(dst, entry.name);
+            if (entry.isDirectory()) copyTree(s, d);
+            else writeFileSync(d, readFileSync(s));
+          }
+        };
+        copyTree(stageDir, destDir);
+      };
+      return { feedDir, extractArchive, peHelper };
+    };
+
+    const runWinUpgrade = async ({
+      feedDir,
+      extractArchive,
+      trustedWindowsSignerSha256,
+      verifyWindowsSigners,
+    }: {
+      feedDir: string;
+      extractArchive: ({ destDir }: { destDir: string }) => void;
+      trustedWindowsSignerSha256?: string;
+      verifyWindowsSigners: typeof import('../../src/node/windows-artifact-trust.js').verifyWindowsAuthenticodeSigners;
+    }) => {
+      const root = makeTempDir('imcodes-win-rt-root-');
+      const rtRoot = join(root, 'runtime');
+      const stateDir = join(root, 'state');
+      mkdirSync(stateDir, { recursive: true });
+      const prevRelease = join(rtRoot, 'releases', '1.0.0');
+      mkdirSync(prevRelease, { recursive: true });
+      writeFileSync(join(prevRelease, 'node.exe'), 'old-node');
+      switchDaemonRuntimeCurrentPointer(rtRoot, prevRelease, 'win32');
+
+      const events: string[] = [];
+      const res = await upgradeBundledDaemonRuntime({
+        platform: 'win32',
+        arch: 'x64',
+        currentVersion: '1.0.0',
+        execPath: join(rtRoot, 'current', 'node.exe'),
+        entryScriptPath: join(rtRoot, 'current', 'package', 'dist', 'src', 'index.js'),
+        userHome: root,
+        runtimeRootOverride: rtRoot,
+        env: { ...process.env, IMCODES_STATE_DIR: stateDir },
+        source: { kind: 'local', dir: feedDir },
+        trustedWindowsSignerSha256,
+        verifyWindowsSigners: (async (...args: Parameters<typeof verifyWindowsSigners>) => {
+          events.push('verify_authenticode');
+          return verifyWindowsSigners(...args);
+        }) as typeof verifyWindowsSigners,
+        extractArchive,
+        healthCheck: async () => {
+          events.push('health_check');
+        },
+        restartService: async () => {
+          events.push('restart_service');
+        },
+      });
+      return { res, events, rtRoot };
+    };
+
+    // 1. Legacy self-signed package: verifies node.exe + staged .exe/.dll with exact legacy leaf BEFORE healthCheck.
+    const legacyFeed = await buildWinArchiveFeed({ version: '1.1.0', signer: legacyAnchor });
+    const legacyCalls: unknown[][] = [];
+    const legacyRun = await runWinUpgrade({
+      feedDir: legacyFeed.feedDir,
+      extractArchive: legacyFeed.extractArchive,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: (async (...args: unknown[]) => {
+        legacyCalls.push(args);
+        return true;
+      }) as never,
+    });
+    expect(legacyRun.res).toMatchObject({ status: 'upgraded', targetVersion: '1.1.0' });
+    expect(legacyRun.events).toEqual(['verify_authenticode', 'health_check', 'restart_service', 'health_check']);
+    expect(legacyCalls).toEqual([[
+      expect.arrayContaining([
+        expect.stringContaining('node.exe'),
+        expect.stringContaining('open-computer-use.exe'),
+      ]),
+      legacyAnchor,
+      undefined,
+      { expectedManifestSignerSha256: legacyAnchor },
+    ]]);
+
+    // 2. Rotated Azure-signed package: accepted with compiled anchor OR tsc-compiled daemon (no compiled anchor) and requires Azure identity.
+    const azureFeed = await buildWinArchiveFeed({
+      version: '1.2.0',
+      signer: azureLeaf,
+      signerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+    });
+    const azureCalls: unknown[][] = [];
+    const azureWithAnchor = await runWinUpgrade({
+      feedDir: azureFeed.feedDir,
+      extractArchive: azureFeed.extractArchive,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: (async (...args: unknown[]) => {
+        azureCalls.push(args);
+        return true;
+      }) as never,
+    });
+    expect(azureWithAnchor.res).toMatchObject({ status: 'upgraded', targetVersion: '1.2.0' });
+    expect(azureCalls).toEqual([[
+      expect.arrayContaining([expect.stringContaining('node.exe'), expect.stringContaining('open-computer-use.exe')]),
+      legacyAnchor,
+      undefined,
+      {
+        expectedManifestSignerSha256: azureLeaf,
+        expectedManifestSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+      },
+    ]]);
+
+    const azureTscCalls: unknown[][] = [];
+    const azureNoAnchor = await runWinUpgrade({
+      feedDir: azureFeed.feedDir,
+      extractArchive: azureFeed.extractArchive,
+      verifyWindowsSigners: (async (...args: unknown[]) => {
+        azureTscCalls.push(args);
+        return true;
+      }) as never,
+    });
+    expect(azureNoAnchor.res).toMatchObject({ status: 'upgraded', targetVersion: '1.2.0' });
+    expect(azureTscCalls).toEqual([[
+      expect.arrayContaining([expect.stringContaining('node.exe'), expect.stringContaining('open-computer-use.exe')]),
+      azureLeaf,
+      undefined,
+      {
+        expectedManifestSignerSha256: azureLeaf,
+        expectedManifestSignerIdentity: AZURE_ARTIFACT_SIGNING_PUBLISHER_ID,
+      },
+    ]]);
+
+    // 3. Rejects mismatched non-Azure signer, missing signer when anchor configured, empty anchor, and failed Authenticode probe BEFORE healthCheck.
+    const rogueFeed = await buildWinArchiveFeed({ version: '1.3.0', signer: rogueLeaf });
+    const rogueHealth = vi.fn(async () => true);
+    await expect(runWinUpgrade({
+      feedDir: rogueFeed.feedDir,
+      extractArchive: rogueFeed.extractArchive,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: rogueHealth as never,
+    })).rejects.toThrow('daemon_runtime_windows_signer_untrusted');
+    expect(rogueHealth).not.toHaveBeenCalled();
+
+    const unsignedFeed = await buildWinArchiveFeed({ version: '1.4.0' });
+    await expect(runWinUpgrade({
+      feedDir: unsignedFeed.feedDir,
+      extractArchive: unsignedFeed.extractArchive,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: rogueHealth as never,
+    })).rejects.toThrow('daemon_runtime_windows_signer_missing');
+    expect(rogueHealth).not.toHaveBeenCalled();
+
+    await expect(runWinUpgrade({
+      feedDir: azureFeed.feedDir,
+      extractArchive: azureFeed.extractArchive,
+      trustedWindowsSignerSha256: '',
+      verifyWindowsSigners: rogueHealth as never,
+    })).rejects.toThrow('daemon_runtime_windows_signer_anchor_invalid');
+
+    await expect(runWinUpgrade({
+      feedDir: azureFeed.feedDir,
+      extractArchive: azureFeed.extractArchive,
+      trustedWindowsSignerSha256: legacyAnchor,
+      verifyWindowsSigners: (async () => false) as never,
+    })).rejects.toThrow('daemon_runtime_windows_authenticity_failed');
   });
 });

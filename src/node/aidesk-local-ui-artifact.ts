@@ -150,11 +150,10 @@ export async function resolveVerifiedAideskLocalUiDetailed(overrides: Partial<Ai
     }
     if (await deps.hashFile(executable) !== manifest.sha256) return undefined;
     if (os === 'win32') {
-      const authentic = manifest.signerSha256 === trusted
-        ? await deps.verifySigners([executable], trusted)
-        : await deps.verifySigners([executable], trusted, undefined, {
-            expectedManifestSignerSha256: manifest.signerSha256,
-          });
+      const authentic = await deps.verifySigners([executable], trusted, undefined, {
+        expectedManifestSignerSha256: manifest.signerSha256,
+        ...(manifest.signerIdentity ? { expectedManifestSignerIdentity: manifest.signerIdentity } : {}),
+      });
       if (!authentic) return undefined;
     }
     // The file may have been swapped while it was being checked: the proof is only written for the very file that was looked at.

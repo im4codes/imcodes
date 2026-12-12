@@ -5,6 +5,7 @@ import {
   installWindowsReleasePublisherTrust,
   verifyWindowsAuthenticodeSigners,
 } from '../../src/node/windows-artifact-trust.js';
+import { AZURE_ARTIFACT_SIGNING_PUBLISHER_ID } from '../../shared/windows-artifact-publisher.js';
 
 function successfulRunner(capture: string[]): typeof execFile {
   return vi.fn((file: string, args: readonly string[], options: unknown, callback: (error: Error | null) => void) => {
@@ -190,10 +191,22 @@ describe('Windows release artifact trust', () => {
         expectedManifestSignerSha256: ['b'.repeat(64)],
       }),
     ).resolves.toBe(false);
+    await expect(
+      verifyWindowsAuthenticodeSigners(['C:\\x.exe'], 'a'.repeat(64), run as never, {
+        expectedManifestSignerSha256: 'b'.repeat(64),
+        expectedManifestSignerIdentity: 'azure:rogue',
+      }),
+    ).resolves.toBe(false);
+    await expect(
+      verifyWindowsAuthenticodeSigners(['C:\\x.exe', 'C:\\y.dll'], 'a'.repeat(64), run as never, {
+        expectedManifestSignerSha256: ['b'.repeat(64), 'a'.repeat(64)],
+        expectedManifestSignerIdentity: [AZURE_ARTIFACT_SIGNING_PUBLISHER_ID],
+      }),
+    ).resolves.toBe(false);
     expect(run).not.toHaveBeenCalled();
   });
 
-  it('supports dual-trust PowerShell verification and per-path manifest leaf binding', async () => {
+  it('supports dual-trust PowerShell verification and per-path manifest leaf and identity binding', async () => {
     const anchor = 'a'.repeat(64);
     const rotated = 'b'.repeat(64);
     const scripts: string[] = [];
@@ -206,11 +219,13 @@ describe('Windows release artifact trust', () => {
     await expect(
       verifyWindowsAuthenticodeSigners(['C:\\worker.exe', 'C:\\vd.dll'], anchor, run, {
         expectedManifestSignerSha256: [rotated, anchor],
+        expectedManifestSignerIdentity: [AZURE_ARTIFACT_SIGNING_PUBLISHER_ID, undefined],
       }),
     ).resolves.toBe(true);
     expect(scripts).toHaveLength(1);
-    expect(scripts[0]).toContain('Test-ImcodesTrustedReleaseSigner $signature $expected $expectedManifest');
+    expect(scripts[0]).toContain('Test-ImcodesTrustedReleaseSigner $signature $expected $expectedManifest $expectedIdentity');
     expect(scripts[0]).toContain(Buffer.from(JSON.stringify([rotated, anchor]), 'utf8').toString('base64'));
+    expect(scripts[0]).toContain(Buffer.from(JSON.stringify([AZURE_ARTIFACT_SIGNING_PUBLISHER_ID, '']), 'utf8').toString('base64'));
     expect(scripts[0]).toContain('SignerCertificate.RawData');
   });
 });

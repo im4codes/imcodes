@@ -130,13 +130,19 @@ function Test-ImcodesAzureArtifactSigningCert([System.Security.Cryptography.X509
 function Test-ImcodesTrustedReleaseSigner(
   [System.Management.Automation.Signature]$signature,
   [string]$expectedLegacySha256,
-  [string]$expectedManifestSha256 = ''
+  [string]$expectedManifestSha256 = '',
+  [string]$expectedManifestIdentity = ''
 ) {
   if ($null -eq $signature -or $null -eq $signature.SignerCertificate) { return $false }
   if ($expectedLegacySha256 -notmatch '^[a-f0-9]{64}$') { return $false }
   $actualSha256 = Get-ImcodesCertificateSha256 $signature.SignerCertificate
   if (-not [string]::IsNullOrEmpty($expectedManifestSha256)) {
     if ($actualSha256 -cne $expectedManifestSha256) { return $false }
+  }
+  if (-not [string]::IsNullOrEmpty($expectedManifestIdentity)) {
+    if ($expectedManifestIdentity -cne '__AZURE_PUBLISHER_ID__') { return $false }
+    if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) { return $false }
+    return Test-ImcodesAzureArtifactSigningCert $signature.SignerCertificate
   }
   if ($actualSha256 -ceq $expectedLegacySha256) {
     return $signature.Status -eq [System.Management.Automation.SignatureStatus]::Valid
@@ -155,5 +161,6 @@ export function buildWindowsArtifactPublisherPowerShellHelpers(): string {
     .replace('__AZURE_SUBJECT_C__', AZURE_ARTIFACT_SIGNING_SUBJECT.C)
     .replace('__CODE_SIGNING_EKU__', WINDOWS_CODE_SIGNING_EKU_OID)
     .replace('__AZURE_EKU__', AZURE_ARTIFACT_SIGNING_EKU_OID)
-    .replace('__AZURE_ROOT_SHA256__', AZURE_ARTIFACT_SIGNING_ROOT_SHA256);
+    .replace('__AZURE_ROOT_SHA256__', AZURE_ARTIFACT_SIGNING_ROOT_SHA256)
+    .replace('__AZURE_PUBLISHER_ID__', AZURE_ARTIFACT_SIGNING_PUBLISHER_ID);
 }
