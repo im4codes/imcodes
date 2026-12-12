@@ -91,6 +91,7 @@ export const DOCS_HELP_URL = 'https://docs.im.codes';
 
 export const PC_APP_SHORTCUTS_CHANNELS = Object.freeze({
   setRecording: 'imcodes:pc-shortcuts:set-recording',
+  setRemoteDesktopCapture: 'imcodes:pc-shortcuts:set-remote-desktop-capture',
 } as const);
 
 export interface ShellWindowLike extends TrustedWindowLike {
@@ -388,21 +389,34 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
   };
 
   let shortcutRecordingActive = false;
-  const applyShortcutRecordingState = (active: boolean) => {
-    const next = Boolean(active);
-    shortcutRecordingActive = next;
+  let remoteDesktopCaptureActive = false;
+  const syncMenuShortcutSuppression = () => {
+    const ignored = shortcutRecordingActive || remoteDesktopCaptureActive;
     if (mainWindow && !mainWindow.isDestroyed()) {
       try {
-        mainWindow.webContents.setIgnoreMenuShortcuts?.(next);
+        mainWindow.webContents.setIgnoreMenuShortcuts?.(ignored);
       } catch {
         // Ignore mock or disposed webContents without setIgnoreMenuShortcuts.
       }
     }
   };
+  const applyShortcutRecordingState = (active: boolean) => {
+    shortcutRecordingActive = Boolean(active);
+    syncMenuShortcutSuppression();
+  };
+  const applyRemoteDesktopCaptureState = (active: boolean) => {
+    remoteDesktopCaptureActive = Boolean(active);
+    syncMenuShortcutSuppression();
+  };
+  const resetMenuShortcutSuppression = () => {
+    shortcutRecordingActive = false;
+    remoteDesktopCaptureActive = false;
+    syncMenuShortcutSuppression();
+  };
 
   const selectTrustedServer = async (origin: string): Promise<string> => {
     bypassLocalBundleOnce = false;
-    applyShortcutRecordingState(false);
+    resetMenuShortcutSuppression();
     try {
       webBundle.promotePendingForOrigin(origin);
     } catch {
@@ -421,7 +435,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     extra?: Pick<WelcomeDataUrlOptions, 'initialUrl' | 'initialLabel' | 'errorMessage'>,
   ) => {
     bypassLocalBundleOnce = false;
-    applyShortcutRecordingState(false);
+    resetMenuShortcutSuppression();
     localNodeControllerRef?.invalidateOriginContext();
     controller.clearActiveOrigin();
     await win.loadURL(
@@ -921,6 +935,17 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         return true;
       },
     );
+    deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
+    deps.ipcMain.handle(
+      PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture,
+      async (event: PcAppIpcInvokeEventLike, active: unknown): Promise<boolean> => {
+        if (!isTrustedMainWindowTopFrameSender(event) || typeof active !== 'boolean') {
+          return false;
+        }
+        applyRemoteDesktopCaptureState(active);
+        return true;
+      },
+    );
   }
   if (deps.platform === 'darwin' || deps.platform === 'win32') {
     void voice.getSpeechModelStatus().then(() => rebuildMenu());
@@ -1149,7 +1174,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     let altGraphDown = false;
     win.webContents.on('did-navigate', () => {
       altGraphDown = false;
-      applyShortcutRecordingState(false);
+      resetMenuShortcutSuppression();
       controller.notifyDidNavigate();
       deepLinkController.onDidNavigate(controller.currentTrustedOrigin());
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
@@ -1164,6 +1189,8 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     });
 
     (win.webContents as { on?: (event: string, listener: () => void) => unknown }).on?.('render-process-gone', () => {
+      altGraphDown = false;
+      resetMenuShortcutSuppression();
       deepLinkController.clearRendererReady();
       void voice.stopRemoteSession({ sessionId: '*', abort: true });
       void authController.dispose('renderer_gone');
@@ -1269,6 +1296,7 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
     win.on('closed', () => {
       altGraphDown = false;
       shortcutRecordingActive = false;
+      remoteDesktopCaptureActive = false;
       // Closing the window only cleans up window-scoped state; voice stays alive
       // across macOS window closes and is disposed by shell.dispose() on app quit.
       deepLinkController.clearRendererReady();
@@ -1326,8 +1354,9 @@ export function createPcAppShell(deps: PcAppShellDeps): PcAppShellInstance {
         localNodeController.unregisterIpc(deps.ipcMain);
         webBundle.unregisterIpc(deps.ipcMain);
         deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRecording);
+        deps.ipcMain.removeHandler?.(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
       }
-      applyShortcutRecordingState(false);
+      resetMenuShortcutSuppression();
     })();
     return disposePromise;
   };

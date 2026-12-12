@@ -784,6 +784,8 @@ export function RemoteDesktopPanel({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const lastFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const [stageFocused, setStageFocused] = useState(false);
+  const remoteDesktopCaptureSentRef = useRef(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const quickInputTriggerRef = useRef<HTMLDivElement | null>(null);
   const quickInputSentRef = useRef(false);
@@ -1834,7 +1836,10 @@ export function RemoteDesktopPanel({
   useEffect(() => () => clearSurfaceRecoveryCheck(), [clearSurfaceRecoveryCheck]);
 
   useEffect(() => {
-    const release = () => releaseInputState();
+    const release = () => {
+      setStageFocused(false);
+      releaseInputState();
+    };
     const visibility = () => {
       if (document.visibilityState !== 'visible') {
         clearSurfaceRecoveryCheck();
@@ -1854,6 +1859,32 @@ export function RemoteDesktopPanel({
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [clearSurfaceRecoveryCheck, runSurfaceRecovery]);
+
+  useEffect(() => {
+    if (typeof document !== 'undefined' && stageRef.current && document.activeElement === stageRef.current) {
+      setStageFocused(true);
+    }
+  }, [snapshot.inputEnabled, isSurfaceVisible]);
+
+  useEffect(() => {
+    const shouldCapture = stageFocused && snapshot.inputEnabled && isSurfaceVisible;
+    if (shouldCapture === remoteDesktopCaptureSentRef.current) return;
+    remoteDesktopCaptureSentRef.current = shouldCapture;
+    const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
+    if (typeof setCapture === 'function') {
+      void Promise.resolve(setCapture(shouldCapture)).catch(() => {});
+    }
+  }, [isSurfaceVisible, snapshot.inputEnabled, stageFocused]);
+
+  useEffect(() => () => {
+    if (remoteDesktopCaptureSentRef.current) {
+      remoteDesktopCaptureSentRef.current = false;
+      const setCapture = getPcAppBridge()?.shortcuts?.setRemoteDesktopCapture;
+      if (typeof setCapture === 'function') {
+        void Promise.resolve(setCapture(false)).catch(() => {});
+      }
+    }
+  }, []);
 
   useEffect(() => {
     const wasEnabled = previousInputEnabledRef.current;
@@ -3112,8 +3143,9 @@ export function RemoteDesktopPanel({
         && !authoritativeEvent.ctrlKey
         && !authoritativeEvent.shiftKey;
       const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+      const isElectronShell = Boolean(getPcAppBridge()) || isElectronPcApp();
       const hasClipboardRead = typeof pcAppReadText === 'function' || typeof navigator.clipboard?.readText === 'function';
-      const useAppleNativePaste = isAppleNativePaste && typeof pcAppReadText !== 'function';
+      const useAppleNativePaste = isAppleNativePaste && !isElectronShell;
       if (clipboardShortcut === REMOTE_DESKTOP_CLIPBOARD_SHORTCUT.PASTE
         && (!hasClipboardRead || useAppleNativePaste)) {
         // No clipboard read here: leave the key alone so the browser raises its
@@ -3337,10 +3369,18 @@ export function RemoteDesktopPanel({
     setClipboardStatus('pasting');
     try {
       const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
-      const text = typeof pcAppReadText === 'function'
-        ? await pcAppReadText()
-        : await navigator.clipboard?.readText?.();
-      if (text === null) {
+      let text: string | null | undefined;
+      if (typeof pcAppReadText === 'function') {
+        try {
+          text = await pcAppReadText();
+        } catch {
+          text = null;
+        }
+      }
+      if (text == null && typeof navigator.clipboard?.readText === 'function') {
+        text = await navigator.clipboard.readText();
+      }
+      if (text == null) {
         setClipboardStatus('failed');
         return;
       }
@@ -4621,7 +4661,15 @@ export function RemoteDesktopPanel({
           onWheel={onWheel}
           onKeyDown={(event) => onKey(event, true)}
           onKeyUp={(event) => onKey(event, false)}
-          onBlur={releaseCapturedInput}
+          onFocus={(event) => {
+            if (event.target === event.currentTarget) {
+              setStageFocused(true);
+            }
+          }}
+          onBlur={() => {
+            setStageFocused(false);
+            releaseCapturedInput();
+          }}
           // A remote screen: the browser's own menu (copy, save video, select)
           // is meaningless on it whether or not this session controls it.
           onContextMenu={(event) => event.preventDefault()}
@@ -4659,6 +4707,14 @@ export function RemoteDesktopPanel({
             if (sendPastedText(text)) {
               event.preventDefault();
               setClipboardStatus('pasted');
+              return;
+            }
+            const pcAppReadText = getPcAppBridge()?.clipboard?.readText;
+            const hasClipboardRead = typeof pcAppReadText === 'function'
+              || typeof navigator.clipboard?.readText === 'function';
+            if (!text && hasClipboardRead) {
+              event.preventDefault();
+              void pasteLocalClipboard();
             }
           }}
         >

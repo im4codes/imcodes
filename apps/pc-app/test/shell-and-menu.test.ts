@@ -1891,6 +1891,41 @@ describe('PC App V1 shell lifecycle, server menu switcher, and sandboxed server 
     createdWin.webContentsEmitter.emit('did-navigate');
     expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
 
+    // Remote desktop capture IPC enforces top-frame trust, shares setIgnoreMenuShortcuts union with recording, and resets on navigation/crash
+    const setRemoteDesktopCaptureHandler = handlers.get(PC_APP_SHORTCUTS_CHANNELS.setRemoteDesktopCapture);
+    expect(setRemoteDesktopCaptureHandler).toBeDefined();
+    expect(await setRemoteDesktopCaptureHandler!(
+      { sender: { id: 'other' }, senderFrame: { id: 'subframe' } },
+      true,
+    )).toBe(false);
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, 'bad' as never)).toBe(false);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    // Entering remote desktop capture disables Edit/View/Window native menu accelerators without breaking recording state
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // If recording also starts and stops while remote desktop capture remains active, menu shortcuts stay suppressed
+    expect(await setRecordingHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    expect(await setRecordingHandler!(trustedEvent, false)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+
+    // Blurring/leaving remote desktop restores native menu accelerators
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, false)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    // Navigation and render-process crash automatically clear remote desktop capture
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    createdWin.webContentsEmitter.emit('did-navigate');
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
+    expect(await setRemoteDesktopCaptureHandler!(trustedEvent, true)).toBe(true);
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(true);
+    createdWin.webContentsEmitter.emit('render-process-gone');
+    expect(createdWin.webContents.setIgnoreMenuShortcuts).toHaveBeenLastCalledWith(false);
+
     // AltGraph key lifecycle (keyDown AltGraph -> keyDown KeyI -> keyUp AltGraph) never toggles DevTools
     createdWin.webContentsEmitter.emit('before-input-event', { preventDefault: vi.fn() }, { type: 'keyDown', key: 'AltGraph', code: 'AltRight', control: true, alt: true });
     const altGrI = { preventDefault: vi.fn() };

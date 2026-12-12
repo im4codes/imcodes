@@ -81,6 +81,7 @@ const DEEP_LINK_CHANNELS = {
 
 const SHORTCUTS_CHANNELS = {
   setRecording: 'imcodes:pc-shortcuts:set-recording',
+  setRemoteDesktopCapture: 'imcodes:pc-shortcuts:set-remote-desktop-capture',
 } as const;
 
 const currentProtocol = (globalThis as { location?: { protocol?: string } }).location?.protocol ?? '';
@@ -280,6 +281,7 @@ if (isHttpContext) {
   const teardownDeepLinkListeners = () => {
     pendingAckSeqsByUrl.clear();
     void ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRecording, false).catch(() => {});
+    void ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRemoteDesktopCapture, false).catch(() => {});
     if (!deepLinkIpcAttached) return;
     deepLinkIpcAttached = false;
     deepLinkListeners.clear();
@@ -331,6 +333,8 @@ if (isHttpContext) {
   const shortcutsBridge = Object.freeze({
     setRecording: (recording: boolean) =>
       ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRecording, Boolean(recording)).catch(() => false),
+    setRemoteDesktopCapture: (active: boolean) =>
+      ipcRenderer.invoke(SHORTCUTS_CHANNELS.setRemoteDesktopCapture, Boolean(active)).catch(() => false),
   });
 
   const rawAppVersion = typeof process !== 'undefined' && typeof process.env?.IMCODES_PC_APP_VERSION === 'string'

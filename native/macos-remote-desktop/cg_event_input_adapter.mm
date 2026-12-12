@@ -611,10 +611,13 @@ public:
     const auto within_deadline = [deadline_monotonic_ms] {
       return MonotonicMilliseconds() < deadline_monotonic_ms;
     };
-    if (!EmitKeyLocked("MetaLeft", true) || !within_deadline() ||
+    const bool meta_already_held = emitted_keys_.contains("MetaLeft") ||
+                                   emitted_keys_.contains("MetaRight");
+    if ((!meta_already_held && !EmitKeyLocked("MetaLeft", true)) ||
+        !within_deadline() ||
         !EmitKeyLocked(key, true) || !within_deadline() ||
         !EmitKeyLocked(key, false) || !within_deadline() ||
-        !EmitKeyLocked("MetaLeft", false)) {
+        (!meta_already_held && !EmitKeyLocked("MetaLeft", false))) {
       (void)ReleaseAllLocked();
       return false;
     }

@@ -6846,7 +6846,8 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         expect(pcRead).toHaveBeenCalledTimes(3);
         expect(pasteText).toHaveBeenCalledWith('pc-app-ctrl-v');
 
-        // 4. Empty string ('') reports clipboard_empty without calling pasteText; null reports clipboard_failed
+        // 4. Empty string ('') reports clipboard_empty without calling pasteText;
+        // null falls back to navigator.clipboard.readText() (and reports clipboard_failed when that fallback also fails)
         const pasteCountBefore = pasteText.mock.calls.length;
         pcRead.mockResolvedValueOnce('');
         await act(async () => {
@@ -6855,15 +6856,17 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
         });
         expect(await rendered.findByText('remote_desktop.clipboard_empty')).toBeTruthy();
         expect(pasteText).toHaveBeenCalledTimes(pasteCountBefore);
+        expect(browserRead).not.toHaveBeenCalled();
 
         pcRead.mockResolvedValueOnce(null);
         await act(async () => {
           (rendered.getByRole('button', { name: 'remote_desktop.paste_local_clipboard' }) as HTMLButtonElement).click();
           await Promise.resolve();
+          await Promise.resolve();
         });
         expect(await rendered.findByText('remote_desktop.clipboard_failed')).toBeTruthy();
         expect(pasteText).toHaveBeenCalledTimes(pasteCountBefore);
-        expect(browserRead).not.toHaveBeenCalled();
+        expect(browserRead).toHaveBeenCalledTimes(1);
       } finally {
         rendered.unmount();
         Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
@@ -7803,6 +7806,267 @@ describe('remote desktop mobile keyboard voice hold-to-talk', () => {
       expect(unlockBtn.disabled).toBe(true);
       expect(unlockBtn.title).toBe('remote_desktop.input_blocked.no_control');
       panel.unmount();
+    });
+
+    it('handles Electron PC App menu-capture lifecycle, clipboard fallbacks, and cross-platform paste onto macOS target', async () => {
+      const pcAppWin = window as Window & { __IMCODES_PC_APP__?: unknown };
+      const hadPcApp = Object.prototype.hasOwnProperty.call(pcAppWin, '__IMCODES_PC_APP__');
+      const originalPcApp = pcAppWin.__IMCODES_PC_APP__;
+      const originalPlatform = navigator.platform;
+      const originalUserAgent = navigator.userAgent;
+      const setRemoteDesktopCapture = vi.fn(async () => true);
+
+      try {
+        // 1. Focus/blur/inputEnabled/hide/unmount lifecycle toggles setRemoteDesktopCapture(true/false)
+        const pcReadText = vi.fn(async (): Promise<string | null> => 'from pc-app ipc');
+        pcAppWin.__IMCODES_PC_APP__ = {
+          isElectron: true,
+          clipboard: { readText: pcReadText, writeText: vi.fn(async () => true) },
+          shortcuts: { setRemoteDesktopCapture },
+        };
+        const navReadText = vi.fn(async () => 'from navigator fallback');
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: { readText: navReadText, writeText: vi.fn(async () => {}) },
+        });
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: 'MacIntel' });
+
+        clientHooks.length = 0;
+        const rendered = await renderPanel(undefined, [...MAC_TARGET_CAPABILITIES], { embedded: true, active: true });
+        const stage = rendered.stage;
+
+        expect(setRemoteDesktopCapture).not.toHaveBeenCalledWith(true);
+        act(() => {
+          stage.focus();
+        });
+        expect(document.activeElement).toBe(stage);
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
+
+        // Cmd+V in Electron macOS controller does NOT defer to Safari paste callout; uses pcApp.clipboard.readText
+        pasteText.mockClear();
+        const cmdV = new KeyboardEvent('keydown', {
+          bubbles: true,
+          cancelable: true,
+          code: 'KeyV',
+          key: 'v',
+          metaKey: true,
+        });
+        await act(async () => {
+          stage.dispatchEvent(cmdV);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(cmdV.defaultPrevented).toBe(true);
+        expect(pcReadText).toHaveBeenCalledTimes(1);
+        expect(navReadText).not.toHaveBeenCalled();
+        expect(pasteText).toHaveBeenCalledWith('from pc-app ipc');
+
+        // Empty DOM paste event (e.g. Electron Edit -> Paste on non-editable div) falls back to pasteLocalClipboard
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2000);
+        pasteText.mockClear();
+        const emptyPaste = new Event('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(emptyPaste, 'clipboardData', {
+          value: { getData: vi.fn(() => '') },
+        });
+        await act(async () => {
+          stage.dispatchEvent(emptyPaste);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(emptyPaste.defaultPrevented).toBe(true);
+        expect(pasteText).toHaveBeenCalledWith('from pc-app ipc');
+
+        // When pcApp.clipboard.readText returns null (e.g. child/popout window), fall back to navigator.clipboard.readText
+        pasteText.mockClear();
+        pcReadText.mockResolvedValueOnce(null);
+        await act(async () => {
+          (rendered.getByRole('button', { name: 'remote_desktop.paste_local_clipboard' }) as HTMLButtonElement).click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(navReadText).toHaveBeenCalledTimes(1);
+        expect(pasteText).toHaveBeenCalledWith('from navigator fallback');
+
+        // When pcApp.clipboard.readText rejects, also fall back to navigator.clipboard.readText
+        pasteText.mockClear();
+        navReadText.mockClear();
+        pcReadText.mockRejectedValueOnce(new Error('ipc denied'));
+        await act(async () => {
+          (rendered.getByRole('button', { name: 'remote_desktop.paste_local_clipboard' }) as HTMLButtonElement).click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(navReadText).toHaveBeenCalledTimes(1);
+        expect(pasteText).toHaveBeenCalledWith('from navigator fallback');
+
+        // Blur restores native Edit menu shortcuts
+        act(() => {
+          stage.blur();
+        });
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+
+        // Re-focus then hide embedded tab -> resets to false
+        act(() => {
+          stage.focus();
+        });
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
+        rendered.rerender(
+          <RemoteDesktopPanel
+            machine={{
+              serverId: 'server-1',
+              refName: 'controlled-1',
+              displayName: 'macOS',
+              os: 'darwin',
+              online: true,
+              execEnabled: true,
+              accessRole: 'owner',
+              capabilities: [...MAC_TARGET_CAPABILITIES],
+            }}
+            embedded
+            active={false}
+            onClose={vi.fn()}
+          />,
+        );
+        await act(async () => { await Promise.resolve(); });
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+
+        // Re-show + focus, then turn inputEnabled=false -> resets to false; re-enable + focus -> true, unmount -> false
+        rendered.rerender(
+          <RemoteDesktopPanel
+            machine={{
+              serverId: 'server-1',
+              refName: 'controlled-1',
+              displayName: 'macOS',
+              os: 'darwin',
+              online: true,
+              execEnabled: true,
+              accessRole: 'owner',
+              capabilities: [...MAC_TARGET_CAPABILITIES],
+            }}
+            embedded
+            active
+            onClose={vi.fn()}
+          />,
+        );
+        await act(async () => { await Promise.resolve(); });
+        act(() => {
+          stage.focus();
+        });
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
+
+        const hook = clientHooks[clientHooks.length - 1]!;
+        act(() => {
+          hook.onSnapshot({
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.VIEW,
+            inputEpoch: 2,
+            inputEnabled: false,
+            route: 'direct',
+            displays: [{
+              id: 'display-primary', label: 'Display 1', primary: true, available: true,
+              width: 1920, height: 1080, dpiScale: 2, rotation: 0,
+            }],
+            selectedDisplayId: 'display-primary',
+            layoutRevision: 1,
+            stream: null,
+          });
+        });
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+
+        act(() => {
+          hook.onSnapshot({
+            state: REMOTE_DESKTOP_STATE.DIRECT,
+            mode: REMOTE_DESKTOP_ACCESS_MODE.CONTROL,
+            inputEpoch: 3,
+            inputEnabled: true,
+            route: 'direct',
+            displays: [{
+              id: 'display-primary', label: 'Display 1', primary: true, available: true,
+              width: 1920, height: 1080, dpiScale: 2, rotation: 0,
+            }],
+            selectedDisplayId: 'display-primary',
+            layoutRevision: 1,
+            stream: null,
+          });
+        });
+        act(() => {
+          stage.focus();
+        });
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(true);
+        rendered.unmount();
+        expect(setRemoteDesktopCapture).toHaveBeenLastCalledWith(false);
+
+        // 2. Older Electron preload without clipboard.readText still skips useAppleNativePaste on MacIntel
+        cleanup();
+        vi.restoreAllMocks();
+        clientHooks.length = 0;
+        pcAppWin.__IMCODES_PC_APP__ = { isElectron: true };
+        Object.defineProperty(navigator, 'userAgent', {
+          configurable: true,
+          value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Electron/45.0.0 Chrome/134.0.0.0 Safari/537.36',
+        });
+        navReadText.mockClear();
+        pasteText.mockClear();
+        const legacyMacElectron = await renderPanel(undefined, [...MAC_TARGET_CAPABILITIES]);
+        const legacyCmdV = new KeyboardEvent('keydown', {
+          bubbles: true,
+          cancelable: true,
+          code: 'KeyV',
+          key: 'v',
+          metaKey: true,
+        });
+        await act(async () => {
+          legacyMacElectron.stage.dispatchEvent(legacyCmdV);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(legacyCmdV.defaultPrevented).toBe(true);
+        expect(navReadText).toHaveBeenCalledTimes(1);
+        expect(pasteText).toHaveBeenCalledWith('from navigator fallback');
+        legacyMacElectron.unmount();
+
+        // 3. Win32 and Linux Electron controllers pasting onto macOS and Linux targets (Ctrl+V and Ctrl+Shift+V)
+        for (const [platform, caps] of [
+          ['Win32', MAC_TARGET_CAPABILITIES],
+          ['Linux x86_64', MAC_TARGET_CAPABILITIES],
+          ['Linux x86_64', LINUX_TARGET_CAPABILITIES],
+        ] as const) {
+          cleanup();
+          clientHooks.length = 0;
+          pcAppWin.__IMCODES_PC_APP__ = {
+            isElectron: true,
+            clipboard: { readText: vi.fn(async () => `from ${platform}`), writeText: vi.fn(async () => true) },
+          };
+          Object.defineProperty(navigator, 'platform', { configurable: true, value: platform });
+          pasteText.mockClear();
+          const pcPanel = await renderPanel(undefined, [...caps]);
+          for (const shiftKey of [false, true]) {
+            const pasteKey = new KeyboardEvent('keydown', {
+              bubbles: true,
+              cancelable: true,
+              code: 'KeyV',
+              key: shiftKey ? 'V' : 'v',
+              ctrlKey: true,
+              shiftKey,
+            });
+            await act(async () => {
+              pcPanel.stage.dispatchEvent(pasteKey);
+              await Promise.resolve();
+              await Promise.resolve();
+            });
+            expect(pasteKey.defaultPrevented).toBe(true);
+          }
+          expect(pasteText).toHaveBeenCalledTimes(2);
+          expect(pasteText).toHaveBeenCalledWith(`from ${platform}`);
+          pcPanel.unmount();
+        }
+      } finally {
+        vi.restoreAllMocks();
+        Object.defineProperty(navigator, 'platform', { configurable: true, value: originalPlatform });
+        Object.defineProperty(navigator, 'userAgent', { configurable: true, value: originalUserAgent });
+        if (hadPcApp) pcAppWin.__IMCODES_PC_APP__ = originalPcApp;
+        else delete pcAppWin.__IMCODES_PC_APP__;
+      }
     });
   });
 });

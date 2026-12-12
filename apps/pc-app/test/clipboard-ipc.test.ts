@@ -324,12 +324,14 @@ describe('PC App trusted clipboard IPC', () => {
     expect(handlers.has(PC_APP_CLIPBOARD_CHANNELS.readText)).toBe(false);
   });
 
-  it('exposes trusted clipboard writeText and readText bridges in preload.cts', () => {
+  it('exposes trusted clipboard writeText and readText bridges and shortcut capture reset in preload.cts', () => {
     const testDir = dirname(fileURLToPath(import.meta.url));
     const preloadSrc = readFileSync(resolve(testDir, '../src/preload.cts'), 'utf8');
     expect(preloadSrc).toContain(PC_APP_CLIPBOARD_CHANNELS.writeText);
     expect(preloadSrc).toContain(PC_APP_CLIPBOARD_CHANNELS.readText);
     expect(preloadSrc).toContain('clipboard: clipboardBridge');
     expect(preloadSrc).toContain('readText: () => ipcRenderer.invoke(CLIPBOARD_CHANNELS.readText)');
+    expect(preloadSrc).toContain('imcodes:pc-shortcuts:set-remote-desktop-capture');
+    expect(preloadSrc).toContain('setRemoteDesktopCapture:');
   });
 });

@@ -233,6 +233,7 @@ export interface PcAppWebBundleBridge {
 
 export interface PcAppShortcutsBridge {
   setRecording?: (recording: boolean) => Promise<boolean | void> | void;
+  setRemoteDesktopCapture?: (active: boolean) => Promise<boolean | void> | void;
 }
 
 export interface PcAppBridge {
