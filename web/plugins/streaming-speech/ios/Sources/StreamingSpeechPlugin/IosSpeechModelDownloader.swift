@@ -465,10 +465,25 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         let onFinish: ((Bool) -> Void)?
     }
 
+    private struct PendingColdStartWaiter {
+        let invalidationGeneration: Int
+        let forceRetry: Bool
+        let allowCellular: Bool
+        let onStart: ((IosSpeechStartDownloadResult) -> Void)?
+        let onFinish: ((Bool) -> Void)?
+    }
+
+    private struct ColdStartProbeSession {
+        let id: UUID
+        var waiters: [PendingColdStartWaiter]
+        var cancelProbe: (() -> Void)?
+    }
+
     private var _status: IosSpeechDownloadStatus = .idle
     private var inFlight = false
     private var activeAllowCellular = false
     private var downloadGeneration = 0
+    private var invalidationGeneration = 0
     private var activeDeleteCount = 0
     private var isReplayingPostDeleteStarts = false
     private var lastNotifiedProgress: Double = -1
@@ -476,7 +491,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     private var preferredMirrorOrder: [Int]
     private var pendingCompletions: [(Bool) -> Void] = []
     private var pendingPostDeleteStarts: [PendingPostDeleteStart] = []
-    private var pendingColdStartProbes: [UUID: (IosSpeechModelStatusSnapshot) -> Void] = [:]
+    private var activeColdStartProbe: ColdStartProbeSession?
     private var activeTasks: [ObjectIdentifier: ActiveTaskState] = [:]
     private var wifiBackgroundCompletionHandler: (() -> Void)?
     private var cellularBackgroundCompletionHandler: (() -> Void)?
@@ -488,6 +503,13 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     private var activeAssetPackCancel: (() -> Void)?
     internal var onTaskRegisteredForTesting: ((URLSession, URLSessionDownloadTask) -> Void)?
     internal var coldStartNetworkProbeForTesting: ((@escaping (IosSpeechNetworkStatus?) -> Void) -> (() -> Void))?
+    internal var coldStartNetworkProbeTimeoutSeconds: TimeInterval = 0.08
+
+    internal func recordObservedNetworkStatusForTesting(_ status: IosSpeechNetworkStatus?) {
+        lock.lock()
+        latestObservedNetworkStatus = status
+        lock.unlock()
+    }
 
     public static func defaultAssetPackBackend(bundle: Bundle = .main) -> IosSpeechAssetPackBackend? {
         #if canImport(BackgroundAssets) && canImport(System)
@@ -1160,7 +1182,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         if let net = cachedOrImmediateNetworkStatus() {
             finishDownloadAdmission(
                 with: net,
-                expectedGeneration: nil,
+                expectedInvalidationGeneration: nil,
                 forceRetry: forceRetry,
                 allowCellular: allowCellular,
                 replayRequestId: replayRequestId,
@@ -1188,12 +1210,6 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         onStart: ((IosSpeechStartDownloadResult) -> Void)?,
         onFinish: ((Bool) -> Void)?
     ) {
-        let probeId = UUID()
-        let probeLock = NSLock()
-        var finished = false
-        var timeoutWorkItem: DispatchWorkItem?
-        var activeProbeCancel: (() -> Void)?
-
         lock.lock()
         if activeDeleteCount > 0 {
             if replayRequestId == nil {
@@ -1230,12 +1246,33 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             onStart?(IosSpeechStartDownloadResult(started: true, requiresCellularConfirmation: false, snapshot: snapshot))
             return
         }
-        let probeGeneration = downloadGeneration
+        let waiter = PendingColdStartWaiter(
+            invalidationGeneration: invalidationGeneration,
+            forceRetry: forceRetry,
+            allowCellular: allowCellular,
+            onStart: onStart,
+            onFinish: onFinish
+        )
+        if activeColdStartProbe != nil {
+            // Share the single in-flight cold-start network probe across concurrent callers so
+            // all non-cancelled callers reach admission cleanly and join pendingCompletions.
+            activeColdStartProbe?.waiters.append(waiter)
+            lock.unlock()
+            return
+        }
+
+        let probeId = UUID()
+        let probeTimeout = coldStartNetworkProbeTimeoutSeconds
         let testProbe = coldStartNetworkProbeForTesting
         if testProbe == nil {
             ensurePathMonitorStartedLocked()
         }
-        pendingColdStartProbes[probeId] = { snapshot in
+        let probeLock = NSLock()
+        var finished = false
+        var timeoutWorkItem: DispatchWorkItem?
+        var activeProbeCancel: (() -> Void)?
+
+        let cancelProbeFn: () -> Void = {
             probeLock.lock()
             guard !finished else {
                 probeLock.unlock()
@@ -1244,15 +1281,19 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             finished = true
             let work = timeoutWorkItem
             timeoutWorkItem = nil
-            let cancelFn = activeProbeCancel
+            let underlyingCancel = activeProbeCancel
             activeProbeCancel = nil
             probeLock.unlock()
 
             work?.cancel()
-            cancelFn?()
-            onStart?(IosSpeechStartDownloadResult(started: false, requiresCellularConfirmation: false, snapshot: snapshot))
-            onFinish?(false)
+            underlyingCancel?()
         }
+
+        activeColdStartProbe = ColdStartProbeSession(
+            id: probeId,
+            waiters: [waiter],
+            cancelProbe: cancelProbeFn
+        )
         lock.unlock()
 
         let resolveOnce: (IosSpeechNetworkStatus?) -> Void = { [weak self] observed in
@@ -1271,27 +1312,45 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             work?.cancel()
             cancelFn?()
 
-            guard let self else {
-                onFinish?(false)
-                return
-            }
-            let resolvedNet = observed ?? IosSpeechNetworkStatus(networkType: .unknown, isExpensive: false, isConstrained: false)
+            guard let self else { return }
+
             self.lock.lock()
-            self.pendingColdStartProbes.removeValue(forKey: probeId)
+            let drainedWaiters: [PendingColdStartWaiter]
+            if self.activeColdStartProbe?.id == probeId {
+                drainedWaiters = self.activeColdStartProbe?.waiters ?? []
+                self.activeColdStartProbe = nil
+            } else {
+                drainedWaiters = []
+            }
             if let observed, self.latestObservedNetworkStatus == nil {
                 self.latestObservedNetworkStatus = observed
             }
+            let cachedStatus = self.latestObservedNetworkStatus
             self.lock.unlock()
 
-            self.finishDownloadAdmission(
-                with: resolvedNet,
-                expectedGeneration: probeGeneration,
-                forceRetry: forceRetry,
-                allowCellular: allowCellular,
-                replayRequestId: nil,
-                onStart: onStart,
-                onFinish: onFinish
-            )
+            guard !drainedWaiters.isEmpty else { return }
+
+            // Re-check latest observed status and any injected provider before falling back to .unknown
+            // (e.g. if the persistent path monitor reported a path before the one-shot probe timed out).
+            let resolvedNet = observed
+                ?? cachedStatus
+                ?? self.customNetworkStatusProvider?()
+                ?? ((self.customSessionConfiguration != nil || self.customCellularSessionConfiguration != nil)
+                    ? IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false, isConstrained: false)
+                    : nil)
+                ?? IosSpeechNetworkStatus(networkType: .unknown, isExpensive: false, isConstrained: false)
+
+            for waiter in drainedWaiters {
+                self.finishDownloadAdmission(
+                    with: resolvedNet,
+                    expectedInvalidationGeneration: waiter.invalidationGeneration,
+                    forceRetry: waiter.forceRetry,
+                    allowCellular: waiter.allowCellular,
+                    replayRequestId: nil,
+                    onStart: waiter.onStart,
+                    onFinish: waiter.onFinish
+                )
+            }
         }
 
         let timeoutItem = DispatchWorkItem {
@@ -1334,12 +1393,12 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             }
             probe.start(queue: monitorQueue)
         }
-        monitorQueue.asyncAfter(deadline: .now() + 0.08, execute: timeoutItem)
+        monitorQueue.asyncAfter(deadline: .now() + probeTimeout, execute: timeoutItem)
     }
 
     private func finishDownloadAdmission(
         with net: IosSpeechNetworkStatus,
-        expectedGeneration: Int?,
+        expectedInvalidationGeneration: Int?,
         forceRetry: Bool,
         allowCellular: Bool,
         replayRequestId: UUID?,
@@ -1347,7 +1406,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         onFinish: ((Bool) -> Void)?
     ) {
         lock.lock()
-        if let expectedGeneration, downloadGeneration != expectedGeneration {
+        if let expectedInvalidationGeneration, invalidationGeneration != expectedInvalidationGeneration {
             let snapshot = buildStatusSnapshotLocked(networkStatus: net)
             lock.unlock()
             onStart?(IosSpeechStartDownloadResult(started: false, requiresCellularConfirmation: false, snapshot: snapshot))
@@ -1424,6 +1483,16 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             onFinish?(false)
             return
         }
+        if !allowCellular && net.networkType == .unknown {
+            // Cold-start network probe did not determine a path yet: defer download admission without
+            // entering AppleHostedAssetPackBackend (which lacks URLSession cellular constraints) or retry cooldown.
+            if let replayIdx { pendingPostDeleteStarts.remove(at: replayIdx) }
+            let snapshot = buildStatusSnapshotLocked(networkStatus: net)
+            lock.unlock()
+            onStart?(IosSpeechStartDownloadResult(started: false, requiresCellularConfirmation: false, snapshot: snapshot))
+            onFinish?(false)
+            return
+        }
 
         if let replayIdx { pendingPostDeleteStarts.remove(at: replayIdx) }
         downloadGeneration &+= 1
@@ -1463,10 +1532,10 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         return pending
     }
 
-    private func drainPendingColdStartProbesLocked() -> [(IosSpeechModelStatusSnapshot) -> Void] {
-        let pending = Array(pendingColdStartProbes.values)
-        pendingColdStartProbes.removeAll()
-        return pending
+    private func drainPendingColdStartProbesLocked() -> ColdStartProbeSession? {
+        let probe = activeColdStartProbe
+        activeColdStartProbe = nil
+        return probe
     }
 
     private func cancelDeferredPostDeleteStarts(_ deferred: [PendingPostDeleteStart], snapshot: IosSpeechModelStatusSnapshot) {
@@ -1477,11 +1546,14 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     }
 
     private func cancelPendingColdStartProbes(
-        _ probes: [(IosSpeechModelStatusSnapshot) -> Void],
+        _ probe: ColdStartProbeSession?,
         snapshot: IosSpeechModelStatusSnapshot
     ) {
-        for cancelFn in probes {
-            cancelFn(snapshot)
+        guard let probe else { return }
+        probe.cancelProbe?()
+        for waiter in probe.waiters {
+            waiter.onStart?(IosSpeechStartDownloadResult(started: false, requiresCellularConfirmation: false, snapshot: snapshot))
+            waiter.onFinish?(false)
         }
     }
 
@@ -1538,6 +1610,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         lock.lock()
         let wasInFlight = inFlight
         downloadGeneration &+= 1
+        invalidationGeneration &+= 1
         let cancelGen = downloadGeneration
         inFlight = false
         activeAllowCellular = false
@@ -1553,7 +1626,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         let completions = pendingCompletions
         pendingCompletions.removeAll()
         let cancelledDeferred = drainPendingPostDeleteStartsLocked()
-        let cancelledProbes = drainPendingColdStartProbesLocked()
+        let cancelledProbe = drainPendingColdStartProbesLocked()
         lock.unlock()
 
         assetPackCancel?()
@@ -1569,20 +1642,21 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             notifyStatusObservers(snapshot)
         }
         cancelDeferredPostDeleteStarts(cancelledDeferred, snapshot: snapshot)
-        cancelPendingColdStartProbes(cancelledProbes, snapshot: snapshot)
+        cancelPendingColdStartProbes(cancelledProbe, snapshot: snapshot)
         for cb in completions {
             cb(false)
         }
         workQueue.async { [weak self] in
             self?.removeStalePartFiles()
         }
-        return wasInFlight || !cancelledTasks.isEmpty || assetPackCancel != nil || !cancelledDeferred.isEmpty || !cancelledProbes.isEmpty
+        return wasInFlight || !cancelledTasks.isEmpty || assetPackCancel != nil || !cancelledDeferred.isEmpty || cancelledProbe != nil
     }
 
     public func deleteDownloadedModels(completion: (() -> Void)? = nil) {
         lock.lock()
         activeDeleteCount += 1
         downloadGeneration &+= 1
+        invalidationGeneration &+= 1
         inFlight = false
         activeAllowCellular = false
         lastNotifiedProgress = -1
@@ -1596,7 +1670,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         let completions = pendingCompletions
         pendingCompletions.removeAll()
         let cancelledDeferred = drainPendingPostDeleteStartsLocked()
-        let cancelledProbes = drainPendingColdStartProbesLocked()
+        let cancelledProbe = drainPendingColdStartProbesLocked()
         lock.unlock()
 
         assetPackCancel?()
@@ -1627,10 +1701,10 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
             }
         }
 
-        if !cancelledDeferred.isEmpty || !cancelledProbes.isEmpty {
+        if !cancelledDeferred.isEmpty || cancelledProbe != nil {
             let deferredSnapshot = statusSnapshot()
             cancelDeferredPostDeleteStarts(cancelledDeferred, snapshot: deferredSnapshot)
-            cancelPendingColdStartProbes(cancelledProbes, snapshot: deferredSnapshot)
+            cancelPendingColdStartProbes(cancelledProbe, snapshot: deferredSnapshot)
         }
         for cb in completions {
             cb(false)
@@ -1772,6 +1846,7 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     public func invalidateSession() {
         lock.lock()
         downloadGeneration &+= 1
+        invalidationGeneration &+= 1
         inFlight = false
         activeAllowCellular = false
         pathMonitor?.cancel()
@@ -1782,17 +1857,17 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
         let completions = pendingCompletions
         pendingCompletions.removeAll()
         let cancelledDeferred = drainPendingPostDeleteStartsLocked()
-        let cancelledProbes = drainPendingColdStartProbesLocked()
+        let cancelledProbe = drainPendingColdStartProbesLocked()
         let invalidateWifi = hasCreatedWifiSession
         let invalidateCellular = hasCreatedCellularSession
         lock.unlock()
 
         assetPackCancel?()
         finalizeCancelledTasks(cancelledTasks)
-        if !cancelledDeferred.isEmpty || !cancelledProbes.isEmpty {
+        if !cancelledDeferred.isEmpty || cancelledProbe != nil {
             let snap = statusSnapshot()
             cancelDeferredPostDeleteStarts(cancelledDeferred, snapshot: snap)
-            cancelPendingColdStartProbes(cancelledProbes, snapshot: snap)
+            cancelPendingColdStartProbes(cancelledProbe, snapshot: snap)
         }
         for cb in completions {
             cb(false)

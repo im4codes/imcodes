@@ -1961,6 +1961,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         var pendingResolve: ((IosSpeechNetworkStatus?) -> Void)?
         var probeCancelled = false
         let probeStartedExp = expectation(description: "cold-start probe held")
+        downloader.coldStartNetworkProbeTimeoutSeconds = 5.0
         downloader.coldStartNetworkProbeForTesting = { resolve in
             lock.withLock { pendingResolve = resolve }
             probeStartedExp.fulfill()
@@ -1990,6 +1991,288 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         resolve?(IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false))
         XCTAssertEqual(backend.downloadCalls, 0)
         XCTAssertEqual(downloader.status, .idle)
+    }
+
+    func testColdStartProbeTimeoutDefersAdmissionWhenUnknownAndCanRetryOnceObserved() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelsDir = root.appendingPathComponent("models-cold-timeout-unknown", isDirectory: true)
+        let packRoot = root.appendingPathComponent("apple-pack-unknown", isDirectory: true)
+        try FileManager.default.createDirectory(at: packRoot, withIntermediateDirectories: true)
+        let payload = Data("cold-timeout-unknown".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+        try payload.write(to: packRoot.appendingPathComponent("config.json"))
+        try Data().write(to: packRoot.appendingPathComponent("hotwords.txt"))
+
+        let backend = MockAppleHostedBackend()
+        let backendQueue = DispatchQueue(label: "test.cold-timeout.backend", qos: .default)
+        backend.downloadHandler = { onProgress, completion in
+            backendQueue.async {
+                onProgress(1.0)
+                completion(.success(packRoot))
+            }
+            return {}
+        }
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend
+        )
+        defer { downloader.invalidateSession() }
+
+        let probeLock = NSLock()
+        var probeCancelled = false
+        let probeStartedExp = expectation(description: "cold-start timeout probe started")
+        downloader.coldStartNetworkProbeTimeoutSeconds = 0.02
+        downloader.coldStartNetworkProbeForTesting = { _ in
+            probeStartedExp.fulfill()
+            return {
+                probeLock.withLock { probeCancelled = true }
+            }
+        }
+
+        let startExp = expectation(description: "cold-start timeout defers admission when network still unknown")
+        var timeoutResult: IosSpeechStartDownloadResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.startDownload(allowCellular: false) { result in
+                timeoutResult = result
+                startExp.fulfill()
+            }
+        }
+        wait(for: [probeStartedExp, startExp], timeout: 15)
+
+        XCTAssertEqual(timeoutResult?.started, false)
+        XCTAssertEqual(timeoutResult?.requiresCellularConfirmation, false)
+        XCTAssertEqual(timeoutResult?.snapshot.networkStatus.networkType, .unknown)
+        XCTAssertTrue(probeLock.withLock { probeCancelled })
+        XCTAssertEqual(backend.downloadCalls, 0)
+        XCTAssertEqual(downloader.status, .idle)
+
+        // Once persistent path monitor observes Wi-Fi, an immediate retry proceeds cleanly without cooldown.
+        downloader.recordObservedNetworkStatusForTesting(IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false))
+        let retryExp = expectation(description: "retry succeeds once Wi-Fi path is observed")
+        var retryOk = false
+        downloader.ensureDownloadedIfNeeded(allowCellular: false) { ok in
+            retryOk = ok
+            retryExp.fulfill()
+        }
+        wait(for: [retryExp], timeout: 15)
+        XCTAssertTrue(retryOk)
+        XCTAssertEqual(backend.downloadCalls, 1)
+        XCTAssertEqual(downloader.status, .ready)
+    }
+
+    func testColdStartProbeTimeoutReChecksObservedCellularStatusBeforeAdmitting() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let modelsDir = root.appendingPathComponent("models-cold-timeout-cell", isDirectory: true)
+        let payload = Data("cold-timeout-cell".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+
+        let backend = MockAppleHostedBackend()
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: modelsDir,
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend
+        )
+        defer { downloader.invalidateSession() }
+
+        let probeStartedExp = expectation(description: "cold-start probe started before persistent monitor updates")
+        downloader.coldStartNetworkProbeTimeoutSeconds = 0.03
+        downloader.coldStartNetworkProbeForTesting = { _ in
+            // Persistent monitor reports cellular before the 30ms one-shot probe timeout fires.
+            downloader.recordObservedNetworkStatusForTesting(IosSpeechNetworkStatus(networkType: .cellular, isExpensive: true))
+            probeStartedExp.fulfill()
+            return {}
+        }
+
+        let startExp = expectation(description: "timeout re-checks observed cellular status")
+        var result: IosSpeechStartDownloadResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.startDownload(allowCellular: false) { res in
+                result = res
+                startExp.fulfill()
+            }
+        }
+        wait(for: [probeStartedExp, startExp], timeout: 15)
+
+        XCTAssertEqual(result?.started, false)
+        XCTAssertEqual(result?.requiresCellularConfirmation, true)
+        XCTAssertEqual(result?.snapshot.networkStatus.networkType, .cellular)
+        XCTAssertEqual(backend.downloadCalls, 0)
+        XCTAssertEqual(downloader.status, .idle)
+    }
+
+    func testConcurrentColdStartDownloadsShareSingleProbeAndJoinSingleBackendDownload() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let packRoot = root.appendingPathComponent("apple-pack-concurrent", isDirectory: true)
+        try FileManager.default.createDirectory(at: packRoot, withIntermediateDirectories: true)
+        let payload = Data("cold-concurrent".utf8)
+        let testAssets = [
+            IosSpeechModelAsset(filename: "config.json", expectedSize: Int64(payload.count), expectedSha256: sha256(payload)),
+            IosSpeechModelAsset(filename: "hotwords.txt", expectedSize: 0, expectedSha256: IosSpeechModelDownloader.emptyFileSha256, downloadable: false),
+        ]
+        try payload.write(to: packRoot.appendingPathComponent("config.json"))
+        try Data().write(to: packRoot.appendingPathComponent("hotwords.txt"))
+
+        let backend = MockAppleHostedBackend()
+        let backendQueue = DispatchQueue(label: "test.cold-concurrent.backend", qos: .default)
+        let backendStartedExp = expectation(description: "single backend download started")
+        let finishLock = NSLock()
+        var pendingCompletion: ((Result<URL, Error>) -> Void)?
+        backend.downloadHandler = { onProgress, completion in
+            finishLock.withLock { pendingCompletion = completion }
+            backendQueue.async {
+                onProgress(0.5)
+                backendStartedExp.fulfill()
+            }
+            return {}
+        }
+
+        let downloader = IosSpeechModelDownloader(
+            modelsDirectory: root.appendingPathComponent("models-cold-concurrent", isDirectory: true),
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend
+        )
+        defer { downloader.invalidateSession() }
+
+        let probeLock = NSLock()
+        var probeInvocations = 0
+        var resolveProbe: ((IosSpeechNetworkStatus?) -> Void)?
+        let probeStartedExp = expectation(description: "shared cold-start probe started")
+        downloader.coldStartNetworkProbeTimeoutSeconds = 5.0
+        downloader.coldStartNetworkProbeForTesting = { resolve in
+            probeLock.withLock {
+                probeInvocations += 1
+                resolveProbe = resolve
+            }
+            probeStartedExp.fulfill()
+            return {}
+        }
+
+        let finishAExp = expectation(description: "caller A finished")
+        let finishBExp = expectation(description: "caller B finished")
+        var finishA = false
+        var finishB = false
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader.ensureDownloadedIfNeeded(allowCellular: false) {
+                finishA = $0
+                finishAExp.fulfill()
+            }
+        }
+        wait(for: [probeStartedExp], timeout: 15)
+
+        // Second concurrent cold-start caller joins while the first probe is still unresolved.
+        downloader.ensureDownloadedIfNeeded(allowCellular: false) {
+            finishB = $0
+            finishBExp.fulfill()
+        }
+
+        let resolve = probeLock.withLock { resolveProbe }
+        resolve?(IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false))
+
+        wait(for: [backendStartedExp], timeout: 15)
+        XCTAssertEqual(probeLock.withLock { probeInvocations }, 1)
+        XCTAssertEqual(backend.downloadCalls, 1)
+
+        let completeBackend = finishLock.withLock { pendingCompletion }
+        completeBackend?(.success(packRoot))
+
+        wait(for: [finishAExp, finishBExp], timeout: 15)
+        XCTAssertTrue(finishA)
+        XCTAssertTrue(finishB)
+        XCTAssertEqual(backend.downloadCalls, 1)
+        XCTAssertEqual(downloader.status, .ready)
+
+        // Also verify startDownload callers share a single probe and both receive started=true.
+        let backend2 = MockAppleHostedBackend()
+        let backend2StartedExp = expectation(description: "second instance backend started")
+        var pendingCompletion2: ((Result<URL, Error>) -> Void)?
+        backend2.downloadHandler = { onProgress, completion in
+            finishLock.withLock { pendingCompletion2 = completion }
+            backendQueue.async {
+                onProgress(0.5)
+                backend2StartedExp.fulfill()
+            }
+            return {}
+        }
+        let downloader2 = IosSpeechModelDownloader(
+            modelsDirectory: root.appendingPathComponent("models-cold-concurrent-start", isDirectory: true),
+            mirrorOrigins: ["https://huggingface.co"],
+            assets: testAssets,
+            sessionIdentifier: nil,
+            urlSessionConfiguration: nil,
+            networkStatusProvider: nil,
+            assetPackBackend: backend2
+        )
+        defer { downloader2.invalidateSession() }
+
+        var probeInvocations2 = 0
+        var resolveProbe2: ((IosSpeechNetworkStatus?) -> Void)?
+        let probe2StartedExp = expectation(description: "shared cold-start probe2 started")
+        downloader2.coldStartNetworkProbeTimeoutSeconds = 5.0
+        downloader2.coldStartNetworkProbeForTesting = { resolve in
+            probeLock.withLock {
+                probeInvocations2 += 1
+                resolveProbe2 = resolve
+            }
+            probe2StartedExp.fulfill()
+            return {}
+        }
+
+        let start1Exp = expectation(description: "start1 started")
+        let start2Exp = expectation(description: "start2 started")
+        var start1: IosSpeechStartDownloadResult?
+        var start2: IosSpeechStartDownloadResult?
+        DispatchQueue.global(qos: .userInitiated).async {
+            downloader2.startDownload(allowCellular: false) {
+                start1 = $0
+                start1Exp.fulfill()
+            }
+        }
+        wait(for: [probe2StartedExp], timeout: 15)
+
+        downloader2.startDownload(allowCellular: false) {
+            start2 = $0
+            start2Exp.fulfill()
+        }
+        let resolve2 = probeLock.withLock { resolveProbe2 }
+        resolve2?(IosSpeechNetworkStatus(networkType: .wifi, isExpensive: false))
+
+        wait(for: [start1Exp, start2Exp, backend2StartedExp], timeout: 15)
+        XCTAssertEqual(probeLock.withLock { probeInvocations2 }, 1)
+        XCTAssertEqual(backend2.downloadCalls, 1)
+        XCTAssertEqual(start1?.started, true)
+        XCTAssertEqual(start2?.started, true)
+
+        let ready2Exp = expectation(description: "downloader2 ready")
+        downloader2.addReadyObserver {
+            ready2Exp.fulfill()
+        }
+        let completeBackend2 = finishLock.withLock { pendingCompletion2 }
+        completeBackend2?(.success(packRoot))
+        wait(for: [ready2Exp], timeout: 15)
+        XCTAssertEqual(downloader2.status, .ready)
     }
 }
 
