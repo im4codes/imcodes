@@ -2716,6 +2716,16 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
       expect(partialMultiPolicy).toContain('https://only-second.example.com');
       expect(partialMultiPolicy).not.toMatch(/\shttps:(?:\s|,|;|$)/);
 
+      // Duplicate frame-ancestors within the same policy: browsers honor ONLY the first occurrence; later duplicates must be dropped
+      const duplicateInSamePolicy = rewriteCollaboraCspHeader(
+        "default-src 'self'; frame-ancestors https://first-only.example.com; script-src 'self'; frame-ancestors https://ignored-duplicate.example.com",
+        { SERVER_URL: 'https://app.example.com' },
+      );
+      expect(duplicateInSamePolicy).toContain('https://first-only.example.com');
+      expect(duplicateInSamePolicy).not.toContain('https://ignored-duplicate.example.com');
+      expect(duplicateInSamePolicy.match(/\bframe-ancestors\b/gi)).toHaveLength(1);
+      expect(duplicateInSamePolicy).toContain("script-src 'self'");
+
       const noUpstreamCsp = rewriteCollaboraCspHeader(null, {
         SERVER_URL: 'https://app.example.com',
         COLLABORA_PUBLIC_URL: 'https://office.example.com/collabora',

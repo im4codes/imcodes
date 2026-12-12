@@ -165,8 +165,8 @@ export function rewriteCollaboraCspHeader(
           if (frameAncestorsIndex === -1) {
             frameAncestorsIndex = nextDirectives.length;
             nextDirectives.push('');
+            upstreamTokens.push(...tokens.slice(1));
           }
-          upstreamTokens.push(...tokens.slice(1));
           continue;
         }
         nextDirectives.push(directive);
