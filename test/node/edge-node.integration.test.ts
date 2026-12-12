@@ -1091,26 +1091,34 @@ describe('imcodes-edge compiled Rust binary integration', () => {
     let authCount = 0;
     const httpServer = http.createServer();
     const wss = new WebSocketServer({ noServer: true });
+    await new Promise<void>((resolveListen) => httpServer.listen(0, '127.0.0.1', () => resolveListen()));
+    const { port } = httpServer.address() as { port: number };
+    const serverUrl = `http://127.0.0.1:${port}`;
     httpServer.on('upgrade', (req, socket, head) => {
       wss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('message', (raw) => {
           const msg = JSON.parse(raw.toString()) as { type?: string };
           if (msg.type === 'auth') {
             authCount += 1;
-            ws.send(JSON.stringify({ type: 'auth_ok' }));
           } else if (msg.type === 'heartbeat') {
-            ws.send(JSON.stringify({ type: 'heartbeat_ack', serverTime: Date.now() }));
+            ws.send(JSON.stringify({
+              type: 'heartbeat_ack',
+              serverId,
+              abiProfile: 'edge',
+              nodeId: '9876543210',
+              serverUrls: [serverUrl],
+              serverTime: Date.now(),
+              sentAt: Date.now(),
+            }));
           }
         });
       });
     });
-    await new Promise<void>((resolveListen) => httpServer.listen(0, '127.0.0.1', () => resolveListen()));
-    const { port } = httpServer.address() as { port: number };
 
     await writeFile(credPath, JSON.stringify({
       version: 2,
       serverId,
-      serverUrl: `http://127.0.0.1:${port}`,
+      serverUrl,
       token,
       installId: 'inst-lock-e2e',
       abiProfile: 'edge',
