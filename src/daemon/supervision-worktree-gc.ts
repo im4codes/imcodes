@@ -14,7 +14,7 @@ import {
   utimes,
   writeFile,
 } from 'node:fs/promises';
-import { cpus, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { TASK_PAIR_WORKTREE_PREFIX } from '../../shared/task-pair.js';
 import type { SupervisionRetentionGcResult } from './supervision-retention-gc.js';
@@ -324,7 +324,59 @@ function nextTurn(): Promise<void> {
   return new Promise((resolveTurn) => setImmediate(resolveTurn));
 }
 
+export type TaskPairGitObserverEvent = {
+  phase: 'start' | 'end';
+  subcommand: string;
+  args: readonly string[];
+};
+
+let taskPairGitObserverForTests: ((event: TaskPairGitObserverEvent) => void) | undefined;
+
+/** Test hook to observe real git subcommand invocations and concurrency without mocking git. */
+export function setTaskPairGitObserverForTests(
+  observer: ((event: TaskPairGitObserverEvent) => void) | undefined,
+): void {
+  taskPairGitObserverForTests = observer;
+}
+
+function observeGitStart(subcommand: string, args: readonly string[]): () => void {
+  const observer = taskPairGitObserverForTests;
+  if (!observer) return () => {};
+  observer({ phase: 'start', subcommand, args });
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    observer({ phase: 'end', subcommand, args });
+  };
+}
+
+class AsyncSemaphore {
+  private active = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly limit: number) {}
+
+  async run<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.active >= this.limit) {
+      await new Promise<void>((resolveWait) => {
+        this.waiters.push(resolveWait);
+      });
+    }
+    this.active += 1;
+    try {
+      return await fn();
+    } finally {
+      this.active -= 1;
+      const next = this.waiters.shift();
+      if (next) next();
+    }
+  }
+}
+
 async function runGit(cwd: string, args: readonly string[]): Promise<GitRunResult> {
+  const subcommand = args.find((arg) => !arg.startsWith('-')) ?? args[0] ?? '';
+  const endObserve = observeGitStart(subcommand, args);
   try {
     const result = await execFileAsync('git', [...args], {
       cwd,
@@ -340,6 +392,8 @@ async function runGit(cwd: string, args: readonly string[]): Promise<GitRunResul
       stdout: typeof candidate.stdout === 'string' ? candidate.stdout : '',
       stderr: typeof candidate.stderr === 'string' ? candidate.stderr : '',
     };
+  } finally {
+    endObserve();
   }
 }
 
@@ -590,6 +644,8 @@ export async function countTaskPairUnpushedCommits(repoPath: string, baseRevisio
 /** The integration ref a worktree's commits are measured against unless a caller names another. */
 export const TASK_PAIR_DEFAULT_INTEGRATION_REF = 'origin/dev' as const;
 
+const CHERRY_SEMAPHORE = new AsyncSemaphore(2);
+
 /**
  * The executor commits after `baseRevision` (up to `head`, default HEAD) that are neither reachable from nor
  * patch-equivalent to `integrationRef` (default origin/dev): what Brain has not integrated yet. Oldest first.
@@ -607,7 +663,9 @@ export async function listTaskPairCommitsNotInIntegration(
   if (!commits.ok) return undefined;
   const hashes = commits.stdout.trim().split(/\s+/u).filter(Boolean);
   if (hashes.length === 0) return [];
-  const cherry = await exec(repoPath, ['cherry', integrationRef, head]);
+  const cherry = options.run
+    ? await exec(repoPath, ['cherry', integrationRef, head])
+    : await CHERRY_SEMAPHORE.run(() => exec(repoPath, ['cherry', integrationRef, head]));
   if (!cherry.ok) return undefined;
   const unique = new Set(cherry.stdout.split(/\r?\n/u).flatMap((line) => {
     const match = /^\+\s+([0-9a-f]{40})$/u.exec(line.trim());
@@ -677,10 +735,76 @@ const PRIMARY_TASK_PAIR_INTEGRATION_REFS = [
 ] as const;
 const PATCH_ID_STREAM_TIMEOUT_MS = 60_000;
 const CONTAINS_BATCH_SIZE = 64;
-const CHERRY_FALLBACK_CONCURRENCY = 8;
-const PATCH_INDEX_SHARD_MIN_COMMITS = 64;
-const PATCH_INDEX_MAX_SHARDS = 6;
+const CHERRY_FALLBACK_CONCURRENCY = 2;
+const PATCH_INDEX_MAX_SHARDS = 2;
+const PATCH_ID_BATCH_SIZE = 500;
+const PATCH_ID_SEMAPHORE = new AsyncSemaphore(PATCH_INDEX_MAX_SHARDS);
 const EMPTY_DIFF_PATCH_KEY = '__empty_diff__';
+const COMMIT_PATCH_ID_CACHE_MAX = 10_000;
+const WORKTREE_RESULT_CACHE_MAX = 512;
+const WORKTREE_RESULT_CACHE_TTL_MS = 10 * 60_000;
+const EPHEMERAL_PAIR_REF_RE = /^refs\/(?:heads|remotes\/[^/]+)\/pair\//u;
+
+const commitPatchIdCache = new Map<string, string>();
+const worktreeResultCache = new Map<string, { commits: string[]; at: number }>();
+const inFlightCommitChecks = new Map<string, Promise<string[] | undefined>>();
+
+/** Test helper to clear cross-sweep caches between isolated unit tests. */
+export function resetTaskPairCommitCacheForTests(): void {
+  commitPatchIdCache.clear();
+  worktreeResultCache.clear();
+  inFlightCommitChecks.clear();
+}
+
+function isEphemeralPairBranchRef(ref: string): boolean {
+  return EPHEMERAL_PAIR_REF_RE.test(ref);
+}
+
+function getCachedCommitPatchId(sha: string): string | undefined {
+  const value = commitPatchIdCache.get(sha);
+  if (value === undefined) return undefined;
+  commitPatchIdCache.delete(sha);
+  commitPatchIdCache.set(sha, value);
+  return value;
+}
+
+function setCachedCommitPatchId(sha: string, patchId: string): void {
+  if (commitPatchIdCache.has(sha)) commitPatchIdCache.delete(sha);
+  commitPatchIdCache.set(sha, patchId);
+  while (commitPatchIdCache.size > COMMIT_PATCH_ID_CACHE_MAX) {
+    const oldest = commitPatchIdCache.keys().next().value;
+    if (oldest === undefined) break;
+    commitPatchIdCache.delete(oldest);
+  }
+}
+
+function getCachedWorktreeResult(key: string, now = Date.now()): string[] | undefined {
+  const entry = worktreeResultCache.get(key);
+  if (!entry) return undefined;
+  if (now - entry.at > WORKTREE_RESULT_CACHE_TTL_MS) {
+    worktreeResultCache.delete(key);
+    return undefined;
+  }
+  worktreeResultCache.delete(key);
+  worktreeResultCache.set(key, entry);
+  return [...entry.commits];
+}
+
+function setCachedWorktreeResult(key: string, commits: readonly string[], now = Date.now()): void {
+  if (worktreeResultCache.has(key)) worktreeResultCache.delete(key);
+  worktreeResultCache.set(key, { commits: [...commits], at: now });
+  while (worktreeResultCache.size > WORKTREE_RESULT_CACHE_MAX) {
+    const oldest = worktreeResultCache.keys().next().value;
+    if (oldest === undefined) break;
+    worktreeResultCache.delete(oldest);
+  }
+}
+
+function computeBranchRefsDigest(refs: readonly TaskPairBranchRef[]): string {
+  return createHash('sha1')
+    .update(refs.map((entry) => `${entry.ref}\u0000${entry.tip}`).sort().join('\n'))
+    .digest('hex');
+}
 
 export interface TaskPairBranchPatchCache {
   /** Register a worktree and its base revision before scanning a sweep so the repo anchor can be computed once. */
@@ -699,6 +823,7 @@ class TaskPairBranchPatchCacheImpl implements TaskPairBranchPatchCache {
   readonly worktreeBlocksByCommonDir = new Map<string, Promise<Map<string, string> | undefined>>();
   readonly containsRefsByCommonDirKey = new Map<string, Promise<Set<string> | undefined>>();
   readonly patchIndexByCommonDir = new Map<string, CommonDirPatchIndex>();
+  readonly patchIndexBuildTailByCommonDir = new Map<string, Promise<void>>();
   readonly registeredWorktrees: Array<{ worktreePath: string; baseRevision: string }> = [];
 
   registerWorktreeBase(worktreePath: string, baseRevision: string): void {
@@ -740,6 +865,8 @@ function streamPatchIdPipeline(
   timeoutMs = PATCH_ID_STREAM_TIMEOUT_MS,
 ): Promise<Map<string, string> | undefined> {
   return new Promise((resolvePromise) => {
+    const endProducerObserve = observeGitStart(producerArgs[0] ?? 'diff-tree', producerArgs);
+    const endPatchObserve = observeGitStart('patch-id', ['patch-id', '--stable']);
     const producerChild = spawn(
       'git',
       ['-C', repoPath, '-c', 'color.ui=false', '-c', 'log.showSignature=false', ...producerArgs],
@@ -760,6 +887,8 @@ function streamPatchIdPipeline(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      endProducerObserve();
+      endPatchObserve();
       resolvePromise(result);
     };
     const killBoth = () => {
@@ -821,12 +950,51 @@ function streamCommitPatchIdsFromList(
   timeoutMs = PATCH_ID_STREAM_TIMEOUT_MS,
 ): Promise<Map<string, string> | undefined> {
   if (commits.length === 0) return Promise.resolve(new Map());
-  return streamPatchIdPipeline(
+  return PATCH_ID_SEMAPHORE.run(() => streamPatchIdPipeline(
     repoPath,
     ['diff-tree', '--stdin', '-p', '--root', '--no-ext-diff', '--no-color', '--no-merges'],
     `${commits.join('\n')}\n`,
     timeoutMs,
+  ));
+}
+
+async function resolveCommitPatchIds(
+  repoPath: string,
+  commits: readonly string[],
+  timeoutMs = PATCH_ID_STREAM_TIMEOUT_MS,
+): Promise<Map<string, string> | undefined> {
+  const result = new Map<string, string>();
+  const uncached: string[] = [];
+  for (const sha of commits) {
+    const cached = getCachedCommitPatchId(sha);
+    if (cached !== undefined) {
+      result.set(sha, cached);
+    } else {
+      uncached.push(sha);
+    }
+  }
+  if (uncached.length === 0) return result;
+
+  const batches: string[][] = [];
+  for (let i = 0; i < uncached.length; i += PATCH_ID_BATCH_SIZE) {
+    batches.push(uncached.slice(i, i + PATCH_ID_BATCH_SIZE));
+  }
+  const batchMaps = await Promise.all(
+    batches.map(async (batch) => {
+      const map = await streamCommitPatchIdsFromList(repoPath, batch, timeoutMs);
+      if (!map) return undefined;
+      for (const sha of batch) {
+        const patchId = map.get(sha) ?? EMPTY_DIFF_PATCH_KEY;
+        setCachedCommitPatchId(sha, patchId);
+      }
+      return map;
+    }),
   );
+  if (batchMaps.some((map) => !map)) return undefined;
+  for (const sha of uncached) {
+    result.set(sha, getCachedCommitPatchId(sha) ?? EMPTY_DIFF_PATCH_KEY);
+  }
+  return result;
 }
 
 function dedupeBranchRefsByTip(listed: readonly TaskPairBranchRef[]): {
@@ -864,9 +1032,11 @@ async function checkRefsWithCherry(
 ): Promise<string[]> {
   let best = initialBest;
   if (refs.length === 0 || best.length === 0) return best;
-  if (concurrency <= 1) {
+  const runLimitedCherry = (ref: string) => CHERRY_SEMAPHORE.run(() => runGit(repoPath, ['cherry', ref, head]));
+  const effectiveConcurrency = Math.max(1, Math.min(CHERRY_FALLBACK_CONCURRENCY, concurrency, refs.length));
+  if (effectiveConcurrency <= 1) {
     for (const entry of refs) {
-      const cherry = await runGit(repoPath, ['cherry', entry.ref, head]);
+      const cherry = await runLimitedCherry(entry.ref);
       if (!cherry.ok) continue;
       const unique = parseGitCherryUnique(cherry.stdout);
       const uniquePairCommits = hashes.filter((hash) => unique.has(hash));
@@ -877,13 +1047,12 @@ async function checkRefsWithCherry(
   }
   let index = 0;
   let stopped = false;
-  const workerCount = Math.min(concurrency, refs.length);
-  await Promise.all(Array.from({ length: workerCount }, async () => {
+  await Promise.all(Array.from({ length: effectiveConcurrency }, async () => {
     while (!stopped) {
       const currentIndex = index++;
       if (currentIndex >= refs.length) return;
       const entry = refs[currentIndex]!;
-      const cherry = await runGit(repoPath, ['cherry', entry.ref, head]);
+      const cherry = await runLimitedCherry(entry.ref);
       if (stopped || !cherry.ok) continue;
       const unique = parseGitCherryUnique(cherry.stdout);
       const uniquePairCommits = hashes.filter((hash) => unique.has(hash));
@@ -921,9 +1090,19 @@ function streamGitNonMergeHashes(
   timeoutMs = PATCH_ID_STREAM_TIMEOUT_MS,
 ): Promise<string[] | undefined> {
   return new Promise((resolvePromise) => {
+    const args = [
+      'rev-list',
+      '--no-merges',
+      '--exclude=refs/heads/pair/*',
+      '--branches',
+      '--exclude=refs/remotes/*/pair/*',
+      '--remotes',
+      ...(anchor ? ['--not', anchor] : []),
+    ];
+    const endObserve = observeGitStart('rev-list', args);
     const child = spawn(
       'git',
-      ['-C', repoPath, 'rev-list', '--no-merges', '--branches', '--remotes', ...(anchor ? ['--not', anchor] : [])],
+      ['-C', repoPath, ...args],
       { stdio: ['ignore', 'pipe', 'ignore'] },
     );
     let settled = false;
@@ -932,6 +1111,7 @@ function streamGitNonMergeHashes(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      endObserve();
       resolvePromise(result);
     };
     const timer = setTimeout(() => {
@@ -958,7 +1138,7 @@ function streamGitNonMergeHashes(
 
 async function getBranchPatchIndex(
   repoPath: string,
-  baseRevision: string,
+  anchorRevision: string | undefined,
   cache?: TaskPairBranchPatchCacheImpl,
 ): Promise<Map<string, string[]> | undefined> {
   const buildForAnchor = async (anchor: string | undefined): Promise<Map<string, string[]> | undefined> => {
@@ -966,23 +1146,8 @@ async function getBranchPatchIndex(
     if (!allNonMergeHashes) return undefined;
     if (allNonMergeHashes.length === 0) return new Map();
 
-    const shardCount = allNonMergeHashes.length < PATCH_INDEX_SHARD_MIN_COMMITS
-      ? 1
-      : Math.min(PATCH_INDEX_MAX_SHARDS, Math.max(1, cpus().length), Math.ceil(allNonMergeHashes.length / PATCH_INDEX_SHARD_MIN_COMMITS));
-    const shards: string[][] = Array.from({ length: shardCount }, () => []);
-    for (let i = 0; i < allNonMergeHashes.length; i++) {
-      shards[i % shardCount]!.push(allNonMergeHashes[i]!);
-    }
-    const shardMaps = await Promise.all(
-      shards.filter((shard) => shard.length > 0).map((shard) => streamCommitPatchIdsFromList(repoPath, shard)),
-    );
-    if (shardMaps.some((map) => !map)) return undefined;
-
-    const commitToPatch = new Map<string, string>();
-    for (const shardMap of shardMaps) {
-      if (!shardMap) continue;
-      for (const [sha, patchId] of shardMap) commitToPatch.set(sha, patchId);
-    }
+    const commitToPatch = await resolveCommitPatchIds(repoPath, allNonMergeHashes);
+    if (!commitToPatch) return undefined;
 
     const patchToCommits = new Map<string, string[]>();
     for (const [sha, patchId] of commitToPatch) {
@@ -990,35 +1155,25 @@ async function getBranchPatchIndex(
       if (list) list.push(sha);
       else patchToCommits.set(patchId, [sha]);
     }
-    for (const sha of allNonMergeHashes) {
-      if (commitToPatch.has(sha)) continue;
-      const list = patchToCommits.get(EMPTY_DIFF_PATCH_KEY);
-      if (list) list.push(sha);
-      else patchToCommits.set(EMPTY_DIFF_PATCH_KEY, [sha]);
-    }
     return patchToCommits;
   };
 
-  if (!cache) return buildForAnchor(baseRevision);
+  if (!cache) return buildForAnchor(anchorRevision);
 
   const commonDir = await resolveGitCommonDir(repoPath, cache);
-  const existing = cache.patchIndexByCommonDir.get(commonDir);
-  if (existing) {
-    await existing.ready;
-    if (existing.anchor === undefined) return existing.patchIdToCommits;
-    const isAncestor = await runGit(repoPath, ['merge-base', '--is-ancestor', existing.anchor, baseRevision]);
-    if (isAncestor.ok) return existing.patchIdToCommits;
-  }
+  const runSerialized = async (): Promise<Map<string, string[]> | undefined> => {
+    const existing = cache.patchIndexByCommonDir.get(commonDir);
+    if (existing) {
+      await existing.ready;
+      if (existing.anchor === undefined) return existing.patchIdToCommits;
+      if (anchorRevision) {
+        const isAncestor = await runGit(repoPath, ['merge-base', '--is-ancestor', existing.anchor, anchorRevision]);
+        if (isAncestor.ok) return existing.patchIdToCommits;
+      }
+    }
 
-  // Register the index entry synchronously before awaiting anchor resolution so concurrent
-  // dryRun workers share the single patch-id scan instead of rebuilding it in parallel.
-  const entry: CommonDirPatchIndex = {
-    ready: Promise.resolve(),
-    anchor: undefined,
-    patchIdToCommits: Promise.resolve(undefined),
-  };
-  const anchorPromise = (async (): Promise<string | undefined> => {
-    const seededBases: string[] = [baseRevision];
+    const seededBases: string[] = [];
+    if (anchorRevision) seededBases.push(anchorRevision);
     if (existing?.anchor) seededBases.push(existing.anchor);
     const registeredBases = await Promise.all(
       cache.registeredWorktrees.map(async (item) => (
@@ -1028,14 +1183,23 @@ async function getBranchPatchIndex(
     for (const base of registeredBases) {
       if (base) seededBases.push(base);
     }
-    const anchor = await resolveCommonAnchor(repoPath, seededBases);
-    entry.anchor = anchor;
-    return anchor;
-  })();
-  entry.ready = anchorPromise.then(() => undefined);
-  entry.patchIdToCommits = anchorPromise.then((anchor) => buildForAnchor(anchor));
-  cache.patchIndexByCommonDir.set(commonDir, entry);
-  return entry.patchIdToCommits;
+    const anchor = anchorRevision === undefined
+      ? undefined
+      : await resolveCommonAnchor(repoPath, seededBases);
+    const patchPromise = buildForAnchor(anchor);
+    const entry: CommonDirPatchIndex = {
+      ready: Promise.resolve(),
+      anchor,
+      patchIdToCommits: patchPromise,
+    };
+    cache.patchIndexByCommonDir.set(commonDir, entry);
+    return patchPromise;
+  };
+
+  const tail = cache.patchIndexBuildTailByCommonDir.get(commonDir) ?? Promise.resolve();
+  const next = tail.then(runSerialized);
+  cache.patchIndexBuildTailByCommonDir.set(commonDir, next.then(() => undefined, () => undefined));
+  return next;
 }
 
 async function listBranchesContainingAnyCommit(
@@ -1068,6 +1232,58 @@ async function listBranchesContainingAnyCommit(
   return promise;
 }
 
+const COMMIT_HEX_RE = /^[0-9a-f]{40,64}$/iu;
+
+async function resolveCommonDirAndHead(
+  repoPath: string,
+  head: string,
+  baseRevision: string,
+): Promise<{ commonDir: string; headSha: string; baseSha: string } | undefined> {
+  const revInfo = await runGit(repoPath, ['rev-parse', '--path-format=absolute', '--git-common-dir', '--verify', `${head}^{commit}`]);
+  if (!revInfo.ok) return undefined;
+  const lines = revInfo.stdout.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+  if (lines.length < 2) return undefined;
+  const commonDir = resolve(repoPath, lines[0]!);
+  const headSha = lines[1]!.toLowerCase();
+  if (!COMMIT_HEX_RE.test(headSha)) return undefined;
+
+  let baseSha: string;
+  if (COMMIT_HEX_RE.test(baseRevision)) {
+    baseSha = baseRevision.toLowerCase();
+  } else {
+    const baseInfo = await runGit(repoPath, ['rev-parse', '--verify', `${baseRevision}^{commit}`]);
+    if (!baseInfo.ok) return undefined;
+    const resolvedBase = baseInfo.stdout.trim().toLowerCase();
+    if (!COMMIT_HEX_RE.test(resolvedBase)) return undefined;
+    baseSha = resolvedBase;
+  }
+  return { commonDir, headSha, baseSha };
+}
+
+async function resolveEffectivePatchAnchor(
+  repoPath: string,
+  baseSha: string,
+  headSha: string,
+  topPrimaryTip: string | undefined,
+): Promise<string | undefined> {
+  const baseAncestorCheck = await runGit(repoPath, ['merge-base', '--is-ancestor', baseSha, headSha]);
+  if (baseAncestorCheck.ok) return baseSha;
+
+  const baseMerge = await runGit(repoPath, ['merge-base', baseSha, headSha]);
+  if (baseMerge.ok) {
+    const anchor = baseMerge.stdout.trim().split(/\s+/u)[0];
+    if (anchor) return anchor;
+  }
+  if (topPrimaryTip) {
+    const primaryMerge = await runGit(repoPath, ['merge-base', topPrimaryTip, headSha]);
+    if (primaryMerge.ok) {
+      const anchor = primaryMerge.stdout.trim().split(/\s+/u)[0];
+      if (anchor) return anchor;
+    }
+  }
+  return undefined;
+}
+
 /**
  * The executor commits after `baseRevision` that are not represented by any
  * local or remote branch. A cherry-picked equivalent is considered
@@ -1083,18 +1299,16 @@ export async function listTaskPairCommitsNotInAnyBranch(
 ): Promise<string[] | undefined> {
   const head = options.head ?? 'HEAD';
   const cache = options.cache instanceof TaskPairBranchPatchCacheImpl ? options.cache : undefined;
-  const [commits, containingBranches] = await Promise.all([
-    runGit(repoPath, ['rev-list', '--reverse', `${baseRevision}..${head}`]),
-    listTaskPairBranchesContaining(repoPath, head),
-  ]);
-  if (!commits.ok) return undefined;
-  const hashes = commits.stdout.trim().split(/\s+/u).filter(Boolean);
-  if (hashes.length === 0) return [];
+  const resolved = await resolveCommonDirAndHead(repoPath, head, baseRevision);
+  if (!resolved) return undefined;
+  const { commonDir, headSha, baseSha } = resolved;
+  if (headSha === baseSha) return [];
 
-  if (containingBranches?.length) return [];
   let listed: TaskPairBranchRef[] | undefined;
   if (cache) {
-    const commonDir = await resolveGitCommonDir(repoPath, cache);
+    if (!cache.commonDirPromises.has(repoPath)) {
+      cache.commonDirPromises.set(repoPath, Promise.resolve(commonDir));
+    }
     let refPromise = cache.branchRefsByCommonDir.get(commonDir);
     if (!refPromise) {
       refPromise = listTaskPairBranchRefs(repoPath);
@@ -1105,93 +1319,130 @@ export async function listTaskPairCommitsNotInAnyBranch(
     listed = await listTaskPairBranchRefs(repoPath);
   }
   if (!listed) return undefined;
-  if (listed.length === 0) return hashes;
 
-  const { primaryRefs, remainingRefs } = dedupeBranchRefsByTip(listed);
-  const allDedupedRefs = [...primaryRefs, ...remainingRefs];
-  if (allDedupedRefs.length <= 8) {
-    const best = await checkRefsWithCherry(repoPath, head, primaryRefs, hashes, hashes, 1);
-    if (best.length === 0 || remainingRefs.length === 0) return best;
-    return checkRefsWithCherry(repoPath, head, remainingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
+  const branchTipsDigest = computeBranchRefsDigest(listed);
+  const resultCacheKey = `${commonDir}\0${headSha}\0${baseSha}\0${branchTipsDigest}`;
+  const cachedResult = getCachedWorktreeResult(resultCacheKey);
+  if (cachedResult !== undefined) return cachedResult;
+
+  const existingInFlight = inFlightCommitChecks.get(resultCacheKey);
+  if (existingInFlight) {
+    const shared = await existingInFlight;
+    return shared ? [...shared] : undefined;
   }
 
-  const primarySet = new Set(primaryRefs);
-  const fallbackRefs = async (initialBest: string[], refsToCheck: readonly TaskPairBranchRef[]) => {
-    const orderedPrimary = refsToCheck.filter((entry) => primarySet.has(entry));
-    const orderedRemaining = refsToCheck.filter((entry) => !primarySet.has(entry));
-    const currentBest = await checkRefsWithCherry(repoPath, head, orderedPrimary, hashes, initialBest, 1);
-    if (currentBest.length === 0 || orderedRemaining.length === 0) return currentBest;
-    return checkRefsWithCherry(repoPath, head, orderedRemaining, hashes, currentBest, CHERRY_FALLBACK_CONCURRENCY);
-  };
+  const compute = async (): Promise<string[] | undefined> => {
+    const [commits, containingBranches] = await Promise.all([
+      runGit(repoPath, ['rev-list', '--reverse', `${baseSha}..${headSha}`]),
+      listTaskPairBranchesContaining(repoPath, headSha),
+    ]);
+    if (!commits.ok) return undefined;
+    const hashes = commits.stdout.trim().split(/\s+/u).filter(Boolean);
+    if (hashes.length === 0) return [];
+    if (containingBranches?.length) return [];
 
-  const topPrimaryTip = primaryRefs[0]?.tip;
-  const nonMergeResult = await runGit(repoPath, [
-    'rev-list',
-    '--reverse',
-    '--no-merges',
-    `${baseRevision}..${head}`,
-    ...(topPrimaryTip ? ['--not', topPrimaryTip] : []),
-  ]);
-  if (!nonMergeResult.ok) return fallbackRefs(hashes, allDedupedRefs);
-  const nonMergeHashes = nonMergeResult.stdout.trim().split(/\s+/u).filter(Boolean);
-  if (nonMergeHashes.length === 0) return [];
+    // Exclude ephemeral pair-private branches (`refs/heads/pair/*`) from cherry-pick integration targets
+    // so sibling active/unmerged pair branches neither count as integrated nor cause O(W * B) cherry scans.
+    const integrationRefs = listed!.filter((entry) => !isEphemeralPairBranchRef(entry.ref));
+    if (integrationRefs.length === 0) return hashes;
 
-  const nonMergeSet = new Set(nonMergeHashes);
-  let best = hashes.filter((hash) => nonMergeSet.has(hash));
-  let uncheckedRefs = allDedupedRefs;
-
-  const baseAncestorCheck = await runGit(repoPath, ['merge-base', '--is-ancestor', baseRevision, head]);
-  if (!baseAncestorCheck.ok) {
-    return fallbackRefs(best, uncheckedRefs);
-  }
-
-  const headPatchIds = await streamCommitPatchIdsFromList(repoPath, best);
-  if (!headPatchIds) {
-    return fallbackRefs(best, uncheckedRefs);
-  }
-
-  const patchIndex = await getBranchPatchIndex(repoPath, baseRevision, cache);
-  if (!patchIndex) {
-    return fallbackRefs(best, uncheckedRefs);
-  }
-
-  const collectMatchingBranchShas = (targetHashes: readonly string[]) => {
-    const shas = new Set<string>();
-    for (const hash of targetHashes) {
-      const patchId = headPatchIds.get(hash) ?? EMPTY_DIFF_PATCH_KEY;
-      const candidates = patchIndex.get(patchId);
-      if (!candidates) continue;
-      for (const sha of candidates) shas.add(sha);
+    const { primaryRefs, remainingRefs } = dedupeBranchRefsByTip(integrationRefs);
+    const allDedupedRefs = [...primaryRefs, ...remainingRefs];
+    if (allDedupedRefs.length <= 8) {
+      const best = await checkRefsWithCherry(repoPath, headSha, primaryRefs, hashes, hashes, 1);
+      if (best.length === 0 || remainingRefs.length === 0) return best;
+      return checkRefsWithCherry(repoPath, headSha, remainingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
     }
-    return shas;
-  };
 
-  let matchingBranchShas = collectMatchingBranchShas(best);
-  if (matchingBranchShas.size === 0) return best;
+    const primarySet = new Set(primaryRefs);
+    const fallbackRefs = async (initialBest: string[], refsToCheck: readonly TaskPairBranchRef[]) => {
+      const orderedPrimary = refsToCheck.filter((entry) => primarySet.has(entry));
+      const orderedRemaining = refsToCheck.filter((entry) => !primarySet.has(entry));
+      const currentBest = await checkRefsWithCherry(repoPath, headSha, orderedPrimary, hashes, initialBest, 1);
+      if (currentBest.length === 0 || orderedRemaining.length === 0) return currentBest;
+      return checkRefsWithCherry(repoPath, headSha, orderedRemaining, hashes, currentBest, CHERRY_FALLBACK_CONCURRENCY);
+    };
 
-  let candidateRefNames = await listBranchesContainingAnyCommit(repoPath, [...matchingBranchShas], cache);
-  if (!candidateRefNames) {
-    return fallbackRefs(best, uncheckedRefs);
-  }
-  let matchingRefs = uncheckedRefs.filter((entry) => candidateRefNames!.has(entry.ref));
-  if (matchingRefs.length === 0) return best;
+    const topPrimaryTip = primaryRefs[0]?.tip;
+    const nonMergeResult = await runGit(repoPath, [
+      'rev-list',
+      '--reverse',
+      '--no-merges',
+      `${baseSha}..${headSha}`,
+      ...(topPrimaryTip ? ['--not', topPrimaryTip] : []),
+    ]);
+    if (!nonMergeResult.ok) return fallbackRefs(hashes, allDedupedRefs);
+    const nonMergeHashes = nonMergeResult.stdout.trim().split(/\s+/u).filter(Boolean);
+    if (nonMergeHashes.length === 0) return [];
 
-  if (matchingRefs.length > 2 && primaryRefs.length > 0 && candidateRefNames.has(primaryRefs[0]!.ref)) {
-    const topPrimary = primaryRefs[0]!;
-    best = await checkRefsWithCherry(repoPath, head, [topPrimary], hashes, best, 1);
-    if (best.length === 0) return [];
-    uncheckedRefs = uncheckedRefs.filter((entry) => entry.ref !== topPrimary.ref);
-    matchingBranchShas = collectMatchingBranchShas(best);
+    const nonMergeSet = new Set(nonMergeHashes);
+    let best = hashes.filter((hash) => nonMergeSet.has(hash));
+    let uncheckedRefs = allDedupedRefs;
+
+    const effectiveAnchor = await resolveEffectivePatchAnchor(repoPath, baseSha, headSha, topPrimaryTip);
+
+    const headPatchIds = await resolveCommitPatchIds(repoPath, best);
+    if (!headPatchIds) {
+      return fallbackRefs(best, uncheckedRefs);
+    }
+
+    const patchIndex = await getBranchPatchIndex(repoPath, effectiveAnchor, cache);
+    if (!patchIndex) {
+      return fallbackRefs(best, uncheckedRefs);
+    }
+
+    const collectMatchingBranchShas = (targetHashes: readonly string[]) => {
+      const shas = new Set<string>();
+      for (const hash of targetHashes) {
+        const patchId = headPatchIds.get(hash) ?? EMPTY_DIFF_PATCH_KEY;
+        const candidates = patchIndex.get(patchId);
+        if (!candidates) continue;
+        for (const sha of candidates) shas.add(sha);
+      }
+      return shas;
+    };
+
+    let matchingBranchShas = collectMatchingBranchShas(best);
     if (matchingBranchShas.size === 0) return best;
-    candidateRefNames = await listBranchesContainingAnyCommit(repoPath, [...matchingBranchShas], cache);
+
+    let candidateRefNames = await listBranchesContainingAnyCommit(repoPath, [...matchingBranchShas], cache);
     if (!candidateRefNames) {
       return fallbackRefs(best, uncheckedRefs);
     }
-    matchingRefs = uncheckedRefs.filter((entry) => candidateRefNames!.has(entry.ref));
+    let matchingRefs = uncheckedRefs.filter((entry) => candidateRefNames!.has(entry.ref));
     if (matchingRefs.length === 0) return best;
-  }
 
-  return checkRefsWithCherry(repoPath, head, matchingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
+    if (matchingRefs.length > 2 && primaryRefs.length > 0 && candidateRefNames.has(primaryRefs[0]!.ref)) {
+      const topPrimary = primaryRefs[0]!;
+      best = await checkRefsWithCherry(repoPath, headSha, [topPrimary], hashes, best, 1);
+      if (best.length === 0) return [];
+      uncheckedRefs = uncheckedRefs.filter((entry) => entry.ref !== topPrimary.ref);
+      matchingBranchShas = collectMatchingBranchShas(best);
+      if (matchingBranchShas.size === 0) return best;
+      candidateRefNames = await listBranchesContainingAnyCommit(repoPath, [...matchingBranchShas], cache);
+      if (!candidateRefNames) {
+        return fallbackRefs(best, uncheckedRefs);
+      }
+      matchingRefs = uncheckedRefs.filter((entry) => candidateRefNames!.has(entry.ref));
+      if (matchingRefs.length === 0) return best;
+    }
+
+    return checkRefsWithCherry(repoPath, headSha, matchingRefs, hashes, best, CHERRY_FALLBACK_CONCURRENCY);
+  };
+
+  const promise = compute().then((result) => {
+    if (result !== undefined) {
+      setCachedWorktreeResult(resultCacheKey, result);
+    }
+    return result;
+  });
+  inFlightCommitChecks.set(resultCacheKey, promise);
+  try {
+    const result = await promise;
+    return result ? [...result] : undefined;
+  } finally {
+    inFlightCommitChecks.delete(resultCacheKey);
+  }
 }
 
 /** Count executor commits after base that are not integrated into any branch. */
@@ -1387,6 +1638,7 @@ async function evaluateCandidate(
   candidate: CandidatePath,
   projectName: string,
   deps: SupervisionWorktreeGcDeps,
+  branchPatchCache?: TaskPairBranchPatchCache,
 ): Promise<{
   entry: SupervisionWorktreeGcEntry;
   metadataText?: string;
@@ -1432,7 +1684,7 @@ async function evaluateCandidate(
     return retain(SUPERVISION_WORKTREE_GC_REASONS.INVALID_LAYOUT, undefined, 'metadata_layout');
   }
   if (candidate.assignmentId.startsWith(TASK_PAIR_WORKTREE_PREFIX)) {
-    return evaluateTaskPairCandidate(candidate, parsed, projectName, deps, candidateRepoPath, retain);
+    return evaluateTaskPairCandidate(candidate, parsed, projectName, deps, candidateRepoPath, retain, branchPatchCache);
   }
   let reference: SupervisionWorktreeRegistryReference;
   try {
@@ -1601,6 +1853,7 @@ async function evaluateTaskPairCandidate(
   deps: SupervisionWorktreeGcDeps,
   candidateRepoPath: string | undefined,
   retain: (reason: SupervisionWorktreeGcReason, taskId?: string, detail?: string) => { entry: SupervisionWorktreeGcEntry },
+  branchPatchCache?: TaskPairBranchPatchCache,
 ): Promise<{ entry: SupervisionWorktreeGcEntry; metadataText?: string; inspection?: SupervisionWorktreeGitInspection; repoMissing?: boolean }> {
   if (!parsed) return retain(SUPERVISION_WORKTREE_GC_REASONS.INVALID_LAYOUT, undefined, 'pair_metadata');
   const taskId = parsed.metadata.taskId;
@@ -1625,16 +1878,18 @@ async function evaluateTaskPairCandidate(
   });
   if (!candidateRepoPath) return { entry: deleteEntry('pair_shell_without_repo'), metadataText: parsed.text, repoMissing: true };
   deps.onScanOperation?.('git');
-  const inspection = await (deps.inspectGit ?? inspectSupervisionGitWorktree)(candidate.repoPath);
+  const inspection = deps.inspectGit
+    ? await deps.inspectGit(candidate.repoPath)
+    : await inspectSupervisionGitWorktree(candidate.repoPath, { cache: branchPatchCache, skipRemoteCheck: true });
   if (!inspection.ok) return retain(inspection.reason ?? SUPERVISION_WORKTREE_GC_REASONS.GIT_UNAVAILABLE, taskId);
   if (inspection.locked) return retain(SUPERVISION_WORKTREE_GC_REASONS.GIT_LOCKED, taskId);
   if (inspection.dirty) return retain(SUPERVISION_WORKTREE_GC_REASONS.DIRTY, taskId, 'pair_kept');
   if (inspection.untracked) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNTRACKED, taskId, 'pair_kept');
-  const notInAnyBranch = await (
-    deps.countTaskPairCommitsNotInAnyBranch
-    ?? deps.countTaskPairCommitsNotInDev
-    ?? countTaskPairCommitsNotInAnyBranch
-  )(candidate.repoPath, parsed.metadata.baseRevision);
+  const notInAnyBranch = deps.countTaskPairCommitsNotInAnyBranch
+    ? await deps.countTaskPairCommitsNotInAnyBranch(candidate.repoPath, parsed.metadata.baseRevision)
+    : deps.countTaskPairCommitsNotInDev
+      ? await deps.countTaskPairCommitsNotInDev(candidate.repoPath, parsed.metadata.baseRevision)
+      : await countTaskPairCommitsNotInAnyBranch(candidate.repoPath, parsed.metadata.baseRevision, { cache: branchPatchCache });
   if (notInAnyBranch === undefined || notInAnyBranch > 0) return retain(SUPERVISION_WORKTREE_GC_REASONS.UNPUSHED_BRANCH, taskId, 'pair_kept');
   return { entry: deleteEntry('pair_ended'), metadataText: parsed.text, inspection };
 }
@@ -2004,12 +2259,13 @@ export async function runSupervisionWorktreeGc(
     let deleted = recoveredDeleted;
     let mutations = recoveredMutations;
     let registryAvailable = true;
+    const branchPatchCache = createTaskPairBranchPatchCache();
     const evaluatedBatch: Array<{
       candidate: CandidatePath;
       evaluated: Awaited<ReturnType<typeof evaluateCandidate>>;
     }> = [];
     for (const candidate of batch) {
-      const evaluated = await evaluateCandidate(candidate, input.projectName, deps);
+      const evaluated = await evaluateCandidate(candidate, input.projectName, deps, branchPatchCache);
       if (evaluated.entry.reason === SUPERVISION_WORKTREE_GC_REASONS.REGISTRY_UNAVAILABLE) registryAvailable = false;
       if (evaluated.inspection?.commonDir && commonDirs.size < SUPERVISION_WORKTREE_GC_MAX_COMMON_DIRS) {
         commonDirs.add(evaluated.inspection.commonDir);
