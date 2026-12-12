@@ -101,6 +101,7 @@ describe('aiDesk persistent local affordance', () => {
     expect(loopBlock).toContain('IsPointInRect(');
     expect(source).toContain('(item_count % 4) != 0');
     expect(source).toContain('bytes_after == 0 && nitems >= 4 && (nitems % 4) == 0');
+    expect(source).toContain('XGetWindowAttributes(display, root, &root_attrs)');
     expect(adapters).toContain('SetActivityCallback');
     expect(source).toContain('XCheckWindowEvent');
     expect(source).toContain('collapse_deadline_ms_');
@@ -134,6 +135,7 @@ describe('aiDesk persistent local affordance', () => {
             '#include <X11/Xatom.h>',
             '#include <X11/Xlib.h>',
             '#include <X11/Xutil.h>',
+            '#include <X11/extensions/Xrandr.h>',
             '#include <X11/extensions/XTest.h>',
             `#include "${resolve(rootDir, 'native/linux-remote-desktop/linux_x11_backend.h')}"`,
             'namespace rd = imcodes::remote_desktop::linux_platform;',
@@ -245,6 +247,36 @@ describe('aiDesk persistent local affordance', () => {
             '    XGetWindowAttributes(dpy, win, &attrs);',
             '    assert(attrs.width == 54 && attrs.height == 38);',
             '    assert(open_calls.load() == 1);',
+            '    // Delete _NET_WORKAREA and shrink live Xvfb root from 1280x800 to 800x600 via XRandR;',
+            '    // resident indicator must re-anchor without DisplayWidth/Height updating on this connection.',
+            '    XDeleteProperty(dpy, RootWindow(dpy, s), wa);',
+            '    XDeleteProperty(dpy, RootWindow(dpy, s), cur_ws);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.x == sw - 54 - 14 && attrs.y == sh - 38 - 14);',
+            '    XRRScreenResources* res = XRRGetScreenResources(dpy, RootWindow(dpy, s));',
+            '    assert(res != nullptr);',
+            '    for (int ci = 0; ci < res->ncrtc; ++ci) {',
+            '      XRRSetCrtcConfig(dpy, res, res->crtcs[ci], CurrentTime, 0, 0, None, RR_Rotate_0, nullptr, 0);',
+            '    }',
+            '    XRRSetScreenSize(dpy, RootWindow(dpy, s), 800, 600, 211, 158);',
+            '    XRRFreeScreenResources(res);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(250));',
+            '    XGetWindowAttributes(dpy, RootWindow(dpy, s), &attrs);',
+            '    assert(attrs.width == 800 && attrs.height == 600);',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.x == 800 - 54 - 14 && attrs.y == 600 - 38 - 14);',
+            '    // Expand on resized 800x600 screen -> anchors to bottom-right of 800x600.',
+            '    XTestFakeMotionEvent(dpy, -1, attrs.x + 15, attrs.y + 15, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, True, CurrentTime);',
+            '    XTestFakeButtonEvent(dpy, 1, False, CurrentTime);',
+            '    XSync(dpy, False);',
+            '    std::this_thread::sleep_for(std::chrono::milliseconds(200));',
+            '    XGetWindowAttributes(dpy, win, &attrs);',
+            '    assert(attrs.width == 320 && attrs.height == 84);',
+            '    assert(attrs.x == 800 - 320 - 14 && attrs.y == 600 - 84 - 14);',
             '    adapter.Hide();',
             '  }',
             '  return 0;',

@@ -1822,9 +1822,18 @@ void FillRoundedRect(Display* display, Drawable drawable, GC gc, int x, int y,
 }
 
 X11Rect ResolveDisclosureWorkArea(Display* display, int screen) noexcept {
-  const int screen_w = std::max(1, DisplayWidth(display, screen));
-  const int screen_h = std::max(1, DisplayHeight(display, screen));
   const Window root = RootWindow(display, screen);
+  int screen_w = std::max(1, DisplayWidth(display, screen));
+  int screen_h = std::max(1, DisplayHeight(display, screen));
+  XWindowAttributes root_attrs{};
+  if (XGetWindowAttributes(display, root, &root_attrs) != 0 &&
+      root_attrs.width > 0 && root_attrs.height > 0) {
+    // Query live server-side root dimensions rather than DisplayWidth/Height,
+    // which stays cached at initial connection size when root events are not
+    // drained by this shared Display connection.
+    screen_w = root_attrs.width;
+    screen_h = root_attrs.height;
+  }
   const Atom workarea_atom = XInternAtom(display, "_NET_WORKAREA", True);
   if (workarea_atom == None) return X11Rect{0, 0, screen_w, screen_h};
 
