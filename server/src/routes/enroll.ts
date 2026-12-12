@@ -25,7 +25,6 @@ import { isControlledNodeTargetGroupRedeemReady } from '../db/queries.js';
 import {
   controlledNodeArtifactConnectOrigins,
   extractArtifactDistributionEnv,
-  loadReleaseArtifactsManifest,
   resolveControlledNodeExternalArtifact,
   resolveControlledNodeExternalArtifactCandidates,
   type VerifyExternalArtifactIdentity,
@@ -35,8 +34,10 @@ import {
   WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
   buildWindowsTransitionDistributionEnv,
   evaluateWindowsControlledNodeTransition,
-  isValidTransitionalReleaseVersion,
+  normalizeControlledNodeOsAlias,
   resolveWindowsTransitionArtifactDir,
+  verifyWindowsTransitionalBundle,
+  type VerifiedWindowsTransitionalBundle,
 } from '../services/windows-controlled-node-transition.js';
 import { randomHex, sha256Hex, encryptBotConfig, decryptBotConfig } from '../security/crypto.js';
 import { logAudit } from '../security/audit.js';
@@ -2155,12 +2156,12 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
   // rejects a set whose manifest or binaries do not match what it asked for.
   // The worst a wrong request can achieve is a set its own verification
   // refuses to install.
+  const srvOs = normalizeControlledNodeOsAlias(server.os);
   if (isDaemonRuntimeArtifactAsset(asset) || isDesktopReleaseManifestAsset(asset)) {
-    const reqOs = os === 'darwin' ? CONTROLLED_NODE_OS_MAC : os === 'win32' ? CONTROLLED_NODE_OS_WIN : os;
-    const srvOs = server.os === 'darwin' ? CONTROLLED_NODE_OS_MAC : server.os === 'win32' ? CONTROLLED_NODE_OS_WIN : server.os;
+    const reqOs = normalizeControlledNodeOsAlias(os) ?? os;
     if ((srvOs && srvOs !== reqOs)
       || (srvOs && server.arch && reqOs !== CONTROLLED_NODE_OS_MAC && server.arch !== arch)
-      || (!server.os && server.arch)) {
+      || (!srvOs && server.arch)) {
       return c.json({ error: 'platform_mismatch' }, 403);
     }
     if (normalizeControlledNodeAbiProfile(server.abi_profile) !== abiProfile
@@ -2172,10 +2173,10 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       && artifactTarget!.arch === CONTROLLED_NODE_ARTIFACT_ARCH_UNIVERSAL
       ? resolveControlledNodeRuntimeArch(server.arch)
       : server.arch;
-    if ((server.os && compatServerArch
-        && !isControlledNodeArtifactCompatibleWithRuntime(artifactTarget!.os, artifactTarget!.arch, server.os, compatServerArch, abiProfile))
-      || (server.os && !compatServerArch && server.os !== artifactTarget!.os)
-      || (!server.os && server.arch)) {
+    if ((srvOs && compatServerArch
+        && !isControlledNodeArtifactCompatibleWithRuntime(artifactTarget!.os, artifactTarget!.arch, srvOs, compatServerArch, abiProfile))
+      || (srvOs && !compatServerArch && srvOs !== artifactTarget!.os)
+      || (!srvOs && server.arch)) {
       return c.json({ error: 'platform_mismatch' }, 403);
     }
 
@@ -2184,11 +2185,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       return c.json({ error: 'abi_profile_mismatch' }, 409);
     }
   }
-  const normalizedManifestOs = os === 'darwin'
-    ? CONTROLLED_NODE_OS_MAC
-    : os === 'win32'
-      ? CONTROLLED_NODE_OS_WIN
-      : os;
+  const normalizedManifestOs = normalizeControlledNodeOsAlias(os) ?? os;
   const runtimeEnv: Record<string, string | undefined> = {
     ...process.env,
     ...(extractArtifactDistributionEnv((c.env ?? {}) as Partial<EnvConfig>) as Record<string, string | undefined>),
@@ -2199,35 +2196,57 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
     : server.daemon_version;
   const transitionDecision = evaluateWindowsControlledNodeTransition({
     nodeRole: server.node_role,
-    os: server.os ?? normalizedManifestOs,
+    os: srvOs ?? normalizedManifestOs,
     daemonVersion: effectiveDaemonVersion,
   }, runtimeEnv);
   const mainDir = process.env.IMCODES_NODE_EXE_DIR;
   let dir = mainDir;
-  let transitionReleaseVersionHint: string | undefined;
+  let verifiedTransitionalBundle: VerifiedWindowsTransitionalBundle | null = null;
   if (transitionDecision.required) {
-    if (transitionDecision.configInvalid) {
+    if (transitionDecision.configInvalid || !transitionDecision.targetVersion) {
       return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
     }
     const transitionDir = await resolveWindowsTransitionArtifactDir(mainDir, runtimeEnv);
     if (!transitionDir) {
       return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
     }
-    dir = transitionDir;
-    const transitionManifest = await loadReleaseArtifactsManifest(transitionDir);
-    if (transitionManifest?.version) {
-      if (!isValidTransitionalReleaseVersion(transitionManifest.version, transitionDecision.minVersion)) {
-        return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
-      }
-      transitionReleaseVersionHint = transitionManifest.version;
+    if (normalizedManifestOs !== CONTROLLED_NODE_OS_WIN || arch !== 'x64') {
+      return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
     }
+    const transitionBridge = await resolveControlledNodeArtifactBridge({
+      dir: transitionDir,
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      requestedAbiProfile: abiProfile,
+      artifactCatalog,
+      allowEdgeBridge: server.node_role === NODE_ROLE.CONTROLLED,
+    });
+    if (!transitionBridge.ok) {
+      return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
+    }
+    const bundleCheck = await verifyWindowsTransitionalBundle(
+      transitionDir,
+      transitionDecision.targetVersion,
+      {
+        abiProfile: transitionBridge.servedAbiProfile,
+        version: transitionBridge.descriptor.version,
+        sha256: transitionBridge.descriptor.sha256,
+        sizeBytes: transitionBridge.descriptor.sizeBytes,
+        authenticodeSignerSha256: transitionBridge.descriptor.authenticodeSignerSha256,
+      },
+    );
+    if (!bundleCheck.ok) {
+      return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
+    }
+    dir = transitionDir;
+    verifiedTransitionalBundle = bundleCheck.bundle;
   }
   if (!dir) return c.json({ error: 'executable_dir_not_configured' }, 503);
-  const transitionDistributionEnv = (versionOverride?: string) => (
-    transitionDecision.required
+  const transitionDistributionEnv = () => (
+    verifiedTransitionalBundle
       ? buildWindowsTransitionDistributionEnv(
           artifactDistributionEnv(c),
-          versionOverride ?? transitionReleaseVersionHint,
+          verifiedTransitionalBundle.version,
           runtimeEnv,
         )
       : undefined
@@ -2247,8 +2266,12 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       return c.json({ error: 'desktop_release_manifest_invalid', reason: openedReleaseManifest.reason }, 503);
     }
     if (
-      transitionDecision.required
-      && !isValidTransitionalReleaseVersion(openedReleaseManifest.version, transitionDecision.minVersion)
+      verifiedTransitionalBundle
+      && (
+        openedReleaseManifest.version !== verifiedTransitionalBundle.desktopManifest.version
+        || openedReleaseManifest.sha256 !== verifiedTransitionalBundle.desktopManifest.sha256
+        || openedReleaseManifest.sizeBytes !== verifiedTransitionalBundle.desktopManifest.sizeBytes
+      )
     ) {
       await openedReleaseManifest.close();
       return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
@@ -2272,7 +2295,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
         sizeBytes: openedReleaseManifest.sizeBytes,
         version: openedReleaseManifest.version,
       },
-      transitionDistributionEnv(openedReleaseManifest.version),
+      transitionDistributionEnv(),
     );
     if (manifestRedirect) return manifestRedirect;
     c.header('Content-Length', String(openedReleaseManifest.sizeBytes));
@@ -2426,6 +2449,16 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       }
       return c.json({ error: 'computer_use_helper_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
     }
+    if (
+      verifiedTransitionalBundle
+      && (
+        openedHelper.sha256 !== verifiedTransitionalBundle.helper.sha256
+        || openedHelper.sizeBytes !== verifiedTransitionalBundle.helper.sizeBytes
+      )
+    ) {
+      await openedHelper.close();
+      return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
+    }
     const helperRedirect = await maybeExternalArtifactRedirect(
       c,
       dir,
@@ -2437,11 +2470,13 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
         arch: artifactTarget.arch,
         sha256: openedHelper.sha256,
         sizeBytes: openedHelper.sizeBytes,
+        ...(verifiedTransitionalBundle ? { version: verifiedTransitionalBundle.helper.version } : {}),
       },
       {
         filename: openedHelper.filename,
         sha256: openedHelper.sha256,
         sizeBytes: openedHelper.sizeBytes,
+        ...(verifiedTransitionalBundle ? { version: verifiedTransitionalBundle.helper.version } : {}),
       },
       transitionDistributionEnv(),
     );
@@ -2577,8 +2612,17 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       return c.json({ error: 'remote_desktop_worker_not_built', os: artifactTarget.os, arch: artifactTarget.arch }, 503);
     }
     if (
-      transitionDecision.required
-      && !isValidTransitionalReleaseVersion(openedWorker.version, transitionDecision.minVersion)
+      verifiedTransitionalBundle
+      && (
+        openedWorker.version !== verifiedTransitionalBundle.worker.version
+        || (
+          asset === CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER
+          && (
+            openedWorker.sha256 !== verifiedTransitionalBundle.worker.sha256
+            || openedWorker.sizeBytes !== verifiedTransitionalBundle.worker.sizeBytes
+          )
+        )
+      )
     ) {
       await openedWorker.close();
       return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
@@ -2604,7 +2648,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
           version: openedWorker.version,
           extraVary: CONTROLLED_NODE_ARTIFACT_HEADERS.REMOTE_DESKTOP_PROTOCOL_VERSION,
         },
-        transitionDistributionEnv(openedWorker.version),
+        transitionDistributionEnv(),
       );
       if (workerRedirect) return workerRedirect;
     }
@@ -2645,8 +2689,12 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
   }
   const v = { ok: true as const, descriptor: bridge.descriptor };
   if (
-    transitionDecision.required
-    && !isValidTransitionalReleaseVersion(v.descriptor.version, transitionDecision.minVersion)
+    verifiedTransitionalBundle
+    && (
+      v.descriptor.version !== verifiedTransitionalBundle.node.version
+      || v.descriptor.sha256 !== verifiedTransitionalBundle.node.sha256
+      || v.descriptor.sizeBytes !== verifiedTransitionalBundle.node.sizeBytes
+    )
   ) {
     return c.json({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR }, 503);
   }
@@ -2738,7 +2786,7 @@ enrollRoutes.on(['GET', 'HEAD'], '/v2/node-artifact', async (c) => {
       releaseManifestSha256: nodeReleaseManifestSha256,
       ...(isUniversalMacNode ? { extraVary: CONTROLLED_NODE_ARTIFACT_HEADERS.RUNTIME_ARCH } : {}),
     },
-    transitionDistributionEnv(v.descriptor.version),
+    transitionDistributionEnv(),
   );
   if (nodeRedirect) return nodeRedirect;
 

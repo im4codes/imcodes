@@ -607,6 +607,7 @@ import {
   WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
   evaluateWindowsControlledNodeTransition,
   hasWindowsControlledNodeTransitionConfig,
+  normalizeControlledNodeOsAlias,
 } from '../services/windows-controlled-node-transition.js';
 import type { DaemonUpgradeSource } from '../../../shared/daemon-upgrade.js';
 import {
@@ -2518,12 +2519,15 @@ export class WsBridge {
     daemonVersion: string | null | undefined,
     options?: {
       force?: boolean;
+      clearDaemonVersion?: boolean;
       controlledCapabilities?: ControlledNodeCapability[];
       runtimeArch?: string | null;
       logLabel?: string;
     },
   ): Promise<void> {
-    const normalizedVersion = typeof daemonVersion === 'string' ? daemonVersion : null;
+    const normalizedVersion = typeof daemonVersion === 'string' && daemonVersion.trim()
+      ? daemonVersion.trim()
+      : null;
     const now = Date.now();
     const force = options?.force === true;
     const needsControlledCapabilitiesPersist = this.daemonNodeRole === NODE_ROLE.CONTROLLED
@@ -2556,15 +2560,14 @@ export class WsBridge {
     }
     this.lastHeartbeatDbStatus = 'online';
 
-    const writePromise = controlledCapabilities !== undefined || runtimeArch !== undefined
-      ? updateServerHeartbeat(
-          db,
-          this.serverId,
-          normalizedVersion,
-          controlledCapabilities,
-          runtimeArch,
-        )
-      : updateServerHeartbeat(db, this.serverId, normalizedVersion);
+    const writePromise = updateServerHeartbeat(
+      db,
+      this.serverId,
+      normalizedVersion,
+      controlledCapabilities,
+      runtimeArch,
+      options?.clearDaemonVersion ? { clearDaemonVersion: true } : undefined,
+    );
 
     return writePromise.then(() => undefined).catch((err) => {
       if (this.daemonGeneration === connectionGeneration) {
@@ -6996,10 +6999,11 @@ export class WsBridge {
         this.daemonOwnerUserId = typeof server.user_id === 'string' ? server.user_id : null;
         this.lastUserIdentityPublishAttemptPushed = 0;
         this.serverName = typeof server.name === 'string' && server.name.trim() ? server.name.trim() : null;
+        const normalizedServerOs = normalizeControlledNodeOsAlias(server.os);
         this.daemonControlledOs = this.daemonNodeRole === NODE_ROLE.CONTROLLED
-          && typeof server.os === 'string'
-          && isControlledNodeOs(server.os)
-          ? server.os
+          && normalizedServerOs
+          && isControlledNodeOs(normalizedServerOs)
+          ? normalizedServerOs
           : null;
         this.daemonControlledArch = this.daemonNodeRole === NODE_ROLE.CONTROLLED
           ? (typeof msg.runtimeArch === 'string' && isControlledNodeArch(msg.runtimeArch)
@@ -7167,6 +7171,7 @@ export class WsBridge {
           : null;
         const authHeartbeatPersist = this.persistHeartbeatIfDue(db, connectionGeneration, this.daemonVersion, {
           force: true,
+          clearDaemonVersion: this.daemonNodeRole === NODE_ROLE.CONTROLLED,
           controlledCapabilities: this.daemonNodeRole === NODE_ROLE.CONTROLLED ? [...this.controlledNodeCapabilities] : undefined,
           // Validated before it is stored: this column is read by artifact
           // selection, and an unrecognised value is worse than the stale one
@@ -7176,9 +7181,7 @@ export class WsBridge {
         });
         const postAuthTasks: Array<Promise<void>> = [];
         if (this.daemonNodeRole === NODE_ROLE.CONTROLLED) {
-          if (hasWindowsControlledNodeTransitionConfig()) {
-            postAuthTasks.push(authHeartbeatPersist);
-          }
+          postAuthTasks.push(authHeartbeatPersist);
           if (process.env.IMCODES_NODE_EXE_DIR?.trim() || hasWindowsControlledNodeTransitionConfig()) {
             postAuthTasks.push((async () => {
               const availability = await resolveControlledNodeUpgradeArtifactAvailability({
@@ -14798,10 +14801,15 @@ export class WsBridge {
       ? msg.upgradeId
       : null;
     const blockedReason = typeof msg.reason === 'string' ? msg.reason : 'unknown';
+    const transitionRequired = evaluateWindowsControlledNodeTransition({
+      nodeRole: this.daemonNodeRole,
+      os: this.daemonControlledOs,
+      daemonVersion: this.daemonVersion,
+    }).required;
     if (
       !expectedTargetVersion
       || expectedTargetVersion === '0.0.0'
-      || !this.daemonVersion
+      || (!this.daemonVersion && !transitionRequired)
       || (this.daemonVersion === expectedTargetVersion && !migrationPending)
     ) {
       if (failureId || (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !isRetryableDaemonUpgradeBlockReason(blockedReason))) {
@@ -15014,16 +15022,21 @@ export class WsBridge {
       this.logAutoUpgradeWait(null, CONTROLLED_NODE_UPGRADE_WAIT_REASON.SERVER_VERSION_UNKNOWN);
       return null;
     }
-    if (!this.daemonVersion) {
-      this.logAutoUpgradeWait(targetVersion, CONTROLLED_NODE_UPGRADE_WAIT_REASON.DAEMON_VERSION_UNKNOWN);
-      return null;
-    }
+    const transitionRequired = evaluateWindowsControlledNodeTransition({
+      nodeRole: this.daemonNodeRole,
+      os: this.daemonControlledOs,
+      daemonVersion: this.daemonVersion,
+    }).required;
     if (this.daemonNodeRole === NODE_ROLE.CONTROLLED && !this.controlledNodeArtifactAvailable) {
       this.clearControlledNodeUnavailableUpgradeState();
       this.logAutoUpgradeWait(
         targetVersion,
         this.controlledNodeArtifactUnavailableReason ?? 'executable_not_built',
       );
+      return null;
+    }
+    if (!this.daemonVersion && !transitionRequired) {
+      this.logAutoUpgradeWait(targetVersion, CONTROLLED_NODE_UPGRADE_WAIT_REASON.DAEMON_VERSION_UNKNOWN);
       return null;
     }
     this.autoUpgradeTargetVersion = targetVersion;
@@ -15037,11 +15050,13 @@ export class WsBridge {
     }
     // A full daemon is only moved automatically along its own release channel;
     // a controlled node converges to the verified artifact target version,
-    // including equal-version TS -> Rust edge migration when bridged.
+    // including equal-version TS -> Rust edge migration when bridged and
+    // Step 1 Windows transition when daemonVersion is missing/unparseable/< min.
     const isLegacyControlledBridgeEligible = this.isLegacyControlledBridgeMigrationPending();
     const upgradeApplies = this.daemonNodeRole === NODE_ROLE.FULL
       ? isDaemonAutoUpgradeAvailable(this.daemonVersion, targetVersion)
-      : isControlledNodeUpgradeOrBridgeAvailable(this.daemonVersion, targetVersion, isLegacyControlledBridgeEligible);
+      : transitionRequired
+        || isControlledNodeUpgradeOrBridgeAvailable(this.daemonVersion, targetVersion, isLegacyControlledBridgeEligible);
     if (!upgradeApplies) {
       this.setAutoUpgradeState(CONTROLLED_NODE_UPGRADE_STATUS.CURRENT, null, null);
       this.daemonUpgradeCoordinator.clearIfTargetVersionMatches(this.daemonVersion, {

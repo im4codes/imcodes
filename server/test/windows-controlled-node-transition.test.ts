@@ -59,6 +59,7 @@ import {
   WINDOWS_TRANSITION_SUBDIR,
   WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
 } from '../src/services/windows-controlled-node-transition.js';
+import { updateServerHeartbeat } from '../src/db/queries.js';
 import {
   WsBridge,
   __setLegacyUpgradePublisherSignerResolverForTests,
@@ -92,6 +93,7 @@ const ENV_KEYS = [
   'IMCODES_NODE_EXE_DIR',
   'APP_VERSION',
   'IMCODES_WINDOWS_TRANSITION_MIN_VERSION',
+  'IMCODES_WINDOWS_TRANSITION_TARGET_VERSION',
   'IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR',
   'IMCODES_WINDOWS_TRANSITION_R2_PREFIX',
   'IMCODES_WINDOWS_TRANSITION_GITHUB_TAG',
@@ -574,6 +576,98 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     const olderTransitionDir = makeTempDir();
     writeFullWindowsBundle(olderTransitionDir, '0.1.5', { signer: TRANSITION_SIGNER });
     process.env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR = olderTransitionDir;
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: false,
+      reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+    });
+
+    // Wait: a complete 0.3.0 bundle placed into the transitional dir must fail closed when pinned to 0.2.0.
+    const newerInTransitionDir = makeTempDir();
+    writeFullWindowsBundle(newerInTransitionDir, '0.3.0', { signer: TRANSITION_SIGNER });
+    process.env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR = newerInTransitionDir;
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: false,
+      reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+    });
+
+    // Separate threshold (< 0.2.0) and pinned transitional target (0.2.1): accepts 0.2.1, rejects 0.3.0.
+    const patchTransitionDir = makeTempDir();
+    writeFullWindowsBundle(patchTransitionDir, '0.2.1', { signer: TRANSITION_SIGNER });
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
+    process.env.IMCODES_WINDOWS_TRANSITION_TARGET_VERSION = '0.2.1';
+    process.env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR = patchTransitionDir;
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.9',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: true,
+      targetVersion: '0.2.1',
+      bridgedToEdge: false,
+    });
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.2.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: true,
+      targetVersion: '0.3.0',
+      bridgedToEdge: false,
+    });
+    delete process.env.IMCODES_WINDOWS_TRANSITION_TARGET_VERSION;
+
+    // Missing helper or release-artifacts-manifest in transitional bundle fails closed.
+    const missingHelperDir = makeTempDir();
+    writeFullWindowsBundle(missingHelperDir, '0.2.0', { signer: TRANSITION_SIGNER, includeHelper: false });
+    process.env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR = missingHelperDir;
+    expect(await resolveControlledNodeUpgradeArtifactAvailability({
+      os: CONTROLLED_NODE_OS_WIN,
+      arch: 'x64',
+      abiProfile: CONTROLLED_NODE_ABI_MODERN,
+      nodeRole: NODE_ROLE.CONTROLLED,
+      daemonVersion: '0.1.0',
+      artifactDir: mainDir,
+      artifactCatalog: catalog,
+    })).toEqual({
+      configured: true,
+      available: false,
+      reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
+    });
+
+    const missingReleaseArtifactsDir = makeTempDir();
+    writeFullWindowsBundle(missingReleaseArtifactsDir, '0.2.0', {
+      signer: TRANSITION_SIGNER,
+      includeReleaseArtifactsManifest: false,
+    });
+    process.env.IMCODES_WINDOWS_TRANSITION_ARTIFACT_DIR = missingReleaseArtifactsDir;
     expect(await resolveControlledNodeUpgradeArtifactAvailability({
       os: CONTROLLED_NODE_OS_WIN,
       arch: 'x64',
@@ -1081,5 +1175,206 @@ describe('Windows controlled-node transitional version routing and fail-closed g
     });
     expect(legacyFailServerRes.status).toBe(409);
     expect(await legacyFailServerRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+  });
+
+  it('rejects wrong GitHub tags / mutable R2 prefixes, helper tampering, missing manifests, win32 OS rows, null/invalid auth versions, and clears stale DB versions on auth without version', async () => {
+    const mainDir = makeTempDir();
+    writeFullWindowsBundle(mainDir, '0.3.0', { signer: LATEST_SIGNER });
+    const transitionDir = join(mainDir, WINDOWS_TRANSITION_SUBDIR);
+    const transBundle = writeFullWindowsBundle(transitionDir, '0.2.0', { signer: TRANSITION_SIGNER });
+
+    process.env.IMCODES_NODE_EXE_DIR = mainDir;
+    process.env.APP_VERSION = '0.3.0';
+    process.env.IMCODES_WINDOWS_TRANSITION_MIN_VERSION = '0.2.0';
+    process.env.CONTROLLED_NODE_ARTIFACT_GITHUB_REPO = 'im4codes/imcodes';
+    process.env.CONTROLLED_NODE_ARTIFACT_R2_BASE_URL = 'https://dl.example.test';
+
+    const win32Id = 'srv-win32-alias';
+    const win32Token = 'tok-win32-alias';
+    let win32DbVersion: string | null = '0.2.0';
+    const win32Server = {
+      id: win32Id,
+      user_id: 'owner-1',
+      node_id: '7788990011',
+      ref_name: 'win32-alias',
+      display_name: 'Win32 Alias',
+      status: 'online',
+      token_hash: sha256Hex(win32Token),
+      node_role: NODE_ROLE.CONTROLLED,
+      revoked_at: null,
+      os: 'win32',
+      arch: 'x64',
+      abi_profile: CONTROLLED_NODE_ABI_MODERN,
+      get daemon_version() { return win32DbVersion; },
+      set daemon_version(v: string | null) { win32DbVersion = v; },
+      owner_status: 'active',
+    };
+
+    const mockDb = {
+      query: async () => [],
+      queryOne: async (_sql: string, params: unknown[] = []) => (
+        params.includes(win32Id) ? win32Server : null
+      ),
+      execute: async (sql: string, params: unknown[] = []) => {
+        // Mirror SQL semantics in updateServerHeartbeat accurately:
+        // `daemon_version = $3` when clearDaemonVersion is true, `COALESCE($3, daemon_version)` otherwise.
+        if (sql.includes('UPDATE servers SET last_heartbeat_at')) {
+          const nextVer = typeof params[2] === 'string' ? params[2] : null;
+          if (sql.includes('daemon_version = $3,')) {
+            win32DbVersion = nextVer;
+          } else if (nextVer !== null) {
+            win32DbVersion = nextVer;
+          }
+        }
+        return { changes: 1 };
+      },
+    } as unknown as Database;
+
+    // Verify updateServerHeartbeat itself clears vs preserves daemon_version based on clearDaemonVersion option.
+    await updateServerHeartbeat(mockDb, win32Id, undefined, ['cap'], 'x64');
+    expect(win32DbVersion).toBe('0.2.0');
+    await updateServerHeartbeat(mockDb, win32Id, null, ['cap'], 'x64', { clearDaemonVersion: true });
+    expect(win32DbVersion).toBeNull();
+    win32DbVersion = '0.2.0';
+
+    const app = new Hono<{ Bindings: Env }>();
+    app.use('*', async (c, next) => {
+      c.env = { DB: mockDb } as unknown as Env;
+      await next();
+    });
+    app.route('/api/enroll', createEnrollRoutes(new ArtifactCatalog()));
+
+    // 1. Re-authenticate stored 'win32' node WITHOUT daemonVersion while DB previously had '0.2.0':
+    // WS must normalize 'win32' -> 'win', clear stale DB '0.2.0' to null, and dispatch Step 1 (0.2.0) even with null version!
+    const bridge = WsBridge.get(win32Id);
+    bridgesToCleanup.push(bridge);
+    const wsEnv = { JWT_SIGNING_KEY: JWT_KEY, BOT_ENCRYPTION_KEY: '0'.repeat(32) } as Env;
+
+    vi.useFakeTimers();
+    const wsMissing = new MockWs();
+    bridge.handleDaemonConnection(wsMissing as never, mockDb, wsEnv);
+    wsMissing.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: win32Id,
+      token: win32Token,
+      // Intentionally omit daemonVersion!
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(bridge);
+    expect(win32DbVersion).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(win32Id) + 30);
+    vi.useRealTimers();
+    const firstHopNullUpgrades = wsMissing.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+    expect(firstHopNullUpgrades).toHaveLength(1);
+    expect(firstHopNullUpgrades[0]?.targetVersion).toBe('0.2.0');
+
+    // Disconnect bridge (simulating cross-pod HTTP request where WsBridge.find returns undefined):
+    // DB must now hold null (not stale 0.2.0), so HTTP /v2/node-artifact STILL serves 0.2.0 for ALL 5 assets on 'win32'!
+    bridge.dispose();
+    for (const asset of [
+      CONTROLLED_NODE_ARTIFACT_ASSETS.NODE,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.REMOTE_DESKTOP_WORKER_MANIFEST,
+      CONTROLLED_NODE_ARTIFACT_ASSETS.DESKTOP_RELEASE_MANIFEST,
+    ]) {
+      const res = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${win32Id}&os=win&arch=x64&asset=${asset}`,
+        { headers: { authorization: `Bearer ${win32Token}` } },
+      );
+      expect(res.status).toBe(200);
+      if (asset !== CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER) {
+        expect(res.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+      }
+      await res.arrayBuffer();
+    }
+
+    // 2. Unparseable daemonVersion on 'win32' controlled node also dispatches Step 1 via WS auto-upgrade.
+    const bridgeInvalid = WsBridge.get(win32Id);
+    bridgesToCleanup.push(bridgeInvalid);
+    vi.useFakeTimers();
+    const wsInvalid = new MockWs();
+    bridgeInvalid.handleDaemonConnection(wsInvalid as never, mockDb, wsEnv);
+    wsInvalid.emit('message', Buffer.from(JSON.stringify({
+      type: 'auth',
+      serverId: win32Id,
+      token: win32Token,
+      daemonVersion: 'broken-local-build',
+      capabilities: [CONTROLLED_NODE_SAFE_SELF_UPGRADE_CAPABILITY],
+    })));
+    await waitForPostAuthUpgradeArmed(bridgeInvalid);
+    await vi.advanceTimersByTimeAsync(controlledNodeUpgradeStaggerMs(win32Id) + 30);
+    vi.useRealTimers();
+    const invalidVerUpgrades = wsInvalid.sentMessages().filter((m) => m.type === 'daemon.upgrade');
+    expect(invalidVerUpgrades).toHaveLength(1);
+    expect(invalidVerUpgrades[0]?.targetVersion).toBe('0.2.0');
+    bridgeInvalid.dispose();
+
+    // 3. Wrong IMCODES_WINDOWS_TRANSITION_GITHUB_TAG ('latest' / 'controlled-node-v0.3.0') & forbidden R2 prefix ('master'):
+    // MUST NOT redirect to latest; falls back strictly to verified local 0.2.0 archive!
+    for (const badTag of ['latest', 'controlled-node-v0.3.0']) {
+      process.env.IMCODES_WINDOWS_TRANSITION_GITHUB_TAG = badTag;
+      process.env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX = 'master';
+      const fallbackRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${win32Id}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        {
+          headers: {
+            authorization: `Bearer ${win32Token}`,
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+          },
+        },
+      );
+      expect(fallbackRes.status).toBe(200);
+      expect(fallbackRes.headers.get(CONTROLLED_NODE_ARTIFACT_HEADERS.VERSION)).toBe('0.2.0');
+      expect(Buffer.from(await fallbackRes.arrayBuffer())).toEqual(transBundle.nodeBytes);
+    }
+    delete process.env.IMCODES_WINDOWS_TRANSITION_GITHUB_TAG;
+    delete process.env.IMCODES_WINDOWS_TRANSITION_R2_PREFIX;
+
+    // 4. Helper-only tampering in transitional archive -> ALL HTTP GET/HEAD assets (including external redirect!) fail closed with 503.
+    const helperFile = join(
+      transitionDir,
+      'computer-use-helper',
+      'win32-x64',
+      controlledNodeComputerUseHelperFilename(CONTROLLED_NODE_OS_WIN),
+    );
+    writeFileSync(helperFile, Buffer.from('tampered-helper-bytes-not-in-manifest'));
+    for (const method of ['GET', 'HEAD'] as const) {
+      const helperTamperRes = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${win32Id}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.COMPUTER_USE_HELPER}`,
+        {
+          method,
+          headers: {
+            authorization: `Bearer ${win32Token}`,
+            [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+          },
+        },
+      );
+      expect(helperTamperRes.status).toBe(503);
+      if (method === 'GET') {
+        expect(await helperTamperRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
+      }
+      const nodeBlockedToo = await app.request(
+        `/api/enroll/v2/node-artifact?serverId=${win32Id}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+        { method, headers: { authorization: `Bearer ${win32Token}` } },
+      );
+      expect(nodeBlockedToo.status).toBe(503);
+    }
+
+    // 5. Complete newer release (0.3.0) placed in transitional dir -> 503 on GET & HEAD!
+    writeFullWindowsBundle(transitionDir, '0.3.0', { signer: TRANSITION_SIGNER });
+    invalidateReleaseArtifactsManifestCache(transitionDir);
+    const newerRedirectRes = await app.request(
+      `/api/enroll/v2/node-artifact?serverId=${win32Id}&os=win&arch=x64&asset=${CONTROLLED_NODE_ARTIFACT_ASSETS.NODE}`,
+      {
+        headers: {
+          authorization: `Bearer ${win32Token}`,
+          [CONTROLLED_NODE_ARTIFACT_HEADERS.EXTERNAL_REDIRECT]: CONTROLLED_NODE_EXTERNAL_REDIRECT_OPT_IN,
+        },
+      },
+    );
+    expect(newerRedirectRes.status).toBe(503);
+    expect(await newerRedirectRes.json()).toEqual({ error: WINDOWS_TRANSITION_UNAVAILABLE_ERROR });
   });
 });

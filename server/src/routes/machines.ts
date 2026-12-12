@@ -409,11 +409,17 @@ export async function listControlledMachines(
       // and a browser must not have to guess what "current" means.
       ...(artifactAvailable && (() => {
         const targetVersion = platformAvailability?.targetVersion ?? process.env.APP_VERSION;
+        const transitionRequired = evaluateWindowsControlledNodeTransition({
+          nodeRole: NODE_ROLE.CONTROLLED,
+          os: r.os ?? null,
+          daemonVersion: rawEffectiveVersion,
+        }).required;
         const isBridgedMigration = Boolean(
           platformAvailability?.bridgedToEdge
           && normalizeControlledNodeAbiProfile(r.abi_profile) !== CONTROLLED_NODE_ABI_EDGE,
         );
-        return isImcodesVersionOutdated(daemonVersion, targetVersion)
+        return transitionRequired
+          || isImcodesVersionOutdated(daemonVersion, targetVersion)
           || (isBridgedMigration && Boolean(daemonVersion && targetVersion && compareImcodesVersions(daemonVersion, targetVersion) === 0));
       })()
         ? { updateAvailable: true }

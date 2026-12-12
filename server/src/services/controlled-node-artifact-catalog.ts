@@ -71,8 +71,9 @@ import { NODE_ROLE } from '../../../shared/remote-exec.js';
 import {
   WINDOWS_TRANSITION_UNAVAILABLE_ERROR,
   evaluateWindowsControlledNodeTransition,
-  isValidTransitionalReleaseVersion,
+  normalizeControlledNodeOsAlias,
   resolveWindowsTransitionArtifactDir,
+  verifyWindowsTransitionalBundle,
 } from './windows-controlled-node-transition.js';
 
 export type SupportedOs = ControlledNodeOs;
@@ -1310,16 +1311,13 @@ export async function resolveControlledNodeUpgradeArtifactAvailability(input: {
     return { configured: false, available: true };
   }
 
-  const rawOs = typeof input.os === 'string' ? input.os.trim().toLowerCase() : '';
-  const os: ControlledNodeOs | null = rawOs === 'win32' || rawOs === CONTROLLED_NODE_OS_WIN
-    ? CONTROLLED_NODE_OS_WIN
-    : rawOs === 'darwin' || rawOs === CONTROLLED_NODE_OS_MAC
-      ? CONTROLLED_NODE_OS_MAC
-      : rawOs === CONTROLLED_NODE_OS_LINUX
-        ? CONTROLLED_NODE_OS_LINUX
-        : null;
+  const os = normalizeControlledNodeOsAlias(input.os);
   if (!os) {
-    return { configured: true, available: false, reason: 'executable_not_built' };
+    return {
+      configured: true,
+      available: false,
+      reason: transition.required ? WINDOWS_TRANSITION_UNAVAILABLE_ERROR : 'executable_not_built',
+    };
   }
 
   const rawArch = typeof input.arch === 'string' && input.arch.trim() ? input.arch.trim().toLowerCase() : null;
@@ -1354,8 +1352,26 @@ export async function resolveControlledNodeUpgradeArtifactAvailability(input: {
     };
   }
   const { servedPair: artifactTarget, servedAbiProfile: targetAbi, descriptor, bridgedToEdge } = resolved;
-  if (transition.required && !isValidTransitionalReleaseVersion(descriptor.version, transition.minVersion)) {
-    return { configured: true, available: false, reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR };
+  if (transition.required) {
+    if (!transition.targetVersion || artifactTarget.os !== CONTROLLED_NODE_OS_WIN || artifactTarget.arch !== CONTROLLED_NODE_ARCH_X64) {
+      return { configured: true, available: false, reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR };
+    }
+    const bundleCheck = await verifyWindowsTransitionalBundle(dir, transition.targetVersion, {
+      abiProfile: targetAbi,
+      version: descriptor.version,
+      sha256: descriptor.sha256,
+      sizeBytes: descriptor.sizeBytes,
+      authenticodeSignerSha256: descriptor.authenticodeSignerSha256,
+    });
+    if (!bundleCheck.ok) {
+      return { configured: true, available: false, reason: WINDOWS_TRANSITION_UNAVAILABLE_ERROR };
+    }
+    return {
+      configured: true,
+      available: true,
+      targetVersion: bundleCheck.bundle.version,
+      bridgedToEdge,
+    };
   }
 
   const workerCompatibility = await verifyControlledNodeWorkerCompatibilityForUpgrade({
