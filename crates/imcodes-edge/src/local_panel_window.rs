@@ -2952,26 +2952,41 @@ pub fn linux_which_in(name: &str, path_var: &str, extra_dirs: &[&str]) -> Option
     None
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn detect_wayland_socket_in_dir(dir: &Path) -> Option<String> {
-    use std::os::unix::fs::FileTypeExt;
-    let Ok(entries) = fs::read_dir(dir) else {
-        return None;
-    };
-    let mut names: Vec<String> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("wayland-") || name.ends_with(".lock") {
-            continue;
-        }
-        if let Ok(ft) = entry.file_type() {
-            if ft.is_socket() {
-                names.push(name);
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+pub(crate) fn detect_wayland_sockets_in_dir(dir: &Path) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("wayland-") || name.ends_with(".lock") {
+                continue;
+            }
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_socket() {
+                    names.push(name);
+                }
             }
         }
+        names.sort();
+        names.dedup();
+        names
     }
-    names.sort();
-    names.into_iter().next()
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn detect_wayland_socket_in_dir(dir: &Path) -> Option<String> {
+    detect_wayland_sockets_in_dir(dir).into_iter().next()
 }
 
 #[cfg(target_os = "linux")]

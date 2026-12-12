@@ -1094,19 +1094,26 @@ where
 
     // 2. Explicit WAYLAND_DISPLAY in environment: disambiguate identically named sockets via
     // XDG_RUNTIME_DIR (or absolute path) first, then unique match, then explicit bound_user;
-    // fail closed whenever multiple non-root sessions match without trusted disambiguation.
+    // fail closed whenever multiple non-root sessions match or an explicit path is invalid.
     if let Some(raw_wl) = env_wayland_clean {
         let path_wl = Path::new(raw_wl);
         let (wl_socket_name, wl_path_uid) = if path_wl.is_absolute() {
-            let parent_uid = path_wl
+            let Some(parent_uid) = path_wl
                 .parent()
                 .and_then(|p| p.to_str())
-                .and_then(parse_run_user_runtime_dir_uid);
-            let Some(name) = path_wl.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty())
+                .and_then(parse_run_user_runtime_dir_uid)
+                .filter(|&uid| uid > 0 && uid < 65534)
             else {
                 return Err("linux_no_active_desktop_user");
             };
-            (name, parent_uid)
+            let Some(name) = path_wl
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| s.starts_with("wayland-") && !s.ends_with(".lock"))
+            else {
+                return Err("linux_no_active_desktop_user");
+            };
+            (name, Some(parent_uid))
         } else {
             (raw_wl, None)
         };
@@ -1349,7 +1356,7 @@ async fn resolve_linux_desktop_context(
     allow_headless_unprivileged: bool,
     bound_user: Option<&str>,
 ) -> Result<LinuxDesktopContext, &'static str> {
-    use crate::local_panel_window::detect_wayland_socket_in_dir;
+    use crate::local_panel_window::detect_wayland_sockets_in_dir;
     use crate::remote_desktop::ipc::{
         accessible_x11_display_numbers, list_x11_display_numbers,
         read_managed_linux_desktop_display_number, LINUX_DESKTOP_DISPLAY_MARKER_PATH,
@@ -1390,25 +1397,7 @@ async fn resolve_linux_desktop_context(
             }
             let rt = entry.path();
             let has_bus = rt.join("bus").exists();
-            let mut wayland_sockets = Vec::new();
-            if let Ok(rt_entries) = std::fs::read_dir(&rt) {
-                for sock_entry in rt_entries.flatten() {
-                    let Some(name) = sock_entry.file_name().to_str().map(ToString::to_string) else {
-                        continue;
-                    };
-                    if name.starts_with("wayland-") && !name.ends_with(".lock") {
-                        wayland_sockets.push(name);
-                    }
-                }
-            }
-            if wayland_sockets.is_empty() {
-                if let Some(w) = detect_wayland_socket_in_dir(&rt) {
-                    wayland_sockets.push(w);
-                }
-            } else {
-                wayland_sockets.sort();
-                wayland_sockets.dedup();
-            }
+            let wayland_sockets = detect_wayland_sockets_in_dir(&rt);
             if has_bus || !wayland_sockets.is_empty() {
                 run_user_sessions.push(LinuxRunUserSessionInfo {
                     uid,
@@ -6200,6 +6189,127 @@ mod tests {
             || Some("alice".to_string()),
         );
         assert_eq!(wl_ambig, Err("linux_no_active_desktop_user"));
+
+        // Case G: Real filesystem Wayland socket enumeration ignores plain files & directories,
+        // and invalid/unrelated absolute WAYLAND_DISPLAY paths always fail closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixListener;
+            let wl_root = std::env::temp_dir().join(format!("imcodes_wl_enum_{}", Uuid::new_v4()));
+            let u1000_dir = wl_root.join("1000");
+            let u1001_dir = wl_root.join("1001");
+            std::fs::create_dir_all(&u1000_dir).unwrap();
+            std::fs::create_dir_all(&u1001_dir).unwrap();
+            // Plain file + directory + lock in 1000 must NOT look like active sockets.
+            std::fs::write(u1000_dir.join("wayland-0"), b"not-a-socket").unwrap();
+            std::fs::create_dir_all(u1000_dir.join("wayland-1")).unwrap();
+            std::fs::write(u1000_dir.join("wayland-2.lock"), b"lock").unwrap();
+            // Real Unix socket in 1001.
+            let _sock = UnixListener::bind(u1001_dir.join("wayland-0")).unwrap();
+
+            let s1000 = crate::local_panel_window::detect_wayland_sockets_in_dir(&u1000_dir);
+            let s1001 = crate::local_panel_window::detect_wayland_sockets_in_dir(&u1001_dir);
+            assert!(s1000.is_empty(), "regular files/dirs must not enumerate as sockets: {s1000:?}");
+            assert_eq!(s1001, vec!["wayland-0".to_string()]);
+
+            let enum_sessions = vec![
+                LinuxRunUserSessionInfo {
+                    uid: 1000,
+                    has_bus: true,
+                    wayland_sockets: s1000,
+                },
+                LinuxRunUserSessionInfo {
+                    uid: 1001,
+                    has_bus: true,
+                    wayland_sockets: s1001,
+                },
+            ];
+            let picked = resolve_linux_desktop_session_with(
+                true,
+                0,
+                true,
+                false,
+                None,
+                Some("wayland-0"),
+                None,
+                None,
+                &[],
+                &enum_sessions,
+                None,
+                lookup_uid,
+                lookup_name,
+                || None,
+            )
+            .unwrap();
+            assert_eq!(picked.user.as_ref().map(|u| u.name.as_str()), Some("bob"));
+
+            // Invalid/stale/root absolute WAYLAND_DISPLAY paths must fail closed, never fall back to bob.
+            for bad_abs in [
+                "/tmp/evil/wayland-0",
+                "/run/user/0/wayland-0",
+                "/run/user/99999/wayland-0",
+                "/run/user/1000/wayland-0",
+            ] {
+                let res = resolve_linux_desktop_session_with(
+                    true,
+                    0,
+                    true,
+                    false,
+                    None,
+                    Some(bad_abs),
+                    None,
+                    None,
+                    &[],
+                    &enum_sessions,
+                    None,
+                    lookup_uid,
+                    lookup_name,
+                    || None,
+                );
+                assert_eq!(res, Err("linux_no_active_desktop_user"), "must reject {bad_abs}");
+            }
+
+            // Valid absolute WAYLAND_DISPLAY matching `/run/user/1001/wayland-0` works, while contradicting
+            // XDG_RUNTIME_DIR fails closed.
+            let ok_abs = resolve_linux_desktop_session_with(
+                true,
+                0,
+                true,
+                false,
+                None,
+                Some("/run/user/1001/wayland-0"),
+                None,
+                None,
+                &[],
+                &enum_sessions,
+                None,
+                lookup_uid,
+                lookup_name,
+                || None,
+            )
+            .unwrap();
+            assert_eq!(ok_abs.user.as_ref().map(|u| u.name.as_str()), Some("bob"));
+
+            let conflict_abs = resolve_linux_desktop_session_with(
+                true,
+                0,
+                true,
+                false,
+                None,
+                Some("/run/user/1001/wayland-0"),
+                Some("/run/user/1000"),
+                None,
+                &[],
+                &enum_sessions,
+                None,
+                lookup_uid,
+                lookup_name,
+                || None,
+            );
+            assert_eq!(conflict_abs, Err("linux_no_active_desktop_user"));
+
+            let _ = std::fs::remove_dir_all(&wl_root);
+        }
     }
 
     #[test]
