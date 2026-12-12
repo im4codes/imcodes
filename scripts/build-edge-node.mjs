@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash } from 'node:crypto';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
@@ -218,21 +218,46 @@ export function assertWindowsBinaryHasNoDynamicCrtImports(peBytes, fileLabel = '
   return dlls;
 }
 
-function runCargoBuild(triple, rustflagsEnv, buildVersion) {
+export function runCargoBuild(
+  triple,
+  rustflagsEnv,
+  buildVersion,
+  { spawnImpl = spawn, cargoBin = 'cargo', cwd = REPO_ROOT } = {},
+) {
   const args = ['build', '--release', '-p', 'imcodes-edge', '--target', triple];
   const env = {
     ...process.env,
     IMCODES_BUILD_VERSION: buildVersion,
     CARGO_ENCODED_RUSTFLAGS: rustflagsEnv,
   };
-  const res = spawnSync('cargo', args, {
-    cwd: REPO_ROOT,
-    env,
-    stdio: 'inherit',
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    let child;
+    try {
+      child = spawnImpl(cargoBin, args, {
+        cwd,
+        env,
+        stdio: 'inherit',
+      });
+    } catch (err) {
+      rejectPromise(err);
+      return;
+    }
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      rejectPromise(err);
+    });
+    child.once('close', (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (code === 0) {
+        resolvePromise();
+        return;
+      }
+      rejectPromise(new Error(`cargo build failed for ${triple} with exit ${code ?? signal}`));
+    });
   });
-  if (res.status !== 0) {
-    throw new Error(`cargo build failed for ${triple} with exit ${res.status}`);
-  }
 }
 
 function signAndVerifyWindowsExecutable(exePath, thumbprint, expectedSignerSha256) {
@@ -360,7 +385,7 @@ export async function buildEdgeArtifact({
         cargoHome,
         existingEncodedRustflags: process.env.CARGO_ENCODED_RUSTFLAGS,
       });
-      runCargoBuild(triple, encodedRustflags, buildVersion);
+      await runCargoBuild(triple, encodedRustflags, buildVersion);
       slices.push(join(REPO_ROOT, 'target', triple, 'release', spec.binName));
     }
     execFileSync('lipo', ['-create', ...slices, '-output', destPath], { stdio: 'inherit' });
@@ -377,7 +402,7 @@ export async function buildEdgeArtifact({
       cargoHome,
       existingEncodedRustflags: process.env.CARGO_ENCODED_RUSTFLAGS,
     });
-    runCargoBuild(triple, encodedRustflags, buildVersion);
+    await runCargoBuild(triple, encodedRustflags, buildVersion);
     const builtPath = join(REPO_ROOT, 'target', triple, 'release', spec.binName);
     await copyFile(builtPath, destPath);
     if (spec.os === 'win') {
