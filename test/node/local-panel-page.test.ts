@@ -380,4 +380,168 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     await byId.get('localPwCopyBtn')!.onclick();
     expect(copiedTexts).toHaveLength(1);
   });
+
+  it('never lets an older POST response revert a newer polled password generation or enable stale copy when follow-up GET hangs', async () => {
+    const makeEl = (tag: string) => {
+      const attrs = new Map<string, string>();
+      return {
+        tagName: tag.toUpperCase(),
+        className: '',
+        hidden: false,
+        disabled: false,
+        value: '',
+        type: '',
+        textContent: '',
+        title: '',
+        style: {},
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => attrs.delete(k),
+        addEventListener: () => {},
+        appendChild: () => {},
+        querySelectorAll: () => [],
+        focus: () => {},
+      } as Record<string, any>;
+    };
+    const byId = new Map<string, Record<string, any>>();
+    for (const id of [
+      'nodeId', 'aboutId', 'langSelect', 'viewSetup', 'setupRelayInput', 'setupPrefillNote', 'setupAwaitBanner',
+      'setupStepText', 'setupError', 'setupManualForm', 'setupManualToggleBtn', 'setupBrowserBtn', 'setupBindSubmitBtn',
+      'statusPill', 'statusText', 'pausedBanner', 'offlineBanner', 'serverBanner', 'serverText', 'allowSwitch',
+      'swOn', 'swOff', 'allowHelp', 'navBadge', 'count', 'stopAll', 'deviceName', 'aboutVersion', 'aboutDevice',
+      'permsCard', 'topGrid', 'permRows', 'localPwCard', 'localPwPill', 'localPwStatusText', 'localPwPolicy',
+      'localPwInput', 'localPwErr', 'localPwToggleBtn', 'localPwSetBtn', 'localPwGenBtn', 'localPwClearBtn',
+      'localPwCopyBtn', 'daemonCard', 'list', 'trafficTotal', 'trafficHomeTotal', 'trafficError', 'trafficHistory',
+      'consentModal', 'consentDialog', 'consentRequester', 'consentModeBadge', 'consentTimer', 'consentAllowBtn',
+      'consentDenyBtn', 'modal', 'dialog', 'daemonBindModal', 'daemonBindForm', 'daemonLogsModal', 'daemonLogsDialog',
+      'copy', 'resume', 'cancel', 'confirmAction', 'daemonStart', 'daemonStop', 'daemonRestart',
+      'daemonAutostartSwitch', 'daemonBindBtn', 'daemonBindCancel', 'daemonBindSubmit', 'daemonLogsBtn',
+      'daemonLogsRefresh', 'daemonLogsClose', 'daemonOpenWeb', 'share', 'manage', 'toast',
+    ]) {
+      const el = makeEl('div');
+      if (id === 'localPwPolicy') el.value = 'once';
+      if (id === 'consentModal' || id === 'modal' || id === 'daemonBindModal' || id === 'daemonLogsModal') el.hidden = true;
+      byId.set(id, el);
+    }
+
+    let currentState: Record<string, any> = {
+      publicNodeId: '1234567890',
+      paused: false,
+      connections: [],
+      localPassword: { enabled: false },
+      pendingConsents: [],
+    };
+    let resolvePost!: (val: any) => void;
+    let hangNextState = false;
+    let resolveHungState: ((val: any) => void) | null = null;
+    const copiedTexts: string[] = [];
+    const intervals: Array<() => void> = [];
+
+    const sandbox: Record<string, any> = {
+      B: {
+        publicNodeId: '1234567890',
+        manageUrl: 'https://example.test/?m=1',
+        shareUrl: 'https://example.test/?s=1',
+        csrf: 'c',
+        csrfHeader: 'x-aidesk-csrf',
+        statePath: '/api/state',
+        daemonLogsPath: '/api/daemon/logs',
+        actionPath: '/api/action',
+        externalPath: '/open-external',
+        settingsPath: '/open-settings',
+        langKey: 'aidesk-local-lang',
+        actions: { PAUSE: 'pause', RESUME: 'resume', STOP_ALL: 'stop_all', DISCONNECT: 'disconnect' },
+        daemonActions: { START: 's', STOP: 'st', RESTART: 'r', BIND: 'b', ENABLE_AUTOSTART: 'e', DISABLE_AUTOSTART: 'd' },
+        daemonAutostart: { ENABLED: 'enabled', DISABLED: 'disabled', UNAVAILABLE: 'unavailable' },
+        daemonConn: { CONNECTED: 'connected', CONNECTING: 'connecting', DISCONNECTED: 'disconnected', UNKNOWN: 'unknown' },
+        daemonReason: { NO_ACTIVE_USER: 'no_active_user' },
+        daemonSource: { BUNDLE: 'bundle', CLI: 'cli', NONE: 'none' },
+        modes: { VIEW: 'view', CONTROL: 'control' },
+      },
+      document: {
+        documentElement: { lang: 'en' },
+        body: {},
+        activeElement: null,
+        getElementById: (id: string) => byId.get(id) ?? null,
+        querySelectorAll: () => [],
+        createElement: makeEl,
+        createElementNS: (_ns: string, tag: string) => makeEl(tag),
+        addEventListener: () => {},
+      },
+      window: { location: { reload: () => {} } },
+      navigator: {
+        languages: ['en'],
+        language: 'en',
+        clipboard: { writeText: async (text: string) => { copiedTexts.push(text); } },
+      },
+      fetch: async (url: string, init?: { method?: string }) => {
+        if (url === '/api/state') {
+          if (hangNextState) {
+            return new Promise((resolve) => { resolveHungState = resolve; });
+          }
+          return { ok: true, status: 200, json: async () => currentState };
+        }
+        if (url === '/api/action' && init?.method === 'POST') {
+          return new Promise((resolve) => { resolvePost = resolve; });
+        }
+        return { ok: false, status: 400, json: async () => ({ ok: false }) };
+      },
+      TextEncoder,
+      URL,
+      setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; },
+      setTimeout,
+      clearTimeout,
+      Date,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      JSON,
+      Math,
+      Promise,
+      Error,
+      Uint32Array,
+      RegExp,
+    };
+
+    const fullScript = `${uiLocaleEmbedSource()}\n${localPanelStringsEmbedSource()}\n${LOCAL_PANEL_PAGE_SCRIPT}`;
+    runInNewContext(fullScript, sandbox, { timeout: 2_000 });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Start POST on Panel A for generation 1 (held pending).
+    byId.get('localPwInput')!.value = 'old-secret-gen-1';
+    const postFlow = byId.get('localPwSetBtn')!.onclick();
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Before POST completes, polling GET observes Panel B's newer rotation (generation 2, permanent).
+    currentState = {
+      ...currentState,
+      localPassword: { enabled: true, policy: 'permanent', generation: 2, claimed: false },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(byId.get('localPwStatusText')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.localPwPermanentActive);
+
+    // Hang the follow-up GET triggered after POST, then deliver the stale POST response (gen 1).
+    hangNextState = true;
+    resolvePost({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, localPassword: { enabled: true, policy: 'once', generation: 1, claimed: false } }),
+    });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Even with follow-up GET hung and tick() firing, stale POST never reverts UI to gen 1 and copy stays disabled.
+    intervals[0]();
+    expect(byId.get('localPwStatusText')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.localPwPermanentActive);
+    expect(byId.get('localPwCopyBtn')!.hidden).toBe(true);
+    expect(byId.get('localPwCopyBtn')!.disabled).toBe(true);
+    await byId.get('localPwCopyBtn')!.onclick();
+    expect(copiedTexts).toEqual([]);
+
+    if (resolveHungState) resolveHungState({ ok: true, status: 200, json: async () => currentState });
+    await postFlow;
+    expect(byId.get('localPwCopyBtn')!.hidden).toBe(true);
+  });
 });

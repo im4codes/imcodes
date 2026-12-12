@@ -35,6 +35,9 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   var localPwServerError = '';
   var lastSetLocalPassword = '';
   var lastSetLocalPasswordGen = null;
+  var lastSetPostSeq = null;
+  var highestObservedLocalPwGen = null;
+  var pwRequestSeq = 0;
   var consentBusy = false;
   var activeConsentId = '';
   var SESSION_RELOAD_KEY = 'aidesk-local-session-reload';
@@ -464,6 +467,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   function clearLocalPasswordCopy() {
     lastSetLocalPassword = '';
     lastSetLocalPasswordGen = null;
+    lastSetPostSeq = null;
   }
   function canCopyLocalPassword() {
     if (!state || state.setup || offline) return false;
@@ -483,7 +487,14 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     card.hidden = false;
     var lp = state.localPassword || null;
     var enabled = Boolean(lp && lp.enabled);
-    if (!canCopyLocalPassword()) clearLocalPasswordCopy();
+    if (offline) {
+      clearLocalPasswordCopy();
+    } else if (lastSetLocalPasswordGen !== null) {
+      var observedGen = lp && typeof lp.generation === 'number' ? lp.generation : null;
+      var superseded = observedGen !== null && observedGen > lastSetLocalPasswordGen;
+      var postSnapshotMismatch = lastSetPostSeq !== null && appliedLoadSeq > lastSetPostSeq && (!enabled || observedGen !== lastSetLocalPasswordGen);
+      if (superseded || postSnapshotMismatch) clearLocalPasswordCopy();
+    }
     var busy = localPwBusy || Boolean(lp && lp.busy);
     var pill = $('localPwPill');
     var statusEl = $('localPwStatusText');
@@ -659,6 +670,11 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
       appliedLoadSeq = seq;
       state = next;
       offline = false;
+      if (next && next.localPassword && typeof next.localPassword.generation === 'number') {
+        if (highestObservedLocalPwGen === null || next.localPassword.generation > highestObservedLocalPwGen) {
+          highestObservedLocalPwGen = next.localPassword.generation;
+        }
+      }
       renderAll();
     }).catch(function (err) {
       if (!hasActiveDom() || seq < appliedLoadSeq) return;
@@ -963,6 +979,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
           return;
         }
         var policy = $('localPwPolicy').value || 'once';
+        var myReq = ++pwRequestSeq;
         clearLocalPasswordCopy();
         localPwBusy = true;
         renderLocalPassword();
@@ -972,10 +989,17 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
           if (response.ok) {
             return response.json().catch(function () { return null; }).then(function (data) {
               var lp = data && data.localPassword ? data.localPassword : null;
-              if (lp && lp.enabled && typeof lp.generation === 'number') {
+              if (
+                myReq === pwRequestSeq &&
+                !offline &&
+                lp &&
+                lp.enabled &&
+                typeof lp.generation === 'number' &&
+                (highestObservedLocalPwGen === null || lp.generation >= highestObservedLocalPwGen)
+              ) {
                 lastSetLocalPassword = pw;
                 lastSetLocalPasswordGen = lp.generation;
-                if (state && typeof state === 'object') state.localPassword = lp;
+                lastSetPostSeq = appliedLoadSeq;
               } else {
                 clearLocalPasswordCopy();
               }
@@ -998,6 +1022,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     if ($('localPwClearBtn')) {
       $('localPwClearBtn').onclick = function () {
         if (localPwBusy) return;
+        pwRequestSeq += 1;
         clearLocalPasswordCopy();
         localPwBusy = true;
         localPwErrorKey = '';
