@@ -157,6 +157,63 @@ var brandProductFAQURL = '';
 			}
 		};
 
+		// On phone (<768px) classic-tablet mode, Collabora may hide or omit the hamburger label inside #toolbar-hamburger.
+		// Ensure a single crisp toggle label bound to #main-menu-state lives inside #toolbar-hamburger and closes on outside tap.
+		var ensurePhoneMenuHamburger = function() {
+			try {
+				if (typeof document === 'undefined' || !document.getElementById) return;
+				var vw = Number(window.innerWidth) || (document.documentElement && Number(document.documentElement.clientWidth)) || 0;
+				if (vw > 767) return;
+				var menuState = document.getElementById('main-menu-state');
+				var hamburgerHost = document.getElementById('toolbar-hamburger');
+				if (!menuState || !hamburgerHost) return;
+				var existing = typeof hamburgerHost.querySelector === 'function'
+					? hamburgerHost.querySelector('.main-menu-btn, #main-menu-btn')
+					: null;
+				if (existing) return;
+				var navBtn = typeof document.querySelector === 'function'
+					? document.querySelector('nav.main-nav .main-menu-btn[for="main-menu-state"], nav.main-nav #main-menu-btn')
+					: null;
+				if (navBtn && typeof hamburgerHost.appendChild === 'function') {
+					hamburgerHost.appendChild(navBtn);
+					return;
+				}
+				if (typeof document.createElement === 'function' && typeof hamburgerHost.appendChild === 'function') {
+					var label = document.createElement('label');
+					label.className = 'main-menu-btn imcodes-mobile-menu-btn';
+					label.setAttribute('for', 'main-menu-state');
+					label.setAttribute('role', 'button');
+					label.setAttribute('aria-label', 'Menu');
+					var icon = document.createElement('span');
+					icon.className = 'main-menu-btn-icon';
+					label.appendChild(icon);
+					hamburgerHost.appendChild(label);
+				}
+			} catch (e) {
+				// ignore
+			}
+		};
+
+		if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+			document.addEventListener('DOMContentLoaded', ensurePhoneMenuHamburger);
+			document.addEventListener('click', function(ev) {
+				try {
+					var menuState = typeof document.getElementById === 'function' ? document.getElementById('main-menu-state') : null;
+					if (!menuState || !menuState.checked) return;
+					var target = ev && ev.target;
+					if (!target || typeof target.closest !== 'function') return;
+					if (target.closest('#main-menu') || target.closest('#toolbar-hamburger') || target.closest('.main-menu-btn') || target.id === 'main-menu-state') {
+						return;
+					}
+					menuState.checked = false;
+				} catch (e) {
+					// ignore
+				}
+			}, true);
+			setTimeout(ensurePhoneMenuHamburger, 0);
+			setTimeout(ensurePhoneMenuHamburger, 400);
+		}
+
 		var autoEditCompleted = false;
 		var isWaitingAutoEditTransition = function() {
 			if (isReadOnlyRequested || autoEditCompleted) return false;
@@ -177,6 +234,7 @@ var brandProductFAQURL = '';
 			if (permHint === 'edit') {
 				autoEditCompleted = true;
 				setMobileReadOnlyClass(false);
+				ensurePhoneMenuHamburger();
 				return;
 			}
 			if (permHint === 'readonly' || permHint === 'view') {
@@ -201,6 +259,7 @@ var brandProductFAQURL = '';
 					: mapObj._permission === 'readonly';
 				if (!isCurrentlyReadonly) {
 					setMobileReadOnlyClass(false);
+					ensurePhoneMenuHamburger();
 				} else if (!isWaitingAutoEditTransition()) {
 					setMobileReadOnlyClass(true);
 				}

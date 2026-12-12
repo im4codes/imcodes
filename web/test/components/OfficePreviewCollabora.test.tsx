@@ -1283,4 +1283,116 @@ describe('OfficePreview Collabora (WOPI) integration', () => {
     expect(wrapperEl.style.minHeight).toBe('0px');
     expect(wrapEl.style.minHeight).toBe('0px');
   });
+
+  it('collapses Collabora classic menubar on <768px phone edit mode, wires #toolbar-hamburger, and preserves >=768px tablet/desktop menubar', () => {
+    const brandingCss = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.css'), 'utf8');
+    const brandingJs = readFileSync(resolve(__dirname, '../../../deploy/collabora/branding-custom.js'), 'utf8');
+
+    // 1. Phone menubar collapse and floating menu card stay strictly inside @media (max-width: 767px) (leaving >=768px iPad/desktop untouched)
+    const media768Idx = brandingCss.indexOf('@media (max-width: 768px)');
+    const media767Idx = brandingCss.indexOf('@media (max-width: 767px)');
+    expect(media768Idx).toBeGreaterThan(-1);
+    expect(media767Idx).toBeGreaterThan(media768Idx);
+
+    const before767Css = brandingCss.slice(0, media767Idx);
+    const phoneCss = brandingCss.slice(media767Idx);
+    expect(before767Css).not.toContain('#main-menu-state:not(:checked) ~ #main-menu');
+    expect(before767Css).not.toContain('#toolbar-hamburger');
+    expect(phoneCss).toContain('#main-menu-state:not(:checked) ~ #main-menu');
+    expect(phoneCss).toContain('#main-menu-state:checked ~ #main-menu');
+    expect(phoneCss).toContain('nav.main-nav > :not(#main-menu-state):not(#main-menu)');
+    expect(phoneCss).toContain('#toolbar-row');
+    expect(phoneCss).toContain('#toolbar-up');
+    expect(phoneCss).toContain('#toolbar-up .jsdialog.ui-spacer');
+    expect(phoneCss).toContain('#toolbar-hamburger');
+    expect(phoneCss).toContain('.main-menu-btn-icon');
+    expect(phoneCss).toContain('html.imcodes-collabora-mobile.imcodes-collabora-readonly #main-menu');
+
+    // 2. branding-custom.js moves/creates .main-menu-btn inside #toolbar-hamburger on <=767px and dismisses menu on outside click
+    const setupDom = (innerWidth: number) => {
+      const docListeners = new Map<string, Array<(ev: unknown) => void>>();
+      const navChildren: Array<{ tagName: string; id: string; className: string; attrs: Record<string, string>; removed: boolean }> = [];
+      const hamburgerChildren: Array<unknown> = [];
+      const menuState = { id: 'main-menu-state', checked: false, closest: () => null };
+      const navBtn = {
+        tagName: 'LABEL',
+        id: 'main-menu-btn',
+        className: 'main-menu-btn',
+        attrs: { for: 'main-menu-state' },
+        removed: false,
+        closest: () => null,
+      };
+      navChildren.push(navBtn);
+      const hamburgerHost = {
+        id: 'toolbar-hamburger',
+        children: hamburgerChildren,
+        querySelector: () => hamburgerChildren[0] ?? null,
+        appendChild: (el: unknown) => {
+          hamburgerChildren.push(el);
+          return el;
+        },
+      };
+      const fakeDoc = {
+        referrer: 'https://im.example.com/',
+        getElementById: (id: string) => {
+          if (id === 'main-menu-state') return menuState;
+          if (id === 'toolbar-hamburger') return hamburgerHost;
+          return null;
+        },
+        querySelector: (sel: string) => (sel.includes('main-menu-btn') ? navBtn : null),
+        querySelectorAll: () => [],
+        createElement: (tag: string) => ({
+          tagName: tag.toUpperCase(),
+          className: '',
+          attrs: {} as Record<string, string>,
+          children: [] as unknown[],
+          setAttribute(k: string, v: string) { this.attrs[k] = v; },
+          appendChild(c: unknown) { this.children.push(c); return c; },
+        }),
+        addEventListener: (name: string, fn: (ev: unknown) => void) => {
+          const list = docListeners.get(name) ?? [];
+          list.push(fn);
+          docListeners.set(name, list);
+        },
+        documentElement: {
+          clientWidth: innerWidth,
+          classList: { add: () => {}, remove: () => {}, contains: () => false },
+        },
+      };
+      const fakeWin: Record<string, unknown> = {
+        location: { search: '?WOPISrc=test&imcodes_mobile=1', origin: 'https://im.example.com', href: 'https://im.example.com/collabora/browser/abc/cool.html' },
+        innerWidth,
+        screen: { width: innerWidth },
+        L: { Browser: { mobile: innerWidth <= 768 } },
+        mode: { isSmallScreenDevice: () => false, isTablet: () => true, getDeviceFormFactor: () => 'tablet' },
+        prefs: { _localStorageCache: {} },
+        addEventListener: () => {},
+      };
+      vm.runInNewContext(brandingJs, {
+        window: fakeWin,
+        document: fakeDoc,
+        URLSearchParams,
+        URL,
+        Event,
+        setTimeout: (fn: () => void) => { fn(); return 1; },
+        clearTimeout: () => {},
+        setInterval: () => 1,
+        clearInterval: () => {},
+      });
+      return { hamburgerChildren, menuState, docListeners };
+    };
+
+    // Phone 390px -> places .main-menu-btn inside #toolbar-hamburger and closes open menu on outside tap
+    const phone = setupDom(390);
+    expect(phone.hamburgerChildren.length).toBe(1);
+    phone.menuState.checked = true;
+    for (const fn of phone.docListeners.get('click') ?? []) {
+      fn({ target: { id: 'document-canvas', closest: () => null } });
+    }
+    expect(phone.menuState.checked).toBe(false);
+
+    // iPad 768px -> does NOT move .main-menu-btn into #toolbar-hamburger (classic tablet menubar preserved)
+    const tablet = setupDom(768);
+    expect(tablet.hamburgerChildren.length).toBe(0);
+  });
 });

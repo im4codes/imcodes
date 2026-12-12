@@ -328,6 +328,28 @@ function EditDocIcon() {
   );
 }
 
+function FullscreenEnterIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M8 3H5a2 2 0 0 0-2 2v3" />
+      <path d="M16 3h3a2 2 0 0 1 2 2v3" />
+      <path d="M8 21H5a2 2 0 0 1-2-2v-3" />
+      <path d="M16 21h3a2 2 0 0 0 2-2v-3" />
+    </svg>
+  );
+}
+
+function FullscreenExitIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M4 14h4v4" />
+      <path d="M20 10h-4V6" />
+      <path d="M14 20v-4h4" />
+      <path d="M10 4v4H6" />
+    </svg>
+  );
+}
+
 function ShareIcon() {
   return (
     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -3408,6 +3430,26 @@ export function CloudDocsPanel({
                     <EditDocIcon />
                   </button>
                 </div>
+              )}
+              {officeControlsState && (
+                <button
+                  type="button"
+                  class={`cloud-docs-btn${officeControlsState.isFullscreen ? ' is-active' : ''}`}
+                  data-testid="cloud-docs-mobile-fullscreen"
+                  aria-label={officeControlsState.isFullscreen
+                    ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
+                    : t('office_preview.fullscreen', 'Fullscreen')}
+                  title={officeControlsState.isFullscreen
+                    ? t('office_preview.exit_fullscreen', 'Exit Fullscreen')
+                    : t('office_preview.fullscreen', 'Fullscreen')}
+                  aria-pressed={officeControlsState.isFullscreen}
+                  onClick={() => {
+                    setPreviewMoreMenuOpen(false);
+                    officePreviewControlsRef.current?.toggleFullscreen();
+                  }}
+                >
+                  {officeControlsState.isFullscreen ? <FullscreenExitIcon /> : <FullscreenEnterIcon />}
+                </button>
               )}
               {hasPreviewOverflowActions && (
                 <div class="cloud-docs-preview-more-wrap" ref={previewMoreMenuWrapRef}>

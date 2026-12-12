@@ -3972,6 +3972,137 @@ describe('CloudDocsPanel', () => {
     }
   });
 
+  it('exposes direct fullscreen toggle button in mobile unified header for both read-only and editable Office previews', async () => {
+    const origInnerWidth = window.innerWidth;
+    const origMatchMedia = window.matchMedia;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 390 });
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      writable: true,
+      value: (q: string) => ({
+        matches: q.includes('max-width: 768px'),
+        media: q,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    });
+
+    try {
+      const roSharedDoc: SharedCloudDocItem = {
+        id: 'sdoc-ro-fs',
+        userId: 'alice-1',
+        folderId: null,
+        name: 'MobileReadOnlyFullscreen.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 1024,
+        docVersion: 1,
+        createdAt: 100,
+        updatedAt: 100,
+        role: 'viewer',
+        allowDownload: false,
+        ownerName: 'Alice',
+        ownerUsername: 'alice',
+        sharedVia: 'doc',
+        sharedTeamName: null,
+        folderName: null,
+      };
+      const ownedDoc: CloudDocItem = {
+        id: 'doc-edit-fs',
+        userId: 'user-1',
+        folderId: null,
+        name: 'MobileEditableFullscreen.docx',
+        ext: '.docx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        sizeBytes: 2048,
+        docVersion: 1,
+        aiIndexMode: 'auto',
+        aiSummary: null,
+        aiSummarySource: null,
+        createdAt: 100,
+        updatedAt: 100,
+        lastOpenedAt: null,
+      };
+      listCloudDocsApiMock.mockResolvedValue({
+        folders: [],
+        docs: [ownedDoc],
+        sharedFolders: [],
+        sharedDocs: [roSharedDoc],
+      });
+      listRecentDocumentsApiMock.mockResolvedValue({ items: [] });
+
+      // 1. Read-only mode: fullscreen button is directly visible without opening overflow menu
+      const roView = render(<CloudDocsPanel initialTab="shared" />);
+      await waitFor(() => expect(screen.getByTestId('shared-cloud-doc-row-sdoc-ro-fs')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('shared-cloud-doc-row-sdoc-ro-fs').querySelector('button.cloud-docs-row-main')!);
+      await screen.findByTestId('mock-office-preview');
+
+      const roProps = officePreviewPropsSpy.mock.calls.at(-1)?.[0] as {
+        controlsHandleRef?: { current: { toggleFullscreen: () => void; fallbackLocal: () => void } | null };
+        onEmbeddedControlsStateChange?: (state: unknown) => void;
+      };
+      const roToggleFullscreen = vi.fn();
+      if (roProps.controlsHandleRef) {
+        roProps.controlsHandleRef.current = { toggleFullscreen: roToggleFullscreen, fallbackLocal: vi.fn() };
+      }
+      roProps.onEmbeddedControlsStateChange?.({
+        canEdit: false,
+        mode: 'view',
+        engine: 'collabora',
+        canFallbackLocal: true,
+        isFullscreen: false,
+      });
+
+      const roFsBtn = await screen.findByTestId('cloud-docs-mobile-fullscreen');
+      expect(roFsBtn.getAttribute('aria-pressed')).toBe('false');
+      expect(screen.queryByTestId('cloud-docs-preview-more-menu')).toBeNull();
+      fireEvent.click(roFsBtn);
+      expect(roToggleFullscreen).toHaveBeenCalledTimes(1);
+
+      // Entering and exiting fullscreen updates button state cleanly
+      roProps.onEmbeddedControlsStateChange?.({
+        canEdit: false,
+        mode: 'view',
+        engine: 'collabora',
+        canFallbackLocal: true,
+        isFullscreen: true,
+      });
+      await waitFor(() => expect(screen.getByTestId('cloud-docs-mobile-fullscreen').getAttribute('aria-pressed')).toBe('true'));
+      fireEvent.click(screen.getByTestId('cloud-docs-mobile-fullscreen'));
+      expect(roToggleFullscreen).toHaveBeenCalledTimes(2);
+      roView.unmount();
+
+      // 2. Editable mode: direct fullscreen button sits alongside mode toggle and keeps overflow menu entry
+      render(<CloudDocsPanel initialTab="my_docs" />);
+      await waitFor(() => expect(screen.getByTestId('cloud-doc-row-doc-edit-fs')).toBeTruthy());
+      fireEvent.click(screen.getByTestId('cloud-doc-row-doc-edit-fs').querySelector('button.cloud-docs-row-main')!);
+      await screen.findByTestId('mock-office-preview');
+
+      const editProps = officePreviewPropsSpy.mock.calls.at(-1)?.[0] as {
+        controlsHandleRef?: { current: { toggleFullscreen: () => void; fallbackLocal: () => void } | null };
+        onEmbeddedControlsStateChange?: (state: unknown) => void;
+      };
+      const editToggleFullscreen = vi.fn();
+      if (editProps.controlsHandleRef) {
+        editProps.controlsHandleRef.current = { toggleFullscreen: editToggleFullscreen, fallbackLocal: vi.fn() };
+      }
+      editProps.onEmbeddedControlsStateChange?.({
+        canEdit: true,
+        mode: 'edit',
+        engine: 'collabora',
+        canFallbackLocal: true,
+        isFullscreen: false,
+      });
+
+      expect(await screen.findByTestId('cloud-docs-mobile-mode-edit')).toBeTruthy();
+      const editFsBtn = await screen.findByTestId('cloud-docs-mobile-fullscreen');
+      fireEvent.click(editFsBtn);
+      expect(editToggleFullscreen).toHaveBeenCalledTimes(1);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: origInnerWidth });
+      Object.defineProperty(window, 'matchMedia', { configurable: true, writable: true, value: origMatchMedia });
+    }
+  });
+
   it('keeps single Download overflow entry for server_file on mobile unified header when allowDownload=true and hides when allowDownload=false', async () => {
     const origInnerWidth = window.innerWidth;
     const origMatchMedia = window.matchMedia;
