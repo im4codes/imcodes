@@ -5766,6 +5766,15 @@ impl ShortUdsTestDir {
     /// even when `TMPDIR` is a long macOS `/var/folders/.../T/` path, while
     /// avoiding symlink parent directories (e.g. macOS `/tmp` -> `/private/tmp`).
     pub(crate) fn new(max_tail_bytes: usize) -> Self {
+        Self::new_with_roots(max_tail_bytes, true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_in_short_tmp(max_tail_bytes: usize) -> Self {
+        Self::new_with_roots(max_tail_bytes, false)
+    }
+
+    fn new_with_roots(max_tail_bytes: usize, prefer_sys_tmp: bool) -> Self {
         use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::Ordering;
 
@@ -5783,7 +5792,10 @@ impl ShortUdsTestDir {
         };
 
         let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
-        if sys_tmp.to_string_lossy().len() <= max_root_len && is_usable_non_symlink_dir(&sys_tmp) {
+        if prefer_sys_tmp
+            && sys_tmp.to_string_lossy().len() <= max_root_len
+            && is_usable_non_symlink_dir(&sys_tmp)
+        {
             roots.push(sys_tmp.clone());
         }
         for candidate in [Path::new("/private/tmp"), Path::new("/tmp")] {

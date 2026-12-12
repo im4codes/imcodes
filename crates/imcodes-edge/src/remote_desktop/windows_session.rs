@@ -773,7 +773,7 @@ mod win32 {
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::ptr;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
@@ -795,20 +795,32 @@ mod win32 {
     const TOKEN_USER_CLASS: i32 = 1;
     const TOKEN_SESSION_ID_CLASS: i32 = 12;
     const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
+    const CREATE_SUSPENDED: DWORD = 0x0000_0004;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
     const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
+    const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
     const SW_HIDE: WORD = 0;
     const SW_SHOWNORMAL: WORD = 1;
     const INFINITE: DWORD = 0xFFFF_FFFF;
+    #[allow(dead_code)]
     const WAIT_TIMEOUT: DWORD = 0x0000_0102;
     const SDDL_REVISION_1: DWORD = 1;
     const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
     const GENERIC_READ: DWORD = 0x8000_0000;
     const GENERIC_WRITE: DWORD = 0x4000_0000;
+    const FILE_SHARE_READ: DWORD = 0x0000_0001;
+    const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
     const OPEN_EXISTING: DWORD = 3;
+    const DUPLICATE_SAME_ACCESS: DWORD = 0x0000_0002;
+    #[cfg(test)]
+    const SYNCHRONIZE: DWORD = 0x0010_0000;
+    #[cfg(test)]
+    const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
     const INVALID_HANDLE_VALUE: HANDLE = (-1isize) as HANDLE;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
+
+    static CURRENT_SESSION_SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
     #[repr(C)]
     #[allow(non_snake_case)]
@@ -932,6 +944,34 @@ mod win32 {
         ) -> BOOL;
         fn AssignProcessToJobObject(hJob: HANDLE, hProcess: HANDLE) -> BOOL;
         fn TerminateJobObject(hJob: HANDLE, uExitCode: u32) -> BOOL;
+        fn ResumeThread(hThread: HANDLE) -> DWORD;
+        fn DuplicateHandle(
+            hSourceProcessHandle: HANDLE,
+            hSourceHandle: HANDLE,
+            hTargetProcessHandle: HANDLE,
+            lpTargetHandle: *mut HANDLE,
+            dwDesiredAccess: DWORD,
+            bInheritHandle: BOOL,
+            dwOptions: DWORD,
+        ) -> BOOL;
+        #[cfg(test)]
+        fn OpenProcess(
+            dwDesiredAccess: DWORD,
+            bInheritHandle: BOOL,
+            dwProcessId: DWORD,
+        ) -> HANDLE;
+        fn CreateProcessW(
+            lpApplicationName: LPCWSTR,
+            lpCommandLine: LPWSTR,
+            lpProcessAttributes: *const c_void,
+            lpThreadAttributes: *const c_void,
+            bInheritHandles: BOOL,
+            dwCreationFlags: DWORD,
+            lpEnvironment: LPVOID,
+            lpCurrentDirectory: LPCWSTR,
+            lpStartupInfo: *mut STARTUPINFOW,
+            lpProcessInformation: *mut PROCESS_INFORMATION,
+        ) -> BOOL;
     }
 
     #[link(name = "advapi32")]
@@ -1022,6 +1062,28 @@ mod win32 {
 
         fn as_raw(&self) -> HANDLE {
             self.0 as HANDLE
+        }
+
+        fn try_clone(&self) -> Option<Self> {
+            if self.0 == 0 {
+                return None;
+            }
+            let mut dup: HANDLE = ptr::null_mut();
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    self.as_raw(),
+                    GetCurrentProcess(),
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            Self::from_raw(dup)
         }
 
         pub fn terminate(&self) {
@@ -1717,6 +1779,14 @@ mod win32 {
         pub fn wait_exit(&self) -> Option<i32> {
             self.process.wait_exit()
         }
+
+        pub async fn wait_exit_async(&self) -> Option<i32> {
+            let dup = self.process.try_clone()?;
+            tokio::task::spawn_blocking(move || dup.wait_exit())
+                .await
+                .ok()
+                .flatten()
+        }
     }
 
     impl Drop for ActiveUserProcessGuard {
@@ -1725,12 +1795,10 @@ mod win32 {
         }
     }
 
-    fn create_kill_on_close_job_for_raw_handle(proc_raw: HANDLE) -> Option<OwnedHandle> {
-        if proc_raw.is_null() {
-            return None;
-        }
+    fn create_empty_kill_on_close_job() -> Result<OwnedHandle, String> {
         let job_raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        let job = OwnedHandle::from_raw(job_raw)?;
+        let job = OwnedHandle::from_raw(job_raw)
+            .ok_or_else(|| format!("create_job_object_failed:{}", io::Error::last_os_error()))?;
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let ok = unsafe {
@@ -1742,8 +1810,19 @@ mod win32 {
             )
         };
         if ok == 0 {
+            return Err(format!(
+                "set_job_object_info_failed:{}",
+                io::Error::last_os_error()
+            ));
+        }
+        Ok(job)
+    }
+
+    fn create_kill_on_close_job_for_raw_handle(proc_raw: HANDLE) -> Option<OwnedHandle> {
+        if proc_raw.is_null() {
             return None;
         }
+        let job = create_empty_kill_on_close_job().ok()?;
         if unsafe { AssignProcessToJobObject(job.as_raw(), proc_raw) } == 0 {
             return None;
         }
@@ -1752,6 +1831,272 @@ mod win32 {
 
     fn create_kill_on_close_job_for_process(proc_handle: &OwnedHandle) -> Option<OwnedHandle> {
         create_kill_on_close_job_for_raw_handle(proc_handle.as_raw())
+    }
+
+    fn open_nul_sync(desired_access: DWORD, inheritable: bool) -> Result<std::fs::File, String> {
+        let wide = to_wide_null("NUL");
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as DWORD,
+            lpSecurityDescriptor: ptr::null_mut(),
+            bInheritHandle: if inheritable { 1 } else { 0 },
+        };
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                desired_access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa,
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!("open_nul_failed:{}", io::Error::last_os_error()));
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as std::os::windows::io::RawHandle) })
+    }
+
+    /// Spawns `executable` suspended, binds it to a `KILL_ON_JOB_CLOSE` Job Object
+    /// BEFORE its primary thread executes any instruction, and drops the inherited
+    /// client handle copies right after `CreateProcessW`.
+    #[allow(clippy::too_many_arguments)]
+    fn create_suspended_process_in_job(
+        executable: &Path,
+        args: &[String],
+        raw_args_suffix: Option<&str>,
+        working_dir: Option<&Path>,
+        hidden: bool,
+        extra_env: &[(&str, &str)],
+        stdin_file: std::fs::File,
+        stdout_file: std::fs::File,
+        stderr_file: std::fs::File,
+    ) -> Result<(ActiveUserProcessGuard, OwnedHandle), String> {
+        let job = create_empty_kill_on_close_job()?;
+        let mut command_line = build_windows_command_line(executable, args);
+        if let Some(suffix) = raw_args_suffix {
+            if !suffix.is_empty() {
+                command_line.push(' ');
+                command_line.push_str(suffix);
+            }
+        }
+        let app_wide = (executable.is_absolute() || executable.components().count() > 1)
+            .then(|| to_wide_null(&executable.to_string_lossy()));
+        let mut cmd_wide = to_wide_null(&command_line);
+        let work_dir_wide = working_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| to_wide_null(&p.to_string_lossy()));
+        let custom_env_wide = build_unicode_env_block(ptr::null_mut(), extra_env);
+        let env_ptr = custom_env_wide
+            .as_ref()
+            .map_or(ptr::null_mut(), |w| w.as_ptr() as LPVOID);
+
+        let mut flags = CREATE_SUSPENDED;
+        if hidden {
+            flags |= CREATE_NO_WINDOW;
+        }
+        if !env_ptr.is_null() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+
+        let mut si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as DWORD,
+            lpReserved: ptr::null_mut(),
+            lpDesktop: ptr::null_mut(),
+            lpTitle: ptr::null_mut(),
+            dwX: 0,
+            dwY: 0,
+            dwXSize: 0,
+            dwYSize: 0,
+            dwXCountChars: 0,
+            dwYCountChars: 0,
+            dwFillAttribute: 0,
+            dwFlags: STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW,
+            wShowWindow: if hidden { SW_HIDE } else { SW_SHOWNORMAL },
+            cbReserved2: 0,
+            lpReserved2: ptr::null_mut(),
+            hStdInput: stdin_file.as_raw_handle() as HANDLE,
+            hStdOutput: stdout_file.as_raw_handle() as HANDLE,
+            hStdError: stderr_file.as_raw_handle() as HANDLE,
+        };
+        let mut pi = PROCESS_INFORMATION {
+            hProcess: ptr::null_mut(),
+            hThread: ptr::null_mut(),
+            dwProcessId: 0,
+            dwThreadId: 0,
+        };
+
+        let ok = unsafe {
+            CreateProcessW(
+                app_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                1,
+                flags,
+                env_ptr,
+                work_dir_wide.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                &mut si,
+                &mut pi,
+            )
+        };
+        drop(stdin_file);
+        drop(stdout_file);
+        drop(stderr_file);
+        if ok == 0 {
+            return Err(format!("spawn_failed:{}", io::Error::last_os_error()));
+        }
+        let thread_guard = OwnedHandle::from_raw(pi.hThread)
+            .ok_or_else(|| "create_process_null_thread_handle".to_string())?;
+        let proc_guard = OwnedHandle::from_raw(pi.hProcess)
+            .ok_or_else(|| "create_process_null_process_handle".to_string())?;
+
+        if unsafe { AssignProcessToJobObject(job.as_raw(), proc_guard.as_raw()) } == 0 {
+            let err = io::Error::last_os_error();
+            proc_guard.terminate();
+            return Err(format!("assign_job_object_failed:{err}"));
+        }
+
+        let guard = ActiveUserProcessGuard {
+            process: proc_guard,
+            job: Some(job),
+        };
+        Ok((guard, thread_guard))
+    }
+
+    pub struct CurrentSessionJobProcess {
+        pub process: ActiveUserProcessGuard,
+        pub stdin: Option<NamedPipeServer>,
+        pub stdout: Option<NamedPipeServer>,
+        pub stderr: Option<NamedPipeServer>,
+    }
+
+    /// Spawns `executable` in the current Windows session with `CREATE_SUSPENDED` +
+    /// `KILL_ON_JOB_CLOSE` Job Object assigned BEFORE resuming the primary thread,
+    /// ensuring descendant process trees are always terminated on timeout/drop.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_current_session_with_job(
+        executable: &Path,
+        args: &[String],
+        raw_args_suffix: Option<&str>,
+        working_dir: Option<&Path>,
+        hidden: bool,
+        pipe_stdin: bool,
+        pipe_stdout: bool,
+        pipe_stderr: bool,
+        extra_env: &[(&str, &str)],
+    ) -> Result<CurrentSessionJobProcess, String> {
+        let uid_str = Uuid::new_v4().simple().to_string();
+        let create_local_pipe = |suffix: &str| -> Result<(String, NamedPipeServer), String> {
+            let path = format!(r"\\.\pipe\imcodes-cu-cur-{uid_str}-{suffix}");
+            let srv = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&path)
+                .map_err(|e| format!("named_pipe_create:{e}"))?;
+            Ok((path, srv))
+        };
+        let in_pair = if pipe_stdin {
+            Some(create_local_pipe("in")?)
+        } else {
+            None
+        };
+        let out_pair = if pipe_stdout {
+            Some(create_local_pipe("out")?)
+        } else {
+            None
+        };
+        let err_pair = if pipe_stderr {
+            Some(create_local_pipe("err")?)
+        } else {
+            None
+        };
+
+        let (guard, thread_guard) = {
+            let _spawn_lock = CURRENT_SESSION_SPAWN_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let stdin_file = match in_pair.as_ref() {
+                Some((p, _)) => open_pipe_client_sync(p, GENERIC_READ, true)?,
+                None => open_nul_sync(GENERIC_READ, true)?,
+            };
+            let stdout_file = match out_pair.as_ref() {
+                Some((p, _)) => open_pipe_client_sync(p, GENERIC_WRITE, true)?,
+                None => open_nul_sync(GENERIC_WRITE, true)?,
+            };
+            let stderr_file = match err_pair.as_ref() {
+                Some((p, _)) => open_pipe_client_sync(p, GENERIC_WRITE, true)?,
+                None => open_nul_sync(GENERIC_WRITE, true)?,
+            };
+            create_suspended_process_in_job(
+                executable,
+                args,
+                raw_args_suffix,
+                working_dir,
+                hidden,
+                extra_env,
+                stdin_file,
+                stdout_file,
+                stderr_file,
+            )?
+        };
+
+        let in_srv = if let Some((_, srv)) = in_pair {
+            srv.connect()
+                .await
+                .map_err(|e| format!("current_session_pipe_connect_failed:{e}"))?;
+            Some(srv)
+        } else {
+            None
+        };
+        let out_srv = if let Some((_, srv)) = out_pair {
+            srv.connect()
+                .await
+                .map_err(|e| format!("current_session_pipe_connect_failed:{e}"))?;
+            Some(srv)
+        } else {
+            None
+        };
+        let err_srv = if let Some((_, srv)) = err_pair {
+            srv.connect()
+                .await
+                .map_err(|e| format!("current_session_pipe_connect_failed:{e}"))?;
+            Some(srv)
+        } else {
+            None
+        };
+
+        let rc = unsafe { ResumeThread(thread_guard.as_raw()) };
+        if rc == u32::MAX {
+            let err = io::Error::last_os_error();
+            guard.terminate();
+            return Err(format!("resume_thread_failed:{err}"));
+        }
+
+        Ok(CurrentSessionJobProcess {
+            process: guard,
+            stdin: in_srv,
+            stdout: out_srv,
+            stderr: err_srv,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn is_pid_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let raw = unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        let Some(handle) = OwnedHandle::from_raw(raw) else {
+            return false;
+        };
+        if unsafe { WaitForSingleObject(handle.as_raw(), 50) } == 0 {
+            return false;
+        }
+        let mut code: DWORD = 0;
+        let got = unsafe { GetExitCodeProcess(handle.as_raw(), &mut code) };
+        const STILL_ACTIVE: DWORD = 259;
+        got != 0 && code == STILL_ACTIVE
     }
 
     pub fn active_desktop_user_sid() -> Result<String, String> {
@@ -2134,47 +2479,58 @@ mod win32 {
                 return 6;
             }
         };
-        let stdin_stdio = match spec.stdin_pipe.as_deref() {
+        let stdin_file = match spec.stdin_pipe.as_deref() {
             Some(p) => match open_pipe_client_sync(p, GENERIC_READ, true) {
-                Ok(f) => std::process::Stdio::from(f),
+                Ok(f) => f,
                 Err(e) => {
                     send_error(&mut ctl_writer, &e);
                     return 6;
                 }
             },
-            None => std::process::Stdio::null(),
+            None => match open_nul_sync(GENERIC_READ, true) {
+                Ok(f) => f,
+                Err(e) => {
+                    send_error(&mut ctl_writer, &e);
+                    return 6;
+                }
+            },
         };
 
-        let mut cmd = std::process::Command::new(&spec.executable);
-        if let Some(ref raw_suffix) = spec.raw_args_suffix {
-            cmd.args(&spec.args);
-            cmd.raw_arg(raw_suffix);
-        } else {
-            cmd.args(&spec.args);
-        }
-        if let Some(ref wd) = spec.working_dir {
-            if !wd.trim().is_empty() {
-                cmd.current_dir(wd);
-            }
-        }
-        for (k, v) in &spec.extra_env {
-            cmd.env(k, v);
-        }
-        if spec.hidden {
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.stdin(stdin_stdio)
-            .stdout(std::process::Stdio::from(stdout_file))
-            .stderr(std::process::Stdio::from(stderr_file));
+        let working_dir = spec
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(Path::new);
+        let extra_refs: Vec<(&str, &str)> = spec
+            .extra_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
+        let (proc_guard, thread_guard) = match create_suspended_process_in_job(
+            Path::new(&spec.executable),
+            &spec.args,
+            spec.raw_args_suffix.as_deref(),
+            working_dir,
+            spec.hidden,
+            &extra_refs,
+            stdin_file,
+            stdout_file,
+            stderr_file,
+        ) {
+            Ok(pair) => pair,
             Err(e) => {
-                send_error(&mut ctl_writer, &format!("spawn_failed:{e}"));
+                send_error(&mut ctl_writer, &e);
                 return 7;
             }
         };
-        let child_job = create_kill_on_close_job_for_raw_handle(child.as_raw_handle() as HANDLE);
+        if unsafe { ResumeThread(thread_guard.as_raw()) } == u32::MAX {
+            let err = io::Error::last_os_error();
+            proc_guard.terminate();
+            send_error(&mut ctl_writer, &format!("resume_thread_failed:{err}"));
+            return 7;
+        }
 
         let _ = writeln!(ctl_writer, r#"{{"ready":true}}"#);
         let _ = ctl_writer.flush();
@@ -2191,19 +2547,13 @@ mod win32 {
                 ) != 0
             };
             if !ctl_alive {
-                if let Some(ref j) = child_job {
-                    unsafe {
-                        let _ = TerminateJobObject(j.as_raw(), 1);
-                    }
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                proc_guard.terminate();
+                let _ = proc_guard.wait_exit();
                 break Err("active_user_session_ctl_disconnected");
             }
-            match child.try_wait() {
-                Ok(Some(status)) => break Ok(status.code()),
-                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                Err(_) => break Err("active_user_session_child_wait_failed"),
+            match proc_guard.try_wait_exit() {
+                Some(code) => break Ok(Some(code)),
+                None => std::thread::sleep(Duration::from_millis(25)),
             }
         };
         let exit_payload = match exit_res {
@@ -2399,9 +2749,12 @@ pub(crate) use win32::{
     active_desktop_user_sid, create_process_as_user_raw, grant_path_access_to_user_sid,
     has_active_desktop_user_session, is_service_process, launch_windows_user_host,
     prepare_system_session_launch, resolve_active_desktop_user_session_id,
-    run_cu_session_proxy_cli, spawn_in_active_user_session, spawn_piped_in_active_user_session,
-    ActiveUserPipedProcess, ActiveUserProcessGuard, OwnedHandle, WindowsHostLaunchOutcome,
+    run_cu_session_proxy_cli, spawn_current_session_with_job, spawn_in_active_user_session,
+    spawn_piped_in_active_user_session, ActiveUserPipedProcess, ActiveUserProcessGuard,
+    CurrentSessionJobProcess, OwnedHandle, WindowsHostLaunchOutcome,
 };
+#[cfg(all(windows, test))]
+pub(crate) use win32::is_pid_alive;
 
 #[cfg(test)]
 mod tests {
