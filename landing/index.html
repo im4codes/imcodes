@@ -3,28 +3,35 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IM.codes — AI Force Workbench · Task Pairs, Controlled Nodes, 4K Remote Desktop &amp; Cloud Docs</title>
-<meta name="description" content="Command an AI Force from one self-hosted, source-available (BSL 1.1), zero-lock-in workbench: cross-vendor Task Pairs &amp; Execution Pool, behind-NAT Controlled Nodes &amp; Computer Use, built-in 4K Remote Desktop, Cloud Docs + ONLYOFFICE, and Real-Time Team Collaboration.">
+<title>IM.codes · AIDesk — Free AI-Controlled 4K Remote Desktop, Behind-NAT Nodes &amp; AI Force Workbench</title>
+<meta name="description" content="IM.codes (with built-in AIDesk / AIDesk.to): free, unlimited-speed AI-controlled 4K Remote Desktop across Windows, macOS, and Linux, behind-NAT Controlled Nodes &amp; Computer Use, Cloud Docs, Real-Time Collaboration, and multi-model Task Pairs in one self-hosted Apple Liquid Glass workbench (BSL 1.1).">
 <style>
 :root {
-  --chrome-bg: #080d16;
-  --chrome-panel: #0d1422;
-  --chrome-panel-2: #111b2d;
-  --chrome-panel-3: #162238;
-  --chrome-line: rgba(125, 211, 252, 0.24);
-  --chrome-line-soft: rgba(148, 163, 184, 0.16);
-  --chrome-accent: #22d3ee;
+  --nd-bg: #080b10;
+  --nd-surface: #11151d;
+  --nd-surface-2: rgba(17, 21, 29, 0.78);
+  --nd-glass: linear-gradient(155deg, rgba(255, 255, 255, 0.115), rgba(255, 255, 255, 0.033) 40%, rgba(255, 255, 255, 0.045));
+  --nd-glass-strong: linear-gradient(145deg, #2f343c, #1b1f25 60%, #252a31);
+  --nd-glass-edge: inset 0 0 0 0.7px rgba(255, 255, 255, 0.19), inset 0 1px 0 rgba(255, 255, 255, 0.065);
+  --nd-pill-selected: linear-gradient(160deg, #4a4e55, #343940);
+  --chrome-bg: var(--nd-bg);
+  --chrome-panel: rgba(17, 21, 29, 0.76);
+  --chrome-panel-2: rgba(255, 255, 255, 0.055);
+  --chrome-panel-3: rgba(255, 255, 255, 0.095);
+  --chrome-line: rgba(255, 255, 255, 0.18);
+  --chrome-line-soft: rgba(255, 255, 255, 0.10);
+  --chrome-accent: #38bdf8;
   --chrome-accent-2: #34d399;
-  --chrome-accent-3: #a78bfa;
-  --chrome-warm: #f59e0b;
-  --status-active-text: #67e8f9;
-  --status-audit-text: #93c5fd;
+  --chrome-accent-3: #818cf8;
+  --chrome-warm: #fbbf24;
+  --status-active-text: #7dd3fc;
+  --status-audit-text: #a5b4fc;
   --status-pass-text: #6ee7b7;
   --status-rework-text: #fcd34d;
   --fg: #e2e8f0;
-  --fg-muted: #94a3b8;
-  --fg-dim: #64748b;
-  --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
+  --fg-muted: #9aa5b5;
+  --fg-dim: #6b7788;
+  --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Inter, 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans', 'Apple SD Gothic Neo', 'Malgun Gothic', sans-serif;
   --mono: 'SF Mono', 'Fira Code', 'Cascadia Code', 'JetBrains Mono', Consolas, monospace;
 }
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -37,10 +44,10 @@ html {
 section[id] { scroll-margin-top: var(--topbar-h, 190px); }
 body {
   background:
-    radial-gradient(960px 520px at 12% -6%, rgba(34, 211, 238, 0.12), transparent 62%),
-    radial-gradient(820px 460px at 92% 4%, rgba(167, 139, 250, 0.11), transparent 60%),
-    radial-gradient(740px 420px at 50% 42%, rgba(52, 211, 153, 0.05), transparent 64%),
-    var(--chrome-bg);
+    radial-gradient(960px 540px at 14% -8%, rgba(56, 189, 248, 0.11), transparent 62%),
+    radial-gradient(840px 480px at 88% 2%, rgba(129, 140, 248, 0.10), transparent 60%),
+    radial-gradient(720px 420px at 50% 45%, rgba(52, 211, 153, 0.04), transparent 66%),
+    var(--nd-bg);
   color: var(--fg);
   font-family: var(--sans);
   font-size: 15px;
@@ -56,13 +63,20 @@ code, pre, .mono { font-family: var(--mono); }
   position: sticky;
   top: 0;
   z-index: 100;
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  background: rgba(8, 13, 22, 0.84);
-  border-bottom: 1px solid var(--chrome-line-soft);
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  background: rgba(8, 11, 16, 0.78);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.03), 0 8px 28px rgba(0, 0, 0, 0.34);
+}
+.topbar-wrap::before {
+  content: '';
+  display: block;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.85), rgba(129, 140, 248, 0.9), rgba(56, 189, 248, 0.85), transparent);
 }
 .topbar {
-  max-width: 1080px;
+  max-width: 1120px;
   margin: 0 auto;
   padding: 12px 24px;
   display: flex;
@@ -84,9 +98,9 @@ code, pre, .mono { font-family: var(--mono); }
 .brand img {
   width: 30px;
   height: 30px;
-  border-radius: 8px;
-  border: 1px solid var(--chrome-line);
-  box-shadow: 0 0 18px rgba(34, 211, 238, 0.22);
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 2px 14px rgba(56, 189, 248, 0.22);
 }
 .brand span { color: var(--chrome-accent); }
 .topbar-right {
@@ -94,6 +108,7 @@ code, pre, .mono { font-family: var(--mono); }
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .nav-links {
   display: flex;
@@ -103,23 +118,29 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .nav-pill {
   font-size: 12px;
-  font-weight: 500;
-  padding: 5px 11px;
+  font-weight: 550;
+  padding: 6px 12px;
   border-radius: 999px;
-  border: 1px solid var(--chrome-line-soft);
-  background: var(--chrome-panel);
-  color: var(--fg);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.06);
+  color: #d4d9df;
   transition: border-color 0.15s, color 0.15s, background 0.15s;
 }
 .nav-pill:hover {
-  border-color: var(--chrome-line);
-  color: #fff;
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
   text-decoration: none;
 }
 .nav-pill.primary {
-  border-color: rgba(34, 211, 238, 0.42);
-  background: rgba(34, 211, 238, 0.12);
-  color: var(--status-active-text);
+  background: #dce2e8;
+  color: #20262e;
+  border-color: transparent;
+  font-weight: 650;
+}
+.nav-pill.primary:hover {
+  background: #f1f4f7;
+  color: #11151b;
 }
 .lang-switch {
   display: flex;
@@ -127,57 +148,70 @@ code, pre, .mono { font-family: var(--mono); }
   flex-wrap: wrap;
 }
 .lang-switch button {
-  background: var(--chrome-panel);
-  border: 1px solid var(--chrome-line-soft);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   color: var(--fg-muted);
-  border-radius: 6px;
-  padding: 4px 8px;
+  border-radius: 999px;
+  padding: 4px 9px;
   cursor: pointer;
   font-family: var(--mono);
   font-size: 11px;
   transition: border-color 0.15s, color 0.15s, background 0.15s;
 }
 .lang-switch button.active {
-  color: var(--status-active-text);
-  border-color: var(--chrome-accent);
-  background: rgba(34, 211, 238, 0.12);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.38);
+  background: var(--nd-pill-selected);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
 }
 .lang-switch button:hover {
-  border-color: var(--chrome-line);
+  border-color: rgba(255, 255, 255, 0.28);
   color: #fff;
 }
 
 .container {
-  max-width: 1080px;
+  max-width: 1120px;
   margin: 0 auto;
-  padding: 36px 24px 84px;
+  padding: 34px 24px 84px;
 }
 
-/* Hero */
+/* Hero — Apple Liquid Glass */
 .hero {
-  background: linear-gradient(155deg, rgba(17, 27, 45, 0.92) 0%, rgba(13, 20, 34, 0.96) 100%);
-  border: 1px solid var(--chrome-line);
-  border-radius: 16px;
+  background:
+    radial-gradient(ellipse at 86% 0%, rgba(56, 189, 248, 0.13), transparent 52%),
+    radial-gradient(ellipse at 12% 100%, rgba(129, 140, 248, 0.10), transparent 52%),
+    var(--nd-glass);
+  border: 0;
+  border-radius: 24px;
   padding: 34px 32px;
   margin-bottom: 24px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(125, 211, 252, 0.14);
+  box-shadow: var(--nd-glass-edge), 0 24px 64px rgba(0, 0, 0, 0.52);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
   position: relative;
   overflow: hidden;
 }
-.hero::after {
+.hero::before {
   content: '';
   position: absolute;
-  inset: 0 0 auto auto;
-  width: 340px;
-  height: 340px;
-  background: radial-gradient(circle, rgba(34, 211, 238, 0.12), transparent 70%);
+  inset: 0 0 auto 0;
+  height: 1.5px;
+  background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.85), rgba(129, 140, 248, 0.9), rgba(56, 189, 248, 0.85), transparent);
   pointer-events: none;
 }
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.28fr) minmax(0, 0.92fr);
+  gap: 26px;
+  align-items: center;
+}
+.hero-main { min-width: 0; }
+.hero-visual { min-width: 0; }
 .hero-badges {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 18px;
+  margin-bottom: 16px;
 }
 .status-pill {
   display: inline-flex;
@@ -186,29 +220,30 @@ code, pre, .mono { font-family: var(--mono); }
   font-family: var(--mono);
   font-size: 11px;
   font-weight: 600;
-  padding: 4px 10px;
+  padding: 5px 11px;
   border-radius: 999px;
   letter-spacing: 0.02em;
+  backdrop-filter: blur(8px);
 }
 .pill-active {
   color: var(--status-active-text);
-  border: 1px solid rgba(34, 211, 238, 0.34);
-  background: rgba(8, 145, 178, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+  background: rgba(56, 189, 248, 0.12);
 }
 .pill-pass {
   color: var(--status-pass-text);
-  border: 1px solid rgba(52, 211, 153, 0.42);
+  border: 1px solid rgba(52, 211, 153, 0.36);
   background: rgba(16, 185, 129, 0.12);
 }
 .pill-audit {
   color: var(--status-audit-text);
-  border: 1px solid rgba(167, 139, 250, 0.42);
-  background: rgba(139, 92, 246, 0.12);
+  border: 1px solid rgba(129, 140, 248, 0.38);
+  background: rgba(129, 140, 248, 0.13);
 }
 .pill-warm {
   color: var(--status-rework-text);
-  border: 1px solid rgba(245, 158, 11, 0.42);
-  background: rgba(245, 158, 11, 0.10);
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  background: rgba(251, 191, 36, 0.10);
 }
 .tagline {
   color: var(--fg-muted);
@@ -217,23 +252,24 @@ code, pre, .mono { font-family: var(--mono); }
   margin-bottom: 10px;
 }
 .hero-couplet {
-  margin: 12px 0 18px;
+  margin: 10px 0 16px;
   padding: 14px 18px;
-  border-left: 3px solid var(--chrome-accent);
-  background: linear-gradient(90deg, rgba(34, 211, 238, 0.09), rgba(13, 20, 34, 0.2));
-  border-radius: 0 10px 10px 0;
+  border-left: 3px solid rgba(56, 189, 248, 0.85);
+  background: linear-gradient(90deg, rgba(56, 189, 248, 0.10), rgba(255, 255, 255, 0.02));
+  border-radius: 0 14px 14px 0;
   color: #f8fafc;
-  font-size: clamp(20px, 3vw, 28px);
-  font-weight: 700;
-  line-height: 1.35;
-  letter-spacing: -0.02em;
+  font-size: clamp(22px, 3vw, 31px);
+  font-weight: 750;
+  line-height: 1.28;
+  letter-spacing: -0.025em;
 }
 .hero-couplet .couplet-sub {
   display: block;
   margin-top: 8px;
-  font-size: clamp(14px, 1.8vw, 17px);
+  font-size: clamp(14px, 1.7vw, 17px);
   font-weight: 500;
   color: var(--status-active-text);
+  line-height: 1.45;
 }
 .hero-couplet cite {
   display: block;
@@ -245,82 +281,124 @@ code, pre, .mono { font-family: var(--mono); }
 }
 .lead {
   color: var(--fg);
-  font-size: 15.5px;
-  max-width: 880px;
-  margin-bottom: 18px;
+  font-size: 15px;
+  max-width: 760px;
+  margin-bottom: 16px;
+}
+.hero-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 16px;
+}
+.hero-stat {
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 14px;
+  padding: 10px 12px;
+  font-size: 12px;
+  color: var(--fg-muted);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.hero-stat strong {
+  display: block;
+  color: #f8fafc;
+  font-size: 12.5px;
+  margin-bottom: 2px;
 }
 .sovereignty-bar {
   display: block;
-  padding: 12px 16px;
-  margin-bottom: 20px;
-  border-radius: 10px;
-  border: 1px solid rgba(52, 211, 153, 0.34);
-  background: linear-gradient(90deg, rgba(52, 211, 153, 0.09), rgba(34, 211, 238, 0.07));
-  font-size: 13.5px;
-  color: #d1fae5;
-}
-.hero-terminal {
-  background: rgba(8, 13, 22, 0.9);
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 10px;
-  padding: 14px 18px;
+  padding: 11px 15px;
   margin-bottom: 18px;
-  cursor: pointer;
-  position: relative;
-  transition: border-color 0.15s;
-}
-.hero-terminal:hover { border-color: var(--chrome-accent); }
-.prompt {
-  font-family: var(--mono);
-  color: #fff;
-  font-size: 13.5px;
-  word-break: break-all;
-  padding-right: 90px;
-}
-.prompt::before { content: '$ '; color: var(--chrome-accent); }
-.output {
-  font-family: var(--mono);
-  color: var(--fg-muted);
-  font-size: 12px;
-  margin-top: 4px;
-  padding-left: 16px;
-}
-.hero-terminal .copy-hint {
-  position: absolute;
-  right: 16px;
-  top: 14px;
-  font-family: var(--mono);
-  color: var(--fg-muted);
-  font-size: 11px;
+  border-radius: 14px;
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  background: linear-gradient(90deg, rgba(52, 211, 153, 0.09), rgba(56, 189, 248, 0.07));
+  font-size: 13px;
+  color: #d1fae5;
 }
 .hero-ctas {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+  align-items: center;
 }
 .cta-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
-  padding: 9px 16px;
-  border-radius: 8px;
+  padding: 10px 18px;
+  border-radius: 999px;
   font-size: 13.5px;
   font-weight: 600;
-  border: 1px solid var(--chrome-line);
-  background: var(--chrome-panel-2);
-  color: #fff;
-  transition: border-color 0.15s, transform 0.12s, background 0.15s;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.08);
+  color: #d4d9df;
+  backdrop-filter: blur(10px);
+  transition: border-color 0.15s, transform 0.12s, background 0.15s, color 0.15s, box-shadow 0.15s;
 }
 .cta-btn:hover {
-  border-color: var(--chrome-accent);
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
   text-decoration: none;
   transform: translateY(-1px);
 }
 .cta-btn.primary {
-  background: linear-gradient(135deg, rgba(34, 211, 238, 0.22), rgba(52, 211, 153, 0.18));
-  border-color: rgba(34, 211, 238, 0.55);
-  color: #ecfeff;
+  background: #dce2e8;
+  color: #20262e;
+  border: 0;
+  font-weight: 650;
+  padding: 11px 22px;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.78);
 }
+.cta-btn.primary:hover {
+  background: #f1f4f7;
+  color: #11151b;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+}
+.hero-os-note {
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--fg-muted);
+}
+.hero-showcase {
+  display: block;
+  border-radius: 20px;
+  overflow: hidden;
+  background: var(--nd-glass-strong);
+  box-shadow: inset 0 0.8px 0 rgba(255, 255, 255, 0.24), inset 0 0 0 0.75px rgba(255, 255, 255, 0.16), 0 16px 38px rgba(0, 0, 0, 0.45);
+  transition: transform 0.16s, box-shadow 0.16s;
+}
+.hero-showcase:hover {
+  text-decoration: none;
+  transform: translateY(-2px);
+  box-shadow: inset 0 0.8px 0 rgba(255, 255, 255, 0.34), inset 0 0 0 0.9px rgba(56, 189, 248, 0.45), 0 20px 44px rgba(0, 0, 0, 0.54);
+}
+.hero-showcase img {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: var(--nd-bg);
+}
+.hero-showcase-meta {
+  padding: 11px 14px;
+  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.hero-showcase-title {
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 650;
+}
+.hero-showcase-sub {
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  font-family: var(--mono);
+}
+
 .cursor {
   display: inline-block;
   width: 8px;
@@ -334,33 +412,34 @@ code, pre, .mono { font-family: var(--mono); }
 
 /* Warning banner */
 .warning {
-  background: rgba(120, 53, 15, 0.24);
-  border: 1px solid rgba(251, 191, 36, 0.42);
-  border-radius: 10px;
-  padding: 12px 16px;
+  background: linear-gradient(155deg, rgba(120, 53, 15, 0.28), rgba(17, 21, 29, 0.82));
+  border: 1px solid rgba(251, 191, 36, 0.34);
+  border-radius: 18px;
+  padding: 13px 18px;
   margin-bottom: 28px;
   font-size: 13px;
   color: #fde68a;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 .warning code {
-  background: rgba(8, 13, 22, 0.65);
+  background: rgba(8, 11, 16, 0.65);
   padding: 2px 6px;
-  border-radius: 4px;
+  border-radius: 6px;
   color: #fff;
 }
 
 /* Sections */
-section { margin-bottom: 44px; }
+section { margin-bottom: 42px; }
 h2 {
   font-family: var(--mono);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 650;
   color: var(--chrome-accent);
   text-transform: uppercase;
   letter-spacing: 1.4px;
   margin-bottom: 16px;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--chrome-line-soft);
+  padding-bottom: 9px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.10);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -374,20 +453,24 @@ h2 {
   gap: 14px;
 }
 .pillar-card {
-  background: linear-gradient(180deg, rgba(17, 27, 45, 0.92), rgba(13, 20, 34, 0.96));
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 12px;
-  padding: 20px;
+  background: var(--nd-glass), rgba(17, 21, 29, 0.78);
+  border: 0;
+  box-shadow: var(--nd-glass-edge), 0 8px 26px rgba(0, 0, 0, 0.28);
+  border-radius: 20px;
+  padding: 22px;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  transition: border-color 0.15s;
+  backdrop-filter: blur(14px);
+  transition: box-shadow 0.15s, transform 0.15s;
 }
-.pillar-card:hover { border-color: var(--chrome-line); }
+.pillar-card:hover {
+  box-shadow: inset 0 0 0 0.8px rgba(255, 255, 255, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 12px 30px rgba(0, 0, 0, 0.36);
+}
 .pillar-card.featured {
   grid-column: 1 / -1;
-  border-color: var(--chrome-line);
-  background: radial-gradient(circle at 100% 0, rgba(34, 211, 238, 0.11), transparent 46%), linear-gradient(180deg, #111b2d 0%, #0d1422 100%);
+  background: radial-gradient(circle at 100% 0, rgba(56, 189, 248, 0.13), transparent 46%), var(--nd-glass), rgba(17, 21, 29, 0.84);
+  box-shadow: inset 0 0 0 0.8px rgba(56, 189, 248, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 16px 40px rgba(0, 0, 0, 0.36);
 }
 .pillar-head {
   display: flex;
@@ -404,7 +487,7 @@ h2 {
 .pillar-badge {
   font-family: var(--mono);
   font-size: 11px;
-  padding: 2px 9px;
+  padding: 3px 10px;
   border-radius: 999px;
 }
 .pillar-desc {
@@ -429,14 +512,24 @@ h2 {
 
 /* Spotlight panels */
 .spotlight {
-  background: radial-gradient(circle at 100% 0, rgba(34, 211, 238, 0.10), transparent 45%), var(--chrome-panel);
-  border: 1px solid var(--chrome-line);
-  border-radius: 12px;
+  position: relative;
+  overflow: hidden;
+  background: radial-gradient(circle at 100% 0, rgba(56, 189, 248, 0.12), transparent 45%), var(--nd-glass), rgba(17, 21, 29, 0.82);
+  border: 0;
+  box-shadow: var(--nd-glass-edge), 0 12px 32px rgba(0, 0, 0, 0.34);
+  border-radius: 20px;
   padding: 22px 24px;
+}
+.spotlight::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(56, 189, 248, 0.75), rgba(129, 140, 248, 0.8), transparent);
 }
 .spotlight h2 {
   color: var(--status-active-text);
-  border-bottom-color: rgba(34, 211, 238, 0.22);
+  border-bottom-color: rgba(255, 255, 255, 0.10);
 }
 .score-tags {
   display: flex;
@@ -456,15 +549,16 @@ h2 {
 
 /* Screenshots */
 .screenshots-group {
-  background: var(--chrome-panel);
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 12px;
+  background: var(--nd-glass), rgba(17, 21, 29, 0.76);
+  border: 0;
+  box-shadow: var(--nd-glass-edge);
+  border-radius: 20px;
   padding: 18px 20px;
   margin-bottom: 14px;
 }
 .shots-label {
   font-family: var(--mono);
-  margin-bottom: 10px;
+  margin-bottom: 12px;
   color: var(--fg-muted);
   font-size: 12px;
   text-transform: uppercase;
@@ -485,15 +579,16 @@ h2 {
 .shot-card {
   display: flex;
   flex-direction: column;
-  border-radius: 8px;
+  border-radius: 12px;
   overflow: hidden;
-  border: 1px solid var(--chrome-line-soft);
-  background: var(--chrome-panel-2);
-  transition: border-color 0.15s, transform 0.15s;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(17, 21, 29, 0.9);
+  transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
 }
 .shot-card:hover {
-  border-color: var(--chrome-accent);
+  border-color: rgba(255, 255, 255, 0.34);
   transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
   text-decoration: none;
 }
 .shot-card img {
@@ -501,14 +596,14 @@ h2 {
   height: auto;
   display: block;
   aspect-ratio: auto;
-  background: var(--chrome-bg);
+  background: var(--nd-bg);
 }
 .shot-cap {
-  padding: 6px 8px;
+  padding: 7px 9px;
   font-family: var(--mono);
   font-size: 11px;
   color: var(--fg-muted);
-  border-top: 1px solid var(--chrome-line-soft);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -516,10 +611,11 @@ h2 {
 
 /* Panels & lists */
 .panel {
-  background: var(--chrome-panel);
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 12px;
-  padding: 20px 22px;
+  background: var(--nd-glass), rgba(17, 21, 29, 0.76);
+  border: 0;
+  box-shadow: var(--nd-glass-edge), 0 8px 26px rgba(0, 0, 0, 0.28);
+  border-radius: 20px;
+  padding: 22px 24px;
 }
 .reqs { color: var(--fg-muted); font-size: 14px; }
 .reqs li { padding: 4px 0 4px 18px; list-style: none; position: relative; }
@@ -531,10 +627,10 @@ h2 {
   font-family: var(--mono);
 }
 .reqs code, p code, .steps code {
-  background: var(--chrome-panel-2);
-  border: 1px solid var(--chrome-line-soft);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
   padding: 1px 6px;
-  border-radius: 4px;
+  border-radius: 6px;
   font-size: 12.5px;
   color: #e0f2fe;
 }
@@ -546,13 +642,16 @@ h2 {
   gap: 10px;
 }
 .feat {
-  background: var(--chrome-panel);
-  border: 1px solid var(--chrome-line-soft);
-  padding: 14px 16px;
-  border-radius: 10px;
-  transition: border-color 0.15s;
+  background: var(--nd-glass), rgba(17, 21, 29, 0.76);
+  border: 0;
+  box-shadow: var(--nd-glass-edge);
+  padding: 15px 17px;
+  border-radius: 16px;
+  transition: box-shadow 0.15s;
 }
-.feat:hover { border-color: var(--chrome-line); }
+.feat:hover {
+  box-shadow: inset 0 0 0 0.8px rgba(255, 255, 255, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.09);
+}
 .feat-name {
   color: #f8fafc;
   font-size: 13.5px;
@@ -566,9 +665,10 @@ h2 {
 
 /* Architecture */
 .arch {
-  background: var(--chrome-panel);
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 10px;
+  background: var(--nd-glass), rgba(17, 21, 29, 0.76);
+  border: 0;
+  box-shadow: var(--nd-glass-edge);
+  border-radius: 18px;
   padding: 20px;
   font-family: var(--mono);
   font-size: 13px;
@@ -581,30 +681,62 @@ h2 {
 .arch .proto { color: var(--chrome-accent); }
 
 /* Download & Install */
-.dl-group { margin-top: 16px; }
+.dl-group { margin-top: 18px; }
 .dl-label {
   font-family: var(--mono);
   color: var(--fg-muted);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.8px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
 }
 .dl-links { display: flex; gap: 8px; flex-wrap: wrap; }
 .dl-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 13px;
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 8px;
-  background: var(--chrome-panel-2);
-  color: var(--fg);
+  gap: 7px;
+  padding: 8px 14px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  color: #e2e8f0;
   font-size: 12.5px;
   font-family: var(--mono);
-  transition: border-color 0.15s, color 0.15s;
+  transition: border-color 0.15s, color 0.15s, background 0.15s, box-shadow 0.15s;
 }
-.dl-btn:hover { border-color: var(--chrome-accent); color: #fff; text-decoration: none; }
+.dl-btn:hover {
+  border-color: rgba(255, 255, 255, 0.30);
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  text-decoration: none;
+}
+.dl-btn.recommended {
+  background: #dce2e8;
+  color: #20262e;
+  border-color: transparent;
+  font-weight: 650;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+}
+.dl-btn.recommended:hover {
+  background: #f1f4f7;
+  color: #11151b;
+}
+.dl-rec-badge {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(32, 38, 46, 0.14);
+  border: 1px solid rgba(32, 38, 46, 0.24);
+  color: #11151b;
+  letter-spacing: 0.3px;
+}
+.install-note {
+  margin-top: 12px;
+  font-size: 12.5px;
+  color: var(--fg-muted);
+}
 .download-note {
   color: var(--fg-muted);
   font-size: 12.5px;
@@ -618,9 +750,9 @@ h2 {
   align-items: center;
   gap: 6px;
   padding: 3px 10px;
-  border: 1px solid var(--chrome-line-soft);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: 999px;
-  background: var(--chrome-panel-2);
+  background: rgba(255, 255, 255, 0.06);
   color: var(--fg);
 }
 
@@ -630,15 +762,18 @@ h2 {
   gap: 12px;
 }
 .install-block {
-  background: var(--chrome-panel);
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 10px;
+  background: var(--nd-glass), rgba(17, 21, 29, 0.76);
+  border: 0;
+  box-shadow: var(--nd-glass-edge);
+  border-radius: 18px;
   padding: 16px 18px;
   position: relative;
   cursor: pointer;
-  transition: border-color 0.15s;
+  transition: box-shadow 0.15s;
 }
-.install-block:hover { border-color: var(--chrome-accent); }
+.install-block:hover {
+  box-shadow: inset 0 0 0 0.8px rgba(56, 189, 248, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+}
 .install-block code {
   color: #fff;
   font-size: 13px;
@@ -649,7 +784,7 @@ h2 {
 .install-block code span { color: var(--chrome-accent); }
 .install-block .copy-hint {
   position: absolute;
-  right: 14px;
+  right: 16px;
   top: 50%;
   transform: translateY(-50%);
   color: var(--fg-dim);
@@ -673,8 +808,8 @@ h2 {
   width: 22px;
   height: 22px;
   border-radius: 999px;
-  background: rgba(34, 211, 238, 0.12);
-  border: 1px solid var(--chrome-line);
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   color: var(--status-active-text);
   font-family: var(--mono);
   font-size: 11px;
@@ -684,9 +819,9 @@ h2 {
 }
 
 .code-block {
-  background: var(--chrome-panel);
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 10px;
+  background: rgba(8, 11, 16, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 14px;
   padding: 14px 18px;
   font-family: var(--mono);
   font-size: 13px;
@@ -699,9 +834,9 @@ h2 {
 
 .agents { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .agent-tag {
-  background: var(--chrome-panel-2);
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 999px;
   padding: 5px 12px;
   font-size: 12.5px;
   font-family: var(--mono);
@@ -711,7 +846,7 @@ h2 {
 footer {
   margin-top: 56px;
   padding-top: 22px;
-  border-top: 1px solid var(--chrome-line-soft);
+  border-top: 1px solid rgba(255, 255, 255, 0.09);
   color: var(--fg-muted);
   font-size: 12.5px;
   font-family: var(--mono);
@@ -728,7 +863,7 @@ footer {
   inset: 0;
   z-index: 9000;
   background: rgba(4, 7, 13, 0.94);
-  backdrop-filter: blur(8px);
+  backdrop-filter: blur(12px);
   align-items: center;
   justify-content: center;
   flex-direction: column;
@@ -738,8 +873,8 @@ footer {
 .lightbox img {
   max-width: 90vw;
   max-height: 80vh;
-  border-radius: 8px;
-  border: 1px solid var(--chrome-line);
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
   box-shadow: 0 8px 44px rgba(0, 0, 0, 0.7);
 }
 .lightbox .lb-close {
@@ -758,16 +893,16 @@ footer {
   position: absolute;
   top: 50%;
   transform: translateY(-50%);
-  background: rgba(13, 20, 34, 0.7);
-  border: 1px solid var(--chrome-line-soft);
-  border-radius: 8px;
-  color: #94a3b8;
-  font-size: 30px;
+  background: rgba(17, 21, 29, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  color: #d4d9df;
+  font-size: 28px;
   cursor: pointer;
-  padding: 8px 14px;
+  padding: 6px 14px;
   user-select: none;
 }
-.lightbox .lb-nav:hover { color: #fff; border-color: var(--chrome-accent); }
+.lightbox .lb-nav:hover { color: #fff; border-color: rgba(255, 255, 255, 0.34); }
 .lightbox .lb-prev { left: 12px; }
 .lightbox .lb-next { right: 12px; }
 .lightbox .lb-meta {
@@ -779,20 +914,20 @@ footer {
 }
 
 @media (max-width: 900px) {
+  .hero-grid { grid-template-columns: 1fr; }
   .features { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .shots-grid.desktop { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .shots-grid.mobile { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
-  .topbar { padding: 10px 16px; }
-  .container { padding: 20px 16px 64px; }
-  .hero { padding: 22px 18px; }
-  .pillars-grid, .features, .install-grid, .shots-grid.tablet, .shots-grid.duo { grid-template-columns: 1fr; }
+  .topbar { padding: 10px 14px; }
+  .container { padding: 18px 14px 64px; }
+  .hero { padding: 22px 16px; border-radius: 20px; }
+  .hero-stats, .pillars-grid, .features, .install-grid, .shots-grid.tablet, .shots-grid.duo { grid-template-columns: 1fr; }
   .shots-grid.desktop { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .shots-grid.mobile { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .shots-grid.watch { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .prompt { padding-right: 0; padding-top: 18px; }
-  .hero-terminal .copy-hint { top: 8px; right: 12px; }
+  .cta-btn, .cta-btn.primary { width: 100%; }
 }
 </style>
 </head>
@@ -828,30 +963,45 @@ footer {
 <div class="container">
 
 <section class="hero">
-  <div class="hero-badges">
-    <span class="status-pill pill-active" data-i18n="badge_force">AI Force Workbench</span>
-    <span class="status-pill pill-pass" data-i18n="badge_lockin">Self-Hosted · BSL 1.1 · Zero Lock-In</span>
-    <span class="status-pill pill-audit" data-i18n="badge_pair">Pair · Nodes · 4K RDP · Cloud Docs</span>
-  </div>
-  <div class="tagline" data-i18n="tagline">Self-hosted AI Workbench for commanding multi-model Task Pairs, Controlled Nodes, 4K Remote Desktop, and Cloud Docs.</div>
-  <blockquote class="hero-couplet">
-    <span data-i18n="couplet_l1">Stop chatting with one AI. Command an AI Force.</span>
-    <span class="couplet-sub" data-i18n="couplet_l2">One workbench — every model, every machine, under your command.</span>
-    <cite>— IM.codes</cite>
-  </blockquote>
-  <p class="lead" data-i18n="hero_intro">IM.codes unifies your AI agents, remote machines, and team specs in one real-time workbench. Dispatch cross-vendor Task Pairs from an Execution Pool, operate behind-NAT computers through Controlled Nodes and Computer Use, take over anytime with built-in 4K Remote Desktop, inject Cloud Docs into chats, and collaborate in real time on shared dev computers, servers, and desktops with fine-grained access control.</p>
-  <div class="sovereignty-bar" data-i18n="sovereignty_note">
-    <strong>Self-hosted, source-available (<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>), zero vendor lock-in</strong> — your memory, code, docs, and tools stay on your own infrastructure, and you can swap any AI model or provider freely (see <a href="#license-info" style="color:inherit;text-decoration:underline;">license terms</a>).
-  </div>
-  <div class="hero-terminal" onclick="copy(this)">
-    <code class="prompt">imcodes bind https://app.im.codes/bind/&lt;key&gt;<span class="cursor"></span></code>
-    <div class="output" data-i18n="hero_output">bound to app.im.codes &middot; daemon started &middot; registered as system service</div>
-    <div class="copy-hint" data-i18n="copy_hint">click to copy</div>
-  </div>
-  <div class="hero-ctas">
-    <a class="cta-btn primary" href="#install" data-i18n="cta_install">Quick Install</a>
-    <a class="cta-btn" href="#download" data-i18n="cta_download">Apps &amp; Desktop Installers</a>
-    <a class="cta-btn" href="#selfhost" data-i18n="cta_selfhost">Self-Host Docker</a>
+  <div class="hero-grid">
+    <div class="hero-main">
+      <div class="hero-badges">
+        <span class="status-pill pill-active" data-i18n="badge_force">IM.codes · AIDesk (AIDesk.to)</span>
+        <span class="status-pill pill-pass" data-i18n="badge_lockin">Free 4K AI Remote Desktop · Self-Hosted · BSL 1.1</span>
+        <span class="status-pill pill-audit" data-i18n="badge_pair">4K RDP · Behind-NAT Nodes · Cloud Docs · Task Pairs</span>
+      </div>
+      <div class="tagline" data-i18n="tagline">Free, unlimited-speed AI-controlled 4K Remote Desktop (AIDesk) + behind-NAT Controlled Nodes + multi-model AI Force Workbench.</div>
+      <blockquote class="hero-couplet">
+        <span data-i18n="couplet_l1">Free, unlimited-speed AI-controlled 4K Remote Desktop.</span>
+        <span class="couplet-sub" data-i18n="couplet_l2">Command Windows, macOS &amp; Linux behind NAT — let AI drive desktop apps, browsers &amp; ops, or take over anytime.</span>
+        <cite>— IM.codes · AIDesk (AIDesk.to)</cite>
+      </blockquote>
+      <p class="lead" data-i18n="hero_intro"><strong>IM.codes</strong> (with built-in <strong>AIDesk / AIDesk.to</strong>) gives you a free, zero-throttling 4K remote desktop across Windows, macOS, and Linux — no public IP, VPN, or port forwarding required. Tell AI in plain language to operate desktop apps, browsers, and terminals for ops, office work, or batch cleanup, monitor 4 hosts at once on a 4K wall, and keep Cloud Docs, real-time collaboration, and multi-model Task Pairs in one self-hosted workbench.</p>
+      <div class="hero-stats">
+        <div class="hero-stat" data-i18n="hero_stat_1"><strong>4K · Unlimited Speed</strong>Free multi-OS remote desktop</div>
+        <div class="hero-stat" data-i18n="hero_stat_2"><strong>No Public IP / VPN</strong>Behind-NAT P2P &amp; encrypted relay</div>
+        <div class="hero-stat" data-i18n="hero_stat_3"><strong>AI + Human Control</strong>Natural-language OCU &amp; instant takeover</div>
+      </div>
+      <div class="sovereignty-bar" data-i18n="sovereignty_note">
+        <strong>Self-hosted, source-available (<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>), zero vendor lock-in</strong> — your memory, code, docs, and tools stay on your own infrastructure, and you can swap any AI model or provider freely (see <a href="#license-info" style="color:inherit;text-decoration:underline;">license terms</a>).
+      </div>
+      <div class="hero-ctas">
+        <a class="cta-btn primary" id="hero-primary-cta" href="#download" data-i18n="cta_download">Download Desktop</a>
+        <a class="cta-btn" href="#download" data-i18n="cta_all_downloads">Apps &amp; All Platforms</a>
+        <a class="cta-btn" href="#install" data-i18n="cta_install">CLI / Daemon Install</a>
+        <a class="cta-btn" href="#selfhost" data-i18n="cta_selfhost">Self-Host Docker</a>
+      </div>
+      <p class="hero-os-note" id="hero-os-note" data-i18n="hero_desktop_note">Desktop app bundles built-in Daemon, Controlled Nodes &amp; 4K Remote Desktop — no Node/npm required.</p>
+    </div>
+    <div class="hero-visual">
+      <a class="hero-showcase" href="#" onclick="openLightbox(3);return false">
+        <img src="imcodes2.png" alt="IM.codes AIDesk 4K Multi-OS Remote Desktop Wall" />
+        <div class="hero-showcase-meta">
+          <span class="hero-showcase-title" data-i18n="hero_preview_cap">AIDesk · 4K Multi-OS Remote Desktop Wall</span>
+          <span class="hero-showcase-sub" data-i18n="hero_preview_sub">Click to inspect 4K Wall · Also AI Computer Use &amp; Mobile 4K</span>
+        </div>
+      </a>
+    </div>
   </div>
 </section>
 
@@ -864,62 +1014,62 @@ footer {
   <div class="pillars-grid">
     <article class="pillar-card featured">
       <div class="pillar-head">
-        <div class="pillar-title" data-i18n="p1_title">1. Task Pairs &amp; Cross-Vendor Execution Pool (Pair)</div>
-        <span class="pillar-badge pill-pass" data-i18n="p1_badge">Executor × Auditor · PASS / REWORK</span>
+        <div class="pillar-title" data-i18n="p1_title">1. Free AI-Controlled 4K Remote Desktop (AIDesk · AIDesk.to)</div>
+        <span class="pillar-badge pill-active" data-i18n="p1_badge">Free · Unlimited Speed · 4-Tile 4K Wall</span>
       </div>
-      <p class="pillar-desc" data-i18n="p1_desc">A flagship Brain decomposes goals into dependent Briefs and numbered checklists, then dispatches isolated Executor + Auditor pairs from your cross-vendor Execution Pool—covering single-model blind spots while spreading usage across providers and switching within your pool when rate limits occur.</p>
+      <p class="pillar-desc" data-i18n="p1_desc">Built directly into IM.codes (AIDesk / AIDesk.to) with zero extra remote-desktop fees or bandwidth caps under your license—connect Windows, macOS, and Linux desktops behind NAT from any browser or phone with no public IP or VPN.</p>
       <ul class="pillar-points">
-        <li data-i18n="p1_1">Mix flagship and secondary tiers across Claude Code, Codex, Antigravity CLI, Qwen, and more.</li>
-        <li data-i18n="p1_2">Native Split View (Executor × Auditor) with real-time checklist tracking and structured <code>PASS</code> / <code>REWORK</code> convergence.</li>
-        <li data-i18n="p1_3">Global Task Mode orchestrates multi-phase pipelines across servers and worktrees without vendor lock-in.</li>
+        <li data-i18n="p1_1">Command AI in natural language to operate desktop apps, browsers, and terminals for ops, office work, and batch cleanup.</li>
+        <li data-i18n="p1_2">4-tile multi-host 4K Desktop Wall to monitor and control multiple computers simultaneously.</li>
+        <li data-i18n="p1_3">Mobile touch gestures and virtual mouse on phone &amp; tablet; human operators always retain instant takeover control.</li>
       </ul>
     </article>
 
     <article class="pillar-card">
       <div class="pillar-head">
-        <div class="pillar-title" data-i18n="p2_title">2. Controlled Nodes &amp; AI Computer Use (OCU)</div>
+        <div class="pillar-title" data-i18n="p2_title">2. Behind-NAT Controlled Nodes &amp; AI Computer Use (OCU)</div>
         <span class="pillar-badge pill-active" data-i18n="p2_badge">^^(nodeId) · Behind NAT</span>
       </div>
       <p class="pillar-desc" data-i18n="p2_desc">Turn Linux, Windows, and macOS machines behind NAT into AI-operated nodes—no public IP, no VPN, no port forwarding.</p>
       <ul class="pillar-points">
         <li data-i18n="p2_1">Scoped <code>exec_remote</code> shell execution, direct/relay file transfers, and independent per-node credentials.</li>
-        <li data-i18n="p2_2">Typed GUI and CDP browser automation via <code>computer_use_call</code> and Open Computer Use.</li>
+        <li data-i18n="p2_2">Typed GUI desktop automation and CDP browser control via <code>computer_use_call</code> and Open Computer Use.</li>
       </ul>
     </article>
 
     <article class="pillar-card">
       <div class="pillar-head">
-        <div class="pillar-title" data-i18n="p3_title">3. Built-in 4K Remote Desktop</div>
-        <span class="pillar-badge pill-active" data-i18n="p3_badge">4K · 4-Tile Wall · Human Control</span>
+        <div class="pillar-title" data-i18n="p3_title">3. Cloud Docs &amp; Real-Time Team Collaboration</div>
+        <span class="pillar-badge pill-audit" data-i18n="p3_badge">ONLYOFFICE · DocBuilder · Viewer / Participant</span>
       </div>
-      <p class="pillar-desc" data-i18n="p3_desc">Built directly into IM.codes with no separate remote-desktop add-on fees under your IM.codes license—open live remote desktops from any browser or phone across Windows, macOS, and Linux.</p>
+      <p class="pillar-desc" data-i18n="p3_desc">Built-in Cloud Docs (ONLYOFFICE + DocBuilder) and fine-grained real-time collaboration across team desktops, Controlled Nodes, and live sessions with one-click permission revoke.</p>
       <ul class="pillar-points">
-        <li data-i18n="p3_1">4-tile multi-host Desktop Wall to monitor multiple computers at once.</li>
-        <li data-i18n="p3_2">Touch navigation and virtual mouse on mobile; human stays in ultimate control anytime.</li>
+        <li data-i18n="p3_1">Inject any Cloud Doc directly via the <code>&amp;</code> picker or <code>cloud_docs</code> MCP tool; co-edit DOCX/XLSX/PPTX/Markdown.</li>
+        <li data-i18n="p3_2">Role-based access (<code>viewer</code> / <code>participant</code>) plus private groups isolating personal and family machines cleanly.</li>
       </ul>
     </article>
 
     <article class="pillar-card">
       <div class="pillar-head">
-        <div class="pillar-title" data-i18n="p4_title">4. Cloud Docs &amp; Collaborative Editing</div>
-        <span class="pillar-badge pill-audit" data-i18n="p4_badge">ONLYOFFICE · DocBuilder · &amp; Picker</span>
+        <div class="pillar-title" data-i18n="p4_title">4. Multi-Model Task Pairs &amp; Execution Pool (Pair)</div>
+        <span class="pillar-badge pill-pass" data-i18n="p4_badge">Executor × Auditor · PASS / REWORK</span>
       </div>
-      <p class="pillar-desc" data-i18n="p4_desc">Built-in Cloud Docs powered by ONLYOFFICE and DocBuilder—keep team specs, runbooks, and AI Skills alongside your code.</p>
+      <p class="pillar-desc" data-i18n="p4_desc">For coding and engineering workflows, a flagship Brain decomposes goals into dependent Briefs and numbered checklists, dispatching isolated cross-vendor Executor + Auditor pairs from your Execution Pool.</p>
       <ul class="pillar-points">
-        <li data-i18n="p4_1">Inject any Cloud Doc directly into an agent prompt with the <code>&amp;</code> picker or <code>cloud_docs</code> MCP tool.</li>
-        <li data-i18n="p4_2">Create, convert, edit, and share DOCX/XLSX/PPTX/Markdown documents collaboratively.</li>
+        <li data-i18n="p4_1">Mix flagship and secondary tiers across Claude Code, Codex, Antigravity CLI, Qwen, and more with automatic pool failover.</li>
+        <li data-i18n="p4_2">Native Split View (Executor × Auditor), structured <code>PASS</code> / <code>REWORK</code> convergence, and Global Task Mode across servers &amp; worktrees.</li>
       </ul>
     </article>
 
     <article class="pillar-card">
       <div class="pillar-head">
-        <div class="pillar-title" data-i18n="p5_title">5. Real-Time Team Collaboration</div>
-        <span class="pillar-badge pill-warm" data-i18n="p5_badge">Viewer / Participant · Revocable</span>
+        <div class="pillar-title" data-i18n="p5_title">5. Shared Context, Supervised Execution &amp; MCP</div>
+        <span class="pillar-badge pill-warm" data-i18n="p5_badge">Memory · Auto Deliver · Managed MCP</span>
       </div>
-      <p class="pillar-desc" data-i18n="p5_desc">Collaborate in real time on team dev computers, Controlled Nodes, live sessions/sub-sessions, and Cloud Docs per user or group with instant permission downgrade or revocation.</p>
+      <p class="pillar-desc" data-i18n="p5_desc">Structured problem→solution memory, turn-by-turn agent supervision, and a daemon-managed stdio MCP surface keep every workflow grounded on your own infrastructure.</p>
       <ul class="pillar-points">
-        <li data-i18n="p5_1">Role-based collaboration: <code>viewer</code> for read-only observation/review, <code>participant</code> to pair-program, send prompts, or operate covered nodes.</li>
-        <li data-i18n="p5_2">Private groups isolate personal and family machines cleanly from team collaboration workspaces.</li>
+        <li data-i18n="p5_1">Multilingual recall (local embeddings + pgvector) with transparent timeline injection cards.</li>
+        <li data-i18n="p5_2">Turn-level <code>Supervised + audit</code> loops and OpenSpec Auto Deliver with fail-closed quality gates.</li>
       </ul>
     </article>
   </div>
@@ -928,14 +1078,14 @@ footer {
 <section id="screenshots">
   <h2><span data-i18n="h_screenshots">screenshots</span></h2>
   <div class="screenshots-group">
-    <div class="shots-label"><span data-i18n="shots_desktop">Desktop (Workbench · Task Pairs · Controlled Nodes · Cloud Docs · 4K Wall)</span><span>7</span></div>
+    <div class="shots-label"><span data-i18n="shots_desktop">Desktop (4K Remote Desktop Wall · Controlled Nodes · Cloud Docs · AI Force Workbench)</span><span>7</span></div>
     <div class="shots-grid desktop">
-      <a class="shot-card" href="#" onclick="openLightbox(0);return false"><img src="imcodes-sidebar.png" alt="AI Force Workbench &amp; Multi-Server Sidebar" loading="lazy" /><div class="shot-cap">AI Force Workbench</div></a>
-      <a class="shot-card" href="#" onclick="openLightbox(1);return false"><img src="imcodes0.png" alt="Cross-Vendor Task Pair Split View" loading="lazy" /><div class="shot-cap">Task Pair Split View</div></a>
-      <a class="shot-card" href="#" onclick="openLightbox(2);return false"><img src="imcodes1.png" alt="Global Task Mode across 6 Servers" loading="lazy" /><div class="shot-cap">Global Task Mode</div></a>
       <a class="shot-card" href="#" onclick="openLightbox(3);return false"><img src="imcodes2.png" alt="4K Multi-OS Remote Desktop Wall" loading="lazy" /><div class="shot-cap">4K Remote Desktop Wall</div></a>
       <a class="shot-card" href="#" onclick="openLightbox(4);return false"><img src="imcodes-nodes.png" alt="Controlled Nodes &amp; AI Computer Use" loading="lazy" /><div class="shot-cap">Controlled Nodes &amp; OCU</div></a>
       <a class="shot-card" href="#" onclick="openLightbox(5);return false"><img src="imcodes-clouddocs.png" alt="Cloud Docs &amp; Real-Time Node Collaboration" loading="lazy" /><div class="shot-cap">Cloud Docs &amp; Collaboration</div></a>
+      <a class="shot-card" href="#" onclick="openLightbox(0);return false"><img src="imcodes-sidebar.png" alt="AI Force Workbench &amp; Multi-Server Sidebar" loading="lazy" /><div class="shot-cap">AI Force Workbench</div></a>
+      <a class="shot-card" href="#" onclick="openLightbox(1);return false"><img src="imcodes0.png" alt="Cross-Vendor Task Pair Split View" loading="lazy" /><div class="shot-cap">Task Pair Split View</div></a>
+      <a class="shot-card" href="#" onclick="openLightbox(2);return false"><img src="imcodes1.png" alt="Global Task Mode across 6 Servers" loading="lazy" /><div class="shot-cap">Global Task Mode</div></a>
       <a class="shot-card" href="#" onclick="openLightbox(6);return false"><img src="imcodes3.png" alt="Git Diff &amp; Local Web Preview" loading="lazy" /><div class="shot-cap">Git Diff &amp; Preview</div></a>
     </div>
   </div>
@@ -986,7 +1136,7 @@ footer {
   <h2><span data-i18n="h_why">why</span></h2>
   <div class="panel">
     <p style="color:var(--fg);" data-i18n="why_text">
-      When you leave your desk, most coding-agent workflows fall apart. Even at your desk, single-model runs get stuck in blind spots, vendor tools lock your history in proprietary clouds, and coordinating work across multiple machines means juggling SSH, VNC, and scattered docs. IM.codes solves all three in one self-hosted, zero-lock-in workbench: cross-vendor Task Pairs review each other before code lands, Controlled Nodes + 4K Remote Desktop put every machine under AI and human command, and Shared Memory + Cloud Docs stay permanently yours.
+      Remote desktop tools usually charge per seat, throttle bandwidth, or lack AI automation—while AI agents break when you leave your desk or trap your history in proprietary clouds. IM.codes (with built-in AIDesk / AIDesk.to) unites free, unlimited-speed AI-controlled 4K remote desktop, behind-NAT Controlled Nodes, Cloud Docs, and cross-vendor Task Pairs in one self-hosted, zero-lock-in workbench you own forever.
     </p>
   </div>
 </section>
@@ -1064,12 +1214,12 @@ footer {
 <section>
   <h2><span data-i18n="h_features">all capabilities</span></h2>
   <div class="features">
-    <div class="feat"><div class="feat-name" data-i18n="f_pair_name">Task Pairs &amp; Execution Pool</div><div class="feat-desc" data-i18n="f_pair_desc">Flagship Brain + isolated Executor × Auditor Split View, cross-vendor pool, PASS/REWORK convergence</div></div>
+    <div class="feat"><div class="feat-name" data-i18n="f_rdp_name">4K Remote Desktop (AIDesk)</div><div class="feat-desc" data-i18n="f_rdp_desc">free unlimited-speed multi-OS 4K remote desktop and 4-tile wall from browser or phone</div></div>
     <div class="feat"><div class="feat-name" data-i18n="f_node_name">Controlled Nodes &amp; OCU</div><div class="feat-desc" data-i18n="f_node_desc">use ^^(name) to directly operate behind-NAT Linux/Windows/macOS machines with scoped commands, files, and Computer Use</div></div>
-    <div class="feat"><div class="feat-name" data-i18n="f_rdp_name">4K Remote Desktop</div><div class="feat-desc" data-i18n="f_rdp_desc">built-in multi-OS remote desktop and 4-tile wall from browser or phone</div></div>
+    <div class="feat"><div class="feat-name" data-i18n="f_computer_name">Computer Use + browser automation</div><div class="feat-desc" data-i18n="f_computer_desc">integrated <a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a> desktop control (Leo, MIT) plus IM.codes' own CDP browser tools</div></div>
     <div class="feat"><div class="feat-name" data-i18n="f_clouddocs_name">Cloud Docs &amp; ONLYOFFICE</div><div class="feat-desc" data-i18n="f_clouddocs_desc">collaborative specs, runbooks, and Skills; inject into chat via &amp; picker or manage via DocBuilder</div></div>
     <div class="feat"><div class="feat-name" data-i18n="f_collab_name">Real-Time Team Collaboration</div><div class="feat-desc" data-i18n="f_collab_desc">pair on computers, nodes, sessions, and Cloud Docs with viewer/participant roles and one-click revoke</div></div>
-    <div class="feat"><div class="feat-name" data-i18n="f_computer_name">Computer Use + browser automation</div><div class="feat-desc" data-i18n="f_computer_desc">integrated <a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a> desktop control (Leo, MIT) plus IM.codes' own CDP browser tools</div></div>
+    <div class="feat"><div class="feat-name" data-i18n="f_pair_name">Task Pairs &amp; Execution Pool</div><div class="feat-desc" data-i18n="f_pair_desc">Flagship Brain + isolated Executor × Auditor Split View, cross-vendor pool, PASS/REWORK convergence</div></div>
     <div class="feat"><div class="feat-name" data-i18n="f_memory_name">shared agent context</div><div class="feat-desc" data-i18n="f_memory_desc">problem→solution memory, multilingual recall, automatic per-message and startup injection with visible timeline cards</div></div>
     <div class="feat"><div class="feat-name" data-i18n="f_mcp_name">managed MCP tools</div><div class="feat-desc" data-i18n="f_mcp_desc">runtime-scoped tools for memory, Task Pairs, Controlled Nodes, Cloud Docs, Send, and Cron scheduling</div></div>
     <div class="feat"><div class="feat-name" data-i18n="f_alias_name">private aliases</div><div class="feat-desc" data-i18n="f_alias_desc">reuse owner-scoped text through visible ;;(name) markers with out-of-band value delivery</div></div>
@@ -1111,7 +1261,17 @@ footer {
 <section id="download">
   <h2><span data-i18n="h_download">download</span></h2>
   <div class="panel">
-    <div style="display: flex; gap: 16px; align-items: center; flex-wrap: wrap; margin-bottom: 12px;">
+    <div class="dl-group" data-dl-group="desktop" style="margin-top: 0;">
+      <div class="dl-label" data-i18n="dl_desktop_label">Desktop installers (Recommended &middot; Built-in Daemon + Controlled Nodes &middot; No npm required &middot; R2 CDN)</div>
+      <div class="dl-links">
+        <a class="dl-btn" data-platform-btn="mac-arm64" href="/api/downloads/latest/desktop-mac"><span data-i18n="dl_desktop_mac">macOS Apple Silicon (.pkg)</span></a>
+        <a class="dl-btn" data-platform-btn="mac-intel" href="/api/downloads/latest/desktop-mac-intel"><span data-i18n="dl_desktop_mac_intel">macOS Intel (.pkg)</span></a>
+        <a class="dl-btn" data-platform-btn="win" href="/api/downloads/latest/desktop-win"><span data-i18n="dl_desktop_win">Windows (.exe)</span></a>
+        <a class="dl-btn" data-platform-btn="linux-deb" href="/api/downloads/latest/desktop-linux-deb"><span data-i18n="dl_desktop_deb">Linux (.deb)</span></a>
+        <a class="dl-btn" data-platform-btn="linux-sh" href="/api/downloads/latest/desktop-linux-sh"><span data-i18n="dl_desktop_sh">Linux (.sh)</span></a>
+      </div>
+    </div>
+    <div style="display: flex; gap: 16px; align-items: center; flex-wrap: wrap; margin-top: 18px; margin-bottom: 12px;">
       <a href="https://apps.apple.com/us/app/im-codes/id6761014424" target="_blank" rel="noopener"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" height="40" alt="Download on the App Store" style="display:block;" /></a>
       <span style="color: var(--fg-muted); font-size: 13px;" data-i18n="also_web">Also available as a <a href="https://app.im.codes">web app</a></span>
     </div>
@@ -1119,21 +1279,11 @@ footer {
       <span class="watch-pill">⌚ <span data-i18n="watch_badge">iPhone · iPad · Apple Watch</span></span>
       <span data-i18n="watch_download">Watch app includes session list, unread counts, and quick replies.</span>
     </div>
-    <div class="dl-group">
+    <div class="dl-group" data-dl-group="android">
       <div class="dl-label" data-i18n="dl_android_label">Android (latest &middot; R2 CDN)</div>
       <div class="dl-links">
         <a class="dl-btn" href="/api/downloads/latest/android-with-fcm" data-i18n="dl_android_fcm">APK (Google Play)</a>
         <a class="dl-btn" href="/api/downloads/latest/android-without-fcm" data-i18n="dl_android_nofcm">APK (No Google)</a>
-      </div>
-    </div>
-    <div class="dl-group">
-      <div class="dl-label" data-i18n="dl_desktop_label">Desktop installers (latest &middot; R2 CDN)</div>
-      <div class="dl-links">
-        <a class="dl-btn" href="/api/downloads/latest/desktop-mac" data-i18n="dl_desktop_mac">macOS Apple Silicon (.pkg)</a>
-        <a class="dl-btn" href="/api/downloads/latest/desktop-mac-intel" data-i18n="dl_desktop_mac_intel">macOS Intel (.pkg)</a>
-        <a class="dl-btn" href="/api/downloads/latest/desktop-win" data-i18n="dl_desktop_win">Windows (.exe)</a>
-        <a class="dl-btn" href="/api/downloads/latest/desktop-linux-deb" data-i18n="dl_desktop_deb">Linux (.deb)</a>
-        <a class="dl-btn" href="/api/downloads/latest/desktop-linux-sh" data-i18n="dl_desktop_sh">Linux (.sh)</a>
       </div>
     </div>
     <div class="download-note" style="margin-top: 14px;">
@@ -1154,6 +1304,7 @@ footer {
       <div class="copy-hint" data-i18n="copy_hint">click to copy</div>
     </div>
   </div>
+  <p class="install-note" data-i18n="install_cli_note">For headless servers, WSL, or CLI-only setups (built-in R2 CDN + China mirror acceleration). Desktop installers above already bundle Daemon, Controlled Nodes &amp; 4K Remote Desktop with no Node/npm required (fallback: <code>npm install -g imcodes</code>).</p>
 </section>
 
 <section>
@@ -1282,49 +1433,55 @@ docker compose up -d</div>
 <script>
 const I18N = {
   'zh-CN': {
-    page_title: 'IM.codes — AI 全栈工作台 · 你的专属 AI 战队 · Task Pairs、受控节点、4K 远程桌面与云文档',
+    page_title: 'IM.codes · AIDesk — 免费 AI 控制 4K 远程桌面、内网受控节点与 AI Force 工作台',
     nav_pillars: '核心能力', nav_shots: '截图', nav_download: '下载',
-    badge_force: 'AI Force 工作台', badge_lockin: '自托管 · BSL 1.1 · 零厂商绑定', badge_pair: 'Pair · 节点 · 4K 远桌 · 云文档',
-    tagline: '面向 AI Force 的自托管工作台：跨厂商 Task Pairs、受控节点、内置 4K 远桌与云文档。',
-    couplet_l1: '别再只和一个 AI 对话，指挥一整支 AI Force。',
-    couplet_l2: '一座工作台，调遣所有模型与机器。',
-    hero_intro: 'IM.codes 把 AI Agent、远程机器与团队文档统一到同一座实时工作台。通过执行池派发跨厂商 Task Pairs，用受控节点与 Computer Use 操作内网机器，用内置 4K 远程桌面随时接管，在聊天中直接注入云文档，并在团队开发电脑、服务器与桌面上开展细粒度权限控制的实时协作。',
+    badge_force: 'IM.codes · AIDesk (AIDesk.to)', badge_lockin: '免费 4K AI 远程桌面 · 自托管 · BSL 1.1', badge_pair: '4K 远桌 · 内网节点 · 云文档 · Task Pairs',
+    tagline: '免费不限速 AI 控制 4K 远程桌面（AIDesk）+ 免公网受控节点 + 多模型 AI Force 工作台。',
+    couplet_l1: '免费、不限速的 AI 控制 4K 远程桌面。',
+    couplet_l2: '无需公网 IP 与 VPN，跨 Windows / macOS / Linux 用自然语言让 AI 控机，或随时人工接管。',
+    hero_intro: '<strong>IM.codes</strong>（内置 <strong>AIDesk / AIDesk.to</strong>）提供跨 Windows、macOS、Linux 的免费不限速 4K 远程桌面——无需公网 IP、VPN 或端口映射。一句自然语言即可让 AI 直接操作桌面软件、浏览器与终端完成运维、办公与批量清理，还能同屏监控四分屏桌面墙，并在同一自托管工作台中完整拥有云文档协作、实时团队协同与多模型 Task Pairs。',
+    hero_stat_1: '<strong>4K · 不限速免费</strong>跨系统 4K 远桌与四分屏墙',
+    hero_stat_2: '<strong>免公网 IP / VPN</strong>内网直连 P2P 与加密中继',
+    hero_stat_3: '<strong>AI + 人工接管</strong>自然语言 OCU 控机，随时接管',
+    hero_preview_cap: 'AIDesk · 4K 多系统远程桌面墙',
+    hero_preview_sub: '点击查看大图 · 另有 AI Computer Use 与手机 4K 控屏',
     sovereignty_note: '<strong>自托管、源码可用（<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>）、零厂商绑定</strong> —— 记忆、代码、文档与工具都在自己手里，任何模型与供应商随时自由切换（详见<a href="#license-info" style="color:inherit;text-decoration:underline;">许可证条款</a>）。',
     hero_output: '已绑定 app.im.codes · 守护进程已启动 · 已注册为系统服务',
     copy_hint: '点击复制',
-    cta_install: '一键安装', cta_download: 'App 与桌面客户端下载', cta_selfhost: 'Docker 自托管',
+    cta_download: '下载桌面版', cta_all_downloads: 'App 与全部平台', cta_install: '命令行安装 (CLI / Daemon)', cta_selfhost: 'Docker 自托管',
+    hero_desktop_note: '桌面端内置 Daemon、受控节点与 4K 远程桌面，开箱即用，无需预装 Node / npm。',
     self_host_warning: '<strong>强烈建议自行部署。</strong><code>app.im.codes</code> 是共享测试实例，无可用性保证，可能被限流、攻击或不可用。这是个人项目，不提供商用保障。正式使用请部署到自己的服务器。',
     h_pillars: '五大核心支柱',
-    p1_title: '1. Task Pairs 与跨厂商执行池（Pair）', p1_badge: 'Executor × Auditor · PASS / REWORK',
-    p1_desc: '旗舰 Brain 将需求拆解为依赖 Brief 与编号清单，从跨厂商执行池中调度隔离的 Executor + Auditor 配对——消除单模型盲点，并跨供应商分散使用量、遇限额按执行池配置切换。',
-    p1_1: '自由混编 Claude Code、Codex、Antigravity CLI、Qwen 等旗舰与次主力模型。',
-    p1_2: '原生 Split View（Executor × Auditor），支持实时清单打勾与结构化 <code>PASS</code> / <code>REWORK</code> 收敛。',
-    p1_3: 'Global Task Mode 跨服务器协同多阶段流水线，零厂商绑定。',
-    p2_title: '2. 受控节点与 AI Computer Use（OCU）', p2_badge: '^^(nodeId) · 内网穿透',
-    p2_desc: '无需公网 IP、VPN 或端口映射，把内网 Linux、Windows、macOS 机器接入为 AI 可操作节点。',
+    p1_title: '1. 免费 AI 控制的 4K 远程桌面（AIDesk · AIDesk.to）', p1_badge: '免费 · 不限速 · 四分屏 4K 桌面墙',
+    p1_desc: '直接内置于 IM.codes（AIDesk / AIDesk.to），在许可范围内免费、不限速使用，无需额外购买第三方远控软件——无需公网 IP 或 VPN，从浏览器或手机随时连接 Windows、macOS、Linux 桌面。',
+    p1_1: '一句自然语言让 AI 直接操作桌面软件、网页与终端，完成运维排障、办公处理与批量清理。',
+    p1_2: '四分屏多机 4K 桌面墙，同屏巡检并操作多台电脑。',
+    p1_3: '手机与平板端支持触控手势与虚拟鼠标，关键时刻人类始终可以毫秒级接管控制权。',
+    p2_title: '2. 免公网受控节点与 AI 控机（OCU）', p2_badge: '^^(nodeId) · 内网穿透',
+    p2_desc: '无需公网 IP、VPN 或端口映射，把内网 Windows、macOS、Linux 机器接入为 AI 可直接操控的节点。',
     p2_1: '支持有作用域的 <code>exec_remote</code> 命令执行、直连/中继文件传输及独立节点凭证。',
-    p2_2: '通过 <code>computer_use_call</code> 与 Open Computer Use 执行类型化 GUI 与 CDP 浏览器自动化。',
-    p3_title: '3. 内置 4K 远程桌面（远桌）', p3_badge: '4K · 四分屏桌面墙 · 人工接管',
-    p3_desc: '直接内置于 IM.codes，在许可范围内使用无需额外购买第三方远程桌面服务——浏览器或手机随时连接 Windows、macOS、Linux 桌面。',
-    p3_1: '四分屏多机桌面墙，同屏监看多台主机状态。',
-    p3_2: '移动端支持触控手势与虚拟鼠标，关键时刻人类始终拥有最终控制权。',
-    p4_title: '4. 云文档与协同编辑（ONLYOFFICE）', p4_badge: 'ONLYOFFICE · DocBuilder · & 选择器',
-    p4_desc: '内置云文档、ONLYOFFICE 在线编辑与 DocBuilder 自动化生成，把规范、Runbook 和 AI Skills 与代码放在一起。',
-    p4_1: '用 <code>&amp;</code> 选择器或 <code>cloud_docs</code> MCP 工具把云文档直接注入任何会话。',
-    p4_2: '一站完成 DOCX / XLSX / PPTX / Markdown 创建、转换、协同编辑与分享。',
-    p5_title: '5. 电脑 / 桌面实时团队协作', p5_badge: 'Viewer / Participant · 一键撤销',
-    p5_desc: '按个人或分组在团队开发机、受控节点、实时会话/子会话与云文档上实时协作，支持一键降级或撤销权限。',
-    p5_1: '分级角色：<code>viewer</code> 只读旁观审阅，<code>participant</code> 可在授权电脑或开发机上实时结对协作、发送指令或操作节点。',
-    p5_2: '私有分组机制可将个人与家庭设备与团队协作工作空间彻底隔离。',
+    p2_2: '通过 <code>computer_use_call</code> 与 Open Computer Use 执行类型化 GUI 桌面控制与 CDP 浏览器自动化。',
+    p3_title: '3. 云文档与实时团队协同', p3_badge: 'ONLYOFFICE · DocBuilder · Viewer / Participant',
+    p3_desc: '内置云文档（ONLYOFFICE + DocBuilder）与细粒度实时团队协作，按个人或分组共享团队电脑、受控节点与实时会话，支持一键降级或撤销权限。',
+    p3_1: '用 <code>&amp;</code> 选择器或 <code>cloud_docs</code> MCP 工具将文档直接注入会话，协同编辑 DOCX / XLSX / PPTX / Markdown。',
+    p3_2: '分级角色（<code>viewer</code> / <code>participant</code>）与私有分组机制，将个人及家庭电脑与团队工作空间彻底隔离。',
+    p4_title: '4. 多模型 Task Pairs 与跨厂商执行池（Pair）', p4_badge: 'Executor × Auditor · PASS / REWORK',
+    p4_desc: '面向代码开发与工程交付场景：旗舰 Brain 将需求拆解为依赖 Brief 与编号清单，从跨厂商执行池中调度隔离的 Executor + Auditor 配对。',
+    p4_1: '自由混编 Claude Code、Codex、Antigravity CLI、Qwen 等旗舰与次主力模型，限额时自动切换。',
+    p4_2: '原生 Split View（Executor × Auditor）、结构化 <code>PASS</code> / <code>REWORK</code> 收敛，以及跨服务器与 git worktree 的 Global Task Mode。',
+    p5_title: '5. 共享上下文、受监督执行与托管 MCP', p5_badge: '记忆 · Auto Deliver · 托管 MCP',
+    p5_desc: '结构化“问题→解决方案”记忆、逐轮监督执行与 daemon 托管 stdio MCP 工具面，让每次运行都沉淀在你自己的基础设施上。',
+    p5_1: '结合本地 embedding 与 pgvector 服务端搜索的多语言记忆召回，注入记录在时间线清晰可见。',
+    p5_2: '逐轮 <code>Supervised + audit</code> 闭环与 OpenSpec Auto Deliver 失败即回退质量门禁。',
     h_screenshots: '截图展示',
-    shots_desktop: '桌面端（工作台 · Task Pairs · 受控节点 · 云文档 · 4K 桌面墙）',
+    shots_desktop: '桌面端（4K 远程桌面墙 · 受控节点 · 云文档 · AI Force 工作台）',
     shots_ipad: 'iPad / 平板',
     shots_duo: 'iPhone Duo / 折叠屏双屏',
     shots_mobile: '手机端',
     shots_watch: 'Apple Watch',
     watch_intro: 'Watch 支持可在手腕上快速查看会话、未读数、OTA 更新状态、推送通知和快捷回复。',
     h_why: '为什么是 IM.codes',
-    why_text: '离开桌面后，大多数 coding-agent 工作流就断了；即使在桌面前，单模型也容易陷入盲点，闭源云端工具还会把你的历史锁在别人的生态里。IM.codes 在一座自托管、零厂商绑定的工作台上同时解决这些问题：跨厂商 Task Pairs 在代码落地前交叉审计，受控节点 + 4K 远桌让 AI 与人随时掌控所有机器，共享记忆与云文档永远留在你自己的基础设施中。',
+    why_text: '传统远程桌面往往按席位收费、限速且没有 AI 自动化；而单一 AI 编程工具在离开桌面后就断开、历史还被锁在别人云端。IM.codes（内置 AIDesk / AIDesk.to）将免费不限速 4K 远程桌面、免公网 AI 控机、云文档协作与跨厂商 Task Pairs 融为一体，全部自托管且永久属于你。',
     h_memory: '共享代理上下文',
     memory_intro: 'IM.codes 会把已完成的工作持续沉淀成可搜索的记忆——保存的是结构化的问题→解决方案摘要，而不是原始 prompt 日志。相关历史会在新消息和会话启动时自动召回，并且每次注入都会在时间线里可见。',
     memory_1: '个人记忆默认保留在本地，也可以把处理后的摘要可选同步到云端，在你的多台设备之间共享。',
@@ -1360,7 +1517,7 @@ const I18N = {
     h_features: '全部能力',
     f_pair_name: 'Task Pairs 与执行池', f_pair_desc: '旗舰 Brain + 隔离 Executor × Auditor 分屏、跨厂商执行池、PASS/REWORK 收敛',
     f_node_name: '受控节点与 OCU', f_node_desc: '用 ^^(name) 直接操作内网 Linux/Windows/macOS 机器，支持命令、文件与 Computer Use',
-    f_rdp_name: '4K 远程桌面', f_rdp_desc: '内置多系统 4K 远桌与四分屏桌面墙，浏览器/手机随时控制',
+    f_rdp_name: '4K 远程桌面 (AIDesk)', f_rdp_desc: '免费不限速多系统 4K 远桌与四分屏桌面墙，浏览器/手机随时控制',
     f_clouddocs_name: '云文档与 ONLYOFFICE', f_clouddocs_desc: '协同规范、Runbook 与 Skills；& 选择器一键注入对话或 DocBuilder 批量处理',
     f_collab_name: '电脑/桌面实时协作', f_collab_desc: '按人/组对开发机、节点、会话与云文档授予 viewer/participant 协作权限，一键撤销',
     f_computer_name: 'Computer Use 与浏览器自动化', f_computer_desc: '集成 <a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a>（Leo, MIT）与 IM.codes 自研 CDP 浏览器工具',
@@ -1394,9 +1551,10 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Watch App 提供会话列表、未读计数和快捷回复。',
     dl_android_label: 'Android 最新版（R2 CDN）', dl_android_fcm: 'APK（Google 服务版）', dl_android_nofcm: 'APK（无谷歌独立版）',
-    dl_desktop_label: '桌面端安装包最新版（R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_desktop_label: '桌面端安装包（推荐 · 内置 Daemon 与受控节点 · 免装 npm · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: '最新版通过 R2 CDN 分发；历史/老版本请前往 <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a> 下载。',
     h_install: '安装',
+    install_cli_note: '适用于无桌面服务器、WSL 或纯命令行安装（内置 R2 CDN 与国内镜像加速；上方桌面端安装包已内置 Daemon、受控节点与 4K 远程桌面，无需预装 Node / npm；兜底方案：<code>npm install -g imcodes</code>）。',
     h_quick: '快速开始',
     qs_1: '使用 <a href="https://app.im.codes">app.im.codes</a> 或自行部署服务端',
     qs_2: '运行 <code>imcodes bind https://app.im.codes/bind/&lt;key&gt;</code>',
@@ -1424,49 +1582,55 @@ const I18N = {
     license_note: '<strong>许可证（<a href="https://github.com/im4codes/imcodes/blob/master/LICENSE">Business Source License 1.1 / BSL 1.1</a> — <a href="https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md">商业授权说明</a> | <a href="https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md">第三方组件声明</a>）：</strong><br>&bull; <strong>非生产使用与个人生产使用：</strong> 在保留版权/协议声明及遵守商标限制的前提下，非生产环境评估/测试、复制、修改与合规再分发对任意规模组织均免费；自然人在个人设备/服务器上用于个人开发、学习、研究或个人自托管的个人使用永久免费（非组织集中部署或跨团队共享，且不用于第三方托管/SaaS/白标商业服务），不受雇主规模限制。<br>&bull; <strong>小型团队内部生产使用：</strong> 仅当按法律实体、所有关联公司/子公司及所有部署实例<strong>合并计算</strong>同时满足活跃用户/席位 <code>&lt;= 5 人</code>且组织总人数 <code>&lt;= 50 人</code>时，内部生产使用才属于附加使用授权的免费范围。<br>&bull; <strong>超出附加授权范围（需商业授权）：</strong> 在开源转换日前，合计超过任一阈值（如 <code>6/50</code> 或 <code>5/51</code>）的内部生产使用，或向第三方提供托管服务、多租户 SaaS、白标转售的生产使用（即使只有 1 人），均<strong>不属于</strong>附加生产使用授权范围，请联系 <code>support@im.codes</code> 获取商业授权。<br>&bull; <strong>开源转换：</strong> 每个版本公开发布满 4 年后自动转为 <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a>（本版本转换日期为 <code>2030-11-26</code>）。',
   },
   'zh-TW': {
-    page_title: 'IM.codes — AI 全端工作台 · 你的專屬 AI 戰隊 · Task Pairs、受控節點、4K 遠端桌面與雲端文件',
+    page_title: 'IM.codes · AIDesk — 免費 AI 控制 4K 遠端桌面、內網受控節點與 AI Force 工作台',
     nav_pillars: '核心能力', nav_shots: '截圖', nav_download: '下載',
-    badge_force: 'AI Force 工作台', badge_lockin: '自託管 · BSL 1.1 · 零廠商綁定', badge_pair: 'Pair · 節點 · 4K 遠桌 · 雲端文件',
-    tagline: '面向 AI Force 的自託管工作台：跨廠商 Task Pairs、受控節點、內建 4K 遠端桌面與雲端文件。',
-    couplet_l1: '別再只和一個 AI 對話，指揮一整支 AI Force。',
-    couplet_l2: '一座工作台，調遣所有模型與機器。',
-    hero_intro: 'IM.codes 將 AI Agent、遠端機器與團隊文件統一至同一座即時工作台。透過執行池派發跨廠商 Task Pairs，以受控節點與 Computer Use 操作內網機器，以內建 4K 遠端桌面隨時接管，在對話中直接注入雲端文件，並在團隊開發電腦、伺服器與桌面上展開細粒度權限控制的即時協作。',
+    badge_force: 'IM.codes · AIDesk (AIDesk.to)', badge_lockin: '免費 4K AI 遠端桌面 · 自託管 · BSL 1.1', badge_pair: '4K 遠桌 · 內網節點 · 雲端文件 · Task Pairs',
+    tagline: '免費不限速 AI 控制 4K 遠端桌面（AIDesk）+ 免公網受控節點 + 多模型 AI Force 工作台。',
+    couplet_l1: '免費、不限速的 AI 控制 4K 遠端桌面。',
+    couplet_l2: '無需公網 IP 與 VPN，跨 Windows / macOS / Linux 用自然語言讓 AI 控機，或隨時人工接管。',
+    hero_intro: '<strong>IM.codes</strong>（內建 <strong>AIDesk / AIDesk.to</strong>）提供跨 Windows、macOS、Linux 的免費不限速 4K 遠端桌面——無需公網 IP、VPN 或連接埠轉發。一句自然語言即可讓 AI 直接操作桌面軟體、瀏覽器與終端機完成維運、辦公與批次清理，還能同螢幕監看四分屏桌面牆，並在同一自託管工作台中完整擁有雲端文件協作、即時團隊協同與多模型 Task Pairs。',
+    hero_stat_1: '<strong>4K · 不限速免費</strong>跨系統 4K 遠桌與四分屏牆',
+    hero_stat_2: '<strong>免公網 IP / VPN</strong>內網直連 P2P 與加密中繼',
+    hero_stat_3: '<strong>AI + 人工接管</strong>自然語言 OCU 控機，隨時接管',
+    hero_preview_cap: 'AIDesk · 4K 多系統遠端桌面牆',
+    hero_preview_sub: '點擊查看大圖 · 另有 AI Computer Use 與手機 4K 控屏',
     sovereignty_note: '<strong>自託管、源碼可用（<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>）、零廠商綁定</strong> —— 記憶、程式碼、文件與工具都在自己手裡，任何模型與供應商隨時自由切換（詳見<a href="#license-info" style="color:inherit;text-decoration:underline;">授權條款</a>）。',
     hero_output: '已綁定 app.im.codes · 守護程序已啟動 · 已註冊為系統服務',
     copy_hint: '點擊複製',
-    cta_install: '一鍵安裝', cta_download: 'App 與桌面端下載', cta_selfhost: 'Docker 自託管',
+    cta_download: '下載桌面版', cta_all_downloads: 'App 與全部平台', cta_install: '命令列安裝 (CLI / Daemon)', cta_selfhost: 'Docker 自託管',
+    hero_desktop_note: '桌面端內建 Daemon、受控節點與 4K 遠端桌面，開箱即用，無需預裝 Node / npm。',
     self_host_warning: '<strong>強烈建議自行部署。</strong><code>app.im.codes</code> 是共享測試實例，無可用性保證，可能被限流、攻擊或不可用。這是個人專案，不提供商用保障。正式使用請部署到自己的伺服器。',
     h_pillars: '五大核心支柱',
-    p1_title: '1. Task Pairs 與跨廠商執行池（Pair）', p1_badge: 'Executor × Auditor · PASS / REWORK',
-    p1_desc: '旗艦 Brain 將需求拆解為相依 Brief 與編號清單，從跨廠商執行池調度隔離的 Executor + Auditor 配對——消除單一模型盲點，並跨供應商分散使用量、遇限額依執行池設定切換。',
-    p1_1: '自由混編 Claude Code、Codex、Antigravity CLI、Qwen 等旗艦與次主力模型。',
-    p1_2: '原生 Split View（Executor × Auditor），支援即時清單勾選與結構化 <code>PASS</code> / <code>REWORK</code> 收斂。',
-    p1_3: 'Global Task Mode 跨伺服器協同多階段流水線，零廠商綁定。',
-    p2_title: '2. 受控節點與 AI Computer Use（OCU）', p2_badge: '^^(nodeId) · 內網穿透',
-    p2_desc: '無需公網 IP、VPN 或連接埠轉發，將內網 Linux、Windows、macOS 機器接入為 AI 可操作節點。',
+    p1_title: '1. 免費 AI 控制的 4K 遠端桌面（AIDesk · AIDesk.to）', p1_badge: '免費 · 不限速 · 四分屏 4K 桌面牆',
+    p1_desc: '直接內建於 IM.codes（AIDesk / AIDesk.to），在授權範圍內免費、不限速使用，無需額外購買第三方遠控軟體——無需公網 IP 或 VPN，從瀏覽器或手機隨時連線 Windows、macOS、Linux 桌面。',
+    p1_1: '一句自然語言讓 AI 直接操作桌面軟體、網頁與終端機，完成維運排障、辦公處理與批次清理。',
+    p1_2: '四分屏多機 4K 桌面牆，同螢幕巡檢並操作多台電腦。',
+    p1_3: '手機與平板端支援觸控手勢與虛擬滑鼠，關鍵時刻人類始終可以毫秒級接管控制權。',
+    p2_title: '2. 免公網受控節點與 AI 控機（OCU）', p2_badge: '^^(nodeId) · 內網穿透',
+    p2_desc: '無需公網 IP、VPN 或連接埠轉發，將內網 Windows、macOS、Linux 機器接入為 AI 可直接操控的節點。',
     p2_1: '支援有作用域的 <code>exec_remote</code> 命令執行、直連/中繼檔案傳輸與獨立節點憑證。',
-    p2_2: '透過 <code>computer_use_call</code> 與 Open Computer Use 執行型別化 GUI 與 CDP 瀏覽器自動化。',
-    p3_title: '3. 內建 4K 遠端桌面（遠桌）', p3_badge: '4K · 四分屏桌面牆 · 人工接管',
-    p3_desc: '直接內建於 IM.codes，在授權範圍內使用無需額外購買第三方遠端桌面服務——從瀏覽器或手機隨時連線 Windows、macOS、Linux 桌面。',
-    p3_1: '四分屏多機桌面牆，同螢幕監看多台主機狀態。',
-    p3_2: '行動端支援觸控手勢與虛擬滑鼠，關鍵時刻人類始終擁有最終控制權。',
-    p4_title: '4. 雲端文件與協作編輯（ONLYOFFICE）', p4_badge: 'ONLYOFFICE · DocBuilder · & 選擇器',
-    p4_desc: '內建雲端文件、ONLYOFFICE 線上編輯與 DocBuilder 自動化生成，將規範、Runbook 與 AI Skills 與程式碼放在一起。',
-    p4_1: '使用 <code>&amp;</code> 選擇器或 <code>cloud_docs</code> MCP 工具將雲端文件直接注入任何對話。',
-    p4_2: '一站完成 DOCX / XLSX / PPTX / Markdown 建立、轉換、協作編輯與分享。',
-    p5_title: '5. 電腦 / 桌面即時團隊協作', p5_badge: 'Viewer / Participant · 一鍵撤銷',
-    p5_desc: '依個人或群組在團隊開發機、受控節點、即時會話/子會話與雲端文件上即時協作，支援一鍵降級或撤銷權限。',
-    p5_1: '分級角色：<code>viewer</code> 唯讀旁觀審閱，<code>participant</code> 可在授權電腦或開發機上即時結對協作、送出指令或操作節點。',
-    p5_2: '私有群組機制可將個人與家庭設備與團隊協作工作空間徹底隔離。',
+    p2_2: '透過 <code>computer_use_call</code> 與 Open Computer Use 執行型別化 GUI 桌面控制與 CDP 瀏覽器自動化。',
+    p3_title: '3. 雲端文件與即時團隊協同', p3_badge: 'ONLYOFFICE · DocBuilder · Viewer / Participant',
+    p3_desc: '內建雲端文件（ONLYOFFICE + DocBuilder）與細粒度即時團隊協作，依個人或群組共享團隊電腦、受控節點與即時會話，支援一鍵降級或撤銷權限。',
+    p3_1: '使用 <code>&amp;</code> 選擇器或 <code>cloud_docs</code> MCP 工具將文件直接注入會話，協同編輯 DOCX / XLSX / PPTX / Markdown。',
+    p3_2: '分級角色（<code>viewer</code> / <code>participant</code>）與私有群組機制，將個人及家庭電腦與團隊工作空間徹底隔離。',
+    p4_title: '4. 多模型 Task Pairs 與跨廠商執行池（Pair）', p4_badge: 'Executor × Auditor · PASS / REWORK',
+    p4_desc: '面向程式開發與工程交付場景：旗艦 Brain 將需求拆解為相依 Brief 與編號清單，從跨廠商執行池調度隔離的 Executor + Auditor 配對。',
+    p4_1: '自由混編 Claude Code、Codex、Antigravity CLI、Qwen 等旗艦與次主力模型，限額時自動切換。',
+    p4_2: '原生 Split View（Executor × Auditor）、結構化 <code>PASS</code> / <code>REWORK</code> 收斂，以及跨伺服器與 git worktree 的 Global Task Mode。',
+    p5_title: '5. 共享上下文、受監督執行與託管 MCP', p5_badge: '記憶 · Auto Deliver · 託管 MCP',
+    p5_desc: '結構化「問題→解決方案」記憶、逐輪監督執行與 daemon 託管 stdio MCP 工具面，讓每次執行都沉澱在你自己的基礎設施上。',
+    p5_1: '結合本地 embedding 與 pgvector 伺服器搜尋的多語言記憶召回，注入紀錄在時間線清晰可見。',
+    p5_2: '逐輪 <code>Supervised + audit</code> 閉環與 OpenSpec Auto Deliver 失敗即回退品質門禁。',
     h_screenshots: '截圖展示',
-    shots_desktop: '桌面端（工作台 · Task Pairs · 受控節點 · 雲端文件 · 4K 桌面牆）',
+    shots_desktop: '桌面端（4K 遠端桌面牆 · 受控節點 · 雲端文件 · AI Force 工作台）',
     shots_ipad: 'iPad / 平板',
     shots_duo: 'iPhone Duo / 摺疊螢幕雙螢幕',
     shots_mobile: '手機端',
     shots_watch: 'Apple Watch',
     watch_intro: 'Watch 支援可在手腕上快速查看會話、未讀數、OTA 更新狀態、推送通知和快捷回覆。',
     h_why: '為什麼是 IM.codes',
-    why_text: '離開桌面後，大多數 coding-agent 工作流就斷了；即使在桌面前，單一模型也容易陷入盲點，閉源雲端工具還會把你的歷史鎖在別人的生態裡。IM.codes 在一座自託管、零廠商綁定的工作台上同時解決這些問題：跨廠商 Task Pairs 在程式碼落地前交叉稽核，受控節點 + 4K 遠桌讓 AI 與人隨時掌控所有機器，共享記憶與雲端文件永遠留在你自己的基礎設施中。',
+    why_text: '傳統遠端桌面往往依席位收費、限速且沒有 AI 自動化；而單一 AI 開發工具在離開桌面後就中斷、歷史還被鎖在別人雲端。IM.codes（內建 AIDesk / AIDesk.to）將免費不限速 4K 遠端桌面、免公網 AI 控機、雲端文件協作與跨廠商 Task Pairs 融為一體，全部自託管且永久屬於你。',
     h_memory: '共享代理上下文',
     memory_intro: 'IM.codes 會把已完成的工作持續沉澱成可搜尋的記憶——保存的是結構化的問題→解決方案摘要，而不是原始 prompt 日誌。相關歷史會在新訊息和工作階段啟動時自動召回，而且每次注入都會在時間線中可見。',
     memory_1: '個人記憶預設保留在本地，也可以選擇把處理後的摘要同步到雲端，在你的多台裝置之間共享。',
@@ -1502,7 +1666,7 @@ const I18N = {
     h_features: '全部能力',
     f_pair_name: 'Task Pairs 與執行池', f_pair_desc: '旗艦 Brain + 隔離 Executor × Auditor 分屏、跨廠商執行池、PASS/REWORK 收斂',
     f_node_name: '受控節點與 OCU', f_node_desc: '用 ^^(name) 直接操作內網 Linux/Windows/macOS 機器，支援命令、檔案與 Computer Use',
-    f_rdp_name: '4K 遠端桌面', f_rdp_desc: '內建多系統 4K 遠桌與四分屏桌面牆，瀏覽器/手機隨時控制',
+    f_rdp_name: '4K 遠端桌面 (AIDesk)', f_rdp_desc: '免費不限速多系統 4K 遠桌與四分屏桌面牆，瀏覽器/手機隨時控制',
     f_clouddocs_name: '雲端文件與 ONLYOFFICE', f_clouddocs_desc: '協作規範、Runbook 與 Skills；& 選擇器一鍵注入對話或 DocBuilder 批次處理',
     f_collab_name: '電腦/桌面即時協作', f_collab_desc: '依人/組對開發機、節點、會話與雲端文件授予 viewer/participant 協作權限，一鍵撤銷',
     f_computer_name: 'Computer Use 與瀏覽器自動化', f_computer_desc: '整合 <a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a>（Leo, MIT）與 IM.codes 自研 CDP 瀏覽器工具',
@@ -1536,9 +1700,10 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Watch App 提供會話列表、未讀計數和快捷回覆。',
     dl_android_label: 'Android 最新版（R2 CDN）', dl_android_fcm: 'APK（Google 服務版）', dl_android_nofcm: 'APK（無 Google 獨立版）',
-    dl_desktop_label: '桌面端安裝包最新版（R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_desktop_label: '桌面端安裝包（推薦 · 內建 Daemon 與受控節點 · 免裝 npm · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: '最新版透過 R2 CDN 分發；歷史／舊版本請前往 <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a> 下載。',
     h_install: '安裝',
+    install_cli_note: '適用於無桌面伺服器、WSL 或純命令列安裝（內建 R2 CDN 與加速鏡像；上方桌面端安裝包已內建 Daemon、受控節點與 4K 遠端桌面，無需預裝 Node / npm；備援方案：<code>npm install -g imcodes</code>）。',
     h_quick: '快速開始',
     qs_1: '使用 <a href="https://app.im.codes">app.im.codes</a> 或自行部署伺服器',
     qs_2: '執行 <code>imcodes bind https://app.im.codes/bind/&lt;key&gt;</code>',
@@ -1566,49 +1731,55 @@ const I18N = {
     license_note: '<strong>授權條款（<a href="https://github.com/im4codes/imcodes/blob/master/LICENSE">Business Source License 1.1 / BSL 1.1</a> — <a href="https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md">商業授權說明</a> | <a href="https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md">第三方元件聲明</a>）：</strong><br>&bull; <strong>非生產使用與個人生產使用：</strong> 在保留版權/授權聲明並遵守商標限制的前提下，非生產環境評估/測試、複製、修改與合規再分發對任意規模組織均免費；自然人在個人裝置/伺服器上用於個人開發、學習、研究或個人自託管的個人使用永久免費（非組織集中部署或跨團隊共享，且不用於第三方託管/SaaS/白標商業服務），不受雇主規模限制。<br>&bull; <strong>小型團隊內部生產使用：</strong> 僅當按法律實體、所有關聯企業/子公司及所有部署實例<strong>合併計算</strong>同時滿足活躍使用者/席位 <code>&lt;= 5 人</code>且組織總人數 <code>&lt;= 50 人</code>時，內部生產使用才屬於附加使用授權的免費範圍。<br>&bull; <strong>超出附加授權範圍（需商業授權）：</strong> 在開源轉換日前，合計超過任一門檻（如 <code>6/50</code> 或 <code>5/51</code>）的內部生產使用，或向第三方提供託管服務、多租戶 SaaS、白標轉售的生產使用（即使僅有 1 人），均<strong>不屬於</strong>附加生產使用授權範圍，請聯繫 <code>support@im.codes</code> 取得商業授權。<br>&bull; <strong>開源轉換：</strong> 每個版本公開發布滿 4 年後自動轉為 <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a>（本版本轉換日期為 <code>2030-11-26</code>）。',
   },
   ja: {
-    page_title: 'IM.codes — AI フルスタック・ワークベンチ · あなた専属の AI 部隊 · Task Pairs、管理ノード、4K リモートデスクトップ、クラウド文書',
+    page_title: 'IM.codes · AIDesk — 無料 AI 制御 4K リモートデスクトップ・NAT 越え制御ノード・AI Force ワークベンチ',
     nav_pillars: '主要機能', nav_shots: 'スクリーンショット', nav_download: 'ダウンロード',
-    badge_force: 'AI Force ワークベンチ', badge_lockin: 'セルフホスト · BSL 1.1 · ロックインなし', badge_pair: 'Pair · ノード · 4K RDP · Cloud Docs',
-    tagline: 'マルチモデル Task Pairs、制御対象ノード、内蔵 4K リモートデスクトップ、Cloud Docs を統合したセルフホスト AI ワークベンチ。',
-    couplet_l1: '1つの AI と話すのは終わり。AI Force を指揮せよ。',
-    couplet_l2: 'ひとつのワークベンチから、あらゆるモデルとマシンを意のままに。',
-    hero_intro: 'IM.codes は AI エージェント、リモートマシン、チーム仕様書をひとつのリアルタイム・ワークベンチに統合します。Execution Pool からクロスベンダーの Task Pairs を配車し、Controlled Nodes と Computer Use で NAT 越しのマシンを操作し、内蔵 4K リモートデスクトップでいつでも引き継ぎ、Cloud Docs をチャットに注入し、細かなアクセス制御で開発PC・サーバー・デスクトップ上のリアルタイム共同作業を実現します。',
+    badge_force: 'IM.codes · AIDesk (AIDesk.to)', badge_lockin: '無料 4K AI リモートデスクトップ · セルフホスト · BSL 1.1', badge_pair: '4K RDP · NAT 越えノード · Cloud Docs · Task Pairs',
+    tagline: '無料・速度無制限の AI 制御 4K リモートデスクトップ（AIDesk）＋ NAT 越え制御ノード ＋ マルチモデル AI Force ワークベンチ。',
+    couplet_l1: '無料・速度無制限の AI 制御 4K リモートデスクトップ。',
+    couplet_l2: 'パブリック IP や VPN 不要で Windows / macOS / Linux を接続し、自然言語で AI に操作させ、いつでも人が引き継げます。',
+    hero_intro: '<strong>IM.codes</strong>（<strong>AIDesk / AIDesk.to</strong> 内蔵）は Windows・macOS・Linux 対応の無料・帯域無制限 4K リモートデスクトップを提供します。パブリック IP・VPN・ポート開放は不要。自然言語の指示だけで AI がデスクトップアプリやブラウザ、ターミナルを直接操作して運用・事務・一括整理をこなし、4画面ウォールでの俯瞰監視や Cloud Docs、マルチモデル Task Pairs も単一のセルフホスト環境で利用できます。',
+    hero_stat_1: '<strong>4K · 速度無制限無料</strong>マルチ OS 遠隔操作 &amp; 4画面ウォール',
+    hero_stat_2: '<strong>パブリック IP / VPN 不要</strong>NAT 越え P2P &amp; 暗号化リレー',
+    hero_stat_3: '<strong>AI + 人間が即引き継ぎ</strong>自然言語 OCU 操作と即時コントロール',
+    hero_preview_cap: 'AIDesk · 4K マルチ OS リモートデスクトップウォール',
+    hero_preview_sub: 'クリックで拡大 · AI Computer Use / モバイル 4K も搭載',
     sovereignty_note: '<strong>セルフホスト・ソース公開（<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>）・ベンダーロックインなし</strong> —— メモリ、コード、ドキュメントはすべて自分のインフラに残り、任意のモデルやプロバイダーを切り替えられます（詳細は<a href="#license-info" style="color:inherit;text-decoration:underline;">ライセンス条項</a>）。',
     hero_output: 'app.im.codes にバインド完了 · デーモン起動 · システムサービスとして登録',
     copy_hint: 'クリックでコピー',
-    cta_install: 'クイックインストール', cta_download: 'アプリ & デスクトップ版', cta_selfhost: 'Docker セルフホスト',
+    cta_download: 'デスクトップ版をダウンロード', cta_all_downloads: 'アプリ & 全プラットフォーム', cta_install: 'CLI / デーモン導入', cta_selfhost: 'Docker セルフホスト',
+    hero_desktop_note: 'デスクトップ版は Daemon・制御対象ノード・4K リモートデスクトップを内蔵し、Node / npm 不要です。',
     self_host_warning: '<strong>セルフホスティングを強く推奨します。</strong><code>app.im.codes</code> は共有テストインスタンスであり、稼働保証はありません。レート制限、攻撃対象、利用不可の可能性があります。個人プロジェクトのため商用サポートはありません。評価以外の用途では自社インフラにデプロイしてください。',
     h_pillars: '5つのコア機能',
-    p1_title: '1. Task Pairs とクロスベンダー Execution Pool（Pair）', p1_badge: 'Executor × Auditor · PASS / REWORK',
-    p1_desc: 'フラッグシップ Brain が要件を依存 Brief と番号付きチェックリストに分解し、クロスベンダー Execution Pool から独立した Executor + Auditor ペアを配車。単一モデルの盲点を補い、プロバイダー間で利用量を分散してレート制限時は実行プール設定に沿って切り替えます。',
-    p1_1: 'Claude Code、Codex、Antigravity CLI、Qwen などの主力・補助モデルを自在に混成。',
-    p1_2: 'ネイティブ Split View（Executor × Auditor）でリアルタイムのチェックリスト更新と構造化 <code>PASS</code> / <code>REWORK</code> 収束を実現。',
-    p1_3: 'Global Task Mode によりサーバーや worktree をまたぐ複数段階パイプラインをロックインなしで統括。',
-    p2_title: '2. 制御対象ノード & AI Computer Use（OCU）', p2_badge: '^^(nodeId) · NAT 越え',
-    p2_desc: 'パブリック IP・VPN・ポート開放なしで、NAT 配下の Linux、Windows、macOS マシンを AI 操作可能なノードとして統合します。',
+    p1_title: '1. 無料 AI 制御 4K リモートデスクトップ（AIDesk · AIDesk.to）', p1_badge: '無料 · 無制限速度 · 4分割 4K ウォール',
+    p1_desc: 'IM.codes（AIDesk / AIDesk.to）に直接内蔵。ライセンス範囲内で追加の遠隔デスクトップ課金や帯域制限なく、パブリック IP や VPN なしでブラウザやスマホから Windows・macOS・Linux へ接続できます。',
+    p1_1: '自然言語の指示だけで AI がデスクトップアプリ・ブラウザ・ターミナルを操作し、運用保守・事務・一括整理を自動実行。',
+    p1_2: '4タイル同時表示のマルチホスト 4K デスクトップウォールで複数台を一覧監視。',
+    p1_3: 'スマホ・タブレットのタッチジェスチャーと仮想マウスに対応し、最終制御権は常に人間が保持します。',
+    p2_title: '2. NAT 越え制御対象ノード & AI Computer Use（OCU）', p2_badge: '^^(nodeId) · NAT 越え',
+    p2_desc: 'パブリック IP・VPN・ポート開放なしで、NAT 配下の Windows・macOS・Linux マシンを AI 操作可能なノードとして統合します。',
     p2_1: 'スコープ付き <code>exec_remote</code> コマンド実行、直接/リレーファイル転送、ノードごとの独立認証に対応。',
-    p2_2: '<code>computer_use_call</code> と Open Computer Use による型付き GUI および CDP ブラウザ自動化。',
-    p3_title: '3. 内蔵 4K リモートデスクトップ', p3_badge: '4K · 4分割ウォール · 人間の制御',
-    p3_desc: 'IM.codes に標準内蔵、別途リモートデスクトップ課金なしで利用可能。ブラウザやスマートフォンから Windows、macOS、Linux デスクトップを即座に操作できます。',
-    p3_1: '4タイル同時表示のマルチホスト Desktop Wall で複数台を俯瞰監視。',
-    p3_2: 'モバイルのタッチ操作・仮想マウスに対応し、最終的な制御権は常に人間が保持します。',
-    p4_title: '4. Cloud Docs & 共同編集（ONLYOFFICE）', p4_badge: 'ONLYOFFICE · DocBuilder · & ピッカー',
-    p4_desc: 'ONLYOFFICE と DocBuilder を統合した Cloud Docs を内蔵。チームの仕様書、手順書、AI Skills をコードと同じ場所で管理します。',
-    p4_1: '<code>&amp;</code> ピッカーや <code>cloud_docs</code> MCP ツールで任意のドキュメントをチャットへ即座に注入。',
-    p4_2: 'DOCX / XLSX / PPTX / Markdown の作成・変換・共同編集・共有を完結。',
-    p5_title: '5. リアルタイムチーム共同作業', p5_badge: 'Viewer / Participant · 即時取り消し',
-    p5_desc: 'チーム専用の開発PC、制御対象ノード、ライブセッション/サブセッション、Cloud Docs 上でユーザーやグループ単位にリアルタイム協働し、ワンクリックで権限変更・取り消しが可能です。',
-    p5_1: 'ロール制御：閲覧専用の <code>viewer</code>、対象マシン上でペアプログラミングや指示送信・ノード操作が可能な <code>participant</code>。',
-    p5_2: 'プライベートグループにより、個人・自宅マシンをチーム共同作業ワークスペースから完全に分離。',
+    p2_2: '<code>computer_use_call</code> と Open Computer Use による型付き GUI デスクトップ操作および CDP ブラウザ自動化。',
+    p3_title: '3. Cloud Docs & リアルタイムチーム共同作業', p3_badge: 'ONLYOFFICE · DocBuilder · Viewer / Participant',
+    p3_desc: 'ONLYOFFICE / DocBuilder 内蔵 Cloud Docs と細かな権限制御によるリアルタイム共同作業を提供し、ワンクリックで権限変更・取り消しが可能です。',
+    p3_1: '<code>&amp;</code> ピッカーや <code>cloud_docs</code> MCP で文書をチャットへ即座に注入し、DOCX / XLSX / PPTX / Markdown を共同編集。',
+    p3_2: '閲覧専用 <code>viewer</code>・協働 <code>participant</code> ロールとプライベートグループにより個人・自宅マシンを安全に分離。',
+    p4_title: '4. マルチモデル Task Pairs & Execution Pool（Pair）', p4_badge: 'Executor × Auditor · PASS / REWORK',
+    p4_desc: '開発・エンジニアリング自動化向け：フラッグシップ Brain が要件を依存 Brief と番号付きチェックリストに分解し、クロスベンダーの隔離された Executor + Auditor ペアを配車します。',
+    p4_1: 'Claude Code、Codex、Antigravity CLI、Qwen などの主力・補助モデルを自在に混成し、レート制限時は自動切替。',
+    p4_2: 'ネイティブ Split View（Executor × Auditor）、構造化 <code>PASS</code> / <code>REWORK</code> 収束、およびサーバー・git worktree 横断の Global Task Mode。',
+    p5_title: '5. 共有コンテキスト・監督付き実行・管理 MCP', p5_badge: 'メモリ · Auto Deliver · 管理 MCP',
+    p5_desc: '構造化された問題→解決メモリ、ターン単位の監督、daemon 管理 stdio MCP により、すべてのワークフローを自社インフラ上に蓄積します。',
+    p5_1: 'ローカル埋め込みと pgvector 検索による多言語リコールと、タイムライン上の透明な注入表示。',
+    p5_2: 'ターン単位の <code>Supervised + audit</code> ループと OpenSpec Auto Deliver の fail-closed 品質ゲート。',
     h_screenshots: 'スクリーンショット',
-    shots_desktop: 'デスクトップ（ワークベンチ · Task Pairs · 制御対象ノード · Cloud Docs · 4K ウォール）',
+    shots_desktop: 'デスクトップ（4K 遠隔ウォール · 制御ノード · Cloud Docs · AI Force ワークベンチ）',
     shots_ipad: 'iPad / タブレット',
     shots_duo: 'iPhone Duo / 折りたたみデュアル画面',
     shots_mobile: 'モバイル',
     shots_watch: 'Apple Watch',
     watch_intro: 'Watch 対応により、手首からセッション状況、未読数、OTA 更新、プッシュ通知、クイック返信を利用できます。',
     h_why: 'なぜ IM.codes なのか',
-    why_text: 'デスクを離れると多くの coding-agent 作業は止まります。机の前にいても単一モデルは盲点に陥りやすく、クローズドなクラウドツールは履歴を自社環境に閉じ込めます。IM.codes はセルフホスト・ロックインなしの単一ワークベンチでこれらを解決します。クロスベンダー Task Pairs がコード着地前に相互監査し、制御対象ノード + 4K リモートデスクトップが AI と人の双方にマシン制御を提供し、共有メモリと Cloud Docs は永続的にあなたの手元に残ります。',
+    why_text: '従来のリモートデスクトップは席数課金・速度制限・AI 非対応が多く、単一モデルの開発ツールは閉じたクラウドに履歴を閉じ込めます。IM.codes（AIDesk / AIDesk.to 内蔵）は無料・無制限 4K リモートデスクトップ、NAT 越え AI 控機、Cloud Docs、クロスベンダー Task Pairs を単一のセルフホスト・ロックインなし基盤に統合します。',
     h_memory: '共有エージェントコンテキスト',
     memory_intro: 'IM.codes は完了した作業を検索可能な知識（生ログではなく構造化された 問題→解決 の要約）として蓄積し、新規プロンプトやセッション起動時に自動注入してタイムラインに可視化します。',
     memory_1: '個人メモリは既定でローカル保存、処理済み要約のみ任意でデバイス間クラウド同期が可能。',
@@ -1644,7 +1815,7 @@ const I18N = {
     h_features: 'すべての機能',
     f_pair_name: 'Task Pairs & Execution Pool', f_pair_desc: 'Brain 分解 + 独立 Executor × Auditor 分割ビュー、クロスベンダー Pool、PASS/REWORK 収束',
     f_node_name: '制御対象ノード & OCU', f_node_desc: '^^(name) で NAT 配下の Linux/Windows/macOS を直接操作（コマンド・ファイル・Computer Use）',
-    f_rdp_name: '4K リモートデスクトップ', f_rdp_desc: 'ブラウザ/スマホからマルチ OS 遠隔操作と 4タイルウォールを標準提供',
+    f_rdp_name: '4K リモートデスクトップ (AIDesk)', f_rdp_desc: '無料・速度無制限のマルチ OS 4K 遠隔操作と 4タイルウォール',
     f_clouddocs_name: 'Cloud Docs & ONLYOFFICE', f_clouddocs_desc: '仕様書・手順書・Skills を共同編集し、& ピッカーでチャット注入・DocBuilder 変換',
     f_collab_name: 'リアルタイムチーム共同作業', f_collab_desc: '開発PC・ノード・セッション・Cloud Docs を viewer/participant 権限で共同作業し即時取り消し',
     f_computer_name: 'Computer Use + ブラウザ自動化', f_computer_desc: '<a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a>（Leo, MIT）と独自 CDP ブラウザツールを統合',
@@ -1678,9 +1849,10 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Watch アプリはセッション一覧、未読数、クイック返信に対応しています。',
     dl_android_label: 'Android 最新版（R2 CDN）', dl_android_fcm: 'APK（Google 対応版）', dl_android_nofcm: 'APK（Google なし版）',
-    dl_desktop_label: 'デスクトップインストーラー最新版（R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_desktop_label: 'デスクトップインストーラー（推奨 · Daemon・制御ノード内蔵 · npm 不要 · R2 CDN）', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: '最新版は R2 CDN から配信されます。旧バージョンは <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a> をご利用ください。',
     h_install: 'インストール',
+    install_cli_note: 'ヘッドレスサーバー、WSL、または CLI のみの導入向けです（R2 CDN ＋ 高速ミラー対応。上のデスクトップ版は Daemon・制御ノード・4K リモートデスクトップを内蔵しており Node / npm 不要、フォールバック: <code>npm install -g imcodes</code>）。',
     h_quick: 'クイックスタート',
     qs_1: '<a href="https://app.im.codes">app.im.codes</a> を使用するか、サーバーをセルフホスト',
     qs_2: '<code>imcodes bind https://app.im.codes/bind/&lt;key&gt;</code> を実行',
@@ -1708,49 +1880,55 @@ const I18N = {
     license_note: '<strong>ライセンス（<a href="https://github.com/im4codes/imcodes/blob/master/LICENSE">Business Source License 1.1 / BSL 1.1</a> — <a href="https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md">商用ライセンス案内</a> | <a href="https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md">サードパーティ表記</a>）：</strong><br>&bull; <strong>非本番利用および個人本番利用:</strong> 著作権・ライセンス表示と商標規定を遵守する限り、非本番環境での評価・テスト・複製・改変・再配布は組織規模を問わず無料です。自然人が個人端末・個人サーバーで個人開発・学習・研究・個人セルフホストのために利用する場合は雇用主の規模に関わらず永続的に無料です（組織による集中配備・共有および第三者向けホスティング/SaaS/ホワイトラベル商用提供を除く）。<br>&bull; <strong>小規模チームの本番利用:</strong> 法人・関連会社および全インスタンスを<strong>合算</strong>し、アクティブユーザー <code>&lt;= 5 名</code> <strong>かつ</strong> 組織総人員 <code>&lt;= 50 名</code>の両方を満たす場合に限り、内部本番利用が追加利用許諾の無料対象となります。<br>&bull; <strong>追加利用許諾の対象外（商用ライセンス必須）:</strong> 移行日前において上記上限を超える内部本番利用（例: <code>6/50</code> や <code>5/51</code>）、または人数を問わず（1 名でも）ホスティング・マネージド・マルチテナント SaaS やホワイトラベル商用提供の本番利用は追加利用許諾の対象外となり、<code>support@im.codes</code> での商用ライセンス取得が必要です。<br>&bull; <strong>移行日:</strong> 各バージョンの公開から 4 年後（本リリースは <code>2030-11-26</code>）に <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a> へ移行します。',
   },
   ko: {
-    page_title: 'IM.codes — AI 풀스택 워크벤치 · 나만의 AI 전대 · Task Pairs, 제어 노드, 4K 원격 데스크톱, 클라우드 문서',
+    page_title: 'IM.codes · AIDesk — 무료 AI 제어 4K 원격 데스크톱, NAT 뒤 제어 노드 & AI Force 워크벤치',
     nav_pillars: '핵심 기능', nav_shots: '스크린샷', nav_download: '다운로드',
-    badge_force: 'AI Force 워크벤치', badge_lockin: '셀프 호스팅 · BSL 1.1 · 벤더 종속 없음', badge_pair: 'Pair · 노드 · 4K 원격 데스크톱 · Cloud Docs',
-    tagline: '멀티 모델 Task Pairs, 제어 노드, 내장 4K 원격 데스크톱, Cloud Docs를 통합한 셀프 호스팅 AI 워크벤치.',
-    couplet_l1: '단 하나의 AI와 대화하지 마세요. AI Force를 지휘하세요.',
-    couplet_l2: '하나의 워크벤치에서 모든 모델과 머신을 지휘합니다.',
-    hero_intro: 'IM.codes는 AI 에이전트, 원격 머신, 팀 문서를 하나의 실시간 워크벤치로 통합합니다. Execution Pool에서 크로스 벤더 Task Pairs를 배치하고, Controlled Nodes와 Computer Use로 NAT 뒤 머신을 조작하며, 내장 4K 원격 데스크톱으로 언제든 인계받고, Cloud Docs를 채팅에 주입하고 세밀한 접근 제어로 개발 PC·서버·데스크톱에서 실시간 팀 협업을 진행하세요.',
+    badge_force: 'IM.codes · AIDesk (AIDesk.to)', badge_lockin: '무료 4K AI 원격 데스크톱 · 셀프 호스팅 · BSL 1.1', badge_pair: '4K RDP · NAT 뒤 노드 · Cloud Docs · Task Pairs',
+    tagline: '무료·속도 무제한 AI 제어 4K 원격 데스크톱(AIDesk) + NAT 뒤 제어 노드 + 멀티 모델 AI Force 워크벤치.',
+    couplet_l1: '무료·속도 무제한 AI 제어 4K 원격 데스크톱.',
+    couplet_l2: '공인 IP나 VPN 없이 Windows · macOS · Linux에 접속해 AI에게 데스크톱·브라우저·운영 작업을 맡기거나 언제든 직접 제어하세요.',
+    hero_intro: '<strong>IM.codes</strong>(내장 <strong>AIDesk / AIDesk.to</strong>)는 공인 IP, VPN, 포트 포워딩 없이 Windows, macOS, Linux에서 무료·무제한 대역폭 4K 원격 데스크톱을 제공합니다. 자연어 한 줄로 AI가 데스크톱 앱·브라우저·터미널을 조작해 운영, 사무, 일괄 정리를 수행하며, 4분할 월 모니터링과 Cloud Docs, 실시간 협업, 멀티 모델 Task Pairs까지 하나의 셀프 호스팅 워크벤치에서 이용할 수 있습니다.',
+    hero_stat_1: '<strong>4K · 속도 무제한 무료</strong>멀티 OS 원격 제어 &amp; 4분할 월',
+    hero_stat_2: '<strong>공인 IP / VPN 불필요</strong>NAT 통과 P2P &amp; 암호화 릴레이',
+    hero_stat_3: '<strong>AI + 사람 즉시 인계</strong>자연어 OCU 제어 및 언제든 직접 조작',
+    hero_preview_cap: 'AIDesk · 4K 멀티 OS 원격 데스크톱 월',
+    hero_preview_sub: '클릭하여 크게 보기 · AI Computer Use 및 모바일 4K 지원',
     sovereignty_note: '<strong>셀프 호스팅, 소스 공개(<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>), 벤더 종속 없음</strong> — 메모리, 코드, 문서는 모두 내 인프라에 남으며 어떤 모델과 공급자든 자유롭게 전환할 수 있습니다(<a href="#license-info" style="color:inherit;text-decoration:underline;">라이선스 안내</a>).',
     hero_output: 'app.im.codes에 바인딩 완료 · 데몬 시작됨 · 시스템 서비스로 등록됨',
     copy_hint: '클릭하여 복사',
-    cta_install: '빠른 설치', cta_download: '앱 & 데스크톱 설치', cta_selfhost: 'Docker 셀프 호스팅',
+    cta_download: '데스크톱 다운로드', cta_all_downloads: '앱 & 전체 플랫폼', cta_install: 'CLI / 데몬 설치', cta_selfhost: 'Docker 셀프 호스팅',
+    hero_desktop_note: '데스크톱 앱은 Daemon, 제어 노드, 4K 원격 데스크톱을 기본 내장하여 Node / npm 사전 설치가 필요 없습니다.',
     self_host_warning: '<strong>셀프 호스팅을 강력히 권장합니다.</strong> <code>app.im.codes</code>는 공유 테스트 인스턴스로 가동 보장이 없으며, 속도 제한, 공격 대상이 되거나 사용 불가할 수 있습니다. 개인 프로젝트로 상업적 지원은 제공되지 않습니다. 평가 이외의 용도에는 자체 인프라에 배포하세요.',
     h_pillars: '5대 핵심 기능',
-    p1_title: '1. Task Pairs & 크로스 벤더 Execution Pool (Pair)', p1_badge: 'Executor × Auditor · PASS / REWORK',
-    p1_desc: '플래그십 Brain이 요구사항을 의존 Brief와 체크리스트로 분해하고 크로스 벤더 Execution Pool에서 격리된 Executor + Auditor 페어를 배치합니다. 단일 모델의 맹점을 보완하고 공급자 간 사용량을 분산하며 한도 도달 시 실행 풀 설정에 따라 전환합니다.',
-    p1_1: 'Claude Code, Codex, Antigravity CLI, Qwen 등 플래그십 및 보조 모델을 자유롭게 혼합.',
-    p1_2: '네이티브 Split View(Executor × Auditor)에서 실시간 체크리스트 갱신과 구조화된 <code>PASS</code> / <code>REWORK</code> 수렴.',
-    p1_3: 'Global Task Mode로 서버와 worktree를 넘나드는 다단계 파이프라인을 벤더 종속 없이 조율.',
-    p2_title: '2. 제어 노드 & AI Computer Use (OCU)', p2_badge: '^^(nodeId) · NAT 통과',
-    p2_desc: '공인 IP, VPN, 포트 포워딩 없이 NAT 뒤의 Linux, Windows, macOS 머신을 AI가 조작하는 노드로 연결합니다.',
+    p1_title: '1. 무료 AI 제어 4K 원격 데스크톱 (AIDesk · AIDesk.to)', p1_badge: '무료 · 무제한 속도 · 4분할 4K 월',
+    p1_desc: 'IM.codes(AIDesk / AIDesk.to)에 기본 내장되어 라이선스 범위 내에서 별도 원격 데스크톱 요금이나 대역폭 제한 없이 이용할 수 있습니다. 공인 IP나 VPN 없이 브라우저·모바일에서 Windows, macOS, Linux 데스크톱을 제어하세요.',
+    p1_1: '자연어 지시만으로 AI가 데스크톱 소프트웨어, 브라우저, 터미널을 조작해 운영·사무·일괄 정리를 자동화.',
+    p1_2: '4타일 멀티 호스트 4K Desktop Wall로 여러 컴퓨터를 한 화면에서 동시 모니터링.',
+    p1_3: '모바일·태블릿 터치 제스처와 가상 마우스를 지원하며 최종 제어권은 언제나 사람이 즉시 인계받습니다.',
+    p2_title: '2. NAT 뒤 제어 노드 & AI Computer Use (OCU)', p2_badge: '^^(nodeId) · NAT 통과',
+    p2_desc: '공인 IP, VPN, 포트 포워딩 없이 NAT 뒤의 Windows, macOS, Linux 머신을 AI가 조작하는 노드로 연결합니다.',
     p2_1: '범위가 지정된 <code>exec_remote</code> 셸 실행, 직접/릴레이 파일 전송, 노드별 독립 자격 증명 지원.',
-    p2_2: '<code>computer_use_call</code> 및 Open Computer Use를 통한 타입 지정 GUI·CDP 브라우저 자동화.',
-    p3_title: '3. 내장 4K 원격 데스크톱', p3_badge: '4K · 4분할 월 · 인간 제어',
-    p3_desc: 'IM.codes에 기본 내장되어 별도 원격 데스크톱 추가 요금 없이 이용할 수 있습니다. 브라우저나 휴대폰에서 Windows, macOS, Linux 데스크톱을 즉시 제어하세요.',
-    p3_1: '4타일 멀티 호스트 Desktop Wall로 여러 컴퓨터를 한눈에 모니터링.',
-    p3_2: '모바일 터치 제스처와 가상 마우스 지원, 최종 제어권은 항상 사람이 유지합니다.',
-    p4_title: '4. Cloud Docs & 협업 편집 (ONLYOFFICE)', p4_badge: 'ONLYOFFICE · DocBuilder · & 피커',
-    p4_desc: 'ONLYOFFICE와 DocBuilder를 통합한 Cloud Docs를 내장하여 팀 사양서, 런북, AI Skills를 코드와 함께 관리합니다.',
-    p4_1: '<code>&amp;</code> 피커 또는 <code>cloud_docs</code> MCP 도구로 문서를 대화에 즉시 주입.',
-    p4_2: 'DOCX / XLSX / PPTX / Markdown 생성, 변환, 공동 편집 및 공유 지원.',
-    p5_title: '5. 실시간 팀 협업 및 접근 제어', p5_badge: 'Viewer / Participant · 즉시 철회',
-    p5_desc: '팀 개발 PC, 제어 노드, 라이브 세션/서브 세션, Cloud Docs에서 사용자·그룹 단위로 실시간 협업하고 원클릭으로 권한을 낮추거나 철회합니다.',
-    p5_1: '역할 기반 협업: 읽기 전용 <code>viewer</code>, 허용된 머신에서 페어 프로그래밍·프롬프트 전송·노드 조작이 가능한 <code>participant</code>.',
-    p5_2: '프라이빗 그룹으로 개인·가정용 머신을 팀 협업 워크스페이스와 깔끔하게 격리.',
+    p2_2: '<code>computer_use_call</code> 및 Open Computer Use를 통한 타입 지정 GUI 데스크톱·CDP 브라우저 자동화.',
+    p3_title: '3. Cloud Docs & 실시간 팀 협업', p3_badge: 'ONLYOFFICE · DocBuilder · Viewer / Participant',
+    p3_desc: 'ONLYOFFICE와 DocBuilder 기반 Cloud Docs 및 팀 데스크톱·제어 노드·라이브 세션의 세밀한 실시간 협업을 원클릭 권한 철회와 함께 제공합니다.',
+    p3_1: '<code>&amp;</code> 피커 또는 <code>cloud_docs</code> MCP 도구로 문서를 대화에 즉시 주입하고 DOCX / XLSX / PPTX / Markdown 공동 편집.',
+    p3_2: '역할 기반 접근(<code>viewer</code> / <code>participant</code>)과 프라이빗 그룹으로 개인·가정용 PC를 팀 공간과 철저히 분리.',
+    p4_title: '4. 멀티 모델 Task Pairs & 크로스 벤더 Execution Pool (Pair)', p4_badge: 'Executor × Auditor · PASS / REWORK',
+    p4_desc: '코딩·엔지니어링 워크플로우용으로, 플래그십 Brain이 목표를 의존 Brief와 체크리스트로 분해하고 크로스 벤더 Executor + Auditor 페어를 격리 배치합니다.',
+    p4_1: 'Claude Code, Codex, Antigravity CLI, Qwen 등 플래그십·보조 모델을 자유롭게 혼합하고 한도 도달 시 자동 전환.',
+    p4_2: '네이티브 Split View(Executor × Auditor), 구조화된 <code>PASS</code> / <code>REWORK</code> 수렴, 서버·git worktree 횡단 Global Task Mode.',
+    p5_title: '5. 공유 에이전트 컨텍스트, 감독 실행 & 관리 MCP', p5_badge: '메모리 · Auto Deliver · 관리 MCP',
+    p5_desc: '구조화된 문제→해결 메모리, 턴 단위 감독 실행, 데몬 관리 stdio MCP 도구로 모든 워크플로우를 내 인프라에 축적합니다.',
+    p5_1: '로컬 임베딩과 pgvector 서버 검색 기반 다국어 리콜 및 투명한 타임라인 주입 카드.',
+    p5_2: '턴 단위 <code>Supervised + audit</code> 루프 및 OpenSpec Auto Deliver 페일 클로즈 품질 게이트.',
     h_screenshots: '스크린샷',
-    shots_desktop: '데스크톱 (워크벤치 · Task Pairs · 제어 노드 · Cloud Docs · 4K 월)',
+    shots_desktop: '데스크톱 (4K 원격 데스크톱 월 · 제어 노드 · Cloud Docs · AI Force 워크벤치)',
     shots_ipad: 'iPad / 태블릿',
     shots_duo: 'iPhone Duo / 폴더블 듀얼 스크린',
     shots_mobile: '모바일',
     shots_watch: 'Apple Watch',
     watch_intro: 'Watch 지원으로 손목에서 세션 목록, 읽지 않음 수, OTA 업데이트 상태, 푸시 알림, 빠른 답장을 확인할 수 있습니다.',
     h_why: '왜 IM.codes인가',
-    why_text: '책상을 떠나면 대부분의 coding-agent 워크플로우는 끊기고, 자리에 있어도 단일 모델은 맹점에 빠지기 쉬우며 폐쇄형 클라우드 도구는 기록을 특정 벤더에 가둡니다. IM.codes는 셀프 호스팅·무종속 워크벤치 하나로 이를 해결합니다. 크로스 벤더 Task Pairs가 코드 반영 전 상호 감사하고, 제어 노드 + 4K 원격 데스크톱이 AI와 사람 모두에게 머신 제어권을 주며, 공유 메모리와 Cloud Docs는 영구히 내 인프라에 남습니다.',
+    why_text: '기존 원격 데스크톱 도구는 좌석당 과금이나 속도 제한, AI 자동화 부재라는 한계가 있고, 단일 모델 AI 코딩 도구는 폐쇄형 클라우드에 기록을 가둡니다. IM.codes(내장 AIDesk / AIDesk.to)는 무료 무제한 4K 원격 데스크톱, NAT 뒤 AI 머신 제어, Cloud Docs, 크로스 벤더 Task Pairs를 하나의 셀프 호스팅 워크벤치에 통합합니다.',
     h_memory: '공유 에이전트 컨텍스트',
     memory_intro: 'IM.codes는 완료된 작업을 원시 로그가 아닌 구조화된 문제→해결 요약으로 저장하고, 새 프롬프트와 세션 시작 시 자동 주입하여 타임라인에 표시합니다.',
     memory_1: '개인 메모리는 기본 로컬 저장, 처리된 요약만 선택적으로 기기 간 클라우드 동기화.',
@@ -1786,7 +1964,7 @@ const I18N = {
     h_features: '전체 기능',
     f_pair_name: 'Task Pairs & Execution Pool', f_pair_desc: 'Brain 분해 + 독립 Executor × Auditor 분할 뷰, 크로스 벤더 풀, PASS/REWORK 수렴',
     f_node_name: '제어 노드 & OCU', f_node_desc: '^^(name)으로 NAT 뒤 Linux/Windows/macOS를 직접 조작 (명령·파일·Computer Use)',
-    f_rdp_name: '4K 원격 데스크톱', f_rdp_desc: '브라우저·모바일에서 멀티 OS 원격 제어 및 4타일 월 기본 제공',
+    f_rdp_name: '4K 원격 데스크톱 (AIDesk)', f_rdp_desc: '무료·무제한 멀티 OS 4K 원격 제어 및 4타일 월 기본 제공',
     f_clouddocs_name: 'Cloud Docs & ONLYOFFICE', f_clouddocs_desc: '팀 사양·런북·Skills 공동 편집, & 피커로 채팅 주입 및 DocBuilder 변환',
     f_collab_name: '실시간 팀 협업 및 접근 제어', f_collab_desc: '개발 PC·노드·세션·Cloud Docs에서 viewer/participant 권한으로 협업하고 즉시 회수',
     f_computer_name: 'Computer Use 및 브라우저 자동화', f_computer_desc: '<a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a>(Leo, MIT)와 자체 CDP 브라우저 도구 통합',
@@ -1820,9 +1998,10 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Watch 앱은 세션 목록, 읽지 않음 수, 빠른 답장을 제공합니다.',
     dl_android_label: 'Android 최신 버전 (R2 CDN)', dl_android_fcm: 'APK (Google 서비스판)', dl_android_nofcm: 'APK (Google 미포함판)',
-    dl_desktop_label: '데스크톱 설치 프로그램 최신 버전 (R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_desktop_label: '데스크톱 설치 프로그램 (권장 · Daemon 및 제어 노드 내장 · npm 불필요 · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: '최신 버전은 R2 CDN으로 제공됩니다. 이전 버전은 <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a>에서 다운로드하세요.',
     h_install: '설치',
+    install_cli_note: '헤드리스 서버, WSL 또는 CLI 전용 환경용입니다(내장 R2 CDN + 고속 미러 가속 지원. 상단 데스크톱 설치 프로그램은 Daemon·제어 노드·4K 원격 데스크톱을 내장해 Node / npm이 필요 없으며 <code>npm install -g imcodes</code> 폴백도 지원합니다).',
     h_quick: '빠른 시작',
     qs_1: '<a href="https://app.im.codes">app.im.codes</a> 사용 또는 서버 셀프 호스팅',
     qs_2: '<code>imcodes bind https://app.im.codes/bind/&lt;key&gt;</code> 실행',
@@ -1850,49 +2029,55 @@ const I18N = {
     license_note: '<strong>라이선스(<a href="https://github.com/im4codes/imcodes/blob/master/LICENSE">Business Source License 1.1 / BSL 1.1</a> — <a href="https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md">상용 라이선스 안내</a> | <a href="https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md">서드파티 고지</a>):</strong><br>&bull; <strong>비프로덕션 및 개인 프로덕션 사용:</strong> 저작권·라이선스 고지와 상표 제한을 준수하는 범위의 비프로덕션 평가·테스트·복제·수정·재배포는 조직 규모와 무관하게 무료입니다. 개인이 본인 기기/서버에서 개인 개발·학습·연구·개인 셀프호스팅 목적으로 사용하는 경우 소속 회사 규모와 관계없이 영구 무료입니다(조직의 중앙 배포/사내 공유 및 제3자 호스팅/SaaS/화이트라벨 상용 서비스 제외).<br>&bull; <strong>소규모 팀 내부 프로덕션 사용:</strong> 법인·관계사 및 모든 배포 인스턴스를 <strong>합산</strong>하여 활성 사용자/시트 <code>&lt;= 5명</code> <strong>및</strong> 전체 조직 인원 <code>&lt;= 50명</code>을 모두 충족하는 경우에만 추가 사용 허가 무료 범위에 포함됩니다.<br>&bull; <strong>추가 사용 허가 제외(상용 라이선스 필요):</strong> 전환일 이전에는 합산 기준 초과 내부 프로덕션 사용(예: <code>6/50</code> 또는 <code>5/51</code>)이나 인원 규모와 무관한(1인 포함) 호스팅·멀티테넌트 SaaS·화이트라벨 상용 서비스 프로덕션 사용은 추가 사용 허가 대상에서 제외되며 <code>support@im.codes</code>로 상용 라이선스가 필요합니다.<br>&bull; <strong>전환일:</strong> 각 버전 공개 후 4년 뒤(본 릴리스는 <code>2030-11-26</code>) <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a>으로 전환됩니다.',
   },
   es: {
-    page_title: 'IM.codes — Estación Full-Stack de IA · Tu Escuadrón de IA · Task Pairs, Nodos Controlados, Escritorio Remoto 4K y Documentos Cloud',
+    page_title: 'IM.codes · AIDesk — Escritorio Remoto 4K gratuito controlado por IA, Nodos tras NAT y Workbench AI Force',
     nav_pillars: 'Pilares', nav_shots: 'Capturas', nav_download: 'Descargar',
-    badge_force: 'Workbench AI Force', badge_lockin: 'Autoalojado · BSL 1.1 · Sin ataduras', badge_pair: 'Pair · Nodos · 4K RDP · Cloud Docs',
-    tagline: 'Workbench de IA autoalojado para dirigir Task Pairs multimodelo, Nodos Controlados, Escritorio Remoto 4K integrado y Cloud Docs.',
-    couplet_l1: 'Deja de chatear con una sola IA. Dirige una AI Force.',
-    couplet_l2: 'Un solo workbench: cada modelo y cada máquina bajo tu mando.',
-    hero_intro: 'IM.codes reúne tus agentes de IA, máquinas remotas y documentos del equipo en un solo workbench en tiempo real. Despacha Task Pairs entre proveedores desde tu Execution Pool, opera equipos detrás de NAT con Nodos Controlados y Computer Use, toma el control cuando quieras con Escritorio Remoto 4K integrado, inyecta Cloud Docs en el chat y colabora en tiempo real sobre equipos de desarrollo, servidores y escritorios con control de acceso granular.',
+    badge_force: 'IM.codes · AIDesk (AIDesk.to)', badge_lockin: 'Escritorio Remoto 4K IA Gratis · Autoalojado · BSL 1.1', badge_pair: '4K RDP · Nodos tras NAT · Cloud Docs · Task Pairs',
+    tagline: 'Escritorio Remoto 4K gratuito sin límite de velocidad controlado por IA (AIDesk) + Nodos tras NAT + Workbench multimodelo.',
+    couplet_l1: 'Escritorio Remoto 4K gratuito, sin límites y controlado por IA.',
+    couplet_l2: 'Conecta Windows, macOS y Linux detrás de NAT sin IP pública ni VPN: deja que la IA opere apps y navegadores, o toma el control al instante.',
+    hero_intro: '<strong>IM.codes</strong> (con <strong>AIDesk / AIDesk.to</strong> integrado) te ofrece escritorio remoto 4K gratuito y sin límite de velocidad para Windows, macOS y Linux — sin IP pública, VPN ni abrir puertos. Pide a la IA en lenguaje natural que opere apps de escritorio, navegadores y terminales para soporte, oficina o limpieza masiva, vigila 4 equipos en un muro 4K y conserva Cloud Docs, colaboración y Task Pairs en un solo workbench autoalojado.',
+    hero_stat_1: '<strong>4K · Velocidad ilimitada</strong>Escritorio remoto multi-OS gratuito',
+    hero_stat_2: '<strong>Sin IP pública ni VPN</strong>P2P tras NAT y relé cifrado',
+    hero_stat_3: '<strong>IA + Control humano</strong>OCU en lenguaje natural e intervención directa',
+    hero_preview_cap: 'AIDesk · Muro de Escritorio Remoto 4K multi-OS',
+    hero_preview_sub: 'Clic para ampliar · Incluye AI Computer Use y 4K móvil',
     sovereignty_note: '<strong>Autoalojado, de código disponible (<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>) y sin vendor lock-in</strong> — tu memoria, código, documentos y herramientas permanecen bajo tu control y puedes cambiar de modelo libremente (ver <a href="#license-info" style="color:inherit;text-decoration:underline;">licencia</a>).',
     hero_output: 'vinculado a app.im.codes · daemon iniciado · registrado como servicio del sistema',
     copy_hint: 'clic para copiar',
-    cta_install: 'Instalación rápida', cta_download: 'Apps e instaladores', cta_selfhost: 'Autoalojar con Docker',
+    cta_download: 'Descargar escritorio', cta_all_downloads: 'Apps y plataformas', cta_install: 'Instalar CLI / Daemon', cta_selfhost: 'Autoalojar con Docker',
+    hero_desktop_note: 'La app de escritorio incluye Daemon, Nodos Controlados y Escritorio Remoto 4K integrados — sin instalar Node ni npm.',
     self_host_warning: '<strong>Se recomienda encarecidamente el autoalojamiento.</strong> <code>app.im.codes</code> es una instancia de prueba compartida sin garantías de disponibilidad — puede tener límites, ser objetivo de ataques o no estar disponible. Este es un proyecto personal sin soporte comercial. Para uso más allá de la evaluación, despliega en tu propia infraestructura.',
     h_pillars: 'cinco pilares principales',
-    p1_title: '1. Task Pairs y Execution Pool multi-proveedor (Pair)', p1_badge: 'Executor × Auditor · PASS / REWORK',
-    p1_desc: 'Un Brain insignia descompone objetivos en Briefs con dependencias y checklists numerados, despachando pares aislados Executor + Auditor desde tu Execution Pool para cubrir puntos ciegos de un solo modelo, distribuir el uso entre proveedores y cambiar según la configuración del pool ante límites de cuota.',
-    p1_1: 'Combina modelos insignia y secundarios entre Claude Code, Codex, Antigravity CLI, Qwen y más.',
-    p1_2: 'Vista Split nativa (Executor × Auditor) con seguimiento en tiempo real y convergencia estructurada <code>PASS</code> / <code>REWORK</code>.',
-    p1_3: 'Global Task Mode coordina flujos multifase entre servidores y worktrees sin ataduras de proveedor.',
-    p2_title: '2. Nodos Controlados y AI Computer Use (OCU)', p2_badge: '^^(nodeId) · Detrás de NAT',
-    p2_desc: 'Convierte máquinas Linux, Windows y macOS detrás de NAT en nodos operados por IA sin IP pública, VPN ni apertura de puertos.',
+    p1_title: '1. Escritorio Remoto 4K gratuito controlado por IA (AIDesk · AIDesk.to)', p1_badge: 'Gratis · Sin límite · Muro 4K de 4 pantallas',
+    p1_desc: 'Integrado directamente en IM.codes (AIDesk / AIDesk.to) sin cuotas adicionales ni límites de ancho de banda bajo tu licencia: conecta Windows, macOS y Linux detrás de NAT desde navegador o móvil sin IP pública ni VPN.',
+    p1_1: 'Indica a la IA en lenguaje natural que controle apps de escritorio, navegadores y terminales para operaciones, oficina o limpieza masiva.',
+    p1_2: 'Muro 4K de 4 mosaicos para supervisar y controlar múltiples ordenadores simultáneamente.',
+    p1_3: 'Gestos táctiles y ratón virtual en móvil y tableta; el control humano inmediato siempre es tuyo.',
+    p2_title: '2. Nodos Controlados tras NAT y AI Computer Use (OCU)', p2_badge: '^^(nodeId) · Detrás de NAT',
+    p2_desc: 'Convierte máquinas Windows, macOS y Linux detrás de NAT en nodos operados por IA sin IP pública, VPN ni apertura de puertos.',
     p2_1: 'Ejecución <code>exec_remote</code> acotada, transferencia directa o por relé y credenciales independientes por nodo.',
-    p2_2: 'Automatización GUI tipada y navegador CDP mediante <code>computer_use_call</code> y Open Computer Use.',
-    p3_title: '3. Escritorio Remoto 4K integrado', p3_badge: '4K · Muro de 4 pantallas · Control humano',
-    p3_desc: 'Integrado directamente en IM.codes sin cuotas adicionales de escritorio remoto bajo tu licencia de IM.codes: abre escritorios remotos en navegador o móvil para Windows, macOS y Linux.',
-    p3_1: 'Muro Desktop de 4 mosaicos para supervisar múltiples equipos a la vez.',
-    p3_2: 'Navegación táctil y ratón virtual en móvil; el control humano final siempre permanece en tus manos.',
-    p4_title: '4. Cloud Docs y edición colaborativa (ONLYOFFICE)', p4_badge: 'ONLYOFFICE · DocBuilder · Selector &',
-    p4_desc: 'Cloud Docs integrado con ONLYOFFICE y DocBuilder para mantener especificaciones, runbooks y AI Skills junto a tu código.',
-    p4_1: 'Inyecta cualquier Cloud Doc en el chat usando el selector <code>&amp;</code> o la herramienta MCP <code>cloud_docs</code>.',
-    p4_2: 'Crea, convierte, edita y comparte documentos DOCX, XLSX, PPTX y Markdown en equipo.',
-    p5_title: '5. Colaboración en tiempo real y control de acceso', p5_badge: 'Viewer / Participant · Revocable',
-    p5_desc: 'Colabora en tiempo real en ordenadores de desarrollo del equipo, Nodos Controlados, sesiones/sub-sesiones en vivo y Cloud Docs por usuario o grupo con degradación o revocación en un clic.',
-    p5_1: 'Roles granulares: <code>viewer</code> para observación de solo lectura y <code>participant</code> para pair programming, enviar prompts u operar nodos autorizados.',
-    p5_2: 'Grupos privados mantienen tus máquinas personales y familiares aisladas de los espacios de colaboración del equipo.',
+    p2_2: 'Automatización GUI de escritorio tipada y navegador CDP mediante <code>computer_use_call</code> y Open Computer Use.',
+    p3_title: '3. Cloud Docs y colaboración en tiempo real', p3_badge: 'ONLYOFFICE · DocBuilder · Viewer / Participant',
+    p3_desc: 'Cloud Docs integrado (ONLYOFFICE + DocBuilder) y colaboración en tiempo real sobre equipos, Nodos Controlados y sesiones en vivo con revocación en un clic.',
+    p3_1: 'Inyecta cualquier Cloud Doc con el selector <code>&amp;</code> o <code>cloud_docs</code> y coedita DOCX / XLSX / PPTX / Markdown.',
+    p3_2: 'Roles granulares (<code>viewer</code> / <code>participant</code>) y grupos privados para aislar máquinas personales del equipo.',
+    p4_title: '4. Task Pairs multimodelo y Execution Pool (Pair)', p4_badge: 'Executor × Auditor · PASS / REWORK',
+    p4_desc: 'Para desarrollo e ingeniería: un Brain insignia descompone objetivos en Briefs y checklists numerados, despachando pares aislados Executor + Auditor entre proveedores.',
+    p4_1: 'Combina modelos insignia y secundarios entre Claude Code, Codex, Antigravity CLI, Qwen y más con cambio automático ante límites.',
+    p4_2: 'Vista Split nativa (Executor × Auditor), convergencia <code>PASS</code> / <code>REWORK</code> y Global Task Mode entre servidores y worktrees.',
+    p5_title: '5. Contexto compartido, ejecución supervisada y MCP', p5_badge: 'Memoria · Auto Deliver · MCP gestionado',
+    p5_desc: 'Memoria estructurada problema→solución, supervisión turno a turno y superficie stdio MCP gestionada por el daemon sobre tu propia infraestructura.',
+    p5_1: 'Recuperación multilingüe (embeddings locales + pgvector) con tarjetas de inyección visibles en la timeline.',
+    p5_2: 'Bucles <code>Supervised + audit</code> y OpenSpec Auto Deliver con puertas de calidad fail-closed.',
     h_screenshots: 'capturas',
-    shots_desktop: 'Escritorio (Workbench · Task Pairs · Nodos Controlados · Cloud Docs · Muro 4K)',
+    shots_desktop: 'Escritorio (Muro 4K · Nodos Controlados · Cloud Docs · Workbench AI Force)',
     shots_ipad: 'iPad / Tableta',
     shots_duo: 'iPhone Duo / Plegable',
     shots_mobile: 'Móvil',
     shots_watch: 'Apple Watch',
     watch_intro: 'La compatibilidad con Watch cubre monitoreo rápido de sesiones, contadores de no leídos, estado OTA, notificaciones push y respuestas rápidas desde la muñeca.',
     h_why: 'por qué IM.codes',
-    why_text: 'Cuando te alejas del escritorio, la mayoría de los flujos con agentes se rompen; incluso frente a él, un solo modelo cae en puntos ciegos y las plataformas cerradas atrapan tu historial. IM.codes resuelve todo en un workbench autoalojado sin vendor lock-in: los Task Pairs entre proveedores revisan antes de aterrizar código, los Nodos Controlados + Escritorio Remoto 4K ponen cada máquina bajo mando humano y de la IA, y la Memoria Compartida + Cloud Docs siguen siendo tuyos.',
+    why_text: 'Las herramientas de escritorio remoto suelen cobrar por asiento, limitar velocidad o carecer de automatización IA, mientras los agentes de código quedan aislados en nubes cerradas. IM.codes (con AIDesk / AIDesk.to) reúne escritorio remoto 4K gratuito sin límite, control IA tras NAT, Cloud Docs y Task Pairs en un workbench autoalojado que siempre será tuyo.',
     h_memory: 'contexto compartido para agentes',
     memory_intro: 'IM.codes convierte el trabajo ya resuelto en memoria buscable — resúmenes estructurados problema→solución en lugar de logs crudos — y la inyecta automáticamente con visibilidad en la línea de tiempo.',
     memory_1: 'La memoria personal permanece local por defecto, con sincronización opcional en la nube para resúmenes procesados.',
@@ -1928,7 +2113,7 @@ const I18N = {
     h_features: 'todas las capacidades',
     f_pair_name: 'Task Pairs y Execution Pool', f_pair_desc: 'Brain insignia + Split View Executor × Auditor, pool entre proveedores y convergencia PASS/REWORK',
     f_node_name: 'Nodos Controlados y OCU', f_node_desc: 'usa ^^(name) para operar máquinas Linux/Windows/macOS detrás de NAT con comandos, archivos y Computer Use',
-    f_rdp_name: 'Escritorio Remoto 4K', f_rdp_desc: 'escritorio remoto multi-OS y muro de 4 pantallas desde navegador o móvil',
+    f_rdp_name: 'Escritorio Remoto 4K (AIDesk)', f_rdp_desc: 'escritorio remoto multi-OS gratuito sin límite y muro de 4 pantallas desde navegador o móvil',
     f_clouddocs_name: 'Cloud Docs y ONLYOFFICE', f_clouddocs_desc: 'especificaciones, runbooks y Skills colaborativos; inyecta con & o procesa con DocBuilder',
     f_collab_name: 'Colaboración en tiempo real', f_collab_desc: 'colabora en equipos, nodos, sesiones y Cloud Docs como viewer o participant con revocación en un clic',
     f_computer_name: 'Computer Use + automatización web', f_computer_desc: 'control de escritorio <a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a> (Leo, MIT) y herramientas CDP propias',
@@ -1962,9 +2147,10 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'La app de Watch incluye lista de sesiones, contadores de no leídos y respuestas rápidas.',
     dl_android_label: 'Android (última versión · R2 CDN)', dl_android_fcm: 'APK (Con Google)', dl_android_nofcm: 'APK (Sin Google)',
-    dl_desktop_label: 'Instaladores de escritorio (última versión · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_desktop_label: 'Instaladores de escritorio (Recomendado · Daemon + Nodos integrados · Sin npm · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: 'Las últimas versiones se distribuyen por R2 CDN. Las versiones anteriores están en <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a>.',
     h_install: 'instalar',
+    install_cli_note: 'Para servidores sin entorno gráfico, WSL o instalación por CLI (R2 CDN integrado + espejos rápidos; los instaladores de escritorio de arriba ya incluyen Daemon, Nodos y Escritorio Remoto 4K sin Node/npm; alternativa: <code>npm install -g imcodes</code>).',
     h_quick: 'inicio rápido',
     qs_1: 'Usa <a href="https://app.im.codes">app.im.codes</a> o autoaloja el servidor',
     qs_2: 'Ejecuta <code>imcodes bind https://app.im.codes/bind/&lt;key&gt;</code>',
@@ -1992,49 +2178,55 @@ const I18N = {
     license_note: '<strong>Licencia (<a href="https://github.com/im4codes/imcodes/blob/master/LICENSE">Business Source License 1.1 / BSL 1.1</a> — <a href="https://github.com/im4codes/imcodes/blob/master/COMMERCIAL-LICENSE.md">Guía de licencia comercial</a> | <a href="https://github.com/im4codes/imcodes/blob/master/THIRD_PARTY_NOTICES.md">Avisos de terceros</a>):</strong><br>&bull; <strong>Uso no productivo y uso personal en producción:</strong> El uso no productivo (evaluación, pruebas, desarrollo), la copia, modificación y redistribución conforme manteniendo avisos de derechos y marcas son gratuitos para cualquier tamaño de organización bajo BSL 1.1; el uso personal en producción por personas físicas para desarrollo personal, aprendizaje, investigación o autoalojamiento personal en sus propios dispositivos o servidores (no desplegado centralmente ni compartido en una organización, ni para servicios comerciales alojados/SaaS/marca blanca a terceros) es gratuito permanentemente, sin importar el tamaño del empleador.<br>&bull; <strong>Equipos pequeños en producción interna:</strong> Cubierto gratis bajo la Concesión de Uso Adicional solo si se cumplen <strong>ambas</strong> condiciones <strong>agregadas entre entidad legal, filiales y todas las instancias</strong>: <code>&lt;= 5</code> usuarios activos/asientos <strong>y</strong> <code>&lt;= 50</code> personas en toda la organización.<br>&bull; <strong>Fuera de la Concesión Adicional (licencia comercial):</strong> Antes de la fecha de cambio, el uso en producción que supere cualquier límite agregado (<code>6/50</code> o <code>5/51</code>), así como el uso en producción para servicios alojados/gestionados, SaaS multi-tenant o reventa de marca blanca (incluso por 1 persona), queda fuera de la Concesión de Uso Adicional y requiere licencia comercial vía <code>support@im.codes</code>.<br>&bull; <strong>Fecha de cambio:</strong> Se convierte a <a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a> 4 años después de la publicación de cada versión (<code>2030-11-26</code> para esta versión).',
   },
   ru: {
-    page_title: 'IM.codes — Full-Stack AI-платформа · Твой AI-отряд · Task Pairs, управляемые узлы, 4K удаленный рабочий стол и облачные документы',
+    page_title: 'IM.codes · AIDesk — Бесплатный 4K удалённый рабочий стол с ИИ, узлы за NAT и AI Force Workbench',
     nav_pillars: 'Ключевое', nav_shots: 'Скриншоты', nav_download: 'Скачать',
-    badge_force: 'Workbench AI Force', badge_lockin: 'Self-Hosted · BSL 1.1 · Без lock-in', badge_pair: 'Pair · Узлы · 4K RDP · Cloud Docs',
-    tagline: 'Self-hosted AI Workbench для управления мультимодельными Task Pairs, управляемыми узлами, встроенным 4K Remote Desktop и Cloud Docs.',
-    couplet_l1: 'Хватит общаться с одним ИИ. Командуйте AI Force.',
-    couplet_l2: 'Один workbench — каждая модель и каждая машина под вашим управлением.',
-    hero_intro: 'IM.codes объединяет ваших ИИ-агентов, удалённые компьютеры и документацию команды в одном workbench реального времени. Запускайте кросс-вендорные Task Pairs из Execution Pool, управляйте машинами за NAT через Управляемые узлы и Computer Use, перехватывайте экран через встроенный 4K Remote Desktop, вставляйте Cloud Docs в чат и работайте в реальном времени на общих рабочих ПК, серверах и рабочих столах с гибким контролем прав.',
+    badge_force: 'IM.codes · AIDesk (AIDesk.to)', badge_lockin: 'Бесплатный 4K AI Remote Desktop · Self-Hosted · BSL 1.1', badge_pair: '4K RDP · Узлы за NAT · Cloud Docs · Task Pairs',
+    tagline: 'Бесплатный 4K удалённый рабочий стол без ограничения скорости с управлением ИИ (AIDesk) + узлы за NAT + мультимодельный Workbench.',
+    couplet_l1: 'Бесплатный 4K удалённый рабочий стол с ИИ без ограничений скорости.',
+    couplet_l2: 'Подключайте Windows, macOS и Linux за NAT без белого IP и VPN — ИИ сам управляет приложениями и браузером, а вы можете перехватить экран в любой момент.',
+    hero_intro: '<strong>IM.codes</strong> (со встроенным <strong>AIDesk / AIDesk.to</strong>) даёт бесплатный 4K удалённый рабочий стол без троттлинга скорости на Windows, macOS и Linux — без белого IP, VPN и проброса портов. Одной фразой поручайте ИИ работу в десктопных программах, браузере и терминале, контролируйте сразу 4 экрана на 4K-стене и сохраняйте Cloud Docs, совместную работу и Task Pairs на собственном сервере.',
+    hero_stat_1: '<strong>4K · Безлимит бесплатно</strong>Мульти-OS удалённый рабочий стол',
+    hero_stat_2: '<strong>Без белого IP / VPN</strong>P2P за NAT и шифрованный relay',
+    hero_stat_3: '<strong>ИИ + Перехват человеком</strong>OCU на естественном языке и мгновенный контроль',
+    hero_preview_cap: 'AIDesk · Мульти-OS стена 4K удалённого рабочего стола',
+    hero_preview_sub: 'Нажмите для просмотра · Также AI Computer Use и 4K с телефона',
     sovereignty_note: '<strong>Self-hosted, с доступным исходным кодом (<a href="#license-info" style="color:inherit;text-decoration:underline;">BSL 1.1</a>), без vendor lock-in</strong> — память, код, документы и инструменты остаются в вашей инфраструктуре, а любую модель можно свободно заменить (см. <a href="#license-info" style="color:inherit;text-decoration:underline;">условия лицензии</a>).',
     hero_output: 'привязан к app.im.codes · демон запущен · зарегистрирован как системная служба',
     copy_hint: 'нажмите для копирования',
-    cta_install: 'Быстрая установка', cta_download: 'Приложения и ПК', cta_selfhost: 'Docker Self-Host',
+    cta_download: 'Скачать для ПК', cta_all_downloads: 'Все платформы и моб. приложения', cta_install: 'Установка CLI / Daemon', cta_selfhost: 'Docker Self-Host',
+    hero_desktop_note: 'Десктоп-версия уже включает Daemon, управляемые узлы и 4K Remote Desktop — без установки Node и npm.',
     self_host_warning: '<strong>Настоятельно рекомендуется самостоятельный хостинг.</strong> <code>app.im.codes</code> — общий тестовый экземпляр без гарантий доступности. Может быть ограничен, атакован или недоступен. Это личный проект без коммерческой поддержки. Для использования помимо тестирования разверните на собственной инфраструктуре.',
     h_pillars: 'пять ключевых опор',
-    p1_title: '1. Task Pairs и кросс-вендорный Execution Pool (Pair)', p1_badge: 'Executor × Auditor · PASS / REWORK',
-    p1_desc: 'Флагманский Brain разбивает задачи на зависимые Brief и нумерованные чеклисты, запуская изолированные пары Executor + Auditor из кросс-вендорного Execution Pool — закрывая слепые зоны одной модели, распределяя нагрузку между провайдерами и переключаясь по настройкам пула при срабатывании лимитов.',
-    p1_1: 'Свободно комбинируйте флагманские и вторичные модели Claude Code, Codex, Antigravity CLI, Qwen и других.',
-    p1_2: 'Нативный Split View (Executor × Auditor) с живыми чеклистами и структурированной сходимостью <code>PASS</code> / <code>REWORK</code>.',
-    p1_3: 'Global Task Mode оркестрирует многоэтапные процессы между серверами и worktree без привязки к провайдеру.',
-    p2_title: '2. Управляемые узлы и AI Computer Use (OCU)', p2_badge: '^^(nodeId) · За NAT',
-    p2_desc: 'Подключайте машины Linux, Windows и macOS за NAT как управляемые ИИ-узлы — без белого IP, VPN и проброса портов.',
+    p1_title: '1. Бесплатный 4K удалённый рабочий стол с ИИ (AIDesk · AIDesk.to)', p1_badge: 'Бесплатно · Без лимита скорости · 4K стена',
+    p1_desc: 'Встроен прямо в IM.codes (AIDesk / AIDesk.to) без отдельной платы за удалённый рабочий стол и без ограничений трафика в рамках лицензии: подключайтесь к Windows, macOS и Linux за NAT из браузера или телефона без белого IP и VPN.',
+    p1_1: 'Командуйте ИИ на естественном языке, чтобы управлять десктопным ПО, браузером и терминалом для администрирования, офиса и массовой очистки.',
+    p1_2: 'Многохостовая стена из 4 экранов 4K для одновременного наблюдения и управления несколькими ПК.',
+    p1_3: 'Сенсорное управление и виртуальная мышь на смартфоне и планшете — человек всегда может мгновенно перехватить управление.',
+    p2_title: '2. Управляемые узлы за NAT и AI Computer Use (OCU)', p2_badge: '^^(nodeId) · За NAT',
+    p2_desc: 'Подключайте машины Windows, macOS и Linux за NAT как управляемые ИИ-узлы без белого IP, VPN и проброса портов.',
     p2_1: 'Ограниченный <code>exec_remote</code>, прямая/relay передача файлов и независимые учётные данные на каждый узел.',
-    p2_2: 'Типизированная GUI- и CDP-автоматизация браузера через <code>computer_use_call</code> и Open Computer Use.',
-    p3_title: '3. Встроенный 4K Remote Desktop', p3_badge: '4K · Стена из 4 экранов · Контроль человека',
-    p3_desc: 'Встроен прямо в IM.codes без отдельной платы за удалённый рабочий стол в рамках лицензии IM.codes — открывайте рабочий стол Windows, macOS и Linux из браузера или с телефона.',
-    p3_1: 'Многохостовая стена из 4 экранов для одновременного наблюдения за несколькими машинами.',
-    p3_2: 'Сенсорная навигация и виртуальная мышь на мобильных; окончательный контроль всегда остаётся за человеком.',
-    p4_title: '4. Cloud Docs и совместное редактирование (ONLYOFFICE)', p4_badge: 'ONLYOFFICE · DocBuilder · Выбор &',
-    p4_desc: 'Встроенные Cloud Docs с ONLYOFFICE и DocBuilder — храните спецификации, runbooks и AI Skills рядом с кодом.',
-    p4_1: 'Вставляйте любой Cloud Doc в чат через меню <code>&amp;</code> или MCP-инструмент <code>cloud_docs</code>.',
-    p4_2: 'Создавайте, конвертируйте, редактируйте и делитесь DOCX, XLSX, PPTX и Markdown совместно.',
-    p5_title: '5. Командная совместная работа в реальном времени', p5_badge: 'Viewer / Participant · Мгновенный отзыв',
-    p5_desc: 'Работайте в реальном времени на рабочих компьютерах команды, Управляемых узлах, живых сессиях/под-сессиях и Cloud Docs по пользователям или группам с мгновенным отзывом прав.',
-    p5_1: 'Ролевая модель: <code>viewer</code> для просмотра и <code>participant</code> для парного программирования, отправки промптов или работы на разрешённых узлах.',
-    p5_2: 'Приватные группы полностью изолируют личные и домашние машины от командных рабочих пространств.',
+    p2_2: 'Типизированное управление GUI рабочего стола и CDP-автоматизация браузера через <code>computer_use_call</code> и Open Computer Use.',
+    p3_title: '3. Cloud Docs и совместная работа в реальном времени', p3_badge: 'ONLYOFFICE · DocBuilder · Viewer / Participant',
+    p3_desc: 'Встроенные Cloud Docs (ONLYOFFICE + DocBuilder) и детальная совместная работа на компьютерах команды, узлах и живых сессиях с мгновенным отзывом прав.',
+    p3_1: 'Вставляйте любой Cloud Doc через меню <code>&amp;</code> или MCP <code>cloud_docs</code>; редактируйте DOCX / XLSX / PPTX / Markdown вместе.',
+    p3_2: 'Роли <code>viewer</code> / <code>participant</code> и приватные группы полностью изолируют личные и домашние ПК от команды.',
+    p4_title: '4. Мультимодельные Task Pairs и Execution Pool (Pair)', p4_badge: 'Executor × Auditor · PASS / REWORK',
+    p4_desc: 'Для разработки и инженерии: флагманский Brain разбивает задачи на Brief и чеклисты, запуская изолированные кросс-вендорные пары Executor + Auditor из Execution Pool.',
+    p4_1: 'Комбинируйте флагманские и вторичные модели Claude Code, Codex, Antigravity CLI, Qwen и других с автопереключением при лимитах.',
+    p4_2: 'Нативный Split View (Executor × Auditor), сходимость <code>PASS</code> / <code>REWORK</code> и Global Task Mode по серверам и git worktree.',
+    p5_title: '5. Общий контекст, контролируемое выполнение и MCP', p5_badge: 'Память · Auto Deliver · MCP',
+    p5_desc: 'Структурированная память проблема→решение, пошаговый супервизор и управляемый демоном stdio MCP хранят весь контекст на вашей инфраструктуре.',
+    p5_1: 'Многоязычный поиск (локальные embeddings + pgvector) с прозрачными карточками подмешивания в таймлайне.',
+    p5_2: 'Циклы <code>Supervised + audit</code> и OpenSpec Auto Deliver со строгими fail-closed проверками качества.',
     h_screenshots: 'скриншоты',
-    shots_desktop: 'Десктоп (Workbench · Task Pairs · Управляемые узлы · Cloud Docs · 4K Стена)',
+    shots_desktop: 'Десктоп (Стена 4K · Управляемые узлы · Cloud Docs · Workbench AI Force)',
     shots_ipad: 'iPad / Планшет',
     shots_duo: 'iPhone Duo / Складной экран',
     shots_mobile: 'Мобильный',
     shots_watch: 'Apple Watch',
     watch_intro: 'Поддержка Watch даёт быстрый просмотр сессий, счётчики непрочитанного, статус OTA-обновлений, push-уведомления и быстрые ответы прямо с запястья.',
     h_why: 'зачем IM.codes',
-    why_text: 'Когда вы отходите от стола, большинство агентных процессов ломается; даже за компьютером одна модель застревает в слепых зонах, а закрытые облачные сервисы запирают вашу историю. IM.codes решает всё в одном self-hosted workbench без vendor lock-in: кросс-вендорные Task Pairs перепроверяют изменения до мержа, Управляемые узлы + 4K Remote Desktop дают контроль над всеми машинами, а общая память и Cloud Docs остаются исключительно у вас.',
+    why_text: 'Обычные сервисы удалённого рабочего стола берут плату за места, режут скорость и не умеют ИИ-автоматизацию, а закрытые ИИ-инструменты запирают историю у провайдера. IM.codes (со встроенным AIDesk / AIDesk.to) объединяет бесплатный безлимитный 4K RDP, управление узлами за NAT, Cloud Docs и кросс-вендорные Task Pairs на вашем сервере навсегда.',
     h_memory: 'общий контекст агентов',
     memory_intro: 'IM.codes превращает решённые задачи в структурированные сводки проблема→решение (без мусора сырых логов) и автоматически подмешивает их с видимостью в таймлайне.',
     memory_1: 'Личная память по умолчанию остаётся локальной, с опциональной облачной синхронизацией обработанных сводок.',
@@ -2070,7 +2262,7 @@ const I18N = {
     h_features: 'все возможности',
     f_pair_name: 'Task Pairs и Execution Pool', f_pair_desc: 'Флагманский Brain + Split View Executor × Auditor, кросс-вендорный пул, сходимость PASS/REWORK',
     f_node_name: 'Управляемые узлы и OCU', f_node_desc: 'используйте ^^(name) для управления Linux/Windows/macOS за NAT (команды, файлы, Computer Use)',
-    f_rdp_name: '4K Remote Desktop', f_rdp_desc: 'встроенный мульти-OS рабочий стол и стена из 4 экранов с браузера и телефона',
+    f_rdp_name: '4K Remote Desktop (AIDesk)', f_rdp_desc: 'бесплатный безлимитный мульти-OS 4K рабочий стол и стена из 4 экранов с браузера и телефона',
     f_clouddocs_name: 'Cloud Docs и ONLYOFFICE', f_clouddocs_desc: 'совместные спеки, runbooks и Skills; вставка в чат через & и автоматизация DocBuilder',
     f_collab_name: 'Совместная работа в реальном времени', f_collab_desc: 'совместная работа на узлах, в сессиях и Cloud Docs с ролями viewer/participant и отзывом в один клик',
     f_computer_name: 'Computer Use и браузер', f_computer_desc: 'интеграция <a href="https://github.com/iFurySt/open-codex-computer-use">Open Computer Use</a> (Leo, MIT) и собственный CDP-браузер',
@@ -2104,9 +2296,10 @@ const I18N = {
     watch_badge: 'iPhone · iPad · Apple Watch',
     watch_download: 'Приложение для Watch показывает список сессий, счётчики непрочитанного и быстрые ответы.',
     dl_android_label: 'Android (последняя версия · R2 CDN)', dl_android_fcm: 'APK (С Google)', dl_android_nofcm: 'APK (Без Google)',
-    dl_desktop_label: 'Установщики для ПК (последняя версия · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
+    dl_desktop_label: 'Установщики для ПК (Рекомендуется · встроенные Daemon и узлы · без npm · R2 CDN)', dl_desktop_mac: 'macOS Apple Silicon (.pkg)', dl_desktop_mac_intel: 'macOS Intel (.pkg)', dl_desktop_win: 'Windows (.exe)', dl_desktop_deb: 'Linux (.deb)', dl_desktop_sh: 'Linux (.sh)',
     dl_archive_note: 'Актуальные релизы раздаются через R2 CDN. Старые версии доступны в <a href="https://github.com/im4codes/imcodes/releases" target="_blank" rel="noopener">GitHub Releases</a>.',
     h_install: 'установка',
+    install_cli_note: 'Для headless-серверов, WSL или установки через CLI (встроенный R2 CDN + ускорение зеркал; установщики для ПК выше уже содержат Daemon, управляемые узлы и 4K Remote Desktop без Node/npm; резервный вариант: <code>npm install -g imcodes</code>).',
     h_quick: 'быстрый старт',
     qs_1: 'Используйте <a href="https://app.im.codes">app.im.codes</a> или разверните свой сервер',
     qs_2: 'Выполните <code>imcodes bind https://app.im.codes/bind/&lt;key&gt;</code>',
@@ -2169,6 +2362,171 @@ function syncScrollPadding() {
   document.documentElement.style.setProperty('--topbar-h', h + 'px');
 }
 
+const PLATFORM_I18N = {
+  en: {
+    rec_badge: 'Recommended',
+    cta_win: 'Download for Windows (.exe)',
+    cta_mac_arm: 'Download for macOS (Apple Silicon)',
+    cta_mac_intel: 'Download for macOS (Intel)',
+    cta_mac: 'Download for macOS (.pkg)',
+    cta_linux_deb: 'Download for Linux (.deb)',
+    cta_linux: 'Download for Linux (.deb / .sh)',
+    note_mac: 'Apple Silicon (.pkg) recommended · Intel (.pkg) also available in Download section · Built-in Daemon & Controlled Nodes, no npm required.',
+    note_mobile: 'Mobile browser detected — open Download section for Desktop installers (placed first), iOS / Watch & Android APK.'
+  },
+  'zh-CN': {
+    rec_badge: '推荐',
+    cta_win: '下载 Windows 桌面版 (.exe)',
+    cta_mac_arm: '下载 macOS 版 (Apple Silicon)',
+    cta_mac_intel: '下载 macOS 版 (Intel)',
+    cta_mac: '下载 macOS 桌面版 (.pkg)',
+    cta_linux_deb: '下载 Linux 桌面版 (.deb)',
+    cta_linux: '下载 Linux 桌面版 (.deb / .sh)',
+    note_mac: '推荐 macOS Apple Silicon (.pkg)，下方下载区同时提供 Intel (.pkg) · 内置 Daemon 与受控节点，免装 npm。',
+    note_mobile: '检测到移动端浏览器 —— 点击进入下载区（桌面端安装包已置顶，下方另含 iOS / Watch 与 Android APK）。'
+  },
+  'zh-TW': {
+    rec_badge: '推薦',
+    cta_win: '下載 Windows 桌面版 (.exe)',
+    cta_mac_arm: '下載 macOS 版 (Apple Silicon)',
+    cta_mac_intel: '下載 macOS 版 (Intel)',
+    cta_mac: '下載 macOS 桌面版 (.pkg)',
+    cta_linux_deb: '下載 Linux 桌面版 (.deb)',
+    cta_linux: '下載 Linux 桌面版 (.deb / .sh)',
+    note_mac: '推薦 macOS Apple Silicon (.pkg)，下方下載區亦提供 Intel (.pkg) · 內建 Daemon 與受控節點，免裝 npm。',
+    note_mobile: '偵測到行動裝置瀏覽器 —— 點擊前往下載區（桌面端安裝包已置頂，下方另含 iOS / Watch 與 Android APK）。'
+  },
+  ja: {
+    rec_badge: '推奨',
+    cta_win: 'Windows 版をダウンロード (.exe)',
+    cta_mac_arm: 'macOS 版をダウンロード (Apple Silicon)',
+    cta_mac_intel: 'macOS 版をダウンロード (Intel)',
+    cta_mac: 'macOS 版をダウンロード (.pkg)',
+    cta_linux_deb: 'Linux 版をダウンロード (.deb)',
+    cta_linux: 'Linux 版をダウンロード (.deb / .sh)',
+    note_mac: 'Apple Silicon (.pkg) を推奨 · 下部ダウンロード欄に Intel (.pkg) も用意 · Daemon と制御ノード内蔵、npm 不要。',
+    note_mobile: 'モバイル端末を検出 —— ダウンロード欄へ移動します（デスクトップ版を最上段に配置、iOS / Watch / Android APK も掲載）。'
+  },
+  ko: {
+    rec_badge: '권장',
+    cta_win: 'Windows용 다운로드 (.exe)',
+    cta_mac_arm: 'macOS용 다운로드 (Apple Silicon)',
+    cta_mac_intel: 'macOS용 다운로드 (Intel)',
+    cta_mac: 'macOS용 다운로드 (.pkg)',
+    cta_linux_deb: 'Linux용 다운로드 (.deb)',
+    cta_linux: 'Linux용 다운로드 (.deb / .sh)',
+    note_mac: 'Apple Silicon (.pkg) 권장 · 아래 다운로드 섹션에서 Intel (.pkg)도 제공 · Daemon/제어 노드 내장, npm 불필요.',
+    note_mobile: '모바일 브라우저 감지됨 —— 다운로드 섹션으로 이동합니다(데스크톱 설치 파일 최상단, iOS / Watch / Android APK 포함).'
+  },
+  es: {
+    rec_badge: 'Recomendado',
+    cta_win: 'Descargar para Windows (.exe)',
+    cta_mac_arm: 'Descargar para macOS (Apple Silicon)',
+    cta_mac_intel: 'Descargar para macOS (Intel)',
+    cta_mac: 'Descargar para macOS (.pkg)',
+    cta_linux_deb: 'Descargar para Linux (.deb)',
+    cta_linux: 'Descargar para Linux (.deb / .sh)',
+    note_mac: 'Se recomienda Apple Silicon (.pkg) · Intel (.pkg) también disponible en Descargas · Daemon y Nodos integrados, sin npm.',
+    note_mobile: 'Navegador móvil detectado — abre Descargas para ver primero los instaladores de escritorio, además de iOS / Watch y APK.'
+  },
+  ru: {
+    rec_badge: 'Рекомендуется',
+    cta_win: 'Скачать для Windows (.exe)',
+    cta_mac_arm: 'Скачать для macOS (Apple Silicon)',
+    cta_mac_intel: 'Скачать для macOS (Intel)',
+    cta_mac: 'Скачать для macOS (.pkg)',
+    cta_linux_deb: 'Скачать для Linux (.deb)',
+    cta_linux: 'Скачать для Linux (.deb / .sh)',
+    note_mac: 'Рекомендуется Apple Silicon (.pkg) · Intel (.pkg) также в разделе загрузок · Встроенные Daemon и узлы, без npm.',
+    note_mobile: 'Обнаружен мобильный браузер — откройте раздел загрузок (установщики ПК сверху, ниже iOS / Watch и APK).'
+  }
+};
+
+let detectedArchOverride = '';
+
+function detectDesktopPlatform(navOverride) {
+  const nav = navOverride || (typeof navigator !== 'undefined' ? navigator : {});
+  const ua = String(nav.userAgent || '');
+  const plat = String(nav.platform || '');
+  const uaDataPlat = String((nav.userAgentData && nav.userAgentData.platform) || '');
+  const touchPoints = Number(nav.maxTouchPoints || 0);
+  const archHint = String(detectedArchOverride || '');
+
+  const isMobile = /iPhone|iPad|iPod|Android|Mobile|Windows Phone/i.test(ua) ||
+    ((/Mac/i.test(plat) || /Macintosh/i.test(ua)) && touchPoints > 1);
+  if (isMobile) {
+    return { kind: 'mobile', href: '#download', highlightBtn: null };
+  }
+
+  const platJoined = (uaDataPlat + ' ' + plat + ' ' + ua).toLowerCase();
+  if (/windows|\bwin32\b|\bwin64\b/.test(platJoined)) {
+    return { kind: 'win', href: '/api/downloads/latest/desktop-win', highlightBtn: 'win' };
+  }
+  if (/macos|macintosh|mac os x|macintel|macppc|mac68k/.test(platJoined)) {
+    if (archHint === 'arm' || /arm64|aarch64|apple silicon/.test(ua.toLowerCase())) {
+      return { kind: 'mac-arm64', href: '/api/downloads/latest/desktop-mac', highlightBtn: 'mac-arm64' };
+    }
+    if (archHint === 'x86') {
+      return { kind: 'mac-intel', href: '/api/downloads/latest/desktop-mac-intel', highlightBtn: 'mac-intel' };
+    }
+    return { kind: 'mac', href: '#download', highlightBtn: 'mac-arm64' };
+  }
+  if (/linux|x11/.test(platJoined)) {
+    if (/ubuntu|debian|mint|pop!_os|kali|elementary/i.test(ua)) {
+      return { kind: 'linux-deb', href: '/api/downloads/latest/desktop-linux-deb', highlightBtn: 'linux-deb' };
+    }
+    return { kind: 'linux', href: '#download', highlightBtn: 'linux-deb' };
+  }
+  return { kind: 'unknown', href: '#download', highlightBtn: null };
+}
+
+function applyPlatformRecommendation(navOverride) {
+  const info = detectDesktopPlatform(navOverride);
+  const pdict = PLATFORM_I18N[currentLang] || PLATFORM_I18N.en;
+  const dict = currentLang === 'en' ? _enSnap : (I18N[currentLang] || {});
+  const cta = document.getElementById('hero-primary-cta');
+  const note = document.getElementById('hero-os-note');
+
+  if (cta) {
+    cta.setAttribute('href', info.href);
+    const labelMap = {
+      'win': pdict.cta_win,
+      'mac-arm64': pdict.cta_mac_arm,
+      'mac-intel': pdict.cta_mac_intel,
+      'mac': pdict.cta_mac,
+      'linux-deb': pdict.cta_linux_deb,
+      'linux': pdict.cta_linux
+    };
+    cta.textContent = labelMap[info.kind] || dict.cta_download || _enSnap.cta_download;
+  }
+  if (note) {
+    if (info.kind === 'mac') {
+      note.textContent = pdict.note_mac;
+    } else if (info.kind === 'mobile') {
+      note.textContent = pdict.note_mobile;
+    } else {
+      const baseNote = dict.hero_desktop_note || _enSnap.hero_desktop_note;
+      if (baseNote != null) note.innerHTML = baseNote;
+    }
+  }
+
+  document.querySelectorAll('.dl-btn[data-platform-btn]').forEach(btn => {
+    btn.classList.remove('recommended');
+    btn.querySelectorAll('.dl-rec-badge').forEach(b => b.remove());
+  });
+  if (info.highlightBtn) {
+    const targetBtn = document.querySelector('.dl-btn[data-platform-btn="' + info.highlightBtn + '"]');
+    if (targetBtn) {
+      targetBtn.classList.add('recommended');
+      const badge = document.createElement('span');
+      badge.className = 'dl-rec-badge';
+      badge.textContent = pdict.rec_badge;
+      targetBtn.appendChild(badge);
+    }
+  }
+  return info;
+}
+
 function applyLang() {
   const dict = currentLang === 'en' ? _enSnap : (I18N[currentLang] || {});
   document.querySelectorAll('[data-i18n]').forEach(el => {
@@ -2186,8 +2544,20 @@ function applyLang() {
   } else if (_enTitle) {
     document.title = _enTitle;
   }
+  applyPlatformRecommendation();
   syncScrollPadding();
 }
+
+window.__IMCODES_LANDING__ = {
+  I18N,
+  PLATFORM_I18N,
+  SUPPORTED,
+  detectDesktopPlatform,
+  applyPlatformRecommendation,
+  setLang,
+  applyLang,
+  setDetectedArchForTest(arch) { detectedArchOverride = String(arch || ''); }
+};
 
 const topbarEl = document.querySelector('.topbar-wrap');
 if (topbarEl && typeof ResizeObserver !== 'undefined') {
@@ -2210,6 +2580,15 @@ function copy(el) {
 }
 
 applyLang();
+
+if (typeof navigator !== 'undefined' && navigator.userAgentData && typeof navigator.userAgentData.getHighEntropyValues === 'function') {
+  navigator.userAgentData.getHighEntropyValues(['architecture']).then(vals => {
+    if (vals && vals.architecture) {
+      detectedArchOverride = String(vals.architecture).toLowerCase();
+      applyPlatformRecommendation();
+    }
+  }).catch(() => {});
+}
 
 // Lightbox — 23 images (Desktop 7 + iPad 2 + iPhone Duo 2 + Mobile 9 + Watch 3)
 const LB_IMAGES = [

@@ -1,0 +1,346 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { JSDOM } from 'jsdom';
+import { describe, expect, it } from 'vitest';
+
+const LANDING_DIR = resolve(__dirname, '../../landing');
+const LANDING_HTML_PATH = resolve(LANDING_DIR, 'index.html');
+const landingHtml = readFileSync(LANDING_HTML_PATH, 'utf8');
+
+interface MockNavOptions {
+  userAgent: string;
+  platform?: string;
+  language?: string;
+  maxTouchPoints?: number;
+  userAgentData?: {
+    platform?: string;
+    getHighEntropyValues?: (hints: string[]) => Promise<{ architecture?: string }>;
+  };
+}
+
+function bootLanding(nav: MockNavOptions) {
+  const dom = new JSDOM(landingHtml, {
+    url: 'https://im.codes/',
+    runScripts: 'dangerously',
+    beforeParse(win) {
+      Object.defineProperty(win.navigator, 'userAgent', {
+        value: nav.userAgent,
+        configurable: true,
+      });
+      if (nav.platform !== undefined) {
+        Object.defineProperty(win.navigator, 'platform', {
+          value: nav.platform,
+          configurable: true,
+        });
+      }
+      Object.defineProperty(win.navigator, 'language', {
+        value: nav.language ?? 'en-US',
+        configurable: true,
+      });
+      Object.defineProperty(win.navigator, 'maxTouchPoints', {
+        value: nav.maxTouchPoints ?? 0,
+        configurable: true,
+      });
+      if (nav.userAgentData !== undefined) {
+        Object.defineProperty(win.navigator, 'userAgentData', {
+          value: nav.userAgentData,
+          configurable: true,
+        });
+      }
+    },
+  });
+  return dom;
+}
+
+describe('landing/index.html Liquid Glass UI, AIDesk 4K positioning & desktop-first downloads', () => {
+  it('uses Apple Liquid Glass tokens, capsule CTAs, mobile 375px safety, and leads with IM.codes + AIDesk 4K Remote Desktop', () => {
+    expect(landingHtml).toContain('--nd-bg: #080b10;');
+    expect(landingHtml).toContain('--nd-glass:');
+    expect(landingHtml).toContain('--nd-glass-strong:');
+    expect(landingHtml).toContain('--nd-glass-edge:');
+    expect(landingHtml).toContain('background: #dce2e8;');
+    expect(landingHtml).toContain('border-radius: 999px;');
+    expect(landingHtml).toContain('overflow-x: clip;');
+    expect(landingHtml).toMatch(/@media\s*\(max-width:\s*640px\)[\s\S]*grid-template-columns:\s*1fr/);
+
+    // Zero third-party remote-desktop competitor names leaked
+    const forbiddenNames = [
+      'anydesk',
+      'teamviewer',
+      'todesk',
+      'sunlogin',
+      'oray',
+      'rustdesk',
+      'parsec',
+      'splashtop',
+    ];
+    const lowerHtml = landingHtml.toLowerCase();
+    for (const name of forbiddenNames) {
+      expect(lowerHtml).not.toContain(name);
+    }
+
+    const dom = bootLanding({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+      platform: 'Linux x86_64',
+    });
+    const doc = dom.window.document;
+
+    // Hero emphasizes IM.codes + AIDesk / AIDesk.to + free 4K Remote Desktop
+    const heroText = doc.querySelector('.hero')?.textContent ?? '';
+    expect(heroText).toContain('IM.codes');
+    expect(heroText).toContain('AIDesk');
+    expect(heroText).toContain('AIDesk.to');
+    expect(heroText).toContain('4K');
+
+    // Pillar 1 (featured) is Free AI-Controlled 4K Remote Desktop; Task Pairs placed after Remote Desktop, Nodes, and Cloud Docs
+    const pillars = Array.from(doc.querySelectorAll('#pillars .pillar-card'));
+    expect(pillars.length).toBe(5);
+    expect(pillars[0].classList.contains('featured')).toBe(true);
+    expect(pillars[0].textContent).toContain('4K Remote Desktop');
+    expect(pillars[0].textContent).toContain('AIDesk');
+    expect(pillars[1].textContent).toContain('Controlled Nodes');
+    expect(pillars[2].textContent).toContain('Cloud Docs');
+    expect(pillars[3].textContent).toContain('Task Pairs');
+
+    dom.window.close();
+  });
+
+  it('places Desktop installers first in #download and preserves all download routes, 23 screenshots, BSL 1.1 & CLI fallbacks', () => {
+    const dom = bootLanding({
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+      platform: 'Linux x86_64',
+    });
+    const doc = dom.window.document;
+
+    const heroPrimary = doc.querySelector('.hero-ctas a.cta-btn.primary');
+    expect(heroPrimary?.id).toBe('hero-primary-cta');
+
+    const downloadPanel = doc.querySelector('#download .panel');
+    expect(downloadPanel).toBeTruthy();
+
+    const groups = Array.from(downloadPanel!.querySelectorAll('.dl-group'));
+    expect(groups.length).toBe(2);
+    expect(groups[0].getAttribute('data-dl-group')).toBe('desktop');
+    expect(groups[1].getAttribute('data-dl-group')).toBe('android');
+
+    const panelHtml = downloadPanel!.innerHTML;
+    expect(panelHtml.indexOf('data-dl-group="desktop"')).toBeLessThan(
+      panelHtml.indexOf('apps.apple.com/us/app/im-codes/id6761014424'),
+    );
+    expect(panelHtml.indexOf('apps.apple.com/us/app/im-codes/id6761014424')).toBeLessThan(
+      panelHtml.indexOf('data-dl-group="android"'),
+    );
+
+    const expectedRoutes = [
+      '/api/downloads/latest/desktop-mac',
+      '/api/downloads/latest/desktop-mac-intel',
+      '/api/downloads/latest/desktop-win',
+      '/api/downloads/latest/desktop-linux-deb',
+      '/api/downloads/latest/desktop-linux-sh',
+      '/api/downloads/latest/android-with-fcm',
+      '/api/downloads/latest/android-without-fcm',
+    ];
+    for (const route of expectedRoutes) {
+      expect(doc.querySelector(`#download a[href="${route}"]`)).toBeTruthy();
+    }
+    expect(doc.querySelector('#download a[href="https://github.com/im4codes/imcodes/releases"]')).toBeTruthy();
+
+    // All 23 screenshots present in #screenshots with matching openLightbox(0..22) & existing files on disk
+    const shotCards = Array.from(doc.querySelectorAll('#screenshots .shot-card'));
+    expect(shotCards.length).toBe(23);
+    const seenIndices = new Set<number>();
+    for (const card of shotCards) {
+      const img = card.querySelector('img');
+      const src = img?.getAttribute('src') ?? '';
+      expect(existsSync(resolve(LANDING_DIR, src)), `missing screenshot file ${src}`).toBe(true);
+      const onclick = card.getAttribute('onclick') ?? '';
+      const m = onclick.match(/openLightbox\((\d+)\)/);
+      expect(m).toBeTruthy();
+      seenIndices.add(Number(m![1]));
+    }
+    expect(seenIndices.size).toBe(23);
+    for (let i = 0; i < 23; i++) {
+      expect(seenIndices.has(i)).toBe(true);
+    }
+
+    // BSL 1.1 & CLI install / npm fallback remain documented
+    expect(doc.querySelector('#license-info')?.textContent).toContain('Business Source License 1.1 / BSL 1.1');
+    const installSection = doc.querySelector('#install')?.textContent ?? '';
+    expect(installSection).toContain('https://im.codes/install.sh');
+    expect(installSection).toContain('https://im.codes/install.ps1');
+    expect(installSection).toContain('npm install -g imcodes');
+
+    const selfhostSection = doc.querySelector('#selfhost')?.textContent ?? '';
+    expect(selfhostSection).toContain('npm install -g imcodes');
+
+    dom.window.close();
+  });
+
+  it('has complete 7-language parity for all [data-i18n] keys and PLATFORM_I18N keys', () => {
+    const dom = bootLanding({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      platform: 'Win32',
+    });
+    const api = (dom.window as unknown as {
+      __IMCODES_LANDING__: {
+        I18N: Record<string, Record<string, string>>;
+        PLATFORM_I18N: Record<string, Record<string, string>>;
+        SUPPORTED: string[];
+      };
+    }).__IMCODES_LANDING__;
+
+    expect(api.SUPPORTED).toEqual(['en', 'zh-CN', 'zh-TW', 'ja', 'ko', 'es', 'ru']);
+
+    const domKeys = Array.from(dom.window.document.querySelectorAll('[data-i18n]')).map((el) =>
+      el.getAttribute('data-i18n')!,
+    );
+    const uniqueDomKeys = Array.from(new Set(domKeys));
+
+    for (const lang of api.SUPPORTED.filter((l) => l !== 'en')) {
+      const dict = api.I18N[lang];
+      expect(dict, `missing I18N dictionary for ${lang}`).toBeTruthy();
+      expect(dict.page_title).toBeTruthy();
+      for (const key of uniqueDomKeys) {
+        expect(dict[key], `missing I18N["${lang}"]["${key}"]`).toBeTruthy();
+      }
+    }
+
+    const platformKeys = Object.keys(api.PLATFORM_I18N.en);
+    for (const lang of api.SUPPORTED) {
+      const pdict = api.PLATFORM_I18N[lang];
+      expect(pdict, `missing PLATFORM_I18N["${lang}"]`).toBeTruthy();
+      for (const key of platformKeys) {
+        expect(pdict[key], `missing PLATFORM_I18N["${lang}"]["${key}"]`).toBeTruthy();
+      }
+    }
+
+    dom.window.close();
+  });
+
+  it('targets Windows .exe installer and highlights Windows button on Windows UA', () => {
+    const dom = bootLanding({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36',
+      platform: 'Win32',
+    });
+    const doc = dom.window.document;
+    const cta = doc.getElementById('hero-primary-cta')!;
+    expect(cta.getAttribute('href')).toBe('/api/downloads/latest/desktop-win');
+    expect(cta.textContent).toContain('Windows (.exe)');
+
+    const winBtn = doc.querySelector('[data-platform-btn="win"]')!;
+    expect(winBtn.classList.contains('recommended')).toBe(true);
+    expect(winBtn.querySelector('.dl-rec-badge')?.textContent).toBe('Recommended');
+
+    dom.window.close();
+  });
+
+  it('handles Safari/Intel macOS safely via #download and upgrades via userAgentData architecture', async () => {
+    const dom = bootLanding({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
+      platform: 'MacIntel',
+      userAgentData: {
+        platform: 'macOS',
+        getHighEntropyValues: async () => ({ architecture: 'arm' }),
+      },
+    });
+    const doc = dom.window.document;
+    const cta = doc.getElementById('hero-primary-cta')!;
+
+    expect(cta.getAttribute('href')).toBe('#download');
+    expect(doc.querySelector('[data-platform-btn="mac-arm64"]')?.classList.contains('recommended')).toBe(true);
+
+    await new Promise((r) => setTimeout(r, 0));
+    expect(cta.getAttribute('href')).toBe('/api/downloads/latest/desktop-mac');
+    expect(cta.textContent).toContain('Apple Silicon');
+
+    dom.window.close();
+  });
+
+  it('handles macOS x86 architecture hint and Linux Debian vs generic UAs', () => {
+    const macIntelDom = bootLanding({
+      userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+      platform: 'MacIntel',
+    });
+    const api = (macIntelDom.window as unknown as {
+      __IMCODES_LANDING__: {
+        setDetectedArchForTest: (arch: string) => void;
+        applyPlatformRecommendation: () => void;
+      };
+    }).__IMCODES_LANDING__;
+    api.setDetectedArchForTest('x86');
+    api.applyPlatformRecommendation();
+    expect(macIntelDom.window.document.getElementById('hero-primary-cta')?.getAttribute('href')).toBe(
+      '/api/downloads/latest/desktop-mac-intel',
+    );
+    expect(
+      macIntelDom.window.document.querySelector('[data-platform-btn="mac-intel"]')?.classList.contains('recommended'),
+    ).toBe(true);
+    macIntelDom.window.close();
+
+    const ubuntuDom = bootLanding({
+      userAgent: 'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0',
+      platform: 'Linux x86_64',
+    });
+    expect(ubuntuDom.window.document.getElementById('hero-primary-cta')?.getAttribute('href')).toBe(
+      '/api/downloads/latest/desktop-linux-deb',
+    );
+    expect(
+      ubuntuDom.window.document.querySelector('[data-platform-btn="linux-deb"]')?.classList.contains('recommended'),
+    ).toBe(true);
+    ubuntuDom.window.close();
+  });
+
+  it('never points Hero CTA to desktop binaries on iOS, Android, or iPadOS touch browsers', () => {
+    const mobileCases: MockNavOptions[] = [
+      {
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+        platform: 'iPhone',
+      },
+      {
+        userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36',
+        platform: 'Linux armv8l',
+      },
+      {
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15',
+        platform: 'MacIntel',
+        maxTouchPoints: 5,
+      },
+    ];
+
+    for (const mobile of mobileCases) {
+      const dom = bootLanding(mobile);
+      const doc = dom.window.document;
+      const cta = doc.getElementById('hero-primary-cta')!;
+      expect(cta.getAttribute('href')).toBe('#download');
+      expect(doc.querySelector('.dl-btn.recommended')).toBeNull();
+      dom.window.close();
+    }
+  });
+
+  it('preserves detected OS link & translated badge across all 7 languages via setLang()', () => {
+    const dom = bootLanding({
+      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0',
+      platform: 'Win32',
+    });
+    const win = dom.window as unknown as Window & {
+      __IMCODES_LANDING__: {
+        SUPPORTED: string[];
+        PLATFORM_I18N: Record<string, Record<string, string>>;
+        setLang: (lang: string) => void;
+      };
+    };
+
+    for (const lang of win.__IMCODES_LANDING__.SUPPORTED) {
+      win.__IMCODES_LANDING__.setLang(lang);
+      const doc = dom.window.document;
+      const cta = doc.getElementById('hero-primary-cta')!;
+      expect(cta.getAttribute('href')).toBe('/api/downloads/latest/desktop-win');
+      expect(cta.textContent).toBe(win.__IMCODES_LANDING__.PLATFORM_I18N[lang].cta_win);
+      expect(doc.querySelector('[data-platform-btn="win"] .dl-rec-badge')?.textContent).toBe(
+        win.__IMCODES_LANDING__.PLATFORM_I18N[lang].rec_badge,
+      );
+    }
+
+    dom.window.close();
+  });
+});
