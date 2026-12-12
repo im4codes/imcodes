@@ -3682,6 +3682,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let coord = UpgradeCoordinator::new(cfg, Arc::new(Mutex::new(cred)), Arc::new(BusyBridge));
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -3751,6 +3752,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let coord = UpgradeCoordinator::new(
             cfg.clone(),
@@ -3904,6 +3906,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let coord = UpgradeCoordinator::new(
             cfg,
@@ -4009,6 +4012,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let coord = UpgradeCoordinator::new(cfg, Arc::new(Mutex::new(cred)), bridge.clone());
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
@@ -4133,6 +4137,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         }
     }
 

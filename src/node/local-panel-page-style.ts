@@ -111,6 +111,15 @@ h1,h2,h3{margin:0}
 .setup-note{margin:0;font-size:12px;color:var(--muted)}
 .setup-step{margin:0;font-size:12px;font-weight:600;color:var(--brand)}
 .setup-manual{border-top:1px solid var(--line);padding-top:14px;display:flex;flex-direction:column;gap:12px}
+.setup-qr{border-top:1px solid var(--line);padding-top:14px;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.setup-qr-meta{display:flex;flex-direction:column;gap:4px;min-width:180px;flex:1}
+.setup-anon{border-top:1px solid var(--line);padding-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.qr-box{width:184px;height:184px;padding:8px;border-radius:10px;background:#ffffff;color:#0f1a2b;border:1px solid var(--line);display:inline-flex;align-items:center;justify-content:center;flex:none}
+.qr-box svg{width:168px;height:168px;display:block}
+.claim-card{padding:14px 16px;display:flex;flex-direction:column;gap:10px;flex:none}
+.claim-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.claim-head h2{font-size:14px}
+.claim-body{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 input[type=url],input[type=password],input[type=text]{background:var(--surface);border:1px solid var(--line);border-radius:8px;padding:7px 10px;min-height:34px;width:100%;font:inherit;color:var(--text)}
 input[type=url]:hover,input[type=password]:hover,input[type=text]:hover{border-color:var(--muted)}
 .local-pw{padding:14px 16px;display:flex;flex-direction:column;gap:10px;flex:none}

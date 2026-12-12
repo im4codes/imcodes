@@ -34,8 +34,18 @@ import { renderLocalPanelPage } from './local-panel-page.js';
 import { localPanelText, type LocalPanelStringKey } from '../../shared/local-panel-strings.js';
 import { isUiLocale, resolveUiLocale, type UiLocale } from '../../shared/ui-locale.js';
 import {
+  LOCAL_QR_PANEL_STATUS,
+  QR_AUTH_MODE,
+  QR_AUTH_STATUS,
+  type RemoteDesktopLocalQrState,
+} from '../../shared/anonymous-qr-auth.js';
+import { encodeQrSvgGeometry } from '../../shared/qr-code.js';
+import {
   allowedEnrollmentServerOrigin,
+  createQrAuthSession,
   EnrollDirectUnsupportedError,
+  exchangeQrAuthSession,
+  pollQrAuthSession,
   type ControlledNodeCredential,
 } from './enrollment.js';
 import { validateBindUrl } from './local-daemon-control.js';
@@ -55,10 +65,15 @@ export interface RemoteDesktopLocalPanelSetupOptions {
     apiKey: string,
     onStep: (step: DesktopSetupStep) => void,
   ) => Promise<ControlledNodeCredential>;
+  enrollAnonymous?: (
+    relayOrigin: string,
+    onStep: (step: DesktopSetupStep) => void,
+  ) => Promise<ControlledNodeCredential>;
   onSetupComplete: (credential: ControlledNodeCredential) => Promise<void> | void;
   fetchFn?: typeof fetch;
   now?: () => number;
   stateTtlMs?: number;
+  qrPollIntervalMs?: number;
 }
 
 export interface RemoteDesktopLocalPanelRuntimeOptions {
@@ -94,6 +109,8 @@ export interface RemoteDesktopLocalPanelRuntimeOptions {
     payload?: { bindUrl?: unknown; serverName?: unknown },
   ): Promise<{ ok: boolean; statusCode?: number; error?: string }>;
   daemonLogs?(): Promise<RemoteDesktopLocalDaemonLogs> | RemoteDesktopLocalDaemonLogs;
+  startQrClaim?(): Promise<RemoteDesktopLocalQrState>;
+  cancelQrClaim?(): Promise<RemoteDesktopLocalQrState>;
 }
 
 export interface RemoteDesktopLocalPanelOptions extends RemoteDesktopLocalPanelRuntimeOptions {
@@ -289,6 +306,22 @@ export async function startRemoteDesktopLocalPanel(
       }
     : null;
   let pendingBrowserAuth: { state: string; relayOrigin: string; locale: UiLocale; expiresAt: number } | null = null;
+  let pendingQrLogin: {
+    sessionId: string;
+    pollSecret: string;
+    relayOrigin: string;
+    timer: ReturnType<typeof setTimeout> | null;
+    cancelled: boolean;
+  } | null = null;
+  const clearPendingQrLogin = (): void => {
+    if (!pendingQrLogin) return;
+    pendingQrLogin.cancelled = true;
+    if (pendingQrLogin.timer) {
+      clearTimeout(pendingQrLogin.timer);
+      pendingQrLogin.timer = null;
+    }
+    pendingQrLogin = null;
+  };
   let lastBrowserAuthLocale: UiLocale | undefined;
   let expectedHost = `${host}:${port}`;
   let origin = `http://${expectedHost}`;
@@ -330,7 +363,7 @@ export async function startRemoteDesktopLocalPanel(
       }
       await activeSetup.onSetupComplete(credential);
       if (setupStatus) {
-        setupStatus = { ...setupStatus, setupRequired: false, step: 'completed', browserAuthPending: false, error: null };
+        setupStatus = { ...setupStatus, setupRequired: false, step: 'completed', browserAuthPending: false, qrLogin: null, error: null };
       }
     });
     setupMutation = run.catch(() => {});
@@ -339,6 +372,106 @@ export async function startRemoteDesktopLocalPanel(
     } finally {
       setupInFlight = false;
     }
+  };
+  const runAnonymousSetup = async (relayOrigin: string): Promise<void> => {
+    if (!activeSetup) throw new Error('setup_not_active');
+    if (!activeSetup.enrollAnonymous) throw new Error('anonymous_setup_not_supported');
+    if (setupInFlight) throw new Error('setup_in_flight');
+    setupInFlight = true;
+    const run = setupMutation.then(async () => {
+      if (!activeSetup || !activeSetup.enrollAnonymous || !setupStatus) throw new Error('setup_not_active');
+      setupStatus = {
+        ...setupStatus,
+        step: 'anonymous_enrolling',
+        relayUrl: relayOrigin,
+        browserAuthPending: false,
+        qrLogin: null,
+        error: null,
+      };
+      const credential = await activeSetup.enrollAnonymous(relayOrigin, (step) => {
+        if (setupStatus) {
+          setupStatus = { ...setupStatus, step, relayUrl: relayOrigin, browserAuthPending: false, qrLogin: null, error: null };
+        }
+      });
+      if (setupStatus) {
+        setupStatus = { ...setupStatus, step: 'starting_runtime', error: null };
+      }
+      await activeSetup.onSetupComplete(credential);
+      if (setupStatus) {
+        setupStatus = { ...setupStatus, setupRequired: false, step: 'completed', browserAuthPending: false, qrLogin: null, error: null };
+      }
+    });
+    setupMutation = run.catch(() => {});
+    try {
+      await run;
+    } finally {
+      setupInFlight = false;
+    }
+  };
+  const scheduleSetupQrPoll = (sessionState: NonNullable<typeof pendingQrLogin>): void => {
+    const interval = activeSetup?.qrPollIntervalMs ?? 2000;
+    sessionState.timer = setTimeout(async () => {
+      if (sessionState.cancelled || pendingQrLogin !== sessionState || !activeSetup || !setupStatus?.setupRequired) {
+        return;
+      }
+      try {
+        const poll = await pollQrAuthSession({
+          serverUrl: sessionState.relayOrigin,
+          sessionId: sessionState.sessionId,
+          pollSecret: sessionState.pollSecret,
+          fetchFn: activeSetup.fetchFn,
+        });
+        if (sessionState.cancelled || pendingQrLogin !== sessionState) return;
+        if (poll.status === QR_AUTH_STATUS.PENDING) {
+          scheduleSetupQrPoll(sessionState);
+          return;
+        }
+        if (poll.status === QR_AUTH_STATUS.CONFIRMED && poll.loginExchangeCode) {
+          if (setupStatus) {
+            setupStatus = {
+              ...setupStatus,
+              step: 'exchanging_nonce',
+              qrLogin: { status: LOCAL_QR_PANEL_STATUS.CONFIRMED },
+              error: null,
+            };
+          }
+          const exchanged = await exchangeQrAuthSession({
+            serverUrl: sessionState.relayOrigin,
+            sessionId: sessionState.sessionId,
+            pollSecret: sessionState.pollSecret,
+            loginExchangeCode: poll.loginExchangeCode,
+            fetchFn: activeSetup.fetchFn,
+          });
+          if (sessionState.cancelled || pendingQrLogin !== sessionState) return;
+          clearPendingQrLogin();
+          await runChainedSetup(sessionState.relayOrigin, exchanged.apiKey);
+          return;
+        }
+        clearPendingQrLogin();
+        if (setupStatus && setupStatus.setupRequired) {
+          setupStatus = {
+            ...setupStatus,
+            qrLogin: {
+              status: poll.status === QR_AUTH_STATUS.CANCELLED
+                ? LOCAL_QR_PANEL_STATUS.CANCELLED
+                : LOCAL_QR_PANEL_STATUS.EXPIRED,
+            },
+          };
+        }
+      } catch (err) {
+        if (sessionState.cancelled || pendingQrLogin !== sessionState) return;
+        clearPendingQrLogin();
+        if (setupStatus && setupStatus.setupRequired) {
+          setupStatus = {
+            ...setupStatus,
+            qrLogin: {
+              status: LOCAL_QR_PANEL_STATUS.ERROR,
+              error: mapSetupErrorCode(err),
+            },
+          };
+        }
+      }
+    }, interval);
   };
   const server: Server = createServer(async (request, response) => {
     if (request.headers.host !== expectedHost) return reply(response, 421, 'misdirected');
@@ -594,6 +727,7 @@ export async function startRemoteDesktopLocalPanel(
             return reply(response, 400, JSON.stringify({ ok: false, error: 'setup_relay_invalid' }), 'application/json; charset=utf-8');
           }
           pendingBrowserAuth = null;
+          clearPendingQrLogin();
           try {
             await runChainedSetup(relayOrigin, parsedBind.apiKey);
           } catch (err) {
@@ -601,6 +735,112 @@ export async function startRemoteDesktopLocalPanel(
             setupStatus = { ...setupStatus, step: 'failed', browserAuthPending: false, error: errorCode };
             return reply(response, 502, JSON.stringify({ ok: false, error: errorCode }), 'application/json; charset=utf-8');
           }
+        } else if (action === DESKTOP_SETUP_LOCAL_ACTION.START_QR_LOGIN) {
+          if (!activeSetup || !setupStatus || !setupStatus.setupRequired) {
+            return reply(response, 409, 'setup_not_active');
+          }
+          const rawRelayUrl = typeof body?.relayUrl === 'string' && body.relayUrl.trim()
+            ? body.relayUrl.trim()
+            : setupStatus.prefilledRelayUrl;
+          let relayOrigin: string;
+          try {
+            relayOrigin = allowedEnrollmentServerOrigin(rawRelayUrl);
+          } catch {
+            setupStatus = { ...setupStatus, step: 'failed', browserAuthPending: false, error: 'setup_relay_invalid' };
+            return reply(response, 400, JSON.stringify({ ok: false, error: 'setup_relay_invalid' }), 'application/json; charset=utf-8');
+          }
+          pendingBrowserAuth = null;
+          clearPendingQrLogin();
+          try {
+            const created = await createQrAuthSession({
+              serverUrl: relayOrigin,
+              mode: QR_AUTH_MODE.LOGIN_AND_CLAIM,
+              fetchFn: activeSetup.fetchFn,
+            });
+            const svg = encodeQrSvgGeometry(created.qrUrl, 2);
+            const sessionState = {
+              sessionId: created.sessionId,
+              pollSecret: created.pollSecret,
+              relayOrigin,
+              timer: null,
+              cancelled: false,
+            };
+            pendingQrLogin = sessionState;
+            const publicQr: RemoteDesktopLocalQrState = {
+              status: LOCAL_QR_PANEL_STATUS.PENDING,
+              qrUrl: created.qrUrl,
+              qrSize: svg.viewBoxSize,
+              qrPath: svg.path,
+              expiresAt: created.expiresAt,
+            };
+            setupStatus = {
+              ...setupStatus,
+              relayUrl: relayOrigin,
+              browserAuthPending: false,
+              qrLogin: publicQr,
+              error: null,
+            };
+            scheduleSetupQrPoll(sessionState);
+            return reply(response, 200, JSON.stringify({ ok: true, qrLogin: publicQr }), 'application/json; charset=utf-8');
+          } catch {
+            setupStatus = {
+              ...setupStatus,
+              qrLogin: { status: LOCAL_QR_PANEL_STATUS.ERROR, error: 'setup_qr_failed' },
+              error: 'setup_qr_failed',
+            };
+            return reply(response, 502, JSON.stringify({ ok: false, error: 'setup_qr_failed' }), 'application/json; charset=utf-8');
+          }
+        } else if (action === DESKTOP_SETUP_LOCAL_ACTION.CANCEL_QR_LOGIN) {
+          clearPendingQrLogin();
+          if (setupStatus && setupStatus.setupRequired) {
+            setupStatus = { ...setupStatus, qrLogin: null, error: null };
+          }
+          return reply(response, 200, '{"ok":true}', 'application/json; charset=utf-8');
+        } else if (action === DESKTOP_SETUP_LOCAL_ACTION.ANONYMOUS_EXPERIENCE) {
+          if (!activeSetup || !setupStatus || !setupStatus.setupRequired) {
+            return reply(response, 409, 'setup_not_active');
+          }
+          if (!activeSetup.enrollAnonymous) {
+            return reply(response, 501, 'not_implemented');
+          }
+          const rawRelayUrl = typeof body?.relayUrl === 'string' && body.relayUrl.trim()
+            ? body.relayUrl.trim()
+            : setupStatus.prefilledRelayUrl;
+          let relayOrigin: string;
+          try {
+            relayOrigin = allowedEnrollmentServerOrigin(rawRelayUrl);
+          } catch {
+            setupStatus = { ...setupStatus, step: 'failed', browserAuthPending: false, error: 'setup_relay_invalid' };
+            return reply(response, 400, JSON.stringify({ ok: false, error: 'setup_relay_invalid' }), 'application/json; charset=utf-8');
+          }
+          pendingBrowserAuth = null;
+          clearPendingQrLogin();
+          try {
+            await runAnonymousSetup(relayOrigin);
+          } catch (err) {
+            const errorCode = mapSetupErrorCode(err);
+            setupStatus = { ...setupStatus, step: 'failed', browserAuthPending: false, error: errorCode };
+            return reply(response, 502, JSON.stringify({ ok: false, error: errorCode }), 'application/json; charset=utf-8');
+          }
+        } else if (action === REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_START || action === REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_REFRESH) {
+          if (!currentRuntime.startQrClaim) return reply(response, 501, 'not_implemented');
+          try {
+            const qrClaim = await currentRuntime.startQrClaim();
+            return reply(response, 200, JSON.stringify({ ok: true, qrClaim }), 'application/json; charset=utf-8');
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const safe = msg.includes('already_claimed')
+              ? 'already_claimed'
+              : msg.includes('429') || msg.includes('rate_limited')
+                ? 'qr_rate_limited'
+                : 'qr_claim_failed';
+            const status = safe === 'already_claimed' ? 409 : safe === 'qr_rate_limited' ? 429 : 502;
+            return reply(response, status, JSON.stringify({ ok: false, error: safe }), 'application/json; charset=utf-8');
+          }
+        } else if (action === REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_CANCEL) {
+          if (!currentRuntime.cancelQrClaim) return reply(response, 501, 'not_implemented');
+          const qrClaim = await currentRuntime.cancelQrClaim();
+          return reply(response, 200, JSON.stringify({ ok: true, qrClaim }), 'application/json; charset=utf-8');
         } else if (isDaemonAction) {
           if (!currentRuntime.daemonAction) return reply(response, 501, 'not_implemented');
           let result: { ok: boolean; statusCode?: number; error?: string } = { ok: false, statusCode: 500, error: 'action_failed' };
@@ -675,11 +915,13 @@ export async function startRemoteDesktopLocalPanel(
       currentRuntime = { ...next };
       activeSetup = null;
       pendingBrowserAuth = null;
+      clearPendingQrLogin();
       switchedFromSetup = true;
       setupStatus = null;
     },
     close: () => {
       pendingBrowserAuth = null;
+      clearPendingQrLogin();
       activeSetup = null;
       return new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     },

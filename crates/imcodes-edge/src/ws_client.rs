@@ -126,6 +126,7 @@ pub fn is_privileged_command(msg_type: &str) -> bool {
         || msg_type == "machine.exec_stop"
         || msg_type == "daemon.upgrade"
         || msg_type == "daemon.upgrade_blocked_ack"
+        || msg_type == "daemon.claim_updated"
         || msg_type == "controlled_node.worker_refresh_request"
         || msg_type == crate::remote_desktop::CONTROLLED_NODE_AUTO_UNLOCK_MSG
         || msg_type.starts_with("machine.terminal.")
@@ -414,6 +415,49 @@ pub(crate) async fn handle_inbound_text_frame_with_cred_watch(
     } else if msg_type == "daemon.upgrade_blocked_ack" {
         if !is_upgrade_probe {
             upgrader.mark_upgrade_blocked_acknowledged(&parsed);
+        }
+    } else if msg_type == "daemon.claim_updated" {
+        let payload_server_id = parsed.get("serverId").and_then(|v| v.as_str());
+        let next_state = match parsed.get("claimState").and_then(|v| v.as_str()) {
+            Some("unclaimed") => "unclaimed",
+            _ => "claimed",
+        };
+        let payload_server_name = parsed
+            .get("serverName")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let payload_node_id = parsed
+            .get("nodeId")
+            .and_then(|v| v.as_str())
+            .filter(|s| is_valid_node_id(s));
+
+        let updated = {
+            let mut guard = cred_shared.lock().await;
+            if let Some(sid) = payload_server_id {
+                if sid != guard.server_id {
+                    return InboundDecision::Continue;
+                }
+            }
+            if let (Some(existing), Some(incoming)) = (guard.node_id.as_deref(), payload_node_id) {
+                if existing != incoming {
+                    return InboundDecision::Continue;
+                }
+            } else if guard.node_id.is_none() {
+                if let Some(incoming) = payload_node_id {
+                    guard.node_id = Some(incoming.to_string());
+                }
+            }
+            guard.claim_state = Some(next_state.to_string());
+            if let Some(name) = payload_server_name {
+                guard.display_name = Some(name);
+            }
+            let _ = persist_credential_and_identity(cfg, &guard);
+            Some(guard.clone())
+        };
+        if let (Some(tx), Some(cred)) = (cred_watch_tx, updated) {
+            let _ = tx.send(cred);
         }
     } else {
         let _ = bridge.dispatch_command(msg_type, &parsed, out_tx, auth_rx);
@@ -1253,6 +1297,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let auth = build_auth_frame(&cred, &NoopRemoteDesktopBridge);
         assert_eq!(auth["type"], "auth");
@@ -1317,6 +1362,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let exec_worker = MachineExecWorker::new();
@@ -1565,6 +1611,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let exec_worker = MachineExecWorker::new();
@@ -1771,6 +1818,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let rec = crate::upgrade::UpgradeResultRecord {
@@ -1941,6 +1989,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let rec = crate::upgrade::UpgradeResultRecord {
@@ -2086,6 +2135,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let exec_worker = MachineExecWorker::new();
@@ -2276,6 +2326,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let spy = Arc::new(LoopSpyBridge::default());
         let bridge: Arc<dyn RemoteDesktopBridge> = spy.clone();
@@ -2434,6 +2485,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let (cred_watch_tx, cred_watch_rx) = watch::channel(cred.clone());
@@ -2530,6 +2582,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let exec_worker = MachineExecWorker::new();
@@ -2702,6 +2755,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
@@ -2870,6 +2924,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
@@ -3079,6 +3134,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
@@ -3348,6 +3404,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3485,6 +3542,7 @@ Connection: close\r\n\r\n"
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -3687,6 +3745,7 @@ Connection: close\r\n\r\n"
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred.clone()));
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
@@ -4753,6 +4812,7 @@ Connection: close\r\n\r\n"
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let exec_worker = MachineExecWorker::new();
@@ -4840,6 +4900,7 @@ Connection: close\r\n\r\n"
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let cred_shared = Arc::new(Mutex::new(cred));
         let (probe_entered_tx, _probe_entered_rx) = watch::channel(false);
@@ -4986,5 +5047,127 @@ Connection: close\r\n\r\n"
         assert!(!should_exit_superseded_exe_with(false, false, || false));
         assert!(!should_exit_superseded_exe_with(true, false, || true));
         assert!(!should_exit_superseded_exe_with(false, true, || true));
+    }
+
+    #[tokio::test]
+    async fn daemon_claim_updated_transitions_unclaimed_cred_without_dropping_ws_or_changing_node_id() {
+        let dir = std::env::temp_dir().join(format!("imcodes_ws_claim_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_anon_claim".into(),
+            server_url: "https://im.example.com".into(),
+            node_id: Some("1234567890".into()),
+            token: "tok_anon".into(),
+            install_id: "inst_anon".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: Some("Before Name".into()),
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: Some("unclaimed".into()),
+        };
+        persist_credential_and_identity(&cfg, &cred).unwrap();
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let (cred_watch_tx, cred_watch_rx) = watch::channel(cred);
+        let exec_worker = MachineExecWorker::new();
+        let file_state = Arc::new(FileTransferState::new(
+            "srv_anon_claim".into(),
+            "https://im.example.com".into(),
+            cfg.clone(),
+        ));
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(NoopRemoteDesktopBridge);
+        let upgrader = UpgradeCoordinator::new(cfg.clone(), cred_shared.clone(), bridge.clone());
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let pf_manager = PortForwardManager::new(
+            cfg.state_dir.clone(),
+            out_tx.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            ManagerOptions::default(),
+        )
+        .unwrap();
+        let (shutdown_tx, _) = watch::channel(false);
+        let (auth_tx, auth_rx) = watch::channel(false);
+        let mut session = SessionAuthState::default();
+
+        let claim_frame = json!({
+            "type": "daemon.claim_updated",
+            "claimState": "claimed",
+            "serverId": "srv_anon_claim",
+            "nodeId": "1234567890",
+            "serverName": "Claimed Workstation"
+        })
+        .to_string();
+
+        // Unauthenticated frame must be ignored.
+        let dec_unauth = handle_inbound_text_frame_with_cred_watch(
+            &claim_frame,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            Some(&cred_watch_tx),
+            None,
+        )
+        .await;
+        assert_eq!(dec_unauth, InboundDecision::Continue);
+        assert!(cred_shared.lock().await.is_unclaimed());
+
+        // Authenticated frame updates memory, disk credential.json, and cred_watch_tx cleanly.
+        session.authenticated = true;
+        let _ = auth_tx.send(true);
+        let dec_auth = handle_inbound_text_frame_with_cred_watch(
+            &claim_frame,
+            &mut session,
+            &auth_tx,
+            &auth_rx,
+            &cred_shared,
+            &cfg,
+            &exec_worker,
+            &file_state,
+            &pf_manager,
+            &upgrader,
+            &bridge,
+            &out_tx,
+            &shutdown_tx,
+            false,
+            Some(&cred_watch_tx),
+            None,
+        )
+        .await;
+        assert_eq!(dec_auth, InboundDecision::Continue);
+        assert!(!cred_shared.lock().await.is_unclaimed());
+        assert_eq!(
+            cred_shared.lock().await.node_id.as_deref(),
+            Some("1234567890")
+        );
+        assert_eq!(
+            cred_shared.lock().await.display_name.as_deref(),
+            Some("Claimed Workstation")
+        );
+        assert!(!cred_watch_rx.borrow().is_unclaimed());
+        let on_disk = crate::enrollment::load_credential(&cfg.credential_path).unwrap();
+        assert!(!on_disk.is_unclaimed());
+        assert_eq!(on_disk.node_id.as_deref(), Some("1234567890"));
+        assert_eq!(on_disk.display_name.as_deref(), Some("Claimed Workstation"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

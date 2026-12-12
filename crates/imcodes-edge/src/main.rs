@@ -8,6 +8,7 @@ mod instance_lock;
 mod local_panel;
 mod local_panel_window;
 mod port_forward;
+mod qr;
 mod remote_desktop;
 mod service;
 mod terminal;
@@ -20,8 +21,10 @@ use crate::config::{
     default_credential_path, now_epoch_ms, resolve_default_edge_paths, EdgeConfig, DAEMON_VERSION,
 };
 use crate::enrollment::{
-    extract_enrollment_from_executable, load_credential, persist_credential_and_identity,
+    anonymous_enroll, create_qr_auth_session, extract_enrollment_from_executable, load_credential,
+    normalize_server_origin, persist_credential_and_identity, poll_qr_auth_session,
     redeem_enrollment_v2, validate_enrollment_payload, ControlledNodeCredential, EnrollmentPayload,
+    DEFAULT_ANONYMOUS_SERVER_URL, QR_AUTH_MODE_CLAIM_ONLY,
 };
 use crate::extension::RemoteDesktopBridge;
 use crate::install_report::{
@@ -604,9 +607,106 @@ where
     FLoadCred: Fn() -> Result<ControlledNodeCredential, String>,
     FLoadPf: Fn(&str) -> (String, Option<String>),
 {
+    execute_install_with_anonymous(
+        cfg,
+        platform,
+        locale,
+        interactive_console,
+        target_bin,
+        trust_peers,
+        explicit_payload,
+        embedded_payload,
+        None,
+        warn,
+        check_requires_elevation,
+        redeem,
+        || async { Err("anonymous_enroll_not_configured".to_string()) },
+        persist_trust,
+        persist_cred,
+        copy_bin,
+        migrate_legacy,
+        install_rd,
+        clear_lease,
+        install_svc,
+        wait_lease,
+        load_cred,
+        load_pf_identity,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_install_with_anonymous<
+    FWarn,
+    FElev,
+    FRedeem,
+    FutRedeem,
+    FAnonEnroll,
+    FutAnonEnroll,
+    FPersistTrust,
+    FPersistCred,
+    FCopyBin,
+    FMigrate,
+    FInstallRd,
+    FutInstallRd,
+    FClearLease,
+    FInstallSvc,
+    FWaitLease,
+    FutWaitLease,
+    FLoadCred,
+    FLoadPf,
+>(
+    cfg: &EdgeConfig,
+    platform: InstallPlatform,
+    locale: &str,
+    interactive_console: bool,
+    target_bin: &Path,
+    trust_peers: &[(String, String)],
+    explicit_payload: Option<&EnrollmentPayload>,
+    embedded_payload: Option<&EnrollmentPayload>,
+    anonymous_server_url: Option<&str>,
+    warn: &mut FWarn,
+    check_requires_elevation: &FElev,
+    redeem: FRedeem,
+    anon_enroll: FAnonEnroll,
+    persist_trust: &FPersistTrust,
+    persist_cred: &FPersistCred,
+    copy_bin: &FCopyBin,
+    migrate_legacy: &FMigrate,
+    install_rd: FInstallRd,
+    clear_lease: &FClearLease,
+    install_svc: &FInstallSvc,
+    wait_lease: FWaitLease,
+    load_cred: &FLoadCred,
+    load_pf_identity: &FLoadPf,
+) -> Result<InstallOutcome, InstallError>
+where
+    FWarn: FnMut(&InstallConsentFacts<'_>) -> bool,
+    FElev: Fn() -> bool,
+    FRedeem: FnOnce(EnrollmentPayload) -> FutRedeem,
+    FutRedeem: Future<Output = Result<ControlledNodeCredential, String>>,
+    FAnonEnroll: FnOnce() -> FutAnonEnroll,
+    FutAnonEnroll: Future<Output = Result<ControlledNodeCredential, String>>,
+    FPersistTrust: Fn(&[(String, String)]) -> Result<(), String>,
+    FPersistCred: Fn(&ControlledNodeCredential) -> Result<(), String>,
+    FCopyBin: Fn() -> Result<(), String>,
+    FMigrate: Fn(),
+    FInstallRd: FnOnce(Option<ControlledNodeCredential>) -> FutInstallRd,
+    FutInstallRd: Future<Output = Result<bool, String>>,
+    FClearLease: Fn(),
+    FInstallSvc: Fn() -> Result<PathBuf, String>,
+    FWaitLease: FnOnce(u64) -> FutWaitLease,
+    FutWaitLease: Future<Output = Result<(), String>>,
+    FLoadCred: Fn() -> Result<ControlledNodeCredential, String>,
+    FLoadPf: Fn(&str) -> (String, Option<String>),
+{
     let enrollment_payload = explicit_payload.cloned().or_else(|| embedded_payload.cloned());
 
-    if interactive_console && !cfg.credential_path.exists() && enrollment_payload.is_none() {
+    if interactive_console
+        && !cfg.credential_path.exists()
+        && enrollment_payload.is_none()
+        && anonymous_server_url.is_none()
+    {
         return Err(InstallError::with_cause(
             "missing enrollment trailer or certificate in executable",
             InstallFailureCause::EnrollmentMissing,
@@ -623,6 +723,16 @@ where
             };
             if !warn(&facts) {
                 return Ok(InstallOutcome::Declined);
+            }
+        } else if let Some(anon_url) = anonymous_server_url {
+            if !cfg.credential_path.exists() {
+                let facts = InstallConsentFacts {
+                    server_url: Some(anon_url),
+                    owner_name: None,
+                };
+                if !warn(&facts) {
+                    return Ok(InstallOutcome::Declined);
+                }
             }
         }
     }
@@ -657,6 +767,13 @@ where
                 .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
             redeemed_cred = Some(cred);
         }
+    } else if anonymous_server_url.is_some() && !cfg.credential_path.exists() {
+        let cred = anon_enroll()
+            .await
+            .map_err(InstallError::classified)?;
+        persist_cred(&cred)
+            .map_err(|e| InstallError::classified(format!("failed to persist credential: {e}")))?;
+        redeemed_cred = Some(cred);
     }
 
     copy_bin()
@@ -770,7 +887,8 @@ USAGE:\n\
   imcodes-edge --open-local-panel [--state-dir DIR]\n\
   imcodes-edge --health-watchdog [--credential PATH] [--state-dir DIR]\n\
   imcodes-edge --enroll-stdin [--credential PATH] [--state-dir DIR]\n\
-  imcodes-edge install [--enroll-stdin | --enroll-file PATH] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--with-remote-desktop | --no-remote-desktop] [--no-os-register] [--json]\n\
+  imcodes-edge install [--enroll-stdin | --enroll-file PATH | --anonymous [--server-url URL]] [--credential PATH] [--state-dir DIR] [--bin-dest PATH] [--service-dir DIR] [--trust-peer ID=PUBKEY] [--with-remote-desktop | --no-remote-desktop] [--no-os-register] [--json]\n\
+  imcodes-edge setup-qr [--server-url URL] [--credential PATH] [--state-dir DIR] [--timeout-secs N] [--json]\n\
   imcodes-edge port-forward <identity | trust <list|add|remove>> [--state-dir DIR] [--credential PATH] [--json]\n\
   imcodes-edge [--headless] [--credential PATH] [--state-dir DIR]"
     )
@@ -937,6 +1055,263 @@ fn handle_port_forward_cli(args: &[String]) -> i32 {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SetupQrOutcome {
+    AlreadyClaimed {
+        node_id: Option<String>,
+        server_url: String,
+    },
+    Claimed {
+        node_id: Option<String>,
+        server_id: String,
+        server_url: String,
+    },
+}
+
+async fn run_setup_qr_with<FOnReady>(
+    cfg: &EdgeConfig,
+    server_url: &str,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    on_qr_ready: FOnReady,
+) -> Result<SetupQrOutcome, String>
+where
+    FOnReady: FnMut(&ControlledNodeCredential, &crate::enrollment::QrAuthCreateResult),
+{
+    run_setup_qr_with_shutdown(
+        cfg,
+        server_url,
+        timeout,
+        poll_interval,
+        on_qr_ready,
+        std::future::pending::<()>(),
+    )
+    .await
+}
+
+async fn run_setup_qr_with_shutdown<FOnReady, FStop>(
+    cfg: &EdgeConfig,
+    server_url: &str,
+    timeout: std::time::Duration,
+    poll_interval: std::time::Duration,
+    mut on_qr_ready: FOnReady,
+    stop: FStop,
+) -> Result<SetupQrOutcome, String>
+where
+    FOnReady: FnMut(&ControlledNodeCredential, &crate::enrollment::QrAuthCreateResult),
+    FStop: std::future::Future<Output = ()>,
+{
+    let mut cred = if cfg.credential_path.exists() {
+        load_credential(&cfg.credential_path)?
+    } else {
+        let mut enrolled = anonymous_enroll(server_url, None, None, None).await?;
+        if enrolled.bound_user.is_none() {
+            enrolled.bound_user = enrollment::resolve_binding_user_for_enrollment();
+        }
+        persist_credential_and_identity(cfg, &enrolled)?;
+        enrolled
+    };
+
+    if !cred.is_unclaimed() {
+        return Ok(SetupQrOutcome::AlreadyClaimed {
+            node_id: cred.node_id.clone(),
+            server_url: cred.server_url.clone(),
+        });
+    }
+
+    let created = create_qr_auth_session(&cred, QR_AUTH_MODE_CLAIM_ONLY).await?;
+    on_qr_ready(&cred, &created);
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            _ = &mut stop => {
+                return Err("cancelled".to_string());
+            }
+            _ = tokio::time::sleep(poll_interval) => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err("qr_auth_timeout".to_string());
+        }
+        let poll = poll_qr_auth_session(&cred.server_url, &created.session_id, &created.poll_secret)
+            .await?;
+        match poll.status.as_str() {
+            "pending" => continue,
+            "confirmed" => {
+                cred.claim_state = Some("claimed".to_string());
+                persist_credential_and_identity(cfg, &cred)?;
+                return Ok(SetupQrOutcome::Claimed {
+                    node_id: cred.node_id.clone(),
+                    server_id: cred.server_id.clone(),
+                    server_url: cred.server_url.clone(),
+                });
+            }
+            other => return Err(format!("qr_auth_{other}")),
+        }
+    }
+}
+
+async fn handle_setup_qr_cli(args: &[String]) -> i32 {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut cred_path: Option<PathBuf> = None;
+    let mut server_url: Option<String> = None;
+    let mut timeout_secs: u64 = 300;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state-dir" if i + 1 < args.len() => {
+                state_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--credential" if i + 1 < args.len() => {
+                cred_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--server-url" if i + 1 < args.len() => {
+                match normalize_server_origin(&args[i + 1]) {
+                    Ok(origin) => server_url = Some(origin),
+                    Err(e) => {
+                        eprintln!("imcodes-edge: invalid --server-url: {e}");
+                        return 2;
+                    }
+                }
+                i += 2;
+            }
+            s if s.starts_with("--server-url=") => {
+                match normalize_server_origin(&s["--server-url=".len()..]) {
+                    Ok(origin) => server_url = Some(origin),
+                    Err(e) => {
+                        eprintln!("imcodes-edge: invalid --server-url: {e}");
+                        return 2;
+                    }
+                }
+                i += 1;
+            }
+            "--timeout-secs" if i + 1 < args.len() => match args[i + 1].parse::<u64>() {
+                Ok(n) if n > 0 && n <= 3600 => {
+                    timeout_secs = n;
+                    i += 2;
+                }
+                _ => {
+                    eprintln!("imcodes-edge: invalid --timeout-secs: {}", args[i + 1]);
+                    return 2;
+                }
+            },
+            "--json" => {
+                json_output = true;
+                i += 1;
+            }
+            other => {
+                eprintln!("imcodes-edge: unrecognized setup-qr option: {other}");
+                return 2;
+            }
+        }
+    }
+
+    let (resolved_state, resolved_cred) = resolve_default_edge_paths(state_dir, cred_path);
+    let cfg = EdgeConfig {
+        credential_path: resolved_cred,
+        state_dir: resolved_state,
+        binary_path: None,
+        log_level: "info".to_string(),
+        headless: true,
+    };
+    let effective_server_url = server_url.unwrap_or_else(|| DEFAULT_ANONYMOUS_SERVER_URL.to_string());
+
+    let res = run_setup_qr_with_shutdown(
+        &cfg,
+        &effective_server_url,
+        std::time::Duration::from_secs(timeout_secs),
+        std::time::Duration::from_secs(2),
+        |cred, created| {
+            let node_id = cred.node_id.as_deref().unwrap_or("-");
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "event": "qr_ready",
+                        "nodeId": cred.node_id,
+                        "serverUrl": cred.server_url,
+                        "qrUrl": created.qr_url,
+                        "qrDeepLink": created.qr_deep_link,
+                        "expiresAt": created.expires_at,
+                    })
+                );
+            } else {
+                println!("IM.codes Device ID: {node_id}");
+                if let Ok(matrix) = crate::qr::encode_qr_matrix(&created.qr_url) {
+                    println!("{}", crate::qr::render_qr_terminal(&matrix, 2));
+                }
+                println!("Scan the QR code with IM.codes mobile or open:\n  {}", created.qr_url);
+                println!("Waiting for device claim confirmation...");
+            }
+        },
+        async {
+            let _ = tokio::signal::ctrl_c().await;
+        },
+    )
+    .await;
+
+    match res {
+        Ok(SetupQrOutcome::AlreadyClaimed { node_id, server_url }) => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "status": "already_claimed",
+                        "nodeId": node_id,
+                        "serverUrl": server_url,
+                    })
+                );
+            } else {
+                println!(
+                    "Device {} is already claimed on {}.",
+                    node_id.as_deref().unwrap_or("-"),
+                    server_url
+                );
+            }
+            0
+        }
+        Ok(SetupQrOutcome::Claimed {
+            node_id,
+            server_id,
+            server_url,
+        }) => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "status": "claimed",
+                        "nodeId": node_id,
+                        "serverId": server_id,
+                        "serverUrl": server_url,
+                    })
+                );
+            } else {
+                println!(
+                    "Device {} claimed successfully on {}!",
+                    node_id.as_deref().unwrap_or("-"),
+                    server_url
+                );
+            }
+            0
+        }
+        Err(err) => {
+            if json_output {
+                println!("{}", serde_json::json!({ "ok": false, "error": err }));
+            } else {
+                eprintln!("imcodes-edge: setup-qr failed: {err}");
+            }
+            1
+        }
+    }
+}
+
 pub fn resolve_open_local_panel_cli_state_dir_with<FExists, FWritable>(
     explicit_state: Option<PathBuf>,
     explicit_cred: Option<PathBuf>,
@@ -1034,10 +1409,18 @@ async fn main() {
         }
         return;
     }
+    if args.first().map(|s| s.as_str()) == Some("setup-qr") {
+        let code = handle_setup_qr_cli(&args[1..]).await;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
 
     let is_install_cmd = args.first().map(|s| s.as_str()) == Some("install");
     let open_local_panel = args.iter().any(|a| a == "--open-local-panel");
     let enroll_stdin = args.iter().any(|a| a == "--enroll-stdin");
+    let anonymous = args.iter().any(|a| a == "--anonymous");
     let no_os_register = args.iter().any(|a| a == "--no-os-register");
     let json_output = args.iter().any(|a| a == "--json");
     let health_watchdog = args.iter().any(|a| a == "--health-watchdog");
@@ -1051,6 +1434,7 @@ async fn main() {
     let mut enroll_file: Option<PathBuf> = None;
     let mut bin_dest: Option<PathBuf> = None;
     let mut service_dir: Option<PathBuf> = None;
+    let mut server_url: Option<String> = None;
     let mut trust_peers: Vec<(String, String)> = Vec::new();
     let mut log_level = "info".to_string();
 
@@ -1101,7 +1485,28 @@ async fn main() {
                 log_level = args[idx + 1].clone();
                 idx += 2;
             }
-            "--enroll-stdin"
+            "--server-url" if idx + 1 < args.len() => {
+                match normalize_server_origin(&args[idx + 1]) {
+                    Ok(origin) => server_url = Some(origin),
+                    Err(e) => {
+                        eprintln!("imcodes-edge: invalid --server-url: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                idx += 2;
+            }
+            s if s.starts_with("--server-url=") => {
+                match normalize_server_origin(&s["--server-url=".len()..]) {
+                    Ok(origin) => server_url = Some(origin),
+                    Err(e) => {
+                        eprintln!("imcodes-edge: invalid --server-url: {e}");
+                        std::process::exit(2);
+                    }
+                }
+                idx += 1;
+            }
+            "--anonymous"
+            | "--enroll-stdin"
             | "--open-local-panel"
             | "--headless"
             | "--no-os-register"
@@ -1259,6 +1664,19 @@ async fn main() {
     }
 
     if is_install {
+        if anonymous && (enroll_stdin || enroll_file.is_some()) {
+            eprintln!("imcodes-edge: --anonymous cannot be combined with --enroll-stdin or --enroll-file");
+            std::process::exit(2);
+        }
+        let resolved_anon_url = if anonymous {
+            Some(
+                server_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_ANONYMOUS_SERVER_URL.to_string()),
+            )
+        } else {
+            None
+        };
         let target_bin = bin_dest.unwrap_or_else(|| {
             cfg.state_dir.join(
                 current_exe
@@ -1282,7 +1700,8 @@ async fn main() {
             .as_ref()
             .or(embedded_payload.as_ref())
             .and_then(|p| p.with_remote_desktop);
-        let outcome = execute_install_with(
+        let anon_url_for_enroll = resolved_anon_url.clone();
+        let outcome = execute_install_with_anonymous(
             &cfg,
             platform,
             &locale,
@@ -1291,6 +1710,7 @@ async fn main() {
             &trust_peers,
             explicit_payload.as_ref(),
             embedded_payload.as_ref(),
+            resolved_anon_url.as_deref(),
             &mut |facts| warn_before_install(&locale, facts),
             &|| {
                 requires_elevation_before_writes(
@@ -1304,6 +1724,16 @@ async fn main() {
             },
             |payload| async move {
                 let mut cred = redeem_enrollment_v2(&payload).await?;
+                if cred.bound_user.is_none() {
+                    cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
+                }
+                Ok(cred)
+            },
+            || async move {
+                let url = anon_url_for_enroll
+                    .as_deref()
+                    .unwrap_or(DEFAULT_ANONYMOUS_SERVER_URL);
+                let mut cred = anonymous_enroll(url, None, None, None).await?;
                 if cred.bound_user.is_none() {
                     cred.bound_user = enrollment::resolve_binding_user_for_enrollment();
                 }
@@ -1486,6 +1916,11 @@ async fn main() {
             cred_watch_rx.clone(),
             dyn_bridge.clone(),
             ws_state_rx,
+        )
+        .with_cred_sync(
+            cfg.clone(),
+            Arc::clone(&cred_shared),
+            cred_watch_tx.clone(),
         ),
     );
     let entry_exe = current_exe.clone();
@@ -1648,6 +2083,7 @@ mod tests {
             display_name: Some("edge-host".to_string()),
             enrolled_at: Some(1234),
             bound_user: None,
+            claim_state: None,
         }
     }
 
@@ -2791,5 +3227,236 @@ mod tests {
             ),
             desktop_dir
         );
+    }
+
+    #[tokio::test]
+    async fn install_anonymous_enrolls_without_payload_while_default_install_keeps_enrollment_missing() {
+        let dir = std::env::temp_dir().join(format!("imcodes_install_anon_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: false,
+        };
+        let target_bin = dir.join("imcodes-edge");
+        let svc_path = dir.join("imcodes-edge.service");
+        let persisted = std::sync::Arc::new(std::sync::Mutex::new(Vec::<ControlledNodeCredential>::new()));
+        let persisted_c = std::sync::Arc::clone(&persisted);
+
+        // Default install without --anonymous still fails with EnrollmentMissing!
+        let missing_err = execute_install_with_anonymous(
+            &cfg,
+            InstallPlatform::Linux,
+            "en",
+            true,
+            &target_bin,
+            &[],
+            None,
+            None,
+            None,
+            &mut |_| true,
+            &|| false,
+            |_| async { Err("unexpected_redeem".into()) },
+            || async { Err("unexpected_anon".into()) },
+            &|_| Ok(()),
+            &|_| Ok(()),
+            &|| Ok(()),
+            &|| {},
+            |_| async { Ok(false) },
+            &|| {},
+            &|| Ok(svc_path.clone()),
+            |_| async { Ok(()) },
+            &|| Err("missing".into()),
+            &|_| ("pk".into(), None),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing_err.cause, InstallFailureCause::EnrollmentMissing);
+
+        // Install with anonymous server URL enrolls anonymously and persists unclaimed credential.
+        let out = execute_install_with_anonymous(
+            &cfg,
+            InstallPlatform::Linux,
+            "en",
+            true,
+            &target_bin,
+            &[],
+            None,
+            None,
+            Some("https://app.im.codes"),
+            &mut |facts| {
+                assert_eq!(facts.server_url, Some("https://app.im.codes"));
+                assert_eq!(facts.owner_name, None);
+                true
+            },
+            &|| false,
+            |_| async { Err("unexpected_redeem".into()) },
+            || async {
+                let mut c = sample_cred();
+                c.claim_state = Some("unclaimed".to_string());
+                Ok(c)
+            },
+            &|_| Ok(()),
+            &|cred| {
+                persisted_c.lock().unwrap().push(cred.clone());
+                Ok(())
+            },
+            &|| Ok(()),
+            &|| {},
+            |_| async { Ok(true) },
+            &|| {},
+            &|| Ok(svc_path.clone()),
+            |_| async { Ok(()) },
+            &|| Ok(sample_cred()),
+            &|_| ("pk".into(), Some("fp".into())),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, InstallOutcome::CompletedInteractive { .. }));
+        assert_eq!(persisted.lock().unwrap().len(), 1);
+        assert!(persisted.lock().unwrap()[0].is_unclaimed());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn setup_qr_enrolls_anonymously_renders_terminal_qr_and_claims_credential() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_setup_qr_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_srv = origin.clone();
+
+        let server_task = tokio::spawn(async move {
+            for idx in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = match idx {
+                    0 => {
+                        assert!(req.starts_with("POST /api/enroll/anonymous "), "{req}");
+                        (
+                            "201 Created",
+                            serde_json::json!({
+                                "serverId": "srv_qr_cli",
+                                "token": "tok_qr_cli",
+                                "nodeId": "3456789012",
+                                "serverUrl": origin_srv,
+                                "claimState": "unclaimed",
+                                "nodeRole": "controlled",
+                                "anonymousExpiresAt": 9999999999999u64,
+                            }),
+                        )
+                    }
+                    1 => {
+                        assert!(req.starts_with("POST /api/qr-auth/create "), "{req}");
+                        (
+                            "201 Created",
+                            serde_json::json!({
+                                "sessionId": "qr_cli_sess_1234567890",
+                                "qrSecret": "qr_cli_sec_abcdefghijklmnopqrst",
+                                "pollSecret": "poll_cli_sec_abcdefghijklmnopqr",
+                                "qrUrl": format!("{origin_srv}/qr-auth?s=qr_cli_sess_1234567890&k=qr_cli_sec_abcdefghijklmnopqrst"),
+                                "qrDeepLink": "imcodes://qr-auth?s=qr_cli_sess_1234567890&k=qr_cli_sec_abcdefghijklmnopqrst",
+                                "expiresAt": 9999999999999u64,
+                                "mode": "claim_only",
+                            }),
+                        )
+                    }
+                    2 => {
+                        assert!(req.starts_with("POST /api/qr-auth/poll "), "{req}");
+                        (
+                            "200 OK",
+                            serde_json::json!({ "ok": true, "status": "pending", "expiresAt": 9999999999999u64 }),
+                        )
+                    }
+                    _ => {
+                        assert!(req.starts_with("POST /api/qr-auth/poll "), "{req}");
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "ok": true,
+                                "status": "confirmed",
+                                "claimed": true,
+                                "serverId": "srv_qr_cli",
+                                "nodeId": "3456789012",
+                                "teamId": "team_cli",
+                            }),
+                        )
+                    }
+                };
+                let body_str = serde_json::to_string(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let mut rendered_qr = String::new();
+        let outcome = run_setup_qr_with(
+            &cfg,
+            &origin,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+            |cred, created| {
+                assert_eq!(cred.node_id.as_deref(), Some("3456789012"));
+                let matrix = crate::qr::encode_qr_matrix(&created.qr_url).unwrap();
+                rendered_qr = crate::qr::render_qr_terminal(&matrix, 2);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            SetupQrOutcome::Claimed {
+                node_id: Some("3456789012".into()),
+                server_id: "srv_qr_cli".into(),
+                server_url: origin.clone(),
+            }
+        );
+        assert!(!rendered_qr.is_empty());
+        assert!(rendered_qr.contains('▀') || rendered_qr.contains('▄') || rendered_qr.contains('█'));
+
+        let loaded = load_credential(&cfg.credential_path).unwrap();
+        assert!(!loaded.is_unclaimed());
+
+        // Running again on already claimed credential immediately returns AlreadyClaimed.
+        let again = run_setup_qr_with(
+            &cfg,
+            &origin,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(10),
+            |_, _| panic!("must not create new QR for already claimed device"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            again,
+            SetupQrOutcome::AlreadyClaimed {
+                node_id: Some("3456789012".into()),
+                server_url: origin,
+            }
+        );
+
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

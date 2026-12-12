@@ -3905,6 +3905,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         }
     }
 

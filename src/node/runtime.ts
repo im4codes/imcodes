@@ -12,6 +12,11 @@ import { CONTROLLED_NODE_LOCAL_DAEMONS_RESCAN_MS } from '../../shared/controlled
 import { DAEMON_COMMAND_TYPES } from '../../shared/daemon-command-types.js';
 import { DAEMON_MSG } from '../../shared/daemon-events.js';
 import {
+  QR_AUTH_MSG,
+  SERVER_CLAIM_STATE,
+  type DaemonClaimUpdatedMessage,
+} from '../../shared/anonymous-qr-auth.js';
+import {
   CONTROLLED_NODE_WORKER_REFRESH_CAPABILITY,
   CONTROLLED_NODE_WORKER_REFRESH_MSG,
   CONTROLLED_NODE_WORKER_REFRESH_PHASE,
@@ -401,6 +406,7 @@ export interface ControlledNodeRuntimeOptions {
    * ID (a pre-migration enrollment), so a modern node pays nothing; the callee must never throw into the ack path.
    */
   onAssignedIdentity?: (identity: { nodeId: unknown; serverId: unknown }) => void | Promise<void>;
+  onClaimUpdated?: (message: DaemonClaimUpdatedMessage) => void | Promise<void>;
   onAuthenticationError?: (error: unknown) => void;
   /** Called for every authenticated server heartbeat acknowledgement. */
   onHeartbeatAck?: () => void | Promise<void>;
@@ -2280,6 +2286,23 @@ export function createControlledNodeRuntime(
           // It grants no management authority; after native Owner sign-in the
           // Server dispatches the real one-use context over this node channel.
           void signedShellController?.startBootstrap().catch(() => {});
+        }
+        return;
+      }
+      if (message.type === QR_AUTH_MSG.CLAIMED) {
+        const claimState = message.claimState;
+        const serverId = typeof message.serverId === 'string' ? message.serverId : '';
+        const nodeId = typeof message.nodeId === 'string' ? message.nodeId : undefined;
+        if (
+          claimState === SERVER_CLAIM_STATE.CLAIMED
+          && serverId === credential.serverId
+          && (!nodeId || !credential.nodeId || nodeId === credential.nodeId)
+        ) {
+          void Promise.resolve(
+            options.onClaimUpdated?.(message as unknown as DaemonClaimUpdatedMessage),
+          ).catch((err) => {
+            logger.warn({ err }, 'failed to handle daemon.claim_updated');
+          });
         }
         return;
       }

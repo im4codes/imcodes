@@ -18,7 +18,7 @@ import {
 } from '../../src/node/enrollment.js';
 import { loadInstallJournal, writeInstallPhase } from '../../src/node/install-journal.js';
 import { createLocalDaemonController, type LocalDaemonController } from '../../src/node/local-daemon-control.js';
-import { executePendingDesktopSetup } from '../../src/node/setup-flow.js';
+import { executeAnonymousDesktopSetup, executePendingDesktopSetup } from '../../src/node/setup-flow.js';
 import {
   REMOTE_DESKTOP_LOCAL_DAEMON_ACTION,
   REMOTE_DESKTOP_LOCAL_DAEMON_AUTOSTART,
@@ -952,5 +952,62 @@ describe('executePendingDesktopSetup chained bind + enroll', () => {
     expect((await loadInstallJournal(paths.journalPath)).phase).toBe('enrolled');
     expect(await loadPendingDaemonBind(pendingBindPath)).toBeNull();
     expect(enrolledNodes.size).toBe(1);
+  });
+
+  it('executes anonymous experience setup without daemon binding and persists unclaimed credential', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'imcodes-anon-setup-'));
+    const credPath = join(dir, 'credential.json');
+    const prevAllowHttp = process.env.IMCODES_NODE_ALLOW_HTTP_ENROLL;
+    process.env.IMCODES_NODE_ALLOW_HTTP_ENROLL = '1';
+    try {
+      const steps: string[] = [];
+      let requestBody: Record<string, unknown> | null = null;
+      const cred = await executeAnonymousDesktopSetup({
+        relayOrigin: 'https://relay.example.com',
+        onStep: (step) => steps.push(step),
+        deps: {
+          credentialPath: credPath,
+          platform: 'linux',
+          arch: 'x64',
+          hostname: 'anon-box',
+          fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
+            const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+            expect(url).toBe('https://relay.example.com/api/enroll/anonymous');
+            requestBody = JSON.parse(String(init?.body ?? '{}'));
+            const res = new Response(JSON.stringify({
+              serverId: 'srv_anon_setup_1',
+              token: 'tok_anon_setup_secret',
+              nodeId: '6543210987',
+              serverUrl: 'https://relay.example.com',
+              claimState: 'unclaimed',
+              nodeRole: 'controlled',
+              anonymousExpiresAt: Date.now() + 7 * 86_400_000,
+            }), { status: 201 });
+            Object.defineProperty(res, 'url', { value: url });
+            return res;
+          }) as unknown as typeof fetch,
+        },
+      });
+
+      expect(steps).toEqual(['anonymous_enrolling']);
+      expect(requestBody).toMatchObject({
+        os: 'linux',
+        arch: 'x64',
+        nodeRole: 'controlled',
+        deviceName: 'anon-box',
+      });
+      expect(cred.serverId).toBe('srv_anon_setup_1');
+      expect(cred.nodeId).toBe('6543210987');
+      expect(cred.claimState).toBe('unclaimed');
+
+      const loaded = await loadCredential(credPath);
+      expect(loaded?.serverId).toBe('srv_anon_setup_1');
+      expect(loaded?.nodeId).toBe('6543210987');
+      expect(loaded?.claimState).toBe('unclaimed');
+    } finally {
+      if (prevAllowHttp === undefined) delete process.env.IMCODES_NODE_ALLOW_HTTP_ENROLL;
+      else process.env.IMCODES_NODE_ALLOW_HTTP_ENROLL = prevAllowHttp;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

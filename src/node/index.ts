@@ -41,13 +41,24 @@ import {
 } from './server-endpoints.js';
 import {
   type ControlledNodeCredential,
+  createQrAuthSession,
   defaultCredentialPath,
   defaultStagedExecutablePath,
   hasPendingPublicIdentitySync,
+  normalizedCredentialClaimState,
   persistCredential,
+  pollQrAuthSession,
   readEnrollmentBlob,
   syncPublicIdentityProjection,
 } from './enrollment.js';
+import {
+  LOCAL_QR_PANEL_STATUS,
+  QR_AUTH_MODE,
+  QR_AUTH_STATUS,
+  SERVER_CLAIM_STATE,
+  type RemoteDesktopLocalQrState,
+} from '../../shared/anonymous-qr-auth.js';
+import { encodeQrSvgGeometry } from '../../shared/qr-code.js';
 import { createControlledNodeIdAdopter } from './controlled-node-id-adoption.js';
 import { REMOTE_DESKTOP_LOCAL_MANAGEMENT, type RemoteDesktopLocalPermissionTarget } from '../../shared/remote-desktop-local-management.js';
 import { DESKTOP_SETUP_DEFAULT_RELAY_URL } from '../../shared/desktop-setup-auth.js';
@@ -66,7 +77,7 @@ import { ensureAideskDesktopEntry } from './aidesk-desktop-entry.js';
 import { startAideskLocalUiSidecarRefresh, warmAideskLocalUiVerification } from './aidesk-local-ui-sidecar.js';
 import { startMacosAideskAppRefresh } from './macos-aidesk-app-refresh.js';
 import { describeLocalPanelTiming, localPanelWindowHandlers, openAideskLocalPanel, openDefaultDesktopBrowser } from './local-panel-window-run.js';
-import { executePendingDesktopSetup } from './setup-flow.js';
+import { executeAnonymousDesktopSetup, executePendingDesktopSetup } from './setup-flow.js';
 import { LOCAL_PANEL_TIMING } from '../../shared/local-panel-window.js';
 import {
   CONSOLE_HOLD,
@@ -392,6 +403,14 @@ async function main(): Promise<void> {
           },
           onStep,
         }),
+        enrollAnonymous: (relayOrigin, onStep) => executeAnonymousDesktopSetup({
+          relayOrigin,
+          deps: {
+            credentialPath: deps.credentialPath,
+            abiProfile: CONTROLLED_NODE_RUNTIME_ABI_PROFILE,
+          },
+          onStep,
+        }),
         onSetupComplete: async (enrolledCredential) => {
           resolveSetup(enrolledCredential);
           await runtimeReady;
@@ -413,6 +432,44 @@ async function main(): Promise<void> {
   }
 
   let latestCredential = credential;
+  let credentialWriteQueue: Promise<void> = Promise.resolve();
+  let activeQrClaimState: RemoteDesktopLocalQrState | null = null;
+  let activeQrClaimPoll: {
+    sessionId: string;
+    pollSecret: string;
+    timer: ReturnType<typeof setTimeout> | null;
+    cancelled: boolean;
+  } | null = null;
+  const clearQrClaimPoll = () => {
+    if (!activeQrClaimPoll) return;
+    activeQrClaimPoll.cancelled = true;
+    if (activeQrClaimPoll.timer) {
+      clearTimeout(activeQrClaimPoll.timer);
+      activeQrClaimPoll.timer = null;
+    }
+    activeQrClaimPoll = null;
+  };
+  const applyClaimTransition = async (serverName?: string) => {
+    clearQrClaimPoll();
+    latestCredential = {
+      ...latestCredential,
+      claimState: SERVER_CLAIM_STATE.CLAIMED,
+      ...(serverName && serverName.trim() ? { displayName: serverName.trim() } : {}),
+    };
+    activeQrClaimState = { status: LOCAL_QR_PANEL_STATUS.CONFIRMED };
+    const snapshot = latestCredential;
+    const write = credentialWriteQueue.then(async () => {
+      await persistCredential(snapshot, defaultCredentialPath(), {
+        onProjectionError: (err, targetPath) => {
+          logger.warn({ err, targetPath, reason: 'claim' }, 'failed to sync controlled-node public identity after claim');
+        },
+      });
+    }, async () => {
+      await persistCredential(snapshot, defaultCredentialPath());
+    });
+    credentialWriteQueue = write.catch(() => {});
+    await write;
+  };
   let publicIdentitySyncInFlight = false;
   const syncPublicIdentityBestEffort = async (reason: 'startup' | 'heartbeat') => {
     if (publicIdentitySyncInFlight) return;
@@ -532,6 +589,7 @@ async function main(): Promise<void> {
     },
     onConnectionActivity: liveness?.recordConnectionActivity,
     endpoints,
+    onClaimUpdated: (msg) => applyClaimTransition(msg.serverName),
     ...(adoptAssignedNodeId ? { onAssignedIdentity: adoptAssignedNodeId } : {}),
     readPreviousUpgradeFailure: () => readPreviousUpgradeFailure(deps.journalPath),
     remoteDesktopAccessPaused,
@@ -546,10 +604,83 @@ async function main(): Promise<void> {
         return {
           ...runtime.remoteDesktopLocalExtras(),
           version: DAEMON_VERSION,
+          claimState: normalizedCredentialClaimState(latestCredential),
+          ...(activeQrClaimState ? { qrClaim: activeQrClaimState } : {}),
           ...(connection.state === 'unreachable' && connection.failureClass
             ? { serverConnection: { target: connection.target, reason: connection.failureClass } }
             : {}),
         };
+      },
+      startQrClaim: async () => {
+        if (normalizedCredentialClaimState(latestCredential) !== SERVER_CLAIM_STATE.UNCLAIMED) {
+          activeQrClaimState = { status: LOCAL_QR_PANEL_STATUS.CONFIRMED };
+          throw new Error('already_claimed');
+        }
+        clearQrClaimPoll();
+        const created = await createQrAuthSession({
+          serverUrl: latestCredential.serverUrl,
+          mode: QR_AUTH_MODE.CLAIM_ONLY,
+          credential: latestCredential,
+        });
+        const svg = encodeQrSvgGeometry(created.qrUrl, 2);
+        const publicState: RemoteDesktopLocalQrState = {
+          status: LOCAL_QR_PANEL_STATUS.PENDING,
+          qrUrl: created.qrUrl,
+          qrSize: svg.viewBoxSize,
+          qrPath: svg.path,
+          expiresAt: created.expiresAt,
+        };
+        activeQrClaimState = publicState;
+        const pollState = {
+          sessionId: created.sessionId,
+          pollSecret: created.pollSecret,
+          timer: null as ReturnType<typeof setTimeout> | null,
+          cancelled: false,
+        };
+        activeQrClaimPoll = pollState;
+        const scheduleClaimPoll = () => {
+          pollState.timer = setTimeout(async () => {
+            if (pollState.cancelled || activeQrClaimPoll !== pollState) return;
+            if (normalizedCredentialClaimState(latestCredential) !== SERVER_CLAIM_STATE.UNCLAIMED) {
+              clearQrClaimPoll();
+              activeQrClaimState = { status: LOCAL_QR_PANEL_STATUS.CONFIRMED };
+              return;
+            }
+            try {
+              const polled = await pollQrAuthSession({
+                serverUrl: latestCredential.serverUrl,
+                sessionId: pollState.sessionId,
+                pollSecret: pollState.pollSecret,
+              });
+              if (pollState.cancelled || activeQrClaimPoll !== pollState) return;
+              if (polled.status === QR_AUTH_STATUS.PENDING) {
+                scheduleClaimPoll();
+                return;
+              }
+              if (polled.status === QR_AUTH_STATUS.CONFIRMED) {
+                await applyClaimTransition();
+                return;
+              }
+              clearQrClaimPoll();
+              activeQrClaimState = {
+                status: polled.status === QR_AUTH_STATUS.CANCELLED
+                  ? LOCAL_QR_PANEL_STATUS.CANCELLED
+                  : LOCAL_QR_PANEL_STATUS.EXPIRED,
+              };
+            } catch {
+              if (!pollState.cancelled && activeQrClaimPoll === pollState) {
+                scheduleClaimPoll();
+              }
+            }
+          }, 2000);
+        };
+        scheduleClaimPoll();
+        return publicState;
+      },
+      cancelQrClaim: async () => {
+        clearQrClaimPoll();
+        activeQrClaimState = { status: LOCAL_QR_PANEL_STATUS.CANCELLED };
+        return activeQrClaimState;
       },
       ...(process.platform === 'darwin' ? { openSettings: (target: RemoteDesktopLocalPermissionTarget) => openMacosPrivacyPane(target) } : {}),
       setPaused: (paused) => applyRemoteDesktopAccessPaused(
@@ -607,6 +738,7 @@ async function main(): Promise<void> {
   // remote-desktop connection), logged by reason, capped per version; a no-op on other platforms.
   const stopMacosAideskAppRefresh = headlessProfile ? () => undefined : startMacosAideskAppRefresh({ activeConnections: () => runtime.remoteDesktopAccessStatus().connections.length });
   cleanupRuntime = () => {
+    clearQrClaimPoll();
     stopAideskLocalUiRefresh();
     stopMacosAideskAppRefresh();
     runtime.stop();

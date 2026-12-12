@@ -32,6 +32,15 @@ import {
 } from '../../shared/controlled-node-identity.js';
 import { isControlledNodeArch } from '../../shared/controlled-node-artifacts.js';
 import { normalizeControlledNodeEndpointOrigin } from '../../shared/controlled-node-endpoints.js';
+import {
+  QR_AUTH_MODE,
+  QR_AUTH_STATUS,
+  SERVER_CLAIM_STATE,
+  type QrAuthMode,
+  type QrAuthStatus,
+  type ServerClaimState,
+} from '../../shared/anonymous-qr-auth.js';
+import { SERVER_ID_HEADER } from '../../shared/http-header-names.js';
 import type { SourceArtifactIdentity } from './install-journal.js';
 import {
   inspectWindowsAuthenticodeEnrollmentContainer,
@@ -57,6 +66,15 @@ export interface ControlledNodeCredential {
   nodeRole: typeof NODE_ROLE.CONTROLLED;
   refName?: string;
   displayName?: string;
+  claimState?: ServerClaimState;
+}
+
+export function normalizedCredentialClaimState(
+  credential: Pick<ControlledNodeCredential, 'claimState'>,
+): ServerClaimState {
+  return credential.claimState === SERVER_CLAIM_STATE.UNCLAIMED
+    ? SERVER_CLAIM_STATE.UNCLAIMED
+    : SERVER_CLAIM_STATE.CLAIMED;
 }
 
 export interface InstallIdentity {
@@ -1469,9 +1487,273 @@ export async function enrollDirectV2(options: EnrollDirectV2Options): Promise<Co
     token: options.identity.nodeToken,
     serverUrl: expectedOrigin,
     abiProfile,
+    claimState: SERVER_CLAIM_STATE.CLAIMED,
     ...(typeof parsed.displayName === 'string' && parsed.displayName ? { displayName: parsed.displayName } : {}),
   };
 }
+
+export interface EnrollAnonymousOptions {
+  serverUrl: string;
+  abiProfile?: ControlledNodeAbiProfile;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  deviceName?: string;
+  installId?: string;
+  fetchFn?: typeof fetch;
+}
+
+export async function enrollAnonymous(options: EnrollAnonymousOptions): Promise<ControlledNodeCredential> {
+  const expectedOrigin = allowedEnrollmentServerOrigin(options.serverUrl);
+  const fetchImpl = options.fetchFn ?? fetch;
+  const platform = options.platform ?? process.platform;
+  const targetOs = enrollmentOsFromNodePlatform(platform);
+  if (!targetOs) throw new Error(`anonymous_enroll_unsupported_platform:${platform}`);
+  const arch = options.arch ?? process.arch;
+  if (!isControlledNodeArch(arch)) throw new Error(`anonymous_enroll_unsupported_arch:${arch}`);
+  const abiProfile = options.abiProfile ?? CONTROLLED_NODE_RUNTIME_ABI_PROFILE;
+  const deviceName = (options.deviceName ?? os.hostname()).trim().slice(0, 64);
+  const installId = options.installId?.trim() || randomUUID();
+
+  const body = {
+    os: targetOs,
+    arch,
+    abiProfile,
+    nodeRole: NODE_ROLE.CONTROLLED,
+    installId,
+    ...(deviceName ? { deviceName } : {}),
+  };
+
+  const response = await fetchImpl(`${expectedOrigin}/api/enroll/anonymous`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    redirect: 'error',
+  });
+  if (response.redirected) {
+    throw new Error('anonymous_enroll_redirect_rejected');
+  }
+  if (response.url) {
+    let responseOrigin: string;
+    try {
+      responseOrigin = new URL(response.url).origin;
+    } catch {
+      throw new Error('anonymous_enroll_response_url_invalid');
+    }
+    if (responseOrigin !== expectedOrigin) {
+      throw new Error(`anonymous_enroll_origin_mismatch:${responseOrigin}`);
+    }
+  }
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => null) as { error?: unknown } | null;
+    const errCode = typeof errBody?.error === 'string' ? errBody.error : undefined;
+    throw new Error(`anonymous_enroll_failed:${response.status}${errCode ? `:${errCode}` : ''}`);
+  }
+  const parsed = await response.json().catch(() => null) as Record<string, unknown> | null;
+  if (
+    !parsed
+    || typeof parsed.serverId !== 'string'
+    || parsed.serverId.trim().length === 0
+    || typeof parsed.token !== 'string'
+    || parsed.token.trim().length === 0
+    || !isControlledNodeId(parsed.nodeId)
+  ) {
+    throw new Error('anonymous_enroll_invalid_response');
+  }
+  const claimState = parsed.claimState === SERVER_CLAIM_STATE.CLAIMED
+    ? SERVER_CLAIM_STATE.CLAIMED
+    : SERVER_CLAIM_STATE.UNCLAIMED;
+  return {
+    nodeRole: NODE_ROLE.CONTROLLED,
+    serverId: parsed.serverId,
+    nodeId: parsed.nodeId,
+    token: parsed.token,
+    serverUrl: expectedOrigin,
+    abiProfile,
+    claimState,
+    ...(deviceName ? { displayName: deviceName } : {}),
+  };
+}
+
+export interface CreatedQrAuthSessionResult {
+  sessionId: string;
+  qrSecret: string;
+  pollSecret: string;
+  qrUrl: string;
+  qrDeepLink?: string;
+  expiresAt: number;
+  mode: QrAuthMode;
+}
+
+export interface PolledQrAuthSessionResult {
+  ok: true;
+  status: QrAuthStatus;
+  expiresAt?: number;
+  claimed?: boolean;
+  serverId?: string | null;
+  nodeId?: string | null;
+  teamId?: string | null;
+  loginExchangeCode?: string;
+}
+
+export interface ExchangedQrAuthSessionResult {
+  ok: true;
+  apiKey: string;
+  userId: string;
+  keyId: string;
+  serverId?: string | null;
+  nodeId?: string | null;
+}
+
+function assertQrResponseSameOrigin(response: Response, expectedOrigin: string, op: string): void {
+  if (response.redirected) {
+    throw new Error(`${op}_redirect_rejected`);
+  }
+  if (response.url) {
+    let responseOrigin: string;
+    try {
+      responseOrigin = new URL(response.url).origin;
+    } catch {
+      throw new Error(`${op}_response_url_invalid`);
+    }
+    if (responseOrigin !== expectedOrigin) {
+      throw new Error(`${op}_origin_mismatch:${responseOrigin}`);
+    }
+  }
+}
+
+export async function createQrAuthSession(options: {
+  serverUrl: string;
+  mode: QrAuthMode;
+  credential?: Pick<ControlledNodeCredential, 'serverId' | 'token'>;
+  fetchFn?: typeof fetch;
+}): Promise<CreatedQrAuthSessionResult> {
+  const expectedOrigin = allowedEnrollmentServerOrigin(options.serverUrl);
+  const fetchImpl = options.fetchFn ?? fetch;
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (options.credential) {
+    headers[SERVER_ID_HEADER] = options.credential.serverId;
+    headers.Authorization = `Bearer ${options.credential.token}`;
+  }
+  const response = await fetchImpl(`${expectedOrigin}/api/qr-auth/create`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ mode: options.mode }),
+    redirect: 'error',
+  });
+  assertQrResponseSameOrigin(response, expectedOrigin, 'qr_create');
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => null) as { error?: unknown } | null;
+    const errCode = typeof errBody?.error === 'string' ? errBody.error : undefined;
+    throw new Error(`qr_create_failed:${response.status}${errCode ? `:${errCode}` : ''}`);
+  }
+  const parsed = await response.json().catch(() => null) as Record<string, unknown> | null;
+  if (
+    !parsed
+    || typeof parsed.sessionId !== 'string'
+    || typeof parsed.qrSecret !== 'string'
+    || typeof parsed.pollSecret !== 'string'
+    || typeof parsed.qrUrl !== 'string'
+    || typeof parsed.expiresAt !== 'number'
+  ) {
+    throw new Error('qr_create_invalid_response');
+  }
+  const mode = parsed.mode === QR_AUTH_MODE.CLAIM_ONLY ? QR_AUTH_MODE.CLAIM_ONLY : QR_AUTH_MODE.LOGIN_AND_CLAIM;
+  return {
+    sessionId: parsed.sessionId,
+    qrSecret: parsed.qrSecret,
+    pollSecret: parsed.pollSecret,
+    qrUrl: parsed.qrUrl,
+    ...(typeof parsed.qrDeepLink === 'string' ? { qrDeepLink: parsed.qrDeepLink } : {}),
+    expiresAt: parsed.expiresAt,
+    mode,
+  };
+}
+
+export async function pollQrAuthSession(options: {
+  serverUrl: string;
+  sessionId: string;
+  pollSecret: string;
+  fetchFn?: typeof fetch;
+}): Promise<PolledQrAuthSessionResult> {
+  const expectedOrigin = allowedEnrollmentServerOrigin(options.serverUrl);
+  const fetchImpl = options.fetchFn ?? fetch;
+  const response = await fetchImpl(`${expectedOrigin}/api/qr-auth/poll`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: options.sessionId,
+      pollSecret: options.pollSecret,
+    }),
+    redirect: 'error',
+  });
+  assertQrResponseSameOrigin(response, expectedOrigin, 'qr_poll');
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => null) as { error?: unknown } | null;
+    const errCode = typeof errBody?.error === 'string' ? errBody.error : undefined;
+    throw new Error(`qr_poll_failed:${response.status}${errCode ? `:${errCode}` : ''}`);
+  }
+  const parsed = await response.json().catch(() => null) as Record<string, unknown> | null;
+  if (!parsed || parsed.ok !== true || typeof parsed.status !== 'string') {
+    throw new Error('qr_poll_invalid_response');
+  }
+  return {
+    ok: true,
+    status: parsed.status as QrAuthStatus,
+    ...(typeof parsed.expiresAt === 'number' ? { expiresAt: parsed.expiresAt } : {}),
+    ...(typeof parsed.claimed === 'boolean' ? { claimed: parsed.claimed } : {}),
+    ...(typeof parsed.serverId === 'string' || parsed.serverId === null ? { serverId: parsed.serverId } : {}),
+    ...(typeof parsed.nodeId === 'string' || parsed.nodeId === null ? { nodeId: parsed.nodeId } : {}),
+    ...(typeof parsed.teamId === 'string' || parsed.teamId === null ? { teamId: parsed.teamId } : {}),
+    ...(typeof parsed.loginExchangeCode === 'string' ? { loginExchangeCode: parsed.loginExchangeCode } : {}),
+  };
+}
+
+export async function exchangeQrAuthSession(options: {
+  serverUrl: string;
+  sessionId: string;
+  pollSecret: string;
+  loginExchangeCode: string;
+  fetchFn?: typeof fetch;
+}): Promise<ExchangedQrAuthSessionResult> {
+  const expectedOrigin = allowedEnrollmentServerOrigin(options.serverUrl);
+  const fetchImpl = options.fetchFn ?? fetch;
+  const response = await fetchImpl(`${expectedOrigin}/api/qr-auth/exchange`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: options.sessionId,
+      pollSecret: options.pollSecret,
+      loginExchangeCode: options.loginExchangeCode,
+    }),
+    redirect: 'error',
+  });
+  assertQrResponseSameOrigin(response, expectedOrigin, 'qr_exchange');
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => null) as { error?: unknown } | null;
+    const errCode = typeof errBody?.error === 'string' ? errBody.error : undefined;
+    throw new Error(`qr_exchange_failed:${response.status}${errCode ? `:${errCode}` : ''}`);
+  }
+  const parsed = await response.json().catch(() => null) as Record<string, unknown> | null;
+  if (
+    !parsed
+    || parsed.ok !== true
+    || typeof parsed.apiKey !== 'string'
+    || typeof parsed.userId !== 'string'
+    || typeof parsed.keyId !== 'string'
+  ) {
+    throw new Error('qr_exchange_invalid_response');
+  }
+  return {
+    ok: true,
+    apiKey: parsed.apiKey,
+    userId: parsed.userId,
+    keyId: parsed.keyId,
+    ...(typeof parsed.serverId === 'string' || parsed.serverId === null ? { serverId: parsed.serverId } : {}),
+    ...(typeof parsed.nodeId === 'string' || parsed.nodeId === null ? { nodeId: parsed.nodeId } : {}),
+  };
+}
+
+export { QR_AUTH_STATUS };
 
 export function assertProductionServerUrl(serverUrl: string): void {
   allowedEnrollmentServerOrigin(serverUrl);

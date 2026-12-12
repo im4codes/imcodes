@@ -62,16 +62,22 @@ function pageBody(): string {
 <p class="daemon-hint daemon-err" id="setupError" hidden></p>
 <div class="form" id="setupRelayForm">
 <div class="field"><label for="setupRelayInput" data-t="setupRelayLabel"></label><input id="setupRelayInput" type="url" autocomplete="off" spellcheck="false" data-t-placeholder="setupRelayPlaceholder"><span class="setup-note" id="setupPrefillNote" data-t="setupRelayPrefilledNote" hidden></span></div>
-<div class="actions"><button class="btn primary" id="setupBrowserBtn" type="button" data-t="setupSignInBrowser"></button><button class="btn" id="setupManualToggleBtn" type="button" data-t="setupManualToggle"></button></div>
+<div class="actions"><button class="btn primary" id="setupBrowserBtn" type="button" data-t="setupSignInBrowser"></button><button class="btn" id="setupQrBtn" type="button" data-t="setupQrStart"></button><button class="btn" id="setupQrCancelBtn" type="button" hidden data-t="setupQrCancel"></button><button class="btn" id="setupManualToggleBtn" type="button" data-t="setupManualToggle"></button></div>
+</div>
+<div class="setup-qr" id="setupQrPanel" hidden>
+<div class="qr-box" id="setupQrSvg"></div>
+<div class="setup-qr-meta"><b data-t="setupQrTitle"></b><p class="setup-note" id="setupQrStatus" style="margin:0"></p><span class="setup-note" data-t="setupQrHint"></span></div>
 </div>
 <form class="setup-manual" id="setupManualForm" hidden>
 <p class="setup-note" data-t="setupBindHelp" style="margin:0"></p>
 <div class="field"><label for="setupBindInput" data-t="setupBindLabel"></label><input id="setupBindInput" type="url" autocomplete="off" spellcheck="false" data-t-placeholder="setupBindPlaceholder"></div>
 <div class="actions"><button class="btn primary" id="setupBindSubmitBtn" type="submit" data-t="setupBindSubmit"></button></div>
 </form>
+<div class="setup-anon" id="setupAnonRow"><span class="setup-note" data-t="setupOrUseAnonymous"></span><button class="btn" id="setupAnonBtn" type="button" data-t="setupTryAnonymous"></button></div>
 </div>
 </section>
 <section class="page" data-page="home" aria-live="off">
+<div class="banner" id="claimBanner" role="status" hidden>${ICON.alert}<div class="grow"><b data-t="claimBannerTitle"></b><p data-t="claimBannerText"></p></div></div>
 <div class="banner" id="pausedBanner" role="status" hidden>${ICON.pause}<div class="grow"><b data-t="pausedTitle"></b><p data-t="pausedText"></p></div><button class="btn primary" id="resume" type="button" data-t="resume"></button></div>
 <div class="banner offline" id="offlineBanner" role="alert" hidden>${ICON.alert}<div class="grow"><b data-t="offlineTitle"></b><p data-t="offlineText"></p></div></div>
 <div class="banner offline" id="serverBanner" role="status" hidden>${ICON.alert}<div class="grow"><b data-t="serverTitle"></b><p id="serverText"></p></div></div>
@@ -87,6 +93,11 @@ function pageBody(): string {
 </div></section>
 <section class="card perms" id="permsCard" hidden aria-labelledby="permsTitle"><h2 id="permsTitle" data-t="permissions"></h2><div id="permRows"></div></section>
 </div>
+<section class="card claim-card" id="claimCard" hidden aria-labelledby="claimQrTitle">
+<div class="claim-head"><h2 id="claimQrTitle" data-t="claimQrTitle"></h2><div class="actions"><button class="btn small primary" id="claimQrStartBtn" type="button" data-t="claimQrStart"></button><button class="btn small" id="claimQrCancelBtn" type="button" hidden data-t="claimQrCancel"></button></div></div>
+<div class="claim-body" id="claimQrBody" hidden><div class="qr-box" id="claimQrSvg"></div><p class="setup-note" id="claimQrStatus" style="margin:0"></p></div>
+<p class="daemon-hint daemon-err" id="claimQrErr" hidden></p>
+</section>
 <section class="card local-pw" id="localPwCard" hidden aria-labelledby="localPwTitle">
 <div class="local-pw-head"><h2 id="localPwTitle" data-t="localPwTitle"></h2><span class="pill" id="localPwPill"><i class="dot"></i><span id="localPwStatusText"></span></span></div>
 <div class="local-pw-grid">

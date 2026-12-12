@@ -1,6 +1,12 @@
 import type { RemoteDesktopTraffic, RemoteDesktopTrafficHistory } from './remote-desktop-traffic.js';
 import { CONTROLLED_NODE_FAILURE_CLASS, type ControlledNodeFailureClass } from './controlled-node-endpoints.js';
 import { REMOTE_DESKTOP_ACCESS_MODE, type RemoteDesktopAccessMode } from './remote-desktop.js';
+import {
+  SERVER_CLAIM_STATE,
+  sanitizeRemoteDesktopLocalQrState,
+  type RemoteDesktopLocalQrState,
+  type ServerClaimState,
+} from './anonymous-qr-auth.js';
 
 /** Local-only management surface shared by every controlled-node platform. */
 export const REMOTE_DESKTOP_LOCAL_MANAGEMENT = Object.freeze({
@@ -35,6 +41,9 @@ export const REMOTE_DESKTOP_LOCAL_ACTION = Object.freeze({
   RESUME: 'resume',
   STOP_ALL: 'stop_all',
   DISCONNECT: 'disconnect',
+  QR_CLAIM_START: 'qr_claim_start',
+  QR_CLAIM_REFRESH: 'qr_claim_refresh',
+  QR_CLAIM_CANCEL: 'qr_claim_cancel',
 } as const);
 
 /** Service-owned host → native worker status; never accepted from the server. */
@@ -174,6 +183,8 @@ export interface RemoteDesktopLocalExtras {
   version?: string;
   permissions?: RemoteDesktopLocalPermissions;
   daemon?: RemoteDesktopLocalDaemonStatus;
+  claimState?: ServerClaimState;
+  qrClaim?: RemoteDesktopLocalQrState | null;
 }
 
 const REMOTE_DESKTOP_LOCAL_DAEMON_ERROR_MAX_CHARS = 240;
@@ -287,7 +298,14 @@ export function sanitizeRemoteDesktopLocalDaemonStatus(value: unknown): RemoteDe
 /** Keep only what is well formed: a trimmed printable host name, known permission keys with known states. Anything else is dropped. */
 export function sanitizeRemoteDesktopLocalExtras(value: unknown): RemoteDesktopLocalExtras {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const raw = value as { deviceName?: unknown; permissions?: unknown; version?: unknown; daemon?: unknown };
+  const raw = value as {
+    deviceName?: unknown;
+    permissions?: unknown;
+    version?: unknown;
+    daemon?: unknown;
+    claimState?: unknown;
+    qrClaim?: unknown;
+  };
   const out: RemoteDesktopLocalExtras = {};
   if (typeof raw.deviceName === 'string') {
     // eslint-disable-next-line no-control-regex
@@ -319,6 +337,17 @@ export function sanitizeRemoteDesktopLocalExtras(value: unknown): RemoteDesktopL
     const daemon = sanitizeRemoteDesktopLocalDaemonStatus(raw.daemon);
     if (daemon) out.daemon = daemon;
   }
+  if (raw.claimState === SERVER_CLAIM_STATE.UNCLAIMED || raw.claimState === SERVER_CLAIM_STATE.CLAIMED) {
+    out.claimState = raw.claimState;
+  }
+  if (raw.qrClaim !== undefined) {
+    if (raw.qrClaim === null) {
+      out.qrClaim = null;
+    } else {
+      const qrClaim = sanitizeRemoteDesktopLocalQrState(raw.qrClaim);
+      if (qrClaim) out.qrClaim = qrClaim;
+    }
+  }
   return out;
 }
 
@@ -338,6 +367,8 @@ export interface RemoteDesktopLocalStatus {
   paused: boolean;
   connections: readonly RemoteDesktopLocalConnection[];
   daemon?: RemoteDesktopLocalDaemonStatus;
+  claimState?: ServerClaimState;
+  qrClaim?: RemoteDesktopLocalQrState | null;
 }
 
 export function isRemoteDesktopLocalMode(value: unknown): value is RemoteDesktopAccessMode {

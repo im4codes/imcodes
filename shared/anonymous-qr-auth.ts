@@ -147,3 +147,71 @@ export interface DaemonClaimUpdatedMessage {
   teamId?: string | null;
   serverName?: string;
 }
+
+export const LOCAL_QR_PANEL_STATUS = Object.freeze({
+  IDLE: 'idle',
+  PENDING: 'pending',
+  CONFIRMED: 'confirmed',
+  EXPIRED: 'expired',
+  CANCELLED: 'cancelled',
+  ERROR: 'error',
+} as const);
+
+export type LocalQrPanelStatus =
+  typeof LOCAL_QR_PANEL_STATUS[keyof typeof LOCAL_QR_PANEL_STATUS];
+
+const LOCAL_QR_PANEL_STATUS_SET = new Set<string>(Object.values(LOCAL_QR_PANEL_STATUS));
+
+export interface RemoteDesktopLocalQrState {
+  status: LocalQrPanelStatus;
+  qrUrl?: string;
+  qrSize?: number;
+  qrPath?: string;
+  expiresAt?: number;
+  error?: string;
+}
+
+/**
+ * Sanitize QR state exposed to local browser UI. Never forwards `pollSecret`,
+ * `sessionId`, or raw daemon tokens.
+ */
+export function sanitizeRemoteDesktopLocalQrState(
+  value: unknown,
+): RemoteDesktopLocalQrState | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  if (typeof raw.status !== 'string' || !LOCAL_QR_PANEL_STATUS_SET.has(raw.status)) {
+    return undefined;
+  }
+  const out: RemoteDesktopLocalQrState = {
+    status: raw.status as LocalQrPanelStatus,
+  };
+  if (typeof raw.qrUrl === 'string' && raw.qrUrl.length > 0 && raw.qrUrl.length <= 512) {
+    try {
+      const parsed = new URL(raw.qrUrl);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        out.qrUrl = parsed.toString();
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (
+    typeof raw.qrSize === 'number'
+    && Number.isSafeInteger(raw.qrSize)
+    && raw.qrSize >= 21
+    && raw.qrSize <= 200
+  ) {
+    out.qrSize = raw.qrSize;
+  }
+  if (typeof raw.qrPath === 'string' && raw.qrPath.length > 0 && raw.qrPath.length <= 200_000) {
+    out.qrPath = raw.qrPath;
+  }
+  if (typeof raw.expiresAt === 'number' && Number.isFinite(raw.expiresAt) && raw.expiresAt > 0) {
+    out.expiresAt = raw.expiresAt;
+  }
+  if (typeof raw.error === 'string' && raw.error.length > 0) {
+    out.error = raw.error.slice(0, 120);
+  }
+  return out;
+}

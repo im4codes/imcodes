@@ -17,6 +17,8 @@ pub const ENROLLMENT_BLOB_MAX_BODY_BYTES: usize = 32 * 1024;
 pub const ENROLLMENT_TOKEN_MAX_BYTES: usize = 4096;
 pub const WINDOWS_ENROLLMENT_CERTIFICATE_TYPE: u16 = 0x0ef1;
 pub const WINDOWS_CERTIFICATE_REVISION: u16 = 0x0200;
+pub const DEFAULT_ANONYMOUS_SERVER_URL: &str = "https://app.im.codes";
+pub const QR_AUTH_MODE_CLAIM_ONLY: &str = "claim_only";
 
 fn default_credential_version() -> u32 {
     1
@@ -54,6 +56,50 @@ pub struct ControlledNodeCredential {
     pub enrolled_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_state: Option<String>,
+}
+
+impl ControlledNodeCredential {
+    pub fn normalized_claim_state(&self) -> &str {
+        match self.claim_state.as_deref() {
+            Some("unclaimed") => "unclaimed",
+            _ => "claimed",
+        }
+    }
+
+    pub fn is_unclaimed(&self) -> bool {
+        self.normalized_claim_state() == "unclaimed"
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QrAuthCreateResult {
+    pub session_id: String,
+    pub qr_secret: String,
+    pub poll_secret: String,
+    pub qr_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_deep_link: Option<String>,
+    pub expires_at: u64,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QrAuthPollResult {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -393,7 +439,225 @@ pub async fn redeem_enrollment_v2(payload: &EnrollmentPayload) -> Result<Control
             .map(String::from),
         enrolled_at: Some(now_epoch_ms()),
         bound_user: None,
+        claim_state: Some("claimed".to_string()),
     })
+}
+
+fn sanitize_anonymous_device_name(raw: Option<&str>) -> Option<String> {
+    let candidate = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(host_name_fallback);
+    let trimmed: String = candidate.trim().chars().take(64).collect();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Enrolls an unclaimed node anonymously against `<serverUrl>/api/enroll/anonymous`.
+pub async fn anonymous_enroll(
+    server_url: &str,
+    node_role: Option<&str>,
+    device_name: Option<&str>,
+    install_id: Option<&str>,
+) -> Result<ControlledNodeCredential, String> {
+    let origin = normalize_server_origin(server_url)?;
+    let role = node_role
+        .map(str::trim)
+        .filter(|s| *s == "controlled" || *s == "full")
+        .unwrap_or("controlled");
+    let resolved_install_id = install_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(128).collect::<String>())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut body = json!({
+        "os": runtime_os(),
+        "arch": runtime_arch(),
+        "abiProfile": ABI_PROFILE_EDGE,
+        "nodeRole": role,
+        "installId": resolved_install_id,
+    });
+    if let Some(name) = sanitize_anonymous_device_name(device_name) {
+        body["deviceName"] = Value::String(name);
+    }
+
+    let endpoint = format!("{origin}/api/enroll/anonymous");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| format!("http_client_build:{e}"))?;
+    let resp = client
+        .post(&endpoint)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("anonymous_enroll_request_failed:{e}"))?;
+
+    if resp.status().is_redirection() {
+        return Err("anonymous_enroll_redirect_forbidden".to_string());
+    }
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("anonymous_enroll_http_{status}:{text}"));
+    }
+    let resp_origin = normalize_server_origin(resp.url().as_str())?;
+    if resp_origin != origin {
+        return Err("anonymous_enroll_origin_mismatch".to_string());
+    }
+
+    let parsed: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("anonymous_enroll_response_json:{e}"))?;
+    let server_id = parsed
+        .get("serverId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("anonymous_enroll_missing_server_id")?
+        .to_string();
+    let token = parsed
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("anonymous_enroll_missing_token")?
+        .to_string();
+    let node_id = parsed
+        .get("nodeId")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_node_id(s))
+        .ok_or("anonymous_enroll_invalid_node_id")?
+        .to_string();
+    let claim_state = match parsed.get("claimState").and_then(|v| v.as_str()) {
+        Some("claimed") => "claimed".to_string(),
+        _ => "unclaimed".to_string(),
+    };
+    let resp_role = parsed
+        .get("nodeRole")
+        .and_then(|v| v.as_str())
+        .filter(|s| *s == "controlled" || *s == "full")
+        .unwrap_or(role)
+        .to_string();
+    let persisted_origin = parsed
+        .get("serverUrl")
+        .and_then(|v| v.as_str())
+        .and_then(|s| normalize_server_origin(s).ok())
+        .unwrap_or(origin);
+
+    Ok(ControlledNodeCredential {
+        version: 2,
+        server_id,
+        server_url: persisted_origin,
+        node_id: Some(node_id),
+        token,
+        install_id: resolved_install_id,
+        abi_profile: ABI_PROFILE_EDGE.to_string(),
+        node_role: resp_role,
+        ref_name: None,
+        display_name: sanitize_anonymous_device_name(device_name),
+        enrolled_at: Some(now_epoch_ms()),
+        bound_user: None,
+        claim_state: Some(claim_state),
+    })
+}
+
+/// Creates a server-backed QR auth session using the daemon's credential.
+pub async fn create_qr_auth_session(
+    cred: &ControlledNodeCredential,
+    mode: &str,
+) -> Result<QrAuthCreateResult, String> {
+    let origin = normalize_server_origin(&cred.server_url)?;
+    let endpoint = format!("{origin}/api/qr-auth/create");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("http_client_build:{e}"))?;
+    let resp = client
+        .post(&endpoint)
+        .header("X-Server-Id", &cred.server_id)
+        .bearer_auth(&cred.token)
+        .json(&json!({ "mode": mode }))
+        .send()
+        .await
+        .map_err(|e| format!("qr_create_request_failed:{e}"))?;
+
+    if resp.status().is_redirection() {
+        return Err("qr_create_redirect_forbidden".to_string());
+    }
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("qr_create_http_{status}:{text}"));
+    }
+    let resp_origin = normalize_server_origin(resp.url().as_str())?;
+    if resp_origin != origin {
+        return Err("qr_create_origin_mismatch".to_string());
+    }
+    let parsed: QrAuthCreateResult = resp
+        .json()
+        .await
+        .map_err(|e| format!("qr_create_response_json:{e}"))?;
+    if parsed.session_id.trim().is_empty()
+        || parsed.qr_secret.trim().is_empty()
+        || parsed.poll_secret.trim().is_empty()
+        || parsed.qr_url.trim().is_empty()
+    {
+        return Err("qr_create_incomplete_response".to_string());
+    }
+    Ok(parsed)
+}
+
+/// Polls a server-backed QR auth session without daemon bearer credentials.
+pub async fn poll_qr_auth_session(
+    server_url: &str,
+    session_id: &str,
+    poll_secret: &str,
+) -> Result<QrAuthPollResult, String> {
+    let origin = normalize_server_origin(server_url)?;
+    let endpoint = format!("{origin}/api/qr-auth/poll");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("http_client_build:{e}"))?;
+    let resp = client
+        .post(&endpoint)
+        .json(&json!({
+            "sessionId": session_id,
+            "pollSecret": poll_secret,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("qr_poll_request_failed:{e}"))?;
+
+    if resp.status().is_redirection() {
+        return Err("qr_poll_redirect_forbidden".to_string());
+    }
+    if !resp.status().is_success() {
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("qr_poll_http_{status}:{text}"));
+    }
+    let resp_origin = normalize_server_origin(resp.url().as_str())?;
+    if resp_origin != origin {
+        return Err("qr_poll_origin_mismatch".to_string());
+    }
+    let parsed: QrAuthPollResult = resp
+        .json()
+        .await
+        .map_err(|e| format!("qr_poll_response_json:{e}"))?;
+    if parsed.status.trim().is_empty() {
+        return Err("qr_poll_missing_status".to_string());
+    }
+    Ok(parsed)
 }
 
 fn normalize_non_root_binding_user(raw: Option<&str>) -> Option<String> {
@@ -1064,6 +1328,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         assert!(backfill_bound_user_with(&mut cred, || Some("k".to_string())));
         assert_eq!(cred.bound_user.as_deref(), Some("k"));
@@ -1092,5 +1357,130 @@ mod tests {
         assert_eq!(root_only.bound_user, None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn credential_claim_state_defaults_to_claimed_for_legacy_json() {
+        let legacy_json = r#"{
+            "version": 2,
+            "serverId": "srv_legacy",
+            "serverUrl": "https://app.im.codes",
+            "nodeId": "1234567890",
+            "token": "tok_legacy"
+        }"#;
+        let legacy: ControlledNodeCredential = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.claim_state, None);
+        assert_eq!(legacy.normalized_claim_state(), "claimed");
+        assert!(!legacy.is_unclaimed());
+
+        let unclaimed_json = r#"{
+            "version": 2,
+            "serverId": "srv_anon",
+            "serverUrl": "https://app.im.codes",
+            "nodeId": "1234567890",
+            "token": "tok_anon",
+            "claimState": "unclaimed"
+        }"#;
+        let unclaimed: ControlledNodeCredential = serde_json::from_str(unclaimed_json).unwrap();
+        assert_eq!(unclaimed.normalized_claim_state(), "unclaimed");
+        assert!(unclaimed.is_unclaimed());
+    }
+
+    #[tokio::test]
+    async fn anonymous_enroll_and_qr_create_and_poll_work_against_mock_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", addr.port());
+        let origin_srv = origin.clone();
+
+        let server_task = tokio::spawn(async move {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if idx == 0 {
+                    assert!(req.starts_with("POST /api/enroll/anonymous "), "{req}");
+                    assert!(req.contains("\"nodeRole\":\"controlled\""), "{req}");
+                    (
+                        "201 Created",
+                        json!({
+                            "serverId": "srv_anon_1",
+                            "token": "tok_anon_secret",
+                            "nodeId": "2345678901",
+                            "serverUrl": origin_srv,
+                            "claimState": "unclaimed",
+                            "nodeRole": "controlled",
+                            "anonymousExpiresAt": 9999999999999u64,
+                        }),
+                    )
+                } else if idx == 1 {
+                    assert!(req.starts_with("POST /api/qr-auth/create "), "{req}");
+                    let lower = req.to_ascii_lowercase();
+                    assert!(lower.contains("x-server-id: srv_anon_1"), "{req}");
+                    assert!(lower.contains("authorization: bearer tok_anon_secret"), "{req}");
+                    (
+                        "201 Created",
+                        json!({
+                            "sessionId": "qr_sess_1234567890abcdef",
+                            "qrSecret": "qr_sec_abcdefghijklmnopqrstuvwxyz",
+                            "pollSecret": "poll_sec_abcdefghijklmnopqrstuvwxyz",
+                            "qrUrl": format!("{origin_srv}/qr-auth?s=qr_sess_1234567890abcdef&k=qr_sec_abcdefghijklmnopqrstuvwxyz"),
+                            "qrDeepLink": "imcodes://qr-auth?s=qr_sess_1234567890abcdef&k=qr_sec_abcdefghijklmnopqrstuvwxyz",
+                            "expiresAt": 9999999999999u64,
+                            "mode": "claim_only",
+                        }),
+                    )
+                } else {
+                    assert!(req.starts_with("POST /api/qr-auth/poll "), "{req}");
+                    assert!(req.contains("poll_sec_abcdefghijklmnopqrstuvwxyz"), "{req}");
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "status": "confirmed",
+                            "claimed": true,
+                            "serverId": "srv_anon_1",
+                            "nodeId": "2345678901",
+                            "teamId": "team_1",
+                        }),
+                    )
+                };
+                let body_str = serde_json::to_string(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cred = anonymous_enroll(&origin, None, Some("Test Box"), Some("inst_anon_1"))
+            .await
+            .unwrap();
+        assert_eq!(cred.server_id, "srv_anon_1");
+        assert_eq!(cred.node_id.as_deref(), Some("2345678901"));
+        assert_eq!(cred.token, "tok_anon_secret");
+        assert_eq!(cred.claim_state.as_deref(), Some("unclaimed"));
+        assert!(cred.is_unclaimed());
+
+        let created = create_qr_auth_session(&cred, QR_AUTH_MODE_CLAIM_ONLY)
+            .await
+            .unwrap();
+        assert_eq!(created.session_id, "qr_sess_1234567890abcdef");
+        assert_eq!(created.mode, "claim_only");
+
+        let polled = poll_qr_auth_session(&origin, &created.session_id, &created.poll_secret)
+            .await
+            .unwrap();
+        assert_eq!(polled.status, "confirmed");
+        assert_eq!(polled.claimed, Some(true));
+        assert_eq!(polled.node_id.as_deref(), Some("2345678901"));
+
+        server_task.await.unwrap();
     }
 }

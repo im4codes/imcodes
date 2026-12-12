@@ -1583,9 +1583,9 @@ describe('Desktop Phase 2B pending_setup mode & switchToRuntime', () => {
     const openedUrls: string[] = [];
     let currentTime = 1_700_000_000_000;
     const panel = await startRemoteDesktopLocalPanel({
+      port: 0,
       publicNodeId: '',
       serverUrl: '',
-      port: 0,
       status: () => ({ paused: false, connections: [] }),
       setPaused: async () => {},
       stopAll: async () => {},
@@ -1713,9 +1713,9 @@ describe('Desktop Phase 2B pending_setup mode & switchToRuntime', () => {
       nodeRole: 'controlled' as const,
     }));
     const panel = await startRemoteDesktopLocalPanel({
+      port: 0,
       publicNodeId: '',
       serverUrl: '',
-      port: 0,
       status: () => ({ paused: false, connections: [] }),
       setPaused: async () => {},
       stopAll: async () => {},
@@ -1905,6 +1905,268 @@ describe('Desktop Phase 2B pending_setup mode & switchToRuntime', () => {
       }
       shouldFailExchange = false;
     }
+  });
+
+  it('supports QR login_and_claim setup, anonymous experience setup, and sanitized live QR claim without leaking secrets', async () => {
+    const { DESKTOP_SETUP_LOCAL_ACTION } = await import('../../shared/desktop-setup-auth.js');
+    const { LOCAL_QR_PANEL_STATUS } = await import('../../shared/anonymous-qr-auth.js');
+    let pollCount = 0;
+    let boundApiKey = '';
+    let switchedState = {
+      claimState: 'unclaimed' as 'unclaimed' | 'claimed',
+      qrClaim: null as Record<string, unknown> | null,
+    };
+
+    const panel = await startRemoteDesktopLocalPanel({
+      port: 0,
+      publicNodeId: '',
+      serverUrl: '',
+      status: () => ({ paused: false, connections: [] }),
+      setPaused: async () => {},
+      stopAll: async () => {},
+      disconnect: async () => false,
+      setup: {
+        prefilledRelayUrl: 'https://relay.example.com',
+        openBrowser: async () => true,
+        qrPollIntervalMs: 10,
+        fetchFn: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url === 'https://relay.example.com/api/qr-auth/create') {
+            const body = JSON.parse(String(init?.body ?? '{}'));
+            expect(body.mode).toBe('login_and_claim');
+            const res = new Response(JSON.stringify({
+              sessionId: 'qr_setup_sess_1234567890',
+              qrSecret: 'qr_setup_sec_abcdefghijklmnop',
+              pollSecret: 'POLL_SECRET_NEVER_TO_BROWSER',
+              qrUrl: 'https://relay.example.com/qr-auth?s=qr_setup_sess_1234567890&t=qr_setup_sec_abcdefghijklmnop',
+              qrDeepLink: 'imcodes://qr-auth?s=qr_setup_sess_1234567890&t=qr_setup_sec_abcdefghijklmnop',
+              expiresAt: Date.now() + 300_000,
+              mode: 'login_and_claim',
+            }), { status: 201 });
+            Object.defineProperty(res, 'url', { value: url });
+            return res;
+          }
+          if (url === 'https://relay.example.com/api/qr-auth/poll') {
+            pollCount += 1;
+            const payload = pollCount >= 2
+              ? { ok: true, status: 'confirmed', claimed: false, loginExchangeCode: 'exchange_code_1234567890123456' }
+              : { ok: true, status: 'pending', expiresAt: Date.now() + 300_000 };
+            const res = new Response(JSON.stringify(payload), { status: 200 });
+            Object.defineProperty(res, 'url', { value: url });
+            return res;
+          }
+          if (url === 'https://relay.example.com/api/qr-auth/exchange') {
+            const res = new Response(JSON.stringify({
+              ok: true,
+              apiKey: 'deck_qr_exchanged_key',
+              userId: 'usr_1',
+              keyId: 'key_1',
+            }), { status: 200 });
+            Object.defineProperty(res, 'url', { value: url });
+            return res;
+          }
+          return new Response('{}', { status: 404 });
+        }) as unknown as typeof fetch,
+        bindRelayAndEnroll: async (_relay, apiKey) => {
+          boundApiKey = apiKey;
+          return {
+            serverId: 'srv_qr_setup',
+            nodeId: '7788990011',
+            token: 'NODE_TOKEN_SECRET_NEVER_EXPOSE',
+            serverUrl: 'https://relay.example.com',
+            nodeRole: 'controlled',
+            claimState: 'claimed',
+          };
+        },
+        enrollAnonymous: async (relayOrigin) => ({
+          serverId: 'srv_anon_runtime',
+          nodeId: '8899001122',
+          token: 'ANON_TOKEN_SECRET_NEVER_EXPOSE',
+          serverUrl: relayOrigin,
+          nodeRole: 'controlled',
+          claimState: 'unclaimed',
+        }),
+        onSetupComplete: async (cred) => {
+          panel.switchToRuntime({
+            publicNodeId: cred.nodeId!,
+            serverUrl: cred.serverUrl,
+            status: () => ({ paused: false, connections: [] }),
+            extras: () => ({
+              claimState: switchedState.claimState,
+              ...(switchedState.qrClaim ? { qrClaim: switchedState.qrClaim as never } : {}),
+            }),
+            setPaused: async () => {},
+            stopAll: async () => {},
+            disconnect: async () => false,
+            startQrClaim: async () => {
+              switchedState.qrClaim = {
+                status: LOCAL_QR_PANEL_STATUS.PENDING,
+                qrUrl: 'https://relay.example.com/qr-auth?s=qr_claim_1&t=sec_1',
+                qrSize: 33,
+                qrPath: 'M0 0h1v1H0z',
+                expiresAt: Date.now() + 300_000,
+                pollSecret: 'RUNTIME_POLL_SECRET_STRIPPED_BY_SANITIZER',
+              };
+              return switchedState.qrClaim as never;
+            },
+            cancelQrClaim: async () => {
+              switchedState.qrClaim = { status: LOCAL_QR_PANEL_STATUS.CANCELLED };
+              return switchedState.qrClaim as never;
+            },
+          });
+        },
+      },
+    });
+    panels.push(panel);
+
+    const origin = new URL(panel.url).origin;
+    const home = await fetch(panel.url);
+    const html = await home.text();
+    const cookie = (home.headers.get('set-cookie') ?? '').split(';')[0]!;
+    const csrf = /"csrf":"([^"]+)"/u.exec(html)![1]!;
+    const authHeaders = {
+      'content-type': 'application/json',
+      cookie,
+      origin,
+      [REMOTE_DESKTOP_LOCAL_MANAGEMENT.CSRF_HEADER]: csrf,
+    };
+
+    // 1. Start QR login -> exposes sanitized SVG geometry without pollSecret
+    const qrStart = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, origin), {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        action: DESKTOP_SETUP_LOCAL_ACTION.START_QR_LOGIN,
+        relayUrl: 'https://relay.example.com',
+      }),
+    });
+    expect(qrStart.status).toBe(200);
+    const qrStartText = await qrStart.text();
+    expect(qrStartText).toContain('"status":"pending"');
+    expect(qrStartText).toContain('"qrPath":"M');
+    expect(qrStartText).not.toContain('POLL_SECRET_NEVER_TO_BROWSER');
+    expect(qrStartText).not.toContain('pollSecret');
+
+    // Poll until QR login finishes chained bind + enrollment + switches to runtime
+    let transitioned = false;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 20));
+      const stateRes = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.STATE_PATH, origin), {
+        headers: { cookie },
+      });
+      const stateJson = await stateRes.json() as Record<string, any>;
+      if (stateJson.publicNodeId === '7788990011' && !stateJson.setup) {
+        transitioned = true;
+        break;
+      }
+    }
+    expect(transitioned).toBe(true);
+    expect(boundApiKey).toBe('deck_qr_exchanged_key');
+
+    // 2. Separate panel tests Anonymous Experience -> live Home QR claim sanitization
+    const anonPanel = await startRemoteDesktopLocalPanel({
+      port: 0,
+      publicNodeId: '',
+      serverUrl: '',
+      status: () => ({ paused: false, connections: [] }),
+      setPaused: async () => {},
+      stopAll: async () => {},
+      disconnect: async () => false,
+      setup: {
+        prefilledRelayUrl: 'https://relay.example.com',
+        openBrowser: async () => true,
+        bindRelayAndEnroll: async () => { throw new Error('unused'); },
+        enrollAnonymous: async (relayOrigin) => ({
+          serverId: 'srv_anon_panel',
+          nodeId: '8899001122',
+          token: 'ANON_SECRET_TOKEN',
+          serverUrl: relayOrigin,
+          nodeRole: 'controlled',
+          claimState: 'unclaimed',
+        }),
+        onSetupComplete: async (cred) => {
+          anonPanel.switchToRuntime({
+            publicNodeId: cred.nodeId!,
+            serverUrl: cred.serverUrl,
+            status: () => ({ paused: false, connections: [] }),
+            extras: () => ({
+              claimState: switchedState.claimState,
+              ...(switchedState.qrClaim ? { qrClaim: switchedState.qrClaim as never } : {}),
+            }),
+            setPaused: async () => {},
+            stopAll: async () => {},
+            disconnect: async () => false,
+            startQrClaim: async () => {
+              switchedState.qrClaim = {
+                status: LOCAL_QR_PANEL_STATUS.PENDING,
+                qrUrl: 'https://relay.example.com/qr-auth?s=qr_claim_2&t=sec_2',
+                qrSize: 33,
+                qrPath: 'M0 0h1v1H0z',
+                expiresAt: Date.now() + 300_000,
+                pollSecret: 'RUNTIME_POLL_SECRET_STRIPPED_BY_SANITIZER',
+              };
+              return switchedState.qrClaim as never;
+            },
+            cancelQrClaim: async () => {
+              switchedState.qrClaim = { status: LOCAL_QR_PANEL_STATUS.CANCELLED };
+              return switchedState.qrClaim as never;
+            },
+          });
+        },
+      },
+    });
+    panels.push(anonPanel);
+
+    const aOrigin = new URL(anonPanel.url).origin;
+    const aHome = await fetch(anonPanel.url);
+    const aHtml = await aHome.text();
+    const aCookie = (aHome.headers.get('set-cookie') ?? '').split(';')[0]!;
+    const aCsrf = /"csrf":"([^"]+)"/u.exec(aHtml)![1]!;
+    const aHeaders = {
+      'content-type': 'application/json',
+      cookie: aCookie,
+      origin: aOrigin,
+      [REMOTE_DESKTOP_LOCAL_MANAGEMENT.CSRF_HEADER]: aCsrf,
+    };
+
+    const anonRes = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, aOrigin), {
+      method: 'POST',
+      headers: aHeaders,
+      body: JSON.stringify({
+        action: DESKTOP_SETUP_LOCAL_ACTION.ANONYMOUS_EXPERIENCE,
+        relayUrl: 'https://relay.example.com',
+      }),
+    });
+    expect(anonRes.status).toBe(200);
+
+    const aState1 = await (await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.STATE_PATH, aOrigin), {
+      headers: { cookie: aCookie },
+    })).json() as Record<string, any>;
+    expect(aState1.publicNodeId).toBe('8899001122');
+    expect(aState1.claimState).toBe('unclaimed');
+    expect(aState1.setup).toBeUndefined();
+
+    const claimStart = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, aOrigin), {
+      method: 'POST',
+      headers: aHeaders,
+      body: JSON.stringify({ action: REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_START }),
+    });
+    expect(claimStart.status).toBe(200);
+
+    const aState2Text = await (await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.STATE_PATH, aOrigin), {
+      headers: { cookie: aCookie },
+    })).text();
+    expect(aState2Text).toContain('"claimState":"unclaimed"');
+    expect(aState2Text).toContain('"qrPath":"M0 0h1v1H0z"');
+    expect(aState2Text).not.toContain('RUNTIME_POLL_SECRET_STRIPPED_BY_SANITIZER');
+    expect(aState2Text).not.toContain('ANON_SECRET_TOKEN');
+
+    const claimCancel = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, aOrigin), {
+      method: 'POST',
+      headers: aHeaders,
+      body: JSON.stringify({ action: REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_CANCEL }),
+    });
+    expect(claimCancel.status).toBe(200);
   });
 });
 

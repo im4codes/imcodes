@@ -10,6 +10,7 @@ import {
 import {
   defaultInstallIdentityPath,
   defaultPendingDaemonBindPath,
+  enrollAnonymous,
   enrollDirectV2,
   generateInstallIdentity,
   inspectExecutableReceipt,
@@ -333,5 +334,32 @@ export async function executePendingDesktopSetup({
 
   await removePendingDaemonBind(pendingBindPath).catch(() => {});
 
+  return credential;
+}
+
+export interface ExecuteAnonymousDesktopSetupInput {
+  relayOrigin: string;
+  deps: Pick<
+    PendingDesktopSetupDeps,
+    'credentialPath' | 'abiProfile' | 'fetchFn' | 'platform' | 'arch' | 'hostname' | 'persistCredentialFn'
+  >;
+  onStep?: (step: DesktopSetupStep) => void;
+}
+
+export async function executeAnonymousDesktopSetup(
+  input: ExecuteAnonymousDesktopSetupInput,
+): Promise<ControlledNodeCredential> {
+  const { relayOrigin, deps, onStep } = input;
+  onStep?.('anonymous_enrolling');
+  const credential = await enrollAnonymous({
+    serverUrl: relayOrigin,
+    abiProfile: deps.abiProfile ?? CONTROLLED_NODE_RUNTIME_ABI_PROFILE,
+    ...(deps.platform ? { platform: deps.platform } : {}),
+    ...(deps.arch ? { arch: deps.arch } : {}),
+    ...(deps.hostname ? { deviceName: deps.hostname } : {}),
+    ...(deps.fetchFn ? { fetchFn: deps.fetchFn } : {}),
+  });
+  const saveCredential = deps.persistCredentialFn ?? persistCredential;
+  await saveCredential(credential, deps.credentialPath);
   return credential;
 }

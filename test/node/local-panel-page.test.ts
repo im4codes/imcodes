@@ -544,4 +544,210 @@ describe('the Phase 2B unbound setup wizard markup and strings', () => {
     await postFlow;
     expect(byId.get('localPwCopyBtn')!.hidden).toBe(true);
   });
+
+  it('renders Setup QR SVG, Anonymous Try button, and live Home Unclaimed QR Claim transitions cleanly in ES2019', async () => {
+    const makeEl = (tag: string) => {
+      const attrs = new Map<string, string>();
+      const children: any[] = [];
+      return {
+        tagName: tag.toUpperCase(),
+        className: '',
+        hidden: false,
+        disabled: false,
+        value: '',
+        type: '',
+        textContent: '',
+        title: '',
+        style: {},
+        children,
+        setAttribute: (k: string, v: string) => attrs.set(k, v),
+        getAttribute: (k: string) => attrs.get(k) ?? null,
+        removeAttribute: (k: string) => attrs.delete(k),
+        addEventListener: () => {},
+        appendChild: (c: any) => { children.push(c); return c; },
+        querySelectorAll: () => [],
+        focus: () => {},
+      } as Record<string, any>;
+    };
+    const byId = new Map<string, Record<string, any>>();
+    for (const id of [
+      'nodeId', 'aboutId', 'langSelect', 'navSetup', 'navHome', 'navTraffic',
+      'viewSetup', 'setupRelayInput', 'setupPrefillNote', 'setupAwaitBanner',
+      'setupStepText', 'setupError', 'setupManualForm', 'setupManualToggleBtn', 'setupBrowserBtn', 'setupBindSubmitBtn',
+      'setupQrPanel', 'setupQrSvg', 'setupQrStatus', 'setupQrBtn', 'setupQrCancelBtn', 'setupAnonBtn',
+      'claimBanner', 'claimCard', 'claimQrBody', 'claimQrSvg', 'claimQrStatus', 'claimQrStartBtn', 'claimQrCancelBtn', 'claimQrErr',
+      'statusPill', 'statusText', 'pausedBanner', 'offlineBanner', 'serverBanner', 'serverText', 'allowSwitch',
+      'swOn', 'swOff', 'allowHelp', 'navBadge', 'count', 'stopAll', 'deviceName', 'aboutVersion', 'aboutDevice',
+      'permsCard', 'topGrid', 'permRows', 'localPwCard', 'localPwPill', 'localPwStatusText', 'localPwPolicy',
+      'localPwInput', 'localPwErr', 'localPwToggleBtn', 'localPwSetBtn', 'localPwGenBtn', 'localPwClearBtn',
+      'localPwCopyBtn', 'daemonCard', 'list', 'trafficTotal', 'trafficHomeTotal', 'trafficError', 'trafficHistory',
+      'consentModal', 'consentDialog', 'consentRequester', 'consentModeBadge', 'consentTimer', 'consentAllowBtn',
+      'consentDenyBtn', 'modal', 'dialog', 'daemonBindModal', 'daemonBindForm', 'daemonLogsModal', 'daemonLogsDialog',
+      'copy', 'resume', 'cancel', 'confirmAction', 'daemonStart', 'daemonStop', 'daemonRestart',
+      'daemonAutostartSwitch', 'daemonBindBtn', 'daemonBindCancel', 'daemonBindSubmit', 'daemonLogsBtn',
+      'daemonLogsRefresh', 'daemonLogsClose', 'daemonOpenWeb', 'share', 'manage', 'toast',
+    ]) {
+      const el = makeEl('div');
+      if (id === 'setupRelayInput') el.value = 'https://app.im.codes';
+      if (id === 'localPwPolicy') el.value = 'once';
+      if (id === 'consentModal' || id === 'modal' || id === 'daemonBindModal' || id === 'daemonLogsModal') el.hidden = true;
+      byId.set(id, el);
+    }
+
+    let currentState: Record<string, any> = {
+      publicNodeId: '',
+      paused: false,
+      connections: [],
+      setup: {
+        setupRequired: true,
+        step: 'idle',
+        prefilledRelayUrl: 'https://app.im.codes',
+        qrLogin: {
+          status: 'pending',
+          qrUrl: 'https://app.im.codes/qr-auth?s=s1&t=t1',
+          qrSize: 33,
+          qrPath: 'M0 0h1v1H0z',
+        },
+      },
+    };
+    const postedActions: any[] = [];
+    const intervals: Array<() => Promise<void> | void> = [];
+
+    const sandbox: Record<string, any> = {
+      B: {
+        publicNodeId: '',
+        manageUrl: '',
+        shareUrl: '',
+        csrf: 'c',
+        csrfHeader: 'x-aidesk-csrf',
+        statePath: '/api/state',
+        daemonLogsPath: '/api/daemon/logs',
+        actionPath: '/api/action',
+        externalPath: '/open-external',
+        settingsPath: '/open-settings',
+        langKey: 'aidesk-local-lang',
+        actions: {
+          PAUSE: 'pause',
+          RESUME: 'resume',
+          STOP_ALL: 'stop_all',
+          DISCONNECT: 'disconnect',
+          QR_CLAIM_START: 'qr_claim_start',
+          QR_CLAIM_REFRESH: 'qr_claim_refresh',
+          QR_CLAIM_CANCEL: 'qr_claim_cancel',
+        },
+        setupActions: {
+          START_BROWSER_AUTH: 'setupStartBrowserAuth',
+          CANCEL_BROWSER_AUTH: 'setupCancelBrowserAuth',
+          BIND_MANUAL: 'setupBindManual',
+          ANONYMOUS_EXPERIENCE: 'setupAnonymousExperience',
+          START_QR_LOGIN: 'setupStartQrLogin',
+          CANCEL_QR_LOGIN: 'setupCancelQrLogin',
+        },
+        setupSteps: {
+          IDLE: 'idle',
+          AWAITING_BROWSER: 'awaiting_browser',
+          EXCHANGING_NONCE: 'exchanging_nonce',
+          BINDING_DAEMON: 'binding_daemon',
+          ENROLLING_NODE: 'enrolling_node',
+          ANONYMOUS_ENROLLING: 'anonymous_enrolling',
+          STARTING_RUNTIME: 'starting_runtime',
+          COMPLETED: 'completed',
+          FAILED: 'failed',
+        },
+        daemonActions: { START: 's', STOP: 'st', RESTART: 'r', BIND: 'b', ENABLE_AUTOSTART: 'e', DISABLE_AUTOSTART: 'd' },
+        daemonAutostart: { ENABLED: 'enabled', DISABLED: 'disabled', UNAVAILABLE: 'unavailable' },
+        daemonConn: { CONNECTED: 'connected', CONNECTING: 'connecting', DISCONNECTED: 'disconnected', UNKNOWN: 'unknown' },
+        daemonReason: { NO_ACTIVE_USER: 'no_active_user' },
+        daemonSource: { BUNDLE: 'bundle', CLI: 'cli', NONE: 'none' },
+        modes: { VIEW: 'view', CONTROL: 'control' },
+      },
+      document: {
+        documentElement: { lang: 'en' },
+        body: {},
+        activeElement: null,
+        getElementById: (id: string) => byId.get(id) ?? null,
+        querySelectorAll: () => [],
+        createElement: makeEl,
+        createElementNS: (_ns: string, tag: string) => makeEl(tag),
+        addEventListener: () => {},
+      },
+      window: { location: { reload: () => {} } },
+      navigator: { languages: ['en'], language: 'en' },
+      fetch: async (url: string, init?: { method?: string; body?: string }) => {
+        if (url === '/api/state') {
+          return { ok: true, status: 200, json: async () => currentState };
+        }
+        if (url === '/api/action' && init?.method === 'POST') {
+          postedActions.push(JSON.parse(init.body ?? '{}'));
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return { ok: false, status: 400, json: async () => ({ ok: false }) };
+      },
+      TextEncoder,
+      URL,
+      setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; },
+      setTimeout,
+      clearTimeout,
+      Date,
+      Number,
+      String,
+      Boolean,
+      Array,
+      Object,
+      JSON,
+      Math,
+      Promise,
+      Error,
+      Uint32Array,
+      RegExp,
+    };
+
+    const fullScript = `${uiLocaleEmbedSource()}\n${localPanelStringsEmbedSource()}\n${LOCAL_PANEL_PAGE_SCRIPT}`;
+    runInNewContext(fullScript, sandbox, { timeout: 2_000 });
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Setup QR SVG rendered via createElementNS
+    expect(byId.get('setupQrPanel')!.hidden).toBe(false);
+    expect(byId.get('setupQrSvg')!.children.length).toBe(1);
+    expect(byId.get('setupQrSvg')!.children[0].tagName).toBe('SVG');
+    expect(byId.get('setupQrSvg')!.children[0].children[0].getAttribute('d')).toBe('M0 0h1v1H0z');
+    expect(byId.get('claimCard')!.hidden).toBe(true);
+
+    // Click Anonymous button triggers ANONYMOUS_EXPERIENCE
+    await byId.get('setupAnonBtn')!.onclick();
+    expect(postedActions.some((a) => a.action === 'setupAnonymousExperience')).toBe(true);
+
+    // Switch to Home in unclaimed state with pending qrClaim
+    currentState = {
+      publicNodeId: '1234567890',
+      paused: false,
+      connections: [],
+      claimState: 'unclaimed',
+      qrClaim: {
+        status: 'pending',
+        qrUrl: 'https://app.im.codes/qr-auth?s=s2&t=t2',
+        qrSize: 37,
+        qrPath: 'M1 1h2v2H1z',
+      },
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(byId.get('claimBanner')!.hidden).toBe(false);
+    expect(byId.get('claimCard')!.hidden).toBe(false);
+    expect(byId.get('claimQrBody')!.hidden).toBe(false);
+    expect(byId.get('claimQrSvg')!.children[0].children[0].getAttribute('d')).toBe('M1 1h2v2H1z');
+
+    // Transition to claimed hides banner/card and shows toast
+    currentState = {
+      publicNodeId: '1234567890',
+      paused: false,
+      connections: [],
+      claimState: 'claimed',
+    };
+    await intervals[1]();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(byId.get('claimBanner')!.hidden).toBe(true);
+    expect(byId.get('claimCard')!.hidden).toBe(true);
+    expect(byId.get('toast')!.textContent).toBe(LOCAL_PANEL_STRINGS.en.claimQrSuccess);
+  });
 });

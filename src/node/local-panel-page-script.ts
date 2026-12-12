@@ -26,6 +26,10 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
   var setupRelayEdited = false;
   var setupPrefillDone = false;
   var setupLocalError = '';
+  var setupQrBusy = false;
+  var claimQrBusy = false;
+  var claimLocalError = '';
+  var wasUnclaimed = false;
   var wasInSetup = false;
   var loadSeq = 0;
   var appliedLoadSeq = 0;
@@ -116,6 +120,26 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     node.hidden = false;
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { node.hidden = true; }, 2200);
+  }
+  function renderQrSvg(container, qr) {
+    if (!container) return;
+    container.textContent = '';
+    if (!qr || !qr.qrPath || !qr.qrSize) {
+      container.hidden = true;
+      return;
+    }
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + String(qr.qrSize) + ' ' + String(qr.qrSize));
+    svg.setAttribute('width', '168');
+    svg.setAttribute('height', '168');
+    svg.setAttribute('role', 'img');
+    svg.setAttribute('aria-hidden', 'true');
+    var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', String(qr.qrPath));
+    path.setAttribute('fill', 'currentColor');
+    svg.appendChild(path);
+    container.appendChild(svg);
+    container.hidden = false;
   }
 
   // ---- rendering --------------------------------------------------------
@@ -398,6 +422,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     if (step === B.setupSteps.EXCHANGING_NONCE) return T('setupStepExchanging');
     if (step === B.setupSteps.BINDING_DAEMON) return T('setupStepBindingDaemon');
     if (step === B.setupSteps.ENROLLING_NODE) return T('setupStepEnrollingNode');
+    if (step === B.setupSteps.ANONYMOUS_ENROLLING) return T('setupStepAnonymous');
     if (step === B.setupSteps.STARTING_RUNTIME) return T('setupStepStartingRuntime');
     if (step === B.setupSteps.COMPLETED) return T('setupComplete');
     return '';
@@ -407,6 +432,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     if (code === 'setup_relay_invalid') return T('setupRelayInvalid');
     if (code === 'setup_bind_invalid') return T('setupBindInvalid');
     if (code === 'setup_server_unsupported') return T('setupServerUnsupported');
+    if (code === 'setup_qr_failed') return T('setupQrFailed');
     if (code === 'daemon_not_installed') return T('daemonNotInstalledHint');
     if (code === 'daemon_no_active_user') return T('daemonNoActiveUserHint');
     return T('setupBindFailed');
@@ -453,15 +479,105 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
     $('setupError').textContent = errText;
     $('setupManualForm').hidden = !setupManualOpen;
     $('setupManualToggleBtn').textContent = T(setupManualOpen ? 'setupManualHide' : 'setupManualToggle');
+    var qrLogin = s && s.qrLogin ? s.qrLogin : null;
+    var qrPanel = $('setupQrPanel');
+    var qrBtn = $('setupQrBtn');
+    var qrCancelBtn = $('setupQrCancelBtn');
+    if (qrPanel && qrBtn && qrCancelBtn) {
+      if (qrLogin && qrLogin.status === 'pending' && qrLogin.qrPath) {
+        qrPanel.hidden = false;
+        renderQrSvg($('setupQrSvg'), qrLogin);
+        $('setupQrStatus').textContent = T('setupQrWaiting');
+        qrBtn.textContent = T('setupQrRefresh');
+        qrCancelBtn.hidden = false;
+      } else if (qrLogin && qrLogin.status === 'expired') {
+        qrPanel.hidden = false;
+        renderQrSvg($('setupQrSvg'), null);
+        $('setupQrStatus').textContent = T('setupQrExpired');
+        qrBtn.textContent = T('setupQrRefresh');
+        qrCancelBtn.hidden = false;
+      } else if (qrLogin && qrLogin.status === 'error') {
+        qrPanel.hidden = false;
+        renderQrSvg($('setupQrSvg'), null);
+        $('setupQrStatus').textContent = T('setupQrFailed');
+        qrBtn.textContent = T('setupQrRefresh');
+        qrCancelBtn.hidden = false;
+      } else {
+        qrPanel.hidden = true;
+        renderQrSvg($('setupQrSvg'), null);
+        qrBtn.textContent = T('setupQrStart');
+        qrCancelBtn.hidden = true;
+      }
+    }
     var inProgress = setupBusy || awaiting || (s && B.setupSteps && (
       s.step === B.setupSteps.EXCHANGING_NONCE ||
       s.step === B.setupSteps.BINDING_DAEMON ||
       s.step === B.setupSteps.ENROLLING_NODE ||
+      s.step === B.setupSteps.ANONYMOUS_ENROLLING ||
       s.step === B.setupSteps.STARTING_RUNTIME
     ));
     $('setupRelayInput').disabled = Boolean(inProgress);
     $('setupBrowserBtn').disabled = Boolean(inProgress);
     $('setupBindSubmitBtn').disabled = Boolean(inProgress);
+    if ($('setupQrBtn')) $('setupQrBtn').disabled = Boolean(inProgress || setupQrBusy);
+    if ($('setupQrCancelBtn')) $('setupQrCancelBtn').disabled = Boolean(setupQrBusy);
+    if ($('setupAnonBtn')) $('setupAnonBtn').disabled = Boolean(inProgress || setupQrBusy);
+  }
+
+  function renderClaimCard() {
+    var banner = $('claimBanner');
+    var card = $('claimCard');
+    if (!banner || !card) return;
+    if (!state || isSetupActive() || offline) {
+      banner.hidden = true;
+      card.hidden = true;
+      renderQrSvg($('claimQrSvg'), null);
+      return;
+    }
+    if (state.claimState === 'unclaimed') {
+      wasUnclaimed = true;
+      banner.hidden = false;
+      card.hidden = false;
+      var qc = state.qrClaim || null;
+      var body = $('claimQrBody');
+      var status = $('claimQrStatus');
+      var startBtn = $('claimQrStartBtn');
+      var cancelBtn = $('claimQrCancelBtn');
+      var errEl = $('claimQrErr');
+      if (qc && qc.status === 'pending' && qc.qrPath) {
+        body.hidden = false;
+        renderQrSvg($('claimQrSvg'), qc);
+        status.textContent = T('claimQrWaiting');
+        startBtn.textContent = T('claimQrRefresh');
+        cancelBtn.hidden = false;
+      } else if (qc && qc.status === 'expired') {
+        body.hidden = false;
+        renderQrSvg($('claimQrSvg'), null);
+        status.textContent = T('claimQrExpired');
+        startBtn.textContent = T('claimQrRefresh');
+        cancelBtn.hidden = false;
+      } else {
+        body.hidden = true;
+        renderQrSvg($('claimQrSvg'), null);
+        status.textContent = '';
+        startBtn.textContent = T('claimQrStart');
+        cancelBtn.hidden = true;
+      }
+      var errMsg = claimLocalError || (qc && qc.error ? qc.error : '');
+      errEl.hidden = !errMsg;
+      errEl.textContent = errMsg ? T('claimQrFailed') : '';
+      startBtn.disabled = Boolean(claimQrBusy);
+      cancelBtn.disabled = Boolean(claimQrBusy);
+      return;
+    }
+    banner.hidden = true;
+    card.hidden = true;
+    renderQrSvg($('claimQrSvg'), null);
+    if (wasUnclaimed) {
+      wasUnclaimed = false;
+      claimLocalError = '';
+      toast(T('claimQrSuccess'));
+    }
   }
 
   function clearLocalPasswordCopy() {
@@ -569,6 +685,7 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
 
   function renderAll() {
     renderSetup();
+    renderClaimCard();
     renderStatus();
     renderPermissions();
     renderLocalPassword();
@@ -1197,6 +1314,120 @@ export const LOCAL_PANEL_PAGE_SCRIPT = String.raw`
         }).then(function () {
           setupBusy = false;
           if (reloading) return;
+          return load();
+        });
+      };
+    }
+    if ($('setupQrBtn')) {
+      $('setupQrBtn').onclick = function () {
+        if (setupBusy || setupQrBusy || !B.setupActions) return;
+        var relay = String($('setupRelayInput').value || '').trim();
+        if (!isValidHttpUrl(relay)) {
+          setupLocalError = 'setup_relay_invalid';
+          renderSetup();
+          $('setupRelayInput').focus();
+          return;
+        }
+        setupLocalError = '';
+        setupQrBusy = true;
+        renderSetup();
+        var reloading = false;
+        post(B.actionPath, { action: B.setupActions.START_QR_LOGIN, relayUrl: relay, locale: locale }).then(function (response) {
+          if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
+          if (response.ok) return null;
+          return response.json().catch(function () { return null; }).then(function (data) {
+            setupLocalError = data && data.error ? data.error : 'setup_qr_failed';
+          });
+        }).catch(function () {
+          setupLocalError = 'setup_qr_failed';
+        }).then(function () {
+          setupQrBusy = false;
+          if (reloading) return;
+          return load();
+        });
+      };
+    }
+    if ($('setupQrCancelBtn')) {
+      $('setupQrCancelBtn').onclick = function () {
+        if (setupQrBusy || !B.setupActions) return;
+        setupQrBusy = true;
+        renderSetup();
+        post(B.actionPath, { action: B.setupActions.CANCEL_QR_LOGIN }).then(function (response) {
+          if (response && response.status === 401 && recoverExpiredSession()) return null;
+          setupLocalError = '';
+          return null;
+        }).catch(function () {
+          return null;
+        }).then(function () {
+          setupQrBusy = false;
+          return load();
+        });
+      };
+    }
+    if ($('setupAnonBtn')) {
+      $('setupAnonBtn').onclick = function () {
+        if (setupBusy || setupQrBusy || !B.setupActions) return;
+        var relay = String($('setupRelayInput').value || '').trim();
+        if (!isValidHttpUrl(relay)) {
+          setupLocalError = 'setup_relay_invalid';
+          renderSetup();
+          $('setupRelayInput').focus();
+          return;
+        }
+        setupLocalError = '';
+        setupBusy = true;
+        renderSetup();
+        var reloading = false;
+        post(B.actionPath, { action: B.setupActions.ANONYMOUS_EXPERIENCE, relayUrl: relay, locale: locale }).then(function (response) {
+          if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
+          if (response.ok) return null;
+          return response.json().catch(function () { return null; }).then(function (data) {
+            setupLocalError = data && data.error ? data.error : 'setup_bind_failed';
+          });
+        }).catch(function () {
+          setupLocalError = 'setup_bind_failed';
+        }).then(function () {
+          setupBusy = false;
+          if (reloading) return;
+          return load();
+        });
+      };
+    }
+    if ($('claimQrStartBtn')) {
+      $('claimQrStartBtn').onclick = function () {
+        if (claimQrBusy) return;
+        claimQrBusy = true;
+        claimLocalError = '';
+        renderClaimCard();
+        var reloading = false;
+        post(B.actionPath, { action: B.actions.QR_CLAIM_START }).then(function (response) {
+          if (response && response.status === 401 && recoverExpiredSession()) { reloading = true; return null; }
+          if (response.ok) return null;
+          return response.json().catch(function () { return null; }).then(function (data) {
+            claimLocalError = data && data.error ? data.error : 'qr_claim_failed';
+          });
+        }).catch(function () {
+          claimLocalError = 'qr_claim_failed';
+        }).then(function () {
+          claimQrBusy = false;
+          if (reloading) return;
+          return load();
+        });
+      };
+    }
+    if ($('claimQrCancelBtn')) {
+      $('claimQrCancelBtn').onclick = function () {
+        if (claimQrBusy) return;
+        claimQrBusy = true;
+        claimLocalError = '';
+        renderClaimCard();
+        post(B.actionPath, { action: B.actions.QR_CLAIM_CANCEL }).then(function (response) {
+          if (response && response.status === 401 && recoverExpiredSession()) return null;
+          return null;
+        }).catch(function () {
+          return null;
+        }).then(function () {
+          claimQrBusy = false;
           return load();
         });
       };

@@ -1,5 +1,8 @@
-use crate::config::DAEMON_VERSION;
-use crate::enrollment::{is_valid_node_id, ControlledNodeCredential};
+use crate::config::{EdgeConfig, DAEMON_VERSION};
+use crate::enrollment::{
+    create_qr_auth_session, is_valid_node_id, persist_credential_and_identity,
+    poll_qr_auth_session, ControlledNodeCredential, QR_AUTH_MODE_CLAIM_ONLY,
+};
 use crate::extension::RemoteDesktopBridge;
 use crate::remote_desktop::{
     constant_time_eq, is_valid_consent_decision, is_valid_local_password_policy, is_valid_rd_id,
@@ -111,6 +114,26 @@ pub struct LocalPanelState {
     pub pending_consents: Vec<LocalPanelConsentRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_password: Option<LocalPanelPasswordState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_claim: Option<LocalPanelQrClaimState>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalPanelQrClaimState {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 pub trait LocalPanelCallbacks: Send + Sync {
@@ -164,6 +187,59 @@ pub trait LocalPanelCallbacks: Send + Sync {
     fn clear_local_password(&self) -> BoxFuture<'_, Result<LocalPanelPasswordState, String>> {
         Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
     }
+
+    fn start_qr_claim(&self) -> BoxFuture<'_, Result<LocalPanelQrClaimState, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+
+    fn cancel_qr_claim(&self) -> BoxFuture<'_, Result<LocalPanelQrClaimState, String>> {
+        Box::pin(async { Err("unsupported_in_edge_build".to_string()) })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EdgeQrClaimRuntime {
+    status: String,
+    session_id: Option<String>,
+    qr_url: Option<String>,
+    qr_size: Option<usize>,
+    qr_path: Option<String>,
+    expires_at: Option<u64>,
+    error: Option<String>,
+}
+
+impl Default for EdgeQrClaimRuntime {
+    fn default() -> Self {
+        Self {
+            status: "idle".to_string(),
+            session_id: None,
+            qr_url: None,
+            qr_size: None,
+            qr_path: None,
+            expires_at: None,
+            error: None,
+        }
+    }
+}
+
+impl EdgeQrClaimRuntime {
+    fn to_public(&self) -> LocalPanelQrClaimState {
+        LocalPanelQrClaimState {
+            status: self.status.clone(),
+            qr_url: self.qr_url.clone(),
+            qr_size: self.qr_size,
+            qr_path: self.qr_path.clone(),
+            expires_at: self.expires_at,
+            error: self.error.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct EdgeCredSync {
+    cfg: EdgeConfig,
+    cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+    cred_watch_tx: watch::Sender<ControlledNodeCredential>,
 }
 
 pub struct EdgeLocalPanelCallbacks {
@@ -171,6 +247,9 @@ pub struct EdgeLocalPanelCallbacks {
     cred_rx: watch::Receiver<ControlledNodeCredential>,
     bridge: Arc<dyn RemoteDesktopBridge>,
     ws_state_rx: watch::Receiver<String>,
+    qr_claim: Arc<Mutex<EdgeQrClaimRuntime>>,
+    cred_sync: Option<EdgeCredSync>,
+    qr_poll_interval: Duration,
 }
 
 impl EdgeLocalPanelCallbacks {
@@ -185,7 +264,30 @@ impl EdgeLocalPanelCallbacks {
             cred_rx,
             bridge,
             ws_state_rx,
+            qr_claim: Arc::new(Mutex::new(EdgeQrClaimRuntime::default())),
+            cred_sync: None,
+            qr_poll_interval: Duration::from_secs(2),
         }
+    }
+
+    pub fn with_cred_sync(
+        mut self,
+        cfg: EdgeConfig,
+        cred_shared: Arc<Mutex<ControlledNodeCredential>>,
+        cred_watch_tx: watch::Sender<ControlledNodeCredential>,
+    ) -> Self {
+        self.cred_sync = Some(EdgeCredSync {
+            cfg,
+            cred_shared,
+            cred_watch_tx,
+        });
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_qr_poll_interval(mut self, interval: Duration) -> Self {
+        self.qr_poll_interval = interval;
+        self
     }
 }
 
@@ -222,9 +324,34 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
             .filter(|u| matches!(u.scheme(), "http" | "https"))
             .map(|u| u.origin().ascii_serialization());
         let bridge = Arc::clone(&self.bridge);
+        let qr_claim = Arc::clone(&self.qr_claim);
         Box::pin(async move {
             bridge.record_local_ui_poll();
             let snap = bridge.local_status_snapshot().await;
+            let claim_state = Some(cred.normalized_claim_state().to_string());
+            let qr_claim_state = {
+                let mut guard = qr_claim.lock().await;
+                if !cred.is_unclaimed() {
+                    if guard.status == "pending" {
+                        guard.status = "confirmed".to_string();
+                    }
+                    guard.session_id = None;
+                    guard.qr_url = None;
+                    guard.qr_size = None;
+                    guard.qr_path = None;
+                    guard.expires_at = None;
+                    guard.error = None;
+                    if guard.status == "confirmed" {
+                        Some(guard.to_public())
+                    } else {
+                        None
+                    }
+                } else if guard.status == "idle" {
+                    None
+                } else {
+                    Some(guard.to_public())
+                }
+            };
             let mut daemon = json!({
                 "available": true,
                 "installed": true,
@@ -259,6 +386,8 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                 daemon: Some(daemon),
                 pending_consents: snap.pending_consents,
                 local_password: snap.local_password,
+                claim_state,
+                qr_claim: qr_claim_state,
             }
         })
     }
@@ -316,6 +445,154 @@ impl LocalPanelCallbacks for EdgeLocalPanelCallbacks {
                 .await
                 .map(|_| ())
                 .map_err(OpenError::Failed)
+        })
+    }
+
+    fn start_qr_claim(&self) -> BoxFuture<'_, Result<LocalPanelQrClaimState, String>> {
+        let cred = self.cred_rx.borrow().clone();
+        let qr_claim = Arc::clone(&self.qr_claim);
+        let mut cred_rx = self.cred_rx.clone();
+        let cred_sync = self.cred_sync.clone();
+        let poll_interval = self.qr_poll_interval;
+        Box::pin(async move {
+            if !cred.is_unclaimed() {
+                let mut guard = qr_claim.lock().await;
+                *guard = EdgeQrClaimRuntime {
+                    status: "confirmed".to_string(),
+                    ..EdgeQrClaimRuntime::default()
+                };
+                return Err("already_claimed".to_string());
+            }
+
+            let created = create_qr_auth_session(&cred, QR_AUTH_MODE_CLAIM_ONLY)
+                .await
+                .map_err(|e| sanitize_known_qr_claim_error(&e).to_string())?;
+            let svg = crate::qr::encode_qr_svg_geometry(&created.qr_url, 2)
+                .map_err(|_| "qr_encode_failed".to_string())?;
+
+            let public = {
+                let mut guard = qr_claim.lock().await;
+                *guard = EdgeQrClaimRuntime {
+                    status: "pending".to_string(),
+                    session_id: Some(created.session_id.clone()),
+                    qr_url: Some(created.qr_url.clone()),
+                    qr_size: Some(svg.view_box_size),
+                    qr_path: Some(svg.path.clone()),
+                    expires_at: Some(created.expires_at),
+                    error: None,
+                };
+                guard.to_public()
+            };
+
+            let qr_claim_weak = Arc::downgrade(&qr_claim);
+            let session_id = created.session_id;
+            let poll_secret = created.poll_secret;
+            let server_url = cred.server_url.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        changed = cred_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                            if !cred_rx.borrow().is_unclaimed() {
+                                if let Some(lock) = qr_claim_weak.upgrade() {
+                                    let mut guard = lock.lock().await;
+                                    if guard.session_id.as_deref() == Some(session_id.as_str()) {
+                                        guard.status = "confirmed".to_string();
+                                        guard.session_id = None;
+                                        guard.qr_url = None;
+                                        guard.qr_size = None;
+                                        guard.qr_path = None;
+                                        guard.expires_at = None;
+                                        guard.error = None;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(poll_interval) => {}
+                    }
+
+                    let Some(lock) = qr_claim_weak.upgrade() else {
+                        break;
+                    };
+                    let still_active = {
+                        let guard = lock.lock().await;
+                        guard.status == "pending"
+                            && guard.session_id.as_deref() == Some(session_id.as_str())
+                    };
+                    if !still_active {
+                        break;
+                    }
+
+                    match poll_qr_auth_session(&server_url, &session_id, &poll_secret).await {
+                        Ok(poll) => match poll.status.as_str() {
+                            "pending" => continue,
+                            "confirmed" => {
+                                if let Some(ref sync) = cred_sync {
+                                    let updated = {
+                                        let mut cguard = sync.cred_shared.lock().await;
+                                        cguard.claim_state = Some("claimed".to_string());
+                                        let _ = persist_credential_and_identity(&sync.cfg, &cguard);
+                                        cguard.clone()
+                                    };
+                                    let _ = sync.cred_watch_tx.send(updated);
+                                }
+                                let mut guard = lock.lock().await;
+                                if guard.session_id.as_deref() == Some(session_id.as_str()) {
+                                    guard.status = "confirmed".to_string();
+                                    guard.session_id = None;
+                                    guard.qr_url = None;
+                                    guard.qr_size = None;
+                                    guard.qr_path = None;
+                                    guard.expires_at = None;
+                                    guard.error = None;
+                                }
+                                break;
+                            }
+                            other => {
+                                let final_status = if other == "cancelled" {
+                                    "cancelled"
+                                } else {
+                                    "expired"
+                                };
+                                let mut guard = lock.lock().await;
+                                if guard.session_id.as_deref() == Some(session_id.as_str()) {
+                                    guard.status = final_status.to_string();
+                                    guard.session_id = None;
+                                    guard.qr_url = None;
+                                    guard.qr_size = None;
+                                    guard.qr_path = None;
+                                    guard.error = None;
+                                }
+                                break;
+                            }
+                        },
+                        Err(err) => {
+                            let safe = sanitize_known_qr_claim_error(&err).to_string();
+                            let mut guard = lock.lock().await;
+                            if guard.session_id.as_deref() == Some(session_id.as_str()) {
+                                guard.error = Some(safe);
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(public)
+        })
+    }
+
+    fn cancel_qr_claim(&self) -> BoxFuture<'_, Result<LocalPanelQrClaimState, String>> {
+        let qr_claim = Arc::clone(&self.qr_claim);
+        Box::pin(async move {
+            let mut guard = qr_claim.lock().await;
+            *guard = EdgeQrClaimRuntime {
+                status: "cancelled".to_string(),
+                ..EdgeQrClaimRuntime::default()
+            };
+            Ok(guard.to_public())
         })
     }
 
@@ -1615,7 +1892,53 @@ async fn handle_connection(mut stream: TcpStream, state: Arc<PanelServerState>) 
                 reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
             }
         },
+        "qr_claim_start" | "qr_claim_refresh" => match state.callbacks.start_qr_claim().await {
+            Ok(qr) => {
+                reply_json(&mut stream, 200, &json!({ "ok": true, "qrClaim": qr })).await;
+            }
+            Err(err) => {
+                let safe = sanitize_known_qr_claim_error(&err);
+                let status = match safe {
+                    "already_claimed" => 409,
+                    "qr_rate_limited" => 429,
+                    "unsupported_in_edge_build" => 501,
+                    _ => 502,
+                };
+                reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+            }
+        },
+        "qr_claim_cancel" => match state.callbacks.cancel_qr_claim().await {
+            Ok(qr) => {
+                reply_json(&mut stream, 200, &json!({ "ok": true, "qrClaim": qr })).await;
+            }
+            Err(err) => {
+                let safe = sanitize_known_qr_claim_error(&err);
+                let status = if safe == "unsupported_in_edge_build" {
+                    501
+                } else {
+                    500
+                };
+                reply_json(&mut stream, status, &json!({ "ok": false, "error": safe })).await;
+            }
+        },
         _ => reply_text(&mut stream, 400, "invalid_action").await,
+    }
+}
+
+fn sanitize_known_qr_claim_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("already_claimed") || lower.contains("device_already_claimed") {
+        "already_claimed"
+    } else if lower.contains("429") || lower.contains("rate_limited") {
+        "qr_rate_limited"
+    } else if lower.contains("401") || lower.contains("unauthorized") {
+        "unauthorized"
+    } else if lower.contains("unsupported_in_edge_build") {
+        "unsupported_in_edge_build"
+    } else if lower.contains("timeout") {
+        "timeout"
+    } else {
+        "qr_claim_failed"
     }
 }
 
@@ -1778,6 +2101,8 @@ mod tests {
                     daemon: None,
                     pending_consents: Vec::new(),
                     local_password: None,
+                    claim_state: None,
+                    qr_claim: None,
                 }
             })
         }
@@ -2168,6 +2493,7 @@ mod tests {
             display_name: None,
             enrolled_at: None,
             bound_user: None,
+            claim_state: None,
         };
         let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(
             crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(
@@ -2545,6 +2871,8 @@ mod tests {
                         daemon: None,
                         pending_consents: Vec::new(),
                         local_password: None,
+                        claim_state: None,
+                        qr_claim: None,
                     }
                 })
             }
@@ -2680,6 +3008,8 @@ mod tests {
                             last_error: Some("raw unkeyed secret PlaintextSecret99 rejected".into()),
                             busy: false,
                         }),
+                        claim_state: None,
+                        qr_claim: None,
                     }
                 })
             }
@@ -2856,5 +3186,164 @@ mod tests {
         assert!(body.contains("consent_expired"));
 
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn edge_local_panel_exposes_unclaimed_state_and_sanitized_qr_claim_flow() {
+        use tokio::net::TcpListener as AsyncTcpListener;
+
+        let dir = std::env::temp_dir().join(format!("imcodes_panel_qr_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EdgeConfig {
+            credential_path: crate::config::default_credential_path(&dir),
+            state_dir: dir.clone(),
+            binary_path: None,
+            log_level: "info".into(),
+            headless: true,
+        };
+
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let origin = format!("http://127.0.0.1:{}", srv_addr.port());
+        let origin_c = origin.clone();
+
+        let mock_srv = tokio::spawn(async move {
+            for idx in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (status, body) = if idx == 0 {
+                    assert!(req.starts_with("POST /api/qr-auth/create "), "{req}");
+                    (
+                        "201 Created",
+                        json!({
+                            "sessionId": "qr_panel_sess_1234567890",
+                            "qrSecret": "qr_panel_sec_abcdefghijklmnop",
+                            "pollSecret": "POLL_SECRET_MUST_NEVER_LEAK_TO_BROWSER",
+                            "qrUrl": format!("{origin_c}/qr-auth?s=qr_panel_sess_1234567890&k=qr_panel_sec_abcdefghijklmnop"),
+                            "qrDeepLink": "imcodes://qr-auth?s=qr_panel_sess_1234567890&k=qr_panel_sec_abcdefghijklmnop",
+                            "expiresAt": 9999999999999u64,
+                            "mode": "claim_only",
+                        }),
+                    )
+                } else {
+                    assert!(req.starts_with("POST /api/qr-auth/poll "), "{req}");
+                    (
+                        "200 OK",
+                        json!({
+                            "ok": true,
+                            "status": "confirmed",
+                            "claimed": true,
+                            "serverId": "srv_panel_unclaimed",
+                            "nodeId": "4567890123",
+                            "teamId": "team_panel",
+                        }),
+                    )
+                };
+                let body_str = serde_json::to_string(&body).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cred = ControlledNodeCredential {
+            version: 2,
+            server_id: "srv_panel_unclaimed".into(),
+            server_url: origin,
+            node_id: Some("4567890123".into()),
+            token: "DAEMON_TOKEN_MUST_NEVER_LEAK".into(),
+            install_id: "inst_panel".into(),
+            abi_profile: "edge".into(),
+            node_role: "controlled".into(),
+            ref_name: None,
+            display_name: None,
+            enrolled_at: None,
+            bound_user: None,
+            claim_state: Some("unclaimed".into()),
+        };
+        persist_credential_and_identity(&cfg, &cred).unwrap();
+        let cred_shared = Arc::new(Mutex::new(cred.clone()));
+        let (cred_tx, cred_rx) = watch::channel(cred);
+        let (_ws_tx, ws_rx) = watch::channel("connected".to_string());
+        let bridge: Arc<dyn RemoteDesktopBridge> = Arc::new(
+            crate::remote_desktop::bridge::EdgeRemoteDesktopBridge::new(
+                cfg.clone(),
+                Arc::clone(&cred_shared),
+            ),
+        );
+        let callbacks = Arc::new(
+            EdgeLocalPanelCallbacks::new(dir.clone(), cred_rx.clone(), bridge, ws_rx)
+                .with_cred_sync(cfg.clone(), Arc::clone(&cred_shared), cred_tx)
+                .with_qr_poll_interval(Duration::from_millis(15)),
+        );
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let server = start_local_panel(SocketAddr::from(([127, 0, 0, 1], 0)), callbacks, stop_rx)
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let host = format!("127.0.0.1:{}", addr.port());
+
+        let (code, hdrs, html) = send_raw_http(
+            addr,
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (cookie, csrf) = extract_cookie_and_csrf(&hdrs, &html);
+
+        // Initial state reports claimState = unclaimed
+        let (code, _, state_body) = send_raw_http(
+            addr,
+            &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert!(state_body.contains("\"claimState\":\"unclaimed\""), "{state_body}");
+
+        // Start QR claim -> creates session & returns SVG geometry without leaking pollSecret or daemon token
+        let start_req = r#"{"action":"qr_claim_start"}"#;
+        let (code, _, start_body) = send_raw_http(
+            addr,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nOrigin: http://{host}\r\n{LOCAL_PANEL_CSRF_HEADER}: {csrf}\r\nContent-Length: {}\r\n\r\n{start_req}",
+                start_req.len()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200, "{start_body}");
+        assert!(start_body.contains("\"status\":\"pending\""), "{start_body}");
+        assert!(start_body.contains("\"qrPath\":\"M"), "{start_body}");
+        assert!(!start_body.contains("POLL_SECRET_MUST_NEVER_LEAK_TO_BROWSER"));
+        assert!(!start_body.contains("DAEMON_TOKEN_MUST_NEVER_LEAK"));
+        assert!(!start_body.contains("pollSecret"));
+
+        // Wait briefly for poll -> confirmed -> credential & /api/state reflect claimed!
+        let mut claimed_seen = false;
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let (code, _, body) = send_raw_http(
+                addr,
+                &format!("GET /api/state HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(code, 200);
+            if body.contains("\"claimState\":\"claimed\"") {
+                claimed_seen = true;
+                assert!(!body.contains("POLL_SECRET_MUST_NEVER_LEAK_TO_BROWSER"));
+                assert!(!body.contains("DAEMON_TOKEN_MUST_NEVER_LEAK"));
+                break;
+            }
+        }
+        assert!(claimed_seen, "claimState never transitioned to claimed");
+        assert!(!crate::enrollment::load_credential(&cfg.credential_path).unwrap().is_unclaimed());
+
+        mock_srv.await.unwrap();
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

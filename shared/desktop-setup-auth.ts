@@ -3,6 +3,11 @@
  * and browser login loopback callback handoff.
  */
 
+import {
+  sanitizeRemoteDesktopLocalQrState,
+  type RemoteDesktopLocalQrState,
+} from './anonymous-qr-auth.js';
+
 export const DESKTOP_SETUP_DEFAULT_RELAY_URL = 'https://app.im.codes' as const;
 export const DESKTOP_SETUP_CALLBACK_PATH = '/setup/callback' as const;
 export const DESKTOP_SETUP_CALLBACK_QUERY_PARAM = 'desktop_callback' as const;
@@ -17,6 +22,7 @@ export const DESKTOP_SETUP_STEP = Object.freeze({
   EXCHANGING_NONCE: 'exchanging_nonce',
   BINDING_DAEMON: 'binding_daemon',
   ENROLLING_NODE: 'enrolling_node',
+  ANONYMOUS_ENROLLING: 'anonymous_enrolling',
   STARTING_RUNTIME: 'starting_runtime',
   COMPLETED: 'completed',
   FAILED: 'failed',
@@ -28,6 +34,7 @@ export const DESKTOP_SETUP_STEPS = [
   DESKTOP_SETUP_STEP.EXCHANGING_NONCE,
   DESKTOP_SETUP_STEP.BINDING_DAEMON,
   DESKTOP_SETUP_STEP.ENROLLING_NODE,
+  DESKTOP_SETUP_STEP.ANONYMOUS_ENROLLING,
   DESKTOP_SETUP_STEP.STARTING_RUNTIME,
   DESKTOP_SETUP_STEP.COMPLETED,
   DESKTOP_SETUP_STEP.FAILED,
@@ -39,6 +46,9 @@ export const DESKTOP_SETUP_LOCAL_ACTION = Object.freeze({
   START_BROWSER_AUTH: 'setupStartBrowserAuth',
   CANCEL_BROWSER_AUTH: 'setupCancelBrowserAuth',
   BIND_MANUAL: 'setupBindManual',
+  ANONYMOUS_EXPERIENCE: 'setupAnonymousExperience',
+  START_QR_LOGIN: 'setupStartQrLogin',
+  CANCEL_QR_LOGIN: 'setupCancelQrLogin',
 } as const);
 
 export type DesktopSetupLocalAction =
@@ -52,6 +62,7 @@ export interface RemoteDesktopLocalSetupStatus {
   existingDaemonBound?: boolean;
   existingDaemonRelayUrl?: string | null;
   browserAuthPending?: boolean;
+  qrLogin?: RemoteDesktopLocalQrState | null;
   error?: string | null;
 }
 
@@ -135,6 +146,7 @@ export function sanitizeRemoteDesktopLocalSetupStatus(
     typeof raw.error === 'string' && raw.error.length > 0
       ? raw.error.slice(0, 240)
       : null;
+  const qrLogin = raw.qrLogin === null ? null : sanitizeRemoteDesktopLocalQrState(raw.qrLogin);
   return {
     setupRequired: raw.setupRequired,
     step,
@@ -143,6 +155,7 @@ export function sanitizeRemoteDesktopLocalSetupStatus(
     ...(typeof raw.existingDaemonBound === 'boolean' ? { existingDaemonBound: raw.existingDaemonBound } : {}),
     ...(existingDaemonRelayUrl ? { existingDaemonRelayUrl } : {}),
     ...(typeof raw.browserAuthPending === 'boolean' ? { browserAuthPending: raw.browserAuthPending } : {}),
+    ...(qrLogin !== undefined ? { qrLogin } : {}),
     ...(error ? { error } : {}),
   };
 }
