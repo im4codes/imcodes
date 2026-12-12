@@ -3,8 +3,9 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import type { Env } from '../env.js';
-import { readResponseBytesBounded } from '../util/bounded-stream.js';
+import { PayloadTooLargeError, readResponseBytesBounded, readStreamBytesBounded } from '../util/bounded-stream.js';
 import {
   resolveCandidateDiscoveryPrefixes,
   resolveCollaboraUrls,
@@ -190,11 +191,22 @@ export function createCollaboraBrowserProxyRoutes(): Hono<{ Bindings: Env }> {
       if (Number.isFinite(contentLen) && contentLen > POST_BODY_MAX_BYTES) {
         return c.text('Payload too large', 413);
       }
-      const arr = new Uint8Array(await c.req.arrayBuffer());
-      if (arr.byteLength > POST_BODY_MAX_BYTES) {
-        return c.text('Payload too large', 413);
+      if (c.req.raw.body) {
+        try {
+          bodyBytes = await readStreamBytesBounded(c.req.raw.body, POST_BODY_MAX_BYTES);
+        } catch (err) {
+          if (err instanceof PayloadTooLargeError) {
+            return c.text('Payload too large', 413);
+          }
+          throw err;
+        }
+      } else {
+        const arr = new Uint8Array(await c.req.arrayBuffer());
+        if (arr.byteLength > POST_BODY_MAX_BYTES) {
+          return c.text('Payload too large', 413);
+        }
+        bodyBytes = arr;
       }
-      bodyBytes = arr;
     }
 
     const forwardHeaders = new Headers();
@@ -277,7 +289,15 @@ export function createCollaboraBrowserProxyRoutes(): Hono<{ Bindings: Env }> {
     return c.text('Collabora upstream unavailable', 502);
   };
 
-  router.on(['GET', 'POST'], '/:version/cool.html', handleCoolHtml);
+  router.get('/:version/cool.html', handleCoolHtml);
+  router.post(
+    '/:version/cool.html',
+    bodyLimit({
+      maxSize: POST_BODY_MAX_BYTES,
+      onError: (c) => c.text('Payload too large', 413),
+    }),
+    handleCoolHtml,
+  );
 
   return router;
 }

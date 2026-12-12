@@ -681,6 +681,22 @@ function extractCollaboraOpIdFromRespValues(values: Record<string, unknown> | nu
   return null;
 }
 
+export function resolveCollaboraFormAction(collaboraUrl: string, restorePending: boolean): string {
+  if (!restorePending) return collaboraUrl;
+  try {
+    const baseOrigin = typeof window !== 'undefined' && window.location ? window.location.origin : 'https://im.invalid';
+    const parsed = new URL(collaboraUrl, baseOrigin);
+    parsed.searchParams.set('imcodes_restore_pending', '1');
+    if (/^https?:\/\//i.test(collaboraUrl)) {
+      return parsed.toString();
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    const sep = collaboraUrl.includes('?') ? '&' : '?';
+    return `${collaboraUrl}${sep}imcodes_restore_pending=1`;
+  }
+}
+
 function OnlyOfficeEditorSlot({
   slot,
   isActive,
@@ -776,6 +792,12 @@ function OnlyOfficeEditorSlot({
   const [scriptError, setScriptError] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const isCollabora = ooConfig.engine === 'collabora';
+  const collaboraFormAction = ooConfig.collaboraUrl
+    ? resolveCollaboraFormAction(
+      ooConfig.collaboraUrl,
+      !isActive && slot.viewportToRestore?.kind === 'collabora',
+    )
+    : undefined;
   const resolvedDocumentType = ooConfig.documentType ?? ooConfig.config?.documentType;
   const resolvedFileType = ooConfig.fileType ?? ooConfig.config?.document?.fileType;
   const isCompactMobile = isMobileOnlyOfficeViewport();
@@ -1845,7 +1867,7 @@ function OnlyOfficeEditorSlot({
           <form
             ref={collaboraFormRef}
             method="POST"
-            action={ooConfig.collaboraUrl}
+            action={collaboraFormAction}
             target={collaboraFrameNameRef.current}
             data-testid={isActive ? 'collabora-wopi-form' : 'collabora-wopi-form-staging'}
             style={{ display: 'none' }}

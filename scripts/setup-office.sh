@@ -979,10 +979,34 @@ elif ! grep -q "handle[[:space:]]\+/collabora/\*" "$CADDY_FILE"; then
     echo "Error: could not locate server upstream reverse_proxy (:19138) in $CADDY_FILE." >&2
     exit 1
   fi
-elif ! grep -q "@collabora_cool_html" "$CADDY_FILE" || ! grep -q "@collabora_branding_pre" "$CADDY_FILE" || ! grep -q "@collabora_branding" "$CADDY_FILE"; then
+elif ! grep -q "handle[[:space:]]\+/collabora/\*" "$CADDY_FILE"; then
   TMP_CADDY="$(mktemp)"
   COLLAB_BLOCK="$(emit_collabora_caddy_block)"
   if awk -v block="$COLLAB_BLOCK" '
+    BEGIN { inserted = 0 }
+    {
+      trimmed = $0
+      sub(/^[[:space:]]+/, "", trimmed)
+      if (trimmed ~ /^reverse_proxy([[:space:]]|$)/ && trimmed ~ /19138/ && !inserted) {
+        print block
+        inserted = 1
+      }
+      print $0
+    }
+    END { if (!inserted) exit 2 }
+  ' "$CADDY_FILE" > "$TMP_CADDY"; then
+    cat "$TMP_CADDY" > "$CADDY_FILE"
+    rm -f "$TMP_CADDY"
+  else
+    rm -f "$TMP_CADDY"
+    echo "Error: could not locate server upstream reverse_proxy (:19138) in $CADDY_FILE." >&2
+    exit 1
+  fi
+else
+  TMP_CADDY="$(mktemp)"
+  COLLAB_BLOCK="$(emit_collabora_caddy_block)"
+  AWK_STATUS=0
+  awk -v block="$COLLAB_BLOCK" '
     function count_delta(str,    s, o, c) {
       s = str
       o = gsub(/\{/, "{", s)
@@ -990,43 +1014,131 @@ elif ! grep -q "@collabora_cool_html" "$CADDY_FILE" || ! grep -q "@collabora_bra
       c = gsub(/\}/, "}", s)
       return o - c
     }
+    function is_stock_body_line(t) {
+      if (t == "" || t ~ /^#/ || t == "}") return 1
+      if (t ~ /^reverse_proxy[[:space:]]+collabora:9980([[:space:]]*\{)?[[:space:]]*$/) return 1
+      if (t ~ /^header_up[[:space:]]+X-Forwarded-Proto[[:space:]]+\{scheme\}[[:space:]]*$/) return 1
+      if (t ~ /^header_up[[:space:]]+X-Forwarded-Host[[:space:]]+\{host\}[[:space:]]*$/) return 1
+      return 0
+    }
     BEGIN {
-      replaced = 0
-      skip_depth = 0
-      in_skip = 0
+      depth = 0
+      site_id = 0
+      in_site = 0
+      in_handle = 0
+      handle_depth = 0
+      handle_site = 0
+      handle_start = 0
+      handle_end = 0
+      handle_is_stock = 1
     }
     {
-      if (in_skip) {
-        skip_depth += count_delta($0)
-        if (skip_depth <= 0) {
-          in_skip = 0
-          skip_depth = 0
-        }
-        next
-      }
-      trimmed = $0
+      lines[NR] = $0
+      raw = $0
+      trimmed = raw
       sub(/^[[:space:]]+/, "", trimmed)
-      if (trimmed ~ /^@(collabora_cool_html|collabora_branding_pre|collabora_branding)([[:space:]]|\{|$)/) {
-        skip_depth = count_delta($0)
-        if (skip_depth > 0) in_skip = 1
-        next
+      sub(/[[:space:]]+$/, "", trimmed)
+      delta = count_delta(raw)
+
+      if (depth == 0 && delta > 0 && trimmed !~ /^#/) {
+        site_id++
+        in_site = 1
       }
-      if (!replaced && trimmed ~ /^handle[[:space:]]+\/collabora\/\*[[:space:]]*\{/) {
-        print block
-        replaced = 1
-        skip_depth = count_delta($0)
-        if (skip_depth > 0) in_skip = 1
-        next
+
+      line_site[NR] = in_site ? site_id : 0
+
+      if (in_site && !in_handle) {
+        if (trimmed ~ /^@collabora_cool_html([[:space:]]|\{|$)/) site_has_cool[site_id] = 1
+        if (trimmed ~ /^@collabora_branding_pre([[:space:]]|\{|$)/) site_has_pre[site_id] = 1
+        if (trimmed ~ /^@collabora_branding([[:space:]]|\{|$)/) site_has_brand[site_id] = 1
+        if (trimmed ~ /^handle[[:space:]]+\/collabora\/\*[[:space:]]*\{/) {
+          in_handle = 1
+          handle_depth = delta
+          handle_site = site_id
+          handle_start = NR
+          handle_is_stock = 1
+          site_handle_count[site_id]++
+          if (handle_depth <= 0) {
+            site_handle_start[handle_site] = handle_start
+            site_handle_end[handle_site] = NR
+            site_handle_stock[handle_site] = (trimmed ~ /^handle[[:space:]]+\/collabora\/\*[[:space:]]*\{[[:space:]]*reverse_proxy[[:space:]]+collabora:9980[[:space:]]*\}[[:space:]]*$/) ? 1 : 0
+            in_handle = 0
+            handle_depth = 0
+          }
+          depth += delta
+          if (depth <= 0) { depth = 0; in_site = 0 }
+          next
+        }
+      } else if (in_handle) {
+        if (!is_stock_body_line(trimmed)) {
+          handle_is_stock = 0
+        }
+        handle_depth += delta
+        if (handle_depth <= 0) {
+          handle_end = NR
+          site_handle_start[handle_site] = handle_start
+          site_handle_end[handle_site] = handle_end
+          site_handle_stock[handle_site] = handle_is_stock
+          in_handle = 0
+          handle_depth = 0
+        }
       }
-      print $0
+
+      depth += delta
+      if (depth <= 0) {
+        depth = 0
+        in_site = 0
+      }
     }
-    END { if (!replaced) exit 2 }
-  ' "$CADDY_FILE" > "$TMP_CADDY"; then
+    END {
+      any_changed = 0
+      has_custom_unmigrated = 0
+      for (s = 1; s <= site_id; s++) {
+        if (site_handle_count[s] == 0) continue
+        already_upgraded = (site_has_cool[s] && site_has_pre[s] && site_has_brand[s])
+        if (already_upgraded) continue
+        if (site_handle_count[s] == 1 && site_handle_stock[s] == 1 && !site_has_cool[s] && !site_has_pre[s] && !site_has_brand[s]) {
+          migrate_site[s] = 1
+          any_changed = 1
+        } else {
+          has_custom_unmigrated = 1
+        }
+      }
+
+      if (!any_changed) {
+        if (has_custom_unmigrated) exit 3
+        exit 4
+      }
+
+      skip_until = 0
+      for (i = 1; i <= NR; i++) {
+        if (i <= skip_until) continue
+        s = line_site[i]
+        if (s > 0 && migrate_site[s] && i == site_handle_start[s]) {
+          print block
+          skip_until = site_handle_end[s]
+          continue
+        }
+        print lines[i]
+      }
+      if (has_custom_unmigrated) exit 5
+    }
+  ' "$CADDY_FILE" > "$TMP_CADDY" || AWK_STATUS=$?
+
+  if [ "$AWK_STATUS" -eq 0 ] || [ "$AWK_STATUS" -eq 5 ]; then
     cat "$TMP_CADDY" > "$CADDY_FILE"
+    rm -f "$TMP_CADDY"
+    if [ "$AWK_STATUS" -eq 5 ]; then
+      echo "Note: preserved custom /collabora/* handler(s) in $CADDY_FILE; merge @collabora_cool_html, @collabora_branding_pre, and @collabora_branding cache-control rules manually for custom blocks." >&2
+    fi
+  elif [ "$AWK_STATUS" -eq 3 ]; then
+    rm -f "$TMP_CADDY"
+    echo "Note: preserved custom /collabora/* handler in $CADDY_FILE; route /collabora/browser/*/cool.html and /collabora/browser/*/branding-pre.js to server:19138 and set >Cache-Control \"no-cache, must-revalidate\" on /collabora/browser/*/branding*.{css,js} manually." >&2
+  elif [ "$AWK_STATUS" -eq 4 ]; then
     rm -f "$TMP_CADDY"
   else
     rm -f "$TMP_CADDY"
-    echo "Error: failed to upgrade /collabora/* block in $CADDY_FILE." >&2
+    echo "Error: failed to inspect /collabora/* block in $CADDY_FILE." >&2
     exit 1
   fi
 fi

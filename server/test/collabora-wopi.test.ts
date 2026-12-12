@@ -2587,6 +2587,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
     let jsBody = 'window.__v = 1;';
     let receivedPostBody = '';
     let receivedQuery = '';
+    let upstreamCoolHtmlCalls = 0;
     const mockCoolwsd = http.createServer((req, res) => {
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       if (reqUrl.pathname === '/collabora/browser/38e5d6ebeb/branding.css') {
@@ -2608,6 +2609,7 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
         return;
       }
       if (reqUrl.pathname === '/collabora/browser/38e5d6ebeb/cool.html') {
+        upstreamCoolHtmlCalls += 1;
         receivedQuery = reqUrl.search;
         const chunks: Buffer[] = [];
         req.on('data', (chunk: Buffer) => chunks.push(chunk));
@@ -2678,6 +2680,32 @@ describe('Collabora WOPI routes & dual-engine security/rework counterexamples', 
 
       const badRes = await app.request('/collabora/browser/..%2Fetc/cool.html');
       expect(badRes.status).toBe(404);
+
+      // 3b. Streaming chunked POST without Content-Length exceeding 256 KiB aborts boundedly with 413 without hitting upstream
+      const callsBeforeTooLarge = upstreamCoolHtmlCalls;
+      let chunksPulled = 0;
+      const chunkedStream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          chunksPulled += 1;
+          if (chunksPulled > 20) {
+            controller.close();
+            return;
+          }
+          controller.enqueue(new Uint8Array(64 * 1024).fill(97));
+        },
+      });
+      const streamedReq = new Request('http://localhost/collabora/browser/38e5d6ebeb/cool.html?WOPISrc=test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: chunkedStream,
+        // @ts-expect-error Node fetch RequestInit supports duplex half for streaming bodies
+        duplex: 'half',
+      });
+      expect(streamedReq.headers.has('content-length')).toBe(false);
+      const tooLargeRes = await app.request(streamedReq);
+      expect(tooLargeRes.status).toBe(413);
+      expect(upstreamCoolHtmlCalls).toBe(callsBeforeTooLarge);
+      expect(chunksPulled).toBeLessThan(10);
 
       // 4. Returns 404 when Collabora is disabled
       const disabledApp = buildApp(

@@ -26,12 +26,14 @@ var brandProductFAQURL = '';
 (function() {
 	var isMobileRequested = false;
 	var isReadOnlyRequested = false;
+	var isRestorePending = false;
 	try {
 		var search = typeof window !== 'undefined' && window.location ? window.location.search : '';
 		if (search && typeof URLSearchParams === 'function') {
 			var params = new URLSearchParams(search);
 			isMobileRequested = params.get('imcodes_mobile') === '1';
 			isReadOnlyRequested = params.get('permission') === 'readonly';
+			isRestorePending = params.get('imcodes_restore_pending') === '1';
 		}
 	} catch (e) {
 		// ignore
@@ -316,7 +318,7 @@ var brandProductFAQURL = '';
 	if (window.__imcodesViewportBridgeInstalled) return;
 	window.__imcodesViewportBridgeInstalled = true;
 
-	var hasRestoredViewport = false;
+	var hasRestoredViewport = isRestorePending;
 	var userInteractedZoom = false;
 	var initialFitWidthApplied = false;
 	var applyingAutoFitZoom = false;

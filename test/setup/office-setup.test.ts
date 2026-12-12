@@ -581,6 +581,86 @@ exit 0
       expect(resUpgradeCaddyRerun.status, resUpgradeCaddyRerun.stderr).toBe(0);
       expect(readFileSync(caddyPath, 'utf8')).toBe(upgradedCaddy);
 
+      // 1c. Legacy stock /collabora/* block inside a site with custom fallback & response headers preserves those customizations
+      const customSiteWithStockHandle = `office.example.com {
+\theader {
+\t\tStrict-Transport-Security "max-age=31536000;"
+\t}
+\thandle /collabora/* {
+\t\treverse_proxy collabora:9980 {
+\t\t\theader_up X-Forwarded-Proto {scheme}
+\t\t\theader_up X-Forwarded-Host {host}
+\t\t}
+\t}
+\treverse_proxy custom-server:19199
+}
+`;
+      writeFileSync(caddyPath, customSiteWithStockHandle);
+      const resCustomFallback = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resCustomFallback.status, resCustomFallback.stderr).toBe(0);
+      const migratedCustomFallback = readFileSync(caddyPath, 'utf8');
+      expect(migratedCustomFallback).toContain('Strict-Transport-Security "max-age=31536000;"');
+      expect(migratedCustomFallback).toContain('reverse_proxy custom-server:19199');
+      expect(migratedCustomFallback).toContain('@collabora_cool_html');
+
+      // 1d. Custom /collabora/* handler (custom upstream / TLS / extra header) is preserved verbatim with migration guidance
+      const customHandlerCaddy = `office.example.com {
+\thandle /collabora/* {
+\t\theader X-Custom-Collabora "1"
+\t\treverse_proxy https://custom-collabora.internal:9980 {
+\t\t\theader_up X-Forwarded-Proto {scheme}
+\t\t\ttransport http {
+\t\t\t\ttls_insecure_skip_verify
+\t\t\t}
+\t\t}
+\t}
+\treverse_proxy server:19138
+}
+`;
+      writeFileSync(caddyPath, customHandlerCaddy);
+      const customHandlerInode = statSync(caddyPath).ino;
+      const resPreserveCustom = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resPreserveCustom.status, resPreserveCustom.stderr).toBe(0);
+      expect(statSync(caddyPath).ino).toBe(customHandlerInode);
+      expect(readFileSync(caddyPath, 'utf8')).toBe(customHandlerCaddy);
+      expect(resPreserveCustom.stderr).toContain('preserved custom /collabora/* handler');
+
+      // 1e. Multi-site Caddyfile: already-migrated site is untouched while unmigrated legacy stock site is upgraded independently
+      const multiSiteCaddy = `migrated.example.com {
+${upgradedCaddy.split('\n').slice(1, -2).join('\n')}
+}
+legacy.example.com {
+\thandle /collabora/* {
+\t\treverse_proxy collabora:9980
+\t}
+\treverse_proxy server:19138
+}
+`;
+      writeFileSync(caddyPath, multiSiteCaddy);
+      const resMultiSite = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resMultiSite.status, resMultiSite.stderr).toBe(0);
+      const multiSiteAfter = readFileSync(caddyPath, 'utf8');
+      expect(multiSiteAfter.match(/^\s*@collabora_cool_html\s*\{/gm)?.length).toBe(2);
+      const resMultiSiteRerun = spawnSync(scriptPath, ['--engine=collabora', project], {
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      expect(resMultiSiteRerun.status, resMultiSiteRerun.stderr).toBe(0);
+      expect(readFileSync(caddyPath, 'utf8')).toBe(multiSiteAfter);
+
       const parsedFresh = parse(readFileSync(collabComposePath, 'utf8')) as {
         services: {
           collabora: { environment: Record<string, string>; volumes: string[] };

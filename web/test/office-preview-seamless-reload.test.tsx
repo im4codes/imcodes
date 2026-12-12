@@ -192,7 +192,9 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
     expect(stagingSlotEl.style.width).toBe('100%');
     expect(stagingSlotEl.style.height).toBe('100%');
     expect(stagingSlotEl.style.display).not.toBe('none');
+    expect((queryByTestId('collabora-wopi-form') as HTMLFormElement).action).not.toContain('imcodes_restore_pending=1');
     expect((queryByTestId('collabora-wopi-form-staging') as HTMLFormElement).action).toContain('v=2');
+    expect((queryByTestId('collabora-wopi-form-staging') as HTMLFormElement).action).toContain('imcodes_restore_pending=1');
     // Old session v1 must NOT be released before swap!
     expect(mockReleaseCloudDocEditorSession).not.toHaveBeenCalled();
 
@@ -287,7 +289,9 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
     });
     const stagingV2 = await waitFor(() => getByTestId('collabora-wopi-iframe-staging') as HTMLIFrameElement);
     await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(2));
+    expect((queryByTestId('collabora-wopi-form') as HTMLFormElement).action).not.toContain('imcodes_restore_pending=1');
     expect((queryByTestId('collabora-wopi-form-staging') as HTMLFormElement).action).toContain('v=2');
+    expect((queryByTestId('collabora-wopi-form-staging') as HTMLFormElement).action).not.toContain('imcodes_restore_pending=1');
 
     // Before v2 loads, v3 arrives -> v2 staging discarded & sess-tok-v2 released, active v1 stays mounted
     mockFetchCloudDocState.mockResolvedValue({ docVersion: 3, saveSeq: 0, contentSha256: 'sha-3' });
@@ -1316,153 +1320,172 @@ describe('OfficePreview double-buffered seamless reload + zoom/viewport preserva
     expect(mockReleaseCloudDocEditorSession).toHaveBeenNthCalledWith(2, 'doc_b', 'tok-b', false);
   });
 
-  it('gives imcodes_restore_viewport strict precedence over mobile Writer initial fit-width zoom', () => {
+  it('gives imcodes_restore_viewport strict precedence over mobile Writer initial fit-width zoom even when restore message arrives after docloaded + 80ms timer', () => {
     const brandingPath = path.resolve(__dirname, '../../deploy/collabora/branding-custom.js');
     const brandingSource = fs.readFileSync(brandingPath, 'utf8');
 
-    const messageListeners: Array<(ev: unknown) => void> = [];
-    const scheduledTimers = new Map<number, () => void>();
-    let nextTimerId = 1;
-    let currentZoom = 6;
-    const applyZoomCalls: number[] = [];
-    const setZoomCalls: number[] = [];
-    const parentPosted: unknown[] = [];
+    const runDelayedRestoreScenario = (searchQuery: string) => {
+      const messageListeners: Array<(ev: unknown) => void> = [];
+      const scheduledTimers = new Map<number, () => void>();
+      let nextTimerId = 1;
+      let currentZoom = 6;
+      const applyZoomCalls: number[] = [];
+      const setZoomCalls: number[] = [];
+      const parentPosted: unknown[] = [];
 
-    const docContainer = {
-      scrollTop: 0,
-      scrollLeft: 0,
-      scrollHeight: 2400,
-      clientHeight: 800,
-      scrollWidth: 420,
-      clientWidth: 390,
-      scrollTo({ top, left }: { top?: number; left?: number }) {
-        if (typeof top === 'number') this.scrollTop = top;
-        if (typeof left === 'number') this.scrollLeft = left;
-      },
-      dispatchEvent: () => true,
-    };
+      const docContainer = {
+        scrollTop: 0,
+        scrollLeft: 0,
+        scrollHeight: 2400,
+        clientHeight: 800,
+        scrollWidth: 420,
+        clientWidth: 390,
+        scrollTo({ top, left }: { top?: number; left?: number }) {
+          if (typeof top === 'number') this.scrollTop = top;
+          if (typeof left === 'number') this.scrollLeft = left;
+        },
+        dispatchEvent: () => true,
+      };
 
-    const parentWin = {
-      postMessage: (data: unknown) => parentPosted.push(data),
-    };
+      const parentWin = {
+        postMessage: (data: unknown) => parentPosted.push(data),
+      };
 
-    const sandbox: Record<string, unknown> = {
-      URL,
-      URLSearchParams,
-      Event,
-      setTimeout: (fn: () => void) => {
-        const id = nextTimerId++;
-        scheduledTimers.set(id, fn);
-        return id;
-      },
-      clearTimeout: (id: number) => {
-        scheduledTimers.delete(id);
-      },
-      setInterval: () => 1,
-      clearInterval: () => {},
-      document: {
-        referrer: 'https://app.im.codes/',
-        getElementById: (id: string) => (id === 'document-container' ? docContainer : null),
-        querySelector: () => null,
-        querySelectorAll: () => [],
-        addEventListener: () => {},
-        documentElement: { classList: { add: () => {}, remove: () => {} } },
-      },
-      window: null as unknown,
-    };
-    const winObj: Record<string, unknown> = {
-      location: {
-        href: 'https://app.im.codes/collabora/browser/abc/cool.html?WOPISrc=test&permission=readonly&imcodes_mobile=1',
-        origin: 'https://app.im.codes',
-        search: '?WOPISrc=test&permission=readonly&imcodes_mobile=1',
-      },
-      parent: parentWin,
-      innerWidth: 390,
-      screen: { width: 390 },
-      L: { Browser: { mobile: true } },
-      mode: {
-        isSmallScreenDevice: () => true,
-        isTablet: () => false,
-        getDeviceFormFactor: () => 'mobile',
-      },
-      prefs: { _localStorageCache: {} },
-      requestAnimationFrame: (cb: () => void) => cb(),
-      addEventListener: (type: string, fn: (ev: unknown) => void) => {
-        if (type === 'message') messageListeners.push(fn);
-      },
-      app: {
-        dpiScale: 1,
-        file: { permission: 'readonly' },
-        isReadOnly: () => true,
-        events: { on: () => {} },
-        activeDocument: {
-          getScaleZoom: (ratio: number) => currentZoom + Math.log(ratio) / Math.log(1.2),
-          activeLayout: {
-            type: 'ViewLayoutWriter',
-            theUserChoseTheView: false,
-            getDocumentAnchorSection: () => ({ size: [390, 800] }),
-            getPagesWidth: () => 470,
-            applyZoom: (z: number) => {
-              applyZoomCalls.push(z);
-              currentZoom = z;
+      const sandbox: Record<string, unknown> = {
+        URL,
+        URLSearchParams,
+        Event,
+        setTimeout: (fn: () => void) => {
+          const id = nextTimerId++;
+          scheduledTimers.set(id, fn);
+          return id;
+        },
+        clearTimeout: (id: number) => {
+          scheduledTimers.delete(id);
+        },
+        setInterval: () => 1,
+        clearInterval: () => {},
+        document: {
+          referrer: 'https://app.im.codes/',
+          getElementById: (id: string) => (id === 'document-container' ? docContainer : null),
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          addEventListener: () => {},
+          documentElement: { classList: { add: () => {}, remove: () => {} } },
+        },
+        window: null as unknown,
+      };
+      const winObj: Record<string, unknown> = {
+        location: {
+          href: `https://app.im.codes/collabora/browser/abc/cool.html${searchQuery}`,
+          origin: 'https://app.im.codes',
+          search: searchQuery,
+        },
+        parent: parentWin,
+        innerWidth: 390,
+        screen: { width: 390 },
+        L: { Browser: { mobile: true } },
+        mode: {
+          isSmallScreenDevice: () => true,
+          isTablet: () => false,
+          getDeviceFormFactor: () => 'mobile',
+        },
+        prefs: { _localStorageCache: {} },
+        requestAnimationFrame: (cb: () => void) => cb(),
+        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+          if (type === 'message') messageListeners.push(fn);
+        },
+        app: {
+          dpiScale: 1,
+          file: { permission: 'readonly' },
+          isReadOnly: () => true,
+          events: { on: () => {} },
+          activeDocument: {
+            getScaleZoom: (ratio: number) => currentZoom + Math.log(ratio) / Math.log(1.2),
+            activeLayout: {
+              type: 'ViewLayoutWriter',
+              theUserChoseTheView: false,
+              getDocumentAnchorSection: () => ({ size: [390, 800] }),
+              getPagesWidth: () => 470,
+              applyZoom: (z: number) => {
+                applyZoomCalls.push(z);
+                currentZoom = z;
+              },
             },
           },
-        },
-        map: {
-          _docLoaded: true,
-          _permission: 'readonly',
-          isReadOnlyMode: () => true,
-          getMinZoom: () => 1,
-          getMaxZoom: () => 18,
-          getDocType: () => 'text',
-          getZoom: () => currentZoom,
-          setZoom: (z: number) => {
-            setZoomCalls.push(z);
-            currentZoom = z;
+          map: {
+            _docLoaded: true,
+            _permission: 'readonly',
+            isReadOnlyMode: () => true,
+            getMinZoom: () => 1,
+            getMaxZoom: () => 18,
+            getDocType: () => 'text',
+            getZoom: () => currentZoom,
+            setZoom: (z: number) => {
+              setZoomCalls.push(z);
+              currentZoom = z;
+            },
+            on: () => {},
+            _docLayer: { _docType: 'text', _currentPage: 0, _pages: 3 },
+            wopi: { UserCanWrite: false, _appLoaded: true },
           },
-          on: () => {},
-          _docLayer: { _docType: 'text', _currentPage: 0, _pages: 3 },
-          wopi: { UserCanWrite: false, _appLoaded: true },
         },
-      },
+      };
+      sandbox.window = winObj;
+
+      vm.runInNewContext(brandingSource, sandbox);
+
+      // Flush ALL docloaded/80ms timers BEFORE imcodes_restore_viewport arrives (simulating >80ms parent delay)
+      for (const fn of [...scheduledTimers.values()]) {
+        fn();
+      }
+      scheduledTimers.clear();
+      const applyZoomBeforeRestore = [...applyZoomCalls];
+
+      // Delayed imcodes_restore_viewport arrives later with user's zoomed reading position
+      for (const listener of messageListeners) {
+        listener({
+          source: parentWin,
+          origin: 'https://app.im.codes',
+          data: {
+            type: 'imcodes_restore_viewport',
+            requestId: 'req_writer_1',
+            snapshot: {
+              kind: 'collabora',
+              zoom: 11,
+              scrollTop: 920,
+              scrollLeft: 45,
+            },
+          },
+        });
+      }
+
+      return {
+        applyZoomBeforeRestore,
+        applyZoomCalls,
+        setZoomCalls,
+        currentZoom,
+        scrollTop: docContainer.scrollTop,
+        parentPosted,
+      };
     };
-    sandbox.window = winObj;
 
-    vm.runInNewContext(brandingSource, sandbox);
-    // Pending initial Writer fit-width timer is scheduled, NOT yet run
-    expect(scheduledTimers.size).toBeGreaterThan(0);
-
-    // Seamless reload delivers imcodes_restore_viewport with user's custom zoomed-in position
-    for (const listener of messageListeners) {
-      listener({
-        source: parentWin,
-        origin: 'https://app.im.codes',
-        data: {
-          type: 'imcodes_restore_viewport',
-          requestId: 'req_writer_1',
-          snapshot: {
-            kind: 'collabora',
-            zoom: 11,
-            scrollTop: 920,
-            scrollLeft: 45,
-          },
-        },
-      });
-    }
-
-    // Flush any remaining timers — initial mobile fit-width MUST NOT run or clobber restored zoom!
-    for (const fn of [...scheduledTimers.values()]) {
-      fn();
-    }
-
-    expect(setZoomCalls).toEqual([11]);
-    expect(applyZoomCalls).toEqual([]);
-    expect(currentZoom).toBe(11);
-    expect(docContainer.scrollTop).toBe(920);
-    expect(parentPosted).toContainEqual({
+    // With imcodes_restore_pending=1 (staging with snapshot): fit-width NEVER runs even if restore message arrives after >80ms
+    const pendingRes = runDelayedRestoreScenario('?WOPISrc=test&permission=readonly&imcodes_mobile=1&imcodes_restore_pending=1');
+    expect(pendingRes.applyZoomBeforeRestore).toEqual([]);
+    expect(pendingRes.applyZoomCalls).toEqual([]);
+    expect(pendingRes.setZoomCalls).toEqual([11]);
+    expect(pendingRes.currentZoom).toBe(11);
+    expect(pendingRes.scrollTop).toBe(920);
+    expect(pendingRes.parentPosted).toContainEqual({
       type: 'imcodes_viewport_restored',
       requestId: 'req_writer_1',
       restored: true,
     });
+
+    // Without imcodes_restore_pending (normal initial mobile open): fit-width runs cleanly
+    const initialRes = runDelayedRestoreScenario('?WOPISrc=test&permission=readonly&imcodes_mobile=1');
+    expect(initialRes.applyZoomBeforeRestore).toHaveLength(1);
+    expect(initialRes.applyZoomBeforeRestore[0]).toBeLessThan(6);
   });
 });
