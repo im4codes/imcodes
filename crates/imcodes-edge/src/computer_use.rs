@@ -1931,34 +1931,39 @@ async fn execute_shell_in_active_desktop(
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
 
-        let connect_rem = remaining_until(deadline);
         let spawned = tokio::select! {
             _ = wait_cancel_changed(&mut cancel_rx) => {
                 return ComputerUseResultPayload::failure("authority_revoked", false);
             }
-            res = if windows_session::is_service_process() {
-                futures_util::future::Either::Left(windows_session::spawn_piped_in_active_user_session(
-                    &exe_path,
-                    &cmd_args,
-                    raw_suffix.as_deref(),
-                    cwd_buf.as_deref(),
-                    true,
-                    false,
-                    &extra_refs,
-                    connect_rem,
-                ))
-            } else {
-                futures_util::future::Either::Right(windows_session::spawn_piped_in_current_session(
-                    &exe_path,
-                    &cmd_args,
-                    raw_suffix.as_deref(),
-                    cwd_buf.as_deref(),
-                    true,
-                    false,
-                    &extra_refs,
-                    connect_rem,
-                ))
-            } => res,
+            res = tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                if windows_session::is_service_process() {
+                    futures_util::future::Either::Left(windows_session::spawn_piped_in_active_user_session(
+                        &exe_path,
+                        &cmd_args,
+                        raw_suffix.as_deref(),
+                        cwd_buf.as_deref(),
+                        true,
+                        false,
+                        &extra_refs,
+                        deadline,
+                    ))
+                } else {
+                    futures_util::future::Either::Right(windows_session::spawn_piped_in_current_session(
+                        &exe_path,
+                        &cmd_args,
+                        raw_suffix.as_deref(),
+                        cwd_buf.as_deref(),
+                        true,
+                        false,
+                        &extra_refs,
+                        deadline,
+                    ))
+                },
+            ) => match res {
+                Ok(inner) => inner,
+                Err(_) => Err("shell_session1_timeout".to_string()),
+            },
         };
         match spawned {
             Ok(proc_info) => {
@@ -4672,21 +4677,26 @@ impl OcuMcpClient {
 
             if windows_session::is_service_process() {
                 let args = vec!["mcp".to_string()];
-                let connect_rem = remaining_until(deadline);
                 let spawned = tokio::select! {
                     _ = wait_cancel_changed(cancel_rx) => {
                         return Err("authority_revoked".to_string());
                     }
-                    res = windows_session::spawn_piped_in_active_user_session(
-                        &binary,
-                        &args,
-                        None,
-                        None,
-                        true,
-                        true,
-                        &[("OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK", "1")],
-                        connect_rem,
-                    ) => res?,
+                    res = tokio::time::timeout_at(
+                        tokio::time::Instant::from_std(deadline),
+                        windows_session::spawn_piped_in_active_user_session(
+                            &binary,
+                            &args,
+                            None,
+                            None,
+                            true,
+                            true,
+                            &[("OPEN_COMPUTER_USE_WINDOWS_ALLOW_UIA_TEXT_FALLBACK", "1")],
+                            deadline,
+                        ),
+                    ) => match res {
+                        Ok(inner) => inner?,
+                        Err(_) => return Err("open_computer_use_mcp_timeout:spawn".to_string()),
+                    },
                 };
                 let (line_tx, line_rx) = mpsc::unbounded_channel();
                 let stdout_pipe = spawned.stdout;

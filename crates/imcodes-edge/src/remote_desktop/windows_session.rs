@@ -665,11 +665,36 @@ pub struct CuSessionProxySpec {
     pub stdin_pipe: Option<String>,
 }
 
+pub async fn write_cu_proxy_spec<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    spec: &CuSessionProxySpec,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    if std::time::Instant::now() >= deadline {
+        return Err("active_user_session_pipe_write_timeout".to_string());
+    }
+    let mut spec_line =
+        serde_json::to_string(spec).map_err(|e| format!("cu_proxy_spec_serialize:{e}"))?;
+    spec_line.push('\n');
+    let write_fut = async {
+        writer.write_all(spec_line.as_bytes()).await?;
+        writer.flush().await
+    };
+    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), write_fut)
+        .await
+        .map_err(|_| "active_user_session_pipe_write_timeout".to_string())?
+        .map_err(|e| format!("active_user_session_pipe_write_failed:{e}"))
+}
+
 pub async fn read_cu_proxy_ctl_ready<R: tokio::io::AsyncBufRead + Unpin>(
     reader: &mut R,
     deadline: std::time::Instant,
 ) -> Result<(), String> {
     use tokio::io::AsyncBufReadExt;
+    if std::time::Instant::now() >= deadline {
+        return Err("active_user_session_ready_timeout".to_string());
+    }
     let mut ack_line = String::new();
     let read_res = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -698,6 +723,9 @@ pub async fn read_cu_proxy_exit_frame<R: tokio::io::AsyncBufRead + Unpin>(
     deadline: std::time::Instant,
 ) -> Result<i32, (String, bool)> {
     use tokio::io::AsyncBufReadExt;
+    if std::time::Instant::now() >= deadline {
+        return Err(("shell_session1_timeout".to_string(), true));
+    }
     let mut exit_line = String::new();
     let read_res = tokio::time::timeout_at(
         tokio::time::Instant::from_std(deadline),
@@ -775,7 +803,7 @@ mod win32 {
     use std::ptr;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
-    use tokio::io::{AsyncWriteExt, BufReader as AsyncBufReader};
+    use tokio::io::BufReader as AsyncBufReader;
     use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
     use uuid::Uuid;
 
@@ -2167,6 +2195,9 @@ mod win32 {
         expected_pid: u32,
         deadline: Instant,
     ) -> Result<(), String> {
+        if Instant::now() >= deadline {
+            return Err("active_user_session_pipe_connect_timeout".to_string());
+        }
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), srv.connect())
             .await
             .map_err(|_| "active_user_session_pipe_connect_timeout".to_string())?
@@ -2199,11 +2230,12 @@ mod win32 {
         working_dir: Option<&Path>,
         hidden: bool,
         extra_env: &[(&str, &str)],
-        connect_timeout: Duration,
+        deadline: Instant,
     ) -> Result<ActiveUserPipedProcess, String> {
-        let deadline = Instant::now() + connect_timeout;
-
         let setup_res = async {
+            if Instant::now() >= deadline {
+                return Err("active_user_session_pipe_connect_timeout".to_string());
+            }
             connect_pipe_for_pid(&ctl_srv, child_pid, deadline).await?;
             let spec = CuSessionProxySpec {
                 nonce,
@@ -2220,17 +2252,7 @@ mod win32 {
                 stderr_pipe: err_pipe,
                 stdin_pipe: in_pipe,
             };
-            let mut spec_line = serde_json::to_string(&spec)
-                .map_err(|e| format!("cu_proxy_spec_serialize:{e}"))?;
-            spec_line.push('\n');
-            let write_fut = async {
-                ctl_srv.write_all(spec_line.as_bytes()).await?;
-                ctl_srv.flush().await
-            };
-            tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), write_fut)
-                .await
-                .map_err(|_| "active_user_session_pipe_write_timeout".to_string())?
-                .map_err(|e| format!("active_user_session_pipe_write_failed:{e}"))?;
+            super::write_cu_proxy_spec(&mut ctl_srv, &spec, deadline).await?;
 
             connect_pipe_for_pid(&out_srv, child_pid, deadline).await?;
             connect_pipe_for_pid(&err_srv, child_pid, deadline).await?;
@@ -2274,8 +2296,11 @@ mod win32 {
         hidden: bool,
         pipe_stdin: bool,
         extra_env: &[(&str, &str)],
-        connect_timeout: Duration,
+        deadline: Instant,
     ) -> Result<ActiveUserPipedProcess, String> {
+        if Instant::now() >= deadline {
+            return Err("active_user_session_pipe_connect_timeout".to_string());
+        }
         let user_sid = current_process_user_sid()?;
         let self_exe = std::env::current_exe()
             .map_err(|e| format!("cu_session_proxy_current_exe:{e}"))?;
@@ -2417,7 +2442,7 @@ mod win32 {
             working_dir,
             hidden,
             extra_env,
-            connect_timeout,
+            deadline,
         )
         .await
     }
@@ -2434,8 +2459,11 @@ mod win32 {
         hidden: bool,
         pipe_stdin: bool,
         extra_env: &[(&str, &str)],
-        connect_timeout: Duration,
+        deadline: Instant,
     ) -> Result<ActiveUserPipedProcess, String> {
+        if Instant::now() >= deadline {
+            return Err("active_user_session_pipe_connect_timeout".to_string());
+        }
         let (primary_token, user_sid) = prepare_active_user_primary_token()?;
         let self_exe = std::env::current_exe()
             .map_err(|e| format!("cu_session_proxy_current_exe:{e}"))?;
@@ -2561,7 +2589,7 @@ mod win32 {
             working_dir,
             hidden,
             extra_env,
-            connect_timeout,
+            deadline,
         )
         .await
     }
@@ -3319,5 +3347,116 @@ mod tests {
             let code = super::run_cu_session_proxy_cli(&pipe);
             std::process::exit(code);
         }
+    }
+
+    #[tokio::test]
+    async fn cu_proxy_handshake_shares_absolute_deadline_and_rejects_expired_spec_send() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        let sample_spec = CuSessionProxySpec {
+            nonce: "nonce_123".to_string(),
+            executable: "cmd.exe".to_string(),
+            args: vec!["/c".to_string(), "echo".to_string()],
+            raw_args_suffix: None,
+            working_dir: None,
+            extra_env: Vec::new(),
+            hidden: true,
+            stdout_pipe: r"\\.\pipe\out".to_string(),
+            stderr_pipe: r"\\.\pipe\err".to_string(),
+            stdin_pipe: None,
+        };
+
+        // 1. Expired deadline must fail immediately before writing spec bytes.
+        let (mut expired_client, mut expired_peer) = tokio::io::duplex(4096);
+        let expired_deadline = std::time::Instant::now() - std::time::Duration::from_millis(5);
+        let expired_err = write_cu_proxy_spec(&mut expired_client, &sample_spec, expired_deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(expired_err, "active_user_session_pipe_write_timeout");
+        drop(expired_client);
+        let mut drained = Vec::new();
+        expired_peer.read_to_end(&mut drained).await.unwrap();
+        assert!(
+            drained.is_empty(),
+            "expired deadline must not write proxy spec bytes: {drained:?}"
+        );
+
+        // 2. Budget consumed during early startup reduces handshake budget (no deadline reset).
+        let (mut client_rw, proxy_rw) = tokio::io::duplex(4096);
+        let t0 = std::time::Instant::now();
+        let shared_deadline = t0 + std::time::Duration::from_millis(250);
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+        let proxy_task = tokio::spawn(async move {
+            let mut pr = BufReader::new(proxy_rw);
+            let mut line = String::new();
+            pr.read_line(&mut line).await.unwrap();
+            // Simulate slow handshake exceeding remaining ~100ms budget, though < 250ms standalone.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let _ = pr.into_inner().write_all(b"{\"ready\":true}\n").await;
+        });
+
+        write_cu_proxy_spec(&mut client_rw, &sample_spec, shared_deadline)
+            .await
+            .expect("spec write within remaining ~100ms budget should succeed");
+        let mut client_reader = BufReader::new(client_rw);
+        let ready_err = read_cu_proxy_ctl_ready(&mut client_reader, shared_deadline)
+            .await
+            .unwrap_err();
+        assert_eq!(ready_err, "active_user_session_ready_timeout");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(330),
+            "handshake reset deadline instead of honoring shared budget: {elapsed:?}"
+        );
+        drop(client_reader);
+        let _ = proxy_task.await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn spawn_piped_in_current_session_enforces_consumed_deadline_and_cleans_up_proxy() {
+        // 1. Pre-consumed deadline fails immediately before launching proxy.
+        let expired_deadline = std::time::Instant::now() - std::time::Duration::from_millis(5);
+        let exe = Path::new(r"C:\Windows\System32\cmd.exe");
+        let args = vec!["/c".to_string(), "echo".to_string(), "hi".to_string()];
+        let err = match spawn_piped_in_current_session(
+            exe,
+            &args,
+            None,
+            None,
+            true,
+            false,
+            &[],
+            expired_deadline,
+        )
+        .await
+        {
+            Ok(_) => panic!("expired deadline must fail before spawning proxy"),
+            Err(e) => e,
+        };
+        assert_eq!(err, "active_user_session_pipe_connect_timeout");
+
+        // 2. Tight remaining budget does not get reset by proxy startup/handshake.
+        let t0 = std::time::Instant::now();
+        let tight_deadline = t0 + std::time::Duration::from_millis(180);
+        tokio::time::sleep(std::time::Duration::from_millis(165)).await;
+        let tight_res = spawn_piped_in_current_session(
+            exe,
+            &args,
+            None,
+            None,
+            true,
+            false,
+            &[],
+            tight_deadline,
+        )
+        .await;
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(260),
+            "spawn_piped_in_current_session exceeded original deadline: {:?}",
+            t0.elapsed()
+        );
+        drop(tight_res);
     }
 }
