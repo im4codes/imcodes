@@ -41,6 +41,9 @@ export const REMOTE_DESKTOP_LOCAL_ACTION = Object.freeze({
   RESUME: 'resume',
   STOP_ALL: 'stop_all',
   DISCONNECT: 'disconnect',
+} as const);
+
+export const REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION = Object.freeze({
   QR_CLAIM_START: 'qr_claim_start',
   QR_CLAIM_REFRESH: 'qr_claim_refresh',
   QR_CLAIM_CANCEL: 'qr_claim_cancel',
@@ -53,6 +56,10 @@ export const REMOTE_DESKTOP_LOCAL_WORKER_MSG = Object.freeze({
 
 export type RemoteDesktopLocalAction = typeof REMOTE_DESKTOP_LOCAL_ACTION[
   keyof typeof REMOTE_DESKTOP_LOCAL_ACTION
+];
+
+export type RemoteDesktopLocalQrClaimAction = typeof REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION[
+  keyof typeof REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION
 ];
 
 export const REMOTE_DESKTOP_LOCAL_DAEMON_ACTION = Object.freeze({

@@ -13,6 +13,7 @@ import {
   REMOTE_DESKTOP_LOCAL_DAEMON_CONNECTION_STATE,
   REMOTE_DESKTOP_LOCAL_DAEMON_RUNTIME_SOURCE,
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
+  REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION,
 } from '../../shared/remote-desktop-local-management.js';
 import {
   applyRemoteDesktopAccessPaused,
@@ -2149,7 +2150,7 @@ describe('Desktop Phase 2B pending_setup mode & switchToRuntime', () => {
     const claimStart = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, aOrigin), {
       method: 'POST',
       headers: aHeaders,
-      body: JSON.stringify({ action: REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_START }),
+      body: JSON.stringify({ action: REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_START }),
     });
     expect(claimStart.status).toBe(200);
 
@@ -2164,7 +2165,7 @@ describe('Desktop Phase 2B pending_setup mode & switchToRuntime', () => {
     const claimCancel = await fetch(new URL(REMOTE_DESKTOP_LOCAL_MANAGEMENT.ACTION_PATH, aOrigin), {
       method: 'POST',
       headers: aHeaders,
-      body: JSON.stringify({ action: REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_CANCEL }),
+      body: JSON.stringify({ action: REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_CANCEL }),
     });
     expect(claimCancel.status).toBe(200);
   });

@@ -92,7 +92,7 @@ export function isNonDaemonApiUse(use: ApiPathUse): boolean {
     'src/bind/bind-flow.ts': ['/api/bind/verify', '/api/bind/direct', '/api/bind/rebind'], // body proof / account API key
     'src/bind/bind-controlled-node.ts': ['/api/auth/user/me', '/api/machines', '/api/machines/host-link', '/api/machines/:param/remote-desktop-worker', '/api/machines/:param/upgrade', '/api/enroll/v2/ticket'], // account API key
     'src/node/local-daemon-control.ts': ['/api/bind/verify', '/api/bind/direct', '/api/bind/rebind'], // body proof / account API key
-    'src/node/enrollment.ts': ['/api/enroll/v2/redeem', '/api/enroll/v2/direct'], // one-use enrollment ticket / authenticated direct desktop enroll
+    'src/node/enrollment.ts': ['/api/enroll/v2/redeem', '/api/enroll/v2/direct', '/api/enroll/anonymous', '/api/qr-auth/poll', '/api/qr-auth/exchange'], // one-use enrollment ticket / authenticated direct desktop enroll / unauthenticated anonymous enroll & pollSecret-bound QR poll/exchange
     'src/node/remote-desktop-local-panel.ts': ['/api/auth/token-exchange'], // single-use desktop setup auth nonce exchange
     'src/daemon/remote-desktop-login-screen.ts': ['/api/enroll/v2/install-payload'], // enrollment ticket
     'src/daemon/server-link.ts': ['/api/server/:param/ws'], // WS handshake, not REST

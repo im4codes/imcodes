@@ -14,6 +14,7 @@ import {
   REMOTE_DESKTOP_LOCAL_DAEMON_REASON,
   REMOTE_DESKTOP_LOCAL_DAEMON_RUNTIME_SOURCE,
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
+  REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION,
 } from '../../shared/remote-desktop-local-management.js';
 import { uiLocaleEmbedSource } from '../../shared/ui-locale.js';
 import { LOCAL_PANEL_PAGE_CSS } from './local-panel-page-style.js';
@@ -159,7 +160,7 @@ export function renderLocalPanelPage(input: LocalPanelPageInput): string {
     settingsPath: REMOTE_DESKTOP_LOCAL_MANAGEMENT.OPEN_SETTINGS_PATH,
     csrfHeader: REMOTE_DESKTOP_LOCAL_MANAGEMENT.CSRF_HEADER,
     langKey: LOCAL_PANEL_LANGUAGE_STORAGE_KEY,
-    actions: REMOTE_DESKTOP_LOCAL_ACTION,
+    actions: { ...REMOTE_DESKTOP_LOCAL_ACTION, ...REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION },
     setupActions: DESKTOP_SETUP_LOCAL_ACTION,
     setupSteps: DESKTOP_SETUP_STEP,
     daemonActions: REMOTE_DESKTOP_LOCAL_DAEMON_ACTION,

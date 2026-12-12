@@ -16,8 +16,8 @@ import {
   REMOTE_DESKTOP_LOCAL_DAEMON_ACTION,
   REMOTE_DESKTOP_LOCAL_DAEMON_REASON,
   REMOTE_DESKTOP_LOCAL_MANAGEMENT,
+  REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION,
   REMOTE_DESKTOP_LOCAL_WEB_ACTION,
-  type RemoteDesktopLocalAction,
   type RemoteDesktopLocalDaemonAction,
   type RemoteDesktopLocalDaemonLogs,
   type RemoteDesktopLocalDaemonStatus,
@@ -822,7 +822,10 @@ export async function startRemoteDesktopLocalPanel(
             setupStatus = { ...setupStatus, step: 'failed', browserAuthPending: false, error: errorCode };
             return reply(response, 502, JSON.stringify({ ok: false, error: errorCode }), 'application/json; charset=utf-8');
           }
-        } else if (action === REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_START || action === REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_REFRESH) {
+        } else if (
+          action === REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_START
+          || action === REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_REFRESH
+        ) {
           if (!currentRuntime.startQrClaim) return reply(response, 501, 'not_implemented');
           try {
             const qrClaim = await currentRuntime.startQrClaim();
@@ -837,7 +840,7 @@ export async function startRemoteDesktopLocalPanel(
             const status = safe === 'already_claimed' ? 409 : safe === 'qr_rate_limited' ? 429 : 502;
             return reply(response, status, JSON.stringify({ ok: false, error: safe }), 'application/json; charset=utf-8');
           }
-        } else if (action === REMOTE_DESKTOP_LOCAL_ACTION.QR_CLAIM_CANCEL) {
+        } else if (action === REMOTE_DESKTOP_LOCAL_QR_CLAIM_ACTION.QR_CLAIM_CANCEL) {
           if (!currentRuntime.cancelQrClaim) return reply(response, 501, 'not_implemented');
           const qrClaim = await currentRuntime.cancelQrClaim();
           return reply(response, 200, JSON.stringify({ ok: true, qrClaim }), 'application/json; charset=utf-8');
