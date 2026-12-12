@@ -11,10 +11,14 @@ import {
   EnrollDirectUnsupportedError,
   defaultInstallIdentityPath,
   defaultPendingDaemonBindPath,
+  defaultPendingReenrollmentPath,
   loadCredential,
   loadInstallIdentity,
   loadPendingDaemonBind,
+  loadPendingReenrollment,
   persistCredential,
+  persistPendingReenrollment,
+  removePendingReenrollment,
 } from '../../src/node/enrollment.js';
 import { loadInstallJournal, writeInstallPhase } from '../../src/node/install-journal.js';
 import { createLocalDaemonController, type LocalDaemonController } from '../../src/node/local-daemon-control.js';
@@ -38,6 +42,16 @@ async function createFakeBundleAsync(root: string, version: string, platform: No
   await writeFile(exe, '#!/bin/sh\necho fake\n', 'utf8');
   if (platform !== 'win32') await chmod(exe, 0o755);
   return bundleDir;
+}
+
+function isolatedPendingReenrollmentDeps(credentialPath: string) {
+  const pendingPath = defaultPendingReenrollmentPath(credentialPath);
+  return {
+    loadPendingReenrollment: () => loadPendingReenrollment(pendingPath),
+    persistPendingReenrollment: (record: Parameters<typeof persistPendingReenrollment>[0]) =>
+      persistPendingReenrollment(record, pendingPath),
+    removePendingReenrollment: () => removePendingReenrollment(pendingPath),
+  };
 }
 
 describe('executePendingDesktopSetup chained bind + enroll', () => {
@@ -164,6 +178,7 @@ describe('executePendingDesktopSetup chained bind + enroll', () => {
     };
     const makeBootDeps = () => ({
       ...baseDeps,
+      ...isolatedPendingReenrollmentDeps(paths.credentialPath),
       loadCredential: () => loadCredential(paths.credentialPath),
       loadInstallIdentity: () => loadInstallIdentity(defaultInstallIdentityPath(paths.credentialPath)),
       credentialPath: paths.credentialPath,
@@ -232,6 +247,7 @@ describe('executePendingDesktopSetup chained bind + enroll', () => {
     const baseDeps = defaultBootstrapDeps(Date.now());
     await expect(bootstrapControlledNodeWithDisposition({
       ...baseDeps,
+      ...isolatedPendingReenrollmentDeps(paths.credentialPath),
       loadCredential: async () => ({
         serverId: 'srv-ctrl-1',
         nodeId: '1234567890',
@@ -645,6 +661,7 @@ describe('executePendingDesktopSetup chained bind + enroll', () => {
     const serviceReceipt = { name: 'imcodes-node.service', platform: 'linux' as const, action: paths.stagedExecutablePath };
     const makeRollForwardDeps = () => ({
       ...baseDeps,
+      ...isolatedPendingReenrollmentDeps(paths.credentialPath),
       loadCredential: () => loadCredential(paths.credentialPath),
       loadInstallIdentity: () => loadInstallIdentity(defaultInstallIdentityPath(paths.credentialPath)),
       credentialPath: paths.credentialPath,
@@ -748,6 +765,7 @@ describe('executePendingDesktopSetup chained bind + enroll', () => {
     const baseDeps = defaultBootstrapDeps(Date.now());
     const bootPending = await bootstrapControlledNodeWithDisposition({
       ...baseDeps,
+      ...isolatedPendingReenrollmentDeps(credentialPath),
       loadCredential: () => loadCredential(credentialPath),
       loadInstallIdentity: () => loadInstallIdentity(defaultInstallIdentityPath(credentialPath)),
       credentialPath,
