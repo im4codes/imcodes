@@ -1856,11 +1856,14 @@ X11Rect ResolveDisclosureWorkArea(Display* display, int screen) noexcept {
   unsigned long bytes_after = 0;
   unsigned char* data = nullptr;
   X11Rect result{0, 0, screen_w, screen_h};
-  if (XGetWindowProperty(display, root, workarea_atom, 0, 64, False,
+  // Bounded up to 4096 CARDINALs (1024 desktops); reject truncated or
+  // non-quad-aligned properties inside ParseNetWorkarea.
+  if (XGetWindowProperty(display, root, workarea_atom, 0, 4096, False,
                          XA_CARDINAL, &actual_type, &actual_format,
                          &nitems, &bytes_after, &data) == Success &&
       data != nullptr) {
-    if (actual_type == XA_CARDINAL && actual_format == 32 && nitems >= 4) {
+    if (actual_type == XA_CARDINAL && actual_format == 32 &&
+        bytes_after == 0 && nitems >= 4 && (nitems % 4) == 0) {
       result = ParseNetWorkarea(
           reinterpret_cast<const unsigned long*>(data), nitems,
           desktop_idx, has_desktop, screen_w, screen_h);
@@ -1880,10 +1883,12 @@ X11Rect ParseNetWorkarea(const unsigned long* items,
   const int safe_sw = std::max(1, screen_width);
   const int safe_sh = std::max(1, screen_height);
   const X11Rect fallback{0, 0, safe_sw, safe_sh};
-  if (items == nullptr || item_count < 4) return fallback;
+  if (items == nullptr || item_count < 4 || (item_count % 4) != 0) {
+    return fallback;
+  }
   unsigned long base = 0;
   if (has_desktop_index) {
-    if (desktop_index <= (item_count - 4) / 4) {
+    if (desktop_index < item_count / 4) {
       base = desktop_index * 4;
     } else if (item_count != 4) {
       return fallback;
@@ -1925,6 +1930,31 @@ X11Rect ComputeDisclosureGeometry(int desired_width, int desired_height,
   const int y =
       std::max(work_y, work_y + safe_wh - clamped_h - safe_margin);
   return X11Rect{x, y, clamped_w, clamped_h};
+}
+
+X11Rect ComputeDisclosureCollapseButtonRect(int width, int height) noexcept {
+  const int safe_w = std::max(1, width);
+  const int safe_h = std::max(1, height);
+  const int btn_w = std::min(26, std::max(1, safe_w - 8));
+  const int btn_h = std::min(24, std::max(1, safe_h - 8));
+  const int btn_x = std::max(0, safe_w - btn_w - 14);
+  const int btn_y = std::min(14, std::max(0, safe_h - btn_h));
+  return X11Rect{btn_x, btn_y, btn_w, btn_h};
+}
+
+X11Rect ComputeDisclosureCollapseHitRect(int width, int height) noexcept {
+  const X11Rect btn = ComputeDisclosureCollapseButtonRect(width, height);
+  constexpr int kHitPad = 4;
+  const int x0 = std::max(0, btn.x - kHitPad);
+  const int y0 = std::max(0, btn.y - kHitPad);
+  const int x1 = std::min(std::max(1, width), btn.x + btn.width + kHitPad);
+  const int y1 = std::min(std::max(1, height), btn.y + btn.height + kHitPad);
+  return X11Rect{x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
+}
+
+bool IsPointInRect(int px, int py, const X11Rect& rect) noexcept {
+  return px >= rect.x && px < rect.x + rect.width &&
+         py >= rect.y && py < rect.y + rect.height;
 }
 
 X11DisclosureAdapter::X11DisclosureAdapter(
@@ -1994,9 +2024,25 @@ int X11DisclosureAdapter::DesiredHeightLocked() const noexcept {
                            : kDisclosureExpandedHeight;
 }
 
+X11Rect X11DisclosureAdapter::DesiredGeometryLocked() const noexcept {
+  Display* display = Dpy(connection_);
+  if (display == nullptr) return X11Rect{};
+  const int screen = DefaultScreen(display);
+  const X11Rect work = ResolveDisclosureWorkArea(display, screen);
+  return ComputeDisclosureGeometry(
+      DesiredWidthLocked(), DesiredHeightLocked(), work.x, work.y, work.width,
+      work.height, kDisclosureMargin);
+}
+
 void X11DisclosureAdapter::NotifyActivity() noexcept {
   std::lock_guard<std::mutex> lock(activity_mutex_);
   activity_state_.RecordEvent(NowMicroseconds() / 1000);
+}
+
+void X11DisclosureAdapter::SetOpenManagementHandlerForTest(
+    std::function<void()> handler) {
+  std::lock_guard<std::mutex> lock(state_mutex_);
+  open_management_handler_for_test_ = std::move(handler);
 }
 
 void X11DisclosureAdapter::ApplyRoundedShapeLocked(int width, int height,
@@ -2129,10 +2175,7 @@ void X11DisclosureAdapter::DrawLocked() {
     XDrawString(display, window_, gc, 18, 60, status.c_str(),
                 static_cast<int>(status.size()));
 
-    const int btn_w = 26;
-    const int btn_h = 24;
-    const int btn_x = std::max(0, width - btn_w - 14);
-    const int btn_y = 14;
+    const X11Rect btn = ComputeDisclosureCollapseButtonRect(width, height);
     const unsigned long collapse_fill =
         ResolveX11ColorPixel(display, screen, palette.collapse_fill);
     const unsigned long collapse_border =
@@ -2140,13 +2183,16 @@ void X11DisclosureAdapter::DrawLocked() {
     const unsigned long collapse_arrow =
         ResolveX11ColorPixel(display, screen, palette.collapse_arrow);
     XSetForeground(display, gc, collapse_border);
-    FillRoundedRect(display, window_, gc, btn_x, btn_y, btn_w, btn_h, 8);
-    XSetForeground(display, gc, collapse_fill);
-    FillRoundedRect(display, window_, gc, btn_x + 1, btn_y + 1, btn_w - 2,
-                    btn_h - 2, 7);
+    FillRoundedRect(display, window_, gc, btn.x, btn.y, btn.width, btn.height, 8);
+    if (btn.width > 2 && btn.height > 2) {
+      XSetForeground(display, gc, collapse_fill);
+      FillRoundedRect(display, window_, gc, btn.x + 1, btn.y + 1,
+                      btn.width - 2, btn.height - 2, 7);
+    }
     XSetForeground(display, gc, collapse_arrow);
     const char collapse[] = {'>', '\0'};
-    XDrawString(display, window_, gc, btn_x + 10, btn_y + 16, collapse, 1);
+    XDrawString(display, window_, gc, btn.x + std::max(2, btn.width / 2 - 3),
+                btn.y + std::max(10, btn.height / 2 + 4), collapse, 1);
   }
   XFlush(display);
 }
@@ -2154,18 +2200,28 @@ void X11DisclosureAdapter::DrawLocked() {
 void X11DisclosureAdapter::ResizeDisclosureLocked() {
   Display* display = Dpy(connection_);
   if (display == nullptr || window_ == 0) return;
-  const int screen = DefaultScreen(display);
-  const X11Rect work = ResolveDisclosureWorkArea(display, screen);
   const bool collapsed = collapsed_.load();
-  const X11Rect geom = ComputeDisclosureGeometry(
-      DesiredWidthLocked(), DesiredHeightLocked(), work.x, work.y, work.width,
-      work.height, kDisclosureMargin);
-  XMoveResizeWindow(display, window_, geom.x, geom.y,
-                    static_cast<unsigned int>(geom.width),
-                    static_cast<unsigned int>(geom.height));
-  actual_window_width_ = geom.width;
-  actual_window_height_ = geom.height;
-  ApplyRoundedShapeLocked(geom.width, geom.height, collapsed);
+  const X11Rect geom = DesiredGeometryLocked();
+  const bool size_or_shape_changed =
+      !has_applied_shape_ || geom.width != actual_window_width_ ||
+      geom.height != actual_window_height_ ||
+      collapsed != actual_shape_collapsed_;
+  if (geom.x != actual_window_x_ || geom.y != actual_window_y_ ||
+      geom.width != actual_window_width_ ||
+      geom.height != actual_window_height_) {
+    XMoveResizeWindow(display, window_, geom.x, geom.y,
+                      static_cast<unsigned int>(geom.width),
+                      static_cast<unsigned int>(geom.height));
+    actual_window_x_ = geom.x;
+    actual_window_y_ = geom.y;
+    actual_window_width_ = geom.width;
+    actual_window_height_ = geom.height;
+  }
+  if (size_or_shape_changed) {
+    ApplyRoundedShapeLocked(geom.width, geom.height, collapsed);
+    actual_shape_collapsed_ = collapsed;
+    has_applied_shape_ = true;
+  }
   XMapRaised(display, window_);
   DrawLocked();
 }
@@ -2174,6 +2230,7 @@ void X11DisclosureAdapter::RedrawLoop() {
   Display* display = Dpy(connection_);
   while (running_.load(std::memory_order_relaxed)) {
     bool open_management = false;
+    std::function<void()> test_open_handler;
     {
       std::lock_guard<std::mutex> lock(state_mutex_);
       // XCheckWindowEvent, not XNextEvent/XPending: this Display connection is
@@ -2191,8 +2248,10 @@ void X11DisclosureAdapter::RedrawLoop() {
         if (event.type == Expose) saw_expose = true;
         if (event.type == ButtonPress && event.xbutton.button == Button1) {
           const bool collapsed = collapsed_.load();
-          const int width = actual_window_width_;
-          if (collapsed || event.xbutton.x >= std::max(width / 2, width - 48)) {
+          const X11Rect collapse_hit = ComputeDisclosureCollapseHitRect(
+              actual_window_width_, actual_window_height_);
+          if (collapsed ||
+              IsPointInRect(event.xbutton.x, event.xbutton.y, collapse_hit)) {
             const bool next_collapsed = !collapsed;
             collapsed_ = next_collapsed;
             collapse_deadline_ms_ =
@@ -2205,51 +2264,54 @@ void X11DisclosureAdapter::RedrawLoop() {
             continue;
           }
           open_management = true;
-        }
-      }
-      if (saw_expose) {
-        if (DesiredWidthLocked() != actual_window_width_ ||
-            DesiredHeightLocked() != actual_window_height_) {
-          ResizeDisclosureLocked();
-        } else {
-          DrawLocked();
+          test_open_handler = open_management_handler_for_test_;
         }
       }
       const std::int64_t now_ms = NowMicroseconds() / 1000;
       const std::int64_t deadline = collapse_deadline_ms_.load();
+      bool activity_active = false;
+      int frame = 0;
+      if (collapsed_.load()) {
+        SnapshotActivity(now_ms, &activity_active, &frame);
+      }
       if (!collapsed_.load() && deadline > 0 &&
           now_ms >= deadline && viewers_.load() > 0) {
         collapsed_ = true;
         collapse_deadline_ms_ = 0;
         ResizeDisclosureLocked();
-      } else if (collapsed_.load()) {
-        bool activity_active = false;
-        int frame = 0;
-        SnapshotActivity(now_ms, &activity_active, &frame);
-        if (DesiredWidthLocked() != actual_window_width_ ||
-            DesiredHeightLocked() != actual_window_height_) {
+      } else {
+        const X11Rect desired = DesiredGeometryLocked();
+        if (desired.x != actual_window_x_ || desired.y != actual_window_y_ ||
+            desired.width != actual_window_width_ ||
+            desired.height != actual_window_height_) {
           ResizeDisclosureLocked();
-        } else if (activity_active ? frame != last_drawn_frame_
-                                   : last_drawn_frame_ != -1) {
+        } else if (saw_expose ||
+                   (collapsed_.load() &&
+                    (activity_active ? frame != last_drawn_frame_
+                                     : last_drawn_frame_ != -1))) {
           DrawLocked();
         }
       }
     }
     if (open_management) {
-      const pid_t child = fork();
-      if (child == 0) {
-        const pid_t launcher = fork();
-        if (launcher == 0) {
-          // The node decides how the panel opens (native window, app-mode browser, single instance); only when it cannot
-          // (older node, failure, no answer) does the indicator open the URL itself, as it always did.
-          if (common::RequestLocalManagementWindow()) _exit(0);
-          execlp("xdg-open", "xdg-open", common::kLocalManagementUrl,
-                 static_cast<char*>(nullptr));
-          _exit(127);
+      if (test_open_handler) {
+        test_open_handler();
+      } else {
+        const pid_t child = fork();
+        if (child == 0) {
+          const pid_t launcher = fork();
+          if (launcher == 0) {
+            // The node decides how the panel opens (native window, app-mode browser, single instance); only when it cannot
+            // (older node, failure, no answer) does the indicator open the URL itself, as it always did.
+            if (common::RequestLocalManagementWindow()) _exit(0);
+            execlp("xdg-open", "xdg-open", common::kLocalManagementUrl,
+                   static_cast<char*>(nullptr));
+            _exit(127);
+          }
+          _exit(launcher < 0 ? 127 : 0);
         }
-        _exit(launcher < 0 ? 127 : 0);
+        if (child > 0) waitpid(child, nullptr, 0);
       }
-      if (child > 0) waitpid(child, nullptr, 0);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
@@ -2280,11 +2342,8 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
   }
 
   const int screen = DefaultScreen(display);
-  const X11Rect work = ResolveDisclosureWorkArea(display, screen);
   const bool collapsed = collapsed_.load();
-  const X11Rect geom = ComputeDisclosureGeometry(
-      DesiredWidthLocked(), DesiredHeightLocked(), work.x, work.y, work.width,
-      work.height, kDisclosureMargin);
+  const X11Rect geom = DesiredGeometryLocked();
 
   XSetWindowAttributes attributes;
   attributes.override_redirect = True;  // Bypasses the window manager
@@ -2305,11 +2364,15 @@ bool X11DisclosureAdapter::Show(std::uint32_t viewers,
       CopyFromParent, CWOverrideRedirect | CWBackPixel | CWEventMask,
       &attributes);
   if (window_ == 0) return false;
+  actual_window_x_ = geom.x;
+  actual_window_y_ = geom.y;
   actual_window_width_ = geom.width;
   actual_window_height_ = geom.height;
   gc_ = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(
       XCreateGC(display, window_, 0, nullptr)));
   ApplyRoundedShapeLocked(geom.width, geom.height, collapsed);
+  actual_shape_collapsed_ = collapsed;
+  has_applied_shape_ = true;
   XMapRaised(display, window_);
   DrawLocked();
 
@@ -2335,8 +2398,10 @@ void X11DisclosureAdapter::SetAccessPaused(bool paused) noexcept {
       ? "IDLE - CLICK TO OPEN PANEL"
       : std::to_string(viewers) + " VIEWING - " +
             std::to_string(controllers) + " CONTROLLING";
-  if (DesiredWidthLocked() != actual_window_width_ ||
-      DesiredHeightLocked() != actual_window_height_) {
+  const X11Rect desired = DesiredGeometryLocked();
+  if (desired.x != actual_window_x_ || desired.y != actual_window_y_ ||
+      desired.width != actual_window_width_ ||
+      desired.height != actual_window_height_) {
     ResizeDisclosureLocked();
   } else {
     DrawLocked();
@@ -2355,6 +2420,9 @@ void X11DisclosureAdapter::DestroyWindow() noexcept {
   }
   window_ = 0;
   gc_ = 0;
+  actual_window_x_ = 0;
+  actual_window_y_ = 0;
+  has_applied_shape_ = false;
 }
 
 }  // namespace imcodes::remote_desktop::linux_platform

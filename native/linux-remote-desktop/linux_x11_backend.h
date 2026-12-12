@@ -259,6 +259,15 @@ struct X11Rect {
     int desired_width, int desired_height, int work_x, int work_y,
     int work_width, int work_height, int margin) noexcept;
 
+[[nodiscard]] X11Rect ComputeDisclosureCollapseButtonRect(int width,
+                                                          int height) noexcept;
+
+[[nodiscard]] X11Rect ComputeDisclosureCollapseHitRect(int width,
+                                                       int height) noexcept;
+
+[[nodiscard]] bool IsPointInRect(int px, int py,
+                                   const X11Rect& rect) noexcept;
+
 class X11DisclosureAdapter final : public common::DisclosureAdapter {
  public:
   explicit X11DisclosureAdapter(std::shared_ptr<X11Connection> connection) noexcept;
@@ -269,6 +278,7 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   void Hide() noexcept override;
   void SetAccessPaused(bool paused) noexcept;
   void NotifyActivity() noexcept;
+  void SetOpenManagementHandlerForTest(std::function<void()> handler);
 
  private:
   void DestroyWindow() noexcept;
@@ -278,6 +288,7 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   void ApplyRoundedShapeLocked(int width, int height, bool collapsed) noexcept;
   [[nodiscard]] int DesiredWidthLocked() const noexcept;
   [[nodiscard]] int DesiredHeightLocked() const noexcept;
+  [[nodiscard]] X11Rect DesiredGeometryLocked() const noexcept;
   void SnapshotActivity(std::int64_t now_ms, bool* active, int* frame) const noexcept;
 
   std::shared_ptr<X11Connection> connection_;
@@ -294,9 +305,14 @@ class X11DisclosureAdapter final : public common::DisclosureAdapter {
   std::atomic<bool> collapsed_{true};
   std::atomic<std::int64_t> collapse_deadline_ms_{0};
   common::LocalIndicatorActivityState activity_state_{};
+  int actual_window_x_ = 0;
+  int actual_window_y_ = 0;
   int actual_window_width_ = common::kLocalIndicatorIdleWidth;
   int actual_window_height_ = common::kLocalIndicatorCollapsedHeight;
+  bool actual_shape_collapsed_ = true;
+  bool has_applied_shape_ = false;
   int last_drawn_frame_ = -1;
+  std::function<void()> open_management_handler_for_test_;
 };
 
 }  // namespace imcodes::remote_desktop::linux_platform
