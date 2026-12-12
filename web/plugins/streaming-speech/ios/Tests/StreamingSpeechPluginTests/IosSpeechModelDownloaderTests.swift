@@ -41,7 +41,7 @@ final class MockSpeechAssetURLProtocol: URLProtocol, @unchecked Sendable {
     private static var handlers: [String: RequestHandler] = [:]
     private static let deliveryQueue = DispatchQueue(
         label: "com.im.codes.speech-model-downloader-tests.mock-url-protocol",
-        qos: .userInitiated,
+        qos: .default,
         attributes: .concurrent
     )
 
@@ -145,6 +145,54 @@ final class MockSpeechAssetURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 final class IosSpeechModelDownloaderTests: XCTestCase {
+    private final class DeferredAssetPackRemoveGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private let queue = DispatchQueue(
+            label: "com.im.codes.speech-model-downloader-tests.async-remove",
+            qos: .default
+        )
+        private let beforeFinish: (() -> Void)?
+        private var pendingFinish: (() -> Void)?
+        private var released = false
+
+        init(beforeFinish: (() -> Void)? = nil) {
+            self.beforeFinish = beforeFinish
+        }
+
+        func capture(_ finishRemove: @escaping () -> Void) {
+            let shouldDispatchImmediately = lock.withLock { () -> Bool in
+                if released {
+                    return true
+                }
+                pendingFinish = finishRemove
+                return false
+            }
+            if shouldDispatchImmediately {
+                let hook = beforeFinish
+                queue.async {
+                    hook?()
+                    finishRemove()
+                }
+            }
+        }
+
+        func release() {
+            let pending = lock.withLock { () -> (() -> Void)? in
+                released = true
+                let cb = pendingFinish
+                pendingFinish = nil
+                return cb
+            }
+            if let pending {
+                let hook = beforeFinish
+                queue.async {
+                    hook?()
+                    pending()
+                }
+            }
+        }
+    }
+
     private func sha256(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -1178,15 +1226,13 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         defer { MockSpeechAssetURLProtocol.unregisterHandler(handlerIDB) }
 
         let removeStartedExp = expectation(description: "async removeAssetPack started")
-        let releaseRemove = DispatchSemaphore(value: 0)
-        defer { releaseRemove.signal() }
+        let removeGate = DeferredAssetPackRemoveGate {
+            backendB.localRoot = nil
+        }
+        defer { removeGate.release() }
         backendB.removeHandler = { finishRemove in
+            removeGate.capture(finishRemove)
             removeStartedExp.fulfill()
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = releaseRemove.wait(timeout: .now() + 10)
-                backendB.localRoot = nil
-                finishRemove()
-            }
         }
 
         let downloaderB = IosSpeechModelDownloader(
@@ -1218,7 +1264,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         XCTAssertEqual(httpsLockB.withLock { httpsCountB }, 0)
         XCTAssertEqual(downloaderB.status, .idle)
 
-        releaseRemove.signal()
+        removeGate.release()
         wait(for: [delBExp, postDeleteGen2Exp], timeout: 15)
         XCTAssertTrue(postDeleteGen2Ok)
         XCTAssertEqual(httpsLockB.withLock { httpsCountB }, 1)
@@ -1242,14 +1288,11 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         // sees queued deferred restarts, reports true, fail-completes them exactly once, and starts 0 transport.
         let backend1 = MockAppleHostedBackend()
         let removeStarted1 = expectation(description: "case1 removeAssetPack started")
-        let releaseRemove1 = DispatchSemaphore(value: 0)
-        defer { releaseRemove1.signal() }
+        let removeGate1 = DeferredAssetPackRemoveGate()
+        defer { removeGate1.release() }
         backend1.removeHandler = { finishRemove in
+            removeGate1.capture(finishRemove)
             removeStarted1.fulfill()
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = releaseRemove1.wait(timeout: .now() + 10)
-                finishRemove()
-            }
         }
         let httpsLock1 = NSLock()
         var httpsCount1 = 0
@@ -1290,7 +1333,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             ensure1Exp.fulfill()
         }
 
-        releaseRemove1.signal()
+        removeGate1.release()
         wait(for: [del1Exp, ensure1Exp], timeout: 15)
         XCTAssertTrue(cancelReportedPending)
         XCTAssertEqual(ensureLock1.withLock { ensureCalls1 }, 1)
@@ -1302,14 +1345,11 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
         // immediately cancelling remaining deferred starts with started=false / ok=false once.
         let backend2 = MockAppleHostedBackend()
         let removeStarted2 = expectation(description: "case2 removeAssetPack started")
-        let releaseRemove2 = DispatchSemaphore(value: 0)
-        defer { releaseRemove2.signal() }
+        let removeGate2 = DeferredAssetPackRemoveGate()
+        defer { removeGate2.release() }
         backend2.removeHandler = { finishRemove in
+            removeGate2.capture(finishRemove)
             removeStarted2.fulfill()
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = releaseRemove2.wait(timeout: .now() + 10)
-                finishRemove()
-            }
         }
         let httpsLock2 = NSLock()
         var httpsCount2 = 0
@@ -1357,7 +1397,7 @@ final class IosSpeechModelDownloaderTests: XCTestCase {
             req2OnStartExp.fulfill()
         }
 
-        releaseRemove2.signal()
+        removeGate2.release()
         wait(for: [del2Exp, req1OnStartExp, req2OnStartExp], timeout: 15)
         XCTAssertTrue(cancelDuringFirstOnStart)
         XCTAssertEqual(req2Lock.withLock { secondOnStartCount }, 1)

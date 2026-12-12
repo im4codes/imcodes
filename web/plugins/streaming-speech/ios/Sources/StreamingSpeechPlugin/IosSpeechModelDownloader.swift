@@ -370,15 +370,20 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
     public let assets: [IosSpeechModelAsset]
 
     private var fileManager: FileManager { .default }
-    private let workQueue = DispatchQueue(label: "com.im.codes.speech-model-downloader", qos: .userInitiated)
-    private let monitorQueue = DispatchQueue(label: "com.im.codes.speech-model-network-monitor", qos: .userInitiated)
+    private let workQueue = DispatchQueue(label: "com.im.codes.speech-model-downloader", qos: .default)
+    private let monitorQueue = DispatchQueue(label: "com.im.codes.speech-model-network-monitor", qos: .default)
     private let lock = NSLock()
     private let fileOpsLock = NSLock()
+    private let sessionDelegateDispatchQueue = DispatchQueue(
+        label: "com.im.codes.speech-model-downloader.session-delegate.gcd",
+        qos: .default
+    )
     private lazy var sessionDelegateQueue: OperationQueue = {
         let queue = OperationQueue()
         queue.name = "com.im.codes.speech-model-downloader.session-delegate"
         queue.maxConcurrentOperationCount = 1
-        queue.qualityOfService = .userInitiated
+        queue.qualityOfService = .default
+        queue.underlyingQueue = sessionDelegateDispatchQueue
         return queue
     }()
     private let customSessionConfiguration: URLSessionConfiguration?
@@ -846,6 +851,11 @@ public final class IosSpeechModelDownloader: NSObject, URLSessionDownloadDelegat
 
         if let cached {
             return cached
+        }
+        // Avoid QoS priority inversion when a higher-QoS caller (such as main thread .userInteractive)
+        // inspects status before NWPathMonitor delivers its initial path snapshot asynchronously.
+        guard qos_class_self().rawValue <= QOS_CLASS_DEFAULT.rawValue else {
+            return IosSpeechNetworkStatus(networkType: .unknown, isExpensive: false, isConstrained: false)
         }
         // Brief one-shot wait on cold start before NWPathMonitor delivers its initial path snapshot.
         let sem = DispatchSemaphore(value: 0)
