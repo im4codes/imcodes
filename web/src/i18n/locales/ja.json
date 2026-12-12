@@ -4865,7 +4865,7 @@
     "upgrade_retrying": "再試行中…",
     "upgrade_failed": "更新に失敗しました",
     "upgrade_failed_reason": "更新に失敗しました。ノードがオンラインになってから再試行してください。",
-    "upgrade_permission_required": "このノードを更新できるのは所有者または参加者だけです。",
+    "upgrade_permission_required": "このノードを更新できるのは所有者だけです。",
     "upgrade_status_pending_offline": "ノードを待機中",
     "upgrade_status_pending_publication": "リリースを待機中",
     "upgrade_status_sent": "更新を送信しました",

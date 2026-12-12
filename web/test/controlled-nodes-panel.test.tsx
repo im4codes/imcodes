@@ -75,6 +75,7 @@ const revokeMachine = vi.fn(async () => {});
 const renameMachine = vi.fn(async () => {});
 const updateMachineRemark = vi.fn(async () => null);
 const installMachineRemoteDesktopWorker = vi.fn(async () => {});
+const upgradeControlledMachine = vi.fn(async () => {});
 const getMachineUpgradeStatus = vi.fn(async () => ({
   currentVersion: '2026.4.904-dev.876',
   latestVersion: '2026.4.905-dev.877',
@@ -105,6 +106,7 @@ vi.mock('../src/api/machines.js', async (importOriginal) => {
     updateMachineRemark: (...a: unknown[]) => updateMachineRemark(...a),
     setMachineGroupMembership: (...a: unknown[]) => setMachineGroupMembership(...a),
     installMachineRemoteDesktopWorker: (...a: unknown[]) => installMachineRemoteDesktopWorker(...a),
+    upgradeControlledMachine: (...a: unknown[]) => upgradeControlledMachine(...a),
     getMachineUpgradeStatus: (...a: unknown[]) => getMachineUpgradeStatus(...a),
     requestMachineUpgrade: (...a: unknown[]) => requestMachineUpgrade(...a),
     listAvailableExecutables: () => listAvailableExecutables(),
@@ -278,6 +280,8 @@ beforeEach(() => {
   deleteTeam.mockClear();
   getMachineUpgradeStatus.mockClear();
   requestMachineUpgrade.mockClear();
+  upgradeControlledMachine.mockClear();
+  upgradeControlledMachine.mockResolvedValue(undefined);
   updateControlledNodeTargetGroupRollout.mockClear();
   updateControlledNodeTargetGroupRollout.mockResolvedValue({
     ok: true,
@@ -5096,5 +5100,65 @@ describe('ControlledNodesPanel progressive disclosure, upward flip, and filter b
     expect(legacyMenuBtn.textContent).toContain('machine_terminal.capability_unavailable');
     fireEvent.click(legacyMenuBtn);
     expect(onOpenTerminal).not.toHaveBeenCalled();
+  });
+
+  it('prevents participant from triggering upgrade retry on card or control panel while preserving non-upgrade controls', async () => {
+    machines = [
+      machine({
+        serverId: 'part-upgrade-node',
+        displayName: 'Shared Participant Node',
+        accessRole: 'participant',
+        online: true,
+        execEnabled: true,
+        updateAvailable: true,
+        upgradeStatus: 'failed',
+        capabilities: [REMOTE_DESKTOP_CAPABILITY],
+      }),
+    ];
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(getMachineUpgradeStatus).toHaveBeenCalledWith('part-upgrade-node'));
+
+    expect(container.querySelector('.controlled-nodes-upgrade')).toBeNull();
+    expect(container.querySelector('.controlled-nodes-machine-meta .controlled-nodes-upgrade-status')?.textContent)
+      .toBe('controlled_nodes.upgrade_status_failed');
+
+    fireEvent.click(container.querySelector('.controlled-nodes-control-toggle')!);
+    const retryBtn = container.querySelector('.controlled-nodes-upgrade-retry') as HTMLButtonElement | null;
+    expect(retryBtn).not.toBeNull();
+    expect(retryBtn?.disabled).toBe(true);
+    expect(retryBtn?.title).toBe('controlled_nodes.upgrade_permission_required');
+    fireEvent.click(retryBtn!);
+    expect(requestMachineUpgrade).not.toHaveBeenCalled();
+    expect(upgradeControlledMachine).not.toHaveBeenCalled();
+
+    const refreshWorkerBtn = container.querySelector('.controlled-nodes-worker-refresh') as HTMLButtonElement | null;
+    expect(refreshWorkerBtn).not.toBeNull();
+    expect(refreshWorkerBtn?.disabled).toBe(false);
+  });
+
+  it('allows owner to trigger upgrade retry and surfaces specific error messages with localized fallback', async () => {
+    machines = [
+      machine({
+        serverId: 'owner-upgrade-node',
+        displayName: 'Owner Upgrade Node',
+        accessRole: 'owner',
+        online: true,
+        updateAvailable: true,
+        upgradeStatus: 'failed',
+      }),
+    ];
+    upgradeControlledMachine.mockRejectedValueOnce(new Error('specific_upgrade_denied_reason'));
+    const { container } = render(<ControlledNodesPanel />);
+    await waitFor(() => expect(container.querySelector('.controlled-nodes-upgrade')).not.toBeNull());
+
+    const upgradeBtn = container.querySelector('.controlled-nodes-upgrade') as HTMLButtonElement;
+    fireEvent.click(upgradeBtn);
+    await waitFor(() => expect(upgradeControlledMachine).toHaveBeenCalledWith('owner-upgrade-node'));
+    await waitFor(() => expect(container.querySelector('.controlled-nodes-error')?.textContent).toBe('specific_upgrade_denied_reason'));
+
+    upgradeControlledMachine.mockRejectedValueOnce(new Error('   '));
+    fireEvent.click(upgradeBtn);
+    await waitFor(() => expect(upgradeControlledMachine).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(container.querySelector('.controlled-nodes-error')?.textContent).toBe('controlled_nodes.upgrade_retry_failed'));
   });
 });

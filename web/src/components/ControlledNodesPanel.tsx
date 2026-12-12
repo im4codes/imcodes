@@ -1113,7 +1113,20 @@ export function ControlledNodesPanel({
     }
   }, [manualPresenceRefresh, refreshPresence]);
 
+  const extractActionErrorMessage = useCallback((error: unknown, fallbackKey: string): string => (
+    error instanceof Error && error.message.trim() ? error.message.trim() : t(fallbackKey)
+  ), [t]);
+
+  const isOwnerForServer = useCallback((serverId: string): boolean => {
+    const target = machines.find((item) => item.serverId === serverId);
+    return !target || machineAccessRole(target) === 'owner';
+  }, [machines]);
+
   const retryMachineUpgrade = useCallback(async (serverId: string) => {
+    if (!isOwnerForServer(serverId)) {
+      setActionError(t('controlled_nodes.upgrade_permission_required'));
+      return;
+    }
     if (upgradeBusyRef.current === serverId) return;
     upgradeBusyRef.current = serverId;
     setUpgradeBusyServerId(serverId);
@@ -1130,12 +1143,12 @@ export function ControlledNodesPanel({
       }));
       await refreshPresence();
     } catch (error) {
-      setActionError(error instanceof Error ? error.message : t('controlled_nodes.upgrade_failed'));
+      setActionError(extractActionErrorMessage(error, 'controlled_nodes.upgrade_failed'));
     } finally {
       upgradeBusyRef.current = null;
       setUpgradeBusyServerId(null);
     }
-  }, [machineScopeArgs, refreshPresence, t]);
+  }, [extractActionErrorMessage, isOwnerForServer, machineScopeArgs, refreshPresence, t]);
 
   const onDownload = async (
     target: ControlledNodeArtifactSelection,
@@ -1429,13 +1442,17 @@ export function ControlledNodesPanel({
   };
 
   const onRetryUpgrade = async (serverId: string) => {
+    if (!isOwnerForServer(serverId)) {
+      setActionError(t('controlled_nodes.upgrade_permission_required'));
+      return;
+    }
     setActionError(null);
     setBusyServerId(serverId);
     try {
       await upgradeControlledMachine(serverId, ...machineScopeArgs(serverId));
       await refreshPresence();
-    } catch {
-      setActionError(t('controlled_nodes.upgrade_retry_failed'));
+    } catch (error) {
+      setActionError(extractActionErrorMessage(error, 'controlled_nodes.upgrade_retry_failed'));
     } finally {
       setBusyServerId(null);
     }
@@ -1633,7 +1650,10 @@ export function ControlledNodesPanel({
     const workerRefresh = resolveControlledNodeWorkerRefresh(machine.workerRefresh, workerRefreshByServerId[machine.serverId]);
     const connection = connectionSummaries.find((item) => item.serverId === machine.serverId);
     const status = upgrade?.upgrade?.status;
-    const actionable = machineAccessRole(machine) !== 'viewer' && machine.online;
+    const role = machineAccessRole(machine);
+    const isOwner = role === 'owner';
+    const actionable = role !== 'viewer' && machine.online;
+    const canRetryUpgrade = isOwner && machine.online;
     return (
       <div class="controlled-nodes-control-panel" data-testid={`controlled-node-panel-${machine.serverId}`}>
         <div class="controlled-nodes-upgrade-summary">
@@ -1676,9 +1696,9 @@ export function ControlledNodesPanel({
             <button
               type="button"
               class="controlled-nodes-upgrade-retry"
-              disabled={!actionable || upgradeBusyServerId === machine.serverId}
-              title={!actionable ? t('controlled_nodes.upgrade_permission_required') : undefined}
-              onClick={() => { void retryMachineUpgrade(machine.serverId); }}
+              disabled={!canRetryUpgrade || upgradeBusyServerId === machine.serverId}
+              title={!isOwner ? t('controlled_nodes.upgrade_permission_required') : undefined}
+              onClick={() => { if (!canRetryUpgrade) return; void retryMachineUpgrade(machine.serverId); }}
             >{upgradeBusyServerId === machine.serverId ? t('controlled_nodes.upgrade_retrying') : t('controlled_nodes.upgrade_retry')}</button>
           )}
         </div>
@@ -1759,9 +1779,10 @@ export function ControlledNodesPanel({
         : status === 'failed'
           ? 'controlled_nodes.upgrade_status_failed'
           : 'controlled_nodes.upgrade_status_available';
+    const isOwner = machineAccessRole(machine) === 'owner';
     const showStatus = (Boolean(machine.updateAvailable) || status === 'upgrading')
       && machineAccessRole(machine) !== 'viewer';
-    const showRetry = showStatus && status !== 'upgrading';
+    const showRetry = showStatus && isOwner && status !== 'upgrading';
     return { status, statusKey, showStatus, showRetry };
   };
 

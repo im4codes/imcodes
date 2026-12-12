@@ -4865,7 +4865,7 @@
     "upgrade_retrying": "重試中…",
     "upgrade_failed": "更新失敗",
     "upgrade_failed_reason": "更新失敗；節點上線後再試。",
-    "upgrade_permission_required": "只有擁有者或參與者可以更新此節點。",
+    "upgrade_permission_required": "只有擁有者可以更新此節點。",
     "upgrade_status_pending_offline": "等待節點",
     "upgrade_status_pending_publication": "等待發佈",
     "upgrade_status_sent": "更新已送出",

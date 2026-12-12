@@ -4865,7 +4865,7 @@
     "upgrade_retrying": "Reintentando…",
     "upgrade_failed": "Actualización fallida",
     "upgrade_failed_reason": "Actualización fallida; vuelve a intentarlo cuando el nodo esté conectado.",
-    "upgrade_permission_required": "Solo el propietario o un participante puede actualizar este nodo.",
+    "upgrade_permission_required": "Solo el propietario puede actualizar este nodo.",
     "upgrade_status_pending_offline": "Esperando al nodo",
     "upgrade_status_pending_publication": "Esperando publicación",
     "upgrade_status_sent": "Actualización enviada",

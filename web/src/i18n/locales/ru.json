@@ -4865,7 +4865,7 @@
     "upgrade_retrying": "Повторная попытка…",
     "upgrade_failed": "Ошибка обновления",
     "upgrade_failed_reason": "Ошибка обновления; повторите попытку, когда узел будет в сети.",
-    "upgrade_permission_required": "Обновлять этот узел может только владелец или участник.",
+    "upgrade_permission_required": "Обновлять этот узел может только владелец.",
     "upgrade_status_pending_offline": "Ожидание узла",
     "upgrade_status_pending_publication": "Ожидание публикации",
     "upgrade_status_sent": "Обновление отправлено",

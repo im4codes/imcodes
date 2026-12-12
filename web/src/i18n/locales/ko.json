@@ -4865,7 +4865,7 @@
     "upgrade_retrying": "재시도 중…",
     "upgrade_failed": "업데이트 실패",
     "upgrade_failed_reason": "업데이트에 실패했습니다. 노드가 온라인 상태가 되면 다시 시도하세요.",
-    "upgrade_permission_required": "소유자 또는 참여자만 이 노드를 업데이트할 수 있습니다.",
+    "upgrade_permission_required": "소유자만 이 노드를 업데이트할 수 있습니다.",
     "upgrade_status_pending_offline": "노드 대기 중",
     "upgrade_status_pending_publication": "출시 대기 중",
     "upgrade_status_sent": "업데이트 전송됨",
